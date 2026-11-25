@@ -142,6 +142,40 @@ The check does not infer event identity, require a particular deadline, or
 change runtime behavior. Dynamic calls and policies passed through `**kwargs`
 are not analyzed. A creation that is never retried needs no event budget.
 
+## run-deadline-asyncio-timeout
+
+`RUN_DEADLINE_ASYNCIO_TIMEOUT` is an advisory source finding: `asyncio.timeout`,
+`asyncio.timeout_at` or `asyncio.wait_for` wraps an agent run (`app.run`,
+`app.resume`, `run_to_completion`, `send_turn` or `run_once`). Give the run its
+own limit instead, `RunRequest(execution_deadline=ExecutionDeadline.after(s))`
+or `RunLimits(max_elapsed_seconds=...)`, so Cayu ends the session at a recorded
+limit; bound a whole task handler with `run_task_worker(execution_timeout_s=...)`.
+See `cayu guide long-running#time-limit-for-worker-runs`. Only a run awaited in
+the timeout's own body is reported, not one inside a function it defines.
+
+## budget-unpriced-allowed
+
+`BUDGET_UNPRICED_ALLOWED` is an advisory source finding: a Cayu budget limit
+sets `allow_unpriced=True`, so a model its price book doesn't price runs
+uncapped. Price the model with
+`default_price_book().with_prices(ModelPrice.fixed(...))`, and use
+`BudgetLimit(scope="causal", key=...)` for one cap over a job and its helper
+sessions. See `cayu guide references#cost-control`.
+
+## approval-self-resolved
+
+`APPROVAL_SELF_RESOLVED` is an advisory source finding: a `ToolApprovalRequest`
+that approves is resolved by a `ResolutionActor` with a system source or a
+subject written into the code, so the application answers its own approval
+pause. The actor is followed from `resolved_by`: inline, a name assigned in the
+same function or module, or a module function that returns it. When a person
+allows the effect before the run, record it with a tool authorization grant or
+`PreauthorizedToolCallPolicy`, so the policy allows that call and no pause is
+created; see
+[tool authorization grants](../../../docs/tool-authorization-grants.md#preauthorizing-one-exact-call).
+A person's decision relayed with their own identity, and a system actor that
+only denies (an approval deadline), are not reported.
+
 ## worker-single-process-required
 
 `WORKER_SINGLE_PROCESS_REQUIRED` is a `cayu check --deploy` error: the `[worker]`

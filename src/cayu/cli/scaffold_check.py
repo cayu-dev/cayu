@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Literal, cast
 
 from cayu._import_migration import import_replacement, replacement_import
+from cayu.cli._durable_authoring_checks import durable_authoring_diagnostics
 from cayu.cli._import_helper_calls import (
     MAX_HELPER_DEPTH,
     HelperCallProver,
@@ -138,9 +139,11 @@ def check_declared_scaffold_source(
     """
 
     diagnostics, _ = _source_diagnostics(root, entry_targets)
+    modules = _application_module_paths(root, entry_targets)
     diagnostics = (
         *diagnostics,
-        *task_retry_policy_diagnostics(root, _application_module_paths(root, entry_targets)),
+        *task_retry_policy_diagnostics(root, modules),
+        *durable_authoring_diagnostics(root, modules),
     )
     return _filter(diagnostics, tags=tags, deploy_only=deploy_only)
 
@@ -263,9 +266,9 @@ def check_declared_scaffold(
 
     source_diagnostics, declared = _source_diagnostics(root, entry_targets)
     diagnostics = list(source_diagnostics)
-    diagnostics.extend(
-        task_retry_policy_diagnostics(root, _application_module_paths(root, entry_targets))
-    )
+    modules = _application_module_paths(root, entry_targets)
+    diagnostics.extend(task_retry_policy_diagnostics(root, modules))
+    diagnostics.extend(durable_authoring_diagnostics(root, modules))
     if declared:
         diagnostics.extend(_check_registration_provenance(manifest))
         diagnostics.extend(check_scaffold_capabilities(root, manifest))

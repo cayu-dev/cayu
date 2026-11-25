@@ -24,44 +24,19 @@ def task_retry_policy_diagnostics(
             continue
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, SyntaxError):
+        except (OSError, UnicodeError, SyntaxError, RecursionError):
             continue
-        imports: dict[str, str] = {}
+        imports, bindings = module_names(tree)
         constants: dict[str, ast.expr] = {}
         for statement in tree.body:
-            if isinstance(statement, ast.ImportFrom) and statement.level == 0:
-                for item in statement.names:
-                    imports[item.asname or item.name] = f"{statement.module}.{item.name}"
-            elif isinstance(statement, ast.Import):
-                for item in statement.names:
-                    imports[item.asname or item.name.split(".")[0]] = (
-                        item.name if item.asname else item.name.split(".")[0]
-                    )
-            elif isinstance(statement, ast.Assign):
+            if isinstance(statement, ast.Assign):
                 for target in statement.targets:
                     if isinstance(target, ast.Name):
                         constants[target.id] = statement.value
-
-        # Do not attribute a locally rebound or shadowed name to Cayu. This
-        # deliberately favors missing a dynamic call over a false diagnostic.
-        rebound: set[str] = set()
-        bindings: dict[str, int] = {}
-        for node in ast.walk(tree):
-            name = None
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-                name = node.id
-            elif isinstance(node, ast.arg):
-                name = node.arg
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                name = node.name
-            if name is not None:
-                rebound.add(name)
-                bindings[name] = bindings.get(name, 0) + 1
         constants = {name: value for name, value in constants.items() if bindings.get(name) == 1}
-        imports = {name: target for name, target in imports.items() if name not in rebound}
 
         for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
-            name = _qualified(call.func, imports)
+            name = qualified_name(call.func, imports)
             keywords = {item.arg: item.value for item in call.keywords}
             if None in keywords:  # **kwargs may carry the policy or query.
                 continue
@@ -76,7 +51,7 @@ def task_retry_policy_diagnostics(
                     continue
                 if (
                     not isinstance(query, ast.Call)
-                    or _qualified(query.func, imports) != "cayu.tasks.TaskQuery"
+                    or qualified_name(query.func, imports) != "cayu.tasks.TaskQuery"
                 ):
                     continue
                 kind = next(
@@ -136,12 +111,47 @@ def task_retry_policy_diagnostics(
     )
 
 
-def _qualified(node: ast.expr, imports: dict[str, str]) -> str:
-    if isinstance(node, ast.Name):
-        return imports.get(node.id, "")
-    if isinstance(node, ast.Attribute):
-        return f"{_qualified(node.value, imports)}.{node.attr}"
-    return ""
+def module_names(tree: ast.Module) -> tuple[dict[str, str], dict[str, int]]:
+    """Top-level imports by local name, and how often each name is bound.
+
+    A name the module binds anywhere else is not attributed to its import. This
+    deliberately favors missing a dynamic call over a false diagnostic.
+    """
+    imports: dict[str, str] = {}
+    for statement in tree.body:
+        if isinstance(statement, ast.ImportFrom) and statement.level == 0:
+            for item in statement.names:
+                imports[item.asname or item.name] = f"{statement.module}.{item.name}"
+        elif isinstance(statement, ast.Import):
+            for item in statement.names:
+                imports[item.asname or item.name.split(".")[0]] = (
+                    item.name if item.asname else item.name.split(".")[0]
+                )
+    bindings: dict[str, int] = {}
+    for node in ast.walk(tree):
+        name = None
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            name = node.id
+        elif isinstance(node, ast.arg):
+            name = node.arg
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            name = node.name
+        if name is not None:
+            bindings[name] = bindings.get(name, 0) + 1
+    return {name: target for name, target in imports.items() if name not in bindings}, bindings
+
+
+def qualified_name(node: ast.expr, imports: dict[str, str]) -> str:
+    """The dotted import path *node* names, or "" when it isn't an imported name.
+
+    Iterative, so a very long attribute chain can't exhaust the recursion limit.
+    """
+    attributes: list[str] = []
+    while isinstance(node, ast.Attribute):
+        attributes.append(node.attr)
+        node = node.value
+    base = imports.get(node.id, "") if isinstance(node, ast.Name) else ""
+    return ".".join([base, *reversed(attributes)])
 
 
 def _literal(node: ast.expr | None, constants: dict[str, ast.expr]) -> object:
