@@ -152,6 +152,7 @@ async def decide_pending_profile_adoption(
     adoption_request_fingerprint: str | None,
     session_store: SessionStore,
     event_writer: RuntimeEventWriter,
+    registered_provider: runtime_records.RegisteredProvider,
 ) -> PendingProfileAdoption | None:
     """Decide whether paused work may continue under the current profile.
 
@@ -182,6 +183,13 @@ async def decide_pending_profile_adoption(
         target_changed=False,
         target_provider_name=session.provider_name,
         target_model=session.model,
+        provider_identity_supersedes_process_local=(
+            execution_profile_admission.provider_identity_supersedes_process_local(
+                expected_profile=source.profile,
+                candidate_profile=plan.candidate_profile,
+                registered_provider=registered_provider,
+            )
+        ),
     )
     if decision.kind is not ExecutionProfileDecisionKind.ADOPTED:
         # Compatible reuse can't move a paused invocation; the strict check decides.

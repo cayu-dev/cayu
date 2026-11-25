@@ -4744,6 +4744,14 @@ class SessionEngine(BeforeStopPolicies):
                     ),
                     built_in_model_target_transition=(built_in_model_target_transition),
                     tool_capability_ceiling_narrowed=(tool_capability_ceiling_narrowed),
+                    provider_identity_supersedes_process_local=(
+                        not target_changed
+                        and execution_profile_admission.provider_identity_supersedes_process_local(
+                            expected_profile=expected_execution_profile,
+                            candidate_profile=candidate_execution_profile,
+                            registered_provider=registered_provider,
+                        )
+                    ),
                     decision_clock=(
                         None
                         if continuation_handoff is None

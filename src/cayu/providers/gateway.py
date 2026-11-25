@@ -237,3 +237,27 @@ class GatewayProvider(ChatCompletionsProvider):
         return catalog_price_book(
             await self.get_models(), url=f"{self.base_url.rstrip('/')}/models"
         )
+
+
+def _execution_profile_material(provider: GatewayProvider) -> dict[str, Any] | None:
+    """Bounded configuration material for runtime exact-type identity selection.
+
+    The Chat Completions configuration plus what this subclass adds: request
+    shaping for native structured output and the model slot, and stream errors
+    that are never retried. The API key itself is never part of the material.
+    """
+    from cayu.providers.chat_completions import _configuration_material
+
+    transport = provider.gateway_transport
+    if type(transport) is not HttpxGatewayTransport or provider.transport is not transport:
+        return None
+    material = _configuration_material(provider)
+    if material is None:
+        return None
+    return {
+        "chat_completions": material,
+        "transport_allow_http": transport.allow_http,
+        "structured_output": "response_format_json_schema",
+        "extension": {"name": _EXTENSION, "schema_version": _EXTENSION_SCHEMA_VERSION},
+        "stream_errors_retryable": False,
+    }

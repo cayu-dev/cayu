@@ -2286,6 +2286,8 @@ def _cayu_provider_material_extractors() -> dict[
     from cayu.providers.chat_completions import _execution_profile_material as extract_2
     from cayu.providers.demo import DemoModelProvider
     from cayu.providers.demo import _execution_profile_material as extract_6
+    from cayu.providers.gateway import GatewayProvider
+    from cayu.providers.gateway import _execution_profile_material as extract_7
     from cayu.providers.openai import OpenAIProvider
     from cayu.providers.openai import _execution_profile_material as extract_1
     from cayu.runtime._tool_call_proposals import ToolCallProposalProvider
@@ -2299,14 +2301,15 @@ def _cayu_provider_material_extractors() -> dict[
         BedrockProvider: ("bedrock-converse-stream", 2, extract_4),
         ToolCallProposalProvider: ("tool-call-proposal", 1, extract_5),
         DemoModelProvider: ("demo", 1, extract_6),
+        GatewayProvider: ("cayu-gateway-chat-completions", 1, extract_7),
     }
 
 
 def _cayu_provider_material(provider: object) -> dict[str, Any] | None:
     entry = _cayu_provider_material_extractors().get(type(provider))
     if entry is None:
-        # Subclasses, subscription/Vertex adapters, and other opaque providers
-        # need application-declared identity or remain process-local.
+        # Other subclasses, subscription/Vertex adapters, and other opaque
+        # providers need application-declared identity or remain process-local.
         return None
     adapter, version, extract = entry
     material = extract(provider)
@@ -2315,6 +2318,53 @@ def _cayu_provider_material(provider: object) -> dict[str, Any] | None:
     if "adapter" in material or "version" in material:
         raise ValueError("Provider material cannot replace runtime schema identity.")
     return {"adapter": adapter, "version": version, **material}
+
+
+@lru_cache(maxsize=1)
+def _providers_with_superseded_process_local_identity() -> frozenset[type[object]]:
+    """Built-in providers that earlier Cayu builds could identify only per process."""
+    from cayu.providers.gateway import GatewayProvider
+
+    return frozenset({GatewayProvider})
+
+
+def provider_identity_supersedes_process_local(
+    *,
+    expected_profile: ExecutionProfileIdentity,
+    candidate_profile: ExecutionProfileIdentity,
+    registered_provider: runtime_records.RegisteredProvider,
+) -> bool:
+    """Whether a stored opaque provider adapter can be an earlier build's identity
+    for the provider now registered.
+
+    The stored fingerprint commits to a private per-process key, so it can never
+    be re-derived. This proves the shape only: the stored adapter was opaque and
+    the live provider is one of the listed built-ins with Cayu-versioned identity
+    and no application declaration. The caller still requires every other
+    component, the provider target included, to be unchanged.
+    """
+
+    if (
+        registered_provider.execution_profile_identity is not None
+        or expected_profile.model_failover is not None
+        or candidate_profile.model_failover is not None
+    ):
+        return False
+    source = runtime_replay_profile_source(registered_provider.provider)
+    if type(source) not in _providers_with_superseded_process_local_identity():
+        return False
+    if _cayu_provider_material(source) is None:
+        return False
+    component_class = ExecutionProfileComponentClass.PROVIDER_ADAPTER
+    try:
+        expected = expected_profile.component(component_class)
+        candidate = candidate_profile.component(component_class)
+    except KeyError:
+        return False
+    return (
+        expected.strength is ExecutionProfileIdentityStrength.PROCESS_LOCAL
+        and candidate.strength is ExecutionProfileIdentityStrength.STRUCTURAL
+    )
 
 
 def require_historical_artifact_environment(

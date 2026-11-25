@@ -2462,7 +2462,14 @@ def _is_chat_context_overflow(
 
 def _execution_profile_material(provider: ChatCompletionsProvider) -> dict[str, Any] | None:
     """Bounded configuration material for runtime exact-type identity selection."""
-    if type(provider.transport) is not HttpxChatCompletionsTransport or provider.extra_headers:
+    if type(provider.transport) is not HttpxChatCompletionsTransport:
+        return None
+    return _configuration_material(provider)
+
+
+def _configuration_material(provider: ChatCompletionsProvider) -> dict[str, Any] | None:
+    """Secret-free adapter configuration; the caller vouches for the transport."""
+    if provider.extra_headers:
         return None
     return {
         "base_url": provider.base_url,

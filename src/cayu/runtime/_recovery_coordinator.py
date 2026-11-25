@@ -1243,6 +1243,7 @@ class RecoveryCoordinator:
                 ),
                 session_store=self._session_store,
                 event_writer=self._event_writer,
+                registered_provider=registered_provider,
             )
             execution_profile_snapshot = (
                 adoption.target

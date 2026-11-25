@@ -408,6 +408,17 @@ def _difference_interpretation(difference: ExecutionProfileDifference) -> str:
     opaque = ExecutionProfileIdentityStrength.PROCESS_LOCAL
     if ExecutionProfileIdentityStrength.UNAVAILABLE in (stored, current):
         return "Its identity could not be resolved, so it cannot be compared."
+    if (
+        difference.component_class is ExecutionProfileComponentClass.PROVIDER_ADAPTER
+        and stored is opaque
+        and current is opaque
+    ):
+        return (
+            "The registered model provider has no portable identity (a provider subclass, "
+            "a custom transport or headers, or a custom ModelProvider without "
+            "`execution_profile_identity`), so it gets a new identity in every process "
+            "and CayuApp instance and differs even when your code did not change."
+        )
     if stored is opaque and current is opaque:
         return (
             "An undeclared component gets a new identity in every process and CayuApp "

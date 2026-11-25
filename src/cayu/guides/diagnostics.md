@@ -733,6 +733,9 @@ model=...))`, which Cayu adopts at a clean resume boundary.
 Cayu itself. `runtime` means the Cayu version or build changed. When it is the
 only change and no `ExecutionProfilePolicy` is configured, resume adopts it
 automatically at a clean boundary.
+The same holds when the only other change is `provider_adapter` going from
+opaque to structural for a built-in provider that an earlier Cayu build could
+identify only per process, such as `GatewayProvider`.
 
 Other components. Custom environments, runners, environment factories and
 context policies declare `execution_profile_identity` the same way. Structural

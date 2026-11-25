@@ -32,6 +32,7 @@ _DEFAULT_PROFILE_POLICY_ID = "cayu:execution-profile-default-reject:v1"
 _MODEL_TARGET_PROFILE_POLICY_ID = "cayu:model-target-adoption:v1"
 _TOOL_CAPABILITY_CEILING_PROFILE_POLICY_ID = "cayu:tool-capability-ceiling-narrowing:v1"
 _RUNTIME_UPGRADE_PROFILE_POLICY_ID = "cayu:runtime-upgrade-adoption:v1"
+_PROVIDER_IDENTITY_UPGRADE_PROFILE_POLICY_ID = "cayu:provider-identity-upgrade-adoption:v1"
 _MODEL_TARGET_AND_TOOL_CAPABILITY_CEILING_PROFILE_POLICY_ID = (
     "cayu:model-target-and-tool-capability-ceiling-adoption:v1"
 )
@@ -50,6 +51,12 @@ _FORK_CONTROLLER_OVERLAY_COMPONENTS = frozenset(
         ExecutionProfileComponentClass.INVOCATION_BUDGET_POLICY,
         ExecutionProfileComponentClass.STRUCTURED_OUTPUT,
         ExecutionProfileComponentClass.FINALIZATION,
+    }
+)
+_PROVIDER_IDENTITY_UPGRADE_COMPONENTS = frozenset(
+    {
+        ExecutionProfileComponentClass.RUNTIME,
+        ExecutionProfileComponentClass.PROVIDER_ADAPTER,
     }
 )
 _MODEL_TARGET_BUILT_IN_COMPONENTS = frozenset(
@@ -84,6 +91,13 @@ def _model_target_and_tool_capability_ceiling_profile_actor() -> ResolutionActor
 def _runtime_upgrade_profile_actor() -> ResolutionActor:
     return ResolutionActor(
         subject="cayu:runtime-upgrade-adoption",
+        source=ResolutionActorSource.SYSTEM,
+    )
+
+
+def _provider_identity_upgrade_profile_actor() -> ResolutionActor:
+    return ResolutionActor(
+        subject="cayu:provider-identity-upgrade-adoption",
         source=ResolutionActorSource.SYSTEM,
     )
 
@@ -134,6 +148,7 @@ class ExecutionProfileClassifier:
         force_authority_review: bool = False,
         tool_capability_ceiling_narrowed: bool = False,
         fork_controller_overlay: bool = False,
+        provider_identity_supersedes_process_local: bool = False,
         decision_clock: Callable[[], datetime] | None = None,
     ) -> ExecutionProfileDecision:
         event_session = session if decision_session is None else decision_session
@@ -196,6 +211,17 @@ class ExecutionProfileClassifier:
             and not target_changed
             and changed_component_set == frozenset({ExecutionProfileComponentClass.RUNTIME})
         )
+        # Cayu changed, and the provider adapter changed only because this build
+        # gives the registered built-in provider the portable identity an earlier
+        # build could not (the caller proves the opaque-to-Cayu-versioned shape).
+        # Everything the application controls, provider target included, is equal.
+        built_in_provider_identity_upgrade = (
+            provider_identity_supersedes_process_local
+            and self._execution_profile_policy is None
+            and not force_authority_review
+            and not target_changed
+            and changed_component_set == _PROVIDER_IDENTITY_UPGRADE_COMPONENTS
+        )
         # The host authorized these tools by enrolling the controller, and the
         # authenticated controller requested them by name on this fork.
         built_in_fork_controller_overlay = (
@@ -230,6 +256,14 @@ class ExecutionProfileClassifier:
                 "otherwise unchanged."
             )
             policy_identity = _RUNTIME_UPGRADE_PROFILE_POLICY_ID
+        elif built_in_provider_identity_upgrade:
+            fallback_actor = _provider_identity_upgrade_profile_actor()
+            fallback_reason = (
+                "The Cayu runtime changed and now gives the registered built-in provider "
+                "a portable identity in place of an opaque one; the application's "
+                "execution profile is otherwise unchanged."
+            )
+            policy_identity = _PROVIDER_IDENTITY_UPGRADE_PROFILE_POLICY_ID
         else:
             fallback_actor = None
             fallback_reason = "The execution profile changed without authorized adoption."
@@ -241,6 +275,7 @@ class ExecutionProfileClassifier:
             or built_in_ceiling_narrowing
             or built_in_model_target_and_ceiling_adoption
             or built_in_runtime_upgrade
+            or built_in_provider_identity_upgrade
         )
         authority_decision = (
             ExecutionProfileAuthorityDecision.AUTHORIZED
@@ -390,6 +425,7 @@ class ExecutionProfileClassifier:
                 or built_in_ceiling_narrowing
                 or built_in_model_target_and_ceiling_adoption
                 or built_in_runtime_upgrade
+                or built_in_provider_identity_upgrade
                 or automatic_egress_narrowing
             )
             authority_is_sufficient = (

@@ -217,6 +217,7 @@ def test_opaque_both_sides_is_reported_as_identity_not_code_change() -> None:
     assert difference.candidate_strength is ExecutionProfileIdentityStrength.PROCESS_LOCAL
     assert "differs even when your code did not change" in str(error)
     assert "only lasts until the next process" in str(error)
+    assert "The registered model provider has no portable identity" in str(error)
 
 
 def test_continuation_boundary_withholds_adoption_advice() -> None:
