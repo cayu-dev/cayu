@@ -14,11 +14,12 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from cayu._validation import copy_json_value
 from cayu.budgets.usage import AggregateUsageMetrics, build_aggregate_usage_metrics
 from cayu.events import Event, EventType, copy_event
+from cayu.failure_evidence import FailureClassification
 from cayu.runtime._exception_detail import (
     MAX_EXCEPTION_SUMMARY_UTF8_BYTES,
     ExceptionDetail,
@@ -129,6 +130,33 @@ class RunInterruption(BaseModel):
     limit: str | None = None
 
 
+class RunFailure(BaseModel):
+    """What a ``session.failed`` event and the failed model attempt before it say.
+
+    Every field is optional and holds only what the events recorded:
+
+    - ``error_type`` is the failure's exception type name (``ModelProviderError``).
+    - ``exception_types`` and ``classification`` come from the event's
+      ``failure_evidence``: the exception type names it recorded and whether
+      the failure was a deadline, timeout, interruption or plain failure.
+    - ``provider_name``, ``status_code``, ``provider_error_code``, ``retryable``
+      and ``retry_disposition`` come from the ``model.error`` that ended the
+      session's last model attempt. They are ``None`` when that attempt did
+      not fail, as when a tool or setup step failed the run.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    error_type: str | None = Field(default=None, max_length=256)
+    exception_types: tuple[str, ...] = Field(default=(), max_length=16)
+    classification: FailureClassification | None = None
+    provider_name: str | None = Field(default=None, max_length=256)
+    status_code: int | None = Field(default=None, ge=100, le=599)
+    provider_error_code: str | None = Field(default=None, max_length=256)
+    retryable: bool | None = None
+    retry_disposition: str | None = Field(default=None, max_length=256)
+
+
 @dataclass(frozen=True)
 class RunOutcome:
     """The terminal result of an agent run.
@@ -146,6 +174,10 @@ class RunOutcome:
     - ``error_detail`` is the structured, redacted form of that raised exception
       (type, message, causes and group leaves), or ``None`` when the failure came
       from a ``session.failed`` event or the run did not fail.
+    - ``failure`` is a :class:`RunFailure` when the run ended in
+      ``session.failed``: the failure's type and, when the last model attempt
+      failed, the provider's name, status code, error code and retry facts.
+      It is ``None`` when the run raised (see ``error_detail``) or did not fail.
     - ``events`` is the full event stream, if you need more than the summary.
     - ``structured_output`` is the last successfully validated structured value,
       including valid JSON ``null``, or ``None`` when the run had no validated output.
@@ -173,8 +205,11 @@ class RunOutcome:
     tool_calls: tuple[ToolCallSummary, ...] = ()
     interruption: RunInterruption | None = None
     failure_code: str | None = None
+    failure: RunFailure | None = None
 
     def __post_init__(self) -> None:
+        if self.failure is not None:
+            object.__setattr__(self, "failure", RunFailure.model_validate(self.failure))
         object.__setattr__(self, "events", tuple(copy_event(event) for event in self.events))
         object.__setattr__(
             self,
@@ -305,7 +340,8 @@ async def run_to_completion(
     hand-inspecting events. To continue a conversation, pass
     ``ResumeRequest(session_id=outcome.session_id, messages=[...])``; a new
     ``RunRequest`` always starts an empty session. A model/tool failure surfaces as
-    ``status == SessionStatus.FAILED`` with ``error`` set. Setup-time exceptions
+    ``status == SessionStatus.FAILED`` with ``error`` set and ``failure`` holding
+    its type and, for a model provider error, the provider facts. Setup-time exceptions
     before a terminal session event are also converted into a failed outcome,
     with ``error_detail`` describing the exception, its causes and, for an
     exception group, its leaf errors. Both are redacted with the app's secret
@@ -414,6 +450,10 @@ class _OutcomeCollector:
     def finish(self) -> RunOutcome:
         projection = self.projection.result()
         interruption = projection.pop("interruption")
+        failure = projection.pop("failure")
+        if self.error_detail is not None:
+            # The run raised: error_detail describes the failure, not an event.
+            failure = None
         return RunOutcome(
             session_id=self.session_id,
             status=self.status,
@@ -425,5 +465,6 @@ class _OutcomeCollector:
             error_detail=self.error_detail,
             failure_code=self.failure_code,
             interruption=None if interruption is None else RunInterruption(**interruption),
+            failure=None if failure is None else RunFailure(**failure),
             **projection,
         )

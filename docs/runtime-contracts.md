@@ -9558,6 +9558,25 @@ from an exception group appends the same leaf and cause text to its `error`.
 `exception_detail(error, redactor=...)` builds an `ExceptionDetail` for any
 exception, so applications can apply the same summary in their own handlers.
 
+When the run ends in `session.failed`, as a model provider error does,
+`RunOutcome.failure` is a `cayu.sessions.RunFailure` projected from the events,
+so an application can branch on the failure without walking `outcome.events`:
+
+| Field | Read from |
+| --- | --- |
+| `error_type` | `session.failed` `error_type`, for example `ModelProviderError` |
+| `exception_types`, `classification` | `session.failed` `failure_evidence` |
+| `provider_name`, `status_code`, `provider_error_code`, `retryable`, `retry_disposition` | the `model.error` that ended the session's last model attempt |
+
+Every field is optional and holds only what the events recorded. The provider
+fields are `None` when the last model attempt did not fail, for example when a
+tool failed the run after the model answered. A value missing from the event,
+of the wrong type or longer than 256 characters is `None` here; the raw events
+keep it. `failure` is `None` when the run raised (`error_detail` describes that
+exception) and when the run did not fail; a later `session.started` or
+`session.resumed` clears it, so a resume that completes has none.
+`outcome.summary()` includes it under `failure`.
+
 `RunOutcome.failure_code` is a stable code for a failure the runtime classifies,
 read from the `failure_code` field of `session.failed` (or from the exception
 when the run raised), and `None` otherwise. `ToolCallSummary.failure_code` does

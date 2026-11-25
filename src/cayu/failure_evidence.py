@@ -17,6 +17,9 @@ from cayu.deadlines import ExecutionDeadline, ExecutionDeadlineExceeded
 FAILURE_EVIDENCE_MESSAGE_MAX_CHARS = 2048
 
 
+FailureClassification = Literal["deadline", "timeout", "interruption", "failure", "unknown"]
+
+
 class _FailureEvidenceFields(BaseModel):
     """Portable evidence, never a certificate that external effects have stopped.
 
@@ -33,7 +36,7 @@ class _FailureEvidenceFields(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
-    classification: Literal["deadline", "timeout", "interruption", "failure", "unknown"] = "unknown"
+    classification: FailureClassification = "unknown"
     deadline: ExecutionDeadline | None = None
     deadline_phase: Literal["admission", "in_flight"] | None = None
     exception_types: tuple[

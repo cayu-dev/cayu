@@ -730,6 +730,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "TurnRequest": ("cayu.sessions.turns", "TurnRequest"),
     "send_turn": ("cayu.sessions.turns", "send_turn"),
     "RunInterruption": ("cayu.sessions.outcomes", "RunInterruption"),
+    "RunFailure": ("cayu.sessions.outcomes", "RunFailure"),
     "RunFailureCode": ("cayu.sessions.outcomes", "RunFailureCode"),
 }
 
@@ -1067,5 +1068,6 @@ PUBLIC_NAMES = [
     "TurnRequest",
     "send_turn",
     "RunInterruption",
+    "RunFailure",
     "RunFailureCode",
 ]

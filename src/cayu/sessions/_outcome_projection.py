@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, get_args
 
 from cayu.budgets.usage import (
     add_aggregate_usage,
@@ -10,6 +10,7 @@ from cayu.budgets.usage import (
     usage_metrics_from_event_payload,
 )
 from cayu.events import Event, EventType
+from cayu.failure_evidence import FailureClassification
 from cayu.runtime._event_projection import PRIVATE_EVENT_AUTHORITY
 from cayu.sessions._terminal_evidence import (
     _INTERRUPTION_TYPE_LIMIT_REACHED,
@@ -35,6 +36,9 @@ class InvocationProjection:
         self.model: str | None = None
         self.interaction_id: str | None = None
         self.interruption: dict[str, Any] | None = None
+        self.failure: dict[str, Any] | None = None
+        # Per session, the model.error that ended its latest model attempt.
+        self.model_errors: dict[str, dict[str, Any]] = {}
         self.seen: set[str] = set()
         self.calls: dict[tuple[str, str | None, str], dict[str, Any]] = {}
 
@@ -56,10 +60,15 @@ class InvocationProjection:
         ):
             self.interaction_id = event.interaction_id
         if event.type in {EventType.SESSION_STARTED, EventType.SESSION_RESUMED}:
-            self.interruption = None
+            self.interruption = self.failure = None
+            self.model_errors.pop(event.session_id, None)
         if event.type == EventType.MODEL_STARTED:
+            self.model_errors.pop(event.session_id, None)
             self.provider_name = self.requested_model = self.model = None
+        elif event.type == EventType.MODEL_ERROR:
+            self.model_errors[event.session_id] = payload
         elif event.type == EventType.MODEL_COMPLETED:
+            self.model_errors.pop(event.session_id, None)
             self.provider_name = _text(payload.get("provider_name"))
             self.requested_model = _text(payload.get("requested_model"))
             self.model = _text(payload.get("model"))
@@ -81,6 +90,11 @@ class InvocationProjection:
                 self.interaction_id = event.interaction_id
             self.interruption = (
                 _interruption(payload) if event.type == EventType.SESSION_INTERRUPTED else None
+            )
+            self.failure = (
+                _failure(payload, self.model_errors.get(event.session_id))
+                if event.type == EventType.SESSION_FAILED
+                else None
             )
         if (
             event.type not in _TOOL_CALL_TERMINAL_DISPOSITIONS
@@ -169,7 +183,40 @@ class InvocationProjection:
             "tool_calls": tuple(_summary(call) for call in self.calls.values()),
             "interaction_id": self.interaction_id,
             "interruption": self.interruption,
+            "failure": self.failure,
         }
+
+
+_FAILURE_TEXT_MAX_CHARS = 256
+_FAILURE_CLASSIFICATIONS = frozenset(get_args(FailureClassification))
+
+
+def _bounded(value: object) -> str | None:
+    # Out-of-bound evidence is unavailable here; the raw events keep it.
+    return value if type(value) is str and 0 < len(value) <= _FAILURE_TEXT_MAX_CHARS else None
+
+
+def _failure(payload: dict[str, Any], model_error: dict[str, Any] | None) -> dict[str, Any]:
+    evidence = payload.get("failure_evidence")
+    evidence = evidence if type(evidence) is dict else {}
+    types = evidence.get("exception_types")
+    types = types if isinstance(types, list | tuple) else ()
+    classification = _bounded(evidence.get("classification"))
+    error = model_error or {}
+    status = error.get("status_code")
+    retryable = error.get("retryable")
+    if type(retryable) is not bool:
+        retryable = error.get("provider_retryable")
+    return {
+        "error_type": _bounded(payload.get("error_type")),
+        "exception_types": tuple(name for name in types[:16] if _bounded(name) is not None),
+        "classification": classification if classification in _FAILURE_CLASSIFICATIONS else None,
+        "provider_name": _bounded(error.get("provider_name")) or _bounded(error.get("provider")),
+        "status_code": status if type(status) is int and 100 <= status <= 599 else None,
+        "provider_error_code": _bounded(error.get("provider_error_code")),
+        "retryable": retryable if type(retryable) is bool else None,
+        "retry_disposition": _bounded(error.get("retry_disposition")),
+    }
 
 
 _TOOL_OUTPUT_SIZE_CODES = frozenset({"json_value_too_large", "too_many_json_nodes"})

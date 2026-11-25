@@ -8,13 +8,31 @@ from collections.abc import AsyncIterator
 
 import pytest
 
-from cayu import Event, Message, RunRequest, SessionStatus, run_to_completion
+from cayu import (
+    AgentSpec,
+    CayuApp,
+    Event,
+    Message,
+    ResumeRequest,
+    RunRequest,
+    SessionStatus,
+    run_to_completion,
+)
+from cayu.evals.testing import ScriptedModelProvider
+from cayu.providers import ModelProviderError, ModelStreamEvent
 from cayu.runtime._environment_lifecycle import exception_failure_payload
 from cayu.runtime._exception_detail import (
     MAX_EXCEPTION_DETAIL_LEAVES,
     MAX_EXCEPTION_DETAIL_NODES,
 )
-from cayu.sessions import ExceptionCause, ExceptionDetail, ExceptionLeaf, exception_detail
+from cayu.sessions import (
+    ExceptionCause,
+    ExceptionDetail,
+    ExceptionLeaf,
+    RunFailure,
+    RunOutcome,
+    exception_detail,
+)
 from cayu.vaults import SecretRedactor
 
 
@@ -100,6 +118,7 @@ def test_run_to_completion_keeps_plain_exception_text_and_adds_cause_chain() -> 
 
     assert plain.error == "RuntimeError: setup failed"
     assert plain.error_detail == ExceptionDetail(error_type="RuntimeError", message="setup failed")
+    assert plain.failure is None
     assert chained.error == "RuntimeError: setup failed; caused by KeyError: 'missing'"
 
 
@@ -112,6 +131,7 @@ def test_session_failed_event_outcome_has_no_exception_detail() -> None:
 
     assert outcome.error == "boom"
     assert outcome.error_detail is None
+    assert outcome.failure == RunFailure()
 
 
 def test_exception_detail_redacts_registered_secrets_in_leaves_and_causes() -> None:
@@ -240,3 +260,79 @@ def test_session_failure_payload_for_a_group_lists_leaf_errors() -> None:
         "file (3 times; caused by OSError: [Errno 24] Too many open files)"
     )
     assert exception_failure_payload(ValueError("plain"))["error"] == "plain"
+
+
+def test_provider_failure_reaches_the_outcome_and_a_successful_resume_clears_it() -> None:
+    fail = [True]
+
+    def respond(request):
+        if fail[0]:
+            raise ModelProviderError(
+                "conflict",
+                provider="scripted",
+                status_code=409,
+                error_code="route_conflict",
+                retryable=False,
+            )
+        return [ModelStreamEvent.text_delta("done"), ModelStreamEvent.completed({})]
+
+    app = CayuApp()
+    app.register_provider(ScriptedModelProvider(response_factory=respond), default=True)
+    app.register_agent(AgentSpec(name="assistant", model="scripted"))
+
+    failed = asyncio.run(run_to_completion(app, _request()))
+
+    assert failed.status is SessionStatus.FAILED
+    assert failed.error_detail is None
+    assert failed.failure is not None
+    assert failed.failure.error_type == "ModelProviderError"
+    assert "ModelProviderError" in failed.failure.exception_types
+    assert failed.failure.classification == "failure"
+    assert failed.failure.provider_name == "scripted"
+    assert failed.failure.status_code == 409
+    assert failed.failure.provider_error_code == "route_conflict"
+    assert failed.failure.retryable is False
+    assert failed.failure.retry_disposition == "explicit_nonretryable"
+    assert failed.summary()["failure"]["status_code"] == 409
+    assert RunOutcome.from_events(failed.events).failure == failed.failure
+
+    fail[0] = False
+    resumed = asyncio.run(
+        run_to_completion(
+            app,
+            ResumeRequest(session_id="s1", messages=[Message.text("user", "again")]),
+        )
+    )
+
+    assert resumed.status is SessionStatus.COMPLETED
+    assert resumed.final_text == "done"
+    assert resumed.failure is None
+    assert RunOutcome.from_events((*failed.events, *resumed.events)).failure is None
+
+
+def test_a_failure_after_a_completed_model_attempt_has_no_provider_facts() -> None:
+    events = (
+        Event(type="model.error", session_id="s1", payload={"status_code": 503}),
+        Event(type="model.started", session_id="s1", payload={}),
+        Event(type="model.completed", session_id="s1", payload={}),
+        Event(
+            type="session.failed",
+            session_id="s1",
+            payload={"error": "tool broke", "error_type": "ToolError"},
+        ),
+    )
+
+    assert RunOutcome.from_events(events).failure == RunFailure(error_type="ToolError")
+
+
+@pytest.mark.parametrize("classification", [[], {}, 7, "not-a-classification"])
+def test_a_malformed_failure_classification_is_unavailable(classification: object) -> None:
+    events = (
+        Event(
+            type="session.failed",
+            session_id="s1",
+            payload={"error": "boom", "failure_evidence": {"classification": classification}},
+        ),
+    )
+
+    assert RunOutcome.from_events(events).failure == RunFailure()
