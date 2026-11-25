@@ -67,6 +67,61 @@ def test_models_list_prints_a_table_or_the_json_envelope(
     assert [request.method for request in fake.requests].count("GET") == 4
 
 
+def _listed_table(cloud, capsys: pytest.CaptureFixture[str], listing: dict) -> list[str]:
+    cloud(
+        {
+            ("GET", f"{_APPS}?lifecycle=all"): httpx.Response(200, json=_AGENTS),
+            ("GET", _MODELS): httpx.Response(200, json=listing),
+        }
+    )
+    assert main(["cloud", "models", "list", "--application", "support-desk"]) == 0
+    return capsys.readouterr().out.splitlines()
+
+
+def test_models_list_says_an_own_provider_agent_is_not_gated(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    listing = {
+        **_LISTING,
+        "model_provider": "own",
+        "approved_models": None,
+        "items": [{**item, "approved": None} for item in _LISTING["items"]],
+    }
+
+    table = _listed_table(cloud, capsys, listing)
+    assert table[1].split() == [
+        "primary",
+        "bedrock/claude-opus-4-1",
+        "bound",
+        "not",
+        "gated",
+        "yes",
+    ]
+    assert table[2].split() == ["fast", "-", "unbound", "not", "gated", "no"]
+    assert table[-1] == (
+        "Approved models: not checked (the Agent calls its own model provider, not the Gateway)"
+    )
+
+    assert main(["cloud", "models", "list", "--application", "support-desk", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["result"] == listing
+
+
+@pytest.mark.parametrize(
+    "provider", ["gateway", None, "someday"], ids=["gateway", "absent", "other"]
+)
+def test_models_list_keeps_unknown_approvals_unless_the_agent_uses_its_own_provider(
+    cloud, capsys: pytest.CaptureFixture[str], provider: str | None
+) -> None:
+    listing = {**_LISTING, "approved_models": None}
+    if provider is not None:
+        listing["model_provider"] = provider
+
+    table = _listed_table(cloud, capsys, listing)
+    assert table[1].split() == ["primary", "bedrock/claude-opus-4-1", "bound", "yes", "yes"]
+    assert table[2].split() == ["fast", "-", "unbound", "unknown", "no"]
+    assert table[-1] == "Approved models: unknown"
+
+
 def test_bind_and_unbind_a_model_slot(cloud, capsys: pytest.CaptureFixture[str]) -> None:
     slot = f"{_MODELS}/primary"
     fake = cloud(

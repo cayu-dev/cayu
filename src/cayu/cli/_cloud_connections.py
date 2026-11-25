@@ -418,7 +418,9 @@ def add_models_parser(commands: argparse._SubParsersAction[argparse.ArgumentPars
         description=(
             "List the Agent's model slots: each one's model, whether it is bound or uses its "
             "default, whether the model is approved and whether the running Release declares "
-            "the slot; then the approved models it can be bound to."
+            "the slot; then the approved models it can be bound to. An Agent that calls its "
+            "own model provider rather than the Gateway isn't gated: its slots show "
+            "`not gated`."
         ),
     )
     listed.add_argument("--application", required=True, help=APPLICATION_HELP)
@@ -529,6 +531,9 @@ def render_models(outcome: Mapping[str, Any]) -> str:
     """An Agent's model slots as a table, then the models they can be bound to."""
 
     result = outcome["result"]
+    # An Agent that calls its own model provider isn't gated by the Gateway, so Cloud answers no
+    # approvals for it. Older Clouds don't say which provider an Agent uses.
+    own_provider = result.get("model_provider") == "own"
     lines = _table(
         ("SLOT", "MODEL", "SOURCE", "APPROVED", "DECLARED"),
         [
@@ -536,7 +541,7 @@ def render_models(outcome: Mapping[str, Any]) -> str:
                 str(item.get("slot")),
                 item.get("model") or "-",
                 str(item.get("source")),
-                _yes_no(item.get("approved")),
+                "not gated" if own_provider else _yes_no(item.get("approved")),
                 _yes_no(item.get("declared")),
             )
             for item in result.get("items") or []
@@ -544,9 +549,14 @@ def render_models(outcome: Mapping[str, Any]) -> str:
     )
     approved = result.get("approved_models")
     lines.append("")
-    lines.append(
-        "Approved models: " + ("unknown" if approved is None else ", ".join(approved) or "none")
-    )
+    if own_provider:
+        lines.append(
+            "Approved models: not checked (the Agent calls its own model provider, not the Gateway)"
+        )
+    else:
+        lines.append(
+            "Approved models: " + ("unknown" if approved is None else ", ".join(approved) or "none")
+        )
     return "\n".join(lines)
 
 

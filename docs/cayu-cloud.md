@@ -3328,7 +3328,10 @@ cayu cloud connections unbind primary --model --application support-desk
 
 `models list` prints each slot's model, whether it is `bound`, uses its `default` or is
 `unbound`, whether the model is approved and whether the running Release declares the slot, then
-the approved models; `--json` prints the JSON envelope. Developers bind the slots of Agents they
+the approved models; `--json` prints the JSON envelope. An Agent that calls its own model
+provider rather than the Gateway isn't gated by approvals: its slots show `not gated` and the
+approved models `not checked` (this needs a Cayu Cloud that reports the Agent's model provider;
+an older one shows `unknown`). Developers bind the slots of Agents they
 can change; Cloud refuses a model that isn't approved (`model_not_approved`). The Agent reads its
 bindings in the background and resolves its slot when a session starts, so a binding changes new
 sessions only; resumed sessions keep their model. A slot nobody bound uses its declared default.
