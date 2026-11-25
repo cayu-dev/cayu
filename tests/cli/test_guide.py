@@ -669,6 +669,58 @@ def test_every_cayu_map_row_routes_to_a_package_shipped_local_guide(capsys) -> N
     assert routes["Run untrusted code / choose a sandbox"] == "`cayu guide untrusted-code`"
 
 
+def test_durable_work_section_routes_to_parts_that_exist(capsys) -> None:
+    assert main(["guide", "authoring#durable-work"]) == 0
+    section = capsys.readouterr().out
+    assert section.startswith("### Durable work")
+
+    references = re.findall(r"`cayu guide ([a-z0-9#-]+)`", section)
+    assert "lost-worker" in references
+    assert "tool-effects#act-once-recovery" in references
+    for reference in references:
+        assert main(["guide", reference]) == 0, reference
+        capsys.readouterr()
+
+    guides = Path(__file__).parents[2] / "src/cayu/guides"
+    for target, anchor in re.findall(r"\]\((\.\./[^)#]+)(?:#([a-z0-9-]+))?\)", section):
+        document = (guides / target).resolve()
+        assert document.is_file(), target
+        if anchor:
+            headings = re.findall(r"^#+ (.+)$", document.read_text(), re.MULTILINE)
+            slugs = {re.sub(r"[^a-z0-9]+", "-", heading.lower()).strip("-") for heading in headings}
+            assert anchor in slugs, (target, anchor)
+
+    from decimal import Decimal
+
+    from cayu import CayuApp, RunRequest
+    from cayu.approvals import PreauthorizedToolCallPolicy
+    from cayu.budgets import BudgetLimit, ModelPrice, RunLimits, default_price_book
+    from cayu.sessions import run_once
+    from cayu.tasks import create_task_once, current_task_cancellation, task_steps
+    from cayu.tools import ToolCapabilityCeiling
+
+    assert {"execution_deadline", "parent_session_id", "tool_capability_ceiling"} <= set(
+        RunRequest.model_fields
+    )
+    assert "max_elapsed_seconds" in RunLimits.model_fields
+    assert BudgetLimit(
+        scope="causal", key="job-1", max_estimated_cost=Decimal("1"), pricing=default_price_book()
+    )
+    assert all(
+        callable(part)
+        for part in (
+            CayuApp.declare_settings,
+            PreauthorizedToolCallPolicy,
+            ModelPrice.fixed,
+            run_once,
+            create_task_once,
+            current_task_cancellation,
+            task_steps,
+            ToolCapabilityCeiling,
+        )
+    )
+
+
 def test_entry_point_docstrings_name_a_guide_that_exists(capsys) -> None:
     import inspect
 

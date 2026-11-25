@@ -62,7 +62,7 @@ only when the requested behavior requires it.
 | Conversation history that survives restarts | `SessionStore`, transcripts, checkpoints, resume | `cayu guide references#sessions` |
 | Context approaching a model limit | token counting, context policies, compaction, overflow recovery | `cayu guide references#context` |
 | Reviewed or retrievable knowledge | knowledge stores, review state, recall tools | `cayu guide references#knowledge` |
-| Durable background work | `TaskStore`, dispatcher, worker, event watcher | `cayu guide references#background-work` |
+| Durable background work | `TaskStore`, dispatcher, worker, event watcher | `cayu guide references#background-work`, `cayu guide authoring#durable-work` |
 | A task done only when an independent check accepts it | `WorkContract`, `VerifiedTaskWorker`, completion verifier, result resolver | `cayu guide verified-work` |
 | Deterministic orchestration | workflow helpers and runtime hooks | `cayu guide references#workflows-hooks` |
 | Delegated model work | subagent tools and child-session policy | `cayu guide references#subagents` |
@@ -750,6 +750,46 @@ original outcome, for example by reusing the operation key it saved before the
 first attempt. An uncertain `EXTERNAL` effect emits
 `tool.effect.outcome_unknown` and interrupts for reconciliation. Use the service's receipt or idempotency key to
 establish the outcome; never infer that the write failed because its process died.
+
+### Durable work
+
+A background job that must survive restarts, retries and cancellation needs no
+hand-built resume checks, outbox, attempt counters or flags. Use the part:
+
+- Worker lost mid-job: `TaskCreate(restartable=True)`, `run_task_worker(...,
+  reconcile_abandoned_after_s=..., restart_abandoned=True)`, `run_once` with one
+  session id per piece of work, and `task_steps` for other steps
+  (`cayu guide lost-worker`).
+- Admit an event once with a retry budget: `create_task_once(task_store,
+  TaskCreate(..., retry_key=KEY), attempts=N)`, not a lookup before
+  `create_task` (`cayu guide lost-worker#restart-the-task-after-the-worker-is-lost`).
+- Operator cancel: `current_task_cancellation()`, not an application flag
+  polled between units (`cayu guide long-running#time-limit-for-worker-runs`).
+- A time limit for a run: `RunRequest(execution_deadline=ExecutionDeadline.after(s))`
+  or `RunLimits(max_elapsed_seconds=...)`, not `asyncio.timeout` around `app.run`
+  (`cayu guide long-running#time-limit-for-worker-runs`).
+- Wait for an outside reply: `ask_user` and `app.resolve_user_input`, or
+  `app.host_external_waits`, so the same session continues after a restart
+  (`cayu guide long-running#waiting-for-an-outside-reply`).
+- Send or pay once: `ToolEffect`, `ToolContext.idempotency_key` and
+  `app.reconcile_tool_effect`, not an outbox table
+  (`cayu guide tool-effects#act-once-recovery`).
+- An effect a person allowed up front: a `PreauthorizedToolCallPolicy` or tool
+  authorization grant that allows that call, not a worker resolving its own
+  approval with a `ResolutionActor`
+  ([tool authorization grants](../../../docs/tool-authorization-grants.md#preauthorizing-one-exact-call)).
+- One spend cap for a job and its helpers: `BudgetLimit(scope="causal",
+  key=causal_budget_id)`, priced with
+  `default_price_book().with_prices(ModelPrice.fixed(...))`, not per-session caps
+  or `allow_unpriced=True` (`cayu guide references#cost-control`).
+- Tools a mode must never offer: `RunRequest(tool_capability_ceiling=ToolCapabilityCeiling(...))`,
+  not a policy that denies them after the model calls them
+  ([tool exposure](../../../docs/runtime-contracts.md#tool-exposure-selection-contracts)).
+- Helper agents: child sessions with `parent_session_id` (or `ctx.agents.run`
+  from a tool), with stable ids under `run_once`, not random ids and an answer
+  cache ([running another agent](../../../docs/runtime-contracts.md#running-another-agent-from-a-tool)).
+- Settings an operator changes without a redeploy: `app.declare_settings([...])`,
+  not `os.environ` ([managed settings](../../../docs/managed-settings.md)).
 
 ## 7. Prove behavior through public seams
 
