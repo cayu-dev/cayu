@@ -15,7 +15,7 @@ from cayu import AgentSpec, ToolContext
 from cayu.approvals import ResolutionActor, ResolutionActorSource
 from cayu.cli import main
 from cayu.cli._identity import CAYU_CAPABILITIES, CAYU_IDENTITY, CAYU_IS_NOT
-from cayu.cli.guide import _GUIDES
+from cayu.cli.guide import _GUIDES, _guide_section
 from cayu.tools import ToolPolicyDecision, ToolPolicyRequest
 
 
@@ -686,9 +686,7 @@ def test_durable_work_section_routes_to_parts_that_exist(capsys) -> None:
         document = (guides / target).resolve()
         assert document.is_file(), target
         if anchor:
-            headings = re.findall(r"^#+ (.+)$", document.read_text(), re.MULTILINE)
-            slugs = {re.sub(r"[^a-z0-9]+", "-", heading.lower()).strip("-") for heading in headings}
-            assert anchor in slugs, (target, anchor)
+            assert _guide_section(document.read_text(), anchor) is not None, (target, anchor)
 
     from decimal import Decimal
 
