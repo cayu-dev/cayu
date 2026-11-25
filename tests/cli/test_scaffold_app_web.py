@@ -219,6 +219,16 @@ def test_the_b2b_app_is_the_generic_app_with_the_organizations_layer() -> None:
         # Its smoke test signs a demonstration person in first.
         "e2e/smoke.spec.ts",
     } <= from_layer
+    # A conversation answered in Cayu's inbox shows without a reload: it's read again on
+    # coming back and watched while unsettled, but never while this page streams its reply.
+    page = (layer / "src/agent/conversations.tsx").read_text(encoding="utf-8")
+    assert "refetchOnWindowFocus: !live," in page
+    assert '"interrupted"' in page and "watchUnsettled(query)" in page
+    assert "refetchInterval: live ? false :" in page
+    assert page.index("setStreaming(conversation.id, true)") < page.index(
+        'stream("resources/resume"'
+    )
+    assert "} finally {\n      setStreaming(conversation.id, false);" in page
     # The b2b preset has no knowledge, so no Knowledge area.
     files = project_files(PROJECT, preset="b2b")
     assert set(web_app_files(PROJECT, layers=(ORGANIZATIONS,))) == {

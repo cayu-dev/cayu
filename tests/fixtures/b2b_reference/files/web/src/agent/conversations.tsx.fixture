@@ -19,7 +19,7 @@ import {
   ToggleGroupItem,
 } from "@kit/ui";
 import { formatDateTime, formatRelative } from "@kit/lib";
-import { queryContentProps, queryTableProps } from "@kit/data";
+import { queryContentProps, queryTableProps, watchInterval } from "@kit/data";
 import { BubbleChatIcon } from "@kit/icons";
 import type { AppArea } from "../app/area";
 import { useAreaApi } from "../app/services";
@@ -267,22 +267,54 @@ function NewConversationForm({ agent, membership }: { agent: string; membership:
   );
 }
 
-const conversationQuery = (api: B2bApi, id: string) =>
+// The conversations whose reply this page is streaming in, followed live until it ends.
+// Module-wide, so leaving the page and coming back while one streams still knows.
+const streaming = new Set<string>();
+const streamingListeners = new Set<() => void>();
+function setStreaming(id: string, on: boolean) {
+  if (on) streaming.add(id);
+  else streaming.delete(id);
+  streamingListeners.forEach((listener) => listener());
+}
+function subscribeStreaming(listener: () => void) {
+  streamingListeners.add(listener);
+  return () => {
+    streamingListeners.delete(listener);
+  };
+}
+function useStreaming(id: string) {
+  return React.useSyncExternalStore(subscribeStreaming, () => streaming.has(id));
+}
+
+type LoadedConversation = { conversation: Conversation; messages: Awaited<ReturnType<B2bApi["transcript"]>> };
+
+// Statuses that can change without this page: one running elsewhere, or waiting for a person
+// to answer or approve in Cayu's inbox, after which the agent carries on.
+const UNSETTLED = new Set(["pending", "running", "interrupting", "interrupted", "paused"]);
+const watchUnsettled = watchInterval<LoadedConversation>();
+
+const conversationQuery = (api: B2bApi, id: string, live = false) =>
   queryOptions({
     queryKey: ["b2b", "conversation", id],
-    queryFn: async ({ signal }) => {
+    queryFn: async ({ signal }): Promise<LoadedConversation> => {
       const found = await api.conversation(id, signal);
       return { conversation: found, messages: await api.transcript(id, signal) };
     },
-    // A reply that streams in is followed live; the transcript is read again when it ends.
+    // Read again on opening the page, coming back to the tab, and, while it isn't settled,
+    // as Cayu's watches read (`watchInterval`), so an answer given in the inbox shows here.
+    // Not on those while this page streams a reply in: the transcript is read when it ends,
+    // as reading it sooner would show the message being answered twice. A page opened
+    // again meanwhile reads it, since it shows no reply of its own beside it.
     staleTime: 0,
+    refetchOnWindowFocus: !live,
+    refetchInterval: live ? false : (query) => (UNSETTLED.has(query.state.data?.conversation.status ?? "") ? watchUnsettled(query) : false),
   });
 
 function ConversationPage() {
   const { id = "" } = useParams();
   const api = useAreaApi(b2bApi);
   const queryClient = useQueryClient();
-  const loaded = useQuery(conversationQuery(api, id));
+  const loaded = useQuery(conversationQuery(api, id, useStreaming(id)));
   const { me } = useMembership();
   const notFound = statusOf(loaded.error) === 404;
   return (
@@ -346,6 +378,8 @@ function ConversationView({
     if (following.current) scroller.current?.scrollTo({ top: scroller.current.scrollHeight });
   }, [messages, sent, reply, busy]);
 
+  const api = useAreaApi(b2bApi);
+  const queryClient = useQueryClient();
   // Only its owner continues a conversation; others may only read a shared one.
   const ownerName = conversation.labels.owner ?? "its owner";
   const owner = ownerName === subject;
@@ -357,12 +391,17 @@ function ConversationView({
     setSent(text);
     setText("");
     following.current = true;
+    setStreaming(conversation.id, true);
     try {
+      // A read already on its way could come back with the message in it.
+      await queryClient.cancelQueries({ queryKey: conversationQuery(api, conversation.id).queryKey });
       await stream("resources/resume", { session_id: conversation.id, messages: [{ role: "user", content: [{ type: "text", text }] }] }, setReply);
     } catch (caught) {
       // Refused before it started: the message isn't in the conversation, so keep it.
       if (!(caught instanceof ReplyFailed)) setText(text);
       setError(messageOf(caught));
+    } finally {
+      setStreaming(conversation.id, false);
     }
     await onReplied();
     setSent("");

@@ -121,7 +121,7 @@
     },
     "web/src/agent/conversations.tsx": {
       "reference_sha256": "fa380b682c42072b9b220b0d2b6790a02a49ced2c745f814dfa382abf97ba165",
-      "deviation": "Creating a conversation and replying invalidate the conversation lists; a failed /app/me shows an error with a retry instead of loading forever; NoOrganization moved to organization.tsx; conversationPath exported. No departments: Cayu's organizations have members and roles only, and grouping people inside an organization is the application's choice; the reference is to make the same change. Formatted with Vite+ (`vp fmt`); navigation promises are voided and lint suppressions are Oxlint's."
+      "deviation": "Creating a conversation and replying invalidate the conversation lists; a failed /app/me shows an error with a retry instead of loading forever; NoOrganization moved to organization.tsx; conversationPath exported. A conversation is read again when its tab comes back and watched while it waits for a person, but not while the page streams a reply, so the reply never shows twice. No departments: Cayu's organizations have members and roles only, and grouping people inside an organization is the application's choice; the reference is to make the same change. Formatted with Vite+ (`vp fmt`); navigation promises are voided and lint suppressions are Oxlint's."
     },
     "web/src/agent/index.tsx": {
       "reference_sha256": "4b92b6bad8409859dc707a116eaae51b7c6d71dedbdb36bf99b93a64326068fc",
