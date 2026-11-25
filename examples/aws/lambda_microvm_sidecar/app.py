@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import os
 import ssl
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar, cast
 
@@ -28,12 +29,14 @@ from .supervisor import (
     CommandNotFoundError,
     CommandRequestError,
     CommandSupervisor,
+    LocalProcesses,
     OwnerFence,
     OwnerLifecycleLeasedError,
     OwnerSupersededError,
     StaleOwnerEpochError,
 )
 from .token_auth import BearerToken, TokenFileError, check_private_key_file
+from .watchdog import SpawnedCommands, Watchdog, WatchdogLimits
 
 LAMBDA_MODE = "lambda"
 # Supervises a workspace in a Kubernetes sandbox pod, whose network policy
@@ -89,6 +92,11 @@ BOOT_ID = str(uuid.uuid4()) if KUBERNETES else None
 AGENT_UID = int(os.environ.get("CAYU_MICROVM_AGENT_UID", "1000"))
 AGENT_GID = int(os.environ.get("CAYU_MICROVM_AGENT_GID", "1000"))
 AGENT_NETNS = None if KUBERNETES else os.environ.get("CAYU_MICROVM_AGENT_NETNS", "cayu-agent")
+# In Lambda mode commands run in this MicroVM, so this process's sandbox watchdog
+# watches them; in Kubernetes mode the agent container's executor runs its own.
+# The limits are read now, so a malformed one stops the sidecar.
+WATCHDOG_LIMITS = None if KUBERNETES else WatchdogLimits.from_environment()
+SPAWNED = None if WATCHDOG_LIMITS is None else SpawnedCommands()
 # In Kubernetes mode commands run in the agent container, as its own user,
 # through its executor; this container has no workspace and no agent UID to drop to.
 PROCESSES = (
@@ -109,7 +117,10 @@ EXECUTION_BOUNDARY = CommandExecutionBoundary(
     loopback_relay=KUBERNETES,
 )
 SUPERVISOR = CommandSupervisor(
-    root=ROOT, execution_boundary=EXECUTION_BOUNDARY, processes=PROCESSES
+    root=ROOT,
+    execution_boundary=EXECUTION_BOUNDARY,
+    # In Lambda mode commands run here, and each spawn is reported to the watchdog.
+    processes=PROCESSES if PROCESSES is not None else LocalProcesses(spawned=SPAWNED),
 )
 OWNER = OwnerFence()
 # Without an agent veth gateway, forwards listen on the pod's loopback.
@@ -155,6 +166,20 @@ async def _require_host_token(request: Request) -> None:
         )
 
 
+@contextlib.asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    watchdog = (
+        None
+        if WATCHDOG_LIMITS is None or SPAWNED is None
+        else Watchdog.for_this_sandbox(WATCHDOG_LIMITS, SPAWNED).start()
+    )
+    try:
+        yield
+    finally:
+        if watchdog is not None:
+            watchdog.stop()
+
+
 if KUBERNETES:
     # Every route, /health included, needs the host's token; the schema is not served.
     app = FastAPI(
@@ -165,7 +190,9 @@ if KUBERNETES:
         dependencies=[Depends(_require_host_token)],
     )
 else:
-    app = FastAPI(title="Cayu Lambda MicroVM sidecar", docs_url=None, redoc_url=None)
+    app = FastAPI(
+        title="Cayu Lambda MicroVM sidecar", docs_url=None, redoc_url=None, lifespan=_lifespan
+    )
 
 _Endpoint = TypeVar("_Endpoint", bound=Callable[..., Any])
 

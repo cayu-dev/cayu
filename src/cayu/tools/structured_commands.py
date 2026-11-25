@@ -9,6 +9,8 @@ from hashlib import sha256
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
+from pydantic import ValidationError
+
 from cayu._command_diagnostics import CommandDenialCode, CommandValidationError
 from cayu._validation import canonical_durable_json_bytes, copy_json_value
 from cayu.artifacts.base import ArtifactMetadata, ArtifactScope
@@ -25,6 +27,7 @@ from cayu.environments.docker_toolchains import (
     DockerCodingToolchainProfile,
 )
 from cayu.runners.base import (
+    CommandEndedBy,
     ExecCommand,
     ExecResult,
     RunnerExecutionError,
@@ -1231,6 +1234,9 @@ class RunCommandTool(Tool):
             **self._profile.evidence(),
             "artifacts": artifacts,
         }
+        ended_by = structured.get("ended_by")
+        if type(ended_by) is dict:
+            projected["ended_by"] = copy_json_value(ended_by, "ended_by")
         publication_ceiling = self._result_publication_ceiling
         if durable_evidence is not None:
             for field, value in durable_evidence.items():
@@ -2023,6 +2029,8 @@ def _raw_command_tool_result(result: ExecResult) -> ToolResult:
         "stderr_bytes": result.stderr_bytes,
         "workspace_mutation_settlement": settlement,
     }
+    if result.ended_by is not None:
+        structured["ended_by"] = result.ended_by.model_dump(mode="json")
     return ToolResult(
         structured=structured,
         artifacts=result.artifacts,
@@ -2697,9 +2705,14 @@ def _command_headline(
 
     status = structured.get("status")
     if status == "nonzero":
-        return (
+        headline = (
             f"Command selector {selector!r} settled with exit code {structured.get('exit_code')}."
         )
+        try:
+            ended_by = CommandEndedBy.model_validate(structured.get("ended_by"))
+        except ValidationError:
+            return headline
+        return f"{headline} {ended_by.sentence}"
     headline = f"Command selector {selector!r} {status}."
     explanation = _command_error_explanation(structured, unexpected_paths)
     return headline if explanation is None else f"{headline} {explanation}"

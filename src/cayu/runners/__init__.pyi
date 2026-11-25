@@ -63,6 +63,7 @@ from cayu.runners.aws_lambda_microvm import (
     LambdaMicroVMSubmissionClosed as LambdaMicroVMSubmissionClosed,
 )
 from cayu.runners.base import DEFAULT_EXEC_OUTPUT_LIMIT_BYTES as DEFAULT_EXEC_OUTPUT_LIMIT_BYTES
+from cayu.runners.base import CommandEndedBy as CommandEndedBy
 from cayu.runners.base import ExecCommand as ExecCommand
 from cayu.runners.base import ExecResult as ExecResult
 from cayu.runners.base import RemoteWorkspaceBranchCapability as RemoteWorkspaceBranchCapability

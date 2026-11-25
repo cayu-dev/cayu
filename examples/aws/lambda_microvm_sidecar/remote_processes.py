@@ -101,7 +101,7 @@ class RemoteProcesses:
             cwd=cwd,
             process_tree=record.process_tree,
         )
-        return RemoteProcess(self.client, record.command_id)
+        return RemoteProcess(self.client, record)
 
     def await_tree_init(self, record: _CommandRecord, process: ProcessHandle) -> None:
         """The executor finds the namespace init before it answers the spawn."""
@@ -137,9 +137,11 @@ class RemoteProcesses:
 class RemoteProcess:
     """A command the executor runs, with the ``Popen`` surface the supervisor uses."""
 
-    def __init__(self, client: ExecutorClient, command_id: str) -> None:
+    def __init__(self, client: ExecutorClient, record: _CommandRecord) -> None:
         self._client = client
-        self.command_id = command_id
+        # The executor's answer with the exit status says when its watchdog ended the command.
+        self._record = record
+        self.command_id = command_id = record.command_id
         self.returncode: int | None = None
         self.stdin: Any = _RemoteStdin(client, command_id)
         self.stdout: Any = _RemoteOutput(client, command_id, "stdout")
@@ -161,12 +163,15 @@ class RemoteProcess:
         return self.returncode
 
     def _wait_once(self, wait_s: float) -> None:
-        returncode = self._client.call("wait", command_id=self.command_id, wait_s=wait_s)[
-            "returncode"
-        ]
+        response = self._client.call("wait", command_id=self.command_id, wait_s=wait_s)
+        returncode = response["returncode"]
         if returncode is not None:
             if type(returncode) is not int:
                 raise ExecutorError("protocol", "the executor returned a malformed returncode")
+            ended_by = response.get("ended_by")
+            if ended_by is not None and type(ended_by) is not dict:
+                raise ExecutorError("protocol", "the executor returned a malformed ended_by")
+            self._record.ended_by = ended_by
             self.returncode = returncode
 
 

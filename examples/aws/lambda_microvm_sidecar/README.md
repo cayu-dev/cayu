@@ -322,6 +322,73 @@ creating an orphan process.
 All externally routed requests are protected by Lambda MicroVM's required JWE endpoint token.
 The token is generated and refreshed by the host-side runner and is never stored in the image.
 
+## Sandbox watchdog
+
+A command that runs the sandbox out of memory or processes would otherwise take every command,
+and under gVisor the sandbox itself, down with it. The sidecar's watchdog runs where commands run
+(the supervisor in Lambda mode, the executor in Kubernetes mode) and, five times a second, reads
+the sandbox's memory and counts its tasks. When memory in use is above 90% of the limit, or more
+than 2,048 processes and threads are running, it SIGKILLs every process of one command: the one
+using the most memory, or for tasks the one that started the most. After a memory kill it waits
+up to 2 seconds for the memory to be freed before choosing again, still counting tasks, so a fork
+bomb started meanwhile is ended at the next check. Other commands and the sidecar
+keep running; it never signals the supervisor, the executor or the agent namespace's holder and
+init, and never ends a command for CPU.
+
+A command is ended only when it holds at least what is over the limit and at least a tenth of
+what is in use. When no one command does but several together do, the largest are ended until
+what they held covers it. Memory no command holds, such as files in gVisor's in-memory root filesystem or a
+tmpfs, is reported on stderr once while the breach lasts, and nothing is ended for it.
+
+Memory is read from the cgroup (v2 `memory.max` and `memory.current`, or v1
+`memory.limit_in_bytes` and `memory.usage_in_bytes`, less inactive page cache) and from
+`/proc/meminfo` (`MemTotal` less `MemAvailable`), and the reading closest to its limit counts.
+In a Lambda MicroVM meminfo is the VM's; under gVisor it is the sandbox's, its in-memory root
+filesystem included. A meminfo total above the cgroup's limit is the node's, as under runc, and
+is left out. When no limit can be read, the memory watchdog is off and says so on stderr; the
+task limit still applies. What a command holds is counted with shared pages in proportion: PSS
+from `/proc/PID/smaps_rollup`, or resident less shared pages from `statm` where that is missing
+(gVisor), read only while memory is over its limit, so forked workers aren't counted once per
+worker. Tasks are counted as the kernel's process limit counts them, threads and unreaped
+zombies included (`pids.current` between full reads), and the limit is lowered to the cgroup's own
+`pids.max` less a margin (an eighth of it, and at least the tasks the sidecar runs before any
+command plus 16) when that is lower, so the watchdog acts while the sidecar can still start
+threads. A `pids.max` that leaves no room beyond that turns the process watchdog off, with a log.
+
+A process belongs to the command whose session it is in, recorded when the command is spawned,
+so a command whose own process exits at once (`cmd & cmd &`, a shell fork bomb) still owns what it
+left running. It also belongs to the command it descends from, and keeps that command until it
+exits, so one reparented to an init, in a session of its own, or left running
+after its command finished is still ended with it (a finished command's result stays as it was).
+Processes are signalled through a pidfd, or where there is none after checking their start time,
+so a recycled PID is never signalled.
+
+The ended command's result carries `ended_by`, and its `exit_code` is `-9`:
+
+```json
+"ended_by": {
+  "kind": "memory_watchdog",
+  "reason": "the sandbox was using 3260 MiB of its 3584 MiB memory limit, so this command, which used the most (2900 MiB), was ended to keep the sandbox running",
+  "used": 3260,
+  "limit": 3584
+}
+```
+
+`kind` is `memory_watchdog` (`used` and `limit` in MiB) or `process_watchdog` (in processes and
+threads). An interactive command's terminal result carries it too; the host does not read it there.
+The field is additive within protocol 8: a host that doesn't know it ignores it, and an older
+sidecar never sends it. On the host, `ExecResult.ended_by` carries it as a `CommandEndedBy`.
+
+| Variable | Default | |
+| --- | --- | --- |
+| `CAYU_SANDBOX_WATCHDOG` | `on` | `off` turns the watchdog off |
+| `CAYU_SANDBOX_WATCHDOG_MEMORY_PERCENT` | `90` | above 0, at most 100 |
+| `CAYU_SANDBOX_WATCHDOG_MAX_PROCESSES` | `2048` | processes and threads, a positive integer |
+| `CAYU_SANDBOX_WATCHDOG_INTERVAL_SECONDS` | `0.2` | how often memory and processes are read, 0.05 to 1 |
+
+A malformed value stops the sidecar or executor at start. Set them on the supervisor container in
+Lambda mode and on the agent container in Kubernetes mode.
+
 ## Kubernetes mode
 
 The same image can supervise a workspace inside a Kubernetes sandbox pod, such as a gVisor
@@ -417,7 +484,7 @@ every answer carries the executor's `boot_id`, and a refusal carries `error` wit
 | `spawn` | `command_id`, `argv`, `env`, `cwd`, `process_tree` | `pid`, `process_tree` |
 | `read` | `command_id`, `stream` (`stdout` or `stderr`), `offset`, `max_bytes` (at most 1 MiB), `wait_s` | `data_base64`, `eof` |
 | `write` | `command_id`, `offset`, `data_base64` (at most 1 MiB), `eof` | `offset`, `closed` |
-| `wait` | `command_id`, `wait_s` | `returncode`, null while it runs |
+| `wait` | `command_id`, `wait_s` | `returncode`, null while it runs; `ended_by` once the watchdog ended it |
 | `stop_group`, `stop_tree` | `command_id` | |
 | `tree_stopped` | `command_id`, `timeout_s` | `stopped` |
 | `release` | `command_id` | |

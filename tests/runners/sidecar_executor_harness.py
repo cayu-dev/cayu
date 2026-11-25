@@ -9,10 +9,13 @@ import tempfile
 import uuid
 import weakref
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from examples.aws.lambda_microvm_sidecar.executor import AgentNamespace, Executor, ExecutorServer
 from examples.aws.lambda_microvm_sidecar.executor_protocol import ExecutorClient, listen, peer_uid
+
+if TYPE_CHECKING:
+    from examples.aws.lambda_microvm_sidecar.watchdog import WatchdogLimits
 
 # Abstract sockets and SO_PEERCRED are Linux-only.
 EXECUTOR_PEER_CREDENTIALS = sys.platform == "linux"
@@ -38,11 +41,13 @@ class InProcessExecutor:
     credentials, with this process's UID as the supervisor's. Elsewhere it
     listens on a socket in a private directory and skips the peer check.
     ``isolate`` runs commands in an agent namespace, which needs Linux with
-    unprivileged user namespaces.
+    unprivileged user namespaces; ``watchdog`` starts the sandbox watchdog.
     """
 
-    def __init__(self, root: Path, *, isolate: bool = False) -> None:
-        self.executor = Executor(root=root, isolate=isolate)
+    def __init__(
+        self, root: Path, *, isolate: bool = False, watchdog: WatchdogLimits | None = None
+    ) -> None:
+        self.executor = Executor(root=root, isolate=isolate, watchdog=watchdog)
         self._directory: str | None = None
         if EXECUTOR_PEER_CREDENTIALS:
             self.address = f"@cayu-test-executor-{uuid.uuid4().hex}"

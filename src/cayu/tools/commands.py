@@ -22,6 +22,7 @@ from cayu._validation import (
 from cayu.runners import ExecCommand, ExecResult, RunnerUnavailableError
 from cayu.runners._cleanup import runner_cancellation_failure
 from cayu.runners.base import (
+    CommandEndedBy,
     RunnerWorkspaceMutationSettlement,
     _clear_preflight_traceback_frames,
     _CommandValidationModel,
@@ -524,6 +525,7 @@ class ExecCommandTool(Tool):
                 stdout_truncated=out.truncated,
                 stderr_truncated=err.truncated,
                 mutation_settlement=mutation_settlement,
+                ended_by=exec_result.ended_by,
             )
             encoded_streams = [
                 name
@@ -546,6 +548,8 @@ class ExecCommandTool(Tool):
                 "cancelled": exec_result.cancelled,
                 "artifacts": copy_json_value(exec_result.artifacts, "artifacts"),
             }
+            if exec_result.ended_by is not None:
+                structured["ended_by"] = exec_result.ended_by.model_dump(mode="json")
             if timeout_s < requested_timeout_s:
                 structured["timeout_s"] = timeout_s
                 structured["requested_timeout_s"] = requested_timeout_s
@@ -1063,6 +1067,7 @@ def _command_content(
     stderr_truncated: bool,
     mutation_settlement: RunnerWorkspaceMutationSettlement,
     requested_timeout_s: int,
+    ended_by: CommandEndedBy | None = None,
 ) -> str:
     output = stdout.strip()
     error = stderr.strip()
@@ -1102,6 +1107,8 @@ def _command_content(
         return f"{reason}{suffix}"
     if exit_code != 0:
         reason = f"Command exited with code {exit_code}."
+        if ended_by is not None:
+            reason = f"{ended_by.sentence} {reason}"
         if output and error:
             return f"{reason}\n\nstdout:\n{output}\n\nstderr:\n{error}{suffix}"
         if output:

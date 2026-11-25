@@ -3192,6 +3192,7 @@
           "LambdaMicroVMSubmissionClosed"
         ],
         "cayu.runners.base": [
+          "CommandEndedBy",
           "ExecCommand",
           "ExecResult",
           "RemoteWorkspaceBranchCapability",
@@ -3253,6 +3254,7 @@
       "present": [
         "BROWSER_FETCH_WORKLOAD_NAME",
         "BROWSER_SESSION_WORKLOAD_NAME",
+        "CommandEndedBy",
         "CommandLauncher",
         "DEFAULT_DOCKER_CWD",
         "DEFAULT_DOCKER_IMAGE",

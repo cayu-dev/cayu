@@ -985,12 +985,40 @@ class RunnerCommandRecord(BaseModel):
     finished_at: datetime | None = None
 
 
+class CommandEndedBy(BaseModel):
+    """Why a sandbox ended a command so that the sandbox itself kept running.
+
+    ``kind`` is ``memory_watchdog`` when the sandbox's memory in use was above the
+    watchdog's share of its limit (``used`` and ``limit`` in MiB), or
+    ``process_watchdog`` when it ran more processes than the watchdog allows
+    (``used`` and ``limit`` in processes). ``reason`` says so in a sentence.
+    Fields a newer sandbox adds are ignored.
+    """
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    kind: str = Field(min_length=1, max_length=64)
+    reason: str = Field(min_length=1, max_length=1024)
+    used: StrictInt = Field(ge=0)
+    limit: StrictInt = Field(ge=0)
+
+    @property
+    def sentence(self) -> str:
+        """What the Agent is told: that the sandbox ended the command, and why."""
+
+        return f"The sandbox ended this command: {self.reason}."
+
+
 class ExecResult(BaseModel):
     """Observed command outcome, including bounded capture and full byte totals.
 
     ``runner_command`` is the backend's record of the command when the runner
     has one (see ``RunnerCommandRecord``). It stays in process: serializing a
     result leaves it out.
+
+    ``ended_by`` is set when the sandbox ended the command to keep itself
+    running (see ``CommandEndedBy``); the command then exits by SIGKILL. A result
+    without it serializes as it did before the field existed.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1005,6 +1033,7 @@ class ExecResult(BaseModel):
     stdout_bytes: StrictInt | None = Field(default=None, ge=0)
     stderr_bytes: StrictInt | None = Field(default=None, ge=0)
     artifacts: list[dict] = Field(default_factory=list)
+    ended_by: CommandEndedBy | None = Field(default=None, exclude_if=lambda value: value is None)
     runner_command: RunnerCommandRecord | None = Field(default=None, exclude=True)
 
     @field_validator("artifacts", mode="before")

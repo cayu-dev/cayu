@@ -28,7 +28,8 @@ Requests (``op``), each with the supervisor's ``session``:
   (``stdout`` or ``stderr``) from ``offset``, which acknowledges every earlier byte.
 - ``write`` ``command_id offset data_base64 eof``: stdin, idempotent by ``offset``;
   answers once the command has taken the chunk.
-- ``wait`` ``command_id wait_s``: ``returncode``, or null while it runs.
+- ``wait`` ``command_id wait_s``: ``returncode``, or null while it runs, and
+  ``ended_by`` once it exited when the sandbox watchdog ended it.
 - ``stop_group``, ``stop_tree`` ``command_id``: stop the process group, or the
   PID namespace when the command has one.
 - ``tree_stopped`` ``command_id timeout_s``: whether the whole tree is gone.
@@ -89,6 +90,7 @@ from .supervisor import (
     _stop_process_group,
     _string,
 )
+from .watchdog import SpawnedCommands, Watchdog, WatchdogLimits
 
 SUPERVISOR_UID_ENV = "CAYU_EXECUTOR_SUPERVISOR_UID"
 # Output held for the supervisor per stream. Beyond it the executor stops
@@ -358,14 +360,19 @@ class Executor:
         interpreter: str = sys.executable,
         isolate: bool = True,
         stream_window_bytes: int = STREAM_WINDOW_BYTES,
+        watchdog: WatchdogLimits | None = None,
     ) -> None:
-        """``isolate=False`` runs commands in the executor's own namespaces, for tests only."""
+        """``isolate=False`` runs commands in the executor's own namespaces, for tests only.
+
+        ``watchdog`` starts the sandbox watchdog over this executor's commands.
+        """
         self.boot_id = str(uuid.uuid4())
         self.root = Path(root).resolve()
         self.interpreter = interpreter
         self._namespace = AgentNamespace(interpreter) if isolate else None
         self.stream_window_bytes = stream_window_bytes
-        self._local = LocalProcesses()
+        spawned = None if watchdog is None else SpawnedCommands()
+        self._local = LocalProcesses(spawned=spawned)
         self._commands: dict[str, _Command] = {}
         self._session: str | None = None
         self._closed = False
@@ -380,6 +387,19 @@ class Executor:
             threading.Thread(
                 target=self._renew_namespace, name="cayu-executor-namespace", daemon=True
             ).start()
+        self._watchdog = (
+            None
+            if watchdog is None or spawned is None
+            else Watchdog.for_this_sandbox(
+                watchdog, spawned, protected=self._namespace_pids
+            ).start()
+        )
+
+    def _namespace_pids(self) -> tuple[int, ...]:
+        """The agent namespace's holder and init, which the watchdog never signals."""
+        with self._lock:
+            namespace = self._namespace
+        return () if namespace is None else (namespace.process.pid, namespace.init_pid)
 
     @property
     def pid_namespace(self) -> bool:
@@ -418,6 +438,8 @@ class Executor:
 
     def close(self) -> None:
         """Stop every command and the agent namespace, which is not renewed."""
+        if self._watchdog is not None:
+            self._watchdog.stop()
         with self._lock:
             self._closed = True
             commands = list(self._commands.values())
@@ -626,7 +648,10 @@ class Executor:
         command = self._command(request)
         with contextlib.suppress(subprocess.TimeoutExpired):
             command.process.wait(timeout=_wait_seconds(request.get("wait_s", 0)))
-        return {"returncode": command.process.returncode}
+        answer: dict[str, Any] = {"returncode": command.process.returncode}
+        if command.process.returncode is not None and command.record.ended_by is not None:
+            answer["ended_by"] = command.record.ended_by
+        return answer
 
     def _stop_group(self, request: dict[str, Any]) -> dict[str, Any]:
         _stop_process_group(self._command(request).process)
@@ -758,7 +783,12 @@ class ExecutorServer:
                 connection, _address = self._listener.accept()
             except OSError:
                 return
-            threading.Thread(target=self._serve, args=(connection,), daemon=True).start()
+            try:
+                threading.Thread(target=self._serve, args=(connection,), daemon=True).start()
+            except RuntimeError:
+                # No thread could start, as while a fork bomb holds every PID: refuse this
+                # request and keep serving. The supervisor retries, and the watchdog ends the bomb.
+                connection.close()
 
     def start(self) -> threading.Thread:
         thread = threading.Thread(target=self.serve_forever, name="cayu-executor", daemon=True)
@@ -830,7 +860,15 @@ def main() -> None:
         raise SystemExit("the command executor must not run as root")
     if supervisor_uid == os.geteuid():
         raise SystemExit(f"{SUPERVISOR_UID_ENV} must differ from the executor's own UID")
-    executor = Executor(root=os.environ.get("CAYU_MICROVM_WORKSPACE_ROOT", "/workspace"))
+    try:
+        watchdog = WatchdogLimits.from_environment()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    if watchdog is None:
+        print("cayu executor: the sandbox watchdog is off", file=sys.stderr, flush=True)
+    executor = Executor(
+        root=os.environ.get("CAYU_MICROVM_WORKSPACE_ROOT", "/workspace"), watchdog=watchdog
+    )
     threading.Thread(target=_reap_orphans, args=(executor,), daemon=True).start()
     print(
         f"cayu executor {executor.boot_id} serving uid {supervisor_uid}"

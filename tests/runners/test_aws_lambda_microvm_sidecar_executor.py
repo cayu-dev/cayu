@@ -43,6 +43,7 @@ from examples.aws.lambda_microvm_sidecar.supervisor import (
     CommandRequestError,
     CommandSupervisor,
     OwnerFence,
+    _CommandRecord,
 )
 from tests.runners.sidecar_executor_harness import (
     EXECUTOR_PEER_CREDENTIALS,
@@ -346,7 +347,7 @@ def test_a_stdin_write_waits_for_a_slow_reader_instead_of_failing(
     size = 2 * executor_protocol.MAX_CHUNK_BYTES
     reader = "import sys, time\ntime.sleep(1.5)\nprint(len(sys.stdin.buffer.read()))\n"
     _spawn(client, "slow", [sys.executable, "-c", reader], tmp_path)
-    process = RemoteProcess(client, "slow")
+    process = RemoteProcess(client, _CommandRecord(command_id="slow", payload_fingerprint=None))
 
     assert process.stdin.write(b"x" * size) == size
     process.stdin.close()

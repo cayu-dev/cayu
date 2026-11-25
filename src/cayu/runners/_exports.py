@@ -3,6 +3,7 @@
 EXPORTS: dict[str, tuple[str, str]] = {
     "BROWSER_FETCH_WORKLOAD_NAME": ("cayu.runners.workloads", "BROWSER_FETCH_WORKLOAD_NAME"),
     "BROWSER_SESSION_WORKLOAD_NAME": ("cayu.runners.workloads", "BROWSER_SESSION_WORKLOAD_NAME"),
+    "CommandEndedBy": ("cayu.runners.base", "CommandEndedBy"),
     "CommandLauncher": ("cayu.runners.launched", "CommandLauncher"),
     "DEFAULT_DOCKER_CWD": ("cayu.runners.docker", "DEFAULT_DOCKER_CWD"),
     "DEFAULT_DOCKER_IMAGE": ("cayu.runners.docker", "DEFAULT_DOCKER_IMAGE"),
@@ -205,6 +206,7 @@ PUBLIC_NAMES = [
     "open_isolated_runner",
     "BROWSER_FETCH_WORKLOAD_NAME",
     "BROWSER_SESSION_WORKLOAD_NAME",
+    "CommandEndedBy",
     "CommandLauncher",
     "DEFAULT_DOCKER_CWD",
     "DEFAULT_DOCKER_IMAGE",

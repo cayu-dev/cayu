@@ -23,6 +23,8 @@ from datetime import UTC, datetime, timedelta
 from math import isfinite
 from typing import Any, ClassVar, Literal, cast
 
+from pydantic import ValidationError
+
 from cayu._task_wait import (
     CapturedAwaitableOutcome,
     await_shielded_task_outcome,
@@ -59,6 +61,7 @@ from cayu.runners._subprocess import (
 )
 from cayu.runners.base import (
     DEFAULT_EXEC_OUTPUT_LIMIT_BYTES,
+    CommandEndedBy,
     ExecCommand,
     ExecResult,
     Runner,
@@ -1765,7 +1768,19 @@ def _exec_result(
         stderr_truncated=_required_bool(response, "stderr_truncated", errors),
         stdout_bytes=stdout_bytes,
         stderr_bytes=stderr_bytes,
+        ended_by=_ended_by(response, errors),
     )
+
+
+def _ended_by(response: Mapping[str, Any], errors: SidecarErrors) -> CommandEndedBy | None:
+    """Why the sandbox's watchdog ended the command, when it did; older sidecars never say."""
+    value = response.get("ended_by")
+    if value is None:
+        return None
+    try:
+        return CommandEndedBy.model_validate(value)
+    except ValidationError as exc:
+        raise errors.protocol(f"{errors.label} result ended_by is malformed.") from exc
 
 
 def _output_byte_count(response: Mapping[str, Any], key: str, errors: SidecarErrors) -> int:

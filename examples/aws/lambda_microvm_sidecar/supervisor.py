@@ -19,7 +19,10 @@ import urllib.parse
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Any, Literal, Protocol, cast
+from typing import IO, TYPE_CHECKING, Any, Literal, Protocol, cast
+
+if TYPE_CHECKING:
+    from .watchdog import SpawnedCommands
 
 DEFAULT_OUTPUT_LIMIT_BYTES = 1024 * 1024
 # Sized for the built-in browser worker: a default session response envelope
@@ -826,8 +829,12 @@ class LocalProcesses:
 
     The seam between the supervisor's command records and the processes they
     run. A supervisor whose commands run in another container replaces it with
-    one that asks that container's executor to do each step.
+    one that asks that container's executor to do each step. ``spawned``, when the
+    sandbox watchdog runs here, is told of each command as it is spawned.
     """
+
+    def __init__(self, *, spawned: SpawnedCommands | None = None) -> None:
+        self._spawned = spawned
 
     def workspace_root(self, root: str | Path) -> Path:
         resolved = Path(root).resolve()
@@ -859,8 +866,7 @@ class LocalProcesses:
     def spawn(
         self, record: _CommandRecord, argv: list[str], *, cwd: str, env: dict[str, str]
     ) -> ProcessHandle:
-        del record
-        return subprocess.Popen(
+        process = subprocess.Popen(
             argv,
             cwd=cwd,
             env=env,
@@ -869,6 +875,9 @@ class LocalProcesses:
             stderr=subprocess.PIPE,
             start_new_session=True,
         )
+        if self._spawned is not None:
+            self._spawned.add(record, process)
+        return process
 
     def await_tree_init(self, record: _CommandRecord, process: ProcessHandle) -> None:
         record.namespace_init = _await_namespace_init(cast("subprocess.Popen[bytes]", process))
@@ -907,6 +916,9 @@ class _CommandRecord:
     # command; "process_group" when only the command's process group is signalled.
     process_tree: str = "process_group"
     namespace_init: tuple[int, str] | None = None
+    # Why the sandbox watchdog ended the command: set by the watchdog where the command
+    # runs, just before it signals it, or from the executor's answer (``watchdog.py``).
+    ended_by: dict[str, Any] | None = None
 
 
 class _InteractiveStreams:
@@ -1427,6 +1439,7 @@ class CommandSupervisor:
                     cancelled=cancelled,
                     omit_truncated_output=payload["omit_truncated_output"],
                     cancel_reason=record.cancel_reason if cancelled else None,
+                    ended_by=record.ended_by,
                 )
         except BaseException as exc:
             if process is not None and process.poll() is None:
@@ -1852,15 +1865,21 @@ def _drain_interactive(pipe: Any, streams: _InteractiveStreams) -> None:
             pipe.close()
 
 
-def _proc_stat(pid: int, *, proc_root: str = "/proc") -> tuple[str, int, str] | None:
-    """Return (state, parent pid, start time) for ``pid``, or None once it is gone."""
+def _stat_fields(pid: int, *, proc_root: str = "/proc") -> list[str] | None:
+    """The fields of ``/proc/PID/stat`` after the command name, from the state on, or None
+    once the process is gone. Field N of proc(5) is at index N - 3."""
     try:
         raw = Path(proc_root, str(pid), "stat").read_text(encoding="ascii", errors="replace")
     except OSError:
         return None
     # The command name is parenthesized and may itself contain spaces or ")".
-    fields = raw[raw.rfind(")") + 2 :].split()
-    if len(fields) < 20:
+    return raw[raw.rfind(")") + 2 :].split()
+
+
+def _proc_stat(pid: int, *, proc_root: str = "/proc") -> tuple[str, int, str] | None:
+    """Return (state, parent pid, start time) for ``pid``, or None once it is gone."""
+    fields = _stat_fields(pid, proc_root=proc_root)
+    if fields is None or len(fields) < 20:
         return None
     return fields[0], int(fields[1]), fields[19]
 
@@ -1991,6 +2010,7 @@ def _result(
     omit_truncated_output: bool,
     error: BaseException | None = None,
     cancel_reason: str | None = None,
+    ended_by: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "command_id": command_id,
@@ -2017,6 +2037,8 @@ def _result(
         result["error_type"] = type(error).__name__
     if cancel_reason is not None:
         result["cancel_reason"] = cancel_reason
+    if ended_by is not None:
+        result["ended_by"] = ended_by
     return result
 
 
@@ -2052,6 +2074,8 @@ def _interactive_result(
         result["error_type"] = type(error).__name__
     if state == "cancelled" and record.cancel_reason is not None:
         result["cancel_reason"] = record.cancel_reason
+    if record.ended_by is not None:
+        result["ended_by"] = record.ended_by
     return result
 
 

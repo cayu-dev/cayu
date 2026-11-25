@@ -14729,6 +14729,15 @@ serializing a result leaves it out. `runner.exec.completed` then carries it as
 `runner_command`, with the times as ISO 8601 strings, so the event links to the
 backend's record. `BrokeredSandboxRunner` fills it from the broker's command record.
 
+A sandbox that ended a command to keep itself running sets `ExecResult.ended_by`, a
+`CommandEndedBy` with a `kind` (`memory_watchdog` or `process_watchdog`), a one-sentence
+`reason`, and the `used` and `limit` that tripped it (MiB, or processes). The command
+exits by SIGKILL, and the command tools tell the Agent the reason (structured commands
+add `ended_by` to their result). The sidecar's
+watchdog (`lambda_microvm_sidecar/README.md`, "Sandbox watchdog") sets it for
+`LambdaMicroVMRunner` and `KubernetesSandboxRunner`. A result without it serializes
+as before the field existed.
+
 Execution phases are the fixed values `launch`, `transport`, `stream_handling`,
 `process_wait`, `filesystem`, `cleanup`, and `unknown`. Only a boundary that
 knows the operation tags it: the shared subprocess path identifies host process

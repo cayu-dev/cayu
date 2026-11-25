@@ -1,7 +1,7 @@
 {
   "artifact_version": 1,
   "cayu_version": "0.23.0",
-  "content_digest": "sha256:76341e05d725d917d3ec1a889cdba95253072a4c44b8be3518cad0b687b6d5a3",
+  "content_digest": "sha256:c758acc4104ba36fe1a2bf9b67676629b4a83d8c60583596b1a9b6883954a4d7",
   "files": [
     {
       "path": "Dockerfile",
@@ -10,8 +10,8 @@
     },
     {
       "path": "README.md",
-      "sha256": "sha256:4873737a72d40edef065cd9eda0082ebb6b7a4a543d0411d2e729cb2f1a4a5db",
-      "size": 37927
+      "sha256": "sha256:62123e47b146b50eb05a8a2d083a09e8743206c172b1609825619f764dbb01d6",
+      "size": 42427
     },
     {
       "path": "__init__.py",
@@ -20,8 +20,8 @@
     },
     {
       "path": "app.py",
-      "sha256": "sha256:b523306908b0db7cfccb27af4f8709ca4b559e7d08ca37c2c8ef6dde25dc0bb0",
-      "size": 27439
+      "sha256": "sha256:f684dd6b6c7b20f86cf8f4c893513ab98d035d67f9a3eaf36a97e28a75dc3ae1",
+      "size": 28466
     },
     {
       "path": "browser/Dockerfile",
@@ -40,8 +40,8 @@
     },
     {
       "path": "executor.py",
-      "sha256": "sha256:4dbf8878e5a44a526534aebe3b24cf42bfcd5e2b87b3c55e293481efc1a9a865",
-      "size": 34837
+      "sha256": "sha256:90c9c54519773ed806d4a13a464eabce1c3c60605ce9ffe5821e96c141c315ac",
+      "size": 36543
     },
     {
       "path": "executor_protocol.py",
@@ -55,8 +55,8 @@
     },
     {
       "path": "remote_processes.py",
-      "sha256": "sha256:5e8c3076b9ab13626aabb1cbe47977792dc6af782ec62ebc8fba4a6f114cb524",
-      "size": 9162
+      "sha256": "sha256:f4603093cc6e6fcef309c5f65f1e25ef9b7e64315c2fd1b0bcc996fa713c27a9",
+      "size": 9564
     },
     {
       "path": "requirements.txt",
@@ -65,13 +65,18 @@
     },
     {
       "path": "supervisor.py",
-      "sha256": "sha256:e769958450acded68495e969f2b826d316eb3b00f5f7a8eec5d8acfdcf4b8102",
-      "size": 86318
+      "sha256": "sha256:33047e88dda0efceb320f5a5c813889d18c9714c10fbbd4ba5e9e3267393a1c3",
+      "size": 87456
     },
     {
       "path": "token_auth.py",
       "sha256": "sha256:4bf2cb81b97de0293a52342f2e0cbb67e7dcabe3d791c7644542a3d2e9f72d8a",
       "size": 3599
+    },
+    {
+      "path": "watchdog.py",
+      "sha256": "sha256:b7d7936a759a01b07689f02324eccc0418abec903ebee80a6499981998ece4b4",
+      "size": 37611
     }
   ],
   "protocol_version": "8",
