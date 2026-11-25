@@ -11,7 +11,9 @@ key included, gets `platform_admin_required`:
 - `agent-lease show|confirm-exit`: an Agent's lifecycle leases and the work started under them;
 - `archive blocked|show|confirm-exit`: archives that wait on work Cloud can't see end;
 - `connections move-model-credentials`: move model connections' credentials an earlier version
-  kept with the app's into the model credential store.
+  kept with the app's into the model credential store;
+- `gateway usage`: one month's Gateway requests, tokens and cost for every Organization (or one),
+  per model.
 
 Commands that name another Organization's Agent take its exact id and `--organization`, the
 Organization that owns it, as `admin runtime-record` does. Each prints one JSON document.
@@ -23,10 +25,12 @@ import argparse
 import dataclasses
 import shlex
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
+from cayu.cli._cloud_gateway_month import month_argument
 
 # A move waits a bounded time for the Gateway's worker and restarts the Agent in one call.
 _MOVE_TIMEOUT_SECONDS = 120.0
@@ -50,6 +54,7 @@ def add_platform_admin_parsers(
     _add_agent_lease(actions, application=application)
     _add_archive(actions, application=application)
     _add_connections(actions)
+    _add_gateway(actions)
 
 
 def _owned_agent(parser: argparse.ArgumentParser, application: Callable[[str], str]) -> None:
@@ -311,6 +316,31 @@ def _add_connections(actions: argparse._SubParsersAction[argparse.ArgumentParser
     )
 
 
+def _add_gateway(actions: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    group = actions.add_parser(
+        "gateway",
+        help="The whole install's monthly Gateway usage.",
+        description="Read the Gateway's usage across the install's Organizations.",
+    )
+    commands = group.add_subparsers(dest="gateway_command", required=True)
+    usage = commands.add_parser(
+        "usage",
+        help="One month's requests, tokens and cost per Organization and model.",
+        description=(
+            "One UTC month's Gateway requests, tokens and cost for every Organization on the "
+            "install (or the one --organization names), per model and price, at the price each "
+            "request was admitted at. Measured usage, not a reconciled bill."
+        ),
+    )
+    usage.add_argument(
+        "month",
+        nargs="?",
+        type=month_argument,
+        help="The UTC month as YYYY-MM, such as 2026-11 (default: the current UTC month).",
+    )
+    usage.add_argument("--organization", help="Only this Organization's usage (its id).")
+
+
 def _page_limit(value: str) -> int:
     try:
         limit = int(value)
@@ -340,6 +370,7 @@ PLATFORM_ADMIN_GROUPS = frozenset(
         "agent-lease",
         "archive",
         "connections",
+        "gateway",
     }
 )
 
@@ -371,6 +402,19 @@ def platform_admin_command(
             route_is_fixed=True,
         )
         return {"operation": "admin.connections.move-model-credentials", "result": result}
+    if group == "gateway":
+        query = {"month": arguments.month or datetime.now(UTC).strftime("%Y-%m")}
+        if arguments.organization is not None:
+            query["organization_id"] = nonempty_value(arguments.organization, "--organization")
+        result = admin_request(
+            client,
+            "GET",
+            "/v1/admin/gateway/usage",
+            query=query,
+            what="Reading the install's Gateway usage",
+            route_is_fixed=True,
+        )
+        return {"operation": "admin.gateway.usage", "result": result}
     if group == "archive" and arguments.archive_command == "blocked":
         result = admin_request(
             client,

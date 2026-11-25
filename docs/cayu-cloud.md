@@ -74,7 +74,7 @@ top-level commands are:
   `admin arena-enrollments` to list [Arena case enrollments](#arena-case-enrollments) with each
   Agent's corpus schema, and `admin runtime-record show|forget-migration` to read
   [an Agent's runtime record](#an-agents-runtime-record) and forget a migration note in it, and
-  `admin platform-admin|access-requests|organizations|applications|agent-lease|archive|connections`
+  `admin platform-admin|access-requests|organizations|applications|agent-lease|archive|connections|gateway`
   to [administer the install and repair any Organization's Agents](#platform-administration), all
   as a signed-in Cayu platform administrator;
 - `admin runtimes|cleanup|activity-reader` for
@@ -2918,6 +2918,9 @@ evaluation's requests, made with its own key, count apart as `by_evaluation`; Cl
 no times, so in a time window they still cover every page read (`evaluations_windowed: false`). `usage request` shows one request (`X-Cayu-Request-Id`) and its
 settlement, or with `--evidence` its retained evidence.
 
+A platform administrator reads every Organization's month at once with `cayu cloud admin
+gateway usage` ([Platform administration](#platform-administration)).
+
 `usage month` is the Organization's usage and cost for one UTC calendar month (`YYYY-MM`, the
 current month by default), counted by the time the Gateway received each request. It has one row
 per model and price, and per evaluation for an evaluation's own key, each with its requests,
@@ -3454,6 +3457,7 @@ cayu cloud admin archive show my-agent --organization org_123
 cayu cloud admin archive confirm-exit my-agent --organization org_123 --kind agent_task \
   --subject TASK --reason "The task's container is gone."
 cayu cloud admin connections move-model-credentials
+cayu cloud admin gateway usage 2026-10 [--organization org_123]
 ```
 
 - `platform-admin list` names each platform administrator with who granted the access and
@@ -3494,6 +3498,11 @@ cayu cloud admin connections move-model-credentials
 - `connections move-model-credentials` moves the credentials an earlier Cloud kept for model
   connections with the app's into the model credential store, and prints how many; run again,
   it moves nothing.
+- `gateway usage` is the whole install's Gateway usage for one UTC month (`YYYY-MM`, the current
+  month by default): the report `gateway usage month` gives an Organization, for every
+  Organization on the install, or only the one `--organization` names. It is measured usage at
+  admitted prices (`reconciliation: not_verified`), not a reconciled bill. A Cloud from before
+  this report answers `admin_command_unsupported`.
 
 The commands that name another Organization's Agent take its exact slug and `--organization`,
 the Organization that owns it.

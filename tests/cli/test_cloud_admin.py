@@ -4,6 +4,7 @@ Agent call Cloud's routes with the request shapes Cloud takes."""
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -55,6 +56,7 @@ def test_help_lists_every_admin_command(capsys: pytest.CaptureFixture[str]) -> N
         "runtimes",
         "cleanup",
         "activity-reader",
+        "gateway",
     ):
         assert command in help_text
 
@@ -63,6 +65,18 @@ def test_help_lists_every_admin_command(capsys: pytest.CaptureFixture[str]) -> N
     ("arguments", "method", "path", "body"),
     [
         (["platform-admin", "list"], "GET", "/v1/admin/platform-admins", None),
+        (
+            ["gateway", "usage", "2026-10"],
+            "GET",
+            "/v1/admin/gateway/usage?month=2026-10",
+            None,
+        ),
+        (
+            ["gateway", "usage", "2026-10", "--organization", "org_2"],
+            "GET",
+            "/v1/admin/gateway/usage?month=2026-10&organization_id=org_2",
+            None,
+        ),
         (["access-requests", "list"], "GET", "/v1/admin/access-requests", None),
         (
             ["access-requests", "list", "--status", "pending", "--limit", "20", "--cursor", "c1"],
@@ -578,3 +592,29 @@ def test_activity_reader_restart_without_a_reader_changes_nothing(
     assert code == 2
     assert output["error"]["category"] == "activity_reader_not_set_up"
     assert all(request.method == "GET" for request in fake.requests)
+
+
+def test_gateway_usage_defaults_to_the_current_utc_month(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    month = datetime.now(UTC).strftime("%Y-%m")
+    fake = cloud(
+        {("GET", f"/v1/admin/gateway/usage?month={month}"): httpx.Response(200, json={"rows": []})}
+    )
+
+    code, output = _run(["gateway", "usage"], capsys)
+
+    assert (code, output["operation"]) == (0, "admin.gateway.usage"), output
+    assert len(fake.requests) == 1
+
+
+def test_gateway_usage_refuses_a_malformed_month_before_anything_is_sent(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({})
+
+    code, output = _run(["gateway", "usage", "2026-1"], capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == "invalid_input"
+    assert fake.requests == []
