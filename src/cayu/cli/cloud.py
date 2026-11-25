@@ -60,6 +60,7 @@ from cayu.cli._cloud_compound import MISSION_WRITES as COMPOUND_MISSION_WRITES
 from cayu.cli._cloud_compound import add_compound_parser, compound_command
 from cayu.cli._cloud_connections import (
     AGENT_ACTIONS,
+    ConnectionCheckFailedError,
     add_connections_parsers,
     add_models_parser,
     connections_command,
@@ -980,7 +981,9 @@ def _run_cloud(arguments: argparse.Namespace) -> int:
     return exit_status
 
 
-def _cloud_failure(exc: Exception, *, render: Callable[[dict[str, Any]], str] | None = None) -> int:
+def _cloud_failure(
+    exc: Exception, *, render: Callable[[dict[str, Any]], str | None] | None = None
+) -> int:
     if isinstance(exc, (CloudApiError, CloudAuthError, CloudCommandError)):
         category, message = exc.category, str(exc)
     elif isinstance(exc, OSError):
@@ -1027,6 +1030,7 @@ def _cloud_failure(exc: Exception, *, render: Callable[[dict[str, Any]], str] | 
             ConsoleError,
             CloudSettingsError,
             CloudEvalError,
+            ConnectionCheckFailedError,
             OperatorCheckFailedError,
             ServiceStillSwitchingError,
             SourceDownloadError,
@@ -1049,8 +1053,10 @@ def _cloud_failure(exc: Exception, *, render: Callable[[dict[str, Any]], str] | 
     if isinstance(exc, _CloudServicePublicationError):
         error.update(exc.details)
         error["publication_error"] = exc.publication_error
-    if render is not None:
-        print(render(error), file=sys.stderr)
+    # A renderer answers None for a failure it has no text for, which prints the JSON envelope.
+    text = None if render is None else render(error)
+    if text is not None:
+        print(text, file=sys.stderr)
         return 2
     print(
         json.dumps(

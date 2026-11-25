@@ -196,6 +196,7 @@ _REPORTED_API_REFUSALS = frozenset(
         (404, "agent_not_found"),
         (404, "connection_not_found"),
         (404, "slot_unbound"),
+        (409, "checked_by_gateway"),
         (409, "connection_bound"),
         (409, "connection_exists"),
         (422, "agent_unknown"),

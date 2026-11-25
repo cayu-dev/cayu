@@ -1804,6 +1804,107 @@ def test_reconnecting_a_ready_connection_polls_until_the_sign_in_completes(
     assert len(_completions(fake)) == 3
 
 
+_USER_CODE = "WXYZ-1234"
+
+
+def _device_code(request: httpx.Request, *, status: int = 200) -> httpx.Response:
+    """Cloud's answer to a sign-in by device code: a polled one with the code to enter."""
+
+    started = json.loads(_polling(request, status=status).content)
+    return httpx.Response(status, json={**started, "user_code": _USER_CODE})
+
+
+@pytest.mark.parametrize("browser", [True, False])
+def test_a_device_code_sign_in_prints_the_code_before_opening_the_page_and_polls(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    pauses: list[float],
+    browser: bool,
+) -> None:
+    fake = cloud(
+        {
+            ("POST", "/v1/connections"): partial(_device_code, status=201),
+            _COMPLETE: _answers(_PENDING, _PENDING, _COMPLETED),
+        }
+    )
+    seen_before_opening: list[str] = []
+
+    def opened(url: str) -> bool:
+        seen_before_opening.append(capsys.readouterr().err)
+        return url == _CHAT_LINK
+
+    monkeypatch.setattr(_cloud_connections.webbrowser, "open", opened)
+    no_browser = [] if browser else ["--no-browser"]
+
+    code = main(
+        ["cloud", "connections", "add", "example-chat", "--name", "example-chat", *no_browser]
+    )
+
+    assert code == 0
+    printed = capsys.readouterr()
+    shown = "".join(seen_before_opening) + printed.err
+    assert "open this link and enter the code" in shown
+    assert f"  {_CHAT_LINK}\n\n  Code: {_USER_CODE}\n" in shown
+    assert len(seen_before_opening) == (1 if browser else 0)
+    if browser:
+        assert f"Code: {_USER_CODE}" in seen_before_opening[0]
+    assert printed.out == "example-chat is connected to Example Workspace.\n"
+    port = json.loads(fake.requests[0].content)["return_port"]
+    assert _completions(fake) == [{"state": f"{_STATE}.{port}"}] * 3
+    assert _STATE not in shown + printed.out
+
+
+def test_a_device_code_sign_in_with_json_prints_the_connection_and_the_code_on_stderr(
+    cloud, capsys: pytest.CaptureFixture[str], pauses: list[float]
+) -> None:
+    cloud({_CHAT_AUTHORIZE: _device_code, _COMPLETE: _answers(_PENDING, _COMPLETED)})
+
+    code = main(["cloud", "connections", "authorize", "example-chat", "--json", "--no-browser"])
+    printed = capsys.readouterr()
+
+    assert code == 0
+    output = json.loads(printed.out)
+    assert (output["result"], output["sign_in"]) == (_CHAT_READY, "completed")
+    assert f"Code: {_USER_CODE}" in printed.err
+    assert _USER_CODE not in printed.out
+    assert _STATE not in printed.out + printed.err
+
+
+def test_a_device_code_sign_in_that_expires_says_how_to_go_on(
+    cloud, capsys: pytest.CaptureFixture[str], pauses: list[float]
+) -> None:
+    refusal = {"detail": {"code": "state_expired", "message": "The sign-in expired."}}
+    cloud(
+        {
+            _CHAT_AUTHORIZE: _device_code,
+            _COMPLETE: _answers(_PENDING, httpx.Response(409, json=refusal)),
+        }
+    )
+
+    code, output = _run(["connections", "authorize", "example-chat", "--no-browser"], capsys)
+
+    assert code != 0
+    assert output["error"]["code"] == "state_expired"
+    assert "cayu cloud connections authorize example-chat" in output["error"]["message"]
+
+
+def test_no_wait_on_a_device_code_sign_in_prints_neither_the_link_nor_the_codes(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def with_device_code(request: httpx.Request) -> httpx.Response:
+        started = json.loads(_device_code(request).content)
+        return httpx.Response(200, json={**started, "device_code": "device-secret"})
+
+    cloud({**_catalog(None), _CHAT_AUTHORIZE: with_device_code})
+
+    code, output = _run(["connections", "authorize", "example-chat", "--no-wait", "--json"], capsys)
+
+    assert code == 0
+    assert not {"state", "authorization_url", "user_code", "device_code"} & set(output["result"])
+    assert "device-secret" not in json.dumps(output)
+
+
 @pytest.mark.parametrize("missing", ["state", "authorization_url"])
 def test_a_poll_answer_without_its_state_or_link_stops_with_a_command_error(
     cloud, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, missing: str
@@ -2136,16 +2237,32 @@ def test_check_prints_each_services_result(cloud, capsys: pytest.CaptureFixture[
 
 
 def test_check_with_json_prints_the_envelope(cloud, capsys: pytest.CaptureFixture[str]) -> None:
+    cloud({("POST", "/v1/connections/erp/check"): httpx.Response(200, json=_CHECK)})
+
+    code, output = _run(["connections", "check", "erp", "--json"], capsys)
+    assert code == 0
+    assert output == {"ok": True, "operation": "connections.check", "result": _CHECK}
+
+
+def test_a_check_that_leaves_the_connection_in_error_fails(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
     failed = {**_CHECK, "status": "error", "error": "auth_failed", "services": []}
     cloud({("POST", "/v1/connections/erp/check"): httpx.Response(200, json=failed)})
 
     code, output = _run(["connections", "check", "erp", "--json"], capsys)
-    assert code == 0
-    assert output["operation"] == "connections.check"
-    assert output["result"] == failed
+    assert code != 0
+    assert output["ok"] is False
+    assert output["error"]["category"] == "connection_check_failed"
+    assert output["error"]["code"] == "auth_failed"
+    assert output["error"]["message"] == (
+        "erp is in error (auth_failed). See it with `cayu cloud connections show erp`."
+    )
+    assert output["error"]["result"] == failed
 
-    assert main(["cloud", "connections", "check", "erp"]) == 0
-    assert capsys.readouterr().out == "erp: error (auth_failed)\n"
+    assert main(["cloud", "connections", "check", "erp"]) == 2
+    printed = capsys.readouterr()
+    assert (printed.out, printed.err) == ("", "erp: error (auth_failed)\n")
 
 
 @pytest.mark.parametrize(
@@ -2155,7 +2272,7 @@ def test_check_with_json_prints_the_envelope(cloud, capsys: pytest.CaptureFixtur
             "ready",
             "host_unreachable",
             None,
-            "The check couldn't reach the SAP host. (host_unreachable)",
+            "The check couldn't reach the connection's host. (host_unreachable)",
         ),
         (
             "ready",
@@ -2210,11 +2327,346 @@ def test_check_says_why_the_check_itself_failed_and_what_to_do(
     }
     cloud({("POST", "/v1/connections/erp/check"): httpx.Response(200, json=failed)})
 
-    assert main(["cloud", "connections", "check", "erp"]) == 0
-    heading, explained = capsys.readouterr().out.splitlines()
-    assert heading == f"erp: {status}"
+    code = main(["cloud", "connections", "check", "erp"])
+    printed = capsys.readouterr()
     unchanged = " The connection's status is unchanged; try again later."
-    assert explained == said + (unchanged if check_error.endswith("_unreachable") else "")
+    said += unchanged if check_error.endswith("_unreachable") else ""
+    if status == "error":
+        assert (code, printed.out) == (2, "")
+        assert printed.err.splitlines() == [f"erp: {status}", said]
+    else:
+        assert (code, printed.err) == (0, "")
+        assert printed.out.splitlines() == [f"erp: {status}", f"Warning: {said}"]
+
+
+_AUTH_FAILED = {
+    **_CHECK,
+    "status": "error",
+    "error": "auth_failed",
+    "check_error": "auth_failed",
+    "check_message": "SAP rejected the client secret.",
+    "services": [],
+}
+_UNREACHABLE = {
+    **_CHECK,
+    "check_error": "host_unreachable",
+    "check_message": "The SAP host didn't answer.",
+    "services": [],
+}
+_UNREACHABLE_WARNING = (
+    "The SAP host didn't answer. (host_unreachable) The connection's status is unchanged; "
+    "try again later."
+)
+
+
+@pytest.mark.parametrize(
+    ("command", "route"),
+    [
+        (
+            ["add", "sap", "--name", "erp", "--credential", "base_url=https://s4.example.test"],
+            ("POST", "/v1/connections"),
+        ),
+        (
+            ["rotate", "erp", "--credential", "base_url=https://s4.example.test"],
+            ("PUT", "/v1/connections/erp/credential"),
+        ),
+        (["check", "erp", "--json"], ("POST", "/v1/connections/erp/check")),
+    ],
+)
+def test_a_write_cloud_answers_with_a_failed_check_fails(
+    cloud, capsys: pytest.CaptureFixture[str], command: list[str], route: tuple[str, str]
+) -> None:
+    cloud(
+        {
+            _LIST_CONNECTORS: httpx.Response(200, json=_CONNECTORS),
+            ("GET", "/v1/connections/erp"): httpx.Response(200, json=_CHECK),
+            route: httpx.Response(201 if route[0] == "POST" else 200, json=_AUTH_FAILED),
+        }
+    )
+
+    code, output = _run(["connections", *command], capsys)
+
+    assert code == 2
+    assert output == {
+        "ok": False,
+        "error": {
+            "category": "connection_check_failed",
+            "code": "auth_failed",
+            "message": "erp is in error: SAP rejected the client secret. (auth_failed)",
+            "result": _AUTH_FAILED,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("command", "route"),
+    [
+        (
+            ["add", "sap", "--name", "erp", "--credential", "base_url=https://s4.example.test"],
+            ("POST", "/v1/connections"),
+        ),
+        (
+            ["rotate", "erp", "--credential", "base_url=https://s4.example.test"],
+            ("PUT", "/v1/connections/erp/credential"),
+        ),
+        (["check", "erp", "--json"], ("POST", "/v1/connections/erp/check")),
+    ],
+)
+def test_a_check_that_couldnt_finish_succeeds_with_a_warning(
+    cloud, capsys: pytest.CaptureFixture[str], command: list[str], route: tuple[str, str]
+) -> None:
+    cloud(
+        {
+            _LIST_CONNECTORS: httpx.Response(200, json=_CONNECTORS),
+            ("GET", "/v1/connections/erp"): httpx.Response(200, json=_CHECK),
+            route: httpx.Response(201 if route[0] == "POST" else 200, json=_UNREACHABLE),
+        }
+    )
+
+    code = main(["cloud", "connections", *command])
+    printed = capsys.readouterr()
+
+    assert code == 0
+    output = json.loads(printed.out)
+    assert output["ok"] is True
+    assert output["result"] == _UNREACHABLE
+    assert output["warnings"] == [_UNREACHABLE_WARNING]
+    assert printed.err.splitlines()[-1] == f"Warning: {_UNREACHABLE_WARNING}"
+
+
+_ROLE = {
+    "name": "team-bedrock",
+    "connector": "bedrock-role",
+    "status": "error",
+    "error": "not_checked",
+}
+_ROLE_NOTE = (
+    "Waiting for Cayu Cloud's Gateway to check the role; read the connection again in a few "
+    "minutes."
+)
+
+
+@pytest.mark.parametrize(
+    ("command", "route"),
+    [
+        (
+            ["add", "bedrock-role", "--name", "team-bedrock", "--credential", "role_arn=ROLE"],
+            ("POST", "/v1/connections"),
+        ),
+        (
+            ["rotate", "team-bedrock", "--credential", "role_arn=ROLE"],
+            ("PUT", "/v1/connections/team-bedrock/credential"),
+        ),
+    ],
+)
+def test_a_role_the_gateway_hasnt_checked_yet_succeeds_with_a_note(
+    cloud, capsys: pytest.CaptureFixture[str], command: list[str], route: tuple[str, str]
+) -> None:
+    role_connector = {"id": "bedrock-role", "fields": [_field("role_arn", secret=False)]}
+    cloud(
+        {
+            _LIST_CONNECTORS: httpx.Response(200, json={"items": [role_connector]}),
+            ("GET", "/v1/connections/team-bedrock"): httpx.Response(200, json=_ROLE),
+            route: httpx.Response(201 if route[0] == "POST" else 200, json=_ROLE),
+        }
+    )
+
+    code = main(["cloud", "connections", *command])
+    printed = capsys.readouterr()
+
+    assert code == 0
+    output = json.loads(printed.out)
+    assert (output["ok"], output["result"], output["warnings"]) == (True, _ROLE, [_ROLE_NOTE])
+    assert printed.err.splitlines()[-1] == f"Warning: {_ROLE_NOTE}"
+
+
+def test_a_role_check_cloud_leaves_to_the_gateway_is_clouds_refusal(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    refusal = {"detail": {"code": "checked_by_gateway", "message": "The Gateway checks it."}}
+    cloud({("POST", "/v1/connections/team-bedrock/check"): httpx.Response(409, json=refusal)})
+
+    code, output = _run(["connections", "check", "team-bedrock", "--json"], capsys)
+
+    assert code == 2
+    assert output["error"]["code"] == "checked_by_gateway"
+    assert output["error"]["category"] != "connection_check_failed"
+    assert "The Gateway checks it." in output["error"]["message"]
+
+
+def test_an_error_that_isnt_waiting_for_a_check_still_fails(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failed = {**_ROLE, "error": "assume_role_failed"}
+    role_connector = {"id": "bedrock-role", "fields": [_field("role_arn", secret=False)]}
+    cloud(
+        {
+            _LIST_CONNECTORS: httpx.Response(200, json={"items": [role_connector]}),
+            ("POST", "/v1/connections"): httpx.Response(201, json=failed),
+        }
+    )
+
+    code, output = _run(
+        [
+            "connections",
+            "add",
+            "bedrock-role",
+            "--name",
+            "team-bedrock",
+            "--credential",
+            "role_arn=ROLE",
+        ],
+        capsys,
+    )
+
+    assert code == 2
+    assert (output["ok"], output["error"]["code"]) == (False, "assume_role_failed")
+
+
+def test_a_loopback_sign_in_that_completes_in_error_fails(
+    cloud, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    failed = {**_READY, "status": "error", "error": "exchange_failed"}
+    cloud(
+        {
+            ("POST", "/v1/connections/example-slack/authorize"): partial(_returning, status=200),
+            _COMPLETE: httpx.Response(200, json=failed),
+        }
+    )
+    browser = _Browser(monkeypatch, lambda state: (_RETURN, {"state": state, "code": "the-code"}))
+
+    code, output = _run(["connections", "authorize", "example-slack"], capsys)
+    browser.joined()
+
+    assert code == 2
+    assert output["ok"] is False
+    assert output["error"]["category"] == "connection_check_failed"
+    assert output["error"]["code"] == "exchange_failed"
+    assert output["error"]["result"] == failed
+
+
+def test_a_check_that_couldnt_finish_on_a_connection_in_error_names_both_reasons(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failed = {**_UNREACHABLE, "status": "error", "error": "auth_failed"}
+    cloud({("POST", "/v1/connections/erp/check"): httpx.Response(200, json=failed)})
+
+    code, output = _run(["connections", "check", "erp", "--json"], capsys)
+
+    assert code == 2
+    assert output["error"]["code"] == "auth_failed"
+    assert output["error"]["message"] == (
+        "erp is in error (auth_failed). The check also couldn't finish: " + _UNREACHABLE_WARNING
+    )
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "message"),
+    [
+        (
+            "role_not_assumable: AWS refused to assume the role.",
+            "role_not_assumable",
+            "team-bedrock is in error (role_not_assumable): AWS refused to assume the role. "
+            "See it with `cayu cloud connections show team-bedrock`.",
+        ),
+        (
+            "role_not_assumable",
+            "role_not_assumable",
+            "team-bedrock is in error (role_not_assumable). "
+            "See it with `cayu cloud connections show team-bedrock`.",
+        ),
+        (
+            "AWS refused: no such role",
+            None,
+            "team-bedrock is in error: AWS refused: no such role. "
+            "See it with `cayu cloud connections show team-bedrock`.",
+        ),
+    ],
+)
+def test_a_stored_error_gives_its_code_and_its_words_apart(
+    cloud, capsys: pytest.CaptureFixture[str], error: str, code: str | None, message: str
+) -> None:
+    role_connector = {"id": "bedrock-role", "fields": [_field("role_arn", secret=False)]}
+    cloud(
+        {
+            _LIST_CONNECTORS: httpx.Response(200, json={"items": [role_connector]}),
+            ("POST", "/v1/connections"): httpx.Response(201, json={**_ROLE, "error": error}),
+        }
+    )
+
+    exit_code, output = _run(
+        [
+            "connections",
+            "add",
+            "bedrock-role",
+            "--name",
+            "team-bedrock",
+            "--credential",
+            "role_arn=ROLE",
+        ],
+        capsys,
+    )
+
+    assert exit_code == 2
+    assert output["error"].get("code") == code
+    assert output["error"]["message"] == message
+
+
+def test_no_wait_on_a_connection_in_error_starts_its_sign_in_and_succeeds(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failed = {**_SIGN_IN, "status": "error", "error": "access_denied"}
+    cloud(
+        {
+            **_NO_WAIT_READS,
+            ("POST", "/v1/connections/example-slack/authorize"): httpx.Response(200, json=failed),
+        }
+    )
+
+    code, output = _run(
+        ["connections", "authorize", "example-slack", "--no-wait", "--json"], capsys
+    )
+
+    assert code == 0
+    assert output["ok"] is True
+    assert output["result"]["authorization_url"] == _SIGN_IN["authorization_url"]
+
+
+def test_a_completed_sign_in_that_left_the_connection_in_error_fails(
+    cloud, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    failed = {**_CHAT, "status": "error", "error": "exchange_failed"}
+    cloud(
+        {
+            _CHAT_AUTHORIZE: _polling,
+            _COMPLETE: _answers(httpx.Response(200, json={**failed, "sign_in": "completed"})),
+        }
+    )
+    monkeypatch.setattr(_cloud_sign_in, "sleep", lambda _seconds: None)
+
+    code, output = _run(["connections", "authorize", "example-chat", "--no-browser"], capsys)
+
+    assert code == 2
+    assert output["ok"] is False
+    assert output["error"]["category"] == "connection_check_failed"
+    assert output["error"]["code"] == "exchange_failed"
+    assert output["error"]["result"] == failed
+
+
+def test_a_completed_sign_in_whose_check_couldnt_finish_prints_a_warning(
+    cloud, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unreachable = {**_CHAT_READY, "check_error": "host_unreachable", "check_message": None}
+    answer = httpx.Response(200, json={**unreachable, "sign_in": "completed"})
+    cloud({_CHAT_AUTHORIZE: _polling, _COMPLETE: _answers(answer)})
+    monkeypatch.setattr(_cloud_sign_in, "sleep", lambda _seconds: None)
+
+    assert main(["cloud", "connections", "authorize", "example-chat", "--no-browser"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "example-chat is connected to Example Workspace.",
+        "Warning: The check couldn't reach the connection's host. (host_unreachable) The connection's "
+        "status is unchanged; try again later.",
+    ]
 
 
 _MISSING = httpx.Response(404, json={"detail": "Not Found"})

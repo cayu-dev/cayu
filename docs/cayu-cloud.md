@@ -3041,6 +3041,25 @@ arrangement or role in SAP. When the check itself fails, it prints why in words
 again later; a rejected credential or certificate (`auth_failed`, `certificate_rejected`) or a
 host this install doesn't allow (`host_not_allowed`) sets it to `error` until an admin fixes it.
 
+Cloud checks a connection the same way when `add` or `rotate` gives it a credential, and answers
+all three even when the check failed, so the command judges the answer. When it leaves the
+connection `error`, the command fails with exit status 2 and `connection_check_failed`: the
+error's `code` is `check_error`, or the connection's own `error` where the connection was already
+in error and this check only couldn't finish (a stored `code: message` gives its code alone),
+its `message` says why in words, naming both reasons where there are two, and its `result` is
+the connection Cloud answered, with each service's result; without `--json`, `check` prints its
+usual report on standard error instead. When only the check couldn't finish
+(`check_error` on a connection that isn't `error`, such as `host_unreachable`), the command
+succeeds with exit status 0 and the reason as a warning: in the envelope's `warnings`, and on
+standard error (`Warning: ...`) beside the JSON, or, for `check` without `--json`, in its report.
+A sign-in that completes with the connection in error fails the same way.
+
+A connection whose check hasn't run yet isn't a failure: Cloud's Gateway, not its API, checks a
+Bedrock role (`bedrock-role`), so `add` and `rotate` answer it `error` with `not_checked` until
+the Gateway has. The command succeeds and warns "Waiting for Cayu Cloud's Gateway to check the
+role; read the connection again in a few minutes."; `connections show` reads it again. `check`
+of such a connection fails with Cloud's refusal, `checked_by_gateway`.
+
 A GitHub App comes as `github-app`: its plain `app_id` (or client id, `Iv...`) and its
 unencrypted `private_key` from a file, the `.pem` GitHub generated. Cloud reads the App with
 the key when it is added, and its scopes are the App's repository permissions
@@ -3137,7 +3156,27 @@ once. A ready connection being reconnected keeps working meanwhile. `--port` isn
 command says so. A `--port` in use doesn't stop a connector that `cayu cloud connectors` lists
 with `"completion": "poll"`, and refuses any other (`sign_in_port_unavailable`) before it
 starts. It ends as above: the connected account, or with `--json` the envelope with
-`"sign_in": "completed"`. Cloud's refusal stops it with its code and what to do next:
+`"sign_in": "completed"`.
+
+A connector that signs in with a device code completes by poll and answers its `user_code` too. The command prints
+the link and the code before it opens the link (unless `--no-browser`): open the link, enter the
+code there and approve it, while the command waits and completes the sign-in as above. The code
+and the link go to standard error, also with `--json`, whose envelope carries neither, nor the
+sign-in's state.
+
+```console
+$ cayu cloud connections add example-chat --name example-chat --no-browser
+To connect example-chat, open this link and enter the code below; this command finishes connecting it.
+
+  https://connect.example.com/device
+
+  Code: WXYZ-1234
+
+Waiting for the sign-in. Ctrl-C stops waiting.
+example-chat is connected to Example Workspace.
+```
+
+Cloud's refusal stops a polled sign-in with its code and what to do next:
 `state_expired` (a sign-in lasts 10 minutes), `state_reused`, `state_unknown`,
 `connection_removed` (add it again), `access_denied`, `exchange_failed`, `account_changed`, or
 `sign_in_not_yours` (only the admin who started it completes it). When the time is up or you
@@ -3149,7 +3188,7 @@ waiting, so `--no-wait` refuses a connector that `cayu cloud connectors` lists w
 `"completion": "poll"` before starting anything (`sign_in_needs_wait`), and says to run the
 same command without `--no-wait` or connect it in the portal. Where the catalog doesn't say, the
 sign-in starts, and the command prints that instead of a link: `--json` carries neither the
-link nor the state. A Cayu Cloud whose answer has no `completion` signs in through the loopback
+link, the device code nor the state. A Cayu Cloud whose answer has no `completion` signs in through the loopback
 port, as above.
 
 A waiting command never prints or opens the sign-in's state, and `--json` doesn't carry it

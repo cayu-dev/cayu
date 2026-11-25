@@ -10,17 +10,24 @@ Credentials are read from files, never from the command line: `--key-file PATH` 
 FIELD=VALUE` only for a one-line field that isn't secret (`account`, `user`, a GitHub App's
 `app_id`, SAP's `base_url`), as Cloud's `GET /v1/connectors` describes each connector's fields.
 No answer ever holds a credential. `connections check` asks Cloud to test a connection that can
-be checked, such as SAP or a GitHub App, and prints each service's result. A GitHub App's binding names
-the repositories its slot may call with `bind --repository OWNER/NAME` (or `OWNER/*`), which Cloud
-checks with GitHub; `connections repositories NAME` lists those the App reaches. `connections
-bound` prints an Agent's bound slots and the ones its serving Release declares but nobody bound.
+be checked, such as SAP or a GitHub App, and prints each service's result. Cloud answers a check,
+and the add or rotate it runs, even when it failed: a command whose answer leaves the connection
+`error` fails (`ConnectionCheckFailedError`), and one whose check only couldn't finish
+(`check_error` on a connection that isn't `error`), or hasn't run yet (a Bedrock role's
+`not_checked`, until Cloud's Gateway checks it), succeeds with a warning. A GitHub App's
+binding names the repositories its slot may call with `bind --repository OWNER/NAME` (or
+`OWNER/*`), which Cloud checks with GitHub; `connections repositories NAME` lists those the App
+reaches. `connections bound` prints an Agent's bound slots and the ones its serving Release
+declares but nobody bound.
 
 A connector that signs in (Slack) takes no credential: an admin adds it without one, or starts
 its sign-in again with `connections authorize`, and Cloud answers the link where the person
 approves it, which these commands print and open. They then wait for the sign-in to come back
 to them and complete it (`_cloud_sign_in`), or, with `--no-wait`, leave it to the portal. One
 signed in through the install's Nango (`completion: "poll"`) comes back to nobody: the command
-asks Cloud to complete it until the person has approved it.
+asks Cloud to complete it until the person has approved it. One that signs in with a device code
+also answers the `user_code` the person enters on the linked page, which the command prints
+before it opens the page.
 
 `connections activity` lists the calls Agents made through a connection, newest first, since
 `--since` (a duration such as `7d` or a time with its offset; Cloud's default is the last 24
@@ -119,6 +126,9 @@ ACTIVITY_PAGING_UNAVAILABLE = (
 #: The most calls one `connections activity` page asks for, as Cloud allows.
 MAX_ACTIVITY_LIMIT = 500
 _DURATION = re.compile(r"([1-9][0-9]{0,5})([mhd])")
+#: A connection's `error` code, alone or before its message (`role_not_assumable: AWS ...`).
+_ERROR_CODE = re.compile(r"[a-z][a-z0-9_]*")
+_CODED_ERROR = re.compile(r"(?P<code>[a-z][a-z0-9_]*)(?:: (?P<said>.+))?", re.DOTALL)
 _DURATION_UNITS = {"m": "minutes", "h": "hours", "d": "days"}
 #: Cloud's refusal of repositories a GitHub App isn't installed on, which names every one.
 _UNREACHABLE = re.compile(r"(?P<head>.+? can't reach )(?P<names>.+?)(?P<tail>: it isn't .+)")
@@ -130,6 +140,33 @@ _MESSAGE_LIMIT = 512
 
 class CredentialArgumentError(ValueError):
     """A credential argument names no field, or its file can't be read."""
+
+
+class ConnectionCheckFailedError(CloudApiError):
+    """Cloud answered a check, add, rotate or sign-in with the connection in error;
+    `details` carries the connection, with each service's result where it was checked."""
+
+    def __init__(self, result: dict[str, Any]) -> None:
+        name = result.get("name")
+        check_error = result.get("check_error") or None
+        checked = _check_said(result)
+        if check_error is not None and check_error not in _TRANSIENT_CHECK_ERRORS:
+            # This check set the connection to error, for the reason it names.
+            code, message = check_error, f"{name} is in error: {checked}"
+        else:
+            # The connection was in error before: its own reason, then the check's, if any.
+            error_code, said = _connection_error(result.get("error"))
+            code = error_code or check_error
+            message = f"{name} is in error" + (f" ({error_code})" if error_code else "")
+            message += f": {said}" if said else ""
+            message += "" if message.endswith(".") else "."
+            message += (
+                f" The check also couldn't finish: {checked}"
+                if checked is not None
+                else f" See it with `cayu cloud connections show {name}`."
+            )
+        super().__init__("connection_check_failed", message, code=code)
+        self.details: dict[str, Any] = {"result": result}
 
 
 @dataclass(frozen=True)
@@ -277,14 +314,15 @@ def add_connections_parsers(
             "Ask Cloud to test the connection now: that its credential signs in (a GitHub App's "
             "key reads the App), and, for SAP, one small read of each service it holds, "
             "printing each service's result. A rejected credential or certificate, or a host "
-            "the install doesn't allow, sets the connection to error."
+            "the install doesn't allow, sets the connection to error and the command fails; "
+            "a host it couldn't reach leaves the status as it was, with a warning."
         ),
     )
     check.add_argument("name")
     check.add_argument(
         "--json", action="store_true", help="Print the JSON envelope instead of a table."
     )
-    check.set_defaults(_cloud_render=render_check)
+    check.set_defaults(_cloud_render=render_check, _cloud_render_failure=render_check_failure)
 
     repositories = actions.add_parser(
         "repositories",
@@ -458,7 +496,7 @@ def render_sign_in(outcome: Mapping[str, Any]) -> str | None:
 
     result = outcome["result"]
     if outcome.get("sign_in") == "completed":
-        return connected(result)
+        return "\n".join([connected(result), *_warning_lines(outcome)])
     if result.get("completion") == "poll":
         return (
             f"{result['name']} is waiting for its sign-in, which completes only while a command "
@@ -515,7 +553,7 @@ def render_models(outcome: Mapping[str, Any]) -> str:
 #: A connection check's own failures in words, for a Cayu Cloud that doesn't say them itself
 #: (`check_message`).
 _CHECK_ERRORS = {
-    "host_unreachable": "The check couldn't reach the SAP host.",
+    "host_unreachable": "The check couldn't reach the connection's host.",
     "token_url_unreachable": "The check couldn't reach the token URL.",
     "auth_failed": "SAP rejected the connection's credential; an admin should check or rotate it.",
     "certificate_rejected": (
@@ -529,6 +567,14 @@ _CHECK_ERRORS = {
 #: The check's failures that leave the connection's status as it was; every other one sets it
 #: to error.
 _TRANSIENT_CHECK_ERRORS = frozenset({"host_unreachable", "token_url_unreachable"})
+#: The codes of a connection that is `error` only until a check that hasn't run yet: Cloud's
+#: Gateway, not its API, checks a Bedrock role (`bedrock-role`).
+_PENDING_CHECKS = {
+    "not_checked": (
+        "Waiting for Cayu Cloud's Gateway to check the role; read the connection again in a "
+        "few minutes."
+    ),
+}
 
 
 def render_check(outcome: Mapping[str, Any]) -> str:
@@ -541,15 +587,9 @@ def render_check(outcome: Mapping[str, Any]) -> str:
         error = error.get("message") or error.get("code")
     heading = f"{result.get('name')}: {result.get('status') or 'unknown'}"
     lines = [heading + (f" ({error})" if error else "")]
-    check_error = result.get("check_error")
-    if check_error:
-        said = result.get("check_message") or _CHECK_ERRORS.get(check_error, "The check failed.")
-        then = (
-            " The connection's status is unchanged; try again later."
-            if check_error in _TRANSIENT_CHECK_ERRORS
-            else ""
-        )
-        lines.append(f"{said} ({check_error}){then}")
+    if result.get("status") == "error" and (said := _check_said(result)) is not None:
+        lines.append(said)
+    lines.extend(_warning_lines(outcome))
     services = result.get("services") or []
     if services:
         lines.append("")
@@ -567,6 +607,83 @@ def render_check(outcome: Mapping[str, Any]) -> str:
             )
         )
     return "\n".join(lines)
+
+
+def render_check_failure(error: Mapping[str, Any]) -> str | None:
+    """A check that left the connection in error, as `render_check` prints it; any other
+    failure has no text form."""
+
+    result = error.get("result")
+    if error.get("category") != "connection_check_failed" or not isinstance(result, Mapping):
+        return None
+    return render_check({"result": result})
+
+
+def _check_said(result: Mapping[str, Any]) -> str | None:
+    """Why the check itself couldn't use the connection, in words with its code, and whether
+    that left its status as it was; None where the check didn't fail."""
+
+    check_error = result.get("check_error")
+    if not check_error:
+        return None
+    said = result.get("check_message") or _CHECK_ERRORS.get(check_error, "The check failed.")
+    then = (
+        " The connection's status is unchanged; try again later."
+        if check_error in _TRANSIENT_CHECK_ERRORS
+        else ""
+    )
+    return f"{said} ({check_error}){then}"
+
+
+def _connection_error(error: Any) -> tuple[str | None, str | None]:
+    """A connection's `error` as its code and what it says in words: a mapping's `code` and
+    `message`, or Cloud's string, a code alone or `code: message`. Only a string shaped like a
+    code is taken for one; any other is only words."""
+
+    if isinstance(error, Mapping):
+        code, said = error.get("code"), error.get("message")
+    elif isinstance(error, str) and (coded := _CODED_ERROR.fullmatch(error)):
+        code, said = coded["code"], coded["said"]
+    else:
+        code, said = None, error
+    return (
+        code if isinstance(code, str) and _ERROR_CODE.fullmatch(code) else None,
+        safe_text(said, _MESSAGE_LIMIT) if isinstance(said, str) and said else None,
+    )
+
+
+def _warning_lines(outcome: Mapping[str, Any]) -> list[str]:
+    return [f"Warning: {warning}" for warning in outcome.get("warnings") or ()]
+
+
+def _judged(arguments: argparse.Namespace, outcome: dict[str, Any]) -> dict[str, Any]:
+    """``outcome`` of a write Cloud answers with the connection it checked or connected, even
+    when that failed: a `ConnectionCheckFailedError` where a check that ran left the connection
+    in error; where only the check couldn't finish, or hasn't run yet (`_PENDING_CHECKS`), the
+    outcome with that as a warning, also printed to standard error when the command prints
+    JSON."""
+
+    result = outcome["result"]
+    codes = (result.get("check_error"), _connection_error(result.get("error"))[0])
+    pending = next(
+        (
+            _PENDING_CHECKS[code]
+            for code in codes
+            if isinstance(code, str) and code in _PENDING_CHECKS
+        ),
+        None,
+    )
+    if result.get("status") == "error" and pending is None:
+        raise ConnectionCheckFailedError(result)
+    said = pending or _check_said(result)
+    if said is None:
+        return outcome
+    in_text = not getattr(arguments, "json", False) and (
+        arguments.connections_command == "check" or outcome.get("sign_in") == "completed"
+    )
+    if not in_text:
+        print(f"Warning: {said}", file=sys.stderr)
+    return {**outcome, "warnings": [said]}
 
 
 def render_activity(outcome: Mapping[str, Any]) -> str:
@@ -850,7 +967,10 @@ def _connections_action(
             )
         if "credential" not in payload:
             _refuse_unwaited(client, arguments.connector)
-        result = _printable(client.request("POST", _CONNECTIONS, payload=payload))
+            result = _printable(client.request("POST", _CONNECTIONS, payload=payload))
+        else:
+            result = client.request("POST", _CONNECTIONS, payload=payload)
+            return _judged(arguments, {"operation": "connections.add", "result": result})
     elif action in AGENT_ACTIONS:
         result = _agent_action(arguments, client, application_id)
     else:
@@ -873,6 +993,7 @@ def _connections_action(
             result = _printable(client.request("POST", f"{path}/authorize"))
         elif action == "check":
             result = client.request("POST", f"{path}/check")
+            return _judged(arguments, {"operation": "connections.check", "result": result})
         elif action == "repositories":
             result = _repositories(client, arguments.name, path)
         elif action == "activity":
@@ -899,6 +1020,7 @@ def _connections_action(
                 lambda: _credential_fields(client, client.request("GET", path).get("connector")),
             )
             result = client.request("PUT", f"{path}/credential", payload={"credential": credential})
+            return _judged(arguments, {"operation": "connections.rotate", "result": result})
         else:
             client.request("DELETE", path)
             result = {"name": arguments.name, "removed": True}
@@ -1001,7 +1123,7 @@ def _returned(
     state = returning_state(url, listener.port)
     if state is None:
         print(_PORTAL_ONLY, file=sys.stderr)
-        return {"operation": operation, "result": started}
+        return {"operation": operation, "result": _printable(started)}
     name = started["name"]
     again = f"cayu cloud connections authorize {name}"
     link = listener.opening(url)
@@ -1046,7 +1168,7 @@ def _returned(
         raise _may_have_connected(name) from None
     except KeyboardInterrupt:
         raise _stopped_waiting(name) from None
-    return {"operation": operation, "result": result, "sign_in": "completed"}
+    return _judged(arguments, {"operation": operation, "result": result, "sign_in": "completed"})
 
 
 def _polled(
@@ -1058,6 +1180,7 @@ def _polled(
     name = started["name"]
     again = f"cayu cloud connections authorize {name}"
     state, url = started.get("state"), started.get("authorization_url")
+    user_code = started.get("user_code")
     if not isinstance(state, str) or not isinstance(url, str):
         raise _command_error(
             "sign_in_unfinishable",
@@ -1070,11 +1193,19 @@ def _polled(
                 f"{name} signs in without coming back to this command, so --port isn't used.",
                 file=sys.stderr,
             )
-        print(
-            f"Approve {name} in your browser; this command finishes connecting it. If no "
-            f"browser opens, open this link:\n\n  {url}\n",
-            file=sys.stderr,
-        )
+        if isinstance(user_code, str) and user_code:
+            # The page asks for the code, so it is printed before the browser takes the screen.
+            print(
+                f"To connect {name}, open this link and enter the code below; this command "
+                f"finishes connecting it.\n\n  {url}\n\n  Code: {user_code}\n",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Approve {name} in your browser; this command finishes connecting it. If no "
+                f"browser opens, open this link:\n\n  {url}\n",
+                file=sys.stderr,
+            )
         if not arguments.no_browser:
             webbrowser.open(url)
         print("Waiting for the sign-in. Ctrl-C stops waiting.", file=sys.stderr)
@@ -1098,11 +1229,14 @@ def _polled(
         if hint is None:
             raise
         raise _hinted(exc, hint) from None
-    return {
-        "operation": f"connections.{arguments.connections_command}",
-        "result": {key: value for key, value in answer.items() if key != "sign_in"},
-        "sign_in": "completed",
-    }
+    return _judged(
+        arguments,
+        {
+            "operation": f"connections.{arguments.connections_command}",
+            "result": {key: value for key, value in answer.items() if key != "sign_in"},
+            "sign_in": "completed",
+        },
+    )
 
 
 def _poll_refusal_hint(code: str | None, name: str) -> str | None:
@@ -1167,10 +1301,15 @@ def _completes_by_poll(client: CloudApiClient, connector: object) -> bool:
 
 
 def _printable(started: dict[str, Any]) -> dict[str, Any]:
-    """A sign-in's answer to print without waiting: never its state, nor for one that
-    completes by poll the link, which connects nothing without a waiting command."""
+    """A sign-in's answer to print without waiting: never its state or a `device_code`, nor
+    for one that completes by poll the link or the `user_code`, which connect nothing without
+    a waiting command."""
 
-    hidden = {"state", "authorization_url"} if started.get("completion") == "poll" else {"state"}
+    hidden = (
+        {"state", "device_code", "authorization_url", "user_code"}
+        if started.get("completion") == "poll"
+        else {"state", "device_code"}
+    )
     return {key: value for key, value in started.items() if key not in hidden}
 
 
