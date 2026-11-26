@@ -1170,6 +1170,7 @@ async def run_task_worker(
                         task_store,
                         recovered_interrupted_task_handler,
                         worker_id=worker_id,
+                        metrics=poller.metrics,
                         lease_seconds=lease_seconds,
                         query=query,
                         after=continuation_after,
@@ -4984,6 +4985,7 @@ async def _run_recovered_interrupted_task_handler(
     execution_grace_s: float | None = None,
     interrupt_on_cancel: bool = True,
     event_budget_check: EventBudgetCheck | None = None,
+    metrics: DurableWorkerMetrics | None = None,
 ) -> InterruptedTaskContinuationClaimPage:
     """Scan one bounded page and supervise its optional continuation claim."""
 
@@ -5069,19 +5071,25 @@ async def _run_recovered_interrupted_task_handler(
 
     # Session/history reads and backoff can outlast a lease. Supervise the
     # entire continuation, including its bound decision, as owned handler work.
-    await _handle_with_heartbeat(
-        app,
-        task_store,
-        task,
-        continue_with_bound,
-        worker_id,
-        lease_seconds,
-        recover_interrupted_authority_loss=True,
-        execution_timeout_s=execution_timeout_s,
-        execution_grace_s=execution_grace_s,
-        interrupt_on_cancel=interrupt_on_cancel,
-        event_budget_check=event_budget_check,
-    )
+    if metrics is not None:
+        metrics.handler_started()
+    try:
+        await _handle_with_heartbeat(
+            app,
+            task_store,
+            task,
+            continue_with_bound,
+            worker_id,
+            lease_seconds,
+            recover_interrupted_authority_loss=True,
+            execution_timeout_s=execution_timeout_s,
+            execution_grace_s=execution_grace_s,
+            interrupt_on_cancel=interrupt_on_cancel,
+            event_budget_check=event_budget_check,
+        )
+    finally:
+        if metrics is not None:
+            metrics.handler_finished()
     return page
 
 
