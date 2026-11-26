@@ -49,6 +49,10 @@ def test_every_preset_gets_a_pinned_workflow_that_needs_no_secrets(
     assert all((len(line) - len(line.lstrip())) % 2 == 0 for line in code)
     uses = [line.strip() for line in code if line.strip().startswith("- uses:")]
     assert uses and all(_PINNED_ACTION.match(line) for line in uses), uses
+    # An exact uv release whose bundled certificate authorities are all trusted: uv before
+    # 0.13.4 shipped a compromised one.
+    (uv_version,) = re.findall(r'^ +version: "(\d+\.\d+\.\d+)"$', workflow, re.MULTILINE)
+    assert tuple(map(int, uv_version.split("."))) >= (0, 13, 4)
     # Only a commented step names a secret; the default run needs none.
     assert not any("secrets." in line for line in code)
     commands = _commands(workflow)

@@ -72,6 +72,6 @@
     "evals/CAPABILITY.md": "6c6fb9a6b68576372eae80f18a57519c7cf3da57db3f4f668d639f20204e15d4",
     "observability/CAPABILITY.md": "19cfb82dd66198521a28242b3946386d8af2d08438a05a549b6e53b9400b91d7",
     "cayu-objectives.toml": "21d1ff3185bebdcb45c4a0986d136357f50147891684b0ccbd7e28a8a59420ca",
-    ".github/workflows/ci.yml": "5ffce13ff65201a00ff80aa52d4b1eb57e8bed2ba3bc39fb6bf47995b1887ab3"
+    ".github/workflows/ci.yml": "0335772e31115bb41445d81f4fd9b1a30d088ce790f1b99f6ea597c12102c3e4"
   }
 }

@@ -73,6 +73,6 @@
     "service.py": "c6014a2d773fe480559a48e479fbf5728ddda0ee2750b3242cdda6373612fe2d",
     "tests/test_public_service_security.py": "754e4bd5015e2aaae8ccddcf084b37e58a40f8ed9b234f50937ac1cb0d0f9a68",
     "cayu-objectives.toml": "21d1ff3185bebdcb45c4a0986d136357f50147891684b0ccbd7e28a8a59420ca",
-    ".github/workflows/ci.yml": "304e1c0d171a4e2ecb70c27432af7de8450c2f86c516975b673cf0ccf753c08c"
+    ".github/workflows/ci.yml": "8644d446a463cd28306fc8282102993f8a883483da25b1795457faa6a94ad97f"
   }
 }

@@ -188,6 +188,6 @@
     "tests/test_generated_routes.py": "31d562c7c353d64b8bbe975ae3ee16dc0c52d68eb437f8f4bef1a8111753be4d",
     "tests/test_background_revocation.py": "9dd35a416a7445f045414cb5fe8a1c3175eb7177cb06dc62cbcd919002ca6c3e",
     "cayu-objectives.toml": "21d1ff3185bebdcb45c4a0986d136357f50147891684b0ccbd7e28a8a59420ca",
-    ".github/workflows/ci.yml": "a8ef5af294cdd487c0625042fe11657aa32746852a3397cb165f5aac6662a452"
+    ".github/workflows/ci.yml": "5f452e4eb2142be99d5d84e52637b0a226c0d6b4745b5f297360a4e984a526ec"
   }
 }

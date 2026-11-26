@@ -82,6 +82,6 @@
     "agents/reviewer.py": "22f690ae401d18d3669e95f10356564fa9ae7d1115cee0736d2800ea5b9dc1bf",
     "tests/test_coding_composition.py": "3b9c5b1515e2061326b2350db91c103e2be2b33e16b2bf4d202b815737a893a5",
     "cayu-objectives.toml": "21d1ff3185bebdcb45c4a0986d136357f50147891684b0ccbd7e28a8a59420ca",
-    ".github/workflows/ci.yml": "3fe307dfedcbf81ffb2552e2b5a8f3f0f22ea1c8e0fdf5be2e8d6ab2389fdb89"
+    ".github/workflows/ci.yml": "121c4a5908cf6e74fad0d2962ae5dcf0aa2ec1972245c1bf50e512ba31c6e946"
   }
 }

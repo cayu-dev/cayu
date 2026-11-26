@@ -73,6 +73,6 @@
     "tests/test_restart.py": "359771f7dc19789af4ec00addcfda4707dfce33918fac1470a3c6c94591efae2",
     "tests/test_spend_cap.py": "9a6be1f609760e000f9283d404185bb58b6153cb33c855f50f125386c03c9da1",
     "cayu-objectives.toml": "59465e7f9d7a206165a5e4f229785dfe52982621b5d689ed131a8596ffc60acf",
-    ".github/workflows/ci.yml": "3fe307dfedcbf81ffb2552e2b5a8f3f0f22ea1c8e0fdf5be2e8d6ab2389fdb89"
+    ".github/workflows/ci.yml": "121c4a5908cf6e74fad0d2962ae5dcf0aa2ec1972245c1bf50e512ba31c6e946"
   }
 }
