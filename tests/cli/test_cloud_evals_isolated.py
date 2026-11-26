@@ -306,6 +306,10 @@ _INCOMPLETE_RECEIPT = {
                     "status": "error",
                     "category": "provider_failure",
                     "code": "execution_failed",
+                    "error_type": "ModelProviderError",
+                    "provider": "example",
+                    "provider_status": "503",
+                    "provider_code": "overloaded",
                     "trial_count": 2,
                 },
                 {
@@ -364,7 +368,8 @@ def test_runs_show_names_incomplete_cases_why_and_the_spend(
         "Evaluation evl_1: completed, 2 of 3 cases incomplete",
         "Cases: 2 incomplete, 1 pass (accuracy 0.5)",
         "Case refund-denial: 3 of 3 trials incomplete",
-        "  error, provider_failure, execution_failed (2 trials)",
+        "  error, provider_failure, execution_failed: example 503 overloaded: "
+        "ModelProviderError (2 trials)",
         "  error, setup_failure: RuntimeError: seed table missing",
         "Case refund-escalation: 1 of 1 trial incomplete",
         "  error, limit_reached, max_steps",

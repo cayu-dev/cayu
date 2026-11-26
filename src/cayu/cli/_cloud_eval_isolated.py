@@ -349,14 +349,17 @@ def _incomplete_lines(receipt: Any) -> list[str]:
 
 
 def _reason_text(reason: Mapping[str, Any]) -> str:
-    """``error, provider_failure, execution_failed: TimeoutError: ... (2 trials)``."""
+    """``error, provider_failure, session_failed: example 503 overloaded: ModelProviderError``,
+    then the message and ``(2 trials)`` when the reason has them."""
 
     def field(name: str) -> str | None:
         value = reason.get(name)
         return _text(value) if isinstance(value, str) and value else None
 
     codes = [field(name) for name in ("status", "category", "limit", "code")]
-    evidence = [field(name) for name in ("error_type", "message")]
+    call = [field(name) for name in ("provider", "provider_status", "provider_code")]
+    failed_call = " ".join(item for item in call if item)
+    evidence = [failed_call, field("error_type"), field("message")]
     text = ", ".join(item for item in codes if item) or "no reason given"
     if any(evidence):
         text += ": " + ": ".join(item for item in evidence if item)

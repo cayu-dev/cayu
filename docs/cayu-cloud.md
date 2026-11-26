@@ -2267,7 +2267,8 @@ take an isolated run's id (`evl_...`), and any other id as the live Agent's own 
 `completed` says only that every trial produced a result, so the status line also counts the
 incomplete cases (`completed, 2 of 3 cases incomplete`), and each case with incomplete trials
 gets a line per reason Cayu Cloud names: the trial's status, failure category, limit or code,
-and the error it raised, with how many trials it holds for. Where Cloud records the
+the model provider call that failed (provider, HTTP status and error code) and the error it
+raised, with how many trials it holds for. Where Cloud records the
 evaluation's model spend, a `Spend:` line gives what settled calls spent (measured) and what
 unsettled ones still hold (reserved), and whether the figure is final; a reserved amount left
 on a final spend is held for calls whose outcome is unknown, not for calls still running.
