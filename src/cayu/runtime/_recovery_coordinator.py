@@ -60,6 +60,7 @@ from cayu.approvals.tools import (
     PendingToolApproval,
     PendingToolCallApproval,
     ToolApprovalDecision,
+    ToolApprovalProfileAdoptionRefused,
     ToolApprovalRecoveryOutcome,
     ToolApprovalRecoveryRequest,
     ToolApprovalRequest,
@@ -2271,6 +2272,22 @@ class RecoveryCoordinator:
             approval=request if foreground_gate is None else None,
             paused_tool_exposure=candidate_round.tool_exposure,
         )
+        if profile_adoption is not None:
+            # Effect intents keep their original profile. Moving the round's
+            # authority would make its unresolved calls impossible to reconcile.
+            effect_owner = ToolEffectStateOwner(self._session_store)
+            for call in candidate_round.tool_calls:
+                effect = await effect_owner.resolve_call(
+                    loaded_session,
+                    tool_round_id=candidate_round.tool_round_id,
+                    tool_call_id=call.tool_call_id,
+                )
+                if effect is not None and effect.terminal is None:
+                    raise ToolApprovalProfileAdoptionRefused(
+                        "The paused round has an unresolved external tool effect bound to "
+                        "the previous execution profile. Settle it with the application "
+                        "version that prepared it before adopting a new profile."
+                    )
         registered_agent = invocation_context.registered_agent
         registered_provider = invocation_context.registered_provider
         registered_environment = invocation_context.registered_environment
