@@ -84,6 +84,7 @@ from cayu.evals.execution_reporting import (
     write_corpus_execution_result,
 )
 from cayu.evals.memory_attribution import EvalMemoryAttributionEvidenceV1
+from cayu.evals.models import EvalProviderError
 from cayu.evals.published import (
     PublishedModelJudgeDetail,
     PublishedRootStatusDetail,
@@ -93,7 +94,7 @@ from cayu.evals.result_contract import EVAL_TRIAL_OUTPUT_MAX_PREVIEW_BYTES
 from cayu.evals.result_presentation import present_eval_result
 from cayu.evals.runner import EvalPlan, _blocked_assertion_results, run_eval_plan
 from cayu.evals.trial_policy import EvalSuiteTrialPolicyV1
-from cayu.failure_evidence import FailureEvidence
+from cayu.failure_evidence import FAILURE_EVIDENCE_MESSAGE_MAX_CHARS, FailureEvidence
 from cayu.memory import ContextExposurePage
 from cayu.memory.base import AutomaticRecallPolicy
 from cayu.memory.context import (
@@ -117,6 +118,7 @@ from cayu.storage.memory import InMemoryKnowledgeStore, KnowledgeAccessScope, Kn
 from cayu.tools import AlwaysRequireApprovalToolPolicy
 from cayu.tools.search import SearchTextTool
 from cayu.vaults import SecretRedactor
+from cayu.vaults.redaction import REDACTED_SECRET
 from cayu.workspaces import LocalWorkspace, WorkspaceBranchRequest
 from cayu.workspaces.revisions import (
     WorkspaceRevisionObservationLimits,
@@ -156,6 +158,7 @@ def _corpus(
     price_book: PriceBook | None = None,
     expected_output: str = "Approved",
     include_root_status: bool = True,
+    evidence_policy: EvaluationEvidencePolicySpec | None = None,
 ) -> EvalCorpusDocument:
     suite = EvalSuiteSpec.create(
         id="refund-regressions",
@@ -178,7 +181,7 @@ def _corpus(
     )
     return EvalCorpusDocument.create(
         target_key=target_key,
-        evidence_policy=EvaluationEvidencePolicySpec.standard(),
+        evidence_policy=evidence_policy or EvaluationEvidencePolicySpec.standard(),
         pricing_profile=(None if price_book is None else pricing_profile_identity(price_book)),
         suites=(suite,),
         cases=(case,),
@@ -1843,6 +1846,102 @@ def test_corpus_trial_whose_provider_failed_publishes_no_failure_text():
     report = render_corpus_execution_html(result)
     assert "Candidate run: failed (provider_failure)." in report
     assert "provider exploded" not in report
+    # Its identifiers are published, never its message.
+    assert trial.provider_error == EvalProviderError(
+        error_type="RuntimeError", classification="failure", provider_name="failing"
+    )
+
+
+_PROVIDER_SECRET = "secret-token"
+
+
+class _LongFailingProvider(ModelProvider):
+    name = "failing"
+
+    async def stream(self, request):
+        del request
+        raise RuntimeError(f"rejected {_PROVIDER_SECRET}; " + "\u00e9" * 3000)
+        yield ModelStreamEvent.completed({"finish_reason": "stop"})
+
+
+def _failing_target(
+    policy: EvaluationEvidencePolicySpec, *, environment_name: str | None = None
+) -> CorpusTarget:
+    app = CayuApp(enable_logging=False, secret_redactor=SecretRedactor(_PROVIDER_SECRET))
+    app.register_provider(_LongFailingProvider(), default=True)
+    app.register_agent(AgentSpec(name="agent", model="fixture-model"))
+    return CorpusTarget(
+        key="refund-agent",
+        app=app,
+        request_base=RunRequest(
+            agent_name="agent", messages=[], max_steps=1, environment_name=environment_name
+        ),
+        application_release_id="release",
+        evidence_policy=policy,
+    )
+
+
+def test_policy_opting_into_provider_error_text_publishes_it_masked_and_bounded():
+    policy = EvaluationEvidencePolicySpec.create(include_provider_error_text=True)
+
+    result = asyncio.run(
+        run_corpus_suite(
+            _failing_target(policy),
+            _corpus(trials=1, evidence_policy=policy),
+            "refund-regressions",
+        )
+    )
+
+    trial = result.run.cases[0].trials[0]
+    assert trial.execution_failure_category == "provider_failure"
+    assert trial.provider_error == EvalProviderError(
+        error_type="RuntimeError", classification="failure", provider_name="failing"
+    )
+    evidence = trial.failure_evidence
+    assert evidence is not None
+    assert evidence.session_id is None
+    reason = evidence.exception_message
+    assert reason is not None
+    assert reason.startswith(f"rejected {REDACTED_SECRET}; \u00e9")
+    assert reason.endswith("...[truncated]")
+    assert len(reason.encode()) <= FAILURE_EVIDENCE_MESSAGE_MAX_CHARS
+    published = corpus_execution_result_to_json(result)
+    assert _PROVIDER_SECRET not in published
+    assert corpus_execution_result_from_json(published) == result
+
+
+def test_provider_error_text_policy_leaves_setup_failures_as_they_were():
+    def setup_failure(policy: EvaluationEvidencePolicySpec):
+        result = asyncio.run(
+            run_corpus_suite(
+                _failing_target(policy, environment_name="no_environment"),
+                _corpus(trials=1, evidence_policy=policy),
+                "refund-regressions",
+            )
+        )
+        return result.run.cases[0].trials[0]
+
+    default = setup_failure(EvaluationEvidencePolicySpec.standard())
+    opted_in = setup_failure(EvaluationEvidencePolicySpec.create(include_provider_error_text=True))
+
+    assert default.execution_failure_category == "setup_failure"
+    assert default.failure_evidence is not None
+    assert opted_in.failure_evidence == default.failure_evidence
+    assert (default.provider_error, opted_in.provider_error) == (None, None)
+
+
+def test_provider_error_text_policy_keeps_the_default_policy_revision():
+    standard = EvaluationEvidencePolicySpec.standard()
+    opted_in = EvaluationEvidencePolicySpec.create(include_provider_error_text=True)
+
+    assert "include_provider_error_text" not in standard.model_dump(mode="json")
+    assert standard == EvaluationEvidencePolicySpec.create(include_provider_error_text=False)
+    assert opted_in.revision != standard.revision
+    assert opted_in.model_dump(mode="json")["include_provider_error_text"] is True
+    assert {standard.revision, opted_in.revision} <= (
+        EvaluationEvidencePolicySpec.supported_revisions()
+    )
+    assert EvaluationEvidencePolicySpec.policy_for_revision(opted_in.revision) == opted_in
 
 
 def test_corpus_execution_distinguishes_safe_evidence_preparation_failures(monkeypatch):

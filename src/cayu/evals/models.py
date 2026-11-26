@@ -63,7 +63,7 @@ from cayu.evals.trial_policy import EvalSuiteTrialPolicyV1
 from cayu.evals.workflow_target import RetainedWorkflowEvalOutput, WorkflowEvalOutputEvidenceV1
 from cayu.evals.workspace_fixtures import WorkspaceFixtureIdentityV1
 from cayu.events import Event, EventType
-from cayu.failure_evidence import FailureEvidence
+from cayu.failure_evidence import FailureClassification, FailureEvidence
 from cayu.memory.attribution import MemoryAttribution
 from cayu.messages import Message, MessageRole, TextPart
 from cayu.sessions.records import Session, SessionStatus
@@ -264,6 +264,48 @@ EvalExecutionLimit = Literal[
 ]
 
 
+# A provider's error code is an identifier, not text: a run of letters, digits and
+# a few separators, without whitespace.
+EVAL_PROVIDER_ERROR_CODE_MAX_CHARS = 128
+EVAL_PROVIDER_ERROR_CODE_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$"
+
+
+class EvalProviderError(BaseModel):
+    """What a trial whose run ended in ``provider_failure`` records of the failure.
+
+    Identifiers only, never the provider's message: ``error_type`` is the
+    failure's exception class name and ``classification`` comes from the
+    ``session.failed`` event; ``provider_name``, ``status_code`` and
+    ``provider_error_code`` come from the ``model.error`` that ended the
+    session's last model attempt. A field is ``None`` when the events did not
+    record it or it does not look like an identifier.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    error_type: StrictStr | None = Field(
+        default=None,
+        max_length=128,
+        pattern=r"^[A-Za-z_][A-Za-z0-9_]*$",
+        exclude_if=lambda value: value is None,
+    )
+    classification: FailureClassification | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    provider_name: StrictStr | None = Field(
+        default=None, min_length=1, max_length=256, exclude_if=lambda value: value is None
+    )
+    status_code: StrictInt | None = Field(
+        default=None, ge=100, le=599, exclude_if=lambda value: value is None
+    )
+    provider_error_code: StrictStr | None = Field(
+        default=None,
+        max_length=EVAL_PROVIDER_ERROR_CODE_MAX_CHARS,
+        pattern=EVAL_PROVIDER_ERROR_CODE_PATTERN,
+        exclude_if=lambda value: value is None,
+    )
+
+
 def failure_evidence_reason(evidence: FailureEvidence | None) -> str | None:
     """The failure's exception type and message, as Python prints an exception's last line."""
 
@@ -420,6 +462,9 @@ class EvalTrialResult(BaseModel):
     failure_evidence: FailureEvidence | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    provider_error: EvalProviderError | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     failure_capture: WorkflowFailureCapture | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -535,6 +580,11 @@ class EvalTrialResult(BaseModel):
             self.execution_failure_category == "limit_reached"
         ):
             raise ValueError("A run limit is recorded exactly when a run limit stopped the run.")
+        if (
+            self.provider_error is not None
+            and self.execution_failure_category != "provider_failure"
+        ):
+            raise ValueError("A provider error is recorded only for a provider failure.")
         if self.failure_capture is not None and (
             self.execution_status != "failed"
             or self.failure_capture.session_id != self.session_id

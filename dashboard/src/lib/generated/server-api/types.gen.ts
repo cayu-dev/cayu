@@ -9571,6 +9571,41 @@ export type EvalNewDestination = {
 export type EvalOutcome = 'passed' | 'failed' | 'unavailable' | 'error';
 
 /**
+ * EvalProviderError
+ *
+ * What a trial whose run ended in ``provider_failure`` records of the failure.
+ *
+ * Identifiers only, never the provider's message: ``error_type`` is the
+ * failure's exception class name and ``classification`` comes from the
+ * ``session.failed`` event; ``provider_name``, ``status_code`` and
+ * ``provider_error_code`` come from the ``model.error`` that ended the
+ * session's last model attempt. A field is ``None`` when the events did not
+ * record it or it does not look like an identifier.
+ */
+export type EvalProviderError = {
+    /**
+     * Classification
+     */
+    classification?: 'deadline' | 'timeout' | 'interruption' | 'failure' | 'unknown' | null;
+    /**
+     * Error Type
+     */
+    error_type?: string | null;
+    /**
+     * Provider Error Code
+     */
+    provider_error_code?: string | null;
+    /**
+     * Provider Name
+     */
+    provider_name?: string | null;
+    /**
+     * Status Code
+     */
+    status_code?: number | null;
+};
+
+/**
  * EvalReport
  */
 export type EvalReport = {
@@ -12703,6 +12738,10 @@ export type EvaluationEvidencePolicySpec = {
      * Include Event Payloads
      */
     include_event_payloads?: false;
+    /**
+     * Include Provider Error Text
+     */
+    include_provider_error_text?: boolean;
     /**
      * Include Tool Arguments
      */
@@ -19191,6 +19230,7 @@ export type PublishedEvalTrialResult = {
     message: string;
     operation_outcomes?: OperationOutcomeSummary | null;
     output: EvalTrialOutputPreviewV1;
+    provider_error?: EvalProviderError | null;
     /**
      * Score
      */

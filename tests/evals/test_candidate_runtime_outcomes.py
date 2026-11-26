@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+from datetime import UTC, datetime
 from typing import get_args
 
 import pytest
@@ -32,12 +33,21 @@ from cayu.evals import (
     render_html_report,
     run_eval_suite,
 )
-from cayu.evals.models import EvalExecutionLimit, ProbeRequirements
-from cayu.evals.runner import _TRACEBACK_TRUNCATION_MARKER, _TRIAL_TRACEBACK_MAX_CHARS
+from cayu.evals.models import (
+    EvalExecutionLimit,
+    EvalProviderError,
+    EvalTrialResult,
+    ProbeRequirements,
+)
+from cayu.evals.runner import (
+    _TRACEBACK_TRUNCATION_MARKER,
+    _TRIAL_TRACEBACK_MAX_CHARS,
+    _provider_error,
+)
 from cayu.events import Event, EventType
 from cayu.failure_evidence import FAILURE_EVIDENCE_MESSAGE_MAX_CHARS, FailureEvidence
 from cayu.observability.hooks import RuntimeHook, RuntimeHookContext
-from cayu.providers import ModelProvider, ModelStreamEvent
+from cayu.providers import ModelProvider, ModelProviderError, ModelStreamEvent
 from cayu.runtime._run_limits import RunLimitController
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.runtime.stop_policy import StopLimit
@@ -247,6 +257,7 @@ def test_environment_refused_at_setup_is_an_environment_failure(store_case):
 
 
 _SECRET = "s3cr3t-token-value"
+_EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 class _RefusingFactory(EnvironmentFactory):
@@ -372,6 +383,98 @@ def test_failed_session_with_its_snapshot_keeps_the_failure_on_its_assertions():
     assert assertion.message == trial.error
     # A provider's error can quote what the candidate sent it; it records no failure evidence.
     assert trial.failure_evidence is None
+    # It records the failure's identifiers instead.
+    assert trial.provider_error == EvalProviderError(
+        error_type="RuntimeError", classification="failure", provider_name="exploding"
+    )
+
+
+class _RateLimitedProvider(ModelProvider):
+    name = "limited"
+
+    def __init__(self, error_code: str) -> None:
+        self.error_code = error_code
+
+    async def stream(self, request):
+        if request is not None:
+            raise ModelProviderError(
+                f"key {_SECRET} is over its rate limit for this prompt",
+                provider="example-provider",
+                status_code=429,
+                error_code=self.error_code,
+                retryable=False,
+            )
+        yield ModelStreamEvent.completed({"finish_reason": "stop"})
+
+
+@pytest.mark.parametrize(
+    ("error_code", "published_code"),
+    [
+        ("rate_limit_exceeded", "rate_limit_exceeded"),
+        # Text, an over-long value or a registered secret is not a code.
+        ("you sent: Refund order 42", None),
+        ("x" * 129, None),
+        (_SECRET, None),
+    ],
+)
+def test_provider_failure_publishes_identifiers_and_no_message(error_code, published_code):
+    app = CayuApp(enable_logging=False, secret_redactor=SecretRedactor(_SECRET))
+    app.register_provider(_RateLimitedProvider(error_code), default=True)
+    app.register_agent(AgentSpec(name="agent", model="fake-model"))
+
+    result = asyncio.run(run_eval_suite(app, _case(_request(), FinalOutputContains("done"))))
+
+    trial = result.cases[0].trials[0]
+    assert trial.execution_failure_category == "provider_failure"
+    assert trial.failure_evidence is None
+    assert trial.provider_error == EvalProviderError(
+        error_type="ModelProviderError",
+        classification="failure",
+        provider_name="limited",
+        status_code=429,
+        provider_error_code=published_code,
+    )
+    assert "rate limit" not in trial.provider_error.model_dump_json()
+
+
+def test_provider_error_masks_a_name_and_drops_an_identifier_holding_a_secret():
+    events = [
+        Event(type=EventType.SESSION_STARTED, session_id="session"),
+        Event(
+            type=EventType.MODEL_ERROR,
+            session_id="session",
+            payload={"provider_name": f"gateway-{_SECRET}", "status_code": 502},
+        ),
+        Event(
+            type=EventType.SESSION_FAILED,
+            session_id="session",
+            payload={"error": "failed", "error_type": f"Error_{_SECRET.replace('-', '_')}"},
+        ),
+    ]
+
+    error = _provider_error(events, redactor=SecretRedactor(_SECRET.replace("-", "_")))
+
+    assert error is not None
+    assert error.model_dump(mode="json") == {
+        "provider_name": f"gateway-{_SECRET}",
+        "status_code": 502,
+    }
+    masked = _provider_error(events, redactor=SecretRedactor(_SECRET))
+    assert masked is not None and masked.provider_name == f"gateway-{REDACTED_SECRET}"
+    assert _provider_error(events[:1], redactor=SecretRedactor()) is None
+
+
+def test_provider_error_is_recorded_only_for_a_provider_failure():
+    with pytest.raises(ValueError, match="only for a provider failure"):
+        EvalTrialResult(
+            trial_number=1,
+            status=EvalStatus.ERROR,
+            error="Session failed.",
+            execution_failure_category="execution_failure",
+            provider_error=EvalProviderError(status_code=500),
+            started_at=_EPOCH,
+            completed_at=_EPOCH,
+        )
 
 
 class _UndeclarableProbesAssertion(EvalAssertion):

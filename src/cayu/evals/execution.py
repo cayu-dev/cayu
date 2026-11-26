@@ -1824,6 +1824,7 @@ async def _run_compiled_corpus_suite(
         ),
         workflow_execution_profile_fingerprint=plan.workflow_execution_profile_fingerprint,
         eval_reviewer=validated_target.eval_reviewer,
+        include_provider_error_text=validated_target.evidence_policy.include_provider_error_text,
     )
     if plan.workflow_execution_profile_fingerprint is not None:
         try:
@@ -1909,6 +1910,7 @@ async def _run_compiled_corpus_trials(
         trial_request_transform=plan.trial_request_transform,
         execution_capacity=execution_capacity,
         eval_reviewer=plan.target.eval_reviewer,
+        include_provider_error_text=plan.target.evidence_policy.include_provider_error_text,
     )
 
 

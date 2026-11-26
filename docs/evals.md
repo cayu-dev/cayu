@@ -2486,6 +2486,21 @@ record no failure evidence, so a published result keeps no text of theirs: a
 provider's error can quote what the candidate sent it. The direct trial's `error`
 and the session's events still have it.
 
+A `provider_failure` trial records the failure's identifiers in `provider_error`,
+which a published corpus result keeps: `error_type` (the exception's class name),
+`classification`, `provider_name`, the HTTP `status_code` and `provider_error_code`,
+read from the run outcome's failure. A field is left out when the events did not
+record it; an error type or code that is not an identifier (a code is at most 128
+characters, without whitespace) or that holds a registered secret is left out too.
+
+A trusted application owner can also publish a provider failure's message with
+`EvaluationEvidencePolicySpec.create(include_provider_error_text=True)` on the
+execution target and its corpus. The message then goes in `failure_evidence`,
+masked and bounded as an environment failure's is. A provider's error can quote
+what the candidate sent it, and only registered secrets are masked, so turning
+this on can publish prompt text. The option is off by default, and a policy that
+leaves it off keeps its revision.
+
 The HTML reports, `cayu eval failures` and `cayu eval runs show` show this as
 `Candidate run: failed (<category>): <type>: <message>`, or `Candidate run:
 failed (<category>).` without a message, `(limit_reached: <limit>)` for a

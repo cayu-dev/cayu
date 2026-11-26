@@ -20442,7 +20442,10 @@ its case expects that stop, an assertion failing on it makes every assertion
 `unavailable`. An
 `environment_failure` or `setup_failure` comes with `failure_evidence` whose `exception_message`
 says why, masked and bounded like a failed tool call's and without session identity; the other
-categories carry no exception text. Missing usage remains unavailable. Campaign comparison binds package,
+categories carry no exception text. A `provider_failure` comes with `provider_error`, the
+failure's error type, classification, provider name, HTTP status and error code, identifiers
+only; the evidence policy's opt-in `include_provider_error_text` also publishes its masked
+message. Missing usage remains unavailable. Campaign comparison binds package,
 cohort, scorer, execution profile, budget, and retry identities; static rescoring
 uses retained facts and never dispatches candidate or judge work. See
 [benchmark campaigns](benchmark-campaigns.md) for supported modes and acceptance.

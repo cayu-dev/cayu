@@ -19720,6 +19720,84 @@
         "title": "EvalOutcome",
         "type": "string"
       },
+      "EvalProviderError": {
+        "additionalProperties": false,
+        "description": "What a trial whose run ended in ``provider_failure`` records of the failure.\n\nIdentifiers only, never the provider's message: ``error_type`` is the\nfailure's exception class name and ``classification`` comes from the\n``session.failed`` event; ``provider_name``, ``status_code`` and\n``provider_error_code`` come from the ``model.error`` that ended the\nsession's last model attempt. A field is ``None`` when the events did not\nrecord it or it does not look like an identifier.",
+        "properties": {
+          "classification": {
+            "anyOf": [
+              {
+                "enum": [
+                  "deadline",
+                  "timeout",
+                  "interruption",
+                  "failure",
+                  "unknown"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Classification"
+          },
+          "error_type": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Type"
+          },
+          "provider_error_code": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:/-]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Error Code"
+          },
+          "provider_name": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Name"
+          },
+          "status_code": {
+            "anyOf": [
+              {
+                "maximum": 599.0,
+                "minimum": 100.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status Code"
+          }
+        },
+        "title": "EvalProviderError",
+        "type": "object"
+      },
       "EvalReport": {
         "additionalProperties": false,
         "properties": {
@@ -26156,6 +26234,11 @@
             "const": false,
             "default": false,
             "title": "Include Event Payloads",
+            "type": "boolean"
+          },
+          "include_provider_error_text": {
+            "default": false,
+            "title": "Include Provider Error Text",
             "type": "boolean"
           },
           "include_tool_arguments": {
@@ -38850,6 +38933,16 @@
           },
           "output": {
             "$ref": "#/components/schemas/EvalTrialOutputPreviewV1"
+          },
+          "provider_error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EvalProviderError"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "score": {
             "anyOf": [

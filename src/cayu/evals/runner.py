@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import inspect
 import math
+import re
 import traceback
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
@@ -82,6 +83,8 @@ from cayu.evals.memory_attribution import (
 from cayu.evals.models import (
     ARTIFACT_PROBE_MAX_BYTES,
     ARTIFACT_PUBLIC_TEXT_MAX_BYTES,
+    EVAL_PROVIDER_ERROR_CODE_MAX_CHARS,
+    EVAL_PROVIDER_ERROR_CODE_PATTERN,
     WORKSPACE_PROBE_MAX_BYTES,
     ArtifactContentProbe,
     ArtifactProbeRequirement,
@@ -91,6 +94,7 @@ from cayu.evals.models import (
     EvalExecutionFailureCategory,
     EvalExecutionLimit,
     EvalOutcome,
+    EvalProviderError,
     EvalRun,
     EvalStatus,
     EvalTrialResult,
@@ -176,6 +180,7 @@ from cayu.sessions._terminal_evidence import (
     TERMINAL_EVENT_TYPES,
 )
 from cayu.sessions.event_queries import EventQuery
+from cayu.sessions.outcomes import RunOutcome
 from cayu.sessions.records import EventRecord, RunnerObservedEventIdentity, Session, SessionStatus
 from cayu.sessions.requests import RunRequest, copy_run_request
 from cayu.sessions.terminal_evidence import (
@@ -268,7 +273,8 @@ _APPROVAL_STOP_FAILURE_FIELDS = frozenset({"error", "error_type", "failure_evide
 # The candidate-run failures whose reason a trial records, and a corpus result publishes,
 # in failure_evidence. Their message describes the trial's environment or setup. A
 # provider's or the candidate's own failure can quote what the candidate was sent or did,
-# so those stay a category without text.
+# so those stay a category without text, unless the evidence policy opts into a
+# provider's text.
 _FAILURE_CATEGORIES_WITH_PUBLISHED_REASON: frozenset[EvalExecutionFailureCategory] = frozenset(
     {"environment_failure", "setup_failure"}
 )
@@ -1079,6 +1085,7 @@ async def _run_eval_suite_with_public_projection(
     workflow_target: WorkflowEvalTarget | None = None,
     workflow_execution_profile_fingerprint: str | None = None,
     eval_reviewer: ApproveAsProposedReviewer | None = None,
+    include_provider_error_text: bool = False,
 ) -> tuple[EvalRun, dict[str, tuple[_EvalTrialPublicData, ...]]]:
     """Run a corpus suite and return its separate runner-owned public sidecar."""
 
@@ -1101,6 +1108,7 @@ async def _run_eval_suite_with_public_projection(
         workflow_target=workflow_target,
         workflow_execution_profile_fingerprint=workflow_execution_profile_fingerprint,
         eval_reviewer=eval_reviewer,
+        include_provider_error_text=include_provider_error_text,
     )
     if public_data is None:
         raise RuntimeError("Corpus execution lost its runner-owned public projection.")
@@ -1122,6 +1130,7 @@ async def _run_claimed_suite_trials_with_public_projection(
     trial_request_transform: TrialRequestTransform | None = None,
     execution_capacity: EvalExecutionCapacity | None = None,
     eval_reviewer: ApproveAsProposedReviewer | None = None,
+    include_provider_error_text: bool = False,
 ) -> None:
     """Run the trials of a corpus suite that ``trial_claims`` hands this process.
 
@@ -1145,6 +1154,7 @@ async def _run_claimed_suite_trials_with_public_projection(
         execution_capacity=execution_capacity,
         trial_claims=trial_claims,
         eval_reviewer=eval_reviewer,
+        include_provider_error_text=include_provider_error_text,
     )
 
 
@@ -1171,6 +1181,7 @@ async def _run_eval_suite(
     workflow_instance_tracker: _WorkflowInstanceTracker | None = None,
     price_book: PriceBook | None = None,
     eval_reviewer: ApproveAsProposedReviewer | None = None,
+    include_provider_error_text: bool = False,
 ) -> tuple[EvalRun, dict[str, tuple[_EvalTrialPublicData, ...]] | None]:
     execution = await _execute_eval_suite(
         app,
@@ -1193,6 +1204,7 @@ async def _run_eval_suite(
         workflow_instance_tracker=workflow_instance_tracker,
         price_book=price_book,
         eval_reviewer=eval_reviewer,
+        include_provider_error_text=include_provider_error_text,
     )
     started_at = execution.started_at
     results = execution.results
@@ -1241,11 +1253,14 @@ async def _execute_eval_suite(
     trial_claims: _TrialClaims | None = None,
     price_book: PriceBook | None = None,
     eval_reviewer: ApproveAsProposedReviewer | None = None,
+    include_provider_error_text: bool = False,
 ) -> _SuiteExecution:
     if not isinstance(app, CayuApp):
         raise TypeError("run_eval_suite requires a CayuApp.")
     if eval_reviewer is not None and type(eval_reviewer) is not ApproveAsProposedReviewer:
         raise TypeError("eval_reviewer must be an exact ApproveAsProposedReviewer or None.")
+    if type(include_provider_error_text) is not bool:
+        raise TypeError("include_provider_error_text must be a bool.")
     if price_book is not None and type(price_book) is not PriceBook:
         raise TypeError("run_eval_suite price_book must be an exact PriceBook or None.")
     if type(suite) is not EvalSuite:
@@ -1403,6 +1418,7 @@ async def _execute_eval_suite(
             workflow_execution_profile_fingerprint=(workflow_execution_profile_fingerprint),
             trial_claims=trial_claims,
             eval_reviewer=eval_reviewer,
+            include_provider_error_text=include_provider_error_text,
         )
     return _SuiteExecution(
         suite=suite,
@@ -1514,6 +1530,7 @@ async def _run_suite_cases(
     workflow_execution_profile_fingerprint: str | None,
     trial_claims: _TrialClaims | None = None,
     eval_reviewer: ApproveAsProposedReviewer | None = None,
+    include_provider_error_text: bool = False,
 ) -> tuple[
     list[EvalCaseResult],
     dict[str, tuple[_EvalTrialPublicData, ...]] | None,
@@ -1540,6 +1557,7 @@ async def _run_suite_cases(
             workflow_execution_profile_fingerprint=(workflow_execution_profile_fingerprint),
             pricing=pricing,
             eval_reviewer=eval_reviewer,
+            include_provider_error_text=include_provider_error_text,
         )
         return result
 
@@ -3201,6 +3219,7 @@ async def _run_case_once_with_public_projection(
     workflow_execution_profile_fingerprint: str | None = None,
     pricing: _ValidatedPricingSnapshot | None = None,
     eval_reviewer: ApproveAsProposedReviewer | None = None,
+    include_provider_error_text: bool = False,
 ) -> tuple[EvalTrialResult, _EvalTrialPublicData | None]:
     if workflow_target is not None:
         if run_id is None:
@@ -3247,6 +3266,7 @@ async def _run_case_once_with_public_projection(
             pricing=pricing,
             workspace_scope=workspace_scope,
             eval_reviewer=eval_reviewer,
+            include_provider_error_text=include_provider_error_text,
         )
 
 
@@ -3269,6 +3289,7 @@ async def _run_session_case_once(
     pricing: _ValidatedPricingSnapshot | None,
     workspace_scope: AsyncExitStack,
     eval_reviewer: ApproveAsProposedReviewer | None = None,
+    include_provider_error_text: bool = False,
 ) -> tuple[EvalTrialResult, _EvalTrialPublicData | None]:
     """Run one trial as a session of ``app``, capture its evidence and evaluate it.
 
@@ -3899,7 +3920,9 @@ async def _run_session_case_once(
         elif _stopped_awaiting_approval(session, events):
             failure_category = _AWAITING_APPROVAL
     failure_evidence: FailureEvidence | None = None
-    if failure_category in _FAILURE_CATEGORIES_WITH_PUBLISHED_REASON:
+    if failure_category in _FAILURE_CATEGORIES_WITH_PUBLISHED_REASON or (
+        include_provider_error_text and failure_category == "provider_failure"
+    ):
         failure_evidence = _candidate_failure_evidence(
             (
                 root_failure_event
@@ -3911,6 +3934,11 @@ async def _run_session_case_once(
             run_exception,
             redactor=app._secret_redactor,
         )
+    provider_error = (
+        _provider_error(events, redactor=app._secret_redactor)
+        if failure_category == "provider_failure"
+        else None
+    )
     # Without a terminal snapshot, the drained runtime stream is the run's only record.
     execution_failed = not_evaluated_reason is not None and session is None
     from cayu.budgets.usage import count_model_steps_with_usage
@@ -3953,6 +3981,7 @@ async def _run_session_case_once(
             execution_failure_category=failure_category,
             execution_limit=execution_limit,
             failure_evidence=failure_evidence,
+            provider_error=provider_error,
             usage_evidence_state=usage_state,
             trial_number=trial_number,
             status=status,
@@ -4901,6 +4930,51 @@ def _candidate_failure_evidence(
         exception_message=message or None,
     )
     return FailureEvidence.model_validate(_redacted_failure_evidence(snapshot, redactor=redactor))
+
+
+def _provider_error(
+    events: Sequence[Event], *, redactor: SecretRedactor
+) -> EvalProviderError | None:
+    """The identifiers of the failure that ended the session's last model attempt.
+
+    The run outcome's failure reads them from the events. A provider name is
+    masked like a failure's message; an error type or code that holds a
+    registered secret, or does not look like an identifier, is left out.
+    """
+
+    try:
+        failure = RunOutcome.from_events(events).failure
+    except (TypeError, ValueError):
+        return None
+    if failure is None:
+        return None
+
+    def identifier(value: str | None, pattern: re.Pattern[str], max_chars: int) -> str | None:
+        if value is None or len(value) > max_chars or pattern.fullmatch(value) is None:
+            return None
+        return value if redactor.redact_text(value) == value else None
+
+    name = failure.provider_name
+    error = EvalProviderError(
+        error_type=identifier(
+            failure.error_type or next(iter(failure.exception_types), None),
+            _EXCEPTION_TYPE_NAME,
+            128,
+        ),
+        classification=failure.classification,
+        provider_name=None if name is None else redactor.redact_text_bounded(name, max_bytes=256),
+        status_code=failure.status_code,
+        provider_error_code=identifier(
+            failure.provider_error_code,
+            _PROVIDER_ERROR_CODE,
+            EVAL_PROVIDER_ERROR_CODE_MAX_CHARS,
+        ),
+    )
+    return error if error.model_dump() else None
+
+
+_EXCEPTION_TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_PROVIDER_ERROR_CODE = re.compile(EVAL_PROVIDER_ERROR_CODE_PATTERN)
 
 
 def _recorded_failure_evidence(payload: Mapping[str, Any]) -> FailureEvidence:

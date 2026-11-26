@@ -548,13 +548,15 @@ def test_evidence_policy_revisions_cover_every_supported_flag_combination():
             include_tool_arguments=include_arguments,
             include_tool_results=include_results,
             include_artifact_text=include_artifact_text,
+            include_provider_error_text=include_provider_error_text,
         )
         for include_arguments in (False, True)
         for include_results in (False, True)
         for include_artifact_text in (False, True)
+        for include_provider_error_text in (False, True)
     )
 
-    assert len({policy.revision for policy in policies}) == 8
+    assert len({policy.revision for policy in policies}) == 16
     assert EvaluationEvidencePolicySpec.supported_revisions() == frozenset(
         policy.revision for policy in policies
     )

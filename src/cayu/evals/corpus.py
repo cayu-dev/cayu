@@ -1712,6 +1712,11 @@ class EvaluationEvidencePolicySpec(_SchemaV1PortableModel):
     include_tool_arguments: StrictBool = True
     include_tool_results: StrictBool = False
     include_artifact_text: StrictBool = False
+    # Opt-in: a provider_failure trial also publishes the provider's masked, bounded
+    # message. Left out of the policy's content while false, so its revision is unchanged.
+    include_provider_error_text: StrictBool = Field(
+        default=False, exclude_if=lambda value: value is False
+    )
     max_final_output_chars: Literal[65536] = EVIDENCE_MAX_FINAL_OUTPUT_CHARS
     max_child_sessions: Literal[500] = EVIDENCE_MAX_CHILD_SESSIONS
     max_tool_calls: Literal[4096] = EVIDENCE_MAX_TOOL_CALLS
@@ -1733,6 +1738,7 @@ class EvaluationEvidencePolicySpec(_SchemaV1PortableModel):
         "include_tool_arguments",
         "include_tool_results",
         "include_artifact_text",
+        "include_provider_error_text",
         mode="before",
     )
     @classmethod
@@ -1760,14 +1766,20 @@ class EvaluationEvidencePolicySpec(_SchemaV1PortableModel):
         include_tool_arguments: bool = True,
         include_tool_results: bool = False,
         include_artifact_text: bool = False,
+        include_provider_error_text: bool = False,
     ) -> EvaluationEvidencePolicySpec:
+        """A policy; ``include_provider_error_text`` also publishes a provider failure's
+        message, which can quote what the candidate sent and is masked only for
+        registered secrets."""
         if type(include_tool_arguments) is not bool:
             raise TypeError("include_tool_arguments must be a bool.")
         if type(include_tool_results) is not bool:
             raise TypeError("include_tool_results must be a bool.")
         if type(include_artifact_text) is not bool:
             raise TypeError("include_artifact_text must be a bool.")
-        document = {
+        if type(include_provider_error_text) is not bool:
+            raise TypeError("include_provider_error_text must be a bool.")
+        document: dict[str, object] = {
             "schema_version": EVALUATION_EVIDENCE_POLICY_SCHEMA_VERSION,
             "event_projection": "runtime_public_alias_free_v1",
             "include_event_payloads": False,
@@ -1781,6 +1793,8 @@ class EvaluationEvidencePolicySpec(_SchemaV1PortableModel):
             "max_model_steps": EVIDENCE_MAX_MODEL_STEPS,
             "max_total_tokens": EVIDENCE_MAX_TOTAL_TOKENS,
         }
+        if include_provider_error_text:
+            document["include_provider_error_text"] = True
         return cls.model_validate(
             {
                 "revision": _content_revision(document, "evaluation evidence policy"),
@@ -1802,10 +1816,12 @@ class EvaluationEvidencePolicySpec(_SchemaV1PortableModel):
                 include_tool_arguments=include_arguments,
                 include_tool_results=include_results,
                 include_artifact_text=include_artifact_text,
+                include_provider_error_text=include_provider_error_text,
             )
             for include_arguments in (False, True)
             for include_results in (False, True)
             for include_artifact_text in (False, True)
+            for include_provider_error_text in (False, True)
         )
 
     @classmethod

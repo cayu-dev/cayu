@@ -131,6 +131,7 @@ from cayu.evals.models import (
     EvalAssertionResult,
     EvalExecutionFailureCategory,
     EvalExecutionLimit,
+    EvalProviderError,
     EvalRun,
     EvalTrialResult,
     _model_instance_python_input,
@@ -1489,6 +1490,9 @@ class PublishedEvalTrialResult(_PortableModel):
     failure_evidence: FailureEvidence | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    provider_error: EvalProviderError | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     failure_capture: WorkflowFailureCapture | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -1571,6 +1575,11 @@ class PublishedEvalTrialResult(_PortableModel):
             self.execution_failure_category == "limit_reached"
         ):
             raise ValueError("A run limit is recorded exactly when a run limit stopped the run.")
+        if (
+            self.provider_error is not None
+            and self.execution_failure_category != "provider_failure"
+        ):
+            raise ValueError("A provider error is recorded only for a provider failure.")
         expected_status = (
             "error"
             if self.execution_status == "failed"
@@ -3248,6 +3257,7 @@ def _published_case(
                 capture_bounds=trial.capture_bounds,
                 capture_diagnostic=trial.capture_diagnostic,
                 failure_evidence=trial.failure_evidence,
+                provider_error=trial.provider_error,
                 failure_capture=trial.failure_capture,
                 workspace=trial.workspace,
                 trial_number=trial.trial_number,
