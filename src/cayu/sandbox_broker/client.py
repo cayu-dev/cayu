@@ -15,6 +15,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -38,6 +39,7 @@ from pydantic import (
 )
 
 from cayu.releases import RELEASE_ID_ENV
+from cayu.runners.base import CommandEndedBy
 
 __all__ = [
     "BROKER_API_URL_ENV",
@@ -99,6 +101,8 @@ __all__ = [
     "validate_git_egress",
     "validate_git_repositories",
 ]
+
+_LOGGER = logging.getLogger(__name__)
 
 #: Base URL of the Cloud API, for example ``https://cloud.cayu.dev``. Cloud injects it.
 BROKER_API_URL_ENV = "CAYU_CLOUD_API_URL"
@@ -594,11 +598,26 @@ class SandboxCommand(BaseModel):
     #: broker serving the sandbox changed while it ran, so it may have run; ``never_started``
     #: when the sandbox was destroyed before any broker started it. ``None`` otherwise.
     interrupted: str | None = None
+    #: Why the sandbox's watchdog ended an ``exited`` command to keep itself running;
+    #: ``None`` otherwise, and from brokers that don't report it.
+    ended_by: CommandEndedBy | None = None
 
     @field_validator("interrupted", mode="before")
     @classmethod
     def _interrupted_or_none(cls, value: Any) -> Any:
         return value if type(value) is str else None
+
+    @field_validator("ended_by", mode="before")
+    @classmethod
+    def _ended_by_or_none(cls, value: Any) -> CommandEndedBy | None:
+        # A malformed value is left out rather than invalidating the command's outcome.
+        if value is None:
+            return None
+        try:
+            return CommandEndedBy.model_validate(value)
+        except ValidationError:
+            _LOGGER.warning("The sandbox broker reported a malformed ended_by; ignoring it.")
+            return None
 
     @property
     def finished(self) -> bool:

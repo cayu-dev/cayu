@@ -82,6 +82,8 @@ class FakeCommand:
     stdout_eof: bool = False
     stdout_changed: asyncio.Event = field(default_factory=asyncio.Event)
     interrupted: str | None = None
+    # Fields a newer broker adds to the command once it has finished, such as ``ended_by``.
+    finished_fields: dict[str, Any] = field(default_factory=dict)
 
     @property
     def interactive(self) -> bool:
@@ -105,6 +107,7 @@ class FakeCommand:
             "duration_ms": 1,
             "interactive": self.interactive,
             "interrupted": self.interrupted,
+            **({} if self.status == "running" else self.finished_fields),
         }
 
 
@@ -241,6 +244,8 @@ class FakeBroker:
         self.capacity_body: Any = None
         # Applications whose routes the broker serves; each sees only its own sandboxes.
         self.applications = {APPLICATION}
+        # Fields each new command reports once finished; brokers before ``ended_by`` add none.
+        self.command_finished_fields: dict[str, Any] = {}
 
     def client(self, **settings: Any) -> SandboxBrokerClient:
         return SandboxBrokerClient(
@@ -642,7 +647,9 @@ class FakeBroker:
         argv = [self._host_path(sandbox, item) for item in body["argv"]]
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(sandbox.root)}
         env.update(body.get("env") or {})
-        command = FakeCommand(body=body, root=sandbox.root)
+        command = FakeCommand(
+            body=body, root=sandbox.root, finished_fields=dict(self.command_finished_fields)
+        )
         command.process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=sandbox.root / body.get("cwd", "."),

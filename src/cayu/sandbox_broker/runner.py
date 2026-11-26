@@ -455,6 +455,7 @@ class BrokeredSandboxRunner(Runner):
             artifacts=[_kill_receipt("completed")] if killed else [],
             stdout_truncated=finished.stdout_truncated or stdout_cut,
             stderr_truncated=finished.stderr_truncated or stderr_cut,
+            ended_by=finished.ended_by,
             runner_command=RunnerCommandRecord(
                 id=command_id,
                 accepted_at=finished.started_at,
