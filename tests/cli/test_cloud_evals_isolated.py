@@ -14,6 +14,7 @@ from tests.evals.test_corpus_execution import _corpus
 
 from cayu.cli import cloud as cloud_cli
 from cayu.cli import main
+from cayu.cli._cloud_eval_isolated import receipt_summary, render_isolated_run
 from cayu.evals.corpus import eval_corpus_to_json
 
 _AGENT = "month-end-agent"
@@ -41,6 +42,7 @@ class _EvaluationsCloud:
         self.settle = settle
         self.polls = polls
         self.evaluations: dict[str, dict[str, Any]] = {}
+        self.receipt: dict[str, Any] = _RECEIPT
         self.keys: dict[str, str] = {}
         self.catalog_queries: list[dict[str, str]] = []
         self.catalog: dict[str, Any] = {
@@ -98,7 +100,7 @@ class _EvaluationsCloud:
             evaluation = self.evaluations[evaluation_id]
             if action == "receipt":
                 assert evaluation["status"] in {"completed", "failed", "cancelled"}
-                return _RECEIPT
+                return self.receipt
             if action == "cancel":
                 evaluation["status"] = "cancelling"
                 return self._public(evaluation_id)
@@ -288,6 +290,151 @@ def test_the_human_output_names_the_evaluation_its_cases_and_its_databases(
     assert "Evaluation evl_1: completed" in out
     assert "Cases: 1 pass, 1 unstable (accuracy 0.5)" in out
     assert "Eval databases: 1 (dropped)" in out
+
+
+_INCOMPLETE_RECEIPT = {
+    **_RECEIPT,
+    "case_facts": [
+        {"case_id": "refund-approval", "outcome": "pass"},
+        {
+            "case_id": "refund-denial",
+            "outcome": "incomplete",
+            "incomplete_count": 3,
+            "scientific_trial_count": 3,
+            "incomplete_reasons": [
+                {
+                    "status": "error",
+                    "category": "provider_failure",
+                    "code": "execution_failed",
+                    "trial_count": 2,
+                },
+                {
+                    "status": "error",
+                    "category": "setup_failure",
+                    "error_type": "RuntimeError",
+                    "message": "seed table missing",
+                    "trial_count": 1,
+                },
+            ],
+        },
+        {
+            "case_id": "refund-escalation",
+            "outcome": "incomplete",
+            "incomplete_count": 1,
+            "scientific_trial_count": 1,
+            "incomplete_reasons": [
+                {"status": "error", "category": "limit_reached", "limit": "max_steps"}
+            ],
+        },
+    ],
+}
+
+
+def _shown(receipt: dict[str, Any], *, spend: object = None) -> dict[str, Any]:
+    evaluation: dict[str, Any] = {"id": "evl_1", "status": "completed"}
+    if spend is not None:
+        evaluation["spend"] = spend
+    return {
+        "on": "isolated",
+        "run": evaluation,
+        "summary": receipt_summary(receipt),
+        "receipt": receipt,
+        "output": None,
+        "commands": {"show": "-"},
+    }
+
+
+def test_runs_show_names_incomplete_cases_why_and_the_spend(
+    tmp_path: Path, cloud: _EvaluationsCloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud.receipt = _INCOMPLETE_RECEIPT
+    assert _eval(capsys, *_run(tmp_path, "--no-wait"))[0] == 0
+    cloud.evaluations["evl_1"] |= {
+        "status": "completed",
+        "spend": {
+            "label": "evaluation",
+            "amount": "0.42",
+            "currency": "USD",
+            "reserved": {"amount": "0.05", "currency": "USD"},
+            "final": True,
+        },
+    }
+    assert main(["cloud", "eval", "runs", "show", "--application", _AGENT, "evl_1"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "Evaluation evl_1: completed, 2 of 3 cases incomplete",
+        "Cases: 2 incomplete, 1 pass (accuracy 0.5)",
+        "Case refund-denial: 3 of 3 trials incomplete",
+        "  error, provider_failure, execution_failed (2 trials)",
+        "  error, setup_failure: RuntimeError: seed table missing",
+        "Case refund-escalation: 1 of 1 trial incomplete",
+        "  error, limit_reached, max_steps",
+        "Spend: 0.42 USD measured, 0.05 USD reserved (final; the reserved amount is held for "
+        "calls whose outcome is unknown)",
+    ]
+    # The JSON answer carries Cloud's fields as they came.
+    code, shown, _ = _eval(capsys, "runs", "show", "--application", _AGENT, "evl_1")
+    assert code == 0, shown
+    assert shown["result"]["receipt"]["case_facts"][1]["incomplete_reasons"][0]["trial_count"] == 2
+    assert shown["result"]["run"]["spend"]["final"] is True
+    assert shown["result"]["run"]["spend"]["reserved"] == {"amount": "0.05", "currency": "USD"}
+
+
+def test_a_spend_says_whether_it_is_final() -> None:
+    def spend_line(spend: object) -> str:
+        return render_isolated_run(_shown(_RECEIPT, spend=spend)).splitlines()[-1]
+
+    measured = {"amount": "0.42", "currency": "USD"}
+    nothing_held = {"amount": "0", "currency": "USD"}
+    assert (
+        spend_line({**measured, "reserved": {"amount": "0.1", "currency": "USD"}, "final": False})
+        == "Spend: 0.42 USD measured, 0.1 USD reserved (not final yet)"
+    )
+    assert (
+        spend_line({**measured, "reserved": nothing_held, "final": True})
+        == "Spend: 0.42 USD measured, 0 USD reserved (final)"
+    )
+    # A Cloud that doesn't say whether it is final.
+    assert (
+        spend_line({**measured, "reserved": nothing_held})
+        == "Spend: 0.42 USD measured, 0 USD reserved"
+    )
+
+
+def test_an_answer_without_reasons_or_spend_renders_as_before() -> None:
+    assert render_isolated_run(_shown(_RECEIPT)).splitlines() == [
+        "Evaluation evl_1: completed",
+        "Cases: 1 pass, 1 unstable (accuracy 0.5)",
+    ]
+    # An incomplete case Cloud gives no reasons for adds only the count to the status line.
+    receipt = {**_RECEIPT, "case_facts": [{"case_id": "refund-denial", "outcome": "incomplete"}]}
+    assert render_isolated_run(_shown(receipt)).splitlines() == [
+        "Evaluation evl_1: completed, 1 of 1 cases incomplete",
+        "Cases: 1 incomplete (accuracy 0.5)",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("reasons", "spend"),
+    [
+        ("error", "0.42"),
+        ([None, 3, "error", {"status": 7, "trial_count": "two", "message": ["x"]}], []),
+        ([{"code": "\x1b[2Jcleared", "trial_count": True}], {"amount": 1, "final": "yes"}),
+        ([{}], {"amount": "0.42", "reserved": "0.1", "final": True}),
+        ([], {"amount": "0.42", "reserved": {"amount": "NaN"}, "final": True}),
+    ],
+)
+def test_malformed_reasons_and_spend_never_break_the_output(reasons: object, spend: object) -> None:
+    receipt = {
+        **_RECEIPT,
+        "case_facts": [
+            {"case_id": "refund-denial", "outcome": "incomplete", "incomplete_count": "1"},
+            {"case_id": "refund-escalation", "incomplete_reasons": reasons},
+            "not a fact",
+        ],
+    }
+    out = render_isolated_run(_shown(receipt, spend=spend))
+    assert out.startswith("Evaluation evl_1: completed, 1 of 1 cases incomplete")
+    assert "\x1b" not in out
 
 
 def test_a_cloud_without_isolated_corpus_runs_says_to_run_live(

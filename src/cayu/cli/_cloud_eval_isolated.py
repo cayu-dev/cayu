@@ -20,6 +20,7 @@ import json
 import secrets
 import shlex
 from collections.abc import Callable, Mapping, Sequence
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -295,6 +296,9 @@ def render_isolated_run(result: Mapping[str, Any]) -> str:
     if summary is not None:
         cases = summary["cases"]
         accuracy = summary.get("accuracy")
+        # A completed evaluation says only that every trial produced a result.
+        if cases.get("incomplete"):
+            lines[0] += f", {cases['incomplete']} of {sum(cases.values())} cases incomplete"
         lines.append(
             "Cases: "
             + (
@@ -303,6 +307,10 @@ def render_isolated_run(result: Mapping[str, Any]) -> str:
             )
             + ("" if accuracy is None else f" (accuracy {accuracy:g})")
         )
+        lines += _incomplete_lines(result.get("receipt"))
+    spend = _spend_line(run.get("spend"))
+    if spend is not None:
+        lines.append(spend)
     databases = (run.get("environment") or {}).get("databases") or []
     if databases:
         states = ", ".join(sorted({str(item.get("state")) for item in databases}))
@@ -312,6 +320,96 @@ def render_isolated_run(result: Mapping[str, Any]) -> str:
     elif summary is None:
         lines.append(f"Progress: {result['commands']['show']}")
     return "\n".join(lines)
+
+
+def _incomplete_lines(receipt: Any) -> list[str]:
+    """Each case with incomplete trials and why, one line per reason Cloud's receipt gives (a
+    receipt from a Cloud that names none adds nothing)."""
+
+    facts = receipt.get("case_facts") if isinstance(receipt, dict) else None
+    lines: list[str] = []
+    for fact in facts if isinstance(facts, list) else []:
+        reasons = fact.get("incomplete_reasons") if isinstance(fact, dict) else None
+        if not isinstance(reasons, list):
+            continue
+        texts = [_reason_text(reason) for reason in reasons if isinstance(reason, dict)]
+        if not texts:
+            continue
+        incomplete, trials = fact.get("incomplete_count"), fact.get("scientific_trial_count")
+        lines.append(
+            f"Case {_text(fact.get('case_id'))}: "
+            + (
+                f"{incomplete} of {count(trials, 'trial')} incomplete"
+                if _is_count(incomplete) and _is_count(trials)
+                else "incomplete"
+            )
+        )
+        lines += [f"  {text}" for text in texts]
+    return lines
+
+
+def _reason_text(reason: Mapping[str, Any]) -> str:
+    """``error, provider_failure, execution_failed: TimeoutError: ... (2 trials)``."""
+
+    def field(name: str) -> str | None:
+        value = reason.get(name)
+        return _text(value) if isinstance(value, str) and value else None
+
+    codes = [field(name) for name in ("status", "category", "limit", "code")]
+    evidence = [field(name) for name in ("error_type", "message")]
+    text = ", ".join(item for item in codes if item) or "no reason given"
+    if any(evidence):
+        text += ": " + ": ".join(item for item in evidence if item)
+    trials = reason.get("trial_count")
+    if type(trials) is int and trials > 1:
+        text += f" ({count(trials, 'trial')})"
+    return text
+
+
+def _spend_line(spend: Any) -> str | None:
+    """What the evaluation's own Gateway keys spent (measured) and still hold (reserved)."""
+
+    if not isinstance(spend, dict):
+        return None
+    amount = _money(spend)
+    if amount is None:
+        return None
+    line = f"Spend: {amount} measured"
+    reserved = spend.get("reserved")
+    if not isinstance(reserved, dict):
+        reserved = {}
+    held = _money(reserved)
+    if held is not None:
+        line += f", {held} reserved"
+    final = spend.get("final")
+    if final is True:
+        line += (
+            " (final; the reserved amount is held for calls whose outcome is unknown)"
+            if _positive(reserved.get("amount"))
+            else " (final)"
+        )
+    elif final is False:
+        line += " (not final yet)"
+    return line
+
+
+def _money(value: Mapping[str, Any]) -> str | None:
+    amount, currency = value.get("amount"), value.get("currency")
+    if not isinstance(amount, str) or not amount:
+        return None
+    return _text(amount) + (f" {_text(currency)}" if isinstance(currency, str) and currency else "")
+
+
+def _positive(amount: object) -> bool:
+    try:
+        number = Decimal(amount) if isinstance(amount, str) else None
+    except InvalidOperation:
+        return False
+    return number is not None and number.is_finite() and number > 0
+
+
+def _is_count(value: object) -> bool:
+    return type(value) is int and value >= 0
 
 
 def _listed(item: Mapping[str, Any]) -> dict[str, Any]:

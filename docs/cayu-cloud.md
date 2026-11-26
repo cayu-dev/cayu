@@ -2264,6 +2264,15 @@ only; `--max-parallel-trials` and `--max-run-cost` are isolated only.
 `runs list` lists the Agent's isolated evaluations, newest first; `runs show` and `runs cancel`
 take an isolated run's id (`evl_...`), and any other id as the live Agent's own run.
 
+`completed` says only that every trial produced a result, so the status line also counts the
+incomplete cases (`completed, 2 of 3 cases incomplete`), and each case with incomplete trials
+gets a line per reason Cayu Cloud names: the trial's status, failure category, limit or code,
+and the error it raised, with how many trials it holds for. Where Cloud records the
+evaluation's model spend, a `Spend:` line gives what settled calls spent (measured) and what
+unsettled ones still hold (reserved), and whether the figure is final; a reserved amount left
+on a final spend is held for calls whose outcome is unknown, not for calls still running.
+`--json` returns Cloud's answers as they are, under `result.run` and `result.receipt`.
+
 ### Live eval runs
 
 With `--on live` the commands reach the Agent as
