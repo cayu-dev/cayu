@@ -138,12 +138,13 @@ for entry in os.listdir("/proc"):
     pid = int(entry)
     try:
         with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
-            stat_fields = handle.read().split()
+            # The parenthesized process name can contain spaces and ')'.
+            stat_fields = handle.read().rsplit(")", 1)[1].split()
         with open(f"/proc/{pid}/cmdline", "rb") as handle:
             command = handle.read()
     except (FileNotFoundError, ProcessLookupError):
         continue
-    if int(stat_fields[3]) == 1 and command in {
+    if int(stat_fields[1]) == 1 and command in {
         b"sleep\x00infinity\x00",
         b"/bin/sleep\x00infinity\x00",
         b"/usr/bin/sleep\x00infinity\x00",
@@ -163,11 +164,13 @@ for _ in range(100):
             continue
         try:
             with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
-                state = handle.read().split()[2]
+                state = handle.read().rsplit(")", 1)[1].split()[0]
+            # A zombie leader can still have running worker threads.
+            if state == "Z" and len(os.listdir(f"/proc/{pid}/task")) <= 1:
+                continue
         except (FileNotFoundError, ProcessLookupError):
             continue
-        if state != "Z":
-            candidates.append(pid)
+        candidates.append(pid)
     if not candidates:
         stable_empty_observations += 1
         if stable_empty_observations >= 3:

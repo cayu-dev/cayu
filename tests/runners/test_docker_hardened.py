@@ -346,6 +346,54 @@ def test_hardened_seccomp_verifies_daemon_json(monkeypatch, tmp_path, drift):
         assert _create(restrictions, seccomp_profile=str(path)).container_id == _CONTAINER_ID
 
 
+@pytest.mark.parametrize("comm", ["worker", "a Z 0 b", "a Z x b", "a Z 0 ) b"])
+@pytest.mark.parametrize("keepalive_comm", ["sleep", "sleep Z 0 )"])
+def test_egress_fence_parses_stat_after_process_name(monkeypatch, comm, keepalive_comm):
+    import io
+    import os
+    import signal
+    import time
+
+    from cayu.runners.docker import _DOCKER_EGRESS_CUTOVER_FENCE_SCRIPT
+
+    killed = []
+    files = {
+        "/proc/1/stat": "1 (init) S 0 0 0",
+        "/proc/1/cmdline": b"init\0",
+        "/proc/7/stat": f"7 ({keepalive_comm}) S 1 0 0",
+        "/proc/7/cmdline": b"sleep\0infinity\0",
+        "/proc/42/stat": f"42 ({comm}) S 7 0 0",
+        "/proc/42/cmdline": b"worker\0",
+    }
+
+    def proc_open(path, *args, **kwargs):
+        value = files[path]
+        return io.BytesIO(value) if isinstance(value, bytes) else io.StringIO(value)
+
+    def proc_listdir(path):
+        if path == "/proc":
+            return ["1", "7"] if killed else ["1", "7", "42"]
+        assert path == "/proc/42/task"
+        return ["42"]
+
+    def kill(pid, signum):
+        assert (pid, signum) == (42, signal.SIGKILL)
+        killed.append(pid)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("builtins.open", proc_open)
+        patch.setattr(os, "listdir", proc_listdir)
+        patch.setattr(os, "getpid", lambda: 90)
+        patch.setattr(os, "getppid", lambda: 91)
+        patch.setattr(os, "kill", kill)
+        patch.setattr(time, "sleep", lambda _: None)
+        with pytest.raises(SystemExit) as exited:
+            exec(_DOCKER_EGRESS_CUTOVER_FENCE_SCRIPT, {})
+
+    assert exited.value.code == 0
+    assert killed == [42]
+
+
 def test_egress_fence_ignores_guest_python_startup_hooks(monkeypatch, tmp_path):
     import os
     import subprocess
