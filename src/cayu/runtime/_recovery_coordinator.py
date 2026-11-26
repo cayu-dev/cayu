@@ -304,6 +304,9 @@ from cayu.runtime._tool_effect_state import (
 from cayu.runtime._tool_invocation.admission import (
     policy_denial_payload_fields,
 )
+from cayu.runtime._tool_invocation.context import (
+    _restore_targeted_tool_invocation_event_authority,
+)
 from cayu.runtime._tool_invocation.invocation import ToolInvocation
 from cayu.runtime._transcript_view import DurableTranscript
 from cayu.runtime._user_input_recovery_evidence import UserInputRecoveryEvidence
@@ -3870,12 +3873,17 @@ class RecoveryCoordinator:
             if effect_reconciliation is not None:
                 if environment.invocation_context is None:
                     raise RuntimeError("Receipt recovery has no user-input invocation authority.")
+                recovered_call = approval_support.round_tool_call_for_recovery(
+                    pending_calls=pending.tool_calls,
+                    tool_call_id=effect_reconciliation.tool_call_id,
+                )
                 async with contextlib.aclosing(
                     self._settle_tool_effect_reconciliation(
                         request=effect_reconciliation,
                         source_run_epoch=effect_reconciliation.expected_run_epoch,
                         session=session,
                         invocation_context=environment.invocation_context,
+                        pending_tool_call=recovered_call,
                     )
                 ) as settlement_stream:
                     async for item in settlement_stream:
@@ -3900,10 +3908,6 @@ class RecoveryCoordinator:
                     return
                 await self._event_writer.fan_out_persisted([effect_settlement.terminal_event])
                 yield copy_event(effect_settlement.terminal_event)
-                recovered_call = approval_support.round_tool_call_for_recovery(
-                    pending_calls=pending.tool_calls,
-                    tool_call_id=effect_reconciliation.tool_call_id,
-                )
                 hook_stream = self._recovery_tool_hook_events(
                     session=session,
                     tool_event=effect_settlement.terminal_event,
@@ -6821,6 +6825,7 @@ class RecoveryCoordinator:
                     source_run_epoch=loaded_session.run_epoch,
                     session=session,
                     invocation_context=environment.invocation_context,
+                    pending_tool_call=pending_tool_call,
                     approved_with_changes=recovered_with_changes,
                 )
                 async with contextlib.aclosing(settlement_stream) as owned_settlement:
@@ -8966,6 +8971,7 @@ class RecoveryCoordinator:
         source_run_epoch: int,
         session: Session,
         invocation_context: InvocationContext,
+        pending_tool_call: PendingToolCallApproval,
         approved_with_changes: bool = False,
     ) -> AsyncGenerator[Event | _ReconciledToolEffectReplay | _ToolEffectObservationReplay, None]:
         """Select evidence under an existing recovery claim; never own continuation.
@@ -9174,6 +9180,11 @@ class RecoveryCoordinator:
                     "result": terminal_result.model_dump(mode="json"),
                 },
             )
+            event = _restore_targeted_tool_invocation_event_authority(
+                event,
+                approval_support.tool_call_request_from_pending(pending_tool_call, arguments={}),
+                redactor=receipt_redactor,
+            )
         event = self._event_writer.prepare(
             event_with_execution_profile_authority(event, invocation_context.profile)
         )
@@ -9300,6 +9311,7 @@ class RecoveryCoordinator:
                 source_run_epoch=loaded_session.run_epoch,
                 session=session,
                 invocation_context=invocation_context,
+                pending_tool_call=pending_tool_call,
             )
             async with contextlib.aclosing(settlement_stream) as owned_settlement:
                 async for item in owned_settlement:
