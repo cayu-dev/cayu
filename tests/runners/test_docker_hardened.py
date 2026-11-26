@@ -368,7 +368,10 @@ def test_egress_fence_parses_stat_after_process_name(monkeypatch, comm, keepaliv
 
     def proc_open(path, *args, **kwargs):
         value = files[path]
-        return io.BytesIO(value) if isinstance(value, bytes) else io.StringIO(value)
+        mode = args[0] if args else kwargs.get("mode", "r")
+        if "b" in mode:
+            return io.BytesIO(value if isinstance(value, bytes) else value.encode())
+        return io.StringIO(value.decode() if isinstance(value, bytes) else value)
 
     def proc_listdir(path):
         if path == "/proc":

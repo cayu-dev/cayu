@@ -137,9 +137,9 @@ for entry in os.listdir("/proc"):
         continue
     pid = int(entry)
     try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
-            # The parenthesized process name can contain spaces and ')'.
-            stat_fields = handle.read().rsplit(")", 1)[1].split()
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            # The parenthesized name can contain whitespace and parentheses.
+            stat_fields = handle.read().rsplit(b")", 1)[1].split()
         with open(f"/proc/{pid}/cmdline", "rb") as handle:
             command = handle.read()
     except (FileNotFoundError, ProcessLookupError):
@@ -163,10 +163,10 @@ for _ in range(100):
         if pid in protected:
             continue
         try:
-            with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
-                state = handle.read().rsplit(")", 1)[1].split()[0]
+            with open(f"/proc/{pid}/stat", "rb") as handle:
+                state = handle.read().rsplit(b")", 1)[1].split()[0]
             # A zombie leader can still have running worker threads.
-            if state == "Z" and len(os.listdir(f"/proc/{pid}/task")) <= 1:
+            if state == b"Z" and len(os.listdir(f"/proc/{pid}/task")) <= 1:
                 continue
         except (FileNotFoundError, ProcessLookupError):
             continue
