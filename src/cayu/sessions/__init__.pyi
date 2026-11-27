@@ -317,6 +317,10 @@ from cayu.sessions.exports import SessionExportBoundary as SessionExportBoundary
 from cayu.sessions.exports import SessionExportLimits as SessionExportLimits
 from cayu.sessions.exports import SessionExportSnapshot as SessionExportSnapshot
 from cayu.sessions.exports import SessionExportTooLarge as SessionExportTooLarge
+from cayu.sessions.fork_comparison import ForkWorkspaceDelta as ForkWorkspaceDelta
+from cayu.sessions.fork_comparison import SessionForkComparison as SessionForkComparison
+from cayu.sessions.fork_comparison import SessionForkRow as SessionForkRow
+from cayu.sessions.fork_comparison import compare_session_forks as compare_session_forks
 from cayu.sessions.fork_overlays import ForkOverlay as ForkOverlay
 from cayu.sessions.fork_overlays import ForkOverlayMemoryItem as ForkOverlayMemoryItem
 from cayu.sessions.fork_overlays import ForkOverlayToolGrant as ForkOverlayToolGrant
@@ -694,6 +698,7 @@ __all__ = [
     "ForkSourceSnapshot",
     "ForkSystemPromptPolicy",
     "ForkSystemPromptReplacement",
+    "ForkWorkspaceDelta",
     "InMemorySessionStore",
     "IncompleteSessionRecoveryAction",
     "IncompleteSessionRecoveryRequest",
@@ -826,7 +831,9 @@ __all__ = [
     "SessionExportLimits",
     "SessionExportSnapshot",
     "SessionExportTooLarge",
+    "SessionForkComparison",
     "SessionForkProfileRelationship",
+    "SessionForkRow",
     "SessionIdentity",
     "SessionInspectionIdentity",
     "SessionInspectionSummary",
@@ -904,6 +911,7 @@ __all__ = [
     "TurnRequest",
     "UsageRollupQuery",
     "checkpoint_root_field_projection_from_storage",
+    "compare_session_forks",
     "copy_invocation_lifecycle_command",
     "copy_recovery_cleanup_policy",
     "copy_session_user_metadata",

@@ -43,6 +43,7 @@ from cayu._application_registration import _registration_site, _validate_runtime
 from cayu._application_registration_entrances import RegistrationEntrances
 from cayu._application_session_abandonment import SessionAbandonmentEntrances
 from cayu._application_session_deletion import delete_app_session, export_app_session_closure
+from cayu._application_session_forks import SessionForkEntrances
 from cayu._application_task_types import ApplicationTaskTypes
 from cayu._application_workflow_entrances import WorkflowEntrances
 from cayu._event_schema import private_event_linkage_value
@@ -955,6 +956,7 @@ class CayuApp(
     RegistrationEntrances,
     HumanReviewEntrances,
     SessionAbandonmentEntrances,
+    SessionForkEntrances,
 ):
     """Application runtime for registered specialists, providers, and session state."""
 

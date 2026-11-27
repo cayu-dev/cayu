@@ -503,6 +503,10 @@ cayu session list --owner-lost --table --application bug-hunter
 # A workflow run as a whole: steps, child sessions, usage and custom events.
 cayu session workflow SESSION_ID --table
 
+# The direct forks of one session side by side: status, fork point, workspace lineage,
+# usage and cost since the fork, and the workspace paths each changed (local store).
+cayu session forks SESSION_ID --table
+
 # The runtime's own timing records a running server or Cloud Agent holds in memory:
 # tool rounds and model step preparation, with the database time inside each phase.
 cayu session runtime-timing SESSION_ID --application bug-hunter --table

@@ -263,6 +263,16 @@ def add_session_parser(subparsers: Any) -> None:
         lambda parser: add_output_options(parser, formats=FORMAT_CHOICES),
     )
 
+    from cayu.cli._session_forks import add_session_forks_parser
+
+    add_session_forks_parser(
+        commands,
+        lambda parser: _add_target_options(parser, cloud=False),
+        lambda parser: add_output_options(parser, formats=FORMAT_CHOICES),
+        _add_price_book_option,
+        _positive_limit,
+    )
+
     from cayu.cli._runtime_timing import add_runtime_timing_parser
 
     add_runtime_timing_parser(commands)
@@ -1165,6 +1175,8 @@ async def _run_session_command(
             return 0 if payload.get("matches", True) else 1
         if args.session_command == "rollup":
             return await _session_rollup(args, reader)
+        if args.session_command == "forks":
+            return await _session_forks(args, reader)
         if args.session_command == "workflow":
             return await _session_workflow(args, reader)
         if args.session_command == "snapshots":
@@ -1454,6 +1466,25 @@ async def _session_rollup(args: argparse.Namespace, reader: SessionReader) -> in
         ),
     }
     _render_rollup(args.output_format, payload, rows, failure_kinds=args.failure_kinds)
+    return 0
+
+
+async def _session_forks(args: argparse.Namespace, reader: SessionReader) -> int:
+    from cayu.cli._session_forks import TABLE_HEADERS, session_forks_payload
+
+    if not isinstance(reader, StoreSessionReader):
+        raise ValueError("Fork comparisons are read from a local session store.")
+    pricing = _price_book(args)
+    payload, rows = await session_forks_payload(args, reader.store, pricing)
+    payload["price_book"] = _price_book_source(
+        args, {"version": pricing.price_book_version, "generated_at": pricing.generated_at}
+    )
+    _render_collection(
+        args.output_format,
+        {"schema_version": CLI_SCHEMA_VERSION, **payload},
+        rows if args.output_format == "table" else payload["forks"],
+        headers=TABLE_HEADERS,
+    )
     return 0
 
 
