@@ -24,9 +24,11 @@ from cayu.approvals.user_input import (
 )
 from cayu.budgets.base import BudgetLimit, copy_request_budget_limits
 from cayu.budgets.run_limits import RunLimits, copy_run_limits
+from cayu.configuration import RunCeiling
 from cayu.context.structured_output import StructuredOutputSpec, copy_structured_output_spec
 from cayu.context.thinking import ThinkingConfig
 from cayu.providers.retry_policy import RetryPolicy
+from cayu.runtime._application_run_defaults import ceiled_run_controls
 from cayu.runtime._incomplete_session_recovery import _require_recovery_max_steps
 from cayu.runtime._recovery_admission import _RecoveryInvocationSemantics
 from cayu.runtime.tool_effects import ToolEffectReconciliationRequest
@@ -38,6 +40,18 @@ from cayu.tools.rounds import ToolRoundRecoveryRequest
 from cayu.vaults.redaction import SecretRedactor
 
 EffectiveRetryPolicy = Callable[[RetryPolicy | None], RetryPolicy]
+
+
+def _capped_overrides(
+    max_steps: int | None, limits: RunLimits | None, ceiling: RunCeiling
+) -> tuple[int | None, RunLimits | None]:
+    """Explicit continuation overrides lowered to the run ceiling; None still inherits."""
+
+    capped_steps, capped_limits = ceiled_run_controls(max_steps, limits or RunLimits(), ceiling)
+    return (
+        None if max_steps is None else capped_steps,
+        None if limits is None else capped_limits,
+    )
 
 
 def _effective_tool_round_structured_output(
@@ -64,17 +78,21 @@ def _effective_tool_round_invocation_semantics(
     pending_round: pending_rounds.PendingToolRound,
     structured_output: StructuredOutputSpec | None,
     effective_retry_policy: EffectiveRetryPolicy,
+    ceiling: RunCeiling,
 ) -> _RecoveryInvocationSemantics:
+    max_steps, limits = _capped_overrides(
+        request.max_steps, getattr(request, "limits", None), ceiling
+    )
     if type(request) is ToolEffectReconciliationRequest:
         recorded_max_steps = _require_recovery_max_steps(pending_round)
         if (
-            request.max_steps is not None
+            max_steps is not None
             and recorded_max_steps is not None
-            and request.max_steps > recorded_max_steps
+            and max_steps > recorded_max_steps
         ):
             raise ValueError("Receipt continuation cannot increase the recorded step limit.")
         return _RecoveryInvocationSemantics(
-            max_steps=recorded_max_steps if request.max_steps is None else request.max_steps,
+            max_steps=recorded_max_steps if max_steps is None else max_steps,
             limits=copy_run_limits(pending_round.limits or RunLimits()),
             budget_limits=copy_request_budget_limits(pending_round.budget_limits or ()),
             retry_policy=effective_retry_policy(pending_round.retry_policy),
@@ -87,9 +105,9 @@ def _effective_tool_round_invocation_semantics(
         raise TypeError("Pending tool round must be a PendingToolRound.")
     recorded_max_steps = _require_recovery_max_steps(pending_round)
     return _RecoveryInvocationSemantics(
-        max_steps=request.max_steps if request.max_steps is not None else recorded_max_steps,
+        max_steps=max_steps if max_steps is not None else recorded_max_steps,
         limits=copy_run_limits(
-            request.limits if request.limits is not None else pending_round.limits or RunLimits()
+            limits if limits is not None else pending_round.limits or RunLimits()
         ),
         budget_limits=copy_request_budget_limits(
             request.budget_limits
@@ -181,12 +199,14 @@ def _effective_user_input_invocation_semantics(
     pending: PendingUserInput,
     structured_output: StructuredOutputSpec | None,
     effective_retry_policy: EffectiveRetryPolicy,
+    ceiling: RunCeiling,
 ) -> _RecoveryInvocationSemantics:
     if type(response) not in (UserInputResponse, UserInputRecoveryRequest):
         raise TypeError("User-input continuation requires a validated response.")
+    max_steps, limits = _capped_overrides(response.max_steps, response.limits, ceiling)
     return _RecoveryInvocationSemantics(
-        max_steps=_effective_user_input_max_steps(max_steps=response.max_steps, pending=pending),
-        limits=_effective_user_input_run_limits(limits=response.limits, pending=pending),
+        max_steps=_effective_user_input_max_steps(max_steps=max_steps, pending=pending),
+        limits=_effective_user_input_run_limits(limits=limits, pending=pending),
         budget_limits=_effective_user_input_budget_limits(
             budget_limits=response.budget_limits,
             pending=pending,
@@ -294,11 +314,15 @@ def _effective_approval_invocation_semantics(
     pending_approval: PendingToolApproval,
     structured_output: StructuredOutputSpec | None,
     effective_retry_policy: EffectiveRetryPolicy,
+    ceiling: RunCeiling,
 ) -> _RecoveryInvocationSemantics:
+    max_steps, limits = _capped_overrides(
+        request.max_steps, getattr(request, "limits", None), ceiling
+    )
     if type(request) is ToolEffectReconciliationRequest:
         return _RecoveryInvocationSemantics(
             max_steps=_effective_approval_max_steps(
-                max_steps=request.max_steps, pending_approval=pending_approval
+                max_steps=max_steps, pending_approval=pending_approval
             ),
             limits=_effective_approval_run_limits(limits=None, pending_approval=pending_approval),
             budget_limits=_effective_approval_budget_limits(
@@ -317,11 +341,11 @@ def _effective_approval_invocation_semantics(
     assert isinstance(request, (ToolApprovalRequest, ToolApprovalRecoveryRequest))
     return _RecoveryInvocationSemantics(
         max_steps=_effective_approval_max_steps(
-            max_steps=request.max_steps,
+            max_steps=max_steps,
             pending_approval=pending_approval,
         ),
         limits=_effective_approval_run_limits(
-            limits=request.limits,
+            limits=limits,
             pending_approval=pending_approval,
         ),
         budget_limits=_effective_approval_budget_limits(

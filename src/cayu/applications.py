@@ -383,6 +383,7 @@ from cayu.runtime import _session_request_boundary as session_request_boundary
 from cayu.runtime import _stranded_approval_denial as stranded
 from cayu.runtime._application_run_defaults import (
     with_resolved_retry_policy,
+    with_run_ceiling,
 )
 from cayu.runtime._assistant_model_publication import AssistantModelPublication
 from cayu.runtime._auxiliary_inference import AuxiliaryInferenceOwner
@@ -1946,6 +1947,7 @@ class CayuApp(
             secret_redactor=self._secret_redactor,
             clock=self._clock,
             effective_retry_policy=self._effective_retry_policy,
+            run_ceiling=lambda: self._config.run.ceiling,
             engine=self._session_engine,
             terminal_event_publication=self._terminal_event_publication,
             resolve_registered_agent=self._get_registered_agent,
@@ -8942,8 +8944,12 @@ class CayuApp(
             ),
         )
         del request
+        fork, initial = prepared.request, prepared.request.initial_invocation
+        if initial is not None:  # Capped before its hash is frozen, as its dispatch will be.
+            initial = with_run_ceiling(initial, self._config.run.ceiling)
+            fork = fork.model_copy(update={"initial_invocation": initial})
         stream = self._session_fork.fork_session(
-            request=prepared.request,
+            request=fork,
             request_sha256=prepared.request_sha256,
             accepted_request_sha256s=prepared.accepted_request_sha256s,
             store_resolved_source_session_id=store_resolved_source_session_id,

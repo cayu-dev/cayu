@@ -13,6 +13,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 from cayu._eval_limits import EVAL_SUITE_MAX_CONCURRENCY
+from cayu._validation import MAX_DURABLE_JSON_INTEGER
 from cayu.artifacts.attachments import (
     DEFAULT_MAX_FILE_ATTACHMENT_BYTES,
     DEFAULT_MAX_FILE_ATTACHMENTS_PER_REQUEST,
@@ -60,6 +61,28 @@ def _copy_thinking_config(config: ThinkingConfig | None) -> ThinkingConfig | Non
     return ThinkingConfig.model_validate(config.model_dump(mode="python", warnings=False))
 
 
+def _ceiling_value() -> Any:
+    return Field(default=None, ge=1, le=MAX_DURABLE_JSON_INTEGER)
+
+
+class RunCeiling(BaseModel):
+    """The most any run, resume or dispatch may use, whatever its request asks for.
+
+    Each field caps the request's value (or the default that fills it); a
+    request that sets no limit, or a higher one, gets the ceiling. None leaves
+    that value uncapped.
+    """
+
+    model_config = _CONFIG_MODEL
+
+    max_steps: StrictInt | None = Field(default=None, ge=1, le=MAX_STEPS)
+    max_input_tokens: StrictInt | None = _ceiling_value()
+    max_output_tokens: StrictInt | None = _ceiling_value()
+    max_total_tokens: StrictInt | None = _ceiling_value()
+    max_tool_calls: StrictInt | None = _ceiling_value()
+    max_elapsed_seconds: StrictInt | None = _ceiling_value()
+
+
 class RunDefaults(BaseModel):
     """Defaults applied when one run or resume request omits an override."""
 
@@ -69,6 +92,10 @@ class RunDefaults(BaseModel):
     limits: RunLimits = Field(default_factory=RunLimits)
     retry_policy: RetryPolicy = Field(default_factory=RetryPolicy)
     thinking: ThinkingConfig | None = None
+    # Left out of dumps while empty, so configs without a ceiling serialize as before.
+    ceiling: RunCeiling = Field(
+        default_factory=RunCeiling, exclude_if=lambda value: value == RunCeiling()
+    )
 
     @field_validator("limits", mode="after")
     @classmethod
@@ -221,6 +248,7 @@ CAYU_CONFIG_FIELD_OWNERS = {
     "run.limits": "cayu.runtime.stop_policy.RunLimits",
     "run.retry_policy": "cayu.providers.retry_policy.RetryPolicy",
     "run.thinking": "cayu.context.thinking.ThinkingConfig",
+    "run.ceiling": "cayu.configuration.RunCeiling",
     "tool_execution.max_file_attachment_bytes": "cayu.configuration.ToolExecutionConfig",
     "tool_execution.max_total_file_attachment_bytes": ("cayu.configuration.ToolExecutionConfig"),
     "tool_execution.max_file_attachments_per_request": ("cayu.configuration.ToolExecutionConfig"),

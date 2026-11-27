@@ -16,6 +16,7 @@ from cayu.configuration import (
     MAX_STEPS,
     CayuConfig,
     EvalConfig,
+    RunCeiling,
     RunDefaults,
     ToolExecutionConfig,
     copy_cayu_config,
@@ -25,7 +26,8 @@ from cayu.evals.testing import ScriptedModelProvider
 from cayu.messages import Message
 from cayu.providers.retry_policy import RetryPolicy
 from cayu.runtime.config_inspection import EffectiveRunConfiguration
-from cayu.sessions.requests import RunRequest, copy_run_request
+from cayu.sessions.requests import ResumeRequest, RunRequest, copy_run_request
+from cayu.tasks.dispatch import DispatchRequest
 
 
 def test_zero_configuration_uses_canonical_runtime_defaults() -> None:
@@ -143,6 +145,54 @@ def test_cayu_app_resolves_only_omitted_request_defaults() -> None:
     assert resolved_explicit.max_steps == 16
     assert resolved_explicit.limits == RunLimits()
     assert resolved_explicit.thinking is None
+
+
+def test_run_ceiling_caps_explicit_values_defaults_and_unlimited_ones() -> None:
+    ceiling = RunCeiling(max_steps=20, max_tool_calls=10, max_total_tokens=1000)
+    app = CayuApp(
+        config=CayuConfig(
+            run=RunDefaults(max_steps=100, limits=RunLimits(max_tool_calls=50), ceiling=ceiling)
+        ),
+        enable_logging=False,
+    )
+    assert app._config_sources["run.ceiling"] == "application"
+
+    def resolve(**fields):
+        return app._with_application_run_defaults(
+            RunRequest(agent_name="assistant", messages=[Message.text("user", "x")], **fields)
+        )
+
+    # The code's defaults above the ceiling are lowered; no limit becomes the ceiling.
+    omitted = resolve()
+    assert (omitted.max_steps, omitted.limits.max_tool_calls) == (20, 10)
+    assert omitted.limits.max_total_tokens == 1000
+    assert {"max_steps", "limits"}.isdisjoint(omitted.model_fields_set)
+    # An explicit value above the ceiling is lowered and stays explicit; below it, kept.
+    high = resolve(max_steps=50, limits=RunLimits(max_tool_calls=3))
+    assert (high.max_steps, high.limits.max_tool_calls, high.limits.max_total_tokens) == (
+        20,
+        3,
+        1000,
+    )
+    assert {"max_steps", "limits"} <= high.model_fields_set
+    assert resolve(max_steps=5).max_steps == 5
+    assert resolve(max_steps=None).max_steps == 20
+    for request in (
+        ResumeRequest(session_id="s", messages=[Message.text("user", "x")], max_steps=90),
+        DispatchRequest(session_id="s", messages=[Message.text("user", "x")], max_steps=90),
+    ):
+        assert app._with_application_run_defaults(request).max_steps == 20
+
+
+def test_run_ceiling_applies_to_unlimited_task_runs_and_is_left_out_of_dumps_when_empty():
+    app = CayuApp(
+        config=CayuConfig(run=RunDefaults(ceiling=RunCeiling(max_steps=30))),
+        enable_logging=False,
+    )
+    task_run = RunRequest(agent_name="assistant", messages=[], task_id="task-1")
+    assert app._with_application_run_defaults(task_run).max_steps == 30
+    assert "ceiling" not in CayuConfig().model_dump()["run"]
+    assert copy_cayu_config(app.config).run.ceiling.max_steps == 30
 
 
 def test_agent_thinking_overrides_application_default() -> None:

@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from cayu import AgentSpec, CayuApp, CayuConfig, Message, ResumeRequest, RunRequest
-from cayu.budgets import BudgetLimit, BudgetPolicy
+from cayu.budgets import BudgetLimit, BudgetPolicy, BudgetWindow
 from cayu.configuration import RunDefaults
 from cayu.evals import ScriptedModelProvider
 from cayu.managed_settings import (
@@ -760,3 +760,111 @@ def test_a_model_id_the_agent_spec_would_reject_is_refused(value):
     assert app.resolve_run_model_target(request).model == "model-a"
     outcome = {item["key"]: item for item in app._managed_outcomes()}
     assert outcome["agent.assistant.model"]["outcome"] == "refused"
+
+
+def test_cloud_run_ceilings_cap_requests_and_readings_show_their_source():
+    cloud = FakeCloud()
+    cloud.values = {"config.run.ceiling.max_steps": 5, "config.run.ceiling.max_tool_calls": 2}
+    app, _ = _app(cloud, config=CayuConfig(run=RunDefaults(max_steps=40)))
+    request = RunRequest(agent_name="assistant", messages=[Message.text("user", "x")])
+
+    async def scenario():
+        effective = await app.inspect_effective_run_configuration(
+            request.model_copy(update={"max_steps": 50})
+        )
+        assert effective.max_steps.value == 5
+        assert effective.limits.value.max_tool_calls == 2
+        readings = {item.key: item for item in app.read_managed_settings()}
+        steps = readings["config.run.ceiling.max_steps"]
+        assert (steps.value, steps.source) == (5, "cloud")
+        assert readings["config.run.ceiling.max_total_tokens"].source == "default"
+        assert readings["budget.ceiling.app-day"].source == "default"
+        assert app._config_sources["run.ceiling"] == "managed"
+
+        # A queued run admitted under the earlier ceiling still matches its profile.
+        cloud.set(config__run__ceiling__max_steps=3)
+        await app.managed_settings_controller.poll_once()
+        assert app._with_application_run_defaults(request).max_steps == 3
+        admitted = app._with_application_run_defaults(request, expected=effective.execution_profile)
+        assert admitted.max_steps == 5
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_budget_ceilings_apply_with_or_without_a_code_policy():
+    from cayu.budgets.base import budget_limits_for_session
+
+    cloud = FakeCloud()
+    cloud.values = {"budget.ceiling.app-day": 3, "budget.ceiling.app-month": 0}
+
+    def build(policy):
+        return CayuApp(
+            enable_logging=False,
+            managed_settings=_controller(cloud),
+            release_identity=ReleaseIdentity(id=RELEASE),
+            budget_policy=policy,
+        )
+
+    app = build(None)
+    (limit,) = app.budget_policy.limits
+    assert (limit.scope, limit.window.period, limit.max_estimated_cost) == ("app", "day", 3)
+    month = app.read_managed_setting("budget.ceiling.app-month")
+    assert month.source == "default" and month.refused is not None
+    assert _outcomes({"settings": app._managed_outcomes()})["budget.ceiling.app-month"][0] == (
+        "refused"
+    )
+
+    code = BudgetLimit.usd(10, scope="app", window=BudgetWindow.calendar(period="day"))
+    app = build(BudgetPolicy(limits=[code]))
+    limits = budget_limits_for_session(
+        policy=app.budget_policy, agent_name="assistant", causal_budget_id="c"
+    )
+    # Every limit is enforced, so the lower amount wins and the code can't loosen it.
+    assert sorted(item.max_estimated_cost for item in limits) == [3, 10]
+    assert app.read_managed_setting("budget.ceiling.app-day").source == "cloud"
+
+
+def test_a_participant_keeps_its_admitted_controls_when_cloud_changes_the_ceiling():
+    from cayu._validation import canonical_durable_json_bytes
+    from cayu.runtime._resume_configuration import invocation_configuration
+
+    cloud = FakeCloud()
+    cloud.values = {"config.run.ceiling.max_steps": 30}
+    app, _ = _app(cloud, config=CayuConfig(run=RunDefaults(max_steps=40)))
+    base = RunRequest(
+        agent_name="assistant", session_id="member", messages=[Message.text("user", "x")]
+    )
+
+    async def scenario():
+        for request, admitted_steps in (
+            (base, 30),
+            (base.model_copy(update={"max_steps": 50}), 30),
+        ):
+            effective = await app.inspect_effective_run_configuration(request)
+            resolved = app._with_application_run_defaults(request)
+            record = invocation_configuration(
+                resolved,
+                session_id="member",
+                session_instance_id="instance",
+                profile=effective.execution_profile,
+                retry_policy=app._effective_retry_policy(resolved.retry_policy),
+            )
+            configuration = canonical_durable_json_bytes(
+                record.model_dump(mode="json"), "participant run configuration"
+            ).decode()
+            cloud.set(config__run__ceiling__max_steps=5)
+            await app.managed_settings_controller.poll_once()
+            run = app._with_application_run_defaults(
+                request,
+                expected=effective.execution_profile,
+                participant_configuration_json=configuration,
+                participant_session_instance_id="instance",
+            )
+            # Omitted or explicit, the controls stay as admitted under the earlier ceiling.
+            assert run.max_steps == admitted_steps
+            cloud.set(config__run__ceiling__max_steps=30)
+            await app.managed_settings_controller.poll_once()
+        await app.aclose()
+
+    asyncio.run(scenario())

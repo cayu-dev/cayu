@@ -110,6 +110,7 @@ from cayu.budgets.base import (
 from cayu.budgets.run_limits import copy_run_limits, has_run_limits
 from cayu.budgets.usage import session_usage_summary
 from cayu.collaboration.access import CollaborationAccessContext
+from cayu.configuration import RunCeiling
 from cayu.context.structured_output import (
     StructuredOutputSpec,
     require_secret_free_structured_output_spec,
@@ -652,6 +653,7 @@ class RecoveryCoordinator:
         secret_redactor: SecretRedactor,
         clock: Callable[[], datetime],
         effective_retry_policy: EffectiveRetryPolicy,
+        run_ceiling: Callable[[], RunCeiling],
         engine: SessionEngine,
         terminal_event_publication: TerminalEventPublication,
         resolve_registered_agent: RegisteredAgentResolver,
@@ -690,6 +692,7 @@ class RecoveryCoordinator:
         self._secret_redactor = secret_redactor
         self._clock = clock
         self._effective_retry_policy = effective_retry_policy
+        self._run_ceiling = run_ceiling
         self._engine = engine
         self._terminal_event_publication = terminal_event_publication
         self._resolve_registered_agent = resolve_registered_agent
@@ -1458,11 +1461,14 @@ class RecoveryCoordinator:
             structured_output=response.structured_output,
             pending=pending,
         )
+        # Read once: the continuation reuses it, so its controls stay as admitted.
+        ceiling = self._run_ceiling()
         invocation_semantics = _effective_user_input_invocation_semantics(
             response=response,
             pending=pending,
             structured_output=effective_structured_output,
             effective_retry_policy=self._effective_retry_policy,
+            ceiling=ceiling,
         )
         if effect_reconciliation is not None and (
             effect_reconciliation.max_steps is not None
@@ -1582,6 +1588,7 @@ class RecoveryCoordinator:
         )
 
         continuation_stream = self.continue_user_input_resolution(
+            ceiling=ceiling,
             response=response,
             participant_context=participant_context,
             session=session,
@@ -1777,11 +1784,14 @@ class RecoveryCoordinator:
             structured_output=request.structured_output,
             pending=pending,
         )
+        # Read once: the continuation reuses it, so its controls stay as admitted.
+        ceiling = self._run_ceiling()
         invocation_semantics = _effective_user_input_invocation_semantics(
             response=request,
             pending=pending,
             structured_output=effective_structured_output,
             effective_retry_policy=self._effective_retry_policy,
+            ceiling=ceiling,
         )
         require_secret_free_structured_output_spec(
             effective_structured_output,
@@ -1980,6 +1990,7 @@ class RecoveryCoordinator:
             yield expired_replay
             return
         recovery_stream = self.recover_user_input(
+            ceiling=ceiling,
             request=request,
             participant_context=participant_context,
             loaded_session=loaded_session,
@@ -2247,11 +2258,14 @@ class RecoveryCoordinator:
             structured_output=request.structured_output,
             pending_approval=candidate_approval,
         )
+        # Read once: the continuation reuses it, so its controls stay as admitted.
+        ceiling = self._run_ceiling()
         invocation_semantics = _effective_approval_invocation_semantics(
             request=request,
             pending_approval=candidate_approval,
             structured_output=effective_structured_output,
             effective_retry_policy=self._effective_retry_policy,
+            ceiling=ceiling,
         )
         require_secret_free_structured_output_spec(
             effective_structured_output,
@@ -2494,6 +2508,7 @@ class RecoveryCoordinator:
             ),
         )
         continuation_stream = self.continue_tool_approval_resolution(
+            ceiling=ceiling,
             request=request,
             participant_context=participant_context,
             session=session,
@@ -2835,11 +2850,14 @@ class RecoveryCoordinator:
             structured_output=requested_structured_output,
             pending_approval=candidate_approval,
         )
+        # Read once: the continuation reuses it, so its controls stay as admitted.
+        ceiling = self._run_ceiling()
         invocation_semantics = _effective_approval_invocation_semantics(
             request=request,
             pending_approval=candidate_approval,
             structured_output=effective_structured_output,
             effective_retry_policy=self._effective_retry_policy,
+            ceiling=ceiling,
         )
         require_secret_free_structured_output_spec(
             effective_structured_output,
@@ -2929,6 +2947,7 @@ class RecoveryCoordinator:
         )
         ledger = self._recovery_admission.ledger(invocation_context)
         recovery_stream = self.recover_tool_approval(
+            ceiling=ceiling,
             request=request,
             participant_context=participant_context,
             loaded_session=loaded_session,
@@ -3289,11 +3308,14 @@ class RecoveryCoordinator:
             structured_output=requested_structured_output,
             pending_round=pending_round,
         )
+        # Read once: the continuation reuses it, so its controls stay as admitted.
+        ceiling = self._run_ceiling()
         invocation_semantics = _effective_tool_round_invocation_semantics(
             request=request,
             pending_round=pending_round,
             structured_output=effective_structured_output,
             effective_retry_policy=self._effective_retry_policy,
+            ceiling=ceiling,
         )
         require_secret_free_structured_output_spec(
             effective_structured_output,
@@ -3749,6 +3771,7 @@ class RecoveryCoordinator:
     async def continue_user_input_resolution(
         self,
         *,
+        ceiling: RunCeiling,
         response: UserInputResponse,
         session: Session,
         pending: PendingUserInput,
@@ -3814,6 +3837,7 @@ class RecoveryCoordinator:
                 pending=pending,
             ),
             effective_retry_policy=self._effective_retry_policy,
+            ceiling=ceiling,
         )
         effective_max_steps = invocation_semantics.max_steps
         effective_limits = invocation_semantics.limits
@@ -4657,6 +4681,7 @@ class RecoveryCoordinator:
     async def continue_tool_approval_resolution(
         self,
         *,
+        ceiling: RunCeiling,
         request: ToolApprovalRequest,
         session: Session,
         pending_approval: PendingToolApproval,
@@ -4717,6 +4742,7 @@ class RecoveryCoordinator:
                 pending_approval=pending_approval,
             ),
             effective_retry_policy=self._effective_retry_policy,
+            ceiling=ceiling,
         )
         effective_max_steps = invocation_semantics.max_steps
         effective_limits = invocation_semantics.limits
@@ -6273,6 +6299,7 @@ class RecoveryCoordinator:
     async def recover_user_input(
         self,
         *,
+        ceiling: RunCeiling,
         request: UserInputRecoveryRequest,
         loaded_session: Session,
         session: Session,
@@ -6641,6 +6668,7 @@ class RecoveryCoordinator:
                 _user_input_recovery_answer_request(request, pending)
             )
             raw_continuation = self.continue_user_input_resolution(
+                ceiling=ceiling,
                 response=response,
                 participant_context=participant_context,
                 session=session,
@@ -6680,6 +6708,7 @@ class RecoveryCoordinator:
     async def recover_tool_approval(
         self,
         *,
+        ceiling: RunCeiling,
         request: ToolApprovalRecoveryRequest | ToolEffectReconciliationRequest,
         loaded_session: Session,
         session: Session,
@@ -7114,6 +7143,7 @@ class RecoveryCoordinator:
                     loop_policies=request.loop_policies,
                 )
             continuation_stream = self.continue_tool_approval_resolution(
+                ceiling=ceiling,
                 request=approval_request,
                 participant_context=participant_context,
                 session=session,

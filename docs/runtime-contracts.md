@@ -68,6 +68,15 @@ app = CayuApp(config=CayuConfig(
 
 Explicit invocation and workflow-role settings take precedence over application
 defaults. An explicit `max_steps=16` remains a deliberate 16-step allowance.
+`RunDefaults(ceiling=RunCeiling(...))` sets the most any run may use: its
+`max_steps`, `max_input_tokens`, `max_output_tokens`, `max_total_tokens`,
+`max_tool_calls` and `max_elapsed_seconds`. Each caps the resolved value of a
+new run, resume or dispatch, explicit ones included, and an unlimited value
+becomes the ceiling; a lower value stays as it is. The same cap applies to the
+explicit `max_steps` and `limits` of approval, user-input and tool-round
+continuations, and to a fork's `initial_invocation` before it is frozen. A
+lowered explicit value is still reported as `explicit`. A resume or continuation
+that omits these controls keeps the ones its session was admitted with.
 Admission records resolved invocation settings and execution-profile identity
 before execution. Recovery uses recorded semantics; missing required invocation
 settings are rejected, with no historical 16-step or current-default fallback.

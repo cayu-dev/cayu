@@ -16,12 +16,12 @@ from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import ValidationError
 
 from cayu._validation import MAX_DURABLE_JSON_INTEGER
-from cayu.budgets.base import BudgetPolicy
+from cayu.budgets.base import BudgetLimit, BudgetPolicy, BudgetWindow
 from cayu.configuration import MAX_STEPS, CayuConfig, CayuConfigSource, cayu_config_data
 from cayu.context.thinking import ThinkingConfig
 from cayu.execution_profiles import (
@@ -45,6 +45,7 @@ from cayu.managed_settings import (
 from cayu.runtime._application_run_defaults import (
     _RunConfigurationRequest,
     with_application_run_defaults,
+    with_run_ceiling,
 )
 from cayu.runtime._execution_profile_admission import model_finalization_material
 from cayu.runtime.application_lifecycle import _admitted_entrance
@@ -55,7 +56,6 @@ logger = logging.getLogger("cayu.managed_settings")
 if TYPE_CHECKING:
     from cayu.agents import AgentSpec
     from cayu.applications import CayuApp
-    from cayu.budgets.base import BudgetLimit
     from cayu.sessions.records import Session
     from cayu.tools.policy import ToolPolicy
 
@@ -81,7 +81,7 @@ def _write_run(field: str) -> Callable[[dict[str, Any], Any], None]:
 
 def _write_nested(field: str, name: str) -> Callable[[dict[str, Any], Any], None]:
     def write(data: dict[str, Any], value: Any) -> None:
-        data["run"][field] = {**(data["run"][field] or {}), name: value}
+        data["run"][field] = {**(data["run"].get(field) or {}), name: value}
 
     return write
 
@@ -106,9 +106,30 @@ def _limit(name: str, label: str, description: str) -> ConfigSetting:
     )
 
 
-# The CayuConfig fields Cloud can manage. Run limits, max_steps and retries apply
-# to new sessions; thinking is folded into each agent when it is registered, so
-# it applies at restart.
+def _ceiling(name: str, label: str, what: str) -> ConfigSetting:
+    return ConfigSetting(
+        ManagedSetting(
+            key=f"config.run.ceiling.{name}",
+            owner="config",
+            type="int",
+            minimum=1,
+            maximum=MAX_STEPS if name == "max_steps" else MAX_DURABLE_JSON_INTEGER,
+            label=label,
+            description=(
+                f"The most {what} any run may use. A request or the Agent's code may ask "
+                "for less, never more: a higher value or no limit becomes this one. "
+                "When Not set, there is no ceiling."
+            ),
+        ),
+        "run.ceiling",
+        lambda config: getattr(config.run.ceiling, name),
+        _write_nested("ceiling", name),
+    )
+
+
+# The CayuConfig fields Cloud can manage. Run limits, max_steps, their ceilings and
+# retries apply to new sessions; thinking is folded into each agent when it is
+# registered, so it applies at restart.
 CONFIG_SETTINGS: tuple[ConfigSetting, ...] = (
     ConfigSetting(
         ManagedSetting(
@@ -129,6 +150,12 @@ CONFIG_SETTINGS: tuple[ConfigSetting, ...] = (
     _limit("max_total_tokens", "Total token limit", "Input and output tokens a run may use."),
     _limit("max_tool_calls", "Tool call limit", "Tool calls a run may make."),
     _limit("max_elapsed_seconds", "Time limit (seconds)", "Seconds a run may take."),
+    _ceiling("max_steps", "Most steps allowed", "model steps"),
+    _ceiling("max_input_tokens", "Most input tokens allowed", "input tokens"),
+    _ceiling("max_output_tokens", "Most output tokens allowed", "output tokens"),
+    _ceiling("max_total_tokens", "Most total tokens allowed", "input and output tokens"),
+    _ceiling("max_tool_calls", "Most tool calls allowed", "tool calls"),
+    _ceiling("max_elapsed_seconds", "Most seconds allowed", "seconds"),
     ConfigSetting(
         ManagedSetting(
             key="config.run.retry_policy.max_attempts",
@@ -209,6 +236,34 @@ def budget_settings(policy: BudgetPolicy | None) -> tuple[ManagedSetting, ...]:
     return tuple(settings)
 
 
+# Budget ceilings declared whatever budget the code has, by name and calendar period.
+# Their keys can't collide with budget.<name>. ones, whose names start with a scope.
+BUDGET_CEILINGS: dict[str, Literal["day", "month"]] = {"app-day": "day", "app-month": "month"}
+
+
+def budget_ceiling_settings() -> tuple[ManagedSetting, ...]:
+    """The application's spending ceilings, one per calendar period; none set by default."""
+
+    return tuple(
+        ManagedSetting(
+            key=f"budget.ceiling.{name}",
+            owner="budget:ceiling",
+            type="number",
+            minimum=_MIN_BUDGET_AMOUNT,
+            applies="restart",
+            label=f"Most the Agent may spend per {period} (USD)",
+            description=(
+                f"The most the whole Agent may spend in one calendar {period} (UTC), in US "
+                "dollars estimated from usage with Cayu's default price book. It is added to "
+                "any budget the Agent's code sets, so the code can't spend past it, and runs "
+                "on models that book doesn't price are refused while it is set. Applies when "
+                "the service restarts. When Not set, there is no ceiling."
+            ),
+        )
+        for name, period in BUDGET_CEILINGS.items()
+    )
+
+
 def _agent_model_key(key: str) -> str | None:
     """The agent whose ``model`` setting ``key`` is, if it is one."""
 
@@ -263,33 +318,48 @@ def managed_config(
     return config, frozenset(paths), refused
 
 
+def _managed_amount(setting: ManagedSetting, value: Any, refused: dict[str, str]) -> Decimal | None:
+    """Cloud's amount for a budget setting, or None (noted in ``refused``) when invalid."""
+
+    try:
+        setting.validate_value(value)
+    except ValueError as exc:
+        refused[setting.key] = _reason(exc)
+        return None
+    amount = Decimal(str(value))
+    if amount > 0:
+        return amount
+    refused[setting.key] = "must be greater than 0"
+    return None
+
+
 def managed_budget_policy(
     policy: BudgetPolicy | None, values: Mapping[str, Any]
 ) -> tuple[BudgetPolicy | None, dict[str, str]]:
-    """The budget policy with Cloud's amounts, and the amounts it refused."""
+    """The budget policy with Cloud's amounts and ceilings, and the values it refused.
 
-    if policy is None:
-        return None, {}
+    A ceiling is one more application limit, so the code's limits can't loosen it.
+    """
+
     settings = {setting.key: setting for setting in budget_settings(policy)}
     limits: list[BudgetLimit] = []
     refused: dict[str, str] = {}
-    for limit in policy.limits:
-        key = f"budget.{budget_limit_name(limit)}.max_estimated_cost"
-        setting = settings.get(key)
-        value = None if setting is None else values.get(key)
+    for limit in () if policy is None else policy.limits:
+        setting = settings.get(f"budget.{budget_limit_name(limit)}.max_estimated_cost")
+        value = None if setting is None else values.get(setting.key)
         if setting is not None and value is not None:
-            try:
-                setting.validate_value(value)
-            except ValueError as exc:
-                refused[key] = _reason(exc)
-                limits.append(limit)
-                continue
-            amount = Decimal(str(value))
-            if amount > 0:
+            amount = _managed_amount(setting, value, refused)
+            if amount is not None:
                 limit = limit.model_copy(update={"max_estimated_cost": amount})
-            else:
-                refused[key] = "must be greater than 0"
         limits.append(limit)
+    for setting, period in zip(budget_ceiling_settings(), BUDGET_CEILINGS.values(), strict=True):
+        value = values.get(setting.key)
+        amount = None if value is None else _managed_amount(setting, value, refused)
+        if amount is not None:
+            window = BudgetWindow.calendar(period=period)
+            limits.append(BudgetLimit.usd(amount, scope="app", window=window))
+    if policy is None and not limits:
+        return None, refused
     return BudgetPolicy(limits=tuple(limits)), refused
 
 
@@ -405,20 +475,10 @@ class ManagedSettingsEntrances:
                 freeze_retry_policy=self._managed_settings_controller is not None and not seeded,
             )
 
-        if participant_configuration_json is not None:
-            from cayu.sessions._participant_run_configuration import (
-                inherit_participant_configuration,
-            )
-
-            return inherit_participant_configuration(
-                request,
-                participant_configuration_json,
-                session_instance_id=participant_session_instance_id,
-                profile=expected,
-            )
-
-        if expected is not None and len(self._managed_config_history) > 1:
-            target = next(
+        target = (
+            None
+            if expected is None
+            else next(
                 (
                     item
                     for item in expected.components
@@ -426,21 +486,47 @@ class ManagedSettingsEntrances:
                 ),
                 None,
             )
-            for config in self._managed_config_history:
-                if target is None:
+        )
+
+        def admitted(candidate: _RunConfigurationRequest, config: CayuConfig) -> bool:
+            if target is None or type(candidate) is not RunRequest:
+                return False
+            material = model_finalization_material(
+                max_steps=candidate.max_steps,
+                limits=candidate.limits,
+                retry_policy=candidate.retry_policy or config.run.retry_policy,
+                tool_completion=candidate.tool_completion,
+            )
+            return _available_component(target.component_class, target.strength, material) == (
+                target
+            )
+
+        if participant_configuration_json is not None:
+            from cayu.sessions._participant_run_configuration import (
+                inherit_participant_configuration,
+            )
+
+            # Omitted controls come from the admission record as they are; explicit ones
+            # are capped by the ceiling of the config the participant was admitted under.
+            candidate = request
+            for config in self._managed_config_history or (self._config,):
+                # Participant requests are RunRequests; ty can't carry the constrained type.
+                candidate = inherit_participant_configuration(
+                    cast("_RunConfigurationRequest", with_run_ceiling(request, config.run.ceiling)),
+                    participant_configuration_json,
+                    session_instance_id=participant_session_instance_id,
+                    profile=expected,
+                )
+                if target is None or admitted(candidate, config):
                     break
+            return candidate
+
+        if target is not None and len(self._managed_config_history) > 1:
+            for config in self._managed_config_history:
                 candidate = apply(config)
                 if type(candidate) is not RunRequest:
                     break
-                material = model_finalization_material(
-                    max_steps=candidate.max_steps,
-                    limits=candidate.limits,
-                    retry_policy=candidate.retry_policy or config.run.retry_policy,
-                    tool_completion=candidate.tool_completion,
-                )
-                if _available_component(target.component_class, target.strength, material) == (
-                    target
-                ):
+                if admitted(candidate, config):
                     return candidate
         return apply(self._config)
 
@@ -773,7 +859,12 @@ class ManagedSettingsEntrances:
         )
         return tuple(
             sorted(
-                (*config_settings(self._managed_code_config()), *budgets, *declared),
+                (
+                    *config_settings(self._managed_code_config()),
+                    *budgets,
+                    *budget_ceiling_settings(),
+                    *declared,
+                ),
                 key=lambda item: item.key,
             )
         )

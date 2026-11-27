@@ -84,6 +84,7 @@ from cayu.runtime import (
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _session_request_boundary as session_request_boundary
 from cayu.runtime import _transcript as transcript_helpers
+from cayu.runtime._application_run_defaults import ceiled_run_controls
 from cayu.runtime._checkpoint_store import advance_task_retention_epoch
 from cayu.runtime._child_session_identity import ChildSessionKind, generate_child_session_id
 from cayu.runtime._durable_tool_round import _environment_name as _environment_name
@@ -1420,6 +1421,10 @@ class SessionFork:
                 registered_agent.tool_capabilities,
                 maximum=effective_tool_capability_ceiling,
             )
+        defaults = self._application_run_defaults
+        default_controls = ceiled_run_controls(
+            defaults.max_steps, defaults.copy_limits(), defaults.ceiling
+        )
         current_child_runtime_identity = SessionRuntimeIdentity(
             runtime_name="cayu",
             runtime_version=execution_profile_continuation._runtime_version(),
@@ -1467,14 +1472,12 @@ class SessionFork:
                 ),
                 thinking=(None if initial_invocation is None else initial_invocation.thinking),
                 max_steps=(
-                    self._application_run_defaults.max_steps
+                    default_controls[0]
                     if initial_invocation is None
                     else initial_invocation.max_steps
                 ),
                 limits=(
-                    self._application_run_defaults.copy_limits()
-                    if initial_invocation is None
-                    else initial_invocation.limits
+                    default_controls[1] if initial_invocation is None else initial_invocation.limits
                 ),
                 retry_policy=(
                     self._effective_retry_policy(None)

@@ -217,6 +217,7 @@ of its own:
 | --- | --- |
 | `config.run.max_steps` | `next_session` |
 | `config.run.limits.max_input_tokens`, `max_output_tokens`, `max_total_tokens`, `max_tool_calls`, `max_elapsed_seconds` | `next_session` |
+| `config.run.ceiling.max_steps`, `max_input_tokens`, `max_output_tokens`, `max_total_tokens`, `max_tool_calls`, `max_elapsed_seconds` | `next_session` |
 | `config.run.retry_policy.max_attempts` | `next_session` |
 | `config.run.thinking.effort` | `restart` |
 
@@ -227,6 +228,17 @@ amount, `budget.<name>.max_estimated_cost`, with owner `budget:<name>`. The
 name is the limit's scope, its key and its window: `app`, `app-month`,
 `agent-reviewer`, `agent-reviewer-86400s`. A limit whose name is not unique, or
 that can't be part of a key, is left out. Budget amounts apply at `restart`.
+
+The `config.run.ceiling.*` settings are maximums (`RunCeiling`): a request or
+the code's defaults may ask for less, never more, and a request with no limit
+gets the ceiling. Two budget ceilings are declared whether or not the code has a
+budget policy, with no default: `budget.ceiling.app-day` and
+`budget.ceiling.app-month`, the most the whole Agent may spend in a calendar day
+or month (UTC), in US dollars priced with `default_price_book()`. One that is set
+adds an application limit to the budget policy, beside the code's own limits, so
+the lower amount wins. They apply at `restart`. Changing the application's
+budget limits changes the execution profile, so a session started before the
+change is refused on resume like after any other budget policy change.
 
 ### When a setting applies
 
@@ -306,8 +318,8 @@ the Agent's id is the `application` slug in its `cayu-cloud.toml`, and
   and retries, and their provenance becomes `"managed"`. An agent's `model` is
   chosen in session preparation.
 - The order is: an explicit `RunRequest` value, then the value from Cloud, then
-  the code's default. An agent with a Gateway model-policy binding keeps the
-  policy's model.
+  the code's default. The run ceiling then caps whichever applies. An agent with
+  a Gateway model-policy binding keeps the policy's model.
 - Running sessions, and sessions that resume, keep the values they started
   with: a session records its model, and a resume inherits the run controls the
   session was admitted with, so its execution profile still matches. A new run

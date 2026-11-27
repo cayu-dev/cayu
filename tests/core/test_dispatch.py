@@ -24,6 +24,7 @@ from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
 from cayu.approvals.tools import PendingToolCallApproval, ResolutionActor, ResolutionActorSource
 from cayu.build_provenance import current_runtime_build_provenance
+from cayu.configuration import CayuConfig, RunCeiling, RunDefaults
 from cayu.context.structured_output import NativeStructuredOutputUnsupported, StructuredOutputSpec
 from cayu.events import (
     Event,
@@ -385,6 +386,7 @@ def _build(
     secret_redactor: SecretRedactor | None = None,
     session_store: InMemorySessionStore | SQLiteSessionStore | None = None,
     runtime_hooks: list[RuntimeHook] | None = None,
+    config: CayuConfig | None = None,
 ) -> Harness:
     store = InMemorySessionStore() if session_store is None else session_store
     tasks = task_store if task_store is not None else InMemoryTaskStore()
@@ -401,6 +403,7 @@ def _build(
         enable_logging=False,
         secret_redactor=secret_redactor,
         runtime_hooks=[] if runtime_hooks is None else runtime_hooks,
+        config=config,
     )
     app.register_provider(provider, default=True)
     app.register_agent(AgentSpec(name="assistant", model="fake-model"))
@@ -638,6 +641,46 @@ def test_exact_session_fork_admits_first_invocation_through_ordinary_dispatch() 
         child.metadata["cayu:fork_execution_profile"]["source_state_sha256"]
         == relationship.source_state_sha256
     )
+
+
+# A step ceiling below the invocation's own value, and a token ceiling over omitted limits.
+@pytest.mark.parametrize("ceiling", [RunCeiling(max_steps=2), RunCeiling(max_tool_calls=5)])
+def test_exact_fork_first_invocation_above_the_run_ceiling_runs_capped(ceiling) -> None:
+    h = _build(
+        [_batch("source answer"), _batch("child answer")],
+        config=CayuConfig(run=RunDefaults(ceiling=ceiling)),
+    )
+    _create_resumable_session(h.app, "sess_ceiling_source")
+
+    async def scenario() -> DispatchHandle | None:
+        source = await h.app.snapshot_fork_source("sess_ceiling_source")
+        invocation = ResumeRequest(
+            session_id="sess_ceiling_child",
+            messages=[Message.text("user", "run child")],
+            max_steps=50,
+        )
+        fork = ForkSessionRequest(
+            source_session_id="sess_ceiling_source",
+            session_id="sess_ceiling_child",
+            expected_source=source,
+            initial_invocation=invocation,
+            initial_dispatch_id="dispatch_ceiling_child",
+        )
+        async for _ in h.app.fork_session(fork):
+            pass
+        # The caller dispatches what it asked for; both sides are capped the same way.
+        await h.app.dispatch(
+            DispatchRequest(
+                session_id="sess_ceiling_child",
+                dispatch_id="dispatch_ceiling_child",
+                messages=invocation.messages,
+                max_steps=50,
+            )
+        )
+        return await h.dispatcher.process_next(h.app, worker_id="worker_ceiling")
+
+    completed = asyncio.run(scenario())
+    assert completed is not None and completed.status is DispatchStatus.COMPLETED
 
 
 def test_fork_rejects_malformed_egress_transition_before_child_publication() -> None:

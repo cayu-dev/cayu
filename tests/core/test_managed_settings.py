@@ -231,6 +231,8 @@ def test_framework_declares_chosen_config_fields_and_keyed_app_budget_limits():
     assert [key for key in settings if key.startswith("budget.")] == [
         "budget.agent-reviewer.max_estimated_cost",
         "budget.app-month.max_estimated_cost",
+        "budget.ceiling.app-day",
+        "budget.ceiling.app-month",
     ]
     assert settings["budget.agent-reviewer.max_estimated_cost"]["default"] == 10
 
@@ -238,7 +240,7 @@ def test_framework_declares_chosen_config_fields_and_keyed_app_budget_limits():
 def test_a_hand_assembled_app_with_no_declarations_still_has_a_schema():
     schema = CayuApp(enable_logging=False).managed_settings_schema()
     assert schema["contract"] == "cayu.managed-settings-schema/v1"
-    assert {item["owner"] for item in schema["settings"]} == {"config"}
+    assert {item["owner"] for item in schema["settings"]} == {"config", "budget:ceiling"}
 
 
 def _declare(app: CayuApp, order: list[str]) -> None:
@@ -402,7 +404,7 @@ def test_budget_names_too_long_or_secret_are_left_out():
         ]
     )
     app = _app(budget_policy=policy, secret_redactor=SecretRedactor(secret))
-    keys = [key for key in _by_key(app) if key.startswith("budget.")]
+    keys = [key for key in _by_key(app) if key.startswith(("budget.agent", "budget.app"))]
     assert keys == ["budget.agent-reviewer.max_estimated_cost", "budget.app.max_estimated_cost"]
     # An amount below the published minimum lowers the minimum instead of failing.
     assert _by_key(app)["budget.app.max_estimated_cost"]["minimum"] == 5e-07
