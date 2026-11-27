@@ -424,7 +424,9 @@ def _watch(
     said: str | None = None
     while True:
         try:
-            detail = client.request("GET", path)
+            # A wait for a starting Compound ends with the watch's own.
+            waiting = client.waiting_for_start_at_most(deadline - _monotonic())
+            detail = waiting.request("GET", path)
         except CloudApiError as exc:
             if not is_transient(exc) or failures >= transient_limit:
                 raise

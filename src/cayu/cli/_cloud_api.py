@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import ipaddress
 import json
+import math
 import re
+import sys
+import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -428,6 +432,20 @@ _REPORTED_API_REFUSALS = frozenset(
     }
 )
 
+# Cloud's answer while a sleeping Compass or Compound starts: `503` with one of these codes and
+# a `Retry-After`. The call that found it starting reached nothing, and Cloud's writes to these
+# products finish what an earlier attempt began when the same request comes again under the
+# same idempotency key. The same `503` without `Retry-After` means the product isn't available,
+# which waiting won't change.
+_STARTING_PRODUCTS = {"compass_unavailable": "Compass", "compound_unavailable": "Compound"}
+# Methods that only read, so sending one again can change nothing.
+_READ_METHODS = frozenset({"GET", "HEAD"})
+# How long `CloudApiClient.request` keeps sending a request again while the Agent it needs
+# starts, from its first send, and the longest it waits between two sends whatever
+# `Retry-After` says.
+DEFAULT_AGENT_START_WAIT_SECONDS = 120.0
+_MAX_STARTING_WAIT_SECONDS = 30.0
+
 # A binary download is written in parts of this size; a refusal is read up to the limit.
 _DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 _ERROR_BODY_LIMIT = 64 * 1024
@@ -550,6 +568,10 @@ class CloudApiClient:
         repr=False,
         compare=False,
     )
+    # How long `request` keeps sending a request again while Cloud answers that the Compass or
+    # Compound it needs is starting (`_starting_wait`), counted from its first send; 0 never
+    # sends it again.
+    agent_start_wait_seconds: float = DEFAULT_AGENT_START_WAIT_SECONDS
 
     def __post_init__(self) -> None:
         _check_api_url(self.api_url)
@@ -561,6 +583,15 @@ class CloudApiClient:
             raise ValueError("Cayu Cloud API key must be a non-empty canonical value.")
         if self.timeout_seconds <= 0:
             raise ValueError("API timeout must be positive.")
+        if not math.isfinite(self.agent_start_wait_seconds) or self.agent_start_wait_seconds < 0:
+            raise ValueError("The wait for a starting Agent must be zero or more seconds.")
+
+    def waiting_for_start_at_most(self, seconds: float) -> CloudApiClient:
+        """This client, waiting at most ``seconds`` for a starting Compass or Compound: for a
+        command with a deadline of its own, so the wait never runs past it."""
+
+        bound = max(0.0, min(self.agent_start_wait_seconds, seconds))
+        return dataclasses.replace(self, agent_start_wait_seconds=bound)
 
     @classmethod
     def from_key_file(
@@ -592,6 +623,60 @@ class CloudApiClient:
         idempotency_key: str | None = None,
         query: Mapping[str, str | Sequence[str]] | None = None,
     ) -> dict[str, Any]:
+        """Send the request and answer Cloud's JSON object, or raise `CloudApiError`.
+
+        While Cloud answers that the Compass or Compound the request needs is starting, the
+        request is sent again after the wait Cloud names (`_starting_wait`), saying so once on
+        standard error. That happens only for a read, or a write under an idempotency key.
+        """
+
+        started = _monotonic()
+        told = False
+        while True:
+            response = self._send_with_login(
+                method, path, payload=payload, idempotency_key=idempotency_key, query=query
+            )
+            product, wait = self._starting_wait(
+                method, idempotency_key, response, elapsed=_monotonic() - started
+            )
+            if wait is None:
+                break
+            if not told:
+                told = True
+                _notice(
+                    f"cayu cloud: {product} is starting; sending {method} {path} again once "
+                    f"it is up, for up to {self.agent_start_wait_seconds:g} seconds."
+                )
+            _sleep(wait)
+        if not 200 <= response.status_code < 300:
+            if told and product is not None:
+                raise _still_starting(response, product, _monotonic() - started) from None
+            raise _rejection(response) from None
+        if response.status_code == 204:
+            return {}
+        try:
+            result = response.json()
+        except (TypeError, ValueError, json.JSONDecodeError):
+            raise CloudApiError(
+                "api_response_invalid",
+                "Cayu Cloud API returned invalid JSON.",
+            ) from None
+        if not isinstance(result, dict):
+            raise CloudApiError(
+                "api_response_invalid",
+                "Cayu Cloud API returned an unsupported response.",
+            )
+        return result
+
+    def _send_with_login(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: dict[str, object] | None,
+        idempotency_key: str | None,
+        query: Mapping[str, str | Sequence[str]] | None,
+    ) -> httpx.Response:
         api_key = self._current_api_key()
         response = self._send(
             method,
@@ -614,23 +699,48 @@ class CloudApiClient:
                     idempotency_key=idempotency_key,
                     query=query,
                 )
-        if not 200 <= response.status_code < 300:
-            raise _rejection(response) from None
-        if response.status_code == 204:
-            return {}
-        try:
-            result = response.json()
-        except (TypeError, ValueError, json.JSONDecodeError):
-            raise CloudApiError(
-                "api_response_invalid",
-                "Cayu Cloud API returned invalid JSON.",
-            ) from None
-        if not isinstance(result, dict):
-            raise CloudApiError(
-                "api_response_invalid",
-                "Cayu Cloud API returned an unsupported response.",
-            )
-        return result
+        return response
+
+    def _starting_wait(
+        self,
+        method: str,
+        idempotency_key: str | None,
+        response: httpx.Response,
+        *,
+        elapsed: float,
+    ) -> tuple[str | None, float | None]:
+        """Which product Cloud answered is starting, if it did, and how long to wait before
+        sending the request again, or None for no wait.
+
+        Only Cloud's starting answer is sent again (`_STARTING_PRODUCTS`), never another
+        ``503``, and only a read or a write under an idempotency key. The call that answered
+        reached nothing, but a write's request may make several calls, and Cloud may have
+        recorded that the write began; Cloud's Compass and Compound writes finish such a start
+        when the same request comes again under the same key. A write without a key (disabling
+        Compass, stopping a mission, rejecting a change, setting a mission's evaluation) is
+        left to the person to send again. The wait is Cloud's ``Retry-After``, at most
+        `_MAX_STARTING_WAIT_SECONDS`; an answer whose ``Retry-After`` isn't whole seconds
+        within a day isn't the starting answer. Nothing is sent again once the wait would end
+        past `agent_start_wait_seconds` from the first send."""
+
+        if response.status_code != 503:
+            return None, None
+        structured = _structured_api_error(response)
+        product = None if structured is None else _STARTING_PRODUCTS.get(structured[0])
+        value = response.headers.get("Retry-After", "").strip()
+        if (
+            product is None
+            or not value.isdigit()
+            or not value.isascii()
+            or int(value) > _MAX_RETRY_AFTER_SECONDS
+        ):
+            return None, None
+        if method.upper() not in _READ_METHODS and idempotency_key is None:
+            return product, None
+        wait = float(min(max(int(value), 1), _MAX_STARTING_WAIT_SECONDS))
+        if elapsed + wait > self.agent_start_wait_seconds:
+            return product, None
+        return product, wait
 
     def download(
         self,
@@ -867,6 +977,32 @@ def _rejection(response: httpx.Response) -> CloudApiError:
         retry_after=_retry_after(response),
         validation_messages=_validation_messages(response),
     )
+
+
+def _still_starting(response: httpx.Response, product: str, waited: float) -> CloudApiError:
+    """Cloud's starting answer once the request has been sent again for as long as it may:
+    its code and fields as Cloud gave them, with a message saying how long it waited."""
+
+    rejection = _rejection(response)
+    return CloudApiError(
+        rejection.category,
+        f"{product} is still starting after {math.ceil(waited)} seconds of waiting; run the "
+        "same command again in a minute.",
+        status_code=rejection.status_code,
+        detail=rejection.detail,
+        code=rejection.code,
+        body=rejection.body,
+        retry_after=rejection.retry_after,
+    )
+
+
+def _notice(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+# The clock and the sleep the wait for a starting Agent uses.
+_sleep = time.sleep
+_monotonic = time.monotonic
 
 
 def _retry_after(response: httpx.Response) -> int | None:

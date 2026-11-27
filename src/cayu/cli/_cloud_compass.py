@@ -551,7 +551,9 @@ def _wait_for_jobs(
         time.sleep(arguments.poll_seconds)
         try:
             for index in unfinished:
-                jobs[index] = client.request("GET", _job_path(path, job_ids[index]))
+                # A wait for a starting Compass ends with the command's own.
+                waiting = client.waiting_for_start_at_most(deadline - time.monotonic())
+                jobs[index] = waiting.request("GET", _job_path(path, job_ids[index]))
             failures = 0
         except CloudApiError as exc:
             if not is_transient(exc) or failures >= transient_limit:

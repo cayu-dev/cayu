@@ -4038,6 +4038,28 @@ A refusal exits `2` with Cloud's `code` and message, for example
 `enrollment_incomplete` (repeat the same enroll, or disable), `agents_required`,
 `agent_not_watched`, `compass_disabled` or `compass_unavailable`.
 
+### While Compass or Compound starts
+
+Compass and Compound are Agents themselves, so either may be asleep when a command needs it.
+Cloud wakes it, and when it isn't up within the time Cloud holds a request, Cloud answers `503`
+`compass_unavailable` or `compound_unavailable` with `Retry-After`, without having sent the
+request on. The `cayu cloud compass` and `cayu cloud compound` commands then wait and send the
+same request again, saying once on standard error that the product is starting; the JSON on
+standard output is the command's answer as usual. Each wait is Cloud's `Retry-After`, at most 30
+seconds, and the command stops sending after 2 minutes from its first send, or sooner when its
+own wait (`--wait-seconds`) ends first. If the product still isn't up it exits `2` with the same
+`code` and a message saying how long it waited; run it again a minute later.
+
+Only reads and writes sent under an idempotency key are sent again, since sending a write again
+under its key acts once, finishing whatever the first attempt began. Writes without a key
+(`compass disable`, `compound stop`, `compound changes reject` and `compound evaluation set`)
+are never sent again by themselves: they report Cloud's answer, and you run them again once the
+product is up. Any other `503`, and the same codes without `Retry-After` (the product is off,
+failed or not set up), fail at once as before. `--timeout-seconds` stays the bound on each
+request. Cloud may hold a read for up to a minute while it wakes the product, longer than the
+default 30-second request timeout, so a read that times out (`read_timeout`) while the product
+wakes isn't sent again; `--timeout-seconds 60` waits for Cloud's answer instead.
+
 ## Compound missions
 
 A Compound mission improves one of an Agent's Releases against the Release's own evals and
@@ -4093,7 +4115,8 @@ again with it. Changes say which Organization they act in, and `--organization` 
 another of yours for one command ([Organizations](#organizations)). A refusal exits `2` with
 Cloud's `code` and message, for example `compound_disabled`, `no_selected_release`,
 `no_improvement_evals`, `invalid_brief`, `mission_not_sealed`, `plan_mismatch`,
-`change_stale` or `compound_unavailable`.
+`change_stale` or `compound_unavailable`. A Compound that is asleep is waited for as
+[a starting Compass is](#while-compass-or-compound-starts).
 
 ## Console projects
 
