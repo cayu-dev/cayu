@@ -13717,6 +13717,54 @@ export type FinalOutputEqualsAssertionSpec = {
 };
 
 /**
+ * ForkWorkspaceDelta
+ *
+ * The workspace paths a fork's own tool calls were recorded changing.
+ *
+ * Built from the fork's `workspace.mutation.recorded` events. ``status`` is
+ * ``recorded`` when every window recorded a complete delta, ``none_recorded`` when the
+ * fork has no workspace mutation evidence (it changed nothing through a mutating tool,
+ * or its workspace isn't observed), and ``incomplete`` when some window's evidence was
+ * unsupported, failed, partial or truncated, kept its paths in a manifest artifact this
+ * store-only read doesn't open, or there were more windows than are read.
+ * ``paths`` gives each path's last recorded change, path-ordered, up to
+ * `MAX_LISTED_PATHS`; ``total_paths`` counts the distinct paths recorded.
+ * ``exclusive_attribution`` is true only when every window attributed its change to the
+ * fork's tool alone; otherwise another writer, such as a sibling fork sharing the
+ * workspace, may account for some of it.
+ */
+export type ForkWorkspaceDelta = {
+    /**
+     * Exclusive Attribution
+     */
+    exclusive_attribution: boolean;
+    /**
+     * Incomplete Windows
+     */
+    incomplete_windows: number;
+    /**
+     * Paths
+     */
+    paths?: Array<WorkspacePathRevisionDelta>;
+    /**
+     * Status
+     */
+    status: 'recorded' | 'none_recorded' | 'incomplete';
+    /**
+     * Total Paths
+     */
+    total_paths: number;
+    /**
+     * Truncated
+     */
+    truncated?: boolean;
+    /**
+     * Windows
+     */
+    windows: number;
+};
+
+/**
  * HTTPValidationError
  */
 export type HttpValidationError = {
@@ -21995,6 +22043,97 @@ export type SessionFollowContract = {
 };
 
 /**
+ * SessionForkComparison
+ *
+ * A source session and its direct forks, oldest fork first (creation time, then id).
+ *
+ * ``complete`` is false when more forks or children exist than were read.
+ */
+export type SessionForkComparison = {
+    /**
+     * Complete
+     */
+    complete: boolean;
+    /**
+     * Forks
+     */
+    forks: Array<SessionForkRow>;
+    /**
+     * Source Session Id
+     */
+    source_session_id: string;
+    source_status: SessionStatus;
+};
+
+/**
+ * SessionForkRow
+ *
+ * One fork's facts, as its session record and its own events hold them.
+ *
+ * ``transcript_cursor`` is the fork point (``None`` for a whole-transcript fork) and
+ * ``workspace_lineage`` the relationship its fork record states (``None`` when the
+ * record states none). ``activity`` sums the fork's own model calls, usage, cost, tool
+ * calls and time as `cayu session rollup` does; a fork's events start at the fork, so
+ * nothing of the source is counted. A fork that never ran keeps the source's status and
+ * has no model calls.
+ */
+export type SessionForkRow = {
+    activity: RollupGroup;
+    /**
+     * Agent Name
+     */
+    agent_name: string;
+    /**
+     * Copy Checkpoint
+     */
+    copy_checkpoint?: boolean | null;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Environment Name
+     */
+    environment_name?: string | null;
+    /**
+     * Failure Code
+     */
+    failure_code?: string | null;
+    /**
+     * Model
+     */
+    model: string;
+    /**
+     * Provider Name
+     */
+    provider_name: string;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    status: SessionStatus;
+    /**
+     * Transcript Cursor
+     */
+    transcript_cursor?: number | null;
+    workspace_delta: ForkWorkspaceDelta;
+    workspace_lineage?: WorkspaceForkLineage | null;
+};
+
+/**
+ * SessionForksRequest
+ *
+ * `POST /sessions/{id}/forks`: how many forks to compare and an optional price book.
+ */
+export type SessionForksRequest = {
+    /**
+     * Limit
+     */
+    limit?: number;
+    pricing?: PriceBook | null;
+};
+
+/**
  * SessionInvocationExecutionProfile
  *
  * Public view of the profile bound to a session's latest invocation.
@@ -27034,6 +27173,50 @@ export type WorkspaceFixtureSpec = {
      * Revision
      */
     revision: string;
+};
+
+/**
+ * WorkspaceForkLineage
+ *
+ * Bounded workspace lineage evidence for a transcript/session fork.
+ */
+export type WorkspaceForkLineage = {
+    /**
+     * Detail Code
+     */
+    detail_code: string;
+    /**
+     * Source Workspace Revision
+     */
+    source_workspace_revision?: string | null;
+    status: WorkspaceForkLineageStatus;
+};
+
+/**
+ * WorkspaceForkLineageStatus
+ *
+ * Relationship between source and child workspaces at session fork.
+ */
+export type WorkspaceForkLineageStatus = 'derived' | 'shared_or_ambiguous' | 'unproven';
+
+/**
+ * WorkspacePathRevisionDelta
+ *
+ * One content-free path change between two observations.
+ */
+export type WorkspacePathRevisionDelta = {
+    /**
+     * Change
+     */
+    change: 'added' | 'modified' | 'deleted' | 'renamed';
+    /**
+     * Path
+     */
+    path: string;
+    /**
+     * Renamed From
+     */
+    renamed_from?: string | null;
 };
 
 /**
@@ -32532,6 +32715,40 @@ export type FollowSessionEventsApiSessionsSessionIdEventsStreamGetResponses = {
 };
 
 export type FollowSessionEventsApiSessionsSessionIdEventsStreamGetResponse = FollowSessionEventsApiSessionsSessionIdEventsStreamGetResponses[keyof FollowSessionEventsApiSessionsSessionIdEventsStreamGetResponses];
+
+export type PostSessionForksApiSessionsSessionIdForksPostData = {
+    body: SessionForksRequest;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: never;
+    url: '/api/sessions/{session_id}/forks';
+};
+
+export type PostSessionForksApiSessionsSessionIdForksPostErrors = {
+    /**
+     * The session does not exist.
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type PostSessionForksApiSessionsSessionIdForksPostError = PostSessionForksApiSessionsSessionIdForksPostErrors[keyof PostSessionForksApiSessionsSessionIdForksPostErrors];
+
+export type PostSessionForksApiSessionsSessionIdForksPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: SessionForkComparison;
+};
+
+export type PostSessionForksApiSessionsSessionIdForksPostResponse = PostSessionForksApiSessionsSessionIdForksPostResponses[keyof PostSessionForksApiSessionsSessionIdForksPostResponses];
 
 export type InspectHumanReviewApiSessionsSessionIdHumanReviewGetData = {
     body?: never;

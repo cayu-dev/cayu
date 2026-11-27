@@ -267,7 +267,7 @@ def add_session_parser(subparsers: Any) -> None:
 
     add_session_forks_parser(
         commands,
-        lambda parser: _add_target_options(parser, cloud=False),
+        _add_target_options,
         lambda parser: add_output_options(parser, formats=FORMAT_CHOICES),
         _add_price_book_option,
         _positive_limit,
@@ -1472,10 +1472,8 @@ async def _session_rollup(args: argparse.Namespace, reader: SessionReader) -> in
 async def _session_forks(args: argparse.Namespace, reader: SessionReader) -> int:
     from cayu.cli._session_forks import TABLE_HEADERS, session_forks_payload
 
-    if not isinstance(reader, StoreSessionReader):
-        raise ValueError("Fork comparisons are read from a local session store.")
     pricing = _price_book(args)
-    payload, rows = await session_forks_payload(args, reader.store, pricing)
+    payload, rows = await session_forks_payload(args, reader, pricing)
     payload["price_book"] = _price_book_source(
         args, {"version": pricing.price_book_version, "generated_at": pricing.generated_at}
     )

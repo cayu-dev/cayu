@@ -504,7 +504,7 @@ cayu session list --owner-lost --table --application bug-hunter
 cayu session workflow SESSION_ID --table
 
 # The direct forks of one session side by side: status, fork point, workspace lineage,
-# usage and cost since the fork, and the workspace paths each changed (local store).
+# usage and cost since the fork, and the workspace paths each changed.
 cayu session forks SESSION_ID --table
 
 # The runtime's own timing records a running server or Cloud Agent holds in memory:

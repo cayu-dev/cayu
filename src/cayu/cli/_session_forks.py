@@ -6,9 +6,8 @@ import argparse
 from typing import Any
 
 from cayu.budgets.pricing import PriceBook
-from cayu.cli._session_reader import aggregate_usage_cli_payload
-from cayu.sessions.fork_comparison import MAX_COMPARED_FORKS, compare_session_forks
-from cayu.sessions.store import SessionStore
+from cayu.cli._session_reader import SessionReader, aggregate_usage_cli_payload
+from cayu.sessions.fork_comparison import MAX_COMPARED_FORKS
 
 TABLE_HEADERS = (
     "session_id",
@@ -35,8 +34,7 @@ def add_session_forks_parser(
         description=(
             "Show each direct fork of SOURCE_SESSION_ID side by side, oldest first: its "
             "status, fork point, workspace lineage, its own usage and cost since the fork, "
-            "and the workspace paths its tool calls were recorded changing. Read from a "
-            "local session store."
+            "and the workspace paths its tool calls were recorded changing."
         ),
     )
     parser.add_argument("source_session_id")
@@ -52,18 +50,15 @@ def add_session_forks_parser(
 
 
 async def session_forks_payload(
-    args: argparse.Namespace, store: SessionStore, pricing: PriceBook
+    args: argparse.Namespace, reader: SessionReader, pricing: PriceBook
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """The JSON payload and the table rows for one comparison."""
+    """The JSON payload and the table rows for one comparison, from any target."""
 
     if args.limit > MAX_COMPARED_FORKS:
         raise ValueError(f"--limit must be at most {MAX_COMPARED_FORKS}.")
-    try:
-        comparison = await compare_session_forks(
-            store, args.source_session_id, pricing=pricing, limit=args.limit
-        )
-    except KeyError:
-        raise ValueError(f"Session not found: {args.source_session_id}") from None
+    comparison = await reader.fork_comparison(
+        args.source_session_id, pricing=pricing, limit=args.limit
+    )
     forks = []
     for row in comparison.forks:
         item = row.model_dump(mode="json")

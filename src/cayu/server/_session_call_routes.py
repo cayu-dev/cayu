@@ -10,17 +10,18 @@ budget reservation ids are withheld.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query, Response
 from fastapi.routing import APIRoute
-from pydantic import StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints, field_validator
 
 from cayu._validation import MAX_DURABLE_JSON_INTEGER
 from cayu.budgets.pricing import PriceBook
 from cayu.runtime._tool_call_correlation import public_tool_call_handle
-from cayu.runtime.public_authority import PublicAuthorityAliasCodec
+from cayu.runtime.public_authority import PublicAuthorityAliasCodec, PublicSessionAliasNotFound
 from cayu.server.contracts import (
     SessionModelCallsRequest,
     SessionModelCallsResponse,
@@ -31,10 +32,12 @@ from cayu.sessions._call_inspection import (
     ArgumentDisclosure,
     InspectionTooLarge,
     InspectionWindow,
+    bounded_price_book,
     inspect_model_calls,
     inspect_tool_calls,
 )
 from cayu.sessions._rollup import RollupPage, SessionRollupQuery, rollup_page, session_timing
+from cayu.sessions.fork_comparison import MAX_COMPARED_FORKS, SessionForkComparison
 from cayu.sessions.store import SessionStore
 
 NonBlankString = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -316,3 +319,71 @@ def register_session_rollup_route(
             "`next_cursor` back as `cursor` for the next page."
         ),
     )
+
+
+class SessionForksRequest(BaseModel):
+    """`POST /sessions/{id}/forks`: how many forks to compare and an optional price book."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    limit: StrictInt = Field(default=50, ge=1, le=MAX_COMPARED_FORKS)
+    pricing: PriceBook | None = None
+
+    @field_validator("pricing")
+    @classmethod
+    def validate_pricing(cls, value: PriceBook | None) -> PriceBook | None:
+        return bounded_price_book(value)
+
+
+def register_session_forks_route(
+    router: APIRouter,
+    *,
+    protected: list[Any],
+    compare: Callable[..., Awaitable[SessionForkComparison]],
+    redact: Callable[[Any], Any],
+    pricing_route: type[APIRoute] = APIRoute,
+) -> None:
+    async def post_session_forks(
+        session_id: NonBlankString, body: SessionForksRequest, response: Response
+    ):
+        try:
+            comparison = await compare(session_id, pricing=body.pricing, limit=body.limit)
+        except (KeyError, PublicSessionAliasNotFound):
+            raise HTTPException(status_code=404, detail="Session not found") from None
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        response.headers["Cache-Control"] = "private, no-store"
+        payload = comparison.model_dump(mode="json")
+        # Stored names, paths and codes pass through the application's secret redaction,
+        # as the session endpoints' fields do; typed status and time fields are kept.
+        payload["forks"] = [_redacted(row, redact) for row in payload["forks"]]
+        return SessionForkComparison.model_validate_json(json.dumps(payload))
+
+    router.add_api_route(
+        "/sessions/{session_id}/forks",
+        post_session_forks,
+        methods=["POST"],
+        response_model=SessionForkComparison,
+        responses={404: _RESPONSES[404]},
+        dependencies=protected,
+        route_class_override=pricing_route,
+        description=(
+            "The direct forks of one source session side by side, as `cayu session forks` "
+            "reports them: each fork's status, fork point, workspace lineage, its own "
+            "usage, cost (priced from the body's price book) and time since the fork, and "
+            "the workspace paths its tool calls were recorded changing."
+        ),
+    )
+
+
+_UNREDACTED_FORK_FIELDS = frozenset({"status", "created_at", "change"})
+
+
+def _redacted(value: Any, redact: Callable[[Any], Any], key: str | None = None) -> Any:
+    if type(value) is str:
+        return value if key in _UNREDACTED_FORK_FIELDS else redact(value)
+    if type(value) is list:
+        return [_redacted(item, redact, key) for item in value]
+    if type(value) is dict:
+        return {name: _redacted(item, redact, name) for name, item in value.items()}
+    return value

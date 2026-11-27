@@ -31,6 +31,7 @@ from cayu.sessions._event_loop_lag import read_event_loop_lag
 from cayu.sessions._inbox_item_ids import PENDING_INBOX_KINDS, inbox_session_item_id
 from cayu.sessions._rollup import RollupPage, SessionRollupQuery, rollup_page, session_timing
 from cayu.sessions.event_queries import EventQuery
+from cayu.sessions.fork_comparison import SessionForkComparison, compare_session_forks
 from cayu.sessions.interactions import INTERACTION_TERMINAL_EVENT_TYPES, InteractionSummaryEvidence
 from cayu.sessions.pending_action_contracts import PendingActionQuery
 from cayu.sessions.queries import SessionQuery
@@ -148,6 +149,12 @@ class SessionReader(Protocol):
 
     async def rollup_page(self, query: SessionRollupQuery) -> RollupPage:
         """One page of `rollup_page`: groups for the next sessions and where to continue."""
+        ...
+
+    async def fork_comparison(
+        self, source_session_id: str, *, pricing: PriceBook, limit: int
+    ) -> SessionForkComparison:
+        """`compare_session_forks`; raises like `require_session` for a missing source."""
         ...
 
     async def query_events(self, query: EventQuery) -> list[EventRecord]: ...
@@ -476,6 +483,16 @@ class StoreSessionReader:
 
     async def rollup_page(self, query: SessionRollupQuery) -> RollupPage:
         return await rollup_page(self.store, query)
+
+    async def fork_comparison(
+        self, source_session_id: str, *, pricing: PriceBook, limit: int
+    ) -> SessionForkComparison:
+        try:
+            return await compare_session_forks(
+                self.store, source_session_id, pricing=pricing, limit=limit
+            )
+        except KeyError:
+            raise ValueError(f"Session not found: {source_session_id}") from None
 
     async def query_events(self, query: EventQuery) -> list[EventRecord]:
         return await self.store.query_events(query)

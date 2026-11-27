@@ -18194,6 +18194,62 @@
       "title": "FilePart",
       "type": "object"
     },
+    "ForkWorkspaceDelta": {
+      "additionalProperties": false,
+      "description": "The workspace paths a fork's own tool calls were recorded changing.\n\nBuilt from the fork's `workspace.mutation.recorded` events. ``status`` is\n``recorded`` when every window recorded a complete delta, ``none_recorded`` when the\nfork has no workspace mutation evidence (it changed nothing through a mutating tool,\nor its workspace isn't observed), and ``incomplete`` when some window's evidence was\nunsupported, failed, partial or truncated, kept its paths in a manifest artifact this\nstore-only read doesn't open, or there were more windows than are read.\n``paths`` gives each path's last recorded change, path-ordered, up to\n`MAX_LISTED_PATHS`; ``total_paths`` counts the distinct paths recorded.\n``exclusive_attribution`` is true only when every window attributed its change to the\nfork's tool alone; otherwise another writer, such as a sibling fork sharing the\nworkspace, may account for some of it.",
+      "properties": {
+        "exclusive_attribution": {
+          "title": "Exclusive Attribution",
+          "type": "boolean"
+        },
+        "incomplete_windows": {
+          "minimum": 0.0,
+          "title": "Incomplete Windows",
+          "type": "integer"
+        },
+        "paths": {
+          "default": [],
+          "items": {
+            "$ref": "#/components/schemas/WorkspacePathRevisionDelta"
+          },
+          "title": "Paths",
+          "type": "array"
+        },
+        "status": {
+          "enum": [
+            "recorded",
+            "none_recorded",
+            "incomplete"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "total_paths": {
+          "minimum": 0.0,
+          "title": "Total Paths",
+          "type": "integer"
+        },
+        "truncated": {
+          "default": false,
+          "title": "Truncated",
+          "type": "boolean"
+        },
+        "windows": {
+          "minimum": 0.0,
+          "title": "Windows",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status",
+        "windows",
+        "incomplete_windows",
+        "exclusive_attribution",
+        "total_paths"
+      ],
+      "title": "ForkWorkspaceDelta",
+      "type": "object"
+    },
     "HTTPValidationError": {
       "properties": {
         "detail": {
@@ -28612,6 +28668,165 @@
       "title": "SessionFollowContract",
       "type": "object"
     },
+    "SessionForkComparison": {
+      "additionalProperties": false,
+      "description": "A source session and its direct forks, oldest fork first (creation time, then id).\n\n``complete`` is false when more forks or children exist than were read.",
+      "properties": {
+        "complete": {
+          "title": "Complete",
+          "type": "boolean"
+        },
+        "forks": {
+          "items": {
+            "$ref": "#/components/schemas/SessionForkRow"
+          },
+          "title": "Forks",
+          "type": "array"
+        },
+        "source_session_id": {
+          "title": "Source Session Id",
+          "type": "string"
+        },
+        "source_status": {
+          "$ref": "#/components/schemas/SessionStatus"
+        }
+      },
+      "required": [
+        "source_session_id",
+        "source_status",
+        "forks",
+        "complete"
+      ],
+      "title": "SessionForkComparison",
+      "type": "object"
+    },
+    "SessionForkRow": {
+      "additionalProperties": false,
+      "description": "One fork's facts, as its session record and its own events hold them.\n\n``transcript_cursor`` is the fork point (``None`` for a whole-transcript fork) and\n``workspace_lineage`` the relationship its fork record states (``None`` when the\nrecord states none). ``activity`` sums the fork's own model calls, usage, cost, tool\ncalls and time as `cayu session rollup` does; a fork's events start at the fork, so\nnothing of the source is counted. A fork that never ran keeps the source's status and\nhas no model calls.",
+      "properties": {
+        "activity": {
+          "$ref": "#/components/schemas/RollupGroup"
+        },
+        "agent_name": {
+          "title": "Agent Name",
+          "type": "string"
+        },
+        "copy_checkpoint": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Copy Checkpoint"
+        },
+        "created_at": {
+          "format": "date-time",
+          "title": "Created At",
+          "type": "string"
+        },
+        "environment_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Environment Name"
+        },
+        "failure_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Failure Code"
+        },
+        "model": {
+          "title": "Model",
+          "type": "string"
+        },
+        "provider_name": {
+          "title": "Provider Name",
+          "type": "string"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/components/schemas/SessionStatus"
+        },
+        "transcript_cursor": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Transcript Cursor"
+        },
+        "workspace_delta": {
+          "$ref": "#/components/schemas/ForkWorkspaceDelta"
+        },
+        "workspace_lineage": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/WorkspaceForkLineage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "session_id",
+        "status",
+        "agent_name",
+        "provider_name",
+        "model",
+        "created_at",
+        "activity",
+        "workspace_delta"
+      ],
+      "title": "SessionForkRow",
+      "type": "object"
+    },
+    "SessionForksRequest": {
+      "additionalProperties": false,
+      "description": "`POST /sessions/{id}/forks`: how many forks to compare and an optional price book.",
+      "properties": {
+        "limit": {
+          "default": 50,
+          "maximum": 200.0,
+          "minimum": 1.0,
+          "title": "Limit",
+          "type": "integer"
+        },
+        "pricing": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/PriceBook"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "title": "SessionForksRequest",
+      "type": "object"
+    },
     "SessionInvocationExecutionProfile": {
       "additionalProperties": false,
       "description": "Public view of the profile bound to a session's latest invocation.\n\n``released`` is true once the invocation gave up its run epoch (the session\npaused or finished). An unreleased invocation is still running, or was\ninterrupted and is continued by recovery.",
@@ -37064,6 +37279,84 @@
       "title": "WorkspaceFixtureIdentityV1",
       "type": "object"
     },
+    "WorkspaceForkLineage": {
+      "additionalProperties": false,
+      "description": "Bounded workspace lineage evidence for a transcript/session fork.",
+      "properties": {
+        "detail_code": {
+          "maxLength": 256,
+          "title": "Detail Code",
+          "type": "string"
+        },
+        "source_workspace_revision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Source Workspace Revision"
+        },
+        "status": {
+          "$ref": "#/components/schemas/WorkspaceForkLineageStatus"
+        }
+      },
+      "required": [
+        "status",
+        "detail_code"
+      ],
+      "title": "WorkspaceForkLineage",
+      "type": "object"
+    },
+    "WorkspaceForkLineageStatus": {
+      "description": "Relationship between source and child workspaces at session fork.",
+      "enum": [
+        "derived",
+        "shared_or_ambiguous",
+        "unproven"
+      ],
+      "title": "WorkspaceForkLineageStatus",
+      "type": "string"
+    },
+    "WorkspacePathRevisionDelta": {
+      "additionalProperties": false,
+      "description": "One content-free path change between two observations.",
+      "properties": {
+        "change": {
+          "enum": [
+            "added",
+            "modified",
+            "deleted",
+            "renamed"
+          ],
+          "title": "Change",
+          "type": "string"
+        },
+        "path": {
+          "title": "Path",
+          "type": "string"
+        },
+        "renamed_from": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Renamed From"
+        }
+      },
+      "required": [
+        "path",
+        "change"
+      ],
+      "title": "WorkspacePathRevisionDelta",
+      "type": "object"
+    },
     "_FailureEvidenceFields": {
       "additionalProperties": false,
       "description": "Portable evidence, never a certificate that external effects have stopped.\n\n``session_id``/``run_epoch``/``terminal_event_id`` reference Runtime session\nevents and the existing IncompleteSessionRecoveryResult contract. Missing\nevidence is unknown, including for old durable events.\n\n``exception_message`` is the caught exception's message with its cause\nchain or group leaves, redacted with the workload secret redactor and\nbounded. Runtime's tool-invocation boundary sets it, and so does an eval\ntrial whose candidate's environment or setup failed, from the session's\n``session.failed`` error or the exception that ended the run. It is\nomitted when absent, including for old durable events.",
@@ -42825,6 +43118,50 @@
             "content": {
               "application/json": {
                 "$ref": "#/components/schemas/ApiErrorResponse"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/sessions/{session_id}/forks": {
+      "post": {
+        "operation_id": "post_session_forks_api_sessions__session_id__forks_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "request_body": {
+          "content": {
+            "application/json": {
+              "$ref": "#/components/schemas/SessionForksRequest"
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/SessionForkComparison"
+              }
+            }
+          },
+          "404": {
+            "content": {}
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
               }
             }
           }

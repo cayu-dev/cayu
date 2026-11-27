@@ -231,6 +231,7 @@ from cayu.server._scenario_routes import (
 )
 from cayu.server._session_call_routes import (
     register_session_call_routes,
+    register_session_forks_route,
     register_session_rollup_route,
 )
 from cayu.server._session_events import (
@@ -8879,6 +8880,13 @@ def create_router(
         serialize_cursor=partial(_serialize_session_cursor, cayu_app),
         pricing_route=_BoundedSessionPricingRoute,
         resolve_scope=_resolve_rollup_scope,
+    )
+    register_session_forks_route(
+        router,
+        protected=protected,
+        compare=cayu_app.compare_session_forks,
+        redact=cayu_app.redact_json,
+        pricing_route=_BoundedSessionPricingRoute,
     )
     register_session_trace(
         router,

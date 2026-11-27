@@ -36,6 +36,7 @@ from cayu.sessions._event_loop_lag import read_event_loop_lag
 from cayu.sessions._rollup import RollupPage, SessionRollupQuery, SessionTiming
 from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.execution import SessionExecutionState
+from cayu.sessions.fork_comparison import SessionForkComparison
 from cayu.sessions.queries import SessionQuery
 from cayu.sessions.records import EventRecord
 from cayu.sessions.transcript_queries import TranscriptQuery
@@ -386,6 +387,20 @@ class AgentSessionReader:
             return RollupPage.model_validate_json(json.dumps(body))
         except ValueError as exc:
             raise CayuApiError("not_cayu", "The Agent's session rollup is invalid.") from exc
+
+    async def fork_comparison(
+        self, source_session_id: str, *, pricing: PriceBook, limit: int
+    ) -> SessionForkComparison:
+        body = self._session_post(
+            source_session_id,
+            "forks",
+            params={},
+            body={"limit": limit, "pricing": pricing.model_dump(mode="json")},
+        )
+        try:
+            return SessionForkComparison.model_validate_json(json.dumps(body))
+        except ValueError as exc:
+            raise CayuApiError("not_cayu", "The Agent's fork comparison is invalid.") from exc
 
     async def query_events(self, query: EventQuery) -> list[EventRecord]:
         if query.session_id is None:

@@ -8,13 +8,17 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 from tests.server.server_test_support import UsageProvider
 
 from cayu import AgentSpec, CayuApp, Message, ResumeRequest, RunRequest
 from cayu.cli import main
+from cayu.server import ServerConfig, create_server
+from cayu.server.auth import BasicAuth
 from cayu.sessions import ForkSessionRequest, compare_session_forks, fork_comparison
 from cayu.sessions.fork_comparison import workspace_delta_from_payloads
 from cayu.storage import SQLiteSessionStore
+from cayu.vaults.redaction import SecretRedactor
 
 
 async def _seed(path: Path) -> None:
@@ -100,6 +104,64 @@ def test_cli_prints_forks_as_json_and_table(database: Path, capsys) -> None:
     table = capsys.readouterr().out
     assert "fork-b" in table and "fork-a" not in table and "none_recorded" in table
     assert main(["session", "forks", "missing", "--sqlite", str(database)]) == 1
+
+
+def test_server_serves_the_same_comparison_as_the_store(database: Path, capsys, monkeypatch):
+    cayu_app = CayuApp(session_store=SQLiteSessionStore(database), enable_logging=False)
+    server = create_server(
+        cayu_app,
+        config=ServerConfig.protected(BasicAuth(username="operator", password="s3cret-pass")),
+    )
+    monkeypatch.setenv("CAYU_API_AUTHORIZATION", "Basic b3BlcmF0b3I6czNjcmV0LXBhc3M=")
+    with TestClient(server, base_url="http://127.0.0.1") as client:
+        seen: list = []
+        client.event_hooks["request"].append(seen.append)
+        monkeypatch.setattr(client, "close", lambda: None)
+        monkeypatch.setattr("cayu.cli._cloud_agent_api.httpx.Client", lambda **_: client)
+        outputs = []
+        for target in (["--sqlite", str(database)], ["--server-url", "http://127.0.0.1/"]):
+            assert main(["session", "forks", "source", *target, "--json"]) == 0
+            outputs.append(json.loads(capsys.readouterr().out))
+        assert outputs[0] == outputs[1]
+        assert any(request.url.path == "/api/sessions/source/forks" for request in seen)
+        assert main(["session", "forks", "missing", "--server-url", "http://127.0.0.1/"]) == 1
+        captured = capsys.readouterr()
+        assert "Session not found: missing" in captured.out + captured.err
+        response = client.post(
+            "/api/sessions/source/forks",
+            json={"limit": 1},
+            auth=("operator", "s3cret-pass"),
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert [row["session_id"] for row in body["forks"]] == ["fork-b"]
+        assert body["complete"] is False
+        monkeypatch.setattr(cayu_app, "_secret_redactor", SecretRedactor(["fake"]))
+        redacted = client.post(
+            "/api/sessions/source/forks", json={}, auth=("operator", "s3cret-pass")
+        ).json()["forks"][1]
+        assert (redacted["provider_name"], redacted["model"]) == (
+            "[REDACTED_SECRET]",
+            "[REDACTED_SECRET]-model",
+        )
+        assert (redacted["status"], redacted["session_id"]) == ("completed", "fork-a")
+
+
+def test_an_unknown_public_alias_answers_404() -> None:
+    from fastapi import APIRouter, FastAPI
+
+    from cayu.runtime.public_authority import PublicSessionAliasNotFound
+    from cayu.server._session_call_routes import register_session_forks_route
+
+    async def compare(*_args, **_kwargs):
+        raise PublicSessionAliasNotFound("Public session_id alias was not found.")
+
+    router = APIRouter()
+    register_session_forks_route(router, protected=[], compare=compare, redact=lambda v: v)
+    app = FastAPI()
+    app.include_router(router)
+    response = TestClient(app).post("/sessions/alias/forks", json={})
+    assert (response.status_code, response.json()) == (404, {"detail": "Session not found"})
 
 
 def _window(status: str, paths: list[dict], confidence: str = "exclusive_tool") -> dict:

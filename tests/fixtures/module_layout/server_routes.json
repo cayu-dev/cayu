@@ -51,6 +51,7 @@
   "GET /api/sessions/{session_id}/timing name=get_session_timing class=APIRoute GET=get_session_timing_api_sessions__session_id__timing_get",
   "GET /api/sessions/{session_id}/runtime-timing name=get_session_runtime_timing class=APIRoute GET=get_session_runtime_timing_api_sessions__session_id__runtime_timing_get",
   "POST /api/sessions/rollup name=post_session_rollup class=_BoundedSessionPricingRoute POST=post_session_rollup_api_sessions_rollup_post",
+  "POST /api/sessions/{session_id}/forks name=post_session_forks class=_BoundedSessionPricingRoute POST=post_session_forks_api_sessions__session_id__forks_post",
   "GET /api/sessions/{session_id}/trace name=get_session_trace class=APIRoute GET=get_session_trace_api_sessions__session_id__trace_get",
   "GET /api/sessions/{session_id}/trace/spans/{span_id}/events name=get_session_trace_span_events class=APIRoute GET=get_session_trace_span_events_api_sessions__session_id__trace_spans__span_id__events_get",
   "GET /api/sessions/{session_id}/transcript/{message_index} name=get_session_transcript_message class=APIRoute GET=get_session_transcript_message_api_sessions__session_id__transcript__message_index__get",

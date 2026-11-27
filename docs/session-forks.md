@@ -75,9 +75,15 @@ pick a winner.
 Verifier decisions aren't part of the comparison: they are kept with a task's work attempt,
 not in session records.
 
-From the terminal, against a local SQLite or PostgreSQL store:
+From the terminal, against a local SQLite or PostgreSQL store, a running server or a
+hosted Agent, with the same output for each. A server or Agent answers
+`POST /api/sessions/{session_id}/forks` with the CLI's price book in the body
+(`{"limit": 50, "pricing": ...}`) and the same `SessionForkComparison`, under the access
+rules of its other session reads.
 
 ```console
 cayu session forks SOURCE_SESSION_ID --sqlite cayu.db --table
 cayu session forks SOURCE_SESSION_ID --postgres "$DSN" --json --price-book prices.json
+cayu session forks SOURCE_SESSION_ID --server-url http://127.0.0.1:8000/
+cayu session forks SOURCE_SESSION_ID --application my-agent --table
 ```
