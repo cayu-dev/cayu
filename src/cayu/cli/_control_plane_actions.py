@@ -16,7 +16,6 @@ from cayu.cli._cloud_agent_api import (
     CayuApi,
     CayuApiError,
     add_wake_options,
-    open_cloud_agent_api,
 )
 from cayu.cli._cloud_private_state import write_private_json
 from cayu.cli._cloud_reference import APPLICATION_HELP
@@ -56,6 +55,8 @@ def add_action_target_options(
 def open_action_api(args: argparse.Namespace) -> CayuApi:
     if args.application is not None:
         name = require_durable_clean_nonblank(args.application, "application")
+        from cayu.cli._cloud_agent_api import open_cloud_agent_api
+
         return open_cloud_agent_api(
             name,
             context=args.context,

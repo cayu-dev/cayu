@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 from cayu._validation import require_durable_clean_nonblank
 from cayu.budgets.pricing import PriceBook, default_price_book
-from cayu.cli._cloud_agent_api import CayuApi, CayuApiError, open_cloud_agent_api
+from cayu.cli._cloud_agent_api import CayuApi, CayuApiError
 from cayu.cli._json_inputs import json_object_file
 from cayu.cli._output import add_output_options, output_destination, terminal_safe
 from cayu.cli._read_targets import cloud_login_output_conflict
@@ -234,6 +234,8 @@ def _check_on_application(
     """Have the Cloud Agent ``application`` run the check through its own Cayu API."""
 
     request = ModelCheckRequest(model=model, provider=provider_name)
+    from cayu.cli._cloud_agent_api import open_cloud_agent_api
+
     api = open_cloud_agent_api(
         application, context=context, timeout_seconds=_APPLICATION_TIMEOUT_SECONDS
     )

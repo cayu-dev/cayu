@@ -8,7 +8,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
-from cayu.cli._cloud_agent_api import open_cloud_agent_api
 from cayu.cli._knowledge_readers import (
     MAX_KNOWLEDGE_PAGE,
     ApiKnowledgeReader,
@@ -332,6 +331,8 @@ def open_knowledge_reader(target: ReadTarget) -> KnowledgeReader:
     if target.store is not None:
         return open_store_knowledge_reader(target.store)
     assert target.application is not None
+    from cayu.cli._cloud_agent_api import open_cloud_agent_api
+
     api = open_cloud_agent_api(
         target.application,
         context=target.context,

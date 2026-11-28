@@ -1127,3 +1127,52 @@ def test_task_commands_read_a_postgres_store_read_only(
     assert code == 0
     assert out["matches"] is True
     assert out["by_status"]["pending"] == 2
+
+
+def test_an_agent_task_reader_opens_the_api_through_the_current_function(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The task commands look `open_cloud_agent_api` up when they run. Bound at import, a
+    # replacement active when `cayu.cli.task` was first imported would outlive its test.
+    from cayu.cli import _cloud_agent_api
+    from cayu.cli import task as task_cli
+    from cayu.cli._read_targets import ReadTarget
+    from cayu.cli._task_readers import ApiTaskReader
+
+    opened: list[str] = []
+    sentinel = object()
+
+    def fake_open(application: str, **_kwargs: object) -> object:
+        opened.append(application)
+        return sentinel
+
+    def no_cloud(**_kwargs: object) -> object:
+        raise AssertionError("the bound function signed in to Cayu Cloud")
+
+    monkeypatch.setattr(_cloud_agent_api, "open_cloud_agent_api", fake_open)
+    monkeypatch.setattr("cayu.cli.cloud.cloud_client", no_cloud)
+
+    reader = task_cli.open_task_reader(ReadTarget(application="example-agent"))
+
+    assert opened == ["example-agent"]
+    assert isinstance(reader, ApiTaskReader)
+    assert reader.source == {"kind": "cayu_cloud", "application": "example-agent"}
+
+
+def test_no_command_module_keeps_its_own_copy_of_the_agent_api_opener() -> None:
+    """A module that binds the opener at import keeps whatever it was then, a test's fake included."""
+    import importlib
+    import pkgutil
+
+    import cayu.cli
+
+    cayu.cli._build_parser()
+    keeping = []
+    for found in pkgutil.iter_modules(cayu.cli.__path__):
+        if found.name in {"_cloud_agent_api", "__main__"}:
+            continue
+        module = importlib.import_module(f"cayu.cli.{found.name}")
+        if "open_cloud_agent_api" in vars(module):
+            keeping.append(found.name)
+
+    assert keeping == []

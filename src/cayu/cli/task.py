@@ -11,7 +11,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, cast
 
-from cayu.cli._cloud_agent_api import CayuApiError, open_cloud_agent_api
+from cayu.cli._cloud_agent_api import CayuApiError
 from cayu.cli._output import (
     add_output_options,
     note,
@@ -596,6 +596,8 @@ def open_task_reader(target: ReadTarget) -> TaskReader:
     if target.store is not None:
         return open_store_task_reader(target.store)
     assert target.application is not None
+    from cayu.cli._cloud_agent_api import open_cloud_agent_api
+
     api = open_cloud_agent_api(
         target.application,
         context=target.context,

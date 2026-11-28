@@ -759,12 +759,12 @@ def test_output_preserves_explicit_cloud_context(tmp_path, monkeypatch, capsys):
 
 
 def test_archive_reaches_a_cloud_agent_through_its_api(monkeypatch, capsys):
-    from cayu.cli import _control_plane_actions
+    from cayu.cli import _cloud_agent_api
     from cayu.cli._cloud_agent_api import CayuApi
 
     opened, calls = [], []
     monkeypatch.setattr(
-        _control_plane_actions,
+        _cloud_agent_api,
         "open_cloud_agent_api",
         lambda name, **kw: opened.append(name) or CayuApi("https://agent.example"),
     )
