@@ -460,6 +460,7 @@ _DECLARED_FIXED_CONTROLS: Mapping[
         ("workspace_lineage", "detail_code"): frozenset(
             {
                 "child_workspace_derivation_unproven",
+                "isolated_workspace_branch",
                 "shared_live_workspace_not_isolated",
             }
         ),

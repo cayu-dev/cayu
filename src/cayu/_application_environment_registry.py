@@ -303,6 +303,13 @@ class ApplicationEnvironmentRegistry:
             self._session_closure = closure
         return self._factory_registration_scope(registered_environment, retain_idle_resources)
 
+    def scoped_registration(
+        self, registered_environment: runtime_records.RegisteredEnvironment
+    ) -> AbstractContextManager[None]:
+        """Resolve its name to ``registered_environment`` only inside the current context."""
+
+        return self._factory_registration_scope(registered_environment, False)
+
     @contextmanager
     def _factory_registration_scope(
         self,

@@ -16,6 +16,10 @@ SUMMARY_METADATA_KEY = "cayu:summary"
 SUMMARY_TONE_METADATA_KEY = "cayu:summary_tone"
 DESCRIPTION_METADATA_KEY = "cayu:description"
 EVAL_TRIAL_METADATA_KEY = "cayu:eval_trial"
+#: The isolated fork whose workspace branch a session runs on: ``{"fork_session_id",
+#: "branch_id", "environment_name"}``. Runtime authority, set on the fork and copied to
+#: every session created below it.
+ISOLATED_WORKSPACE_METADATA_KEY = "cayu:isolated_workspace"
 ATTENTION_HANDOFF_METADATA_KEY = "cayu:attention_handoff"
 RUN_LINEAGE_METADATA_KEY = "cayu:run_lineage"
 TASK_METADATA_KEY = "cayu:task_id"

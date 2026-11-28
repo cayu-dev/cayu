@@ -5,7 +5,7 @@ from enum import Enum
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 from cayu._validation import (
     copy_durable_metadata,
@@ -30,6 +30,7 @@ from cayu.runtime.execution_identity import (
 )
 from cayu.vaults import ResolvedSecret, SecretRef, Vault, VaultError
 from cayu.workspaces import Workspace
+from cayu.workspaces.branches import WorkspaceBranchLimits
 from cayu.workspaces.checkpoints import WorkspaceCheckpointPolicy
 
 if TYPE_CHECKING:
@@ -70,6 +71,20 @@ _KNOWLEDGE_STORE_METHODS = (
 )
 
 
+class ForkWorkspacePolicy(BaseModel):
+    """The application's bounds for the workspace branches of this environment's isolated forks.
+
+    ``limits`` is every isolated fork branch's ``WorkspaceBranchLimits``; its
+    ``max_active_branches`` caps the live branches of the workspace as a whole.
+    ``max_live_forks_per_source`` caps the live isolated forks of one source session.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    limits: WorkspaceBranchLimits = Field(default_factory=WorkspaceBranchLimits)
+    max_live_forks_per_source: StrictInt = Field(default=4, ge=1, le=256)
+
+
 class EnvironmentSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
@@ -78,6 +93,8 @@ class EnvironmentSpec(BaseModel):
     execution_profile_identity: ExecutionProfileBehaviorIdentity | None = None
     lifecycle_policy: EnvironmentLifecyclePolicy | None = None
     workspace_checkpoint_policy: WorkspaceCheckpointPolicy | None = None
+    # None gives isolated forks ``ForkWorkspacePolicy()``; fork requests can't set it.
+    fork_workspace_policy: ForkWorkspacePolicy | None = None
 
     @field_validator("workspace_checkpoint_policy", mode="before")
     @classmethod
@@ -392,6 +409,7 @@ def copy_environment_spec(spec: EnvironmentSpec) -> EnvironmentSpec:
         ),
         lifecycle_policy=copy_environment_lifecycle_policy(spec.lifecycle_policy),
         workspace_checkpoint_policy=spec.workspace_checkpoint_policy,
+        fork_workspace_policy=spec.fork_workspace_policy,
     )
 
 

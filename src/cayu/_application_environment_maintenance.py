@@ -552,7 +552,11 @@ class SessionEnvironments:
         scope: AbstractContextManager[None] = nullcontext()
         if name is not None and (registry.rebuilders or registry.has_rebuild_records):
             scope = await self._scope_for(session, name, read_only=read_only)
-        with scope:
+        # An isolated fork recovers on its own branch while this process holds it.
+        fork_scope = await app._session_fork.fork_workspaces.scope(
+            session, environments=registry, required=False
+        )
+        with scope, nullcontext() if fork_scope is None else fork_scope():
             yield
 
     async def _scope_for(

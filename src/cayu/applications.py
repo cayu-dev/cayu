@@ -35,6 +35,7 @@ from cayu._application_environment_maintenance import (
     unregister_application_environment,
 )
 from cayu._application_environment_registry import ApplicationEnvironmentRegistry
+from cayu._application_fork_workspaces import ForkWorkspaceEntrances
 from cayu._application_human_review import HumanReviewEntrances
 from cayu._application_managed_settings import ManagedSettingsEntrances
 from cayu._application_model_slots import ModelSlotEntrances
@@ -444,6 +445,7 @@ from cayu.runtime._fork_source_capture import (
     _detached_fork_source_snapshot_failure,
     _fork_source_snapshot_from_material,
 )
+from cayu.runtime._fork_workspaces import scoped_event_stream
 from cayu.runtime._incomplete_session_recovery import IncompleteSessionRecovery
 from cayu.runtime._interruption_coordinator import (
     BackgroundInterruptionCoordinator,
@@ -958,6 +960,7 @@ class CayuApp(
     HumanReviewEntrances,
     SessionAbandonmentEntrances,
     SessionForkEntrances,
+    ForkWorkspaceEntrances,
 ):
     """Application runtime for registered specialists, providers, and session state."""
 
@@ -1929,6 +1932,7 @@ class CayuApp(
 
         self._recovery_coordinator = RecoveryCoordinator(
             ensure_session_environment=partial(ensure_session_environment, self),
+            fork_workspace_scope=self._fork_workspace_scope,
             recovery_admission=self._recovery_admission,
             provider_disposition=self._provider_disposition,
             incomplete_recovery=self._incomplete_recovery,
@@ -6878,6 +6882,16 @@ class CayuApp(
     ) -> runtime_records.RegisteredEnvironment | None:
         return None if name is None else self._get_registered_environment(name)
 
+    async def _fork_workspace_scope(
+        self, session: Session | str | None, *, required: bool = True
+    ) -> Any:
+        """The branch scope an isolated fork, or its descendant, continues in."""
+        if isinstance(session, str):
+            session = await self.session_store.load(session)
+        return await self._session_fork.fork_workspaces.scope(
+            session, environments=self._environment_registry, required=required
+        )
+
     def _effective_retry_policy(self, request_policy: RetryPolicy | None) -> RetryPolicy:
         if request_policy is not None:
             return copy_retry_policy(request_policy)
@@ -7230,6 +7244,7 @@ class CayuApp(
         stored = await self.session_store.load(request.session_id)
         require_native_session(stored, "resume")
         await ensure_session_environment(self, stored)
+        fork_workspace = await self._fork_workspace_scope(stored)
         request = self._with_application_run_defaults(request, stored)
         request = _validate_resume_request(request)
         if stored is not None:
@@ -7273,6 +7288,8 @@ class CayuApp(
         outcome_stream = deadline_outcome_stream(
             stream, boundary, session_id=session_id, store=self.session_store, admission=admission
         )
+        if fork_workspace is not None:
+            outcome_stream = scoped_event_stream(outcome_stream, fork_workspace)
         async with _close_delegated_event_stream(outcome_stream) as owned_outcome:
             async for item in owned_outcome:
                 yield item
@@ -8948,7 +8965,7 @@ class CayuApp(
         if initial is not None:  # Capped before its hash is frozen, as its dispatch will be.
             initial = with_run_ceiling(initial, self._config.run.ceiling)
             fork = fork.model_copy(update={"initial_invocation": initial})
-        stream = self._session_fork.fork_session(
+        stream = self._session_fork.fork(
             request=fork,
             request_sha256=prepared.request_sha256,
             accepted_request_sha256s=prepared.accepted_request_sha256s,

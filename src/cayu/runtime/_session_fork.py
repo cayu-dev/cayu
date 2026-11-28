@@ -74,13 +74,14 @@ from cayu.providers.retry_policy import RetryPolicy
 from cayu.runtime import _approval_support as approval_support
 from cayu.runtime import _execution_profile_admission as execution_profile_admission
 from cayu.runtime import _execution_profile_continuation as execution_profile_continuation
-from cayu.runtime import _model_target as model_target
 from cayu.runtime import (
+    _fork_workspaces,
     _prompt_transition,
     _session_checkpoint_admission,
     _session_execution_profile,
     _session_operation_state,
 )
+from cayu.runtime import _model_target as model_target
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _session_request_boundary as session_request_boundary
 from cayu.runtime import _transcript as transcript_helpers
@@ -794,6 +795,8 @@ class SessionFork:
         session_settings: Callable[[ToolPolicy], dict[str, Any] | None] | None = None,
     ) -> None:
         self.session_store = session_store
+        # The lifecycle owns the registry: it takes and releases the branch uses at binds.
+        self.fork_workspaces = environment_lifecycle.fork_workspaces
         self._task_store = task_store
         self._profile_classifier = profile_classifier
         self._execution_profile_continuation = execution_profile_continuation
@@ -932,10 +935,43 @@ class SessionFork:
             "retry with current session state."
         ) from None
 
+    async def fork(
+        self,
+        request: ForkSessionRequest,
+        *,
+        request_sha256: str,
+        accepted_request_sha256s: tuple[str, ...],
+        store_resolved_source_session_id: str | None = None,
+        fork_controller: VerifiedForkController | None = None,
+    ) -> AsyncGenerator[Event, None]:
+        """Fork, rolling back an isolated workspace branch the child never got."""
+
+        arguments: dict[str, Any] = {
+            "request_sha256": request_sha256,
+            "accepted_request_sha256s": accepted_request_sha256s,
+            "store_resolved_source_session_id": store_resolved_source_session_id,
+            "fork_controller": fork_controller,
+        }
+        pending = _fork_workspaces.PendingForkBranch()
+        try:
+            async for event in self.fork_session(request, pending=pending, **arguments):
+                yield event
+            return
+        except Exception:
+            child_session_id = None if pending.entry is None else pending.entry.child_session_id
+            # A concurrent identical fork published first: replay its child.
+            if child_session_id is None or await self.session_store.load(child_session_id) is None:
+                raise
+        finally:
+            await pending.discard()
+        async for event in self.fork_session(request, pending=pending, **arguments):
+            yield event
+
     async def fork_session(
         self,
         request: ForkSessionRequest,
         *,
+        pending: _fork_workspaces.PendingForkBranch,
         request_sha256: str,
         accepted_request_sha256s: tuple[str, ...],
         store_resolved_source_session_id: str | None = None,
@@ -1401,6 +1437,26 @@ class SessionFork:
         # and a registration built from another record is refused.
         await self._ensure_session_environment(source_session, environment_name)
         registered_environment = self._get_registered_environment_for_session(environment_name)
+        isolated_workspace = (
+            None
+            if request.workspace is None
+            else _fork_workspaces.require_isolatable_environment(
+                registered_environment,
+                source_environment_name=source_session.environment_name,
+                environment_name=environment_name,
+                source_on_branch=_fork_workspaces.isolated_lineage(source_session) is not None,
+            )
+        )
+        if isolated_workspace is not None and registered_environment is not None:
+            # Counted now, before any await, so concurrent forks can't pass the cap together.
+            pending.reserve(
+                self.fork_workspaces,
+                destination_session_id,
+                source_session.id,
+                _fork_workspaces.fork_workspace_policy(
+                    registered_environment
+                ).max_live_forks_per_source,
+            )
         prompt_workflow = await _ForkPromptWorkflow.prepare(
             request=request,
             request_sha256=fork_request_sha256,
@@ -2113,6 +2169,29 @@ class SessionFork:
                 source_checkpoint_preflight.clear()
             source_checkpoint_preflight = None
 
+        if (
+            isolated_workspace is not None
+            and registered_environment is not None
+            and environment_name is not None
+        ):
+            # The fork point: one complete observation of the source workspace.
+            pending.entry = await _fork_workspaces.create_fork_branch(
+                _fork_workspaces.fork_workspace_policy(registered_environment).limits,
+                isolated_workspace,
+                child_session_id=destination_session_id,
+                source_session_id=source_session.id,
+                environment_name=environment_name,
+            )
+            # The durable fact every later binding of the child and its descendants reads.
+            fork_session = fork_session.model_copy(
+                update={
+                    "metadata": {
+                        **copy_session_metadata(fork_session.metadata),
+                        **_fork_workspaces.isolated_workspace_mark(pending.entry),
+                    }
+                },
+                deep=True,
+            )
         # Prompt-succession preparation may publish a durable source intent.
         # Close the contract-attachment race immediately before that first
         # possible mutation; the admission also protects the later atomic fork.
@@ -2188,6 +2267,8 @@ class SessionFork:
                 ),
             ).model_dump(mode="json"),
         }
+        if pending.entry is not None:
+            fork_event_payload.update(_fork_workspaces.isolated_fork_payload(pending.entry))
         if fork_model_candidate_index is not None:
             fork_event_payload["model_failover_candidate_index"] = fork_model_candidate_index
         if expected_source_snapshot is not None:
@@ -2634,6 +2715,7 @@ class SessionFork:
             )
         ):
             raise RuntimeError("Session store changed prepared fork identity authority.")
+        pending.publish_to(self.fork_workspaces)
         completion_task = asyncio.create_task(
             capture_awaitable_outcome(
                 lambda: prompt_workflow.complete_effect(

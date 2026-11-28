@@ -2810,6 +2810,7 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
         "source_transcript_cursor",
         "system_prompt_policy",
         "transcript_cursor",
+        "workspace_branch_id",
         "workspace_lineage",
         owned_nested_paths={
             ("source_environment_allocation_owners", "*", "environment_name"),

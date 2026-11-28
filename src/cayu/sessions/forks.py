@@ -165,6 +165,56 @@ def fork_source_state_sha256(snapshot: ForkSourceSnapshot) -> str:
     ).hexdigest()
 
 
+class ForkWorkspaceIsolation(BaseModel):
+    """Give a fork its own copy of the source workspace, taken at the fork point.
+
+    The child runs on an isolated workspace branch; nothing is published back to
+    the source. The branch's bounds are the application's: the environment's
+    ``EnvironmentSpec.fork_workspace_policy``, never the request's.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    mode: Literal["isolated_branch"] = "isolated_branch"
+
+
+class ForkWorkspaceRefusalReason(StrEnum):
+    """Why a fork could not get an isolated workspace."""
+
+    ENVIRONMENT_CHANGED = "environment_changed"
+    SOURCE_ON_BRANCH = "source_on_branch"
+    FORK_LIMIT_REACHED = "fork_limit_reached"
+    NO_WORKSPACE = "no_workspace"
+    FACTORY_ENVIRONMENT = "factory_environment"
+    RUNNER_BYPASSES_BRANCH = "runner_bypasses_branch"
+    BINDING_UNSUPPORTED = "binding_unsupported"
+    BRANCHING_UNSUPPORTED = "branching_unsupported"
+    BASELINE_UNOBSERVABLE = "baseline_unobservable"
+    BRANCH_CONFLICTED = "branch_conflicted"
+    BRANCH_UNSUPPORTED = "branch_unsupported"
+    BRANCH_RESOURCE_EXHAUSTED = "branch_resource_exhausted"
+    BRANCH_FAILED = "branch_failed"
+
+
+class ForkWorkspaceRefused(ValueError):
+    """An isolated-workspace fork was refused before its child session existed."""
+
+    def __init__(self, reason: ForkWorkspaceRefusalReason) -> None:
+        self.reason = ForkWorkspaceRefusalReason(reason)
+        super().__init__(f"Fork isolated workspace refused: {self.reason.value}.")
+
+
+class ForkWorkspaceUnavailable(RuntimeError):
+    """The fork's isolated workspace is not held by this process or has ended."""
+
+    def __init__(self, session_id: str) -> None:
+        self.session_id = session_id
+        super().__init__(
+            "The fork's isolated workspace is no longer available; it never runs on the "
+            "shared workspace instead."
+        )
+
+
 class ForkExecutionProfileDecisionRecord(BaseModel):
     """Bounded accepted policy evidence stored with a profiled fork."""
 

@@ -311,6 +311,8 @@ _FULL_ACCESS_MUTATIONS: dict[str, frozenset[tuple[str, str]]] = {
             ("POST", "/run"),
             ("POST", "/sessions/{session_id}/close"),
             ("POST", "/sessions/deletions"),
+            ("POST", "/sessions/{session_id}/fork-workspace/discard"),
+            ("POST", "/sessions/{session_id}/fork-workspace/publish"),
             ("POST", "/sessions/{session_id}/compact"),
             ("POST", "/sessions/{session_id}/interrupt"),
             ("POST", "/sessions/{session_id}/messages"),

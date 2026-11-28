@@ -12,6 +12,7 @@ from cayu._validation import canonical_durable_json_bytes
 from cayu.session_metadata import (
     ATTENTION_HANDOFF_METADATA_KEY,
     EVAL_TRIAL_METADATA_KEY,
+    ISOLATED_WORKSPACE_METADATA_KEY,
     RUN_LINEAGE_METADATA_KEY,
     TASK_METADATA_KEY,
 )
@@ -132,18 +133,21 @@ def attention_withheld(session: Session) -> bool:
     return session.metadata.get(ATTENTION_HANDOFF_METADATA_KEY) is False or is_eval_trial(session)
 
 
-def run_marks_for_creation(parent: Session | None) -> dict[str, bool]:
+def run_marks_for_creation(parent: Session | None) -> dict[str, Any]:
     """The runtime marks a new session takes from its parent and the eval runner.
 
     They are copied at the creation boundary so that deleting or replacing an
     ancestor later can never change them.
     """
 
-    marks: dict[str, bool] = {}
+    marks: dict[str, Any] = {}
     if _EVAL_TRIAL.get() or (parent is not None and is_eval_trial(parent)):
         marks[EVAL_TRIAL_METADATA_KEY] = True
     if parent is not None and parent.metadata.get(ATTENTION_HANDOFF_METADATA_KEY) is False:
         marks[ATTENTION_HANDOFF_METADATA_KEY] = False
+    isolated = None if parent is None else parent.metadata.get(ISOLATED_WORKSPACE_METADATA_KEY)
+    if type(isolated) is dict:
+        marks[ISOLATED_WORKSPACE_METADATA_KEY] = dict(isolated)
     return marks
 
 

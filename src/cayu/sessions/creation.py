@@ -38,6 +38,7 @@ from cayu.sessions._execution_profile_checkpoint import (
 )
 from cayu.sessions._run_identity import (
     EVAL_TRIAL_METADATA_KEY,
+    ISOLATED_WORKSPACE_METADATA_KEY,
     RUN_LINEAGE_METADATA_KEY,
     TASK_METADATA_KEY,
     run_lineage_for_creation,
@@ -185,6 +186,8 @@ def session_metadata_for_creation(
         raise ValueError("Session metadata contains runtime-owned run-lineage authority.")
     if EVAL_TRIAL_METADATA_KEY in copied:
         raise ValueError("Session metadata contains the runtime-owned eval-trial mark.")
+    if ISOLATED_WORKSPACE_METADATA_KEY in copied:
+        raise ValueError("Session metadata contains the runtime-owned isolated-workspace mark.")
     if TASK_METADATA_KEY in copied:
         raise ValueError("Session metadata contains the runtime-owned task mark.")
     copied[RUN_LINEAGE_METADATA_KEY] = run_lineage_for_creation(parent_session)

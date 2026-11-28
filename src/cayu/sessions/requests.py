@@ -72,6 +72,7 @@ from cayu.sessions._model_failover import (
 )
 from cayu.sessions._run_identity import (
     EVAL_TRIAL_METADATA_KEY,
+    ISOLATED_WORKSPACE_METADATA_KEY,
     RUN_LINEAGE_METADATA_KEY,
     TASK_METADATA_KEY,
 )
@@ -94,6 +95,7 @@ from cayu.sessions.forks import (
     ForkExecutionProfileSelection,
     ForkSourceSnapshot,
     ForkSystemPromptPolicy,
+    ForkWorkspaceIsolation,
 )
 from cayu.sessions.invocation import (
     InvocationOrigin,
@@ -457,6 +459,7 @@ class RunRequest(BaseModel):
                     FORK_LINEAGE_METADATA_KEY,
                     RUN_LINEAGE_METADATA_KEY,
                     EVAL_TRIAL_METADATA_KEY,
+                    ISOLATED_WORKSPACE_METADATA_KEY,
                     TASK_METADATA_KEY,
                     MODEL_SLOT_METADATA_KEY,
                     TOOL_CALL_PROPOSAL_METADATA_KEY,
@@ -489,6 +492,8 @@ class RunRequest(BaseModel):
                 authority_name = "run-lineage authority"
             elif reserved_key == EVAL_TRIAL_METADATA_KEY:
                 authority_name = "eval-trial authority"
+            elif reserved_key == ISOLATED_WORKSPACE_METADATA_KEY:
+                authority_name = "isolated-workspace authority"
             elif reserved_key == TASK_METADATA_KEY:
                 authority_name = "task authority"
             elif reserved_key == MODEL_SLOT_METADATA_KEY:
@@ -917,6 +922,10 @@ class ForkSessionRequest(BaseModel):
     # overlay is omitted from the request identity so existing fork digests and
     # generated child ids are unchanged.
     overlay: ForkOverlay | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Absent keeps the shared-workspace behaviour and, like overlay, the identity.
+    workspace: ForkWorkspaceIsolation | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("session_id")
@@ -964,6 +973,7 @@ class ForkSessionRequest(BaseModel):
             FORK_LINEAGE_METADATA_KEY: "fork-lineage authority",
             RUN_LINEAGE_METADATA_KEY: "run-lineage authority",
             EVAL_TRIAL_METADATA_KEY: "eval-trial authority",
+            ISOLATED_WORKSPACE_METADATA_KEY: "isolated-workspace authority",
             TASK_METADATA_KEY: "task authority",
             MODEL_SLOT_METADATA_KEY: "model-slot authority",
             TOOL_CALL_PROPOSAL_METADATA_KEY: "tool-call-proposal authority",
@@ -1052,6 +1062,10 @@ class ForkSessionRequest(BaseModel):
             )
         if self.initial_invocation is not None and self.expected_source is None:
             raise ValueError("initial_invocation requires an exact expected_source snapshot.")
+        if self.initial_invocation is not None and self.workspace is not None:
+            raise ValueError(
+                "An isolated-workspace fork is continued with resume, not initial_invocation."
+            )
         if self.initial_invocation is not None and (
             self.initial_invocation.task_worker_id is not None
             or self.initial_invocation.task_handoff_id is not None
@@ -1436,6 +1450,11 @@ def copy_fork_session_request(request: ForkSessionRequest) -> ForkSessionRequest
         ),
         initial_dispatch_id=request.initial_dispatch_id,
         overlay=copy_fork_overlay(request.overlay),
+        workspace=(
+            None
+            if request.workspace is None
+            else ForkWorkspaceIsolation.model_validate(request.workspace.model_dump())
+        ),
         metadata=copy_durable_metadata(request.metadata),
     )
     return copied

@@ -13717,6 +13717,66 @@ export type FinalOutputEqualsAssertionSpec = {
 };
 
 /**
+ * ForkWorkspaceBranchView
+ *
+ * One isolated fork's live workspace branch, as this process holds it.
+ */
+export type ForkWorkspaceBranchView = {
+    /**
+     * Active
+     */
+    active: boolean;
+    /**
+     * Baseline Revision
+     */
+    baseline_revision: string;
+    /**
+     * Branch Id
+     */
+    branch_id: string;
+    /**
+     * Environment Name
+     */
+    environment_name: string;
+    lifecycle_status: WorkspaceBranchLifecycleStatus;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Source Session Id
+     */
+    source_session_id: string;
+};
+
+/**
+ * ForkWorkspaceBranches
+ */
+export type ForkWorkspaceBranches = {
+    /**
+     * Branches
+     */
+    branches: Array<ForkWorkspaceBranchView>;
+};
+
+/**
+ * ForkWorkspaceChanges
+ *
+ * A fork's net change set; publish it by repeating ``change_set_digest``.
+ */
+export type ForkWorkspaceChanges = {
+    branch: ForkWorkspaceBranchView;
+    /**
+     * Change Set Digest
+     */
+    change_set_digest: string;
+    /**
+     * Changes
+     */
+    changes: Array<ForkWorkspacePathChange>;
+};
+
+/**
  * ForkWorkspaceDelta
  *
  * The workspace paths a fork's own tool calls were recorded changing.
@@ -13763,6 +13823,59 @@ export type ForkWorkspaceDelta = {
      */
     windows: number;
 };
+
+/**
+ * ForkWorkspacePathChange
+ *
+ * One path the fork changed against its baseline, without file content.
+ */
+export type ForkWorkspacePathChange = {
+    /**
+     * After Sha256
+     */
+    after_sha256?: string | null;
+    /**
+     * Before Sha256
+     */
+    before_sha256?: string | null;
+    /**
+     * Operation
+     */
+    operation: 'created' | 'modified' | 'deleted';
+    /**
+     * Path
+     */
+    path: string;
+};
+
+/**
+ * ForkWorkspacePublication
+ *
+ * The outcome of publishing a fork's branch; only ``committed`` changed the source.
+ */
+export type ForkWorkspacePublication = {
+    branch: ForkWorkspaceBranchView;
+    /**
+     * Change Set Digest
+     */
+    change_set_digest: string;
+    /**
+     * Conflict Paths
+     */
+    conflict_paths?: Array<string>;
+    /**
+     * Detail Code
+     */
+    detail_code?: string | null;
+    status: ForkWorkspacePublicationStatus;
+};
+
+/**
+ * ForkWorkspacePublicationStatus
+ *
+ * How one publication of a fork's branch to its source workspace ended.
+ */
+export type ForkWorkspacePublicationStatus = 'committed' | 'stale_change_set' | 'conflicted' | 'resource_exhausted' | 'failed' | 'ambiguous';
 
 /**
  * HTTPValidationError
@@ -18942,6 +19055,18 @@ export type PublicJudgeReferenceV1 = {
      * Schema Version
      */
     schema_version?: 1;
+};
+
+/**
+ * PublishForkWorkspaceBody
+ */
+export type PublishForkWorkspaceBody = {
+    /**
+     * Change Set Digest
+     *
+     * The digest `GET .../fork-workspace` returned for the changes to publish.
+     */
+    change_set_digest: string;
 };
 
 /**
@@ -27083,6 +27208,11 @@ export type WorkflowFailureRecordReference = {
 };
 
 /**
+ * WorkspaceBranchLifecycleStatus
+ */
+export type WorkspaceBranchLifecycleStatus = 'active' | 'publishing' | 'rolling_back' | 'committed' | 'rolled_back' | 'fenced';
+
+/**
  * WorkspaceFileAssertionSpec
  *
  * Require one declared workspace path to have bounded structural properties.
@@ -30897,6 +31027,22 @@ export type SettleFencedTasksApiFencedTasksSettlePostResponses = {
 
 export type SettleFencedTasksApiFencedTasksSettlePostResponse = SettleFencedTasksApiFencedTasksSettlePostResponses[keyof SettleFencedTasksApiFencedTasksSettlePostResponses];
 
+export type ListForkWorkspacesApiForkWorkspacesGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/fork-workspaces';
+};
+
+export type ListForkWorkspacesApiForkWorkspacesGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: ForkWorkspaceBranches;
+};
+
+export type ListForkWorkspacesApiForkWorkspacesGetResponse = ListForkWorkspacesApiForkWorkspacesGetResponses[keyof ListForkWorkspacesApiForkWorkspacesGetResponses];
+
 export type HealthApiHealthGetData = {
     body?: never;
     path?: never;
@@ -32715,6 +32861,120 @@ export type FollowSessionEventsApiSessionsSessionIdEventsStreamGetResponses = {
 };
 
 export type FollowSessionEventsApiSessionsSessionIdEventsStreamGetResponse = FollowSessionEventsApiSessionsSessionIdEventsStreamGetResponses[keyof FollowSessionEventsApiSessionsSessionIdEventsStreamGetResponses];
+
+export type ReadForkWorkspaceApiSessionsSessionIdForkWorkspaceGetData = {
+    body?: never;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: never;
+    url: '/api/sessions/{session_id}/fork-workspace';
+};
+
+export type ReadForkWorkspaceApiSessionsSessionIdForkWorkspaceGetErrors = {
+    /**
+     * This server holds no workspace branch for that fork.
+     */
+    404: unknown;
+    /**
+     * The fork is running or its branch has ended.
+     */
+    409: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ReadForkWorkspaceApiSessionsSessionIdForkWorkspaceGetError = ReadForkWorkspaceApiSessionsSessionIdForkWorkspaceGetErrors[keyof ReadForkWorkspaceApiSessionsSessionIdForkWorkspaceGetErrors];
+
+export type ReadForkWorkspaceApiSessionsSessionIdForkWorkspaceGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: ForkWorkspaceChanges;
+};
+
+export type ReadForkWorkspaceApiSessionsSessionIdForkWorkspaceGetResponse = ReadForkWorkspaceApiSessionsSessionIdForkWorkspaceGetResponses[keyof ReadForkWorkspaceApiSessionsSessionIdForkWorkspaceGetResponses];
+
+export type DiscardForkWorkspaceApiSessionsSessionIdForkWorkspaceDiscardPostData = {
+    body?: never;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: never;
+    url: '/api/sessions/{session_id}/fork-workspace/discard';
+};
+
+export type DiscardForkWorkspaceApiSessionsSessionIdForkWorkspaceDiscardPostErrors = {
+    /**
+     * This server holds no workspace branch for that fork.
+     */
+    404: unknown;
+    /**
+     * The fork is running or its branch has ended.
+     */
+    409: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DiscardForkWorkspaceApiSessionsSessionIdForkWorkspaceDiscardPostError = DiscardForkWorkspaceApiSessionsSessionIdForkWorkspaceDiscardPostErrors[keyof DiscardForkWorkspaceApiSessionsSessionIdForkWorkspaceDiscardPostErrors];
+
+export type DiscardForkWorkspaceApiSessionsSessionIdForkWorkspaceDiscardPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: ForkWorkspaceBranchView;
+};
+
+export type DiscardForkWorkspaceApiSessionsSessionIdForkWorkspaceDiscardPostResponse = DiscardForkWorkspaceApiSessionsSessionIdForkWorkspaceDiscardPostResponses[keyof DiscardForkWorkspaceApiSessionsSessionIdForkWorkspaceDiscardPostResponses];
+
+export type PublishForkWorkspaceApiSessionsSessionIdForkWorkspacePublishPostData = {
+    body: PublishForkWorkspaceBody;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: never;
+    url: '/api/sessions/{session_id}/fork-workspace/publish';
+};
+
+export type PublishForkWorkspaceApiSessionsSessionIdForkWorkspacePublishPostErrors = {
+    /**
+     * This server holds no workspace branch for that fork.
+     */
+    404: unknown;
+    /**
+     * The fork is running or its branch has ended.
+     */
+    409: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type PublishForkWorkspaceApiSessionsSessionIdForkWorkspacePublishPostError = PublishForkWorkspaceApiSessionsSessionIdForkWorkspacePublishPostErrors[keyof PublishForkWorkspaceApiSessionsSessionIdForkWorkspacePublishPostErrors];
+
+export type PublishForkWorkspaceApiSessionsSessionIdForkWorkspacePublishPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: ForkWorkspacePublication;
+};
+
+export type PublishForkWorkspaceApiSessionsSessionIdForkWorkspacePublishPostResponse = PublishForkWorkspaceApiSessionsSessionIdForkWorkspacePublishPostResponses[keyof PublishForkWorkspaceApiSessionsSessionIdForkWorkspacePublishPostResponses];
 
 export type PostSessionForksApiSessionsSessionIdForksPostData = {
     body: SessionForksRequest;

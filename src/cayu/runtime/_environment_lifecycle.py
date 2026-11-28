@@ -141,6 +141,7 @@ from cayu.execution_profiles import (
 )
 from cayu.runners.base import Runner, RunnerExecutionAdmissionObserver
 from cayu.runtime import _environment_operation_boundary as environment_operation_boundary
+from cayu.runtime import _fork_workspaces
 from cayu.runtime import _invocation_secrets as invocation_secrets
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime._allocation_fingerprints import (
@@ -918,6 +919,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             max_operations=_MAX_RETAINED_FINAL_WORKSPACE_OBSERVATIONS
         )
         super().__init__(session_store, self._active_environment_setups, self.shared_allocations)
+        self.fork_workspaces = _fork_workspaces.ForkWorkspaceRegistry()
         _PROCESS_ENVIRONMENT_LIFECYCLES.add(self)
 
     def retains_environment_cleanup(self, session_id: str) -> bool:
@@ -5889,6 +5891,15 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 events=[],
                 error=exc,
             )
+        fork_workspace_error = (
+            None
+            if completion_recovery is not None or command_recovery is not None
+            else self.fork_workspaces.bind(session, registered_environment)
+        )
+        if fork_workspace_error is not None:
+            return EnvironmentBindingResult(
+                registered_environment=registered_environment, events=[], error=fork_workspace_error
+            )
         if registered_environment.bound_workspace is not None:
             if started_event is not None:
                 raise AssertionError("Binding start event exists for an already-bound workspace.")
@@ -6901,6 +6912,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 and self._active_environment_setups.get(session.id) is setup_owner
             ):
                 del self._active_environment_setups[session.id]
+            self.fork_workspaces.unbind(session.id)
             self._signal_environment_cleanup_state_changed(session.id)
 
     async def _end_shared_allocation_owner(self, session: Session, event: Event) -> None:
@@ -7878,6 +7890,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             if progress_start_error is not None:
                 raise progress_start_error
         finally:
+            self.fork_workspaces.unbind(session_id)
             self._signal_environment_cleanup_state_changed(session_id)
 
     async def _abort_environment_setup_once(

@@ -324,6 +324,13 @@ from cayu.sessions.fork_comparison import compare_session_forks as compare_sessi
 from cayu.sessions.fork_overlays import ForkOverlay as ForkOverlay
 from cayu.sessions.fork_overlays import ForkOverlayMemoryItem as ForkOverlayMemoryItem
 from cayu.sessions.fork_overlays import ForkOverlayToolGrant as ForkOverlayToolGrant
+from cayu.sessions.fork_workspaces import ForkWorkspaceBranchView as ForkWorkspaceBranchView
+from cayu.sessions.fork_workspaces import ForkWorkspaceChanges as ForkWorkspaceChanges
+from cayu.sessions.fork_workspaces import ForkWorkspacePathChange as ForkWorkspacePathChange
+from cayu.sessions.fork_workspaces import ForkWorkspacePublication as ForkWorkspacePublication
+from cayu.sessions.fork_workspaces import (
+    ForkWorkspacePublicationStatus as ForkWorkspacePublicationStatus,
+)
 from cayu.sessions.forks import (
     ForkExecutionProfileDecisionRecord as ForkExecutionProfileDecisionRecord,
 )
@@ -332,6 +339,10 @@ from cayu.sessions.forks import ForkExecutionProfileSource as ForkExecutionProfi
 from cayu.sessions.forks import ForkSourceSnapshot as ForkSourceSnapshot
 from cayu.sessions.forks import ForkSystemPromptPolicy as ForkSystemPromptPolicy
 from cayu.sessions.forks import ForkSystemPromptReplacement as ForkSystemPromptReplacement
+from cayu.sessions.forks import ForkWorkspaceIsolation as ForkWorkspaceIsolation
+from cayu.sessions.forks import ForkWorkspaceRefusalReason as ForkWorkspaceRefusalReason
+from cayu.sessions.forks import ForkWorkspaceRefused as ForkWorkspaceRefused
+from cayu.sessions.forks import ForkWorkspaceUnavailable as ForkWorkspaceUnavailable
 from cayu.sessions.forks import ProfiledSessionForkResult as ProfiledSessionForkResult
 from cayu.sessions.forks import PromptAnatomyTransitionReceipt as PromptAnatomyTransitionReceipt
 from cayu.sessions.forks import SessionForkProfileRelationship as SessionForkProfileRelationship
@@ -698,7 +709,16 @@ __all__ = [
     "ForkSourceSnapshot",
     "ForkSystemPromptPolicy",
     "ForkSystemPromptReplacement",
+    "ForkWorkspaceBranchView",
+    "ForkWorkspaceChanges",
     "ForkWorkspaceDelta",
+    "ForkWorkspaceIsolation",
+    "ForkWorkspacePathChange",
+    "ForkWorkspacePublication",
+    "ForkWorkspacePublicationStatus",
+    "ForkWorkspaceRefusalReason",
+    "ForkWorkspaceRefused",
+    "ForkWorkspaceUnavailable",
     "InMemorySessionStore",
     "IncompleteSessionRecoveryAction",
     "IncompleteSessionRecoveryRequest",

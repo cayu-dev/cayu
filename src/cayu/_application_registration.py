@@ -262,6 +262,7 @@ def _validate_environment_spec(
         ),
         lifecycle_policy=spec.lifecycle_policy,
         workspace_checkpoint_policy=spec.workspace_checkpoint_policy,
+        fork_workspace_policy=spec.fork_workspace_policy,
     )
 
 

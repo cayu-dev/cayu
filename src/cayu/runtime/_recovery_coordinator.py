@@ -191,6 +191,7 @@ from cayu.runtime._foreground_child_wait import (
     event_with_foreground_child_wait_authority,
 )
 from cayu.runtime._foreground_gate_continuation import ForegroundGatePolicyOwner, GateReplay
+from cayu.runtime._fork_workspaces import scoped_event_stream
 from cayu.runtime._incomplete_session_recovery import (
     IncompleteSessionRecovery,
 )
@@ -670,8 +671,11 @@ class RecoveryCoordinator:
         runtime_hooks: tuple[runtime_records.RegisteredRuntimeHook, ...] = (),
         loop_policies: tuple[LoopPolicy, ...] = (),
         profile_classifier: ExecutionProfileClassifier | None = None,
+        fork_workspace_scope: Callable[..., Awaitable[Any]] | None = None,
     ) -> None:
         self._profile_classifier = profile_classifier
+        # An isolated fork's approval or input continuation runs on its branch.
+        self._fork_workspace_scope = fork_workspace_scope
         self._ensure_session_environment = ensure_session_environment
         self._human_review_policy = human_review_policy
         self._recovery_admission = recovery_admission
@@ -1189,6 +1193,16 @@ class RecoveryCoordinator:
         if not await interaction_finished():
             self._foreground_gate_policy_owner.retain(record, request.loop_policies)
 
+    async def _on_fork_workspace(
+        self, session_id: str, stream: AsyncGenerator[Event, None], closure_id: str
+    ) -> AsyncGenerator[Event, None]:
+        if self._fork_workspace_scope is None:
+            return stream
+        # Replaying an already settled resolution runs nothing, so it needs no branch.
+        settled = await self._session_store.load_runtime_publication_receipt(session_id, closure_id)
+        scope = await self._fork_workspace_scope(session_id, required=settled is None)
+        return stream if scope is None else scoped_event_stream(stream, scope)
+
     async def _prepare_gate_invocation(
         self,
         *,
@@ -1305,6 +1319,9 @@ class RecoveryCoordinator:
                 settled_continuation_deadline_outcome(owned, self._session_store)
                 if effect_reconciliation is not None
                 else cast("AsyncGenerator[Event, None]", owned)
+            )
+            execution = await self._on_fork_workspace(
+                response.session_id, execution, f"user-input-close:{response.input_id}"
             )
             async with _close_delegated_event_stream(execution) as stream:
                 async for event in stream:
@@ -2039,14 +2056,17 @@ class RecoveryCoordinator:
         participant_context: CollaborationAccessContext | None = None,
     ) -> AsyncGenerator[Event, None]:
         with self._session_control.active_control_ownership(request.session_id):
+            owned = self._resolve_tool_approval_owned(
+                request,
+                participant_context=participant_context,
+                task_id=task_id,
+                before_mutation=before_mutation,
+                after_admission=after_admission,
+                on_admitted=on_admitted,
+            )
             async with _close_delegated_event_stream(
-                self._resolve_tool_approval_owned(
-                    request,
-                    participant_context=participant_context,
-                    task_id=task_id,
-                    before_mutation=before_mutation,
-                    after_admission=after_admission,
-                    on_admitted=on_admitted,
+                await self._on_fork_workspace(
+                    request.session_id, owned, f"approval-close:{request.approval_id}"
                 )
             ) as stream:
                 async for event in stream:

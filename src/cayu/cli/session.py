@@ -277,6 +277,10 @@ def add_session_parser(subparsers: Any) -> None:
 
     add_runtime_timing_parser(commands)
 
+    from cayu.cli._session_workspace import add_session_workspace_parser
+
+    add_session_workspace_parser(commands)
+
     workflow_parser = commands.add_parser(
         "workflow",
         help="Show a workflow run: its steps, their child sessions, usage and custom events.",
@@ -653,6 +657,10 @@ def run_session(args: argparse.Namespace) -> int:
 def _run_session(args: argparse.Namespace) -> int:
     """Run after the optional output destination owns stdout."""
 
+    if args.session_command == "workspace":
+        from cayu.cli._session_workspace import run_session_workspace
+
+        return run_session_workspace(args)
     if args.session_command == "start":
         from cayu.cli._session_start import run_session_start
 

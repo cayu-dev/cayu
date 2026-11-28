@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from cayu.runtime.application_lifecycle import _admitted_entrance
 from cayu.sessions.execution import execution_owned_by
+from cayu.sessions.recovery import IncompleteSessionRecoveryAction
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
@@ -157,6 +158,7 @@ class SessionAbandonmentEntrances:
             metadata={} if metadata is None else metadata,
             inactive_for_seconds=inactive_for_seconds,
         )
+        await _discard_ended_fork_workspace(self, result)
         return await self._project_incomplete_recovery_result_for_public_api(result)
 
     @_admitted_entrance
@@ -183,4 +185,23 @@ class SessionAbandonmentEntrances:
             closed_by=closed_by,
             waiting_on=waiting_on,
         )
+        await _discard_ended_fork_workspace(self, result)
         return await self._project_incomplete_recovery_result_for_public_api(result)
+
+
+_ENDED_ACTIONS = frozenset(
+    {
+        IncompleteSessionRecoveryAction.ABANDONED_TOOL_EFFECT,
+        IncompleteSessionRecoveryAction.ABANDONED_ORPHANED_RUN,
+        IncompleteSessionRecoveryAction.CLOSED,
+    }
+)
+
+
+async def _discard_ended_fork_workspace(
+    app: CayuApp, result: IncompleteSessionRecoveryResult
+) -> None:
+    """A fork that will never continue gives its isolated workspace branch back."""
+
+    if _ENDED_ACTIONS.intersection(result.actions):
+        await app._session_fork.fork_workspaces.discard(result.session_id)

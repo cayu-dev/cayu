@@ -201,6 +201,7 @@ from cayu.server._evaluation_promotion_routes import register_evaluation_promoti
 from cayu.server._evaluation_result_routes import register_evaluation_result_routes
 from cayu.server._evaluation_run_routes import register_evaluation_run_routes
 from cayu.server._event_side_effect_health import EventSideEffectHealthResponse
+from cayu.server._fork_workspace_routes import register_fork_workspace_routes
 from cayu.server._heavy_reads import HeavyReadLimiter
 from cayu.server._http_json import (
     _PREPARSED_PRIVATE_JSON_SCOPE_KEY,
@@ -7215,6 +7216,9 @@ def create_router(
         cayu_app=cayu_app,
         protected=protected,
         optional_auth_context=optional_auth_context,
+    )
+    register_fork_workspace_routes(
+        router, mutation_router=bounded_control_plane_router, cayu_app=cayu_app, protected=protected
     )
 
     artifact_index.register_reindex_route(

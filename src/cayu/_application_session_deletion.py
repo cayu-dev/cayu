@@ -72,6 +72,8 @@ async def delete_app_session(
         raise ValueError(
             report.error or "Session closure is incomplete; no deletion was acknowledged."
         )
+    # Deleted forks, including descendants erased with it, give their branches back.
+    await self._session_fork.fork_workspaces.discard_deleted(self.session_store)
     return report
 
 
