@@ -93,4 +93,6 @@ def test_a_source_over_clouds_upload_limit_is_refused_before_upload(
         project.resolve_project(str(source), manifest_path=None, revision=None)
 
     assert raised.value.category == "source_too_large"
-    assert "add large data, models or build output to .gitignore" in str(raised.value)
+    message = str(raised.value)
+    assert "The project's .gitignore decides what is uploaded" in message
+    assert "outside a Git repository too" in message

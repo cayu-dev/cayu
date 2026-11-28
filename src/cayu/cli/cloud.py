@@ -103,6 +103,7 @@ from cayu.cli._cloud_project import (
     RepositoryPreview,
     ResolvedCloudProject,
     check_project_manifest,
+    describe_source_size,
     initialize_project,
     is_application_slug,
     repository_deploy_source,
@@ -4018,6 +4019,12 @@ def _deploy(
                 content_digest=project.content_digest,
                 size_bytes=len(project.bundle),
             )
+            # Said before the upload, so a bundle far larger than the project is noticed.
+            print(
+                f"cayu cloud: uploading the source, {describe_source_size(len(project.bundle))} "
+                "compressed",
+                file=sys.stderr,
+            )
             client.upload_bytes(upload_url, project.bundle)
         source = {
             "content_digest": project.content_digest,
@@ -4025,6 +4032,7 @@ def _deploy(
             "manifest": str(project.manifest_path),
             "repository": repository,
             "revision": revision,
+            **({} if project.bundle is None else {"size_bytes": len(project.bundle)}),
         }
         create_payload = {
             **(acknowledgement or {}),

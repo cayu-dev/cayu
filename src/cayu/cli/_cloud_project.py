@@ -14,6 +14,7 @@ import shlex
 import stat
 import subprocess
 import tarfile
+import tempfile
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields
@@ -56,6 +57,8 @@ _SLUG_SEPARATOR = re.compile(r"[^a-z0-9]+")
 _SOURCE_BUNDLE_PREFIX = "cayu-cloud://source-bundles/sha256/"
 _EXCLUDED_DIRECTORIES = frozenset(
     {
+        # Cayu's own local state: the scaffold's uv cache, saved catalogs, eval runs.
+        ".cayu",
         ".git",
         ".hg",
         ".mypy_cache",
@@ -72,8 +75,13 @@ _EXCLUDED_DIRECTORIES = frozenset(
 )
 _SAFE_ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template"})
 # Cayu Cloud's limit on one compressed source upload; keep it identical to Cloud.
-# docs/cayu-cloud.md#what-a-deploy-uploads states it and the exclusions above.
+# docs/cayu-cloud.md#what-a-deploy-uploads states it, the exclusions above and how a folder
+# outside Git is read (`_gitignored_folder_files`).
 SOURCE_BUNDLE_MAX_BYTES = 250 * 1024 * 1024
+# Variables that would point the throwaway repository's Git at another repository's files.
+_GIT_LOCATION_VARIABLES = frozenset(
+    {"GIT_COMMON_DIR", "GIT_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_WORK_TREE"}
+)
 # Cayu Cloud's limit on the schedules one Agent declares; keep it identical to Cloud.
 SCHEDULES_LIMIT = 100
 
@@ -1957,8 +1965,9 @@ def _archive_project(root: Path, *, required_file: Path) -> bytes:
         raise CloudApiError(
             "source_too_large",
             f"The compressed source is {len(bundle) / 1024 / 1024:.1f} MiB; Cayu Cloud accepts "
-            f"at most {SOURCE_BUNDLE_MAX_BYTES // 1024 // 1024} MiB. Git decides what is "
-            "uploaded: add large data, models or build output to .gitignore.",
+            f"at most {SOURCE_BUNDLE_MAX_BYTES // 1024 // 1024} MiB. The project's .gitignore "
+            "decides what is uploaded, outside a Git repository too when Git is installed: "
+            "add large data, models or build output to it.",
         )
     _validate_python_build_inputs(root, bundle)
     return bundle
@@ -1979,8 +1988,18 @@ def deploy_upload_includes(root: Path) -> Callable[[Path], bool]:
     return lambda path: path in uploaded()
 
 
+def describe_source_size(size_bytes: int) -> str:
+    """A compressed source size as the deploy prints it, such as `1.4 MiB` or `820.5 KiB`."""
+
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f} KiB"
+    return f"{size_bytes / 1024 / 1024:.1f} MiB"
+
+
 def _listed_project_files(root: Path) -> tuple[Path, ...]:
     git_files = _git_project_files(root)
+    if git_files is None:
+        git_files = _gitignored_folder_files(root)
     if git_files is not None:
         return tuple(
             path
@@ -2026,6 +2045,53 @@ def _git_project_files(root: Path) -> tuple[Path, ...] | None:
                 "source_git_failed",
                 "Git could not enumerate the local deployment source.",
             ) from exc
+        return None
+    return tuple(Path(os.fsdecode(item)) for item in completed.stdout.split(b"\0") if item)
+
+
+def _gitignored_folder_files(root: Path) -> tuple[Path, ...] | None:
+    """The files under `root`, which no Git repository holds, that its `.gitignore` files
+    don't exclude, as Git would list them once the folder became a repository.
+
+    Git lists them through a throwaway, empty repository whose work tree is `root`, so its
+    own matcher reads every `.gitignore`. None when Git can't (it isn't installed, say): then
+    every file is a candidate.
+    """
+
+    environment = {
+        key: value
+        for key, value in _source_command_environment().items()
+        if key not in _GIT_LOCATION_VARIABLES
+    }
+    try:
+        with tempfile.TemporaryDirectory(prefix="cayu-deploy-source-") as scratch:
+            git_dir = os.path.join(scratch, "repository")
+            commands = (
+                ["git", "init", "--quiet", "--bare", "--template=", git_dir],
+                [
+                    "git",
+                    "-C",
+                    str(root),
+                    "--git-dir",
+                    git_dir,
+                    "--work-tree",
+                    str(root),
+                    "ls-files",
+                    "--others",
+                    "--exclude-standard",
+                    "-z",
+                ],
+            )
+            for command in commands:
+                completed = subprocess.run(
+                    command,
+                    check=True,
+                    capture_output=True,
+                    env=environment,
+                    stdin=subprocess.DEVNULL,
+                    timeout=30,
+                )
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return None
     return tuple(Path(os.fsdecode(item)) for item in completed.stdout.split(b"\0") if item)
 

@@ -723,14 +723,19 @@ cayu cloud applications import my-agent --organization org_target --from EXPORT_
 
 `cayu cloud deploy .` uploads the project the way Git sees it: tracked files
 plus untracked files `.gitignore` doesn't exclude, so `.gitignore` decides what
-ships. Outside a Git repository it uploads every file. Either way it never
-uploads `.git`, `.hg`, `.svn`, `.venv`, `venv`, `__pycache__`, `.mypy_cache`,
-`.pytest_cache`, `.ruff_cache`, `build`, `dist` or `node_modules` directories,
-`.DS_Store`, `*.pyc` and `*.pyo` files, `.env`, or any other `.env.*` file except
-`.env.example`, `.env.sample` and `.env.template`. Secrets belong in
-`cayu cloud env set NAME --secret`, never in the source.
+ships. A folder that isn't a Git repository is read the same way: Git lists its
+files as if it were a new repository, so its `.gitignore` files still apply. Only
+when Git isn't installed does such a folder upload every file. Either way it
+never uploads `.cayu` (Cayu's own local state, such as the uv cache a scaffolded
+project keeps there), `.git`, `.hg`, `.svn`, `.venv`, `venv`, `__pycache__`,
+`.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `build`, `dist` or `node_modules`
+directories, `.DS_Store`, `*.pyc` and `*.pyo` files, `.env`, or any other
+`.env.*` file except `.env.example`, `.env.sample` and `.env.template`. Secrets
+belong in `cayu cloud env set NAME --secret`, never in the source.
 
-The compressed upload may be at most 250 MiB; the CLI refuses a larger one with
+The deploy prints the compressed size of the upload on stderr before sending it,
+and `source.size_bytes` in its JSON result gives it in bytes. The compressed
+upload may be at most 250 MiB; the CLI refuses a larger one with
 `source_too_large` before uploading anything. `pyproject.toml` and `uv.lock` must
 be at the root of the upload, and Git must not ignore an untracked `uv.lock`.
 Files listed in `[tool.cayu.improvement] evaluator_only_paths` are uploaded for

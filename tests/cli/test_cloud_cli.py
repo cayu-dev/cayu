@@ -1517,6 +1517,113 @@ policy_version = "v1"
     assert b"must-not-upload" not in first.bundle
 
 
+def _write_local_agent(root: Path) -> None:
+    _write_build_inputs(root)
+    (root / "cayu-cloud.toml").write_text(
+        """
+schema_version = 1
+application = "research-agent"
+name = "Research Agent"
+version = "1.0.0"
+entrypoint = "python agent.py"
+capabilities = ["model.generate"]
+cpu_millis = 1000
+memory_mb = 1024
+timeout_seconds = 600
+environment = "python"
+compatibility = "cayu>=0.1"
+policy_version = "v1"
+"""
+    )
+    (root / "agent.py").write_text("print('local')\n")
+
+
+def _bundle_names(root: Path) -> list[str]:
+    project = cloud_project.resolve_project(str(root), manifest_path=None, revision=None)
+    assert project.bundle is not None
+    with tarfile.open(fileobj=io.BytesIO(project.bundle), mode="r:gz") as archive:
+        return archive.getnames()
+
+
+def _write_scaffold_local_state(root: Path) -> None:
+    # What `uv sync` and local runs leave in a scaffolded project, which lists `.cayu/` and
+    # `data/` in its .gitignore.
+    (root / ".gitignore").write_text(".cayu/\ndata/\n")
+    cache = root / ".cayu" / "uv-cache" / "wheels-v5"
+    cache.mkdir(parents=True)
+    (cache / "package.whl").write_bytes(b"cached wheel")
+    (root / "data").mkdir()
+    (root / "data" / "cayu.db").write_bytes(b"local database")
+    (root / "tools").mkdir()
+    (root / "tools" / ".gitignore").write_text("*.log\n")
+    (root / "tools" / "run.log").write_text("local log\n")
+    (root / "tools" / "helper.py").write_text("HELPER = 1\n")
+
+
+def test_local_folder_outside_git_honours_gitignore_and_skips_cayu_state(
+    tmp_path: Path,
+) -> None:
+    _write_local_agent(tmp_path)
+    _write_scaffold_local_state(tmp_path)
+
+    assert _bundle_names(tmp_path) == [
+        "source/.gitignore",
+        "source/agent.py",
+        "source/cayu-cloud.toml",
+        "source/pyproject.toml",
+        "source/tools/.gitignore",
+        "source/tools/helper.py",
+        "source/uv.lock",
+    ]
+    # The deploy check reads the same listing.
+    uploaded = cloud_project.deploy_upload_includes(tmp_path)
+    assert uploaded(Path("tools/helper.py"))
+    assert not uploaded(Path("data/cayu.db"))
+    # Git lists the folder through a throwaway repository and leaves none behind in it.
+    assert not (tmp_path / ".git").exists()
+
+
+def test_local_folder_without_git_installed_still_skips_cayu_state(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _write_local_agent(tmp_path)
+    _write_scaffold_local_state(tmp_path)
+
+    def unavailable(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        raise FileNotFoundError("git is unavailable")
+
+    monkeypatch.setattr(cloud_project.subprocess, "run", unavailable)
+
+    names = _bundle_names(tmp_path)
+
+    assert not any(name.startswith("source/.cayu/") for name in names)
+    # Without Git nothing reads .gitignore, so the rest of the folder is uploaded.
+    assert "source/data/cayu.db" in names
+    assert "source/tools/run.log" in names
+
+
+def test_local_git_project_never_uploads_cayu_state_even_when_tracked(tmp_path: Path) -> None:
+    _write_local_agent(tmp_path)
+    snapshot = tmp_path / ".cayu" / "connector-tools" / "ramp.json"
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text("{}\n")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+
+    assert _bundle_names(tmp_path) == [
+        "source/agent.py",
+        "source/cayu-cloud.toml",
+        "source/pyproject.toml",
+        "source/uv.lock",
+    ]
+
+
+def test_describe_source_size_uses_kib_below_one_mib() -> None:
+    assert cloud_project.describe_source_size(1536) == "1.5 KiB"
+    assert cloud_project.describe_source_size(137 * 1024 * 1024) == "137.0 MiB"
+
+
 def test_local_project_bundle_reflects_deleted_tracked_files(tmp_path: Path) -> None:
     _write_build_inputs(tmp_path)
     (tmp_path / "cayu-cloud.toml").write_text(
@@ -1709,7 +1816,8 @@ policy_version = "v1"
         server.shutdown()
         thread.join()
 
-    output = json.loads(capsys.readouterr().out)
+    captured = capsys.readouterr()
+    output = json.loads(captured.out)
     upload_request = requests[1]
     uploaded = requests[2]
     deployment_request = requests[3]
@@ -1729,6 +1837,13 @@ policy_version = "v1"
     assert deployment_request[2]["candidate"] == {"evaluated_against_deployment_id": None}
     assert not any(path.endswith("/promote") for _, path, _ in requests)
     assert output["result"]["source"]["kind"] == "local_bundle"
+    assert isinstance(uploaded[2], bytes)
+    size = len(uploaded[2])
+    assert output["result"]["source"]["size_bytes"] == size
+    assert (
+        f"cayu cloud: uploading the source, {cloud_project.describe_source_size(size)} compressed"
+        in captured.err
+    )
 
 
 def test_cloud_manifest_v2_describes_the_complete_application_runtime() -> None:
