@@ -25,8 +25,9 @@ from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 
 WAIT_DEFAULT_POLL_SECONDS = 5.0
 WAIT_DEFAULT_SECONDS = 30 * 60.0
-# A job's statuses once Compass's worker has finished with it.
-_JOB_ENDED = frozenset({"succeeded", "failed"})
+# A job's statuses once Compass's worker has finished with it; `failed` carries its `error`.
+_JOB_FAILED = "failed"
+_JOB_ENDED = frozenset({"succeeded", _JOB_FAILED})
 # `enroll` options and the request fields they set; an option left out takes Cloud's default.
 _ENROLL_FIELDS = (
     ("agents", "agents"),
@@ -176,7 +177,10 @@ def add_compass_parser(
         job.add_argument(
             "--wait",
             action="store_true",
-            help="Wait until the job succeeds or fails, and print it then.",
+            help=(
+                "Wait until every job succeeds or fails, and print them then; a failed job "
+                "fails the command with its error."
+            ),
         )
         job.add_argument("--poll-seconds", type=seconds, default=WAIT_DEFAULT_POLL_SECONDS)
         job.add_argument("--wait-seconds", type=seconds, default=WAIT_DEFAULT_SECONDS)
@@ -353,6 +357,7 @@ def compass_command(
                     idempotency_key=answer["idempotency_key"],
                     job_ids=_job_ids(answer["result"]),
                 ) from None
+            _raise_for_failed_jobs(answer)
         return answer
     finding_action = arguments.findings_command
     operation = f"findings.{finding_action}"
@@ -562,3 +567,42 @@ def _wait_for_jobs(
     if not sent:
         return jobs[0]
     return {**jobs[0], "jobs": jobs}
+
+
+def _raise_for_failed_jobs(answer: dict[str, Any]) -> None:
+    """Make a waited command's outcome its jobs': raise when any of them failed.
+
+    The error names each failed job with its agent and Compass's reason, and carries every
+    finished job as ``jobs``, the key to repeat the command with and the queued job ids.
+    """
+
+    finished = answer["result"]
+    listed = finished.get("jobs")
+    jobs = [item for item in listed if isinstance(item, dict)] if isinstance(listed, list) else []
+    jobs = jobs or [{key: value for key, value in finished.items() if key != "jobs"}]
+    failed = [job for job in jobs if job.get("status") == _JOB_FAILED]
+    if not failed:
+        return
+    if len(jobs) == 1:
+        message = f"Job {_job_failure(failed[0])}"
+    else:
+        listed_failures = "; ".join(_job_failure(job) for job in failed)
+        message = f"{len(failed)} of {len(jobs)} jobs failed. {listed_failures}"
+    raise CompassWriteError(
+        CloudApiError("compass_job_failed", message),
+        idempotency_key=answer["idempotency_key"],
+        job_ids=_job_ids(finished),
+        details={"jobs": jobs},
+    )
+
+
+def _job_failure(job: dict[str, Any]) -> str:
+    """``JOB_ID (agent NAME) failed: ERROR``, leaving out what the job doesn't say."""
+
+    agent = job.get("agent")
+    named = str(job.get("job_id"))
+    if isinstance(agent, str) and agent:
+        named += f" (agent {agent})"
+    error = job.get("error")
+    reason = error.strip() if isinstance(error, str) else ""
+    return f"{named} failed: {reason}" if reason else f"{named} failed."

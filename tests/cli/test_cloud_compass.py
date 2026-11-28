@@ -382,24 +382,100 @@ def test_verify_for_one_agent_waits_for_every_queued_job(
         {"job_id": "job_a", "agent": "scout", "status": "queued"},
         {"job_id": "job_b", "agent": "filer", "status": "succeeded"},
     ]
-    failed = {"job_id": "job_a", "agent": "scout", "status": "failed"}
+    finished = {**queued[0], "status": "succeeded"}
     fake = cloud(
         {
             ("POST", f"{_AGENT}/verify?agent=scout"): [
                 httpx.Response(202, json={**queued[0], "jobs": queued})
             ],
-            ("GET", f"{_AGENT}/jobs/job_a"): [httpx.Response(200, json=failed)],
+            ("GET", f"{_AGENT}/jobs/job_a"): [httpx.Response(200, json=finished)],
         }
     )
 
     code, output = _run(["verify", "acme-scout", "--agent", "scout", "--wait"], capsys)
 
     assert code == 0
-    assert output["result"] == {**failed, "jobs": [failed, queued[1]]}
+    assert output["result"] == {**finished, "jobs": [finished, queued[1]]}
     assert [request.url.raw_path.decode() for request in fake.requests] == [
         f"{_AGENT}/verify?agent=scout",
         f"{_AGENT}/jobs/job_a",
     ]
+
+
+def test_verify_wait_fails_when_a_job_it_waited_for_failed(
+    cloud, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("cayu.cli._cloud_compass.time.sleep", lambda _seconds: None)
+    queued = [
+        {"job_id": "job_a", "agent": "planner", "status": "queued"},
+        {"job_id": "job_b", "agent": "writer", "status": "succeeded", "error": None},
+    ]
+    failed = {
+        "job_id": "job_a",
+        "agent": "planner",
+        "status": "failed",
+        "error": "The Agent refused to share its sessions.",
+    }
+    cloud(
+        {
+            ("POST", f"{_AGENT}/verify"): [httpx.Response(202, json={**queued[0], "jobs": queued})],
+            ("GET", f"{_AGENT}/jobs/job_a"): [httpx.Response(200, json=failed)],
+        }
+    )
+
+    code, output = _run(["verify", "acme-scout", "--wait", "--idempotency-key", "verify-2"], capsys)
+
+    assert code == 2
+    assert output["ok"] is False
+    assert output["error"] == {
+        "category": "compass_job_failed",
+        "message": (
+            "1 of 2 jobs failed. job_a (agent planner) failed: "
+            "The Agent refused to share its sessions."
+        ),
+        "idempotency_key": "verify-2",
+        "job_ids": ["job_a", "job_b"],
+        "jobs": [failed, queued[1]],
+    }
+
+
+def test_pass_wait_fails_with_the_error_of_the_job_it_waited_for(
+    cloud, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("cayu.cli._cloud_compass.time.sleep", lambda _seconds: None)
+    failed = {"job_id": "job_4", "status": "failed", "error": "Compass can't read sessions."}
+    cloud(
+        {
+            ("POST", f"{_AGENT}/passes"): [
+                httpx.Response(202, json={"job_id": "job_4", "status": "queued"})
+            ],
+            ("GET", f"{_AGENT}/jobs/job_4"): [
+                httpx.Response(200, json={"job_id": "job_4", "status": "running"}),
+                httpx.Response(200, json=failed),
+            ],
+        }
+    )
+
+    code, output = _run(["pass", "acme-scout", "--wait", "--poll-seconds", "1"], capsys)
+
+    assert code == 2
+    assert output["ok"] is False
+    error = output["error"]
+    assert error["category"] == "compass_job_failed"
+    assert error["message"] == "Job job_4 failed: Compass can't read sessions."
+    assert error["idempotency_key"].startswith("compass-pass-")
+    assert (error["job_ids"], error["jobs"]) == (["job_4"], [failed])
+
+
+def test_pass_without_wait_prints_a_failed_job_without_failing(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failed = {"job_id": "job_5", "status": "failed", "error": None}
+    cloud({("POST", f"{_AGENT}/passes"): [httpx.Response(202, json=failed)]})
+
+    code, output = _run(["pass", "acme-scout"], capsys)
+
+    assert (code, output["result"]) == (0, failed)
 
 
 def test_verify_wait_times_out_with_the_job_command(

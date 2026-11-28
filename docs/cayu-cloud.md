@@ -3965,7 +3965,9 @@ member is refused with `code` `developer_required`. They mirror Cloud's operator
   watched agent in `jobs`; `--agent` queues only that agent's. With `--wait`
   they wait until every job succeeds or fails, retrying brief API outages, and
   exit `2` with `wait_timeout` and a `compass job` command once
-  `--wait-seconds` pass.
+  `--wait-seconds` pass. A job that failed fails the command too: it exits `2`
+  with `compass_job_failed`, a message naming each failed job, its agent and
+  Compass's error, and every finished job in `jobs`.
 - **Reading findings.** `findings list` prints a table (`--json` prints the
   JSON envelope) of the findings, strongest first. `--agent NAME`, `--rule`,
   `--dimension`, `--min-score N` and `--tool NAME` narrow them, and
