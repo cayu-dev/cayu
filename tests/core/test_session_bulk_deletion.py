@@ -418,10 +418,13 @@ def served(monkeypatch):
     pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
 
-    from cayu.cli import _cloud_agent_api
+    from cayu.cli import _build_parser, _cloud_agent_api
     from cayu.cli._cloud_agent_api import CayuApi
     from cayu.server import ServerConfig, create_server
 
+    # Command modules bind `open_cloud_agent_api` by name at import. Import them before it
+    # is patched, or one imported under the patch keeps this server for the whole process.
+    _build_parser()
     app = _app()
     asyncio.run(_seed(app))
     with TestClient(create_server(app, config=ServerConfig.local_development())) as client:
