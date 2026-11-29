@@ -1,6 +1,14 @@
 """Explicit public exports; implementations load on first access."""
 
 EXPORTS: dict[str, tuple[str, str]] = {
+    "ContextPressureCheck": ("cayu.context.adaptive", "ContextPressureCheck"),
+    "ContextPressureSource": ("cayu.context.adaptive", "ContextPressureSource"),
+    "AdaptiveCompactionContextPolicy": ("cayu.context.adaptive", "AdaptiveCompactionContextPolicy"),
+    "ContextWindowBudget": ("cayu.context.adaptive", "ContextWindowBudget"),
+    "ContextWindowFallbackWarning": ("cayu.context.adaptive", "ContextWindowFallbackWarning"),
+    "ContextWindowSource": ("cayu.context.adaptive", "ContextWindowSource"),
+    "ReplyReserveSource": ("cayu.context.adaptive", "ReplyReserveSource"),
+    "UnknownModelCapacityError": ("cayu.context.adaptive", "UnknownModelCapacityError"),
     "CheckpointCompactionContextPolicy": ("cayu.context.base", "CheckpointCompactionContextPolicy"),
     "CompactionPrompt": ("cayu.context.base", "CompactionPrompt"),
     "CompactionRequest": ("cayu.context.base", "CompactionRequest"),
@@ -98,6 +106,14 @@ EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 PUBLIC_NAMES = [
+    "ContextPressureCheck",
+    "ContextPressureSource",
+    "AdaptiveCompactionContextPolicy",
+    "ContextWindowBudget",
+    "ContextWindowFallbackWarning",
+    "ContextWindowSource",
+    "ReplyReserveSource",
+    "UnknownModelCapacityError",
     "CheckpointCompactionContextPolicy",
     "CompactionPrompt",
     "CompactionRequest",

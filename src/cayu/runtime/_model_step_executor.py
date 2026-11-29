@@ -76,7 +76,6 @@ from cayu.context.base import (
     ContextPressureEstimate,
     ContextPressureOverhead,
     ContextRecallTelemetry,
-    ContextRequest,
     ContextUsageState,
     RuntimeManagedContextPolicy,
     _attach_context_build_termination_diagnostics,
@@ -206,6 +205,7 @@ from cayu.runtime._child_session_notifications import (
 )
 from cayu.runtime._compaction import automatic as _automatic_compaction
 from cayu.runtime._compaction.automatic import AutomaticCompaction, AutomaticCompactionRun
+from cayu.runtime._context_request import runtime_context_request
 from cayu.runtime._environment_exposure import (
     refresh_and_require_environment_exposed,
     require_environment_exposed,
@@ -3473,6 +3473,7 @@ class ModelStepRun:
                 run_compaction=compaction.run,
                 publish_recall_telemetry=compaction.publish_recall,
                 recall_anchor_index_map=self._context_position_map(),
+                provider=self._request_provider,
             )
         except ContextBuildError as exc:
             (
@@ -4864,6 +4865,7 @@ class ModelStepRun:
                 publish_recall_telemetry=compaction.publish_recall,
                 recall_anchor_index_map=self._context_position_map(),
                 force_bounded_compaction=True,
+                provider=self._request_provider,
             )
         except ContextBuildError as exc:
             (
@@ -6038,6 +6040,7 @@ async def _build_context(
     run_compaction: _AutomaticCompactionRunner | None = None,
     publish_recall_telemetry: Callable[[ContextRecallTelemetry], Awaitable[None]] | None = None,
     force_bounded_compaction: bool = False,
+    provider: ModelProvider,
     recall_anchor_index_map: Mapping[int, int] | None = None,
 ) -> tuple[
     list[Message],
@@ -6068,7 +6071,9 @@ async def _build_context(
         document_min_tokens=pressure_overhead.document_min_tokens,
         document_bytes_per_token=pressure_overhead.document_bytes_per_token,
     )
-    request = ContextRequest(
+    request = runtime_context_request(
+        provider=provider,
+        request_options=pressure_overhead.request_options,
         session=session.model_copy(deep=True),
         agent=agent_spec.model_copy(deep=True),
         messages=[message.model_copy(deep=True) for message in messages],

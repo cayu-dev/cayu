@@ -276,7 +276,8 @@ Recurring work fits one of two shapes. A scheduled task that starts a new sessio
 per run keeps each run small, but a run knows only what earlier runs wrote to
 knowledge. One session that sleeps between runs remembers everything, but its
 transcript grows for its whole life. For the second, give the agent
-`CheckpointCompactionContextPolicy` and, when a completed session has grown
+`AdaptiveCompactionContextPolicy` (or `CheckpointCompactionContextPolicy` with
+your own thresholds) and, when a completed session has grown
 long, call `await app.roll_over_session(session_id)` (or `cayu session rollover
 SESSION_ID`): it starts a successor fork with only the system prompt, seeded with
 the session's compaction summary and the messages after it, and you continue the

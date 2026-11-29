@@ -306,6 +306,7 @@ def _snapshot_context_behavior_execution_profile_identities(
 ) -> Mapping[int, ExecutionProfileBehaviorIdentity | None]:
     """Copy declarations reachable through Cayu-owned context wrappers."""
 
+    from cayu.context.adaptive import AdaptiveCompactionContextPolicy
     from cayu.context.base import (
         CheckpointCompactionContextPolicy,
         ModelCompactor,
@@ -333,7 +334,10 @@ def _snapshot_context_behavior_execution_profile_identities(
             visit(policy.base_policy, field_name=f"{field_name}.base_policy")
             visit(policy.triggered_policy, field_name=f"{field_name}.triggered_policy")
             return
-        if type(policy) is not CheckpointCompactionContextPolicy:
+        if (
+            type(policy) is not CheckpointCompactionContextPolicy
+            and type(policy) is not AdaptiveCompactionContextPolicy
+        ):
             return
 
         visit_compactor(

@@ -62,7 +62,6 @@ from cayu.context.base import (
     ContextBuildError,
     ContextBuildResult,
     ContextCompactionTelemetry,
-    ContextRequest,
     _attach_context_build_termination_diagnostics,
     _automatic_compaction_dispatch_runner_scope,
     _compaction_completion_publisher_scope,
@@ -123,6 +122,7 @@ from cayu.runtime import (
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _session_request_boundary as session_request_boundary
 from cayu.runtime._compaction.identity import _CompactionExecutionIdentityLedger
+from cayu.runtime._context_request import agent_request_options, runtime_context_request
 from cayu.runtime._durable_tool_round import _environment_name
 from cayu.runtime._event_writer import (
     RuntimeEventWriter,
@@ -1153,6 +1153,7 @@ class SessionCompaction:
 
         registered_agent = self._get_registered_agent(loaded_session.agent_name)
         context_policy = registered_agent.context_policy
+        from cayu.context.adaptive import AdaptiveCompactionContextPolicy
         from cayu.context.plan import PlanContextPolicy
         from cayu.memory.context import AutomaticRecallContextPolicy
 
@@ -1161,10 +1162,12 @@ class SessionCompaction:
             or type(context_policy) is PlanContextPolicy
         ):
             context_policy = context_policy.base_policy
-        if not isinstance(context_policy, CheckpointCompactionContextPolicy):
+        if not isinstance(
+            context_policy, CheckpointCompactionContextPolicy | AdaptiveCompactionContextPolicy
+        ):
             raise ValueError(
                 "Explicit session compaction requires a configured "
-                "CheckpointCompactionContextPolicy."
+                "CheckpointCompactionContextPolicy or AdaptiveCompactionContextPolicy."
             )
         compactor_name = _require_application_compaction_event_text(
             type(context_policy.compactor).__name__,
@@ -2791,7 +2794,13 @@ class SessionCompaction:
                         _defer_billing_identity_cancellation_scope(),
                     ):
                         result = await context_policy.build_with_checkpoint(
-                            ContextRequest(
+                            runtime_context_request(
+                                provider=(
+                                    None
+                                    if registered_provider is None
+                                    else registered_provider.provider
+                                ),
+                                request_options=agent_request_options(registered_agent.spec),
                                 session=loaded_session,
                                 agent=_session_agent_spec(
                                     registered_agent=registered_agent,

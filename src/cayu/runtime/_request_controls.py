@@ -43,6 +43,16 @@ def model_request_controls_payload(
     return controls.payload()
 
 
+def output_token_cap(provider: ModelProvider, *, model: str, options: dict[str, Any]) -> int | None:
+    """The output-token cap ``provider`` reports it sends for ``model`` with ``options``."""
+
+    controls = model_request_controls_payload(
+        provider, ModelRequest(model=model, messages=[], options=options)
+    )
+    cap = None if controls is None else controls.get("max_output_tokens")
+    return cap if type(cap) is int and cap > 0 else None
+
+
 def request_controls_field(
     provider: ModelProvider,
     request: ModelRequest,

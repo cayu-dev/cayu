@@ -43,8 +43,8 @@ class SessionRolloverEntrances:
 
         The source must be ``completed`` and must not be waiting on anything: an
         approval, a person's answer, a tool round or a sleep. Its agent must use
-        ``CheckpointCompactionContextPolicy`` and its checkpoint must hold a
-        compaction summary (``compact_session`` makes one). The successor is an
+        ``CheckpointCompactionContextPolicy`` or ``AdaptiveCompactionContextPolicy``
+        and its checkpoint must hold a compaction summary (``compact_session`` makes one). The successor is an
         ordinary fork with the source's agent, execution profile, labels, task and
         budget lineage that keeps only the source's system prefix (and, under
         size-based compaction, its original user task). Its ``context_compaction``

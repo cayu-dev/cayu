@@ -1538,13 +1538,13 @@ def _cayu_context_policy_material(
     behavior_identities: Mapping[int, ExecutionProfileBehaviorIdentity | None],
     process_identity: str,
 ) -> _ContextComponentMaterials | None:
+    from cayu.context.adaptive import AdaptiveCompactionContextPolicy
     from cayu.context.base import (
         _DEFAULT_CHECKPOINT_COMPACTION_SUMMARY_PREFIX,
         CheckpointCompactionContextPolicy,
         DefaultContextPolicy,
         MessageWindowContextPolicy,
         RecentTurnsContextPolicy,
-        TranscriptDigestCompactor,
         UsageTriggeredContextPolicy,
     )
     from cayu.context.plan import PlanContextPolicy
@@ -1677,44 +1677,32 @@ def _cayu_context_policy_material(
                 base.compaction_application_versioned or triggered.compaction_application_versioned
             ),
         )
-    if type(policy) is CheckpointCompactionContextPolicy:
-        compactor = policy.compactor
-        private_summary_prefix = (
-            policy.summary_prefix != _DEFAULT_CHECKPOINT_COMPACTION_SUMMARY_PREFIX
-        )
-        compactor_identity = behavior_identities.get(id(compactor))
-        if type(compactor) is TranscriptDigestCompactor:
-            compaction = {
-                "kind": "transcript_digest",
-                "version": 2,
-                "max_summary_chars": compactor.max_summary_chars,
-            }
-            compaction_process_local = False
-        elif (
-            built_in_compactor := _cayu_compactor_material(
-                compactor,
+    if type(policy) is AdaptiveCompactionContextPolicy:
+        compaction, compaction_process_local, compaction_application_versioned = (
+            _checkpoint_compactor_material(
+                policy.compactor,
                 behavior_identities=behavior_identities,
                 process_identity=process_identity,
             )
-        ) is not None:
-            compaction = built_in_compactor
-            compaction_process_local = _material_contains_process_local_identity(compaction)
-        else:
-            if compactor_identity is None:
-                compaction, _ = _behavior_identity_material(
-                    identity=None,
-                    value=compactor,
-                    runtime_version=None,
-                    process_identity=process_identity,
-                    slot="context-compactor",
-                )
-                compaction_process_local = True
-            else:
-                compaction = {
-                    "kind": "application_versioned",
-                    **compactor_identity.model_dump(mode="json"),
-                }
-                compaction_process_local = False
+        )
+        return _ContextComponentMaterials(
+            selection=policy.configuration_material(),
+            recall={"kind": "none", "version": 1},
+            compaction=compaction,
+            compaction_process_local=compaction_process_local,
+            compaction_application_versioned=compaction_application_versioned,
+        )
+    if type(policy) is CheckpointCompactionContextPolicy:
+        private_summary_prefix = (
+            policy.summary_prefix != _DEFAULT_CHECKPOINT_COMPACTION_SUMMARY_PREFIX
+        )
+        compaction, compaction_process_local, compaction_application_versioned = (
+            _checkpoint_compactor_material(
+                policy.compactor,
+                behavior_identities=behavior_identities,
+                process_identity=process_identity,
+            )
+        )
         selection: dict[str, Any] = {
             "kind": "checkpoint_compaction",
             "version": 2,
@@ -1748,6 +1736,10 @@ def _cayu_context_policy_material(
             # The opt-in is an execution-semantic change; strict defaults retain
             # their historical selection identity.
             selection["enforce_recent_context_target"] = False
+            # Version 2 continues an unfinished prefix toward the best-effort
+            # target, so a session paused under version 1 resumes only by
+            # explicit profile adoption, not silently with more compactor calls.
+            selection["best_effort_target_version"] = 2
         if policy.compact_after_estimated_context_tokens is not None:
             selection["max_compaction_passes"] = policy.max_compaction_passes
         return _ContextComponentMaterials(
@@ -1756,12 +1748,58 @@ def _cayu_context_policy_material(
             compaction=compaction,
             selection_process_local=private_summary_prefix,
             compaction_process_local=compaction_process_local,
-            compaction_application_versioned=(
-                compactor_identity is not None
-                or _material_contains_application_identity(compaction)
-            ),
+            compaction_application_versioned=compaction_application_versioned,
         )
     return None
+
+
+def _checkpoint_compactor_material(
+    compactor: object,
+    *,
+    behavior_identities: Mapping[int, ExecutionProfileBehaviorIdentity | None],
+    process_identity: str,
+) -> tuple[dict[str, Any], bool, bool]:
+    """A checkpoint compactor's material, and whether it is process-local or app-versioned."""
+
+    from cayu.context.base import TranscriptDigestCompactor
+
+    compactor_identity = behavior_identities.get(id(compactor))
+    if type(compactor) is TranscriptDigestCompactor:
+        compaction: dict[str, Any] = {
+            "kind": "transcript_digest",
+            "version": 2,
+            "max_summary_chars": compactor.max_summary_chars,
+        }
+        compaction_process_local = False
+    elif (
+        built_in_compactor := _cayu_compactor_material(
+            compactor,
+            behavior_identities=behavior_identities,
+            process_identity=process_identity,
+        )
+    ) is not None:
+        compaction = built_in_compactor
+        compaction_process_local = _material_contains_process_local_identity(compaction)
+    elif compactor_identity is None:
+        compaction, _ = _behavior_identity_material(
+            identity=None,
+            value=compactor,
+            runtime_version=None,
+            process_identity=process_identity,
+            slot="context-compactor",
+        )
+        compaction_process_local = True
+    else:
+        compaction = {
+            "kind": "application_versioned",
+            **compactor_identity.model_dump(mode="json"),
+        }
+        compaction_process_local = False
+    return (
+        compaction,
+        compaction_process_local,
+        compactor_identity is not None or _material_contains_application_identity(compaction),
+    )
 
 
 def _material_contains_application_identity(value: object) -> bool:

@@ -995,7 +995,12 @@ without adding implicit compactor model retries.
 Applications may opt into `enforce_recent_context_target=False` when the retained
 target is an optimization rather than an admission requirement. This requires
 size-based compaction. The selector still aims for `max_recent_context_tokens`,
-but an actual projection above that target can proceed when its estimated input
+and a compactor that covers only part of the selected prefix in one call is
+called again, within `max_compaction_passes`, while the projection is above that
+target. Those extra calls are optional: if one fails, the build keeps the context the
+earlier passes produced, and its `context.compaction.failed` event says why the target
+was missed. The continuation enters the execution-profile identity, so a session
+started under the earlier one-pass behaviour resumes only by profile adoption. An actual projection above the target can proceed when its estimated input
 plus `reserved_output_tokens` remains strictly below
 `compact_after_estimated_context_tokens`. The window check, exact source coverage,
 unrepresented suffix, secret validation, and compactor accounting are unchanged.
@@ -1004,6 +1009,92 @@ accept the request. Completion telemetry records the actual estimates and
 `retained_target_met=false` when the desired target is missed; it does not claim
 that the target was achieved. The opt-in changes the context-selection fingerprint.
 The default `True` preserves existing strict behavior and identity.
+
+`AdaptiveCompactionContextPolicy` runs this size-based, best-effort compaction with
+numbers derived from the model each request uses, instead of fixed counts. Before
+every context build it looks up `request.agent`'s provider and model in its
+`ModelCatalog` (the bundled `default_model_catalog()` unless one is passed; an
+application adds a model by building a catalog with its own `ModelInfo`) and computes
+a `ContextWindowBudget`. The catalog key for a provider is
+`catalog_provider_names[registered name]` when given, else the provider's
+`billing_provider_name` (as pricing resolves it), else the registered name, so a
+renamed provider needs one mapping entry, not duplicate catalog entries.
+
+```text
+trigger = window - reply reserve - summary reserve - estimation margin
+```
+
+Compaction starts when the next request's estimated input reaches the trigger. The
+reply reserve is `ContextRequest.max_output_tokens`, the output cap the provider
+adapter reports it will send (`ModelProvider.request_controls`), bounded by the
+model's `max_output_tokens`; without a cap it is the model's limit. It follows the
+request's own cap, so raising that cap (in the agent's provider options or an adapter
+default) moves the trigger down by the same amount. Every runtime entrance, including
+`compact_session`, builds its `ContextRequest` through one path that sets this cap. The summary
+reserve is the most the compactor can write: the output cap a `ModelCompactor`'s own
+request carries, or its model's limit, and `max_summary_chars` for
+`TranscriptDigestCompactor`, since the local estimate counts at most one token per
+character. Other compactors must pass `reserved_summary_tokens`, and a value below a
+built-in compactor's own bound is rejected. `estimation_margin_tokens` lowers the
+trigger further, as a way to compact earlier.
+
+The local estimate counts text at 2.5 to 5 characters per token and tool schemas at
+4, so it can count fewer tokens than a provider. It never counts more than one token
+per byte, and neither does a provider: every token covers at least one byte, and the
+JSON framing of a message adds more bytes than a provider adds tokens for roles and
+separators. So the request's UTF-8 JSON size bounds the provider's count; when the
+last provider count was for the same provider and model and covered an exact prefix
+of the request, that count replaces the prefix's bytes. Attachments use the adapter's
+conservative per-attachment estimate. Before each decision the policy reads the
+request (`check_pressure(request, checkpoint=...)`, a `ContextPressureCheck`):
+
+- if the upper bound is below the trigger, the request fits and no count is asked for;
+- otherwise it asks the provider for the exact count (`ContextRequest.count_input_tokens`,
+  the same hook `UsageTriggeredContextPolicy` verifies with) and decides on it;
+- a provider without a count endpoint is decided on the upper bound, and a count that
+  fails is too, with a warning, so the decision errs toward compacting.
+
+The checkpoint policy then decides in local-estimate units, its trigger rescaled by
+this request's measured-to-estimated ratio. When it compacts, the kept-context target
+and the summary reserve are rescaled together by the reading the compacted request
+will be judged by: the count when the provider counts, otherwise the byte bound,
+because a compaction changes the prefix a previous count covered. So the kept context
+is about half the trigger by that reading and always holds more than the summary. The
+compacted request is then read against the model's full window less the reply
+reserve; one that cannot be shown to fit fails the build with `ContextBuildError`
+before any provider call, and the finished compaction is kept, also when the run is
+cancelled during that read.
+
+The anchor comes back after one request. A compacted request's response reports its
+real input tokens, so the next request's bound is that count plus the bytes of what
+was added since. In practice, with a count endpoint compaction starts at the trigger.
+Without one, it starts once the last response's reported input plus the bytes of the
+new messages reaches the trigger: the estimate counts ASCII prose at five characters,
+one byte each, per token, so its bytes are five times its estimated tokens, and that is
+about four times the last turn's new tokens below
+the trigger (with 5,000 new tokens a turn, about 20,000 below it). The byte bound
+alone applies only to a session's first request and to the request right after a
+compaction, and with no count endpoint that compacted request keeps about half the
+trigger in bytes, so less is kept verbatim than with a count.
+
+A compaction aims to keep at most half the trigger verbatim
+(`retained_context_tokens` can only lower that), so it frees at least as much as it
+keeps and the next one needs that much new context. A compactor that covers part of
+its source per call, such as `ModelCompactor` with `max_input_chars`, frees up to
+`max_compaction_passes` calls' worth in one build, so on a large window the next
+compaction can come sooner. A summary larger than expected uses the room under the
+trigger instead of failing the request. To compact
+earlier, set `max_context_tokens` or `max_context_ratio`: each can only lower the
+window the trigger is computed from. A model missing from the catalog raises
+`UnknownModelCapacityError` before any provider call, unless `fallback_context_window`
+(and, without any output limit, `fallback_max_output_tokens`) is set; a request
+budgeted with a fallback emits `ContextWindowFallbackWarning`. Because the budget is
+resolved per request, a session that switches to a smaller model compacts before its
+first request to it. `resolve_budget(request)` and `checkpoint_policy(budget)` show
+the numbers and the checkpoint policy one request uses. The policy's execution-profile
+identity is its configuration and a digest of its catalog, so with a compactor whose
+identity is portable (such as `ModelCompactor` with its default prompt on a built-in
+provider) a paused session resumes in a new process.
 
 Compaction checkpoints store the summary and `compacted_transcript_cursor`, the provider-neutral transcript position covered by that summary. A compactor may advance this cursor only across a contiguous source prefix represented in the returned summary; omitted history remains eligible for a later compaction and is included verbatim between the synthetic summary and recent turns in every model-facing projection. Coverage boundaries may not split an assistant tool call from its matching tool result. A custom provider-backed prompt must cover at least one source message. When recompacting an existing checkpoint, every positive-coverage `CompactionResult` must set `represented_existing_summary_sha256` to the lowercase SHA-256 digest of the exact UTF-8 `CompactionRequest.existing_summary` it represents. A zero-coverage result instead must return that existing summary byte-for-byte unchanged. These checks prevent a valid old cursor from outliving the summary that represents its source range. A result may report zero coverage only as validated `progress_exhausted` state for the current compactor configuration; an ordinary zero-coverage success is rejected so it cannot trigger recurring paid work without cursor progress. Version-1 compaction checkpoints predate explicit source coverage and are invalidated on read; the next eligible compaction rebuilds them from the authoritative transcript as version 2. The model-facing summary is injected as synthetic user context, not as a system instruction, and is not appended to the durable transcript. The authoritative transcript remains immutable and complete, while the checkpoint controls only the model-facing projection. Compaction lifecycle events report requested and represented source ranges, coverage mode, source chunk count/mode, bounded-input state, and failure state through allowlisted scalar fields; they do not include summary, transcript, attachment, provider-state, or instruction content.
 

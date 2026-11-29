@@ -232,6 +232,15 @@ request and cache-prefix equality comparable within one key version. Official
 provider token counting remains separately opt-in. Overflow recovery must be
 bounded and provider-neutral.
 
+For a long session, `AdaptiveCompactionContextPolicy(compactor=...)` compacts
+when the next request's estimated input reaches the active model's window minus
+the reply's output cap and the compactor's summary bound, read from the model
+catalog on every request. Near the trigger it decides on the provider's exact
+input-token count, or on a byte upper bound when the provider has none.
+`max_context_tokens=` or `max_context_ratio=` makes it compact earlier;
+`resolve_budget(request)` shows the numbers. Unknown models need a catalog entry,
+`catalog_provider_names=` for a renamed provider, or `fallback_context_window=`.
+
 ## knowledge
 
 Knowledge stores hold reviewed/retrievable entries, separate from transcript

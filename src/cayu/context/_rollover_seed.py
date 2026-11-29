@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from cayu.context.adaptive import AdaptiveCompactionContextPolicy
 from cayu.context.base import (
     _COMPACTION_CHECKPOINT_KEY,
     _COMPACTION_CHECKPOINT_VERSION,
@@ -53,18 +54,19 @@ def successor_context_seed(
 ) -> SuccessorContextSeed:
     """Build a successor's seed from a source's transcript and compaction checkpoint.
 
-    The source must use ``CheckpointCompactionContextPolicy`` and hold a compaction
-    summary. Messages after that summary are rendered after it the way
+    The source must use ``CheckpointCompactionContextPolicy`` or
+    ``AdaptiveCompactionContextPolicy`` and hold a compaction summary. Messages
+    after that summary are rendered after it the way
     ``TranscriptDigestCompactor`` renders them, so nothing the model last saw is
     dropped. Raises ``ValueError`` when there is no summary to carry, when the
     session holds peer content (which the policy keeps typed, not summarized), or
     when the result would be longer than ``max_summary_chars``.
     """
 
-    if not isinstance(policy, CheckpointCompactionContextPolicy):
+    if not isinstance(policy, CheckpointCompactionContextPolicy | AdaptiveCompactionContextPolicy):
         raise ValueError(
-            "Rolling a session over needs an agent with CheckpointCompactionContextPolicy, "
-            "whose summary seeds the successor."
+            "Rolling a session over needs an agent with CheckpointCompactionContextPolicy "
+            "or AdaptiveCompactionContextPolicy, whose summary seeds the successor."
         )
     if type(max_summary_chars) is not int or max_summary_chars < 1:
         raise ValueError("max_summary_chars must be a positive integer.")
@@ -90,7 +92,10 @@ def successor_context_seed(
         )
     system_prefix, _ = _split_system_prefix(messages, True)
     kept = system_prefix
-    if policy.compact_after_estimated_context_tokens is not None:
+    if (
+        isinstance(policy, AdaptiveCompactionContextPolicy)
+        or policy.compact_after_estimated_context_tokens is not None
+    ):
         # Size-based selection keeps the original user task verbatim, so the
         # successor keeps it too and its summary starts after it.
         kept = _preserve_original_user_task(messages, system_prefix)

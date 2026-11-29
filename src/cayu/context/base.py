@@ -829,6 +829,16 @@ class ContextRequest(BaseModel):
     returns the messages that earlier request sent, so checks against the
     recorded provider input still match when a wrapper added context then.
     """
+    max_output_tokens: StrictInt | None = Field(default=None, ge=1, exclude=True)
+    """Output-token cap the provider adapter will send with this request.
+
+    The runtime sets it from ``ModelProvider.request_controls``, so it is the
+    cap after the adapter's own defaults. ``None`` means the adapter reports no
+    cap, and the model's own output limit applies.
+    """
+    billing_provider_name: str | None = Field(default=None, exclude=True)
+    """The provider's ``billing_provider_name``, its canonical key when that differs
+    from the registered name; model-catalog lookups use it the way pricing does."""
     force_compaction: StrictBool = False
     force_bounded_compaction: StrictBool = False
     compaction_instructions: str | None = Field(
@@ -2274,26 +2284,56 @@ class UsageTriggeredContextPolicy(RuntimeManagedContextPolicy):
         )
         if not near_threshold and not large_delta:
             return estimate
-        try:
-            input_tokens = await request.count_input_tokens(messages)
-        except _ContextCountAuthorityError as authority_error:
-            # Only the runtime-owned wrapper authenticates this as an
-            # authority failure. An identical exception raised by provider
-            # code remains an optional counter failure below.
-            raise authority_error.cause from None
-        except Exception:
-            return estimate
-        if input_tokens is None:
-            return estimate
-        input_tokens = _validate_nonnegative_int(input_tokens, "provider input token count")
-        window_tokens = input_tokens + self.reserved_output_tokens
-        return estimate.model_copy(
+        counted, _ = await _provider_counted_estimate(
+            request=request,
+            messages=messages,
+            estimate=estimate,
+            reserved_output_tokens=self.reserved_output_tokens,
+        )
+        return counted
+
+
+class _ProviderCountOutcome(StrEnum):
+    """What asking the provider for an exact input-token count returned."""
+
+    COUNTED = "counted"
+    UNAVAILABLE = "unavailable"
+    FAILED = "failed"
+
+
+async def _provider_counted_estimate(
+    *,
+    request: ContextRequest,
+    messages: list[Message],
+    estimate: ContextPressureEstimate,
+    reserved_output_tokens: int,
+) -> tuple[ContextPressureEstimate, _ProviderCountOutcome]:
+    """Add the provider's exact count of ``messages`` to ``estimate``, when it gives one."""
+
+    if request.count_input_tokens is None:
+        return estimate, _ProviderCountOutcome.UNAVAILABLE
+    try:
+        input_tokens = await request.count_input_tokens(messages)
+    except _ContextCountAuthorityError as authority_error:
+        # Only the runtime-owned wrapper authenticates this as an
+        # authority failure. An identical exception raised by provider
+        # code remains an optional counter failure below.
+        raise authority_error.cause from None
+    except Exception:
+        return estimate, _ProviderCountOutcome.FAILED
+    if input_tokens is None:
+        return estimate, _ProviderCountOutcome.UNAVAILABLE
+    input_tokens = _validate_nonnegative_int(input_tokens, "provider input token count")
+    return (
+        estimate.model_copy(
             update={
                 "confidence": "high",
                 "provider_count_input_tokens": input_tokens,
-                "provider_count_context_window_tokens": window_tokens,
+                "provider_count_context_window_tokens": input_tokens + reserved_output_tokens,
             }
-        )
+        ),
+        _ProviderCountOutcome.COUNTED,
+    )
 
 
 def _estimate_model_facing_context_pressure(
@@ -5884,9 +5924,11 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
     prefixes in size-based mode. It does not retry failed provider calls or
     expand the selected source range; explicit compaction remains one pass.
     ``enforce_recent_context_target=False`` makes the retained-size target
-    best-effort. The estimated window trigger (including output reservation)
-    remains a strict bound after size-triggered compaction; no evidence is
-    dropped to meet the target. The default retains strict target enforcement.
+    best-effort: an unfinished prefix still continues toward it within
+    ``max_compaction_passes``, but missing it is not an error. The estimated
+    window trigger (including output reservation) remains a strict bound after
+    size-triggered compaction; no evidence is dropped to meet the target. The
+    default retains strict target enforcement.
     A first compaction that represents no source records typed ``no_progress``
     checkpoint state with its exhaustion marker instead of a summary, so the
     model receives exactly the uncompacted context and the same configuration is
@@ -5992,6 +6034,9 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
         checkpoint_event_payload = None
         continuation_cursor = None
         target_satisfied = True
+        # Set while the next pass only improves a best-effort target: the
+        # previous pass's context already fit under the window trigger.
+        best_effort_messages: list[Message] | None = None
         for pass_index in range(max_passes):
             try:
                 if pass_index:
@@ -6005,6 +6050,16 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
                     continuation_target_satisfied=target_satisfied,
                 )
             except ContextBuildError as error:
+                if best_effort_messages is not None:
+                    # An optional pass failed. Keep what the earlier passes
+                    # produced; the failure telemetry records why the retained
+                    # target was missed.
+                    return ContextBuildResult(
+                        messages=best_effort_messages,
+                        checkpoint=checkpoint_update,
+                        checkpoint_event_payload=checkpoint_event_payload,
+                        compaction_telemetry=[*telemetry, *error.compaction_telemetry],
+                    )
                 if not telemetry and checkpoint_update is None:
                     raise
                 # Enrich the existing carrier, retaining the exact authoritative
@@ -6031,7 +6086,7 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
                 )
                 raise
             result = built.result
-            if pass_index == 0 and not built.size_failure:
+            if pass_index == 0 and not built.size_failure and built.continuation_cursor is None:
                 # The overwhelmingly common no-compaction/single-pass path
                 # already owns detached output; do not copy the context again.
                 return result
@@ -6048,7 +6103,11 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
                         - start,
                     }
                 checkpoint_event_payload = payload
-            if not built.size_failure:
+            if not built.size_failure and (
+                built.continuation_cursor is None or pass_index + 1 == max_passes
+            ):
+                # A best-effort target that is still missed after the last pass
+                # is not an error: the window trigger still holds.
                 return ContextBuildResult(
                     messages=result.messages,
                     checkpoint=checkpoint_update,
@@ -6083,7 +6142,30 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
                 )
             continuation_cursor = built.continuation_cursor
             target_satisfied = built.target_satisfied
+            best_effort_messages = None if built.size_failure else result.messages
         raise AssertionError("Compaction pass limit must be positive.")
+
+    async def projected_messages(
+        self,
+        request: ContextRequest,
+        *,
+        checkpoint: dict[str, Any] | None,
+    ) -> list[Message]:
+        """The model-facing context ``checkpoint`` gives this request, without compacting.
+
+        Size-based compaction only. Nothing is compacted or written.
+        """
+
+        if self.compact_after_estimated_context_tokens is None:
+            raise ValueError("projected_messages requires size-based compaction.")
+        built = await self._build_compaction_pass(
+            request,
+            checkpoint=checkpoint,
+            continuation_cursor=None,
+            continuation_target_satisfied=True,
+            project_only=True,
+        )
+        return built.result.messages
 
     async def _build_compaction_pass(
         self,
@@ -6092,6 +6174,7 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
         checkpoint: dict[str, Any] | None,
         continuation_cursor: int | None,
         continuation_target_satisfied: bool,
+        project_only: bool = False,
     ) -> _CheckpointCompactionPass:
         checkpoint = {} if checkpoint is None else copy_durable_record(checkpoint, "checkpoint")
         previous = _compaction_checkpoint(checkpoint)
@@ -6154,6 +6237,10 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
                 previous_cursor = first_compactable_cursor
                 previous_summary = None
                 previous_progress = {}
+        elif project_only:
+            compactable_messages = []
+            recent_messages = request.messages[previous_cursor:]
+            compactable_cursor = previous_cursor
         else:
             assert self.max_recent_context_tokens is not None
             (
@@ -6179,13 +6266,17 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
 
         newly_compactable = request.messages[previous_cursor:compactable_cursor]
         should_compact = (
-            request.force_compaction
-            or size_selection_triggered
-            or (
-                self.compact_after_estimated_context_tokens is None
-                and len(compactable_messages) >= self.compact_after_messages
+            not project_only
+            and (
+                request.force_compaction
+                or size_selection_triggered
+                or (
+                    self.compact_after_estimated_context_tokens is None
+                    and len(compactable_messages) >= self.compact_after_messages
+                )
             )
-        ) and bool(newly_compactable)
+            and bool(newly_compactable)
+        )
         current_progress_key = self.compactor._progress_key_for_context_request(
             request,
             previous_summary=previous_summary,
@@ -6576,7 +6667,19 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
                             ),
                             estimated_window_within_trigger=not projection_still_triggered,
                         )
-            if projection_exceeds_target or projection_still_triggered:
+            if (
+                not projection_still_triggered
+                and not self.enforce_recent_context_target
+                and effective_pressure.estimated_context_input_tokens
+                > self.max_recent_context_tokens
+                and previous_cursor < represented_cursor < compactable_cursor
+            ):
+                # A best-effort target still continues an unfinished prefix, so
+                # a compactor that covers part of its source per call frees the
+                # selected range over several passes instead of compacting
+                # again on the next request.
+                next_cursor = compactable_cursor
+            elif projection_exceeds_target or projection_still_triggered:
                 size_failure = (
                     f"estimated_input_tokens={effective_pressure.estimated_context_input_tokens}, "
                     f"retained_target={self.max_recent_context_tokens}, "
