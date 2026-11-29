@@ -302,6 +302,31 @@ def test_size_based_seed_keeps_the_original_task_and_renders_later_messages() ->
     assert "user: again\nassistant: second answer" in record["summary"]
 
 
+def test_adaptive_seed_keeps_the_original_task_without_a_fixed_trigger() -> None:
+    from cayu.context import AdaptiveCompactionContextPolicy, TranscriptDigestCompactor
+
+    policy = AdaptiveCompactionContextPolicy(compactor=TranscriptDigestCompactor())
+    messages = [
+        Message.text("system", "prompt"),
+        Message.text("user", "the task"),
+        Message.text("assistant", "first answer"),
+        Message.text("user", "again"),
+    ]
+    checkpoint = {
+        "context_compaction": {
+            "version": 2,
+            "summary": "the first answer",
+            "compacted_transcript_cursor": 3,
+            "metadata": {},
+        }
+    }
+
+    seed = successor_context_seed(policy, messages, checkpoint)
+
+    assert seed.transcript_cursor == 2
+    assert "user: again" in seed.checkpoint["context_compaction"]["summary"]
+
+
 def test_seed_refuses_a_session_holding_peer_content() -> None:
     policy = CheckpointCompactionContextPolicy()
     peer = PeerContentPart(

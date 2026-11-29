@@ -164,10 +164,10 @@ def _completed(result) -> int:
 @pytest.mark.parametrize(
     ("provider", "model", "cap", "compactor", "trigger"),
     [
-        # Anthropic's adapter sends 4,096 output tokens unless told otherwise, for
-        # the reply and for the compactor's own request alike.
-        ("anthropic", "claude-haiku-4-5", 4_096, "anthropic", 200_000 - 4_096 - 4_096),
-        ("anthropic", "claude-sonnet-5", 4_096, "anthropic", 1_000_000 - 4_096 - 4_096),
+        # The reply's request names 4,096 output tokens; the compactor's own request
+        # names none, so Anthropic's adapter sends the model's own output limit.
+        ("anthropic", "claude-haiku-4-5", 4_096, "anthropic", 200_000 - 4_096 - 64_000),
+        ("anthropic", "claude-sonnet-5", 4_096, "anthropic", 1_000_000 - 4_096 - 128_000),
         # No caps: the model's 128,000-token limit, and the digest's 8,000 characters.
         ("openai", "gpt-6-sol", None, "digest", 1_050_000 - 128_000 - 8_000),
     ],
@@ -196,7 +196,8 @@ def test_trigger_is_the_window_less_what_the_next_request_needs(
 
 def test_the_cap_is_the_one_the_adapter_will_send():
     provider = AnthropicProvider(api_key="test-key")
-    assert output_token_cap(provider, model="claude-haiku-4-5", options={}) == 4_096
+    # With no cap named, the adapter sends the model's own output limit.
+    assert output_token_cap(provider, model="claude-haiku-4-5", options={}) == 64_000
     assert (
         output_token_cap(
             provider, model="claude-haiku-4-5", options={"anthropic": {"max_tokens": 2_000}}

@@ -110,8 +110,15 @@ def successor_context_seed(
     seed = summary
     if latest:
         seed = _SUMMARY_HEADER + summary + _JOINER + _LATEST_HEADER + _messages_digest(latest)
-    trigger = policy.compact_after_estimated_context_tokens
-    if trigger is not None:
+    # A checkpoint policy's fixed trigger bounds the successor's first request. The
+    # adaptive policy works its trigger out per request from the model, so its
+    # successor is bounded the same way as any other request it makes.
+    trigger = (
+        policy.compact_after_estimated_context_tokens
+        if isinstance(policy, CheckpointCompactionContextPolicy)
+        else None
+    )
+    if trigger is not None and isinstance(policy, CheckpointCompactionContextPolicy):
         # The successor's first request before any new input: what it keeps, then
         # the summary as the policy places it. Tools and new input only add to it.
         projected = [
