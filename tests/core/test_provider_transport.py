@@ -71,6 +71,7 @@ from cayu.providers._sse import (
 )
 from cayu.providers.base import ModelStreamDeadlineError
 from cayu.providers.deadlines import (
+    DEFAULT_MAX_CONCURRENT_PROVIDER_STREAMS,
     ProviderDeadlineKind,
     ProviderStreamDeadlineController,
     ProviderStreamDeadlineExceeded,
@@ -1028,9 +1029,10 @@ def test_new_async_client_keeps_idle_connections_for_the_requested_time(
     monkeypatch.setattr("cayu.providers._http.httpx.AsyncClient", make_client)
 
     assert new_async_client(keepalive_expiry_s=42) is not None
-    # Only the keep-alive changes; the pool sizes stay httpx's defaults.
+    # A model provider client keeps idle connections longer and has no connection
+    # cap of its own: stream admission bounds its concurrency before it is reached.
     assert captured["limits"] == httpx.Limits(
-        max_connections=100, max_keepalive_connections=20, keepalive_expiry=42.0
+        max_connections=None, max_keepalive_connections=20, keepalive_expiry=42.0
     )
 
 
@@ -1063,7 +1065,7 @@ async def test_shared_async_client_default_keeps_httpx_keepalive() -> None:
         HttpxVertexTransport,
     ],
 )
-async def test_model_provider_transports_keep_connections_across_tool_rounds(
+async def test_model_provider_transports_pool_for_tool_rounds_and_admitted_streams(
     transport_type: Callable[[], Any],
 ) -> None:
     # A model call usually follows a tool round longer than httpx's 5 s idle
@@ -1073,6 +1075,9 @@ async def test_model_provider_transports_keep_connections_across_tool_rounds(
         client = transport._client.get()
         assert _pool_keepalive_expiry(client) == MODEL_PROVIDER_KEEPALIVE_EXPIRY_S
         assert MODEL_PROVIDER_KEEPALIVE_EXPIRY_S >= 30
+        # The pool never queues a stream that provider stream admission let through.
+        max_connections = client._transport._pool._max_connections  # type: ignore[attr-defined]
+        assert max_connections >= DEFAULT_MAX_CONCURRENT_PROVIDER_STREAMS
     finally:
         await transport.aclose()
 
@@ -1265,6 +1270,9 @@ async def test_openai_transport_classifies_only_transient_request_errors_as_retr
 
     assert captured.value.error_type == error_type.__name__
     assert captured.value.retryable is retryable
+    if error_type is httpx.PoolTimeout:
+        assert "pool timeout" in str(captured.value)
+        assert "never sent" in str(captured.value)
 
 
 @pytest.mark.anyio

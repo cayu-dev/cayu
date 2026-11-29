@@ -13072,7 +13072,10 @@ Provider stream configuration also declares `max_concurrent_streams`, defaulting
 to 1,000 so the normal N9 evaluation capacity does not encounter a lower hidden
 ceiling. A dispatch over the limit fails before provider entry with
 `ProviderStreamCapacityExhausted`, whose message names the limit; it does not
-wait for a slot. The session's `session.failed` event then carries
+wait for a slot. The built-in providers' HTTP clients add no lower connection cap
+of their own, so an admitted stream is not queued for a pooled connection. A
+transport whose client has a connection cap and runs out reports a `PoolTimeout`
+error that says the request was never sent. The session's `session.failed` event then carries
 `failure_code: "provider_stream_capacity_exhausted"`, and so does
 `RunOutcome.failure_code`. Runtime reserves both deadline-read and live cleanup ownership before
 provider entry against that process-wide limit. Operators choosing a larger

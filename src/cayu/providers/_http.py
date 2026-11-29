@@ -110,8 +110,13 @@ _POST_TERMINAL_DRAIN_SECONDS = 0.05
 # minute instead; servers that close sooner are detected before reuse, and a
 # connection lost mid-request fails as a retryable transport error.
 MODEL_PROVIDER_KEEPALIVE_EXPIRY_S = 60.0
-# httpx's defaults, restated because a custom keep-alive needs a full Limits.
-_HTTPX_MAX_CONNECTIONS = 100
+# A model provider client opens as many connections as it has requests in flight.
+# Concurrency is bounded before the request reaches the client, by the process-wide
+# provider stream admission (``ProviderStreamDeadlines.max_concurrent_streams``),
+# which fails fast with a message naming its limit. A smaller connection cap here
+# would queue admitted streams and fail them later on a pool timeout instead.
+MODEL_PROVIDER_MAX_CONNECTIONS: int | None = None
+# httpx's default, restated because a custom keep-alive needs a full Limits.
 _HTTPX_MAX_KEEPALIVE_CONNECTIONS = 20
 _ApiErrorFromResponse = Callable[[httpx.Response, str, float | None], Exception]
 _RaiseContextOverflowFromStatus = Callable[[int], None]
@@ -462,8 +467,10 @@ def new_async_client(*, keepalive_expiry_s: float | None = None) -> httpx.AsyncC
     virtual-egress broker. That bundle augments certifi rather than replacing
     it, and invalid configuration fails while the lazy client is created.
 
-    ``keepalive_expiry_s`` keeps idle pooled connections open that long
-    instead of httpx's 5 seconds; httpx's other pool limits stay as they are.
+    ``keepalive_expiry_s`` marks a model provider client: it keeps idle pooled
+    connections open that long instead of httpx's 5 seconds, and its pool has no
+    connection cap of its own (see ``MODEL_PROVIDER_MAX_CONNECTIONS``). Without it
+    the client keeps httpx's default limits.
     """
     context = provider_ssl_context()
     if keepalive_expiry_s is None:
@@ -471,7 +478,7 @@ def new_async_client(*, keepalive_expiry_s: float | None = None) -> httpx.AsyncC
     return httpx.AsyncClient(
         verify=context,
         limits=httpx.Limits(
-            max_connections=_HTTPX_MAX_CONNECTIONS,
+            max_connections=MODEL_PROVIDER_MAX_CONNECTIONS,
             max_keepalive_connections=_HTTPX_MAX_KEEPALIVE_CONNECTIONS,
             keepalive_expiry=positive_finite_seconds(keepalive_expiry_s, "keepalive_expiry_s"),
         ),
@@ -921,8 +928,15 @@ def _request_api_error(
     cause: httpx.RequestError,
     retryable: bool | None = None,
 ) -> Exception:
+    detail = str(cause)
+    if isinstance(cause, httpx.PoolTimeout):
+        # httpx's own message is often empty; nothing was sent to the provider.
+        detail = (
+            "every connection in the HTTP client's pool stayed in use by other "
+            "requests for the whole pool timeout, so this request was never sent"
+        )
     return api_error(
-        f"{request_label} request failed for {url}: {cause}",
+        f"{request_label} request failed for {url}: {detail}",
         error_type=_trusted_httpx_request_error_type(cause),
         retryable=(_is_retryable_transport_error(cause) if retryable is None else retryable),
     )
