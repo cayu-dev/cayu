@@ -1529,6 +1529,11 @@ _CODING_AGENT_REGISTRATION_PY = '''"""Explicit coding-agent registration boundar
 from collections.abc import Sequence
 
 from cayu import AgentSpec, CayuApp, Tool
+from cayu.context import (
+    CheckpointCompactionContextPolicy,
+    ContextPolicy,
+    ModelCompactor,
+)
 from cayu.tools import AllRegisteredToolsExposurePolicy, ToolPolicy
 from cayu.environments import ExecutionRequirements
 from cayu.providers import ModelProvider
@@ -1549,6 +1554,26 @@ def _agent_for_provider_override(
     if provider is None:
         return agent
     return agent.model_copy(update={"provider_name": provider.name})
+
+
+def build_context_overflow_policy(app: CayuApp, agent: AgentSpec) -> ContextPolicy:
+    """How a step's request is rebuilt when the model says it is too long.
+
+    Without this policy a context-window overflow fails the session. With it,
+    Cayu rebuilds that request once: the agent's own model summarizes the older
+    messages, and the newest messages that fit in about 48,000 tokens follow the
+    summary. The summary is kept in the session checkpoint; the transcript itself
+    is not changed. The summary is one extra model call, made only on overflow.
+    For a model with a smaller context window, lower both token figures.
+    """
+
+    return CheckpointCompactionContextPolicy(
+        compactor=ModelCompactor(
+            provider=app.get_provider(agent.provider_name), model=agent.model
+        ),
+        compact_after_estimated_context_tokens=96_000,
+        max_recent_context_tokens=48_000,
+    )
 
 
 def register_coding_agents(
@@ -1572,6 +1597,7 @@ def register_coding_agents(
         app.register_agent(
             primary_agent,
             tools=starter_tools,
+            context_overflow_policy=build_context_overflow_policy(app, primary_agent),
             tool_exposure_policy=AllRegisteredToolsExposurePolicy(),
             tool_policy=tool_policy,
         )
@@ -1579,6 +1605,7 @@ def register_coding_agents(
         app.register_agent(
             primary_agent,
             tools=starter_tools,
+            context_overflow_policy=build_context_overflow_policy(app, primary_agent),
             tool_exposure_policy=AllRegisteredToolsExposurePolicy(),
             tool_policy=tool_policy,
             execution_requirements=execution_requirements,

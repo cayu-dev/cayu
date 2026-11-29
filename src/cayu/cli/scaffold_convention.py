@@ -790,7 +790,11 @@ _AGENT_REGISTRATION_PY = '''"""Explicit agent, tool, policy, and runtime registr
 
 from cayu import AgentSpec, CayuApp
 from cayu.providers import ModelProvider
-from cayu.context import ContextPolicy
+from cayu.context import (
+    CheckpointCompactionContextPolicy,
+    ContextPolicy,
+    ModelCompactor,
+)
 from cayu.connections import ModelSlot
 import warnings
 
@@ -831,6 +835,26 @@ def _primary_model_slot(app: CayuApp, model: str) -> str | None:
     return "primary"
 
 
+def build_context_overflow_policy(app: CayuApp, agent: AgentSpec) -> ContextPolicy:
+    """How a step's request is rebuilt when the model says it is too long.
+
+    Without this policy a context-window overflow fails the session. With it,
+    Cayu rebuilds that request once: the agent's own model summarizes the older
+    messages, and the newest messages that fit in about 48,000 tokens follow the
+    summary. The summary is kept in the session checkpoint; the transcript itself
+    is not changed. The summary is one extra model call, made only on overflow.
+    For a model with a smaller context window, lower both token figures.
+    """
+
+    return CheckpointCompactionContextPolicy(
+        compactor=ModelCompactor(
+            provider=app.get_provider(agent.provider_name), model=agent.model
+        ),
+        compact_after_estimated_context_tokens=96_000,
+        max_recent_context_tokens=48_000,
+    )
+
+
 def register_agents(
     app: CayuApp,
     *,
@@ -851,6 +875,9 @@ def register_agents(
         model_slot=_primary_model_slot(app, resolve_configured_agent(AGENT).model),
         tools=starter_tools,
         context_policy=context_policy,
+        context_overflow_policy=build_context_overflow_policy(
+            app, _agent_for_provider_override(AGENT, provider_override)
+        ),
         tool_exposure_policy=build_tool_exposure_policy(
             tuple(tool.spec.name for tool in starter_tools)
         ),

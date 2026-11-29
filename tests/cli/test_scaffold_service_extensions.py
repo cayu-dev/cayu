@@ -92,8 +92,8 @@ def _wire_extension(project, capability):
         _edit(
             project,
             "agents/registration.py",
-            "from cayu.context import ContextPolicy",
-            "from cayu.context import ContextPolicy\n"
+            "from cayu.connections import ModelSlot",
+            "from cayu.connections import ModelSlot\n"
             "from cayu.tools import SubagentTool, SubagentResultTool\n"
             "from cayu.runtime import ExecutionProfileBehaviorIdentity",
         )
