@@ -186,13 +186,20 @@ async def test_tools_reasoning_and_native_schema_use_normal_chat_protocol():
         await provider.aclose()
 
 
-@pytest.mark.anyio
-async def test_gateway_failure_does_not_retry_a_new_billable_request(tmp_path):
+def ok_stream():
+    return response(
+        wire(chunk({"content": "Hello"}), chunk(finish="stop")), content_type="text/event-stream"
+    )
+
+
+async def run_failing_then_ok(tmp_path, first):
     calls = []
 
     def handle(request):
         calls.append(request)
-        return response(b'{"error":{"code":"gateway_unavailable"}}', status=503)
+        if len(calls) == 1:
+            return first(request)
+        return ok_stream()
 
     provider = provider_for(handle)
     store = SQLiteSessionStore(tmp_path / "failure.sqlite3")
@@ -210,12 +217,131 @@ async def test_gateway_failure_does_not_retry_a_new_billable_request(tmp_path):
                 )
             )
         ]
-        assert len(calls) == 1
-        assert not any(e.type is EventType.MODEL_RETRY for e in events)
-        assert events[-1].type is EventType.SESSION_FAILED
     finally:
         await store.close()
         await provider.aclose()
+    return calls, events
+
+
+def connection_reset(request):
+    raise httpx.ReadError("connection reset", request=request)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "first",
+    [
+        lambda r: response(b'{"error":{"code":"gateway_unavailable"}}', status=503),
+        lambda r: response(b'{"error":{"code":"rate_limited"}}', status=429),
+        lambda r: response(b"bad gateway", status=502, content_type="text/plain"),
+        connection_reset,
+    ],
+    ids=["gateway_unavailable", "rate_limited", "proxy_502", "connection_reset"],
+)
+async def test_gateway_retries_a_safe_failure_as_a_replay_of_the_same_key(tmp_path, first):
+    calls, events = await run_failing_then_ok(tmp_path, first)
+    assert events[-1].type is EventType.SESSION_COMPLETED
+    assert len(calls) == 2
+    keys = [call.headers["idempotency-key"] for call in calls]
+    assert keys[0] == keys[1] and keys[0].startswith("cayu-") and len(keys[0]) <= 128
+    assert calls[0].content == calls[1].content
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "code,status",
+    [
+        ("upstream_unavailable", 502),
+        ("outcome_unknown", 409),
+        ("response_unavailable", 409),
+        ("idempotency_conflict", 409),
+    ],
+)
+async def test_gateway_final_failure_does_not_retry_a_new_billable_request(tmp_path, code, status):
+    body = json.dumps({"error": {"code": code, "retryable": False}}).encode()
+    calls, events = await run_failing_then_ok(tmp_path, lambda r: response(body, status=status))
+    assert len(calls) == 1
+    assert not any(e.type is EventType.MODEL_RETRY for e in events)
+    assert events[-1].type is EventType.SESSION_FAILED
+    if code == "response_unavailable":
+        error = next(e for e in events if e.type is EventType.MODEL_ERROR)
+        assert "Idempotency-Key" in error.payload["error"]
+        assert "get_generation" in error.payload["error"]
+
+
+async def stream_once(handler, **request):
+    provider = provider_for(handler)
+    try:
+        return [
+            e
+            async for e in provider.stream(
+                ModelRequest(
+                    model="example/model", messages=[Message.text("user", "Go")], **request
+                )
+            )
+        ]
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.anyio
+async def test_unkeyed_request_retries_only_gateway_codes_that_admitted_nothing():
+    seen = []
+
+    def reset(request):
+        seen.append(request)
+        raise httpx.ReadError("connection reset", request=request)
+
+    events = await stream_once(reset)
+    assert "idempotency-key" not in seen[0].headers
+    assert events[-1].payload["retryable"] is False
+    events = await stream_once(lambda r: response(b'{"error":{"code":"rate_limited"}}', status=429))
+    assert events[-1].payload["retryable"] is True
+
+
+@pytest.mark.anyio
+async def test_keyed_error_after_content_is_never_retryable():
+    def handle(request):
+        return response(
+            wire(chunk({"content": "Partial"}), {"error": {"message": "stream broke"}}),
+            content_type="text/event-stream",
+        )
+
+    events = await stream_once(handle, step_key="step-a")
+    assert events[-1].type is ModelStreamEventType.ERROR
+    assert events[-1].payload["retryable"] is False
+
+
+@pytest.mark.anyio
+async def test_idempotency_key_follows_step_and_body_and_leaves_fingerprint_alone():
+    seen = []
+
+    def handle(request):
+        seen.append(request.headers["idempotency-key"])
+        return ok_stream()
+
+    await stream_once(handle, step_key="step-a")
+    await stream_once(handle, step_key="step-a")
+    await stream_once(handle, step_key="step-b")
+    provider = provider_for(handle)
+    try:
+        await anext(
+            provider.stream(
+                ModelRequest(
+                    model="example/model",
+                    messages=[Message.text("user", "Other")],
+                    step_key="step-a",
+                )
+            )
+        )
+    finally:
+        await provider.aclose()
+    assert seen[0] == seen[1]
+    assert len(set(seen)) == 3
+    base = ModelRequest(model="example/model", messages=[Message.text("user", "Go")])
+    keyed = base.model_copy(update={"step_key": "step-a"})
+    assert provider.request_fingerprint_options(base) == provider.request_fingerprint_options(keyed)
+    assert base.model_dump(mode="json") == keyed.model_dump(mode="json")
 
 
 @pytest.mark.anyio

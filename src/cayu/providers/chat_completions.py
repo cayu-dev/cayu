@@ -665,7 +665,7 @@ class ChatCompletionsProvider(ModelProvider):
             await record_peer_serialization(request)
             raw_events = self.transport.stream_chat_completions(
                 url=endpoint,
-                headers=self._headers(),
+                headers=self._request_headers(request, payload),
                 payload=payload,
                 timeout_s=self.timeout_s,
                 transport_idle_timeout_s=self.stream_deadlines.transport_idle_timeout_s,
@@ -780,6 +780,11 @@ class ChatCompletionsProvider(ModelProvider):
             query_parts.append(urlencode({"api-version": self.api_version}))
             query = "&".join(query_parts)
         return urlunsplit(parts._replace(path=path, query=query))
+
+    def _request_headers(self, request: ModelRequest, payload: Mapping[str, Any]) -> dict[str, str]:
+        """Headers for one inference POST; a subclass may add per-request ones."""
+        del request, payload
+        return self._headers()
 
     def _headers(self) -> dict[str, str]:
         headers = {

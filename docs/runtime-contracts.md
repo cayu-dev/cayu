@@ -10430,7 +10430,9 @@ at a step, including a context-overflow recovery request, carries the same key,
 and the next step gets a new one even when its messages are identical. Token
 counting, cache-prefix and compaction requests carry none. `DemoModelProvider`
 uses it to tell a retried step, which replays its turn, from a new step, which
-advances the script.
+advances the script. `GatewayProvider` sends a digest of it and the exact request
+body as `Idempotency-Key`, so a retry with an unchanged body is a replay at the
+Gateway and a changed body is a new request.
 
 ### Prompt-prefix stability
 

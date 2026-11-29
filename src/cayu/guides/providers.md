@@ -439,8 +439,20 @@ financial ceiling. Interrupting or deleting a Runtime session does not release a
 Gateway hold. A lost connection can leave remote execution and cost unknown;
 response IDs are retained in completed model events. The normal provider privacy
 boundary omits untrusted error IDs, so an interrupted response may leave no ID
-available for lookup. The adapter disables automatic retries
-of failed inference requests because a new POST can create a new charge.
+available for lookup.
+
+A new POST can create a new charge, so retries are narrow. Each model step's
+request carries an `Idempotency-Key` derived from the step and the exact request
+body; a retry of that step sends the same key, and the Gateway treats it as a replay
+of the first request, not a new one. A failure stays retryable when the Gateway's
+error code says nothing was admitted or ran (`rate_limited`, `gateway_unavailable`,
+`upstream_overloaded`), or when no Gateway answer arrived (a dropped connection, a
+proxy error) for a keyed request. Every other Gateway code is final, and no failure
+is retried once response content has started. A replay of a request the Gateway
+already completed fails with `response_unavailable` rather than running it again,
+unless the Gateway can return the stored response. A request sent without a step
+(a direct `provider.stream(...)` call) carries no key, and then only those Gateway
+codes are retryable.
 
 ### Optional catalog-priced local budgets
 

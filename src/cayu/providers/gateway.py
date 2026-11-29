@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator, Mapping
+from hashlib import sha256
 from typing import Any, Protocol
 from urllib.parse import urlencode, urlsplit
 
@@ -37,6 +38,32 @@ _MAX_LOOKUP_BYTES = 1_048_576
 # The Gateway's request-body extension (``cayu``): cost restrictions and the model slot.
 _EXTENSION = "cayu"
 _EXTENSION_SCHEMA_VERSION = 1
+_IDEMPOTENCY_KEY_DOMAIN = b"cayu.gateway-idempotency-key.v1\x00"
+_IDEMPOTENCY_KEY_PREFIX = "cayu-"
+# Gateway error codes that prove the request was not admitted or ran nothing, so a
+# retry is safe even without an Idempotency-Key. Every other Gateway code is final.
+_RETRYABLE_GATEWAY_CODES = frozenset({"rate_limited", "gateway_unavailable", "upstream_overloaded"})
+_RESPONSE_UNAVAILABLE_MESSAGE = (
+    "Gateway already ran this request under the same Idempotency-Key and cannot return "
+    "its response (response_unavailable). It is not sent again; read its outcome with "
+    "get_generation(request_id) where a request id is available."
+)
+
+
+def _gateway_idempotency_key(step_key: str, payload: Mapping[str, Any]) -> str:
+    """Return the Idempotency-Key for one model step's exact request body.
+
+    Every attempt of one step that sends the same body carries the same key, so the
+    Gateway treats a retry as a replay of the first request rather than a new
+    charge. A changed body (a shrunk context, another model) gets another key.
+    """
+    body = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode("utf-8")
+    digest = sha256(
+        _IDEMPOTENCY_KEY_DOMAIN + step_key.encode("utf-8") + b"\x00" + sha256(body).digest()
+    ).hexdigest()
+    return _IDEMPOTENCY_KEY_PREFIX + digest
 
 
 class GatewayTransport(ChatCompletionsTransport, Protocol):
@@ -85,7 +112,11 @@ class GatewayProvider(ChatCompletionsProvider):
 
     ``base_url`` is explicit and includes ``/v1``. Model and usage fields are
     normal provider observations; a reported cost is not a local price estimate.
-    Failed POSTs are not automatically retried with a new financial request.
+    A request that carries a ``step_key`` is sent with an ``Idempotency-Key``
+    derived from the step and the exact body, so a retry replays it instead of making a
+    new financial request. A failure stays retryable only when the Gateway's code
+    says nothing was admitted, or when the request was keyed and no response
+    content had arrived; it is never retryable once the response has started.
     """
 
     supports_native_structured_output = True
@@ -158,18 +189,26 @@ class GatewayProvider(ChatCompletionsProvider):
     def request_footprint_options(self, request: ModelRequest) -> dict[str, Any]:
         return super().request_footprint_options(self._gateway_request(request))
 
+    def _request_headers(self, request: ModelRequest, payload: Mapping[str, Any]) -> dict[str, str]:
+        headers = super()._request_headers(request, payload)
+        if request.step_key is not None:
+            headers["Idempotency-Key"] = _gateway_idempotency_key(request.step_key, payload)
+        return headers
+
     def request_fingerprint_options(self, request: ModelRequest) -> dict[str, Any]:
         return super().request_fingerprint_options(self._gateway_request(request))
 
     @detach_provider_stream_traceback
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
+        keyed = request.step_key is not None
+        started = False
         events = super().stream(self._gateway_request(request))
         async with aclosing_provider_stream(events):
             async for event in events:
                 if event.type is ModelStreamEventType.ERROR:
-                    event = event.model_copy(
-                        update={"payload": {**event.payload, "retryable": False}}
-                    )
+                    event = _gateway_error_event(event, keyed=keyed, started=started)
+                else:
+                    started = True
                 yield event
 
     @detach_provider_call_traceback
@@ -239,12 +278,37 @@ class GatewayProvider(ChatCompletionsProvider):
         )
 
 
+def _gateway_error_event(
+    event: ModelStreamEvent, *, keyed: bool, started: bool
+) -> ModelStreamEvent:
+    """Keep ``retryable`` only where another POST cannot become a second charge."""
+    payload = dict(event.payload)
+    code = payload.get("provider_error_code")
+    if started:
+        # Content arrived, so the Gateway admitted and ran the request.
+        retryable = False
+    elif type(code) is str:
+        retryable = code in _RETRYABLE_GATEWAY_CODES
+        if code == "response_unavailable" and keyed:
+            payload["error"] = _RESPONSE_UNAVAILABLE_MESSAGE
+    elif keyed:
+        # No Gateway answer (a dropped connection, a proxy error): a replay with the
+        # same key cannot run the request twice, so the ordinary verdict stands.
+        return event
+    else:
+        retryable = False
+    payload["retryable"] = retryable
+    return event.model_copy(update={"payload": payload})
+
+
 def _execution_profile_material(provider: GatewayProvider) -> dict[str, Any] | None:
     """Bounded configuration material for runtime exact-type identity selection.
 
     The Chat Completions configuration plus what this subclass adds: request
-    shaping for native structured output and the model slot, and stream errors
-    that are never retried. The API key itself is never part of the material.
+    shaping for native structured output and the model slot. The API key itself is
+    never part of the material. ``stream_errors_retryable`` is a frozen label of this
+    material's first version: which errors stay retryable is code, not configuration,
+    and changing the material would stop stored Gateway sessions from resuming.
     """
     from cayu.providers.chat_completions import _configuration_material
 
