@@ -70,6 +70,7 @@ top-level commands are:
 - `connectors` and `connections list|show|add|authorize|check|activity|repositories|agents|rotate|remove|bound|bind|unbind` for the
   Organization's [connections](#connections);
 - `models list` for an Agent's [model slots](#model-slots);
+- `agent call` to [call an Agent's own routes as you](#calling-an-agents-own-routes-as-you);
 - `admin system-agents` to list [the install's system Agents](#the-installs-system-agents),
   `admin arena-enrollments` to list [Arena case enrollments](#arena-case-enrollments) with each
   Agent's corpus schema, and `admin runtime-record show|forget-migration` to read
@@ -2450,6 +2451,36 @@ membership in its own tables.
 An app with a login of its own needs no change: it never reads the header. The
 header's format and the server's checks are in the
 [runtime contracts](runtime-contracts.md#trusted-proxy-identity).
+
+### Calling an Agent's own routes as you
+
+`cayu cloud agent call` sends one request to a route of the Agent's own, such as its web
+app's `/app` routes, as the person signed in to `cayu cloud`, with the identity and role
+their browser gets at the Agent's address. An app that checks who may retry a run or close a
+month sees the same person either way:
+
+```console
+cayu cloud agent call --application my-agent POST /app/runs/7/retry --json '{"reason": "rerun"}'
+cayu cloud agent call --application my-agent GET '/app/runs?state=failed'
+```
+
+The CLI asks Cayu Cloud for a sign-in on that one Agent for two minutes, sends the call to
+the Agent's address with it, so Cloud adds the person's identity on the way, and ends the
+sign-in once the Agent answers. The sign-in goes only to the Agent's address and is never
+printed or kept. It prints the Agent's answer (JSON indented) and exits 1 when the Agent
+answered with anything but a success, saying the status on standard error; `--envelope`
+prints the status, content type and answer as JSON instead. `--json` takes a JSON body, or
+`@FILE` to read one; `--timeout-seconds` bounds the wait (default 60). `PATH` is a path on
+the Agent's address with any query; another host, a `.` or `..` segment and the router's own
+`/.cayu/` paths are refused.
+
+It needs a person's sign-in (`cayu cloud login`): an Organization API key acts for the
+Organization, not as a person, and Cloud refuses it (`person_required`). The Agent must
+use Cloud sign-in (`[sign_in] mode = "cloud"`, [sign-in and home page](#sign-in-and-home-page));
+Cloud refuses one on its own sign-in (`agent_sign_in_required`), and a member who isn't one
+of the Agent's people (`agent_not_yours`). This needs a Cayu Cloud that opens Agent sign-ins
+for a person's own client; an older one answers 404, which the command reports as
+`agent_call_unsupported`. Cloud and the CLI's own failures exit 2.
 
 ### The Organization's People
 

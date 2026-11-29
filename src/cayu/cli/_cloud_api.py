@@ -126,6 +126,8 @@ CANDIDATE_REFUSAL_CODES = frozenset({"candidate_baseline_changed", "candidate_ex
 _REPORTED_API_REFUSALS = frozenset(
     {
         *_INBOX_REFUSALS,
+        # An Agent sign-in for a person's own client (`cayu cloud agent call`).
+        (429, "agent_sign_in_rate_limited"),
         (403, "compass_disabled"),
         (403, "developer_required"),
         (403, "key_scope_required"),

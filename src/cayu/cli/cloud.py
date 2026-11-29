@@ -23,6 +23,7 @@ from urllib.parse import quote, urlsplit
 from cayu.cli._cloud_access_requests import add_access_requests_parser, submit_access_request
 from cayu.cli._cloud_activity import activity_command, add_activity_parser
 from cayu.cli._cloud_admin_operations import CHANGING_COMMANDS as ADMIN_AGENT_CHANGES
+from cayu.cli._cloud_agent_call import add_agent_parser, agent_command
 from cayu.cli._cloud_agent_homes import (
     ORGANIZATION_ID,
     AgentOrganizationError,
@@ -204,6 +205,8 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
         ("service", action): "agent"
         for action in ("destroy", "pause", "redeploy", "restart", "resume", "sleep", "wake")
     },
+    # A call to an Agent's own route may change it, as the person.
+    ("agent", "call"): "agent",
     ("env", "set"): "agent",
     ("env", "unset"): "agent",
     ("settings", "set"): "agent",
@@ -1730,6 +1733,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
 
     add_connections_parsers(commands, seconds=_positive_finite_seconds)
     add_models_parser(commands)
+    add_agent_parser(commands)
 
     add_admin_parser(
         commands,
@@ -2953,6 +2957,12 @@ def _client_command(
                 if getattr(arguments, "agent", None)
                 else None
             ),
+        )
+    if arguments.command == "agent":
+        return agent_command(
+            arguments,
+            client=client,
+            application_id=_application_id(client, arguments.application),
         )
     if arguments.command == "models":
         return models_command(

@@ -232,6 +232,26 @@ def test_a_same_origin_post_is_admitted(headers: dict[str, str]) -> None:
     assert client.post("/app/recheck", headers={**_basic(), **headers}).status_code == 200
 
 
+def test_a_script_carrying_clouds_identity_is_the_same_person_as_their_browser() -> None:
+    """`cayu cloud agent call` reaches these routes through Cloud's router with the person's
+    identity and no browser headers; a write from it is that person, as from their browser."""
+
+    client = _client(operator_person_dependency(_cloud()), base_url="http://agent.example")
+    identity = _PROXY.headers(
+        "dev", role="developer", email="dev@example.com", origin="https://agent.example"
+    )
+
+    from_script = client.post("/app/recheck", headers=identity)
+    from_browser = client.post(
+        "/app/recheck",
+        headers={**identity, "origin": "https://agent.example", "sec-fetch-site": "same-origin"},
+    )
+
+    assert from_script.status_code == 200
+    assert from_script.json() == from_browser.json()
+    assert from_script.json()["subject"] == "dev"
+
+
 def test_the_origin_check_compares_the_host_not_the_scheme() -> None:
     """Behind a proxy that ends TLS the server sees http while the browser is on https."""
 

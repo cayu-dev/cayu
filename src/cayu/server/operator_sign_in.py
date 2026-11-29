@@ -29,6 +29,10 @@ person behind it::
 
         return router
 
+On Cayu Cloud the person is the one Cloud's sign-in names, from their browser or from
+``cayu cloud agent call``, which carries the same identity to these routes; a script sends no
+``Origin`` or ``Sec-Fetch-Site``, so its writes pass the cross-site check below.
+
 ``cayu serve`` calls a ``[tool.cayu.serve] routers`` function with ``auth`` (``--auth`` over
 ``[tool.cayu.serve].auth``, or ``None`` under ``--dev``) and ``development``; an application
 that builds its own server with ``mount_cayu`` passes the auth dependency it gives
