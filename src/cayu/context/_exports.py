@@ -76,6 +76,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "ToolExposureFootprint": ("cayu.context.footprints", "ToolExposureFootprint"),
     "TranscriptDigestCompactor": ("cayu.context.base", "TranscriptDigestCompactor"),
     "UsageTriggeredContextPolicy": ("cayu.context.base", "UsageTriggeredContextPolicy"),
+    "PlanContextPolicy": ("cayu.context.plan", "PlanContextPolicy"),
     "build_prompt_contribution_manifest": (
         "cayu.context.footprints",
         "build_prompt_contribution_manifest",
@@ -151,6 +152,7 @@ PUBLIC_NAMES = [
     "ToolExposureFootprint",
     "TranscriptDigestCompactor",
     "UsageTriggeredContextPolicy",
+    "PlanContextPolicy",
     "build_prompt_contribution_manifest",
     "build_request_footprint",
     "context_input_coverage",

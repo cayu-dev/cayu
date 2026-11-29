@@ -818,6 +818,17 @@ class ContextRequest(BaseModel):
     The callback must not mutate its input or perform recall. Provider-count
     and cache-prefix callbacks already include this projection.
     """
+    reproject_previous_input: Callable[[list[Message], int], list[Message]] | None = Field(
+        default=None,
+        exclude=True,
+        repr=False,
+    )
+    """Re-add wrapper context to a rebuilt earlier provider input.
+
+    Given the projection a policy rebuilds for an earlier transcript cursor, it
+    returns the messages that earlier request sent, so checks against the
+    recorded provider input still match when a wrapper added context then.
+    """
     force_compaction: StrictBool = False
     force_bounded_compaction: StrictBool = False
     compaction_instructions: str | None = Field(
@@ -6637,6 +6648,10 @@ def _prompt_cache_extension_messages(
         messages[:previous_input_cursor],
         max_attachment_results=max_attachment_results,
     )
+    if request.reproject_previous_input is not None:
+        previous_projection = request.reproject_previous_input(
+            previous_projection, previous_input_cursor
+        )
     coverage = request.context_usage.input_coverage
     if (
         coverage is not None
@@ -7159,6 +7174,51 @@ def _runtime_authored_user_message_checkpoint_transform(
         return updated
 
     return transform
+
+
+def _with_runtime_projection(
+    request: ContextRequest,
+    place: Callable[[list[Message]], list[Message]],
+    *,
+    reproject_previous_input: Callable[[list[Message], int], list[Message]] | None = None,
+) -> ContextRequest:
+    """Return ``request`` with ``place`` applied to estimates, counts and cache prefixes.
+
+    ``place`` runs before any projection an outer wrapper or the runtime already set.
+    """
+
+    previous_projection = request.place_runtime_context
+
+    def place_runtime_context(messages: list[Message]) -> list[Message]:
+        projected = place(messages)
+        return projected if previous_projection is None else previous_projection(projected)
+
+    updates: dict[str, Any] = {"place_runtime_context": place_runtime_context}
+    count_input_tokens = request.count_input_tokens
+    if count_input_tokens is not None:
+
+        async def count_with_projection(messages: list[Message]) -> int | None:
+            return await count_input_tokens(place(messages))
+
+        updates["count_input_tokens"] = count_with_projection
+    build_cache_prefix_request = request.build_cache_prefix_request
+    if build_cache_prefix_request is not None:
+
+        async def cache_prefix_with_projection(messages: list[Message]) -> ModelRequest:
+            return await build_cache_prefix_request(place(messages))
+
+        updates["build_cache_prefix_request"] = cache_prefix_with_projection
+    if reproject_previous_input is not None:
+        outer_reprojection = request.reproject_previous_input
+
+        def reproject(messages: list[Message], cursor: int) -> list[Message]:
+            projected = reproject_previous_input(messages, cursor)
+            return (
+                projected if outer_reprojection is None else outer_reprojection(projected, cursor)
+            )
+
+        updates["reproject_previous_input"] = reproject
+    return request.model_copy(update=updates)
 
 
 async def _build_policy_context(

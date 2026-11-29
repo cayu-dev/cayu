@@ -39,6 +39,8 @@ class AgentSpec(BaseModel):
     system_prompt: str | None = None
     # Exact registered tool names used by the agent's machine-checkable workflow.
     # Cayu checks these names against this agent's manifest without parsing prose.
+    # The check is static: nothing makes the model call them. RequireFinalTool and
+    # RequirePlanDone are the runtime checks.
     workflow_tool_names: tuple[str, ...] = ()
     # Advisory authoring state only. It never changes runtime execution.
     authoring_state: AgentAuthoringState | None = None

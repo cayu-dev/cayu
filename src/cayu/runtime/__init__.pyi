@@ -210,6 +210,7 @@ from cayu.runtime.loop_policies import BeforeStopContext as BeforeStopContext
 from cayu.runtime.loop_policies import BeforeStopDecision as BeforeStopDecision
 from cayu.runtime.loop_policies import LoopPolicy as LoopPolicy
 from cayu.runtime.loop_policies import RequireFinalTool as RequireFinalTool
+from cayu.runtime.loop_policies import RequirePlanDone as RequirePlanDone
 from cayu.runtime.manifest import APP_MANIFEST_SCHEMA_VERSION as APP_MANIFEST_SCHEMA_VERSION
 from cayu.runtime.manifest import AgentManifest as AgentManifest
 from cayu.runtime.manifest import ApplicationDefaultsManifest as ApplicationDefaultsManifest
@@ -237,6 +238,10 @@ from cayu.runtime.mcp_manifest_policy import McpManifestPolicyAction as McpManif
 from cayu.runtime.mcp_manifest_policy import McpManifestPolicyDecision as McpManifestPolicyDecision
 from cayu.runtime.mcp_manifest_policy import McpManifestPolicyError as McpManifestPolicyError
 from cayu.runtime.mcp_manifest_policy import copy_mcp_manifest_policy as copy_mcp_manifest_policy
+from cayu.runtime.plans import Plan as Plan
+from cayu.runtime.plans import PlanStep as PlanStep
+from cayu.runtime.plans import PlanStepStatus as PlanStepStatus
+from cayu.runtime.plans import current_plan as current_plan
 from cayu.runtime.provider_operation_cancellation import (
     ProviderOperationCancellationLifecycleSnapshot as ProviderOperationCancellationLifecycleSnapshot,
 )
@@ -452,6 +457,9 @@ __all__ = [
     "ModelCompletionManualRecoveryRequired",
     "NamedCheckManifest",
     "ParsedPublicAuthorityAlias",
+    "Plan",
+    "PlanStep",
+    "PlanStepStatus",
     "ProcessWorkerCommand",
     "ProcessWorkerOutcome",
     "ProjectCheckReport",
@@ -476,6 +484,7 @@ __all__ = [
     "RegistrationProvenance",
     "RequestFootprintConfigManifest",
     "RequireFinalTool",
+    "RequirePlanDone",
     "RuntimeConfigurationManifest",
     "RuntimeEvidenceApproval",
     "RuntimeEvidenceAttempt",
@@ -570,6 +579,7 @@ __all__ = [
     "classify_retryable_error",
     "close_on_failure",
     "copy_mcp_manifest_policy",
+    "current_plan",
     "first_reached_limit",
     "inspect_provider_operation",
     "local_execution_attempt_capability_evidence",

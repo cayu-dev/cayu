@@ -1459,6 +1459,9 @@ hang off an environment.
 
 `AgentSpec.workflow_tool_names` is the machine-checkable subset of registered
 tools that the agent's workflow instructions explicitly expect to call.
+It is checked statically and is not enforced while the agent runs: nothing
+requires the model to call these tools. `RequireFinalTool` and
+`RequirePlanDone` are the runtime checks.
 `CayuApp.describe()` exposes those names beside the agent's registered tools,
 and `check_manifest()` rejects any reference not registered for that same
 agent. It deliberately does not parse `system_prompt`: applications and
@@ -9902,6 +9905,45 @@ process passes profile admission. Tool names are not checked against the agent's
 registered tools. By itself, this policy retains the extra model step after a
 successful final tool. Use the request's `tool_completion` setting to complete
 from that result.
+
+`RequirePlanDone(tool_name="update_plan", max_reminders=2,
+on_exhausted=BeforeStopAction.INTERRUPT)` is a shipped before-stop policy that
+won't let a session complete while the model's plan has open steps. The plan is
+`current_plan(messages, tool_name=...)`: the `plan` object in the structured
+data of the latest `tool_name` result with `is_error=False`, which `PlanTool`
+writes on every call. A step is open while it is `pending` or `in_progress`.
+With no plan, or with every step `done` or `skipped`, the policy completes.
+Otherwise it continues with a reminder listing the open steps, counted and
+receipted the way `RequireFinalTool` counts its reminders, and once
+`max_reminders` are spent in the turn it interrupts or fails the session with
+`{"reminders", "open_steps"}` metadata. Its execution-profile identity is
+derived from its configuration.
+
+`PlanTool` (`update_plan`, `ToolEffect.NONE`, not parallel-safe) takes the whole
+plan, at most 50 steps of at most 500 characters each on one line, and replaces
+the previous one; an invalid plan returns an error result and leaves the
+previous plan in place. Because the plan is a tool result in the durable
+transcript, it needs no storage of its own and survives restarts, and checkpoint
+compaction, which keeps the durable transcript intact, doesn't lose it.
+
+Step titles are model-written and may repeat text from an untrusted source, so
+nothing shows them back with more authority than the tool result they came
+from. `RequirePlanDone` reminders and `PlanContextPolicy` both show steps as
+one JSON array with `<`, `>` and `&` escaped, under a notice that they are the
+model's own notes and not instructions, in a user message, never a system
+message.
+
+`PlanContextPolicy(base_policy, tool_name="update_plan")` wraps a context policy
+and appends one user message with the plan after the base policy's context
+while any step is open. The message is not stored in the transcript. Wrapping is
+transparent to the base policy: its size estimates, provider counts and
+cache-prefix requests include the message, its checkpoint updates pass through,
+and its `ContextRequest.reproject_previous_input` callback re-adds the plan as it
+stood at an earlier cursor, so `PromptCacheCompactor` still recognizes the
+previous provider request and keeps its exact cached-prefix compaction. Explicit
+compaction looks through the wrapper to the `CheckpointCompactionContextPolicy`
+inside it. The tool, the context policy and the loop policy each work without
+the others.
 
 ### Completion from a final application tool
 

@@ -1153,9 +1153,13 @@ class SessionCompaction:
 
         registered_agent = self._get_registered_agent(loaded_session.agent_name)
         context_policy = registered_agent.context_policy
+        from cayu.context.plan import PlanContextPolicy
         from cayu.memory.context import AutomaticRecallContextPolicy
 
-        if type(context_policy) is AutomaticRecallContextPolicy:
+        while (
+            type(context_policy) is AutomaticRecallContextPolicy
+            or type(context_policy) is PlanContextPolicy
+        ):
             context_policy = context_policy.base_policy
         if not isinstance(context_policy, CheckpointCompactionContextPolicy):
             raise ValueError(

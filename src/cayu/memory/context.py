@@ -36,7 +36,9 @@ from cayu.context.base import (
     _active_context_secret_redactor,
     _build_policy_context,
     _publish_or_record_recall_telemetry,
+    _with_runtime_projection,
 )
+from cayu.context.plan import PlanContextPolicy
 from cayu.events import EventType
 from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.changes import KnowledgeChangeBatch
@@ -107,7 +109,6 @@ from cayu.messages import (
     copy_message,
     copy_message_part,
 )
-from cayu.providers.base import ModelRequest
 from cayu.runtime._memory_evidence import (
     MemoryEvidenceKey,
     active_memory_evidence_key,
@@ -2646,6 +2647,8 @@ def _context_policy_contains_automatic_recall(
     if identity in visited:
         return False
     visited.add(identity)
+    if isinstance(policy, PlanContextPolicy):
+        return _context_policy_contains_automatic_recall(policy.base_policy, seen=visited)
     if isinstance(policy, UsageTriggeredContextPolicy):
         return _context_policy_contains_automatic_recall(
             policy.base_policy,
@@ -4027,28 +4030,7 @@ def _policy_request_with_memory(
             )
         return projected
 
-    previous_projection = request.place_runtime_context
-
-    def place_runtime_context(messages: list[Message]) -> list[Message]:
-        projected = place(messages)
-        return projected if previous_projection is None else previous_projection(projected)
-
-    updates: dict[str, Any] = {"place_runtime_context": place_runtime_context}
-    count_input_tokens = request.count_input_tokens
-    if count_input_tokens is not None:
-
-        async def count_with_memory(messages: list[Message]) -> int | None:
-            return await count_input_tokens(place(messages))
-
-        updates["count_input_tokens"] = count_with_memory
-    build_cache_prefix_request = request.build_cache_prefix_request
-    if build_cache_prefix_request is not None:
-
-        async def cache_prefix_with_memory(messages: list[Message]) -> ModelRequest:
-            return await build_cache_prefix_request(place(messages))
-
-        updates["build_cache_prefix_request"] = cache_prefix_with_memory
-    return request.model_copy(update=updates)
+    return _with_runtime_projection(request, place)
 
 
 async def _advance_recall_history(

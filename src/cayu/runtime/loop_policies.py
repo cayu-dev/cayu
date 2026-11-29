@@ -16,6 +16,7 @@ from cayu.messages import (
     detach_message,
 )
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
+from cayu.runtime.plans import UPDATE_PLAN_TOOL_NAME, current_plan, render_plan_as_data
 
 if TYPE_CHECKING:
     from cayu.runtime.model_steps import AssistantStepResult, StepClassification
@@ -314,6 +315,94 @@ class RequireFinalTool(LoopPolicy):
             f"after {reminders} reminder(s)."
         )
         metadata = {"reminders": reminders, "tool_names": list(self._tool_names)}
+        if self._on_exhausted == BeforeStopAction.FAIL:
+            return BeforeStopDecision.fail(reason, metadata=metadata)
+        return BeforeStopDecision.interrupt(reason, metadata=metadata)
+
+
+class RequirePlanDone(LoopPolicy):
+    """Keep a session from completing while the model's plan has open steps.
+
+    The plan is the one ``PlanTool`` records (see :func:`cayu.runtime.current_plan`).
+    A step is open while it is ``pending`` or ``in_progress``. When the model stops
+    with open steps, this policy appends a reminder that lists them and lets the
+    model continue, up to ``max_reminders`` times in one turn, and then interrupts
+    (or fails) the session with a reason. A session with no plan, or whose steps
+    are all ``done`` or ``skipped``, completes as usual.
+
+    Reminders are counted the way ``RequireFinalTool`` counts them: from this
+    policy's durably receipted reminders since the latest real user message, so
+    counts survive restarts and recovery. The policy keeps no state of its own.
+    """
+
+    def __init__(
+        self,
+        *,
+        tool_name: str = UPDATE_PLAN_TOOL_NAME,
+        max_reminders: int = 2,
+        on_exhausted: BeforeStopAction = BeforeStopAction.INTERRUPT,
+    ) -> None:
+        tool_name = require_clean_nonblank(tool_name, "tool_name")
+        if type(max_reminders) is not int or max_reminders < 0:
+            raise ValueError("max_reminders must be a non-negative integer.")
+        on_exhausted = BeforeStopAction(on_exhausted)
+        if on_exhausted not in (BeforeStopAction.INTERRUPT, BeforeStopAction.FAIL):
+            raise ValueError("on_exhausted must be interrupt or fail.")
+        self._tool_name = tool_name
+        self._max_reminders = max_reminders
+        self._on_exhausted = on_exhausted
+        material = "\0".join((tool_name, str(max_reminders), on_exhausted.value))
+        self._digest = sha256(material.encode("utf-8")).hexdigest()
+
+    @property
+    def tool_name(self) -> str:
+        return self._tool_name
+
+    @property
+    def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
+        return ExecutionProfileBehaviorIdentity(
+            name="cayu.loop.require_plan_done",
+            behavior_version="1",
+            implementation_version=f"sha256:{self._digest}",
+        )
+
+    @property
+    def adoption_replay_identity(self) -> str:
+        return f"cayu.loop.require_plan_done:1:sha256:{self._digest}"
+
+    async def before_stop(self, context: BeforeStopContext) -> BeforeStopDecision:
+        plan = current_plan(context._messages, tool_name=self._tool_name)
+        if plan is None or not plan.open_steps:
+            return BeforeStopDecision.complete("plan done")
+        open_steps = plan.open_steps
+        reminders = 0
+        for index in range(len(context._messages) - 1, -1, -1):
+            message = context._messages[index]
+            if message.role != MessageRole.USER or any(
+                type(part) is ToolResultPart for part in message.content
+            ):
+                continue
+            if index in context.continuation_message_indices:
+                reminders += 1
+                continue
+            break
+        metadata = {"open_steps": [step.title for step in open_steps]}
+        if reminders < self._max_reminders:
+            # Titles are model-written: show them as escaped data, never as prose.
+            return BeforeStopDecision.continue_with(
+                Message.text(
+                    "user",
+                    f"Your plan still has {len(open_steps)} open step(s). Finish them, or call "
+                    f"{self._tool_name} to mark each one done or skipped, before you stop.\n"
+                    f"{render_plan_as_data(plan, tool_name=self._tool_name, open_only=True)}",
+                ),
+                reason="plan has open steps",
+                metadata={"reminder": reminders + 1, **metadata},
+            )
+        reason = (
+            f"Turn ended with {len(open_steps)} open plan step(s) after {reminders} reminder(s)."
+        )
+        metadata = {"reminders": reminders, **metadata}
         if self._on_exhausted == BeforeStopAction.FAIL:
             return BeforeStopDecision.fail(reason, metadata=metadata)
         return BeforeStopDecision.interrupt(reason, metadata=metadata)

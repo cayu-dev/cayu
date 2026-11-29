@@ -199,6 +199,7 @@ from cayu.tools.named_checks import named_checks_from_toolchain as named_checks_
 from cayu.tools.outcomes import ToolCallSummary as ToolCallSummary
 from cayu.tools.parallel import ParallelAIWebAdapter as ParallelAIWebAdapter
 from cayu.tools.patches import ApplyPatchTool as ApplyPatchTool
+from cayu.tools.plan import PlanTool as PlanTool
 from cayu.tools.policy import ANY_TAINT_LABEL as ANY_TAINT_LABEL
 from cayu.tools.policy import TAINT_LABELS_METADATA_KEY as TAINT_LABELS_METADATA_KEY
 from cayu.tools.policy import (

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hmac
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from hashlib import sha256
 from threading import Lock
@@ -1183,6 +1183,7 @@ def _cayu_tool_material_extractors() -> dict[type[object], _ExecutionProfileMate
     from cayu.tools.knowledge_lookup import FindKnowledgeTool
     from cayu.tools.named_checks import RunCheckTool
     from cayu.tools.patches import ApplyPatchTool
+    from cayu.tools.plan import PlanTool
     from cayu.tools.search import SearchTextTool
     from cayu.tools.sleep_until import SleepUntilTool
     from cayu.tools.structured_commands import RunCommandTool
@@ -1212,6 +1213,7 @@ def _cayu_tool_material_extractors() -> dict[type[object], _ExecutionProfileMate
         ScreenshotPageTool,
         UserInputTool,
         SleepUntilTool,
+        PlanTool,
         WebFetchTool,
         WebAccessRoutingTool,
         McpToolAdapter,
@@ -1545,6 +1547,7 @@ def _cayu_context_policy_material(
         TranscriptDigestCompactor,
         UsageTriggeredContextPolicy,
     )
+    from cayu.context.plan import PlanContextPolicy
     from cayu.memory.context import AutomaticRecallContextPolicy
 
     declared_identity = behavior_identities.get(id(policy))
@@ -1617,6 +1620,15 @@ def _cayu_context_policy_material(
             recall_application_versioned=base.recall_application_versioned,
             compaction_application_versioned=base.compaction_application_versioned,
         )
+    if type(policy) is PlanContextPolicy:
+        base = _cayu_context_policy_material(
+            policy.base_policy,
+            behavior_identities=behavior_identities,
+            process_identity=process_identity,
+        )
+        if base is None:
+            return None
+        return replace(base, selection={**policy.configuration_material(), "base": base.selection})
     if type(policy) is UsageTriggeredContextPolicy:
         base = _cayu_context_policy_material(
             policy.base_policy,

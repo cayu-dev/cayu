@@ -30,6 +30,7 @@
     "cayu.tools.knowledge:SearchKnowledgeTool",
     "cayu.tools.named_checks:RunCheckTool",
     "cayu.tools.patches:ApplyPatchTool",
+    "cayu.tools.plan:PlanTool",
     "cayu.tools.policy:AllowAllToolPolicy",
     "cayu.tools.policy:AlwaysRequireApprovalToolPolicy",
     "cayu.tools.policy:EnvironmentScopedToolPolicy",
@@ -72,6 +73,7 @@
     "cayu.tools.knowledge:SearchKnowledgeTool",
     "cayu.tools.named_checks:RunCheckTool",
     "cayu.tools.patches:ApplyPatchTool",
+    "cayu.tools.plan:PlanTool",
     "cayu.tools.policy:AllowAllToolPolicy",
     "cayu.tools.policy:AllowlistRule",
     "cayu.tools.policy:AlwaysRequireApprovalToolPolicy",
@@ -96,6 +98,7 @@
   ],
   "loop_policies": [
     "cayu.runtime.loop_policies:RequireFinalTool",
+    "cayu.runtime.loop_policies:RequirePlanDone",
     "cayu.server.service:_ProductContinuationReceiptPolicy",
     "cayu.server.service:_ProductResultReceiptPolicy"
   ],

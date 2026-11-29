@@ -48,6 +48,7 @@ only when the requested behavior requires it.
 | Authority or a human decision | `ToolPolicy`, approvals, user-input checkpoints | `cayu guide references#approvals` |
 | Prove a paused session survives a restart | `RestartHarness`, durable stores, pending actions | `cayu guide restart-tests` |
 | "Require approval before it pays, sends or deletes" | `ToolPolicy` with `REQUIRE_APPROVAL` (`AlwaysRequireApprovalToolPolicy`), `ToolEffect.IDEMPOTENT`, idempotency key | `cayu guide long-running#approval-before-a-side-effect` |
+| "Don't let it forget a step" in work nobody wrote a workflow for | `PlanTool` (`update_plan`), `PlanContextPolicy`, `RequirePlanDone` | `cayu guide authoring#keep-a-plan-the-agent-cannot-lose` |
 | "Wait for an email reply", a document or a goods receipt | `UserInputTool` (`ask_user`), `UserInputResponse`, `resolve_user_input` | `cayu guide long-running#waiting-for-an-outside-reply` |
 | "Wait for a webhook" (CI, a payment, a render job) with a deadline | `app.host_external_waits(...)`, `ExternalEventSource`, `cayu worker` | `cayu guide long-running#waiting-for-a-webhook` |
 | "Remind after N hours", chase, or expire a request | `TaskCreate(available_at=...)`, `TaskSchedulePolicy(expires_at=...)`, `run_task_worker` | `cayu guide long-running#timers` |
@@ -596,6 +597,43 @@ or a recorded proposal, pass `RequireFinalTool([...])` in `loop_policies` on
 each run and resume. When the model stops before one of those tools has
 returned without error, it gets a reminder instead of the turn silently
 completing with nothing to show. See `cayu guide order-support`.
+
+### Keep a plan the agent cannot lose
+
+For work nobody wrote a workflow for, let the model keep its own checklist.
+Register `PlanTool()` on the agent: the model calls `update_plan` with every
+step and its status (`pending`, `in_progress`, `done` or `skipped`), and each
+call replaces the plan. The plan is read back from the latest successful
+`update_plan` result in the durable transcript, so compaction and restarts
+don't lose it.
+
+Two optional parts use it. `PlanContextPolicy(base_policy)` wraps any context
+policy, including `CheckpointCompactionContextPolicy`, and shows the model its
+plan after the selected context on every request while a step is open. Step
+titles are the model's own writing, so they are shown as escaped data in a user
+message marked as the agent's notes, never with system authority.
+`RequirePlanDone()` in `loop_policies` won't let the session complete while a
+step is open: it reminds the model with the open steps, up to `max_reminders`
+times a turn, and then interrupts (or fails) the session. Read the plan
+yourself with `current_plan(messages)` from `cayu.runtime`.
+
+```python
+from cayu.context import CheckpointCompactionContextPolicy, PlanContextPolicy
+from cayu.runtime import RequirePlanDone
+from cayu.tools import PlanTool
+
+app.register_agent(
+    spec,
+    tools=[*tools, PlanTool()],
+    context_policy=PlanContextPolicy(CheckpointCompactionContextPolicy()),
+)
+request = RunRequest(..., loop_policies=(RequirePlanDone(),))
+```
+
+`AgentSpec.workflow_tool_names` is a static declaration: `cayu check` verifies
+that each named tool is registered and has the workspace or runner it needs. It
+doesn't make the model call them. To require a tool at the end of a turn use
+`RequireFinalTool`; to require the model's own steps use `RequirePlanDone`.
 
 ### Keep model-controlled command selectors as data
 

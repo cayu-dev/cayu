@@ -312,6 +312,7 @@ def _snapshot_context_behavior_execution_profile_identities(
         PromptCacheCompactor,
         UsageTriggeredContextPolicy,
     )
+    from cayu.context.plan import PlanContextPolicy
     from cayu.memory.context import AutomaticRecallContextPolicy
 
     snapshots: dict[int, ExecutionProfileBehaviorIdentity | None] = {}
@@ -325,7 +326,7 @@ def _snapshot_context_behavior_execution_profile_identities(
             redactor=redactor,
             field_name=f"{field_name}.execution_profile_identity",
         )
-        if type(policy) is AutomaticRecallContextPolicy:
+        if type(policy) is AutomaticRecallContextPolicy or type(policy) is PlanContextPolicy:
             visit(policy.base_policy, field_name=f"{field_name}.base_policy")
             return
         if type(policy) is UsageTriggeredContextPolicy:

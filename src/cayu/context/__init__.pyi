@@ -76,6 +76,7 @@ from cayu.context.footprints import build_request_footprint as build_request_foo
 from cayu.context.footprints import copy_request_footprint_config as copy_request_footprint_config
 from cayu.context.footprints import targeted_tool_grant_footprint as targeted_tool_grant_footprint
 from cayu.context.footprints import tool_discovery_view_footprint as tool_discovery_view_footprint
+from cayu.context.plan import PlanContextPolicy as PlanContextPolicy
 from cayu.context.structured_output import (
     NativeStructuredOutputUnsupported as NativeStructuredOutputUnsupported,
 )
