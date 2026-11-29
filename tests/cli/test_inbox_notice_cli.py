@@ -16,13 +16,15 @@ from cayu import CayuApp
 from cayu.cli import main
 from cayu.storage.notices_sqlite import SQLiteNoticeStore
 
+TEXT = "disk full\n" + "".join(f"frame {n}: scan step failed\n" for n in range(400)) + "end"
+
 
 def test_a_local_notice_is_listed_shown_and_acknowledged(monkeypatch, tmp_path, capsys) -> None:
     path = tmp_path / "notices.sqlite"
 
     async def raised() -> None:
         store = SQLiteNoticeStore(path)
-        await store.raise_notice("scan", "Scans are failing", text="disk full", severity="error")
+        await store.raise_notice("scan", "Scans are failing", text=TEXT, severity="error")
         await store.close()
 
     asyncio.run(raised())
@@ -51,6 +53,8 @@ def test_a_local_notice_is_listed_shown_and_acknowledged(monkeypatch, tmp_path, 
     assert main(["inbox", "show", item["id"]]) == 0
     shown = capsys.readouterr().out
     assert "severity" in shown and "error" in shown and "acknowledge" in shown
+    # `show` prints the whole text, its last line included.
+    assert "frame 399: scan step failed\n           end\n" in shown
 
     assert main(["inbox", "approve", item["id"]]) == 1
     assert "this item is a notice" in capsys.readouterr().err

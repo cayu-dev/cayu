@@ -21,8 +21,11 @@ application but have nobody to answer them.
 
 When the application keeps notices (``CayuApp(notice_store=...)``, ``cayu.notices``) and the
 receiver's state says it takes them (``"notices": true``), each repair pass also hands it
-the open notices: their inbox item id, key, occurrence, severity and when they opened. A
-notice raised, resolved or acknowledged wakes the repair loop.
+the open notices ordered by key: their inbox item id, key, occurrence, severity and when
+they opened. A receiver that also says it takes pages (``"notice_pages": true``) gets every
+open notice, ``MAX_OBSERVATIONS`` per call; any other gets one call with the first page,
+marked incomplete when more are open, and the pass reports ``notices_unpaged``. A notice
+raised, resolved or acknowledged wakes the repair loop.
 
 Only identities and Runtime-owned facts leave the process: the exact attention reference,
 Runtime's fixed summary, the observed state and reason, the agent name, and an
@@ -195,10 +198,20 @@ class HumanAttentionReceiver:
             params["session_id"] = session_id
         return _mapping(await self._call("GET", "references", params=params))
 
-    async def notices(self, notices: list[dict[str, Any]], *, complete: bool) -> dict[str, Any]:
+    async def notices(
+        self,
+        notices: list[dict[str, Any]],
+        *,
+        complete: bool,
+        paged: bool = False,
+        after: str | None = None,
+    ) -> dict[str, Any]:
+        """Hand over open notices; ``paged`` only to a receiver that takes pages."""
+
         if len(notices) > MAX_OBSERVATIONS:
             raise ValueError(f"Submit at most {MAX_OBSERVATIONS} notices at once.")
-        body = {
+        body: dict[str, Any] = {"after": after} if paged else {}
+        body |= {
             "complete": complete,
             "notices": notices,
             "protocol": PROTOCOL,
@@ -542,9 +555,12 @@ class HumanAttentionHandoff:
             if after is None:
                 verify_complete = verify_clean
                 break
-        notices = state.get("notices") is True and app.notice_store is not None
-        if notices and not await self._hand_off_notices(receiver, app):
-            issues.add("notices_truncated")
+        if state.get("notices") is True and app.notice_store is not None:
+            paged = state.get("notice_pages") is True
+            if not await self._hand_off_notices(receiver, app, paged=paged):
+                # The receiver takes one call, so the notices after its first page
+                # aren't handed over until it takes pages (``notice_pages``).
+                issues.add("notices_unpaged")
         return await self._guarded(
             receiver.reconciliation(
                 {
@@ -557,28 +573,49 @@ class HumanAttentionHandoff:
             )
         )
 
-    async def _hand_off_notices(self, receiver: HumanAttentionReceiver, app: CayuApp) -> bool:
-        """Hand the receiver every open notice, up to one batch; whether that was all."""
+    async def _hand_off_notices(
+        self, receiver: HumanAttentionReceiver, app: CayuApp, *, paged: bool
+    ) -> bool:
+        """Hand the receiver the open notices in key order; whether that was all of them.
+
+        Paged, each call says its notices are all the open ones with a key after
+        ``after`` up to its last one, or to the end when ``complete``; the last non-empty
+        page carries ``complete``. Unpaged, one call holds the first page, and
+        ``complete`` is true only when that is every open notice.
+        """
 
         from cayu.sessions._inbox_item_ids import inbox_notice_item_id
 
-        assert app.notice_store is not None
-        listed = await app.notice_store.list_notices(limit=MAX_OBSERVATIONS)
-        complete = len(listed) < MAX_OBSERVATIONS or not await app.notice_store.list_notices(
-            after=listed[-1].key, limit=1
-        )
-        notices = [
-            {
-                "item_id": inbox_notice_item_id(notice.key, notice.occurrence),
-                "key": notice.key,
-                "occurrence": notice.occurrence,
-                "raised_at": notice.raised_at.isoformat(),
-                "severity": notice.severity,
-            }
-            for notice in listed
-        ]
-        await self._guarded(receiver.notices(notices, complete=complete))
-        return complete
+        store = app.notice_store
+        assert store is not None
+        after: str | None = None
+        page = await store.list_notices(limit=MAX_OBSERVATIONS)
+        while True:
+            # Read one page ahead, so the last non-empty page can say it is the last.
+            following = (
+                await store.list_notices(after=page[-1].key, limit=MAX_OBSERVATIONS)
+                if len(page) == MAX_OBSERVATIONS
+                else []
+            )
+            if following and following[0].key <= page[-1].key:
+                raise RuntimeError("The notice store's pages did not advance by key.")
+            complete = not following
+            notices = [
+                {
+                    "item_id": inbox_notice_item_id(notice.key, notice.occurrence),
+                    "key": notice.key,
+                    "occurrence": notice.occurrence,
+                    "raised_at": notice.raised_at.isoformat(),
+                    "severity": notice.severity,
+                }
+                for notice in page
+            ]
+            await self._guarded(
+                receiver.notices(notices, complete=complete, paged=paged, after=after)
+            )
+            if complete or not paged:
+                return complete
+            after, page = page[-1].key, following
 
     async def run(self, *, interval_seconds: float | None = None) -> None:
         """Repair forever: once at start-up (enrollment backfill), then on a cadence.

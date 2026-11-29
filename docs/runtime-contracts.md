@@ -1991,10 +1991,10 @@ deployed application, workflow targets included, stay out of the receiver.
 
 | Call | Request | Response |
 | --- | --- | --- |
-| `GET state` | | `{"scan_cursor": str or null, "reconcile_interval_seconds": number, "notices"?: bool}` |
+| `GET state` | | `{"scan_cursor": str or null, "reconcile_interval_seconds": number, "notices"?: bool, "notice_pages"?: bool}` |
 | `POST observations` | `{"observations": [observation, ...], "session_scope"?: {"session_id", "complete"}, "scan"?: {"cursor", "complete"}}`, at most 200 observations | `{"verify": [reference, ...]}`; other fields are the receiver's |
 | `GET references?after=&session_id=&limit=` | | `{"items": [reference, ...], "next_after": str or null}`, open requests ordered by `attention_id` |
-| `POST notices` | `{"notices": [notice, ...], "complete": bool}`, at most 200 notices; sent only when `GET state` returned `"notices": true` | any JSON object |
+| `POST notices` | `{"notices": [notice, ...], "complete": bool}`, plus `"after": str or null` for a receiver that takes pages; at most 200 notices; sent only when `GET state` returned `"notices": true` | any JSON object |
 | `POST reconciliations` | `{"scan_complete", "verify_complete", "pages", "observed", "issues": [code, ...]}` | any JSON object |
 
 A `reference` is the JSON form of `HumanAttentionReference`. An `observation` is
@@ -2005,11 +2005,22 @@ summary. Observations carry no question text, choices, tool arguments or excepti
 A `notice` is one open application notice (`CayuApp(notice_store=...)`, see
 [notices](inbox.md#notices)): `{"item_id", "key", "occurrence", "severity", "raised_at"}`,
 where `item_id` is the inbox item that shows and acknowledges it. Each repair pass sends
-the open notices by key; with `complete: true` they are all of them, so the receiver
-closes any notice it holds that the call doesn't list. Notices carry no title or text;
-the receiver reads them from the inbox. Raising, resolving or acknowledging a notice
-wakes the repair loop, and a pass that couldn't send every open notice reports the issue
-`notices_truncated`.
+the open notices ordered by key, up to the same 200 per call as `POST observations`.
+
+- A receiver whose `GET state` also returns `"notice_pages": true` gets every open notice,
+  in as many calls as it takes. A call's notices are all the open notices with a key after
+  `after` (from the first key when it is null) up to its last listed key, or to the end
+  when `complete` is true, so the receiver closes any notice it holds in that range that
+  the call doesn't list. The last non-empty call carries `complete: true`; an empty call
+  is sent only when no notice is open.
+- Any other receiver gets one call, with no `after`, holding the first 200. `complete` is
+  true only when they are every open notice, so the receiver closes the notices it holds
+  that the call doesn't list. Otherwise `complete` is false, the receiver closes nothing,
+  and the pass reports the issue `notices_unpaged`: the notices after the first 200 aren't
+  handed over until the receiver takes pages.
+
+Notices carry no title or text; the receiver reads them from the
+inbox. Raising, resolving or acknowledging a notice wakes the repair loop.
 
 A receiver:
 

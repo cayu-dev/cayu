@@ -31,7 +31,7 @@ An item has an `id`, a `kind` (`approval`, `question`, `recovery`, `notice` or `
 | `approval` | A tool call a `ToolPolicy` sent for approval. `detail` is the policy's `reason`; `tool_name` names the tool. | `approve`, `deny` |
 | `question` | An `ask_user` call. `question` and `options` hold what the agent asked. | `answer` |
 | `recovery` | A tool call whose outcome is unknown after an interruption. | `dismiss`, when the session will never continue (see [Dismissing a recovery item](#dismissing-a-recovery-item)); otherwise recover it in the Developer dashboard, with the evidence of what happened |
-| `notice` | A notice the application raised (see [Notices](#notices)). `notice` names its `key`, `occurrence` and `severity` (`info`, `warning` or `error`); `title` is the notice's title and `detail` the start of its text. | `acknowledge` |
+| `notice` | A notice the application raised (see [Notices](#notices)). `notice` names its `key`, `occurrence` and `severity` (`info`, `warning` or `error`); `title` is the notice's title and `detail` its whole text. | `acknowledge` |
 | `knowledge` | A knowledge entry waiting for review. `knowledge` names its `entry_id`, `revision` and `kind`; `title` is the entry's title, or the start of its text when it has none, and `detail` is the start of its text (up to 500 characters). | `keep`, `drop` |
 
 Approvals, questions and recovery items also carry `session_id` (the public session
@@ -205,9 +205,18 @@ notice that is open, or that a person acknowledged, updates its title, text and 
 and keeps it one item; raising it after it was resolved opens a new `occurrence`, which
 is a new item with a new `id`. Resolving a resolved or unknown notice changes nothing.
 `PostgresNoticeStore` (`cayu.storage.notices_postgres`) shares notices between workers,
-`InMemoryNoticeStore` (`cayu.notices`) is for tests, and any `NoticeStore` works. Keys
-are at most 512 UTF-8 bytes, titles 512 characters and text 4096; title and text pass
-through the application's secret redactor when listed.
+`InMemoryNoticeStore` (`cayu.notices`) is for tests, and any `NoticeStore` works.
+
+A notice is never refused for being long. A stored notice is one durable record, bounded
+by Runtime's durable record limit (`DURABLE_EVENT_LIMITS`, as `NOTICE_RECORD_MAX_BYTES`):
+when its text, title or an acknowledgement's reason would take it past that, the largest of
+them is cut to fit and ends with a line saying it was cut and by which limit, and a warning
+is logged; a short reason on a notice whose text was cut stays whole. `app.raise_notice`
+and `app.acknowledge_notice` pass the title, text and reason through the application's
+secret redactor before storing them, so a cut never keeps part of a secret. A key is an identifier the stores index and
+the inbox carries in item ids, so it is bounded like a session id (`MAX_SESSION_ID_BYTES`
+UTF-8 bytes); a longer one is refused. The inbox lists, shows and serves each notice's
+whole title and text, through the application's secret redactor.
 
 A person acknowledges a notice with `{"decision": "acknowledge", "reason"?: "..."}` (or
 `cayu inbox acknowledge`): it leaves the inbox and its settlement names them. Repeating

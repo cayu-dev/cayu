@@ -21,10 +21,20 @@ The parts stand alone. :class:`NoticeStore` is the storage contract,
 (``cayu.storage.notices_postgres``) keep notices in a table of their own. A
 ``CayuApp(notice_store=...)`` lists them in its inbox and hands them to the
 human-attention receiver; nothing in Runtime requires one.
+
+A notice is never refused for being long, since what it reports may be. A stored notice is
+one durable record, bounded by ``DURABLE_EVENT_LIMITS``: the size of record Runtime stores
+and serves whole on its read surfaces. When a title, text or acknowledgement reason would
+take the record past it, the largest of them is cut to fit and ends with a line saying it
+was cut and by which limit, and a warning is logged. ``CayuApp`` redacts title, text and
+reason before the store sees them, so a cut never keeps part of a configured secret; code
+that writes to a ``NoticeStore`` directly passes text that is already redacted. A key is an identifier the stores index and
+the inbox carries in item ids, bounded like a session id (``MAX_SESSION_ID_BYTES``).
 """
 
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection
 from datetime import UTC, datetime
@@ -32,18 +42,30 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from cayu._validation import require_durable_clean_nonblank, require_durable_nonblank
+from cayu._validation import (
+    DURABLE_EVENT_LIMITS,
+    MAX_SESSION_ID_BYTES,
+    require_durable_clean_nonblank,
+    require_durable_nonblank,
+)
 
 NoticeSeverity = Literal["info", "warning", "error"]
 NoticeStatus = Literal["open", "acknowledged", "resolved"]
 NOTICE_SEVERITIES: tuple[NoticeSeverity, ...] = ("info", "warning", "error")
 NOTICE_STATUSES: tuple[NoticeStatus, ...] = ("open", "acknowledged", "resolved")
-#: Longest notice key, in UTF-8 bytes.
-NOTICE_KEY_MAX_BYTES = 512
-NOTICE_TITLE_MAX_CHARS = 512
-NOTICE_TEXT_MAX_CHARS = 4096
-#: The most notices one ``list_notices`` call returns.
-NOTICE_PAGE_MAX = 200
+#: Longest notice key, in UTF-8 bytes: an identifier the stores index (primary key) and the
+#: inbox carries in item ids, bounded like the session ids it carries the same way.
+NOTICE_KEY_MAX_BYTES = MAX_SESSION_ID_BYTES
+#: Largest stored notice, as compact UTF-8 JSON: one durable record served whole.
+NOTICE_RECORD_MAX_BYTES = DURABLE_EVENT_LIMITS.max_bytes
+#: Ends a field that was cut; it says only what is true of any field cut here.
+_CUT_MARK = (
+    f"\n[Cut to fit this notice within Runtime's {NOTICE_RECORD_MAX_BYTES}-byte durable "
+    "record limit.]"
+)
+#: What may be cut to fit a raised notice; the largest goes first.
+_CUTTABLE = ("text", "title")
+_LOG = logging.getLogger(__name__)
 
 
 class Notice(BaseModel):
@@ -86,19 +108,56 @@ def notice_key(value: object) -> str:
     return value
 
 
-def _text(value: object, field_name: str, limit: int) -> str:
+def _text(value: object, field_name: str) -> str:
     if type(value) is not str:
         raise TypeError(f"{field_name} must be a string.")
-    value = require_durable_nonblank(value, field_name)
-    if len(value) > limit:
-        raise ValueError(f"{field_name} must not exceed {limit} characters.")
-    return value
+    return require_durable_nonblank(value, field_name)
+
+
+def _record_bytes(notice: Notice) -> int:
+    return len(notice.model_dump_json().encode("utf-8"))
+
+
+def _fitted(notice: Notice, fields: tuple[str, ...]) -> Notice:
+    """``notice`` within ``NOTICE_RECORD_MAX_BYTES``, cutting the largest of ``fields`` first.
+
+    Each field is cut at most once, to the longest prefix that fits, so a short field (an
+    acknowledgement's reason) stays whole while a long one (the text) makes room. A field
+    cut before keeps one marker.
+    """
+
+    remaining = list(fields)
+    while _record_bytes(notice) > NOTICE_RECORD_MAX_BYTES:
+        present = [field for field in remaining if getattr(notice, field) is not None]
+        if not present:
+            raise ValueError(
+                f"Notice {notice.key!r} can't fit the {NOTICE_RECORD_MAX_BYTES}-byte durable "
+                f"record limit even with its {', '.join(fields)} cut."
+            )
+        field = max(present, key=lambda name: len(getattr(notice, name)))
+        remaining.remove(field)
+        value = getattr(notice, field).removesuffix(_CUT_MARK)
+        # The longest prefix whose record fits; JSON escaping makes size non-linear.
+        low, high = 0, len(value)
+        while low < high:
+            middle = (low + high + 1) // 2
+            trial = notice.model_copy(update={field: value[:middle] + _CUT_MARK})
+            if _record_bytes(trial) <= NOTICE_RECORD_MAX_BYTES:
+                low = middle
+            else:
+                high = middle - 1
+        notice = notice.model_copy(update={field: value[:low] + _CUT_MARK})
+        _LOG.warning(
+            "Notice %r: its %s was cut to fit the %d-byte durable record limit.",
+            notice.key,
+            field.removeprefix("acknowledged_"),
+            NOTICE_RECORD_MAX_BYTES,
+        )
+    return notice
 
 
 def _now() -> datetime:
-    # Millisecond precision, which every backend keeps.
-    now = datetime.now(UTC)
-    return now.replace(microsecond=now.microsecond // 1000 * 1000)
+    return datetime.now(UTC)
 
 
 def _statuses(statuses: Collection[NoticeStatus]) -> tuple[NoticeStatus, ...]:
@@ -138,14 +197,17 @@ class NoticeStore(ABC):
     async def list_notices(
         self,
         *,
+        limit: int,
         statuses: Collection[NoticeStatus] = ("open",),
         after: str | None = None,
-        limit: int = 50,
     ) -> list[Notice]:
-        """Notices in ``statuses``, ordered by key, starting after the key ``after``."""
+        """One page of notices in ``statuses``, ordered by key, after the key ``after``.
 
-        if type(limit) is not int or not 1 <= limit <= NOTICE_PAGE_MAX:
-            raise ValueError(f"limit must be 1 to {NOTICE_PAGE_MAX}.")
+        The caller chooses the page size and pages with ``after`` until a page is short.
+        """
+
+        if type(limit) is not int or limit < 1:
+            raise ValueError("limit must be a positive whole number.")
         return await self._list(
             _statuses(statuses), None if after is None else notice_key(after), limit
         )
@@ -164,20 +226,22 @@ class NoticeStore(ABC):
         """Open the notice, or update the open or acknowledged occurrence of it."""
 
         key = notice_key(key)
-        title = _text(title, "title", NOTICE_TITLE_MAX_CHARS)
-        text = None if text is None else _text(text, "text", NOTICE_TEXT_MAX_CHARS)
+        title = _text(title, "title")
+        text = None if text is None else _text(text, "text")
         if severity not in NOTICE_SEVERITIES:
             raise ValueError(f"severity must be one of {', '.join(NOTICE_SEVERITIES)}.")
 
         def change(current: Notice | None) -> Notice | None:
             now = _now()
             if current is not None and current.status != "resolved":
-                if (current.title, current.text, current.severity) == (title, text, severity):
-                    return None
-                return current.model_copy(
-                    update={"title": title, "text": text, "severity": severity, "updated_at": now}
+                updated = _fitted(
+                    current.model_copy(update={"title": title, "text": text, "severity": severity}),
+                    _CUTTABLE,
                 )
-            return Notice(
+                if updated == current:
+                    return None
+                return updated.model_copy(update={"updated_at": now})
+            fresh = Notice(
                 key=key,
                 occurrence=1 if current is None else current.occurrence + 1,
                 status="open",
@@ -187,6 +251,7 @@ class NoticeStore(ABC):
                 raised_at=now,
                 updated_at=now,
             )
+            return _fitted(fresh, _CUTTABLE)
 
         changed = await self._change(key, change)
         assert changed is not None
@@ -215,14 +280,14 @@ class NoticeStore(ABC):
         """
 
         key = notice_key(key)
-        by = None if by is None else _text(by, "by", NOTICE_TITLE_MAX_CHARS)
-        reason = None if reason is None else _text(reason, "reason", NOTICE_TEXT_MAX_CHARS)
+        by = None if by is None else _text(by, "by")
+        reason = None if reason is None else _text(reason, "reason")
 
         def change(current: Notice | None) -> Notice | None:
             if current is None or current.occurrence != occurrence or current.status != "open":
                 return None
             now = _now()
-            return current.model_copy(
+            acknowledged = current.model_copy(
                 update={
                     "status": "acknowledged",
                     "acknowledged_by": by,
@@ -231,6 +296,9 @@ class NoticeStore(ABC):
                     "updated_at": now,
                 }
             )
+            # Who acknowledged is an identity and is never cut. The largest free text makes
+            # room: a cut notice's text, and the reason only when it is itself the largest.
+            return _fitted(acknowledged, (*_CUTTABLE, "acknowledged_reason"))
 
         changed = await self._change(key, change)
         if changed is None or changed.occurrence != occurrence or changed.status != "acknowledged":
@@ -275,8 +343,7 @@ class InMemoryNoticeStore(NoticeStore):
 
 __all__ = [
     "NOTICE_KEY_MAX_BYTES",
-    "NOTICE_TEXT_MAX_CHARS",
-    "NOTICE_TITLE_MAX_CHARS",
+    "NOTICE_RECORD_MAX_BYTES",
     "InMemoryNoticeStore",
     "Notice",
     "NoticeConflict",

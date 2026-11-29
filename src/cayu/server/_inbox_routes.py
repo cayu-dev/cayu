@@ -535,7 +535,8 @@ def _notice_item(notice: Notice, cayu_app: Any) -> InboxItem:
         kind="notice",
         created_at=notice.raised_at,
         title=cayu_app.redact_json(notice.title),
-        detail=None if text is None else knowledge_excerpt(text, INBOX_DETAIL_CHARS) or None,
+        # The whole text: a notice is one bounded record (``NOTICE_RECORD_MAX_BYTES``).
+        detail=text,
         notice=_inbox_notice(notice),
         decisions=list(INBOX_DECISIONS["notice"]),
     )

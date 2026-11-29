@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from cayu.notices import Notice, NoticeSeverity, NoticeStore
 from cayu.runtime.application_lifecycle import _tracked_entrance
+
+_T = TypeVar("_T")
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
@@ -40,11 +42,13 @@ class NoticeEntrances:
         """Tell a person about something, with no session to pause: an inbox notice.
 
         Idempotent by ``key``: raising an open or acknowledged notice updates it, and
-        raising a resolved one opens a new occurrence (``cayu.notices``).
+        raising a resolved one opens a new occurrence (``cayu.notices``). Title and text
+        pass through the app's secret redactor before the store sees them, so a cut to
+        fit the record never keeps part of a secret the redactor would have hidden.
         """
 
         notice = await self._require_notice_store().raise_notice(
-            key, title, text=text, severity=severity
+            key, _redacted(self, title), text=_redacted(self, text), severity=severity
         )
         self._notices_changed()
         return notice
@@ -69,7 +73,13 @@ class NoticeEntrances:
         """Record that a person saw this occurrence of the notice (``NoticeStore``)."""
 
         notice = await self._require_notice_store().acknowledge_notice(
-            key, occurrence, by=by, reason=reason
+            key, occurrence, by=by, reason=_redacted(self, reason)
         )
         self._notices_changed()
         return notice
+
+
+def _redacted(app: CayuApp, value: _T) -> _T:
+    """Whole-value redaction before any cut; the store validates what isn't text."""
+
+    return cast("_T", app.redact_json(value)) if type(value) is str else value
