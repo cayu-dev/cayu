@@ -487,6 +487,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "SessionQuery": ("cayu.sessions.queries", "SessionQuery"),
     "SessionQueuedMessage": ("cayu.sessions.messaging", "SessionQueuedMessage"),
     "SessionQueuedMessagesPending": ("cayu.sessions.messaging", "SessionQueuedMessagesPending"),
+    "SessionRollover": ("cayu.sessions.rollover", "SessionRollover"),
     "SessionRunFenced": ("cayu.sessions.authority", "SessionRunFenced"),
     "SessionRuntimePublicationConflict": (
         "cayu.sessions._checkpoint_mutations",
@@ -992,6 +993,7 @@ PUBLIC_NAMES = [
     "SessionQuery",
     "SessionQueuedMessage",
     "SessionQueuedMessagesPending",
+    "SessionRollover",
     "SessionRunFenced",
     "SessionRuntimePublicationConflict",
     "SessionExecutionConfig",

@@ -60,6 +60,7 @@ GATED_ENTRANCES = frozenset(
         "resolve_user_input",
         "resume",
         "resume_pending_interruption_cascades",
+        "roll_over_session",
         "run",
         "run_event_watchers",
         "service_clarification",

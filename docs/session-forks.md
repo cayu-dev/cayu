@@ -45,6 +45,48 @@ with its checkpoint (`copy_checkpoint=True`).
   `unproven` otherwise.
 - **Running state.** Until it runs, a fork keeps the status the source had.
 
+## Rolling a session over
+
+A session that sleeps and wakes for weeks keeps one growing transcript. Compaction bounds
+what the model is sent, but the transcript and everything pinned to the session still grow.
+`CayuApp.roll_over_session(session_id)` carries such a session into a fresh one: it forks
+the session into a successor that keeps only the system prompt and seeds the successor's
+`context_compaction` checkpoint with the session's summary, followed by the messages after
+that summary rendered as text. The model then sees the same history in a few messages, and
+the successor is charged to the same budget, keeps the same agent, execution profile,
+labels and task, and names the source as its `parent_session_id`. The successor's
+`session.checkpointed` event with `reason: "session_rollover"` marks it as a rollover, and
+the source's direct children (`session_lineage`) list it.
+
+- The source must be `completed`, with nothing pending: an approval, a person's answer, an
+  unsettled tool round or a sleep is refused, as for any fork.
+- Its agent must use `CheckpointCompactionContextPolicy`, and its checkpoint must hold a
+  summary. `compact_session` makes one on request. Under size-based compaction the
+  successor also keeps the original user task, which that mode always sends verbatim.
+- `max_summary_chars` (default 32,000) refuses a rollover whose summary would be longer.
+- A session holding peer content is refused: the policy keeps that content typed under the
+  source's disclosure authority, and a summary in another session can't carry it.
+- The source is left as it was. Continue the successor; resuming the source continues the
+  old line of work beside it.
+- A successor belongs to the source's exact position: its run epoch, transcript length and
+  the seed built from them, recorded in the successor's `cayu:session_rollover` metadata.
+  Rolling over again from the same position returns the same successor; once the source
+  has moved on, a rollover starts a new one. A `successor_session_id` already used from
+  another position is refused with `ForkRequestConflict`.
+
+The result is a `SessionRollover` (`cayu.sessions`) with both session ids, how many source
+messages the successor kept, where the source's summary ended, how many later messages were
+written after it, and the summary's length. From the terminal, against the project's
+application:
+
+```console
+cayu session rollover SESSION_ID --successor-id SESSION_ID-2 --table
+```
+
+For recurring work, a scheduled task that starts a new session per run suits runs that share
+little; a session that sleeps between runs (`SleepUntilTool`) and is rolled over when it gets
+long suits work where each run builds on the last.
+
 ## Comparing forks
 
 `compare_session_forks(store, source_session_id)` (`cayu.sessions`) reads a source's

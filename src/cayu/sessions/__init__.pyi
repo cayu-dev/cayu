@@ -511,6 +511,7 @@ from cayu.sessions.requests import ForkSessionRequest as ForkSessionRequest
 from cayu.sessions.requests import InterruptSessionRequest as InterruptSessionRequest
 from cayu.sessions.requests import ResumeRequest as ResumeRequest
 from cayu.sessions.requests import RunRequest as RunRequest
+from cayu.sessions.rollover import SessionRollover as SessionRollover
 from cayu.sessions.store import SessionStore as SessionStore
 from cayu.sessions.summaries import EventSummary as EventSummary
 from cayu.sessions.summaries import SessionOperationalSnapshot as SessionOperationalSnapshot
@@ -887,6 +888,7 @@ __all__ = [
     "SessionQuery",
     "SessionQueuedMessage",
     "SessionQueuedMessagesPending",
+    "SessionRollover",
     "SessionRunFenced",
     "SessionRuntimePublicationConflict",
     "SessionStateSnapshot",

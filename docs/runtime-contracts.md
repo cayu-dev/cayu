@@ -633,7 +633,7 @@ lifespan, so build a new app instead.
 **Admission.** `aclose()` first seals admissions, which `seal_admissions()` also
 does on its own. Entrances that start or continue model or tool execution,
 verifiers, or workers then raise `ApplicationAdmissionsSealed`: `run`, `resume`,
-`fork_session`, `compact_session`, `replay_session`, `propose_tool_call`,
+`fork_session`, `roll_over_session`, `compact_session`, `replay_session`, `propose_tool_call`,
 `resolve_tool_approval`, `resolve_user_input`, `resolve_provider_operation`,
 `recover_tool_round`, `recover_tool_approval`, `recover_user_input`, `recover_incomplete_session`,
 `recover_incomplete_sessions`, `recover_model_completion_stage`,

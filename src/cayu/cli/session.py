@@ -56,6 +56,7 @@ from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.interactions import InteractionStatus
 from cayu.sessions.queries import SessionOrder, SessionQuery
 from cayu.sessions.records import EventRecord, SessionStatus
+from cayu.sessions.rollover import SESSION_ROLLOVER_DEFAULT_MAX_SUMMARY_CHARS, SessionRollover
 from cayu.sessions.store import SessionStore
 from cayu.sessions.transcript_queries import TranscriptQuery
 from cayu.storage import SQLiteSessionStore
@@ -544,6 +545,43 @@ def add_session_parser(subparsers: Any) -> None:
     )
     add_output_options(close_parser, formats=("json", "table"))
 
+    rollover_parser = commands.add_parser(
+        "rollover",
+        help="Continue a completed long-lived session in a fresh successor.",
+        description=(
+            "Start a successor of a completed session from its context summary: a fork "
+            "that keeps only the system prompt and starts from the session's compaction "
+            "summary followed by the messages after it. The agent must use "
+            "CheckpointCompactionContextPolicy and the session must hold a summary "
+            "(compact it first). A session waiting on an approval, an answer, a tool "
+            "round or a sleep, or holding peer content, is refused. The source is left as it was; continue the "
+            "successor instead. It opens the project's application in this process, as "
+            "`cayu session close` does."
+        ),
+    )
+    rollover_parser.add_argument("session_id")
+    rollover_parser.add_argument(
+        "--successor-id",
+        metavar="SESSION_ID",
+        help=(
+            "The successor's session id. Running again before the session moves on "
+            "returns the same successor."
+        ),
+    )
+    rollover_parser.add_argument(
+        "--max-summary-chars",
+        type=int,
+        default=SESSION_ROLLOVER_DEFAULT_MAX_SUMMARY_CHARS,
+        metavar="N",
+        help="Refuse when the successor's summary would be longer than this.",
+    )
+    rollover_parser.add_argument(
+        "--target",
+        metavar="MODULE:FACTORY",
+        help="Override project discovery with a module:factory target.",
+    )
+    add_output_options(rollover_parser, formats=("json", "table"))
+
     delete_parser = commands.add_parser(
         "delete",
         help="Delete every session the filters match, such as one person's sessions.",
@@ -671,6 +709,12 @@ def _run_session(args: argparse.Namespace) -> int:
         except (ValueError, OSError, RuntimeError) as exc:
             _render_session_error(str(exc), args.output_format, code="SESSION_CLOSE_FAILED")
             return 1
+    if args.session_command == "rollover":
+        try:
+            return _roll_over_session(args)
+        except (ValueError, OSError, RuntimeError) as exc:
+            _render_session_error(str(exc), args.output_format, code="SESSION_ROLLOVER_FAILED")
+            return 1
     if args.session_command == "delete":
         try:
             return _delete_sessions(args)
@@ -747,6 +791,50 @@ def _close_session(args: argparse.Namespace) -> int:
             f"it is {terminal_safe(str(payload['status']))}."
         )
     return 0
+
+
+def _roll_over_session(args: argparse.Namespace) -> int:
+    rollover = asyncio.run(_roll_over_local_session(args))
+    payload = {"schema_version": CLI_SCHEMA_VERSION, **rollover.model_dump(mode="json")}
+    if args.output_format == "json":
+        _render_detail("json", payload)
+    else:
+        print(
+            f"Rolled session {terminal_safe(rollover.source_session_id)} over into "
+            f"{terminal_safe(rollover.successor_session_id)}; its summary is "
+            f"{rollover.summary_chars} characters."
+        )
+    return 0
+
+
+async def _roll_over_local_session(args: argparse.Namespace) -> SessionRollover:
+    from cayu.cli.project import (
+        ProjectError,
+        build_project_app,
+        close_project_app,
+        project_context,
+        resolve_project,
+    )
+
+    try:
+        project = resolve_project(args.target, command="cayu session rollover")
+    except ProjectError as exc:
+        raise ValueError(str(exc)) from None
+    with project_context(project.root):
+        try:
+            app = build_project_app(project.target, command="Session rollover")
+        except ProjectError as exc:
+            raise ValueError(str(exc)) from None
+        try:
+            return await app.roll_over_session(
+                args.session_id,
+                successor_session_id=args.successor_id,
+                max_summary_chars=args.max_summary_chars,
+            )
+        except KeyError:
+            raise ValueError(f"Session not found: {args.session_id}") from None
+        finally:
+            await close_project_app(app)
 
 
 #: Sessions one `cayu session delete` request to an Agent deletes.

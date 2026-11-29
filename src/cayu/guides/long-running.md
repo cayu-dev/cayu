@@ -272,6 +272,16 @@ subagent sleeps too, and a foreground parent's call waits for it. Rounds that pa
 for approval and task-backed runs without a task worker don't sleep: the call
 returns an error result instead.
 
+Recurring work fits one of two shapes. A scheduled task that starts a new session
+per run keeps each run small, but a run knows only what earlier runs wrote to
+knowledge. One session that sleeps between runs remembers everything, but its
+transcript grows for its whole life. For the second, give the agent
+`CheckpointCompactionContextPolicy` and, when a completed session has grown
+long, call `await app.roll_over_session(session_id)` (or `cayu session rollover
+SESSION_ID`): it starts a successor fork with only the system prompt, seeded with
+the session's compaction summary and the messages after it, and you continue the
+successor. Deep guide: [session forks](https://github.com/cayu-dev/cayu/blob/main/docs/session-forks.md).
+
 ## Event retry policy
 
 Choose the event's completion contract before setting timeouts. A service that
