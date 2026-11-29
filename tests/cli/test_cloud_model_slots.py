@@ -58,7 +58,9 @@ def test_models_list_prints_a_table_or_the_json_envelope(
     assert table[0].split() == ["SLOT", "MODEL", "SOURCE", "APPROVED", "DECLARED"]
     assert table[1].split() == ["primary", "bedrock/claude-opus-4-1", "bound", "yes", "yes"]
     assert table[2].split() == ["fast", "-", "unbound", "unknown", "no"]
-    assert table[-1] == ("Approved models: bedrock/claude-opus-4-1, bedrock/claude-sonnet-4-5")
+    assert table[-3] == ("Approved models: bedrock/claude-opus-4-1, bedrock/claude-sonnet-4-5")
+    # A Cayu Cloud from before model bounds answers no `models`.
+    assert table[-1] == "Model bounds: not shown (needs a Cayu Cloud that serves model bounds)"
 
     assert main(["cloud", "models", "list", "--application", "support-desk", "--json"]) == 0
     output = json.loads(capsys.readouterr().out)
@@ -119,7 +121,82 @@ def test_models_list_keeps_unknown_approvals_unless_the_agent_uses_its_own_provi
     table = _listed_table(cloud, capsys, listing)
     assert table[1].split() == ["primary", "bedrock/claude-opus-4-1", "bound", "yes", "yes"]
     assert table[2].split() == ["fast", "-", "unbound", "unknown", "no"]
-    assert table[-1] == "Approved models: unknown"
+    assert "Approved models: unknown" in table
+
+
+_LIMITS = [
+    {
+        "id": "bedrock/claude-opus-4-1",
+        "max_input_tokens": 200000,
+        "max_output_tokens": 32000,
+        "wire_apis": ["chat_completions", "anthropic_messages"],
+        "features": ["tools", "vision"],
+        "reasoning_efforts": [],
+    },
+    {
+        "id": "bedrock/claude-sonnet-4-5",
+        "max_input_tokens": 200000,
+        "max_output_tokens": 64000,
+        "wire_apis": ["chat_completions"],
+        "features": [],
+        "reasoning_efforts": ["low", "high"],
+    },
+]
+
+
+def test_models_list_shows_what_the_gateway_serves_each_model_with(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    listing = {**_LISTING, "model_provider": "gateway", "models": _LIMITS}
+
+    table = _listed_table(cloud, capsys, listing)
+    start = table.index("Approved models: bedrock/claude-opus-4-1, bedrock/claude-sonnet-4-5")
+    assert table[start + 2].split() == [
+        "MODEL", "MAX", "INPUT", "MAX", "OUTPUT", "WIRE", "APIS", "FEATURES"
+    ]  # fmt: skip
+    assert table[start + 3].split() == [
+        "bedrock/claude-opus-4-1",
+        "200000",
+        "32000",
+        "chat_completions,",
+        "anthropic_messages",
+        "tools,",
+        "vision",
+    ]
+    assert table[start + 4].split() == [
+        "bedrock/claude-sonnet-4-5",
+        "200000",
+        "64000",
+        "chat_completions",
+        "-",
+    ]
+    assert len(table) == start + 5
+
+    assert main(["cloud", "models", "list", "--application", "support-desk", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["result"]["models"] == _LIMITS
+
+
+@pytest.mark.parametrize(
+    ("models", "line"),
+    [
+        (None, "Model bounds: unknown (Cayu Cloud couldn't read the Gateway's catalog)"),
+        ([], "Model bounds: none (the Gateway serves none of these models)"),
+    ],
+    ids=["unreadable", "none-served"],
+)
+def test_models_list_says_when_cloud_has_no_model_bounds(
+    cloud, capsys: pytest.CaptureFixture[str], models: list | None, line: str
+) -> None:
+    table = _listed_table(cloud, capsys, {**_LISTING, "models": models})
+    assert table[-1] == line
+
+
+def test_models_list_shows_no_bounds_for_an_agent_on_its_own_provider(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    listing = {**_LISTING, "model_provider": "own", "approved_models": None, "models": None}
+    table = _listed_table(cloud, capsys, listing)
+    assert not any(line.startswith(("Model bounds", "MODEL")) for line in table)
 
 
 def test_bind_and_unbind_a_model_slot(cloud, capsys: pytest.CaptureFixture[str]) -> None:

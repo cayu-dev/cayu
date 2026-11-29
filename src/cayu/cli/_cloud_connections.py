@@ -557,7 +557,40 @@ def render_models(outcome: Mapping[str, Any]) -> str:
         lines.append(
             "Approved models: " + ("unknown" if approved is None else ", ".join(approved) or "none")
         )
+        lines.extend(_model_limits(result))
     return "\n".join(lines)
+
+
+def _model_limits(result: Mapping[str, Any]) -> list[str]:
+    """What the Gateway serves each approved or slot model with, as a table under the slots."""
+
+    if "models" not in result:
+        return ["", "Model bounds: not shown (needs a Cayu Cloud that serves model bounds)"]
+    models = result["models"]
+    if models is None:
+        return ["", "Model bounds: unknown (Cayu Cloud couldn't read the Gateway's catalog)"]
+    if not models:
+        return ["", "Model bounds: none (the Gateway serves none of these models)"]
+    return [
+        "",
+        *_table(
+            ("MODEL", "MAX INPUT", "MAX OUTPUT", "WIRE APIS", "FEATURES"),
+            [
+                (
+                    str(item.get("id")),
+                    _tokens(item.get("max_input_tokens")),
+                    _tokens(item.get("max_output_tokens")),
+                    ", ".join(item.get("wire_apis") or ()) or "-",
+                    ", ".join(item.get("features") or ()) or "-",
+                )
+                for item in models
+            ],
+        ),
+    ]
+
+
+def _tokens(value: object) -> str:
+    return str(value) if isinstance(value, int) and not isinstance(value, bool) else "-"
 
 
 #: A connection check's own failures in words, for a Cayu Cloud that doesn't say them itself

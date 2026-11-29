@@ -3346,7 +3346,13 @@ cayu cloud connections unbind primary --model --application support-desk
 the approved models; `--json` prints the JSON envelope. An Agent that calls its own model
 provider rather than the Gateway isn't gated by approvals: its slots show `not gated` and the
 approved models `not checked` (this needs a Cayu Cloud that reports the Agent's model provider;
-an older one shows `unknown`). Developers bind the slots of Agents they
+an older one shows `unknown`). Below the approved models, a table shows what the Gateway serves
+each approved or slot model with: its input and output token bounds, the wire APIs that serve it
+and its features, read as the person signed in, with no Gateway key. Set an Agent's output
+length within that bound. `--json` has them in `result.models` (`id`, `max_input_tokens`,
+`max_output_tokens`, `wire_apis`, `features`, `reasoning_efforts`); `models` is null when Cayu
+Cloud couldn't read the Gateway's catalog or the Agent uses its own provider, and absent from
+a Cayu Cloud that doesn't serve model bounds yet, where the table says so. Developers bind the slots of Agents they
 can change; Cloud refuses a model that isn't approved (`model_not_approved`). The Agent reads its
 bindings in the background and resolves its slot when a session starts, so a binding changes new
 sessions only; resumed sessions keep their model. A slot nobody bound uses its declared default.
