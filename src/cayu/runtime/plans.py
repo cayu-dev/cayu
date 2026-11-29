@@ -29,10 +29,6 @@ from cayu.messages import Message, ToolResultPart
 UPDATE_PLAN_TOOL_NAME = "update_plan"
 #: Key of the plan in an ``update_plan`` result's structured data.
 PLAN_RESULT_KEY = "plan"
-#: Most steps one plan holds.
-MAX_PLAN_STEPS = 50
-#: Longest step title, in characters.
-MAX_PLAN_STEP_CHARS = 500
 
 
 class PlanStepStatus(StrEnum):
@@ -62,8 +58,6 @@ class PlanStep(BaseModel):
             raise ValueError("title must not be blank.")
         if any(unicodedata.category(character) == "Cc" for character in value):
             raise ValueError("title must be one line without control characters.")
-        if len(value) > MAX_PLAN_STEP_CHARS:
-            raise ValueError(f"title must be at most {MAX_PLAN_STEP_CHARS} characters.")
         return value
 
     @property
@@ -72,45 +66,39 @@ class PlanStep(BaseModel):
 
 
 class Plan(BaseModel):
-    """The model's steps, in order. An empty plan has no open steps."""
+    """The model's steps, in order. An empty plan has no open steps.
+
+    A plan has no step or length cap of its own. It is written in one tool call,
+    so one model response bounds it, and the call's completed event, which
+    carries its arguments and result, is held to the durable event limit like
+    any tool call's: a larger plan is returned to the model as an error naming
+    the durable record limit, and the previous plan stays.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
     steps: tuple[PlanStep, ...] = ()
 
-    @field_validator("steps")
-    @classmethod
-    def validate_steps(cls, value: tuple[PlanStep, ...]) -> tuple[PlanStep, ...]:
-        if len(value) > MAX_PLAN_STEPS:
-            raise ValueError(f"A plan holds at most {MAX_PLAN_STEPS} steps.")
-        return value
-
     @property
     def open_steps(self) -> tuple[PlanStep, ...]:
         return tuple(step for step in self.steps if step.open)
 
-    def render(self) -> str:
-        """Return the plan as numbered lines, one step per line."""
 
-        return "\n".join(
-            f"{number}. [{step.status.value}] {step.title}"
-            for number, step in enumerate(self.steps, start=1)
-        )
-
-
-def render_plan_as_data(plan: Plan, *, tool_name: str, open_only: bool = False) -> str:
+def render_plan_as_data(plan: Plan, *, tool_name: str, numbers: Iterable[int] | None = None) -> str:
     """Return the plan's steps as model-facing data: a notice and one escaped JSON array.
 
     Step titles are model-written and can repeat text the model read from an
     untrusted source, so they are shown as JSON data with ``<``, ``>`` and ``&``
     escaped, under a notice that they are the model's own notes and carry no
-    instructions. Use it wherever a plan is shown back to the model.
+    instructions. Use it wherever a plan is shown back to the model. ``numbers``
+    keeps only those steps (numbered from 1), each with its own number.
     """
 
+    kept = None if numbers is None else frozenset(numbers)
     items = [
         {"number": number, "status": step.status.value, "title": step.title}
         for number, step in enumerate(plan.steps, start=1)
-        if step.open or not open_only
+        if kept is None or number in kept
     ]
     serialized = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
     serialized = serialized.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
@@ -162,8 +150,6 @@ def current_plan(
 
 
 __all__ = [
-    "MAX_PLAN_STEPS",
-    "MAX_PLAN_STEP_CHARS",
     "PLAN_RESULT_KEY",
     "UPDATE_PLAN_TOOL_NAME",
     "Plan",

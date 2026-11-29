@@ -10034,29 +10034,49 @@ won't let a session complete while the model's plan has open steps. The plan is
 data of the latest `tool_name` result with `is_error=False`, which `PlanTool`
 writes on every call. A step is open while it is `pending` or `in_progress`.
 With no plan, or with every step `done` or `skipped`, the policy completes.
-Otherwise it continues with a reminder listing the open steps, counted and
-receipted the way `RequireFinalTool` counts its reminders, and once
-`max_reminders` are spent in the turn it interrupts or fails the session with
-`{"reminders", "open_steps"}` metadata. Its execution-profile identity is
+Otherwise it continues with a reminder, counted and receipted the way
+`RequireFinalTool` counts its reminders, and once `max_reminders` are spent in
+the turn it interrupts or fails the session. The reminder gives the number of
+open steps and lists them, with their numbers, as escaped data (see below), so
+it works without `PlanContextPolicy` even after compaction has dropped the
+`update_plan` call and result. It is a transcript message, held to the durable
+document limit. Every plan the tool accepts fits, because the reminder lists a
+subset of what the `update_plan` result already carries under the smaller
+durable event limit. Otherwise it lists the first open steps that fit and says
+how many more there are. The decision's metadata carries counts only
+(`open_step_count`, `listed_open_step_count` on a reminder, `first_open_step`,
+`plan_tool_name`, and `reminder` or `reminders`), so it stays within the durable
+metadata limit whatever the plan's size. Its execution-profile identity is
 derived from its configuration.
 
 `PlanTool` (`update_plan`, `ToolEffect.NONE`, not parallel-safe) takes the whole
-plan, at most 50 steps of at most 500 characters each on one line, and replaces
-the previous one; an invalid plan returns an error result and leaves the
-previous plan in place. Because the plan is a tool result in the durable
-transcript, it needs no storage of its own and survives restarts, and checkpoint
-compaction, which keeps the durable transcript intact, doesn't lose it.
+plan, each step title on one line, and replaces the previous one; an invalid
+plan returns an error result and leaves the previous plan in place. A plan has
+no step or length cap of its own. One model response bounds it, and the call's
+`tool.call.completed` event, which carries the arguments and the result, is held
+to the durable event limit like any tool call's, so a larger plan reaches the
+model as an `invalid_tool_output` error naming the durable record limit and the
+previous plan stays. Providers send the model a result's `content` and never
+its `structured` data, so `content` carries the plan as the model reads it (a
+count line and the steps as escaped data), and `structured` carries the same
+plan for `current_plan`. Because the plan is a tool result in the durable
+transcript, it needs no storage of its own and
+survives restarts, and checkpoint compaction, which keeps the durable transcript
+intact, doesn't lose it.
 
 Step titles are model-written and may repeat text from an untrusted source, so
 nothing shows them back with more authority than the tool result they came
-from. `RequirePlanDone` reminders and `PlanContextPolicy` both show steps as
-one JSON array with `<`, `>` and `&` escaped, under a notice that they are the
-model's own notes and not instructions, in a user message, never a system
+from. The `update_plan` result, `RequirePlanDone` reminders and `PlanContextPolicy`
+show steps as one JSON array with `<`, `>` and `&` escaped, under a notice that
+they are the model's own notes and not instructions, and never in a system
 message.
 
 `PlanContextPolicy(base_policy, tool_name="update_plan")` wraps a context policy
 and appends one user message with the plan after the base policy's context
-while any step is open. The message is not stored in the transcript. Wrapping is
+while any step is open. The message is not stored in the transcript or in any
+event; it goes only to the provider, so the model's context is its limit: the
+base policy's compaction makes room for it, and a plan that cannot fit fails
+the request with the provider's context-overflow error. Wrapping is
 transparent to the base policy: its size estimates, provider counts and
 cache-prefix requests include the message, its checkpoint updates pass through,
 and its `ContextRequest.reproject_previous_input` callback re-adds the plan as it

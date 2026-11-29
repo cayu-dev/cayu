@@ -5,12 +5,11 @@ from typing import Any
 from pydantic import ValidationError
 
 from cayu.runtime.plans import (
-    MAX_PLAN_STEP_CHARS,
-    MAX_PLAN_STEPS,
     UPDATE_PLAN_TOOL_NAME,
     Plan,
     PlanStepStatus,
     plan_result_data,
+    render_plan_as_data,
 )
 from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
 from cayu.tools.display import ToolDisplay
@@ -50,7 +49,6 @@ class PlanTool(Tool):
             "properties": {
                 "steps": {
                     "type": "array",
-                    "maxItems": MAX_PLAN_STEPS,
                     "items": {
                         "type": "object",
                         "additionalProperties": False,
@@ -58,7 +56,6 @@ class PlanTool(Tool):
                             "title": {
                                 "type": "string",
                                 "minLength": 1,
-                                "maxLength": MAX_PLAN_STEP_CHARS,
                                 "description": "What the step does, in a few words on one line.",
                             },
                             "status": {
@@ -90,5 +87,11 @@ class PlanTool(Tool):
             content = "Plan cleared."
         else:
             open_count = len(plan.open_steps)
-            content = f"Plan updated ({open_count} of {len(plan.steps)} open):\n{plan.render()}"
+            # Providers send the model a result's ``content``, never ``structured``,
+            # so ``content`` carries the plan the model reads; ``structured`` carries
+            # the same plan for ``current_plan``.
+            content = (
+                f"Plan updated: {open_count} of {len(plan.steps)} steps open.\n"
+                f"{render_plan_as_data(plan, tool_name=self.spec.name)}"
+            )
         return ToolResult(content=content, structured=plan_result_data(plan))

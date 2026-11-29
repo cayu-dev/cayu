@@ -16,7 +16,7 @@ from cayu.messages import (
     detach_message,
 )
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
-from cayu.runtime.plans import UPDATE_PLAN_TOOL_NAME, current_plan, render_plan_as_data
+from cayu.runtime.plans import UPDATE_PLAN_TOOL_NAME, Plan, current_plan, render_plan_as_data
 
 if TYPE_CHECKING:
     from cayu.runtime.model_steps import AssistantStepResult, StepClassification
@@ -349,9 +349,10 @@ class RequirePlanDone(LoopPolicy):
 
     The plan is the one ``PlanTool`` records (see :func:`cayu.runtime.current_plan`).
     A step is open while it is ``pending`` or ``in_progress``. When the model stops
-    with open steps, this policy appends a reminder that lists them and lets the
-    model continue, up to ``max_reminders`` times in one turn, and then interrupts
-    (or fails) the session with a reason. A session with no plan, or whose steps
+    with open steps, this policy appends a reminder that lists the open steps, as
+    escaped data under the same "your own notes" notice as every plan the model
+    is shown, and lets the model continue, up to ``max_reminders`` times in one
+    turn, and then interrupts (or fails) the session with a reason. A session with no plan, or whose steps
     are all ``done`` or ``skipped``, completes as usual.
 
     Reminders are counted the way ``RequireFinalTool`` counts them: from this
@@ -363,6 +364,7 @@ class RequirePlanDone(LoopPolicy):
         self,
         *,
         tool_name: str = UPDATE_PLAN_TOOL_NAME,
+        # The same default as RequireFinalTool, so the two before-stop policies agree.
         max_reminders: int = 2,
         on_exhausted: BeforeStopAction = BeforeStopAction.INTERRUPT,
     ) -> None:
@@ -410,19 +412,27 @@ class RequirePlanDone(LoopPolicy):
                 reminders += 1
                 continue
             break
-        metadata = {"open_steps": [step.title for step in open_steps]}
+        open_numbers = [number for number, step in enumerate(plan.steps, start=1) if step.open]
         if reminders < self._max_reminders:
-            # Titles are model-written: show them as escaped data, never as prose.
+            message, listed = self._reminder(plan, open_numbers)
             return BeforeStopDecision.continue_with(
-                Message.text(
-                    "user",
-                    f"Your plan still has {len(open_steps)} open step(s). Finish them, or call "
-                    f"{self._tool_name} to mark each one done or skipped, before you stop.\n"
-                    f"{render_plan_as_data(plan, tool_name=self._tool_name, open_only=True)}",
-                ),
+                message,
                 reason="plan has open steps",
-                metadata={"reminder": reminders + 1, **metadata},
+                # Counts and a step number only: the decision's metadata stays small
+                # whatever the plan's size, inside the durable metadata limit.
+                metadata={
+                    "reminder": reminders + 1,
+                    "open_step_count": len(open_numbers),
+                    "listed_open_step_count": listed,
+                    "first_open_step": open_numbers[0],
+                    "plan_tool_name": self._tool_name,
+                },
             )
+        metadata = {
+            "open_step_count": len(open_numbers),
+            "first_open_step": open_numbers[0],
+            "plan_tool_name": self._tool_name,
+        }
         reason = (
             f"Turn ended with {len(open_steps)} open plan step(s) after {reminders} reminder(s)."
         )
@@ -430,6 +440,47 @@ class RequirePlanDone(LoopPolicy):
         if self._on_exhausted == BeforeStopAction.FAIL:
             return BeforeStopDecision.fail(reason, metadata=metadata)
         return BeforeStopDecision.interrupt(reason, metadata=metadata)
+
+    def _reminder(self, plan: Plan, open_numbers: list[int]) -> tuple[Message, int]:
+        """Return the reminder listing as many open steps as one message holds.
+
+        The reminder is a transcript message, held to the durable document limit.
+        It lists every open step whenever that fits, which any plan the tool's
+        result admits does; otherwise it lists the first ones and says how many
+        more there are, so it never overruns the limit or claims more than it shows.
+        """
+
+        def build(count: int) -> Message:
+            rest = len(open_numbers) - count
+            text = (
+                f"Your plan still has {len(open_numbers)} open step(s). Finish them, or call "
+                f"{self._tool_name} to mark each one done or skipped, before you stop."
+            )
+            if rest:
+                text += (
+                    f" {rest} of them are not listed below: listing them would exceed the "
+                    f"durable document limit of one message. Your latest {self._tool_name} "
+                    "result lists every step."
+                )
+            listed = render_plan_as_data(
+                plan, tool_name=self._tool_name, numbers=open_numbers[:count]
+            )
+            return Message.text("user", f"{text}\n{listed}")
+
+        def fits(count: int) -> Message | None:
+            try:
+                return build(count)
+            except ValueError:
+                return None
+
+        message = fits(len(open_numbers))
+        if message is not None:
+            return message, len(open_numbers)
+        low, high = 0, len(open_numbers)
+        while low < high - 1:
+            middle = (low + high) // 2
+            low, high = (middle, high) if fits(middle) is not None else (low, middle)
+        return build(low), low
 
 
 def copy_before_stop_decision(decision: BeforeStopDecision) -> BeforeStopDecision:

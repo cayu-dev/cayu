@@ -614,7 +614,9 @@ titles are the model's own writing, so they are shown as escaped data in a user
 message marked as the agent's notes, never with system authority.
 `RequirePlanDone()` in `loop_policies` won't let the session complete while a
 step is open: it reminds the model with the open steps, up to `max_reminders`
-times a turn, and then interrupts (or fails) the session. Read the plan
+times a turn, and then interrupts (or fails) the session. The reminder lists the
+open steps itself, so it works without `PlanContextPolicy`;
+`PlanContextPolicy` keeps the whole plan in view on every request. Read the plan
 yourself with `current_plan(messages)` from `cayu.runtime`.
 
 ```python
