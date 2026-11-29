@@ -278,16 +278,30 @@ settings, and Cayu keeps its occurrences:
   when the application starts; it converges on the occurrence already queued.
 - `misfire_policy` says what happens to occurrences missed while nothing published
   or ran them. `SKIP` (the default) goes on with the next future occurrence, and an
-  occurrence that starts more than `misfire_grace_seconds` (60) late completes with
-  `{"series_skipped": true}` without running the handler. `FIRE_ONCE` runs the latest
+  occurrence that a worker first picks up more than `misfire_grace_seconds` (60)
+  late completes with `{"series_skipped": true}` without running the handler. `FIRE_ONCE` runs the latest
   missed occurrence once.
 - To pause, have `series_for` return `None`: the queued occurrence completes with
   `{"series_paused": true}` without running the handler, and nothing more is
   published. To cancel it at once instead, use `cancel_scheduled_task` on it. To
   resume, call `publish_next_occurrence(task_store, series, after=now)`; it steps
   over a future occurrence that was cancelled and queues the one after it.
-- The template can't have a `retry_policy`. A failed occurrence ends; the next one
-  still runs.
+- An occurrence that a misfire rule jumps to records the occurrences it jumped over,
+  which were never queued, in `metadata["cayu_series"]["missed"]` as `count`,
+  `first_at` and `last_at`. Nothing counts as missed before a series' first
+  occurrence or while it was paused.
+- Without a retry policy, a failed occurrence ends and the next one still runs. Give
+  the series a `retry_policy=TaskRetryPolicy(...)` (not the template) and every
+  occurrence becomes its own [retry series](runtime-contracts.md): the handler
+  returns a `TaskRetryAttemptReport`, and a retryable failure queues the next
+  attempt of the same occurrence while the series goes on with the next occurrence.
+  Every attempt publishes the next occurrence, planning from when the store first
+  admitted the occurrence, so all of them queue the same one, and an attempt that
+  follows one lost before it published still publishes. An occurrence is skipped on
+  every attempt when it was first admitted late and runs on every attempt when it
+  was admitted on time. A paused or skipped one settles as a succeeded attempt with
+  the same result. The policy can't set `max_elapsed_seconds`, because an
+  occurrence is queued before it is due.
 - A local time that a daylight-saving change skips doesn't occur that day, and one
   it repeats occurs once. `next_occurrence` and `last_occurrence` compute times
   without a store.
@@ -327,6 +341,9 @@ await run_task_worker(
 - Without `series_for`, `series_task_handler` reads the stored series: an occurrence
   of a paused or deleted series completes as `series_paused`, and the wrapper
   publishes nothing itself.
+- `TaskSeriesState.missed_occurrences` adds up the occurrences the series jumped
+  over, and `last_missed_at` is the latest of them; `cayu task series show ID`
+  prints both, with the retry policy's `max_attempts`.
 - A paused series queues nothing when an occurrence ends. Resuming queues the next
   occurrence after now if nothing is queued, stepping over future occurrences that
   were cancelled. Deleting a series leaves its tasks.

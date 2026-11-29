@@ -15,14 +15,17 @@ from cayu.tasks import (
     TaskCreate,
     TaskRecurrence,
     TaskSeries,
+    TaskSeriesState,
     occurrence_task_id,
     series_task_handler,
 )
 from cayu.tasks.memory import InMemoryTaskStore
 from cayu.tasks.queries import TaskQuery
-from cayu.tasks.records import Task, TaskStatus
+from cayu.tasks.records import Task, TaskRetryPolicy, TaskStatus
+from cayu.tasks.retry import TaskRetryAttemptDisposition, TaskRetryAttemptReport
 from cayu.tasks.scheduling import TaskScheduleCancelRequest
 from cayu.tasks.store import TaskStore
+from cayu.tasks.worker import run_task_worker
 
 BACKENDS = ["memory", "sqlite", "postgres"]
 
@@ -244,3 +247,114 @@ def test_a_template_an_occurrence_could_not_use_is_refused() -> None:
             recurrence=TaskRecurrence(every_seconds=3600, start_at=datetime.now(UTC)),
             task=TaskCreate(type="digest", restartable=True),
         )
+
+
+def test_occurrences_the_series_jumped_over_are_recorded() -> None:
+    async def scenario() -> None:
+        start = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=5)
+        clock = {"now": start + timedelta(seconds=5)}
+        store = InMemoryTaskStore(clock=lambda: clock["now"], ownership_clock=lambda: clock["now"])
+        saved = await store.save_task_series(_series("s5", start))
+        assert (saved.missed_occurrences, saved.last_missed_at) == (0, None)
+
+        # The first occurrence ends five hours late: the four hourly occurrences
+        # due meanwhile, and the one due now, were never queued.
+        clock["now"] = start + timedelta(hours=5, minutes=30)
+        await _finish(store, "digest-s5")
+        state = await store.load_task_series("s5")
+        assert state is not None
+        assert state.missed_occurrences == 5
+        assert state.last_missed_at == start + timedelta(hours=5)
+        assert state.next_task_id == occurrence_task_id("s5", start + timedelta(hours=6))
+        queued = await store.load_task(state.next_task_id)
+        assert queued is not None
+        assert queued.metadata["cayu_series"]["missed"] == {
+            "count": 5,
+            "first_at": (start + timedelta(hours=1)).isoformat(),
+            "last_at": (start + timedelta(hours=5)).isoformat(),
+        }
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_failed_occurrence_is_retried_and_the_series_goes_on(
+    backend: str, tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    async def scenario() -> None:
+        store = _store(backend, tmp_path, request)
+        app = CayuApp(task_store=store, enable_logging=False)
+        start = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=5)
+        retry = TaskRetryPolicy(max_attempts=2, initial_backoff_seconds=0.0)
+        await store.save_task_series(_series("s6", start, retry_policy=retry))
+
+        async def handler(_app: CayuApp, task: Task, _worker_id: str) -> TaskRetryAttemptReport:
+            assert task.retry_series is not None
+            if task.retry_series.attempt == 1:
+                return TaskRetryAttemptReport(
+                    idempotency_key=f"failed:{task.id}",
+                    disposition=TaskRetryAttemptDisposition.RETRYABLE_FAILURE,
+                    error={"code": "flaky"},
+                )
+            return TaskRetryAttemptReport(
+                idempotency_key=f"done:{task.id}",
+                disposition=TaskRetryAttemptDisposition.SUCCEEDED,
+                result={"ok": True},
+            )
+
+        ran = await run_task_worker(
+            app,
+            store,
+            series_task_handler(store, handler),
+            worker_id="worker",
+            max_tasks=2,
+            reclaim=False,
+            recover_interrupted_handoffs=False,
+        )
+        assert ran == 2
+        tasks = await store.list_tasks(TaskQuery(type="digest-s6"))
+        assert sorted(task.status.value for task in tasks) == ["completed", "failed", "pending"]
+        state = await store.load_task_series("s6")
+        assert state is not None
+        assert state.next_task_id == occurrence_task_id("s6", start + timedelta(hours=1))
+        await app.aclose()
+        await _close(store)
+
+    asyncio.run(scenario())
+
+
+def test_occurrences_due_while_paused_are_not_missed() -> None:
+    async def scenario() -> None:
+        start = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=5)
+        clock = {"now": start + timedelta(seconds=5)}
+        store = InMemoryTaskStore(clock=lambda: clock["now"], ownership_clock=lambda: clock["now"])
+        await store.save_task_series(_series("s7", start))
+        await _finish(store, "digest-s7")
+        # Paused before the next occurrence was due and resumed hours later: the
+        # occurrence queued before the pause is still queued.
+        clock["now"] = start + timedelta(minutes=30)
+        await store.set_task_series_paused("s7", True)
+        clock["now"] = start + timedelta(hours=5, minutes=30)
+        resumed = await store.set_task_series_paused("s7", False)
+        assert resumed.next_task_id == occurrence_task_id("s7", start + timedelta(hours=1))
+        assert resumed.resumed_at == clock["now"]
+
+        await _finish(store, "digest-s7")
+        state = await store.load_task_series("s7")
+        assert state is not None and state.next_task_id is not None
+        assert (state.missed_occurrences, state.last_missed_at, state.resumed_at) == (0, None, None)
+        queued = await store.load_task(state.next_task_id)
+        assert queued is not None and "missed" not in queued.metadata["cayu_series"]
+
+    asyncio.run(scenario())
+
+
+def test_a_series_without_retries_or_misses_keeps_its_stored_shape() -> None:
+    import json
+
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    state = TaskSeriesState(series=_series("s8", start), revision=1, updated_at=start)
+    stored = json.loads(state.model_dump_json())
+    assert set(stored) == {"series", "paused", "revision", "next_task_id", "updated_at"}
+    assert "retry_policy" not in stored["series"]
+    assert TaskSeriesState.model_validate_json(state.model_dump_json()) == state

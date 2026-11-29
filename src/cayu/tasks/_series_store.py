@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from datetime import datetime
+from typing import Any
 
 from cayu._clock import normalize_utc_datetime
 from cayu.tasks.creation import _task_from_create, copy_task_create
@@ -36,8 +37,15 @@ def paused_series_state(
 ) -> TaskSeriesState:
     if existing.paused is paused:
         return existing
+    # Resuming marks the end of the pause, so an occurrence still queued from before it
+    # doesn't count the occurrences due during the pause as missed when it ends.
     return existing.model_copy(
-        update={"paused": paused, "revision": existing.revision + 1, "updated_at": now}
+        update={
+            "paused": paused,
+            "revision": existing.revision + 1,
+            "updated_at": now,
+            "resumed_at": None if paused else now,
+        }
     )
 
 
@@ -75,16 +83,25 @@ def _taken(existing: Task | None) -> bool:
 
 
 def _advanced(
-    state: TaskSeriesState, at: datetime | None, existing: Task | None, now: datetime
+    state: TaskSeriesState,
+    at: datetime | None,
+    existing: Task | None,
+    now: datetime,
+    missed: dict[str, Any] | None,
 ) -> tuple[TaskSeriesState, Task | None]:
+    update: dict[str, Any] = {"updated_at": now, "resumed_at": None}
+    # An occurrence already queued had its jump recorded when it was queued.
+    if missed is not None and (at is None or existing is None):
+        update["missed_occurrences"] = state.missed_occurrences + missed["count"]
+        update["last_missed_at"] = datetime.fromisoformat(missed["last_at"])
     if at is None:
-        return state.model_copy(update={"next_task_id": None, "updated_at": now}), None
+        return state.model_copy(update={**update, "next_task_id": None}), None
     task_id = occurrence_task_id(state.series.series_id, at)
     created = (
         None
         if existing is not None
         else _task_from_create(
-            copy_task_create(occurrence_request(state.series, at)),
+            copy_task_create(occurrence_request(state.series, at, missed=missed)),
             task_id=task_id,
             parent_task=None,
             retry_started_at=now,
@@ -92,7 +109,7 @@ def _advanced(
             event_budget=True,
         )
     )
-    return state.model_copy(update={"next_task_id": task_id, "updated_at": now}), created
+    return state.model_copy(update={**update, "next_task_id": task_id}), created
 
 
 def _too_many_cancelled(state: TaskSeriesState) -> ValueError:
@@ -111,12 +128,14 @@ def advance_series(
 ) -> tuple[TaskSeriesState, Task | None]:
     """The state after queueing the next occurrence, and the task to insert (``None``: it exists)."""
 
-    at = planned_occurrence(state.series, after=after, now=now)
+    at, missed = planned_occurrence(
+        state.series, after=after, now=now, missed_after=state.resumed_at
+    )
     for _ in range(_CANCELLED_SKIP_MAX):
         existing = None if at is None else load(occurrence_task_id(state.series.series_id, at))
         if at is None or _taken(existing):
-            return _advanced(state, at, existing, now)
-        at = planned_occurrence(state.series, after=at, now=now)
+            return _advanced(state, at, existing, now, missed)
+        at, _ = planned_occurrence(state.series, after=at, now=now)
     raise _too_many_cancelled(state)
 
 
@@ -129,14 +148,16 @@ async def advance_series_async(
 ) -> tuple[TaskSeriesState, Task | None]:
     """:func:`advance_series` for a store that reads tasks asynchronously."""
 
-    at = planned_occurrence(state.series, after=after, now=now)
+    at, missed = planned_occurrence(
+        state.series, after=after, now=now, missed_after=state.resumed_at
+    )
     for _ in range(_CANCELLED_SKIP_MAX):
         existing = (
             None if at is None else await load(occurrence_task_id(state.series.series_id, at))
         )
         if at is None or _taken(existing):
-            return _advanced(state, at, existing, now)
-        at = planned_occurrence(state.series, after=at, now=now)
+            return _advanced(state, at, existing, now, missed)
+        at, _ = planned_occurrence(state.series, after=at, now=now)
     raise _too_many_cancelled(state)
 
 

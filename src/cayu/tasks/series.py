@@ -37,7 +37,7 @@ from pydantic import (
 from cayu._clock import normalize_utc_datetime
 from cayu._validation import require_clean_nonblank
 from cayu.tasks.creation import TaskCreate, copy_task_create
-from cayu.tasks.records import Task, TaskStatus
+from cayu.tasks.records import Task, TaskRetryPolicy, TaskStatus
 from cayu.tasks.scheduling import TaskMisfirePolicy, TaskSchedulePolicy
 
 if TYPE_CHECKING:
@@ -223,7 +223,9 @@ class TaskSeries(BaseModel):
     occurrences missed while nothing published or ran them: ``SKIP`` (the default)
     goes on with the next future occurrence, ``FIRE_ONCE`` runs the latest missed one
     once and then goes on. ``misfire_grace_seconds`` is how late an occurrence may
-    start and still count as on time.
+    start and still count as on time. ``retry_policy`` gives every occurrence that
+    retry policy, so a failed occurrence is retried as its own retry series; it can't
+    set ``max_elapsed_seconds``, since an occurrence is queued before it is due.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
@@ -233,6 +235,10 @@ class TaskSeries(BaseModel):
     task: TaskCreate
     misfire_policy: TaskMisfirePolicy = TaskMisfirePolicy.SKIP
     misfire_grace_seconds: StrictInt = Field(default=60, ge=0, le=86_400)
+    # Left out of stored JSON when unset, so a series without one keeps its old shape.
+    retry_policy: TaskRetryPolicy | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("series_id")
     @classmethod
@@ -250,8 +256,7 @@ class TaskSeries(BaseModel):
         if type(value) is not TaskCreate:
             raise TypeError("task must be a TaskCreate.")
         template = copy_task_create(value)
-        # A retry series would need retry settlement where the handler wrapper completes
-        # a paused or skipped occurrence, and its later attempts would look late.
+        # Retries come from the series' own retry_policy, which every occurrence copies.
         for name in (
             "task_id",
             "available_at",
@@ -266,6 +271,14 @@ class TaskSeries(BaseModel):
             raise ValueError(f"metadata[{SERIES_METADATA_KEY!r}] is set by the series.")
         return template
 
+    @field_validator("retry_policy")
+    @classmethod
+    def validate_retry_policy(cls, value: TaskRetryPolicy | None) -> TaskRetryPolicy | None:
+        # The retry clock starts when a task is queued, an interval before it is due.
+        if value is not None and value.max_elapsed_seconds is not None:
+            raise ValueError("A series retry_policy can't set max_elapsed_seconds.")
+        return value
+
     @model_validator(mode="after")
     def validate_occurrences(self) -> TaskSeries:
         # Every occurrence is the template plus a schedule; refuse a template that
@@ -278,7 +291,13 @@ class TaskSeriesState(BaseModel):
     """A series as a task store keeps it (``TaskStore.save_task_series``): its definition, whether it is paused, its next task.
 
     ``next_task_id`` is the occurrence the store queued last, or ``None`` when the
-    series has no further occurrence. ``revision`` goes up with every change.
+    series has no further occurrence. ``missed_occurrences`` counts the occurrences the
+    series jumped over because they were past their grace and never queued, and
+    ``last_missed_at`` is the latest of them. ``resumed_at`` is when the series was
+    last resumed while an occurrence stayed queued, until the next one is queued:
+    occurrences due by then fell in the pause and don't count as missed. ``revision``
+    goes up with every change. Fields at their defaults are left out of the stored
+    JSON.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
@@ -287,6 +306,9 @@ class TaskSeriesState(BaseModel):
     paused: StrictBool = False
     revision: StrictInt = Field(ge=1)
     next_task_id: str | None = None
+    missed_occurrences: StrictInt = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
+    last_missed_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
+    resumed_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
     updated_at: datetime
 
 
@@ -310,30 +332,102 @@ def task_occurrence(task: Task) -> tuple[str, datetime] | None:
 
 
 def planned_occurrence(
-    series: TaskSeries, *, after: datetime | None, now: datetime
-) -> datetime | None:
-    """The occurrence to queue after ``after`` (``None``: from ``start_at``), by the misfire rule."""
+    series: TaskSeries,
+    *,
+    after: datetime | None,
+    now: datetime,
+    missed_after: datetime | None = None,
+) -> tuple[datetime | None, dict[str, Any] | None]:
+    """The occurrence to queue after ``after`` (``None``: from ``start_at``), by the misfire rule.
+
+    Also returns the occurrences that rule jumps over, as ``{"count", "first_at",
+    "last_at"}``, or ``None`` when it jumps over none. Before a series' first
+    occurrence (``after`` is ``None``) nothing counts as missed, and neither does an
+    occurrence due at or before ``missed_after``.
+    """
 
     recurrence = series.recurrence
-    at = next_occurrence(
+    due = next_occurrence(
         recurrence, recurrence.start_at - timedelta(microseconds=1) if after is None else after
     )
-    if at is not None and (now - at).total_seconds() > series.misfire_grace_seconds:
-        at = (
-            next_occurrence(recurrence, now)
-            if series.misfire_policy is TaskMisfirePolicy.SKIP
-            else last_occurrence(recurrence, now)
-        )
-    return at
+    if due is None or (now - due).total_seconds() <= series.misfire_grace_seconds:
+        return due, None
+    at = (
+        next_occurrence(recurrence, now)
+        if series.misfire_policy is TaskMisfirePolicy.SKIP
+        else last_occurrence(recurrence, now)
+    )
+    if after is None:
+        return at, None
+    first: datetime | None = due
+    if missed_after is not None and due <= missed_after:
+        first = next_occurrence(recurrence, missed_after)
+    return at, None if first is None else _missed(recurrence, first, at, now)
 
 
-def occurrence_request(series: TaskSeries, at: datetime) -> TaskCreate:
-    """The task creation request of ``series``' occurrence at ``at``."""
+def _missed(
+    recurrence: TaskRecurrence, first: datetime, at: datetime | None, now: datetime
+) -> dict[str, Any] | None:
+    # The occurrences from ``first`` (one of them) up to ``at``, or through ``now``
+    # when none follows.
+    end = at if at is not None else now + timedelta(microseconds=1)
+    if first >= end:
+        return None
+    if recurrence.every_seconds is not None:
+        step = timedelta(seconds=recurrence.every_seconds)
+        count = -((first - end) // step)
+        last = first + (count - 1) * step
+    else:
+        count = _cron_count(recurrence, first, end)
+        last = last_occurrence(recurrence, end - timedelta(microseconds=1)) or first
+    return {"count": count, "first_at": first.isoformat(), "last_at": last.isoformat()}
 
+
+def _cron_count(recurrence: TaskRecurrence, first: datetime, end: datetime) -> int:
+    # Day by day with one parsed rule: a whole day inside the range with no UTC offset
+    # change has every time of the rule, so only the edge days and daylight-saving days
+    # are walked time by time. The work grows with the days, not the occurrences.
+    assert recurrence.cron is not None
+    cron = _Cron(recurrence.cron)
+    zone = ZoneInfo(recurrence.timezone)
+    per_day = len(cron.hours) * len(cron.minutes)
+    day, last_day = first.astimezone(zone).date(), end.astimezone(zone).date()
+    count = 0
+    while day <= last_day:
+        if cron.matches_date(day):
+            midnight = datetime(day.year, day.month, day.day, tzinfo=zone)
+            following = datetime.combine(day + timedelta(days=1), midnight.time(), tzinfo=zone)
+            if (
+                first <= midnight
+                and following <= end
+                and (midnight.utcoffset() == following.utcoffset())
+            ):
+                count += per_day
+            else:
+                count += sum(
+                    1 for moment in cron.times(day, zone, reverse=False) if first <= moment < end
+                )
+        day += timedelta(days=1)
+    return count
+
+
+def occurrence_request(
+    series: TaskSeries, at: datetime, *, missed: dict[str, Any] | None = None
+) -> TaskCreate:
+    """The task creation request of ``series``' occurrence at ``at``.
+
+    ``missed`` (from :func:`planned_occurrence`) records the occurrences the series
+    jumped over to reach this one, in ``metadata["cayu_series"]["missed"]``.
+    """
+
+    recorded: dict[str, Any] = {"series_id": series.series_id, "occurrence_at": at.isoformat()}
+    if missed is not None:
+        recorded["missed"] = dict(missed)
     return series.task.model_copy(
         update={
             "task_id": occurrence_task_id(series.series_id, at),
             "available_at": at,
+            "retry_policy": series.retry_policy,
             # The store always admits it, however late: series_task_handler applies
             # the series' misfire policy, so a skipped occurrence still publishes
             # the next one.
@@ -343,10 +437,7 @@ def occurrence_request(series: TaskSeries, at: datetime) -> TaskCreate:
             ),
             "metadata": {
                 **series.task.metadata,
-                SERIES_METADATA_KEY: {
-                    "series_id": series.series_id,
-                    "occurrence_at": at.isoformat(),
-                },
+                SERIES_METADATA_KEY: recorded,
                 SERIES_ID_METADATA_KEY: series.series_id,
             },
         }
@@ -374,25 +465,27 @@ async def publish_next_occurrence(
     series = TaskSeries.model_validate(series.model_dump())
     current = datetime.now(UTC) if now is None else normalize_utc_datetime(now, "now")
     recurrence = series.recurrence
-    at = planned_occurrence(series, after=after, now=current)
+    at, missed = planned_occurrence(series, after=after, now=current)
     for _ in range(_CANCELLED_SKIP_MAX):
         if at is None:
             return None
-        task = await _publish_occurrence(task_store, series, at)
+        task = await _publish_occurrence(task_store, series, at, missed)
         # A future occurrence someone cancelled (for example to pause) doesn't stop the
         # series: publishing moves on to the one after it.
         if task.status is not TaskStatus.CANCELLED or at <= current:
             return task
-        at = next_occurrence(recurrence, at)
+        at, missed = next_occurrence(recurrence, at), None
     raise ValueError(
         f"Series {series.series_id!r} has more than {_CANCELLED_SKIP_MAX} cancelled "
         "occurrences ahead; publish after the last of them."
     )
 
 
-async def _publish_occurrence(task_store: TaskStore, series: TaskSeries, at: datetime) -> Task:
+async def _publish_occurrence(
+    task_store: TaskStore, series: TaskSeries, at: datetime, missed: dict[str, Any] | None
+) -> Task:
     task_id = occurrence_task_id(series.series_id, at)
-    request = occurrence_request(series, at)
+    request = occurrence_request(series, at, missed=missed)
     existing = await task_store.load_task(task_id)
     if existing is not None:
         return existing
@@ -420,14 +513,34 @@ def series_task_handler(
     current one ends. With ``series_for(task)``, which returns the task's series as the
     application keeps it now (sync or async), the wrapper publishes the next
     occurrence before it runs the current one, so a failure, a lost worker or a restart
-    never stops the series. Either way, an occurrence of a paused or deleted series
+    never stops the series. Every attempt and restart of an occurrence publishes, and
+    plans from when the store first admitted the occurrence (its
+    ``schedule.admitted_at``), so they all converge on the same next occurrence and
+    the same missed record, and one that follows an attempt lost before it published
+    still publishes. Either way, an occurrence of a paused or deleted series
     (``series_for`` returns ``None``) is completed with ``{"series_paused": true}``
-    without running ``handler``, and one that starts more than
+    without running ``handler``, and one first admitted more than
     ``misfire_grace_seconds`` late in a ``SKIP`` series with ``{"series_skipped":
-    true}``. Tasks that aren't series occurrences go to ``handler`` unchanged.
+    true}``, on every attempt; one admitted on time runs, however late a restart or
+    retry of it starts. An occurrence of a series with a ``retry_policy`` is settled
+    with a succeeded ``TaskRetryAttemptReport`` carrying that result, and ``handler``
+    returns its own report as for any retry-series task. Tasks that aren't series
+    occurrences go to ``handler`` unchanged.
     """
 
+    from cayu.tasks.retry import TaskRetryAttemptDisposition, TaskRetryAttemptReport
     from cayu.tasks.worker import complete_managed_task
+
+    async def settle(task: Task, worker_id: str, outcome: str) -> Any:
+        result = {outcome: True}
+        if task.retry_series is None:
+            await complete_managed_task(task_store, task, worker_id, result)
+            return None
+        return TaskRetryAttemptReport(
+            idempotency_key=f"{outcome}:{task.id}",
+            disposition=TaskRetryAttemptDisposition.SUCCEEDED,
+            result=result,
+        )
 
     async def run(app: CayuApp, task: Task, worker_id: str) -> Any:
         occurrence = task_occurrence(task)
@@ -441,19 +554,25 @@ def series_task_handler(
             if inspect.isawaitable(found):
                 found = await found
         if found is None:
-            await complete_managed_task(task_store, task, worker_id, {"series_paused": True})
-            return None
+            return await settle(task, worker_id, "series_paused")
         if not isinstance(found, TaskSeries):
             raise TypeError("series_for must return a TaskSeries or None.")
         series = found
-        now = datetime.now(UTC)
+        # When the store first admitted this occurrence: a durable fact every attempt
+        # and restart of it reads the same, unlike the time each one happens to run.
+        first = (
+            task
+            if task.id == occurrence_task_id(*occurrence)
+            else await task_store.load_task(occurrence_task_id(*occurrence))
+        )
+        admitted = None if first is None or first.schedule is None else first.schedule.admitted_at
+        if admitted is None:
+            admitted = datetime.now(UTC)
         if series_for is not None:
-            await publish_next_occurrence(task_store, series, after=occurrence[1], now=now)
-        late = (now - occurrence[1]).total_seconds() > series.misfire_grace_seconds
-        # Only an occurrence's first run is skipped: a restart of it began on time.
-        if late and series.misfire_policy is TaskMisfirePolicy.SKIP and task.restart_count == 0:
-            await complete_managed_task(task_store, task, worker_id, {"series_skipped": True})
-            return None
+            await publish_next_occurrence(task_store, series, after=occurrence[1], now=admitted)
+        late = (admitted - occurrence[1]).total_seconds() > series.misfire_grace_seconds
+        if late and series.misfire_policy is TaskMisfirePolicy.SKIP:
+            return await settle(task, worker_id, "series_skipped")
         return await handler(app, task, worker_id)
 
     return run
