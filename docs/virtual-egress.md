@@ -1343,6 +1343,7 @@ custom `EgressPolicy` when you need business-level limits such as spend caps.
 | `e2b` | Enforced with a dedicated E2B-reachable, IPv4-literal raw TCP proxy exposure and fail-closed preflight. Credentialless routes additionally require `credentialless_isolated=True`; durable exact-sandbox create/recovery and process-local parked resume are supported. |
 | `lambda-microvm` | Enforced in the integrated image: a VPC connector limits destinations, while a dedicated agent network namespace has no default route and can reach only a narrow relay to the Cayu proxy. In `metadata_isolation="required"` mode that relay authenticates each connection with a per-session transport token, which admits credentialless routes (including the browser); crash-safe client-token creation, recovery, and reaping; same-MicroVM factory reconnect with fresh authority. |
 | `kubernetes-sandbox` | Enforced by the host: `KubernetesSandboxEgressAdapter` creates each sandbox pod through the host's `KubernetesSandboxAllocator`, its sidecar relays agent egress with a per-session transport token held outside the agent container, the listener serves only the pod's IP, and a preflight proves brokered reachability and denied direct and metadata egress. The pod network boundary (a NetworkPolicy) and the sandboxing runtime are the host's. Crash-safe creation by deterministic pod name and reaping in any pod phase; a pod whose creating worker stopped is deleted rather than recovered; no reconnect. |
+| `cloud-agent-broker` | Enforced by this process's broker behind Cayu Cloud's sandbox proxy: `CloudAgentBrokerEgressAdapter` creates a Cloud sandbox with `agent_broker` egress naming a per-session listener in this process, Cloud hands every connection of the sandbox to it over TLS from the session CA with a per-session token, and the broker reaches destinations only through the upstream entry Cloud names on each connection. A preflight proves the path and denied direct and metadata egress. Not recoverable by another process; no reconnect. |
 | `local` | Unsupported by the virtual-egress factory. Direct runner construction may still set `credential_mode` for raw-secret checks, but that is not an egress boundary. |
 
 Notes on the Docker adapter:
@@ -1502,6 +1503,99 @@ factory = VirtualEgressEnvironmentFactory(..., adapter=adapter, image=agent_imag
   pods reach only the Cayu pod's listener ports and nothing else (no DNS), and
   a runtime class such as gVisor for untrusted code. Finalization deletes the
   pod; reconnect is not supported.
+
+### Cayu Cloud sandboxes with agent broker egress
+
+An Agent hosted on Cayu Cloud can't run sandbox pods of its own, but a Cloud
+sandbox with `agent_broker` egress puts this process's broker in its network
+path. The sandbox still reaches only its own session in Cloud's sandbox proxy.
+Cloud hands each connection the sandbox opens to a listener the Agent runs, and
+the broker, which terminates the sandbox's TLS and applies its policy to every
+request, sends whatever it forwards through that session's upstream entry,
+where Cloud vets the destination by address as it does for `public_web`. So
+the sandbox's traffic passes this broker's rules first and reaches only public
+addresses on port 443.
+
+```python
+from cayu.egress import (
+    AgentBrokerUpstreamTransport,
+    CloudAgentBrokerEgressAdapter,
+    HttpxUpstream,
+    VirtualEgressEnvironmentFactory,
+)
+from cayu.sandbox_broker import SandboxBrokerClient
+
+factory = VirtualEgressEnvironmentFactory(
+    ...,  # policies, credentials or approved destinations, as for any runner
+    upstream=HttpxUpstream(transport=AgentBrokerUpstreamTransport()),
+    adapter=CloudAgentBrokerEgressAdapter(client=SandboxBrokerClient.from_env()),
+    image="coding-python",  # a Cloud catalog image
+)
+```
+
+The install must offer the mode; a sandbox create answers 422
+`egress_mode_unsupported` otherwise. For each session the adapter:
+
+- starts a listener on this pod's IPv4 address (`listener_host`, or the address
+  the pod's host name resolves to) on a random port from 32768 to 60999, with a
+  fresh session CA and a fresh 32-byte transport token;
+- creates the sandbox with `egress` `agent_broker` naming that address, port and
+  token and the CA's public certificate. Cloud keeps the token only while the
+  sandbox lives and never returns it; nothing Cloud holds enters the sandbox.
+  Cloud writes the CA into the sandbox and points each command's trust settings
+  (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and the like) and `HTTPS_PROXY` at it, so
+  the binding adds no environment of its own;
+- admits the sandbox only when it is `ready` with exactly the listener, CA digest
+  and CA path asked for, Cloud has authenticated to the listener at least once
+  (Cloud probes it before the sandbox is ready), and a preflight in the sandbox
+  proves its CONNECT reaches the broker and completes TLS with the session CA
+  while direct public and link-local metadata connections fail. The preflight
+  runs `python3`, so the image needs one.
+
+A connection to the listener must complete TLS first: the listener presents a
+certificate for `cayu-agent-broker.invalid` from the session CA, which only this
+process holds, so it proves itself to Cloud before anything else is sent. Cloud
+then sends the transport preamble
+(`CONNECT cayu-transport.invalid:443` with `Proxy-Authorization: Basic
+base64("cayu:" + token)`) and `Cayu-Upstream-Proxy: http://<address>:<port>`,
+the session's upstream entry, which must be a non-public IPv4 address. Until both
+pass, within ten seconds, the listener reads nothing more and answers nothing;
+a wrong token, a missing or malformed upstream, a repeated header or a head over
+the usual size limits closes the connection. The token is compared in constant
+time, and each sandbox's listener has its own CA and token. Every later wait is
+bounded too, and connections over the listener's limit (`max_connections`) are
+closed unanswered. The sandbox's own CONNECT then runs inside that TLS as on any
+listener: 200, or 403 `destination_denied`. A connection that ends after the
+preamble (Cloud's probe) is not an error.
+
+`AgentBrokerUpstreamTransport` sends each forwarded request through the upstream
+entry of the connection it came in on, which changes when another Cloud broker
+takes the sandbox over: a CONNECT to the address the broker pinned, from the
+listener's address, with `Proxy-Authorization: Basic base64("cayu:" +
+hex(HMAC-SHA256(key=token, message="cayu-agent-broker-upstream")))`, then TLS for
+the request's server name. The derived credential means what the Agent sends
+Cloud in the clear is never what Cloud proves itself with. The transport reads no
+proxy settings from the environment, never retries or connects directly, and
+follows no redirect; a request that didn't come in on such a connection fails,
+the entry's 403 is a `destination_denied` refusal, and any other answer is an
+upstream connection failure. Routes to private origins (`HttpxUpstream(routes=...)`)
+can't work through the entry, which reaches only public addresses. A factory whose
+upstream is anything else is refused before a listener starts, since that
+upstream could reach destinations from the Agent's own network.
+
+The adapter's `brokered_egress` and `deny_by_default_network` claims come from
+that evidence and this broker's policy, never from the sandbox record, which
+carries no `egress_deny_by_default` for this mode. They are withdrawn
+(`agent_broker_path_lost`) once the listener closes or the sandbox is lost, for
+example destroyed with `worker_lost`, and there is no other path to fall back
+to: while the listener is down the sandbox reaches nothing. Every other
+execution capability follows the record's guarantees, as for any brokered
+sandbox. The sandbox trusts only this process's CA, so it can't be recovered by
+another process or reconnected; one whose creating process stops is never
+renewed, reaches nothing, and Cloud destroys it once its lease lapses
+(`lease_seconds`, 900 by default). The adapter proves no workload, so a
+sandboxed browser (`WebBridge.sandboxed_browser`), which also needs the pinned
+browser workload, still refuses these environments.
 
 The executor in the agent container uses only the standard library, so the
 agent container can run the application's own image with the executor copied in

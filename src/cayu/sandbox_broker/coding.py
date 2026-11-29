@@ -604,8 +604,10 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
     ``none`` and ``allowlist`` sandboxes can be admitted for
     ``ExecutionRequirements.untrusted()`` (``network_access="deny_by_default"``)
     when their record carries the guarantee items behind it; ``public_web``
-    can't. No mode is ``network_access="brokered_egress"``, which needs
-    Runtime's own egress broker in the network path.
+    can't. No mode of this factory is ``network_access="brokered_egress"``,
+    which needs Runtime's own egress broker in the network path; Cloud's
+    ``agent_broker`` egress, through ``CloudAgentBrokerEgressAdapter`` and
+    ``VirtualEgressEnvironmentFactory``, puts it there.
 
     Each session creates one sandbox under a fresh idempotency key and keeps
     its lease renewed at a third of ``lease_seconds``. The sandbox is destroyed

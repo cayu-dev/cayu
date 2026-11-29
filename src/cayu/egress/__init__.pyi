@@ -14,6 +14,7 @@ from cayu.egress.adapter import (
 )
 from cayu.egress.adapter import VirtualEgressAllocationReap as VirtualEgressAllocationReap
 from cayu.egress.adapter import VirtualEgressRunnerRequest as VirtualEgressRunnerRequest
+from cayu.egress.agent_broker import AgentBrokerUpstreamTransport as AgentBrokerUpstreamTransport
 from cayu.egress.authority import EGRESS_AUTHORITY_SCHEMA_VERSION as EGRESS_AUTHORITY_SCHEMA_VERSION
 from cayu.egress.authority import EgressAuthorityBindingIdentity as EgressAuthorityBindingIdentity
 from cayu.egress.authority import EgressAuthorityChangeKind as EgressAuthorityChangeKind
@@ -46,6 +47,9 @@ from cayu.egress.capabilities import EgressCapabilityClaim as EgressCapabilityCl
 from cayu.egress.capabilities import EgressCapabilityDetail as EgressCapabilityDetail
 from cayu.egress.capabilities import EgressCapabilityEvidence as EgressCapabilityEvidence
 from cayu.egress.capabilities import EgressCapabilityState as EgressCapabilityState
+from cayu.egress.cloud_agent_broker_adapter import (
+    CloudAgentBrokerEgressAdapter as CloudAgentBrokerEgressAdapter,
+)
 from cayu.egress.credential_kinds import CredentialKind as CredentialKind
 from cayu.egress.destinations import ApprovedEgressDestination as ApprovedEgressDestination
 from cayu.egress.destinations import EgressProtocol as EgressProtocol

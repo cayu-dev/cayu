@@ -956,9 +956,14 @@ never backs it, whatever the record says: it reaches the open internet through
 a proxy that logs but denies nothing. So a workload built with
 `ExecutionRequirements.untrusted()` (`network_access="deny_by_default"`) is
 admitted on a `none` or `allowlist` sandbox that carries every item, and never
-on `public_web`. No brokered sandbox satisfies
-`network_access="brokered_egress"`, which needs Runtime's own egress broker
-in the network path; an allowlist is enforced by Cloud's proxy instead.
+on `public_web`. `network_access="brokered_egress"` needs Runtime's own
+egress broker in the network path, which none of this factory's egress modes
+has (an allowlist is enforced by Cloud's proxy instead). A Cloud sandbox with
+`agent_broker` egress has it: `CloudAgentBrokerEgressAdapter` with
+`VirtualEgressEnvironmentFactory` runs the broker in the Agent's process behind
+Cloud's sandbox proxy and claims `brokered_egress` from its own evidence (see
+"Cayu Cloud sandboxes with agent broker egress" in
+[virtual-egress.md](virtual-egress.md)).
 Required executables are probed live in the sandbox.
 
 When the Cloud broker serving a sandbox restarts, another broker takes the

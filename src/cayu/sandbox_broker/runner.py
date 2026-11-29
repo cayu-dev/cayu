@@ -13,7 +13,7 @@ import secrets
 import tarfile
 import tempfile
 import zlib
-from collections.abc import Awaitable, Callable, Generator, Sequence
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -175,9 +175,11 @@ def sandbox_capability_claims(
     ``public_web`` reaches the open internet through a proxy that logs but
     denies nothing, so it never backs ``deny_by_default_network``, whatever
     its record says. Pre-create (``declared``) claims declare it for ``none``
-    and ``allowlist``; the record must then prove it. No mode backs
+    and ``allowlist``; the record must then prove it. No record backs
     ``brokered_egress``, which needs a Runtime policy broker in the network
-    path.
+    path, nor ``deny_by_default_network`` for ``agent_broker`` egress, whose
+    denials are the Agent's own broker's: ``CloudAgentBrokerEgressAdapter``
+    claims both from that broker and its own preflight, never from the record.
     """
 
     items = set() if guarantees is None or guarantees.version < 1 else set(guarantees.items)
@@ -300,6 +302,7 @@ class BrokeredSandboxRunner(Runner):
         poll_wait_seconds: int = MAX_WAIT_SECONDS,
         toolchain_profile_fingerprint: str | None = None,
         toolchain_executables: Sequence[str] = (),
+        env_overlay: Mapping[str, str] | None = None,
     ) -> None:
         if not isinstance(client, SandboxBrokerClient):
             raise TypeError("BrokeredSandboxRunner requires a SandboxBrokerClient.")
@@ -325,6 +328,8 @@ class BrokeredSandboxRunner(Runner):
             raise ValueError("toolchain_executables must be nonempty strings.")
         self._client = client
         self.sandbox = sandbox
+        # Added to every command's environment, over the caller's own values.
+        self._env_overlay = copy_runner_env(dict(env_overlay or {}), inherit_env=False)
         self.lease_keeper = lease_keeper
         self.destroy_on_close = destroy_on_close
         self.poll_wait_seconds = poll_wait_seconds
@@ -355,8 +360,16 @@ class BrokeredSandboxRunner(Runner):
         )
 
     def output_secret_values_present(self) -> bool:
-        # Cayu places nothing secret in a brokered sandbox's environment.
-        return False
+        # Cayu places nothing secret in a brokered sandbox's environment beyond
+        # an overlay its owner gave the runner.
+        return bool(self._env_overlay)
+
+    def _command_env(
+        self, env: dict[str, str] | None, env_remove: tuple[str, ...] = ()
+    ) -> dict[str, str]:
+        environment = remove_runner_env(copy_runner_env(env, inherit_env=False), env_remove)
+        environment.update(self._env_overlay)
+        return environment
 
     def preflight_exec(
         self,
@@ -379,7 +392,7 @@ class BrokeredSandboxRunner(Runner):
             output_limit_bytes=output_limit_bytes,
         )
         owned = copy_exec_command(command)
-        environment = remove_runner_env(copy_runner_env(env, inherit_env=False), env_remove)
+        environment = self._command_env(env, env_remove)
         validate_command_shape(_argv(owned), environment, validate_stdin(stdin))
         self._timeout_seconds(validate_timeout(timeout_s))
 
@@ -397,7 +410,7 @@ class BrokeredSandboxRunner(Runner):
         self._ensure_exec_open()
         owned = copy_exec_command(command)
         working_dir = self.resolve_cwd(cwd)
-        environment = remove_runner_env(copy_runner_env(env, inherit_env=False), env_remove)
+        environment = self._command_env(env, env_remove)
         standard_input = validate_stdin(stdin)
         argv = _argv(owned)
         validate_command_shape(argv, environment, standard_input)
@@ -916,7 +929,7 @@ class _BrokeredInteractiveProcessCapability(RunnerInteractiveProcessCapability):
         runner._ensure_exec_open()
         argv = _argv(copy_exec_command(command))
         working_dir = runner.resolve_cwd(cwd)
-        environment = copy_runner_env(env, inherit_env=False)
+        environment = runner._command_env(env)
         validate_command_shape(argv, environment, None)
         timeout_seconds = runner._timeout_seconds(validate_timeout(timeout_s))
         relative_cwd = posixpath.relpath(working_dir, BROKERED_SANDBOX_ROOT)
@@ -1886,9 +1899,11 @@ def _admission_candidate(
         None if sandbox.image_identity is None else sandbox.image_identity.fingerprint
     )
     return ExecutionAdmissionCandidate(
-        candidate=BROKERED_SANDBOX_CANDIDATE,
+        # The runner's own candidate, so a subclass an adapter admits under its
+        # runner kind reports that kind here too.
+        candidate=runner.isolation,
         evidence=ExecutionCapabilityEvidence(
-            subject=BROKERED_SANDBOX_CANDIDATE,
+            subject=runner.isolation,
             claims=sandbox_capability_claims(
                 sandbox.guarantees, egress_mode=sandbox.egress.mode, declared=False
             ),

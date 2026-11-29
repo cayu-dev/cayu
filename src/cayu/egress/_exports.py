@@ -1,12 +1,17 @@
 """Explicit public exports; implementations load on first access."""
 
 EXPORTS: dict[str, tuple[str, str]] = {
+    "AgentBrokerUpstreamTransport": ("cayu.egress.agent_broker", "AgentBrokerUpstreamTransport"),
     "ApprovedEgressDestination": ("cayu.egress.destinations", "ApprovedEgressDestination"),
     "BrowserEgressPolicy": ("cayu.egress.policy", "BrowserEgressPolicy"),
     "PublicWebEgressPolicy": ("cayu.egress.policy", "PublicWebEgressPolicy"),
     "OpenInternetEgressPolicy": ("cayu.egress.policy", "OpenInternetEgressPolicy"),
     "CapturedRequest": ("cayu.egress.broker", "CapturedRequest"),
     "CapturedResponse": ("cayu.egress.broker", "CapturedResponse"),
+    "CloudAgentBrokerEgressAdapter": (
+        "cayu.egress.cloud_agent_broker_adapter",
+        "CloudAgentBrokerEgressAdapter",
+    ),
     "CredentialKind": ("cayu.egress.credential_kinds", "CredentialKind"),
     "CredentialMode": ("cayu.credentials", "CredentialMode"),
     "DockerEgressReconnectError": ("cayu.egress.errors", "DockerEgressReconnectError"),
@@ -149,12 +154,14 @@ EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 PUBLIC_NAMES = [
+    "AgentBrokerUpstreamTransport",
     "ApprovedEgressDestination",
     "BrowserEgressPolicy",
     "PublicWebEgressPolicy",
     "OpenInternetEgressPolicy",
     "CapturedRequest",
     "CapturedResponse",
+    "CloudAgentBrokerEgressAdapter",
     "CredentialKind",
     "CredentialMode",
     "DockerEgressReconnectError",

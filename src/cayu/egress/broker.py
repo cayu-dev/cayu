@@ -38,6 +38,7 @@ from cayu.egress._resolution import (
 from cayu.egress._resolution import (
     validated_resolved_address as _validated_resolved_address,
 )
+from cayu.egress.agent_broker import AgentBrokerUpstreamTransport
 from cayu.egress.credential_kinds import (
     extract_presented_credential,
     supported_credential_kind_descriptor,
@@ -1231,7 +1232,10 @@ class HttpxUpstream:
         remaining = max(deadline - loop.time(), 0.0)
         if remaining <= 0:
             raise _UpstreamTimeoutError("Upstream request timed out.")
-        if self._transport is None:
+        # The agent broker tunnel is first-party and cancellation-safe, so it runs
+        # under the same total deadline as the default transport, whose expiry
+        # cancels the whole exchange (tunnel, TLS, request and every read).
+        if self._transport is None or type(self._transport) is AgentBrokerUpstreamTransport:
             try:
                 async with asyncio.timeout(remaining):
                     return await self._send_to_target(
@@ -1601,7 +1605,20 @@ class TransparentEgressBroker:
                 raise ValueError(f"{mode} requires a separate credentialless broker.")
             if upstream is not None and type(upstream) is not HttpxUpstream:
                 raise ValueError(f"{mode} requires the checked, pinned HttpxUpstream.")
-            if upstream is not None and (upstream._routes or upstream._transport is not None):
+            # Only the agent broker tunnel itself (no subclass), with certifi's roots:
+            # it connects to nothing but the address this upstream pinned, through
+            # Cayu Cloud's entry, which vets it again.
+            transport = None if upstream is None else upstream._transport
+            if upstream is not None and (
+                upstream._routes
+                or not (
+                    transport is None
+                    or (
+                        type(transport) is AgentBrokerUpstreamTransport
+                        and transport.verifies_public_roots
+                    )
+                )
+            ):
                 raise ValueError(f"{mode} cannot override upstream routing or transport.")
         self._credentialless_authority_active = True
         self._credentialless_active_requests = 0

@@ -9,6 +9,7 @@ import logging
 import os
 import secrets
 import select
+import selectors
 import shutil
 import socket
 import ssl
@@ -28,6 +29,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
+from cayu.egress import agent_broker as _agent_broker
 from cayu.egress.broker import (
     CAYU_EGRESS_ERROR_HEADER,
     CapturedRequest,
@@ -64,6 +66,14 @@ _BROKER_TIMEOUT_S = 60.0
 # Forwarded requests wait for the broker's own upstream deadline plus this margin.
 _BROKER_RESPONSE_MARGIN_S = 30.0
 _TRANSPORT_TUNNEL_TARGET = "cayu-transport.invalid:443"
+# TLS and the authenticated preamble of an agent broker connection must both
+# complete within this; once authenticated it gets the usual per-wait bounds.
+_AGENT_BROKER_PREAMBLE_TIMEOUT_S = 10.0
+_AGENT_BROKER_RELAY_CHUNK_BYTES = 64 * 1024
+_AGENT_BROKER_PREAMBLE_UNIQUE_HEADERS = frozenset(
+    {"proxy-authorization", _agent_broker.AGENT_BROKER_UPSTREAM_HEADER.lower()}
+)
+_AGENT_BROKER_RELAY_JOIN_S = 5.0
 _PLAIN_HTTP_DENIAL_RESPONSE = (
     "HTTP/1.1 403 Forbidden\r\n"
     f"{CAYU_EGRESS_ERROR_HEADER}: destination_denied\r\n"
@@ -325,6 +335,7 @@ class TransparentEgressProxyServer:
         max_workers: int = DEFAULT_EGRESS_PROXY_MAX_CONNECTIONS,
         transport_auth_token: bytes | None = None,
         owns_authority: bool = True,
+        agent_broker_listener: bool = False,
     ) -> None:
         max_workers = validate_egress_proxy_max_connections(max_workers, "max_workers")
         listen_hosts = (host,) if isinstance(host, str) else tuple(host)
@@ -339,6 +350,12 @@ class TransparentEgressProxyServer:
                 raise ValueError("Egress proxy transport authentication token must be nonempty.")
         if type(owns_authority) is not bool:
             raise TypeError("owns_authority must be a bool.")
+        if type(agent_broker_listener) is not bool:
+            raise TypeError("agent_broker_listener must be a bool.")
+        if agent_broker_listener and (transport_auth_token is None or len(listen_hosts) != 1):
+            raise ValueError(
+                "An agent broker listener needs a transport token and one listen address."
+            )
         if authority is None and not owns_authority:
             raise ValueError("A non-owning proxy server requires an existing authority.")
         self._broker = broker
@@ -357,6 +374,21 @@ class TransparentEgressProxyServer:
         self._connections_lock = threading.Lock()
         self._allowed_peer: IPv4Address | IPv6Address | None = None
         self._close_task: asyncio.Task[None] | None = None
+        self._agent_broker_listener = agent_broker_listener
+        self._authenticated_transports = 0
+
+    @property
+    def is_serving(self) -> bool:
+        """Whether the listener is started and not closed."""
+
+        return bool(self._sockets) and not self._stop.is_set()
+
+    @property
+    def authenticated_transports(self) -> int:
+        """How many connections have presented this listener's transport token."""
+
+        with self._connections_lock:
+            return self._authenticated_transports
 
     @property
     def authority(self) -> SessionCertificateAuthority:
@@ -536,13 +568,15 @@ class TransparentEgressProxyServer:
                     conn.close()
                 continue
             if not self._connection_slots.acquire(blocking=False):
+                # An agent broker listener answers nothing before TLS and the token check.
                 with contextlib.suppress(Exception):
-                    _send_all(
-                        conn,
-                        _CAPACITY_EXHAUSTED_RESPONSE,
-                        stop=self._stop,
-                        timeout_s=_SOCKET_POLL_INTERVAL_S,
-                    )
+                    if not self._agent_broker_listener:
+                        _send_all(
+                            conn,
+                            _CAPACITY_EXHAUSTED_RESPONSE,
+                            stop=self._stop,
+                            timeout_s=_SOCKET_POLL_INTERVAL_S,
+                        )
                 with contextlib.suppress(OSError):
                     conn.close()
                 continue
@@ -578,8 +612,13 @@ class TransparentEgressProxyServer:
 
     def _safe_handle(self, conn: socket.socket) -> None:
         try:
-            self._handle_connection(conn)
+            if self._agent_broker_listener:
+                self._handle_agent_broker_connection(conn)
+            else:
+                self._handle_connection(conn)
         except _ProxyProtocolError as exc:
+            if self._agent_broker_listener:
+                return
             _send_protocol_rejection(conn, exc, stop=self._stop)
         except Exception:
             # A single malformed connection must never take down the proxy.
@@ -612,6 +651,123 @@ class TransparentEgressProxyServer:
     def _discard_tracked_connection(self, connection: socket.socket) -> None:
         with self._connections_lock:
             self._connections.discard(connection)
+
+    def _handle_agent_broker_connection(self, conn: socket.socket) -> None:
+        """Serve one connection from Cayu Cloud's sandbox proxy.
+
+        TLS for ``AGENT_BROKER_LISTENER_NAME`` from the session CA comes first,
+        then the transport preamble with this listener's token and the session's
+        upstream entry. Until both pass, within one deadline, nothing is parsed
+        or answered: any failure closes the connection. The sandbox's CONNECT
+        then runs inside that TLS as it would on a plain connection.
+        """
+
+        deadline = time.monotonic() + _AGENT_BROKER_PREAMBLE_TIMEOUT_S
+        context = self._authority.server_ssl_context(
+            _agent_broker.AGENT_BROKER_LISTENER_NAME, stop=self._stop
+        )
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        outer = context.wrap_socket(conn, server_side=True, do_handshake_on_connect=False)
+        if not self._replace_tracked_connection(conn, outer):
+            return
+        try:
+            try:
+                _complete_tls_handshake(
+                    outer, stop=self._stop, timeout_s=deadline - time.monotonic()
+                )
+                request_line, headers = _read_head(
+                    outer,
+                    stop=self._stop,
+                    timeout_s=deadline - time.monotonic(),
+                    unique=_AGENT_BROKER_PREAMBLE_UNIQUE_HEADERS,
+                )
+            except (_ProxyProtocolError, OSError):
+                return
+            route = self._agent_broker_route(request_line, headers)
+            if route is None:
+                _logger.debug("Rejected unauthenticated agent broker connection.")
+                return
+            with self._connections_lock:
+                self._authenticated_transports += 1
+            _send_all(outer, b"HTTP/1.1 200 Connection Established\r\n\r\n", stop=self._stop)
+            self._serve_agent_broker_tunnel(outer, route)
+        finally:
+            self._discard_tracked_connection(outer)
+            _shutdown(outer)
+
+    def _agent_broker_route(
+        self,
+        request_line: bytes,
+        headers: dict[str, str],
+    ) -> _agent_broker.AgentBrokerRoute | None:
+        """The upstream route an authenticated preamble names, or None."""
+
+        if not request_line or not self._transport_is_authenticated(request_line, headers):
+            return None
+        named = [
+            value
+            for key, value in headers.items()
+            if key.lower() == _agent_broker.AGENT_BROKER_UPSTREAM_HEADER.lower()
+        ]
+        if len(named) != 1:
+            return None
+        assert self._transport_auth_token is not None
+        try:
+            return _agent_broker.AgentBrokerRoute.from_preamble(
+                named[0],
+                token=self._transport_auth_token,
+                local_address=self._hosts[0],
+            )
+        except ValueError:
+            return None
+
+    def _serve_agent_broker_tunnel(
+        self,
+        outer: ssl.SSLSocket,
+        route: _agent_broker.AgentBrokerRoute,
+    ) -> None:
+        """Serve the CONNECT inside an authenticated connection's TLS.
+
+        A relay thread carries bytes between the TLS connection and one end of a
+        socket pair, so the other end is served exactly as a plain connection,
+        with the inner TLS the sandbox asked for. A connection that ends after
+        the preamble (Cloud's probe) ends quietly.
+        """
+
+        relay_end, inner = socket.socketpair()
+        with self._connections_lock:
+            accepted = not self._stop.is_set()
+            if accepted:
+                self._connections.add(inner)
+        if not accepted:
+            relay_end.close()
+            inner.close()
+            return
+        relay = threading.Thread(
+            target=_relay_tunnel, args=(outer, relay_end, self._stop), daemon=True
+        )
+        relay.start()
+        try:
+            request_line, _headers = _read_head(
+                inner, stop=self._stop, timeout_s=_REQUEST_HEAD_TIMEOUT_S
+            )
+            if not request_line:
+                return
+            method, target, _ = _parse_request_line(request_line)
+            if method.upper() == "CONNECT":
+                self._handle_connect(inner, target, route=route)
+            else:
+                _send_all(inner, _PLAIN_HTTP_DENIAL_RESPONSE, stop=self._stop)
+        except _ProxyProtocolError as exc:
+            _send_protocol_rejection(inner, exc, stop=self._stop)
+        finally:
+            self._discard_tracked_connection(inner)
+            _shutdown(inner)
+            relay.join(_AGENT_BROKER_RELAY_JOIN_S)
+            if relay.is_alive():
+                _interrupt(outer)
+                relay.join(_AGENT_BROKER_RELAY_JOIN_S)
+            relay_end.close()
 
     def _handle_connection(self, conn: socket.socket) -> None:
         if self._transport_auth_token is not None:
@@ -656,7 +812,13 @@ class TransparentEgressProxyServer:
         encoded = base64.b64encode(b"cayu:" + self._transport_auth_token).decode("ascii")
         return secrets.compare_digest(presented, f"Basic {encoded}")
 
-    def _handle_connect(self, conn: socket.socket, target: str) -> None:
+    def _handle_connect(
+        self,
+        conn: socket.socket,
+        target: str,
+        *,
+        route: _agent_broker.AgentBrokerRoute | None = None,
+    ) -> None:
         try:
             host, port = _validated_connect_target(target)
         except ValueError:
@@ -723,6 +885,7 @@ class TransparentEgressProxyServer:
                 captured,
                 client=tls,
                 response_stream=response_stream,
+                route=route,
             )
             if response is None:
                 return
@@ -851,6 +1014,7 @@ class TransparentEgressProxyServer:
         *,
         client: ssl.SSLSocket,
         response_stream: _ResponseStreamChannel | None = None,
+        route: _agent_broker.AgentBrokerRoute | None = None,
     ) -> tuple[CapturedResponse | None, tuple[EgressResponseBuffer, ...]]:
         """Return the buffered response, or ``None`` after relaying a streamed one."""
 
@@ -859,6 +1023,7 @@ class TransparentEgressProxyServer:
             request,
             self._loop,
             response_stream=response_stream,
+            route=route,
         )
         if response_stream is not None:
             future.add_done_callback(lambda _future: response_stream.wake())
@@ -1022,17 +1187,21 @@ def _submit_broker_request(
     loop: asyncio.AbstractEventLoop,
     *,
     response_stream: _ResponseStreamChannel | None = None,
+    route: _agent_broker.AgentBrokerRoute | None = None,
 ) -> tuple[Future[CapturedResponse], _BrokerResponseClaim]:
     claim = _BrokerResponseClaim()
 
     async def handle() -> CapturedResponse:
-        if response_stream is None:
-            response, buffers = await broker._handle_request_holding_buffer(request)
-        else:
-            response, buffers = await broker._handle_request_holding_buffer(
-                request,
-                response_stream=response_stream,
-            )
+        # The connection's upstream route reaches every task the broker starts
+        # for this request, and no other request.
+        with _agent_broker.agent_broker_route(route):
+            if response_stream is None:
+                response, buffers = await broker._handle_request_holding_buffer(request)
+            else:
+                response, buffers = await broker._handle_request_holding_buffer(
+                    request,
+                    response_stream=response_stream,
+                )
         # No await follows, so cancellation cannot separate the offer from the result.
         claim.offer(buffers)
         return response
@@ -1091,12 +1260,14 @@ def _read_head(
     *,
     stop: threading.Event | None = None,
     timeout_s: float = _REQUEST_HEAD_TIMEOUT_S,
+    unique: frozenset[str] = frozenset(),
 ) -> tuple[bytes, dict[str, str]]:
     """Read request line + headers, stopping exactly at the blank line.
 
     Reads a byte at a time so it never consumes bytes past the header
     terminator — important for CONNECT, where the following bytes are the
-    tunneled TLS ClientHello that must reach ``wrap_socket``.
+    tunneled TLS ClientHello that must reach ``wrap_socket``. A header named
+    in ``unique`` (lowercase) that appears more than once is malformed.
     """
     deadline = time.monotonic() + timeout_s
     buffer = bytearray()
@@ -1163,7 +1334,10 @@ def _read_head(
         key, separator, value = line.partition(b":")
         if not separator or not key.strip() or key[:1].isspace():
             raise _ProxyProtocolError("malformed_request_head", "Malformed request header.")
-        headers[key.decode("latin-1").strip()] = value.decode("latin-1").strip()
+        name = key.decode("latin-1").strip()
+        if name.lower() in unique and any(seen.lower() == name.lower() for seen in headers):
+            raise _ProxyProtocolError("malformed_request_head", "Repeated request header.")
+        headers[name] = value.decode("latin-1").strip()
     return request_line, headers
 
 
@@ -1354,8 +1528,9 @@ def _complete_tls_handshake(
     sock: ssl.SSLSocket,
     *,
     stop: threading.Event | None,
+    timeout_s: float = _TLS_HANDSHAKE_TIMEOUT_S,
 ) -> None:
-    deadline = time.monotonic() + _TLS_HANDSHAKE_TIMEOUT_S
+    deadline = time.monotonic() + timeout_s
     while True:
         if stop is not None and stop.is_set():
             raise _ProxyProtocolError("proxy_shutting_down", "Proxy is shutting down.")
@@ -1450,6 +1625,45 @@ def _send_protocol_rejection(
     ).encode("ascii")
     with contextlib.suppress(Exception):
         _send_all(sock, response, stop=stop, timeout_s=1.0)
+
+
+def _relay_tunnel(outer: ssl.SSLSocket, relay_end: socket.socket, stop: threading.Event) -> None:
+    """Carry bytes both ways between a TLS connection and a socket pair's end.
+
+    Ends when either side ends or fails, or the proxy stops, and then shuts the
+    pair's end so its handler sees the end too. Only this thread uses ``outer``.
+    """
+
+    # A selector, not select(), so descriptors above FD_SETSIZE work.
+    watched = selectors.DefaultSelector()
+    try:
+        watched.register(outer, selectors.EVENT_READ)
+        watched.register(relay_end, selectors.EVENT_READ)
+        while not stop.is_set():
+            if outer.pending():
+                ready: list[socket.socket] = [outer]
+            else:
+                ready = [
+                    outer if key.fileobj is outer else relay_end
+                    for key, _ in watched.select(_SOCKET_POLL_INTERVAL_S)
+                ]
+            for source in ready:
+                destination = relay_end if source is outer else outer
+                source.settimeout(_SOCKET_POLL_INTERVAL_S)
+                try:
+                    data = source.recv(_AGENT_BROKER_RELAY_CHUNK_BYTES)
+                except (TimeoutError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                    continue
+                if not data:
+                    return
+                # The same allowance a plain listener gives a slow reader.
+                _send_all(destination, data, stop=stop, timeout_s=_REQUEST_BODY_TIMEOUT_S)
+    except (OSError, ValueError, _ProxyProtocolError):
+        return
+    finally:
+        watched.close()
+        with contextlib.suppress(OSError):
+            relay_end.shutdown(socket.SHUT_RDWR)
 
 
 def _shutdown(sock: socket.socket) -> None:

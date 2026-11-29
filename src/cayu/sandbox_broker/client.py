@@ -61,6 +61,7 @@ __all__ = [
     "MAX_WAIT_SECONDS",
     "MIN_COMMAND_OUTPUT_BYTES",
     "MIN_LEASE_SECONDS",
+    "SandboxAgentBrokerListener",
     "SandboxAllocationFailedError",
     "SandboxArchive",
     "SandboxArchiveEncoding",
@@ -346,6 +347,30 @@ class SandboxEgress(BaseModel):
 
     mode: str
     hosts: tuple[str, ...] | None = None
+    #: For ``agent_broker``: the listener's address (never its token), the SHA-256 of the
+    #: CA the sandbox trusts (``sha256:<hex>``) and where Cloud wrote it in the sandbox.
+    listener_host: str | None = None
+    listener_port: int | None = None
+    ca_certificate_sha256: str | None = None
+    ca_path: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _listener_fields(cls, value: Any) -> Any:
+        # The record nests the listener; a shape this client doesn't understand
+        # reports no listener rather than invalidating the record.
+        if not isinstance(value, Mapping):
+            return value
+        owned = dict(value)
+        listener = owned.pop("listener", None)
+        if isinstance(listener, Mapping):
+            host, port = listener.get("host"), listener.get("port")
+            if type(host) is str and type(port) is int:
+                owned["listener_host"], owned["listener_port"] = host, port
+        for name in ("ca_certificate_sha256", "ca_path"):
+            if type(owned.get(name)) is not str:
+                owned.pop(name, None)
+        return owned
 
     @field_validator("hosts", mode="before")
     @classmethod
@@ -357,6 +382,46 @@ class SandboxEgress(BaseModel):
         return None
 
 
+@dataclass(frozen=True)
+class SandboxAgentBrokerListener:
+    """Where an ``agent_broker`` sandbox's connections go: a listener the Agent runs.
+
+    ``host`` is the Agent pod's non-public IPv4 address and ``port`` one of the
+    kernel's ephemeral ports. ``token`` (64 lowercase hex characters) is the secret
+    Cloud presents to the listener, and ``ca_certificate`` the PEM CA the listener's
+    certificate comes from, which the sandbox trusts. The token never appears in a
+    repr; Cloud never returns it.
+    """
+
+    host: str
+    port: int
+    ca_certificate: str
+    token: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        from cayu.egress import agent_broker
+
+        agent_broker.non_public_ipv4(self.host)
+        if type(self.port) is not int or self.port not in agent_broker.AGENT_BROKER_LISTENER_PORTS:
+            raise ValueError("The agent broker listener port must be from 32768 to 60999.")
+        if type(self.token) is not str or _SHA256.fullmatch(self.token) is None:
+            raise ValueError("The agent broker listener token must be 64 lowercase hex characters.")
+        if (
+            type(self.ca_certificate) is not str
+            or not self.ca_certificate.startswith("-----BEGIN CERTIFICATE-----")
+            or len(self.ca_certificate) > _MAX_CA_CERTIFICATE_CHARS
+        ):
+            raise ValueError("The agent broker CA must be one PEM certificate of at most 8 KiB.")
+
+    def wire(self) -> dict[str, Any]:
+        return {
+            "mode": "agent_broker",
+            "listener": {"host": self.host, "port": self.port, "token": self.token},
+            "ca_certificate": self.ca_certificate,
+        }
+
+
+_MAX_CA_CERTIFICATE_CHARS = 8 * 1024
 #: Cloud's bound on each id a sandbox's ``provenance`` names.
 MAX_PROVENANCE_ID_CHARS = 256
 
@@ -1189,13 +1254,14 @@ class SandboxBrokerClient:
         *,
         idempotency_key: str,
         image: str,
-        egress_mode: SandboxEgressMode,
+        egress_mode: SandboxEgressMode | Literal["agent_broker"],
         lease_seconds: int,
         labels: Mapping[str, str] | None = None,
         egress_hosts: Sequence[str] | None = None,
         queue_seconds: int = 0,
         git_repositories: Sequence[str] | None = None,
         provenance: SandboxProvenance | None = None,
+        agent_broker: SandboxAgentBrokerListener | None = None,
     ) -> SandboxRecord:
         """Create a sandbox; ``egress_hosts`` names an ``allowlist`` egress's hosts.
 
@@ -1236,10 +1302,29 @@ class SandboxBrokerClient:
             raise ValueError("Sandbox idempotency_key must be 1 to 200 printable characters.")
         if type(image) is not str or not image.strip():
             raise ValueError("Sandbox image must name a catalog entry.")
-        mode, hosts = validate_egress(egress_mode, egress_hosts)
-        egress: dict[str, Any] = {"mode": mode}
-        if hosts is not None:
-            egress["hosts"] = list(hosts)
+        egress: dict[str, Any]
+        git: dict[str, Any] | None = None
+        if egress_mode == "agent_broker" or agent_broker is not None:
+            # ``agent_broker`` egress sends the Agent's own listener; git isn't offered with it.
+            if (
+                egress_mode != "agent_broker"
+                or type(agent_broker) is not SandboxAgentBrokerListener
+                or egress_hosts is not None
+                or git_repositories is not None
+            ):
+                raise ValueError(
+                    "Sandbox egress 'agent_broker' takes only its SandboxAgentBrokerListener."
+                )
+            egress = agent_broker.wire()
+        else:
+            mode, hosts = validate_egress(egress_mode, egress_hosts)
+            egress = {"mode": mode}
+            if hosts is not None:
+                egress["hosts"] = list(hosts)
+            if git_repositories is not None:
+                repositories = validate_git_repositories(git_repositories)
+                validate_git_egress(repositories, mode, hosts)
+                git = {"repositories": list(repositories)}
         validate_queue_seconds(queue_seconds)
         payload: dict[str, Any] = {
             "idempotency_key": idempotency_key,
@@ -1252,10 +1337,8 @@ class SandboxBrokerClient:
         # and their idempotency keys still match.
         if queue_seconds:
             payload["queue_seconds"] = queue_seconds
-        if git_repositories is not None:
-            repositories = validate_git_repositories(git_repositories)
-            validate_git_egress(repositories, mode, hosts)
-            payload["git"] = {"repositories": list(repositories)}
+        if git is not None:
+            payload["git"] = git
         if provenance is not None and type(provenance) is not SandboxProvenance:
             raise TypeError("Sandbox provenance must be a SandboxProvenance.")
         # Only when asked for, so a create without it sends the body older Runtimes did and
