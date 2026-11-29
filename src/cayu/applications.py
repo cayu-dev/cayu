@@ -26,6 +26,7 @@ from cayu import _application_event_batches as event_batches
 from cayu import _application_task_creation as task_creation
 from cayu import external_wait_tasks as _external_wait_tasks
 from cayu._application_agent_registry import ApplicationAgentRegistry
+from cayu._application_collaboration_peer_content import PeerContentEntrances
 from cayu._application_connection_slots import ConnectionSlotEntrances
 from cayu._application_environment_maintenance import (
     SessionEnvironments,
@@ -35,6 +36,7 @@ from cayu._application_environment_maintenance import (
     unregister_application_environment,
 )
 from cayu._application_environment_registry import ApplicationEnvironmentRegistry
+from cayu._application_execution_snapshots import ExecutionSnapshotEntrances
 from cayu._application_fork_workspaces import ForkWorkspaceEntrances
 from cayu._application_human_review import HumanReviewEntrances
 from cayu._application_managed_settings import ManagedSettingsEntrances
@@ -186,7 +188,6 @@ from cayu.collaboration._wait_discovery import (
 )
 from cayu.collaboration.access import (
     CollaborationAccessContext,
-    CollaborationAccessDenied,
     CollaborationRegistration,
 )
 from cayu.collaboration.base import CollaborationStore
@@ -234,14 +235,9 @@ from cayu.collaboration.participants import (
 )
 from cayu.collaboration.peer_content import (
     PeerAppendKey,
-    PeerContentAppendAuthorization,
-    PeerContentAppendRequest,
-    PeerContentConflict,
     PeerContentExposureItem,
-    PeerContentExposureReceipt,
     PeerContentExposureRequest,
     PeerContentPayload,
-    PeerContentReceipt,
     PeerContentUnavailable,
     PeerModelAttemptOrigin,
 )
@@ -315,13 +311,6 @@ from cayu.egress.transitions import (
 from cayu.environments.base import Environment, EnvironmentSpec
 from cayu.environments.factory import EnvironmentFactory
 from cayu.environments.rebuild import EnvironmentRebuilder
-from cayu.environments.snapshot_lifecycle import ExecutionSnapshots
-from cayu.environments.snapshots import (
-    ExecutionSnapshotError,
-    ExecutionSnapshotOperation,
-    ExecutionSnapshotPolicy,
-    ExecutionSnapshotRecord,
-)
 from cayu.events import (
     Event,
     EventType,
@@ -954,6 +943,8 @@ _PROVIDER_RECONCILIATION_BUDGET_SHARE = 0.5
 
 class CayuApp(
     WorkflowEntrances,
+    ExecutionSnapshotEntrances,
+    PeerContentEntrances,
     ManagedSettingsEntrances,
     ModelSlotEntrances,
     ConnectionSlotEntrances,
@@ -6162,160 +6153,6 @@ class CayuApp(
             environment, default=default, registration_site=_registration_site()
         )
 
-    def _snapshot_controller(self, snapshot_store, policy):
-        if not isinstance(snapshot_store, ArtifactStore):
-            raise TypeError("snapshot_store must be an ArtifactStore.")
-        if any(
-            record.environment.artifact_store is snapshot_store
-            or (
-                record.environment.artifact_store is not None
-                and record.environment.artifact_store.id == snapshot_store.id
-            )
-            for record in self.list_environment_registrations()
-        ):
-            raise ExecutionSnapshotError(
-                "Memory snapshots require a separate, private artifact store."
-            )
-        return ExecutionSnapshots(
-            self.session_store, snapshot_store, policy=policy, clock=self._clock
-        )
-
-    @_tracked_entrance
-    async def capture_execution_snapshot(
-        self,
-        session_id: str,
-        environment_name: str,
-        *,
-        snapshot_store: ArtifactStore,
-        expected_run_epoch: int,
-        expected_generation: str,
-        idempotency_key: str,
-        policy: ExecutionSnapshotPolicy | None = None,
-    ) -> ExecutionSnapshotRecord:
-        """Capture an idle session's managed workload without rewinding its history."""
-        require_native_session(await self.session_store.load(session_id), "capture")
-        registered = self.get_environment(environment_name)
-        if registered.binding_generation_id != expected_generation:
-            raise ExecutionSnapshotError("Expected capture binding generation changed.")
-        adapter = registered.environment.execution_snapshot_adapter
-        if adapter is None:
-            raise ExecutionSnapshotError("Environment does not support execution snapshots.")
-        return await self._snapshot_controller(snapshot_store, policy).capture(
-            session_id,
-            environment_name,
-            adapter,
-            expected_run_epoch=expected_run_epoch,
-            expected_generation=expected_generation,
-            idempotency_key=idempotency_key,
-        )
-
-    @_tracked_entrance
-    async def restore_execution_snapshot(
-        self,
-        session_id: str,
-        environment_name: str,
-        snapshot_id: str,
-        *,
-        snapshot_store: ArtifactStore,
-        expected_run_epoch: int,
-        expected_generation: str,
-        idempotency_key: str,
-        policy: ExecutionSnapshotPolicy | None = None,
-    ) -> ExecutionSnapshotOperation:
-        """Restore to this process's fresh registered allocation before exposure."""
-        registered = self.get_environment(environment_name)
-        adapter = registered.environment.execution_snapshot_adapter
-        if adapter is None:
-            raise ExecutionSnapshotError("Environment does not support execution snapshots.")
-        return await self._snapshot_controller(snapshot_store, policy).restore(
-            session_id,
-            environment_name,
-            snapshot_id,
-            adapter,
-            expected_run_epoch=expected_run_epoch,
-            expected_generation=expected_generation,
-            target_generation=registered.binding_generation_id,
-            idempotency_key=idempotency_key,
-        )
-
-    @_tracked_entrance
-    async def delete_execution_snapshot(
-        self,
-        session_id: str,
-        environment_name: str,
-        snapshot_id: str,
-        *,
-        snapshot_store: ArtifactStore,
-        expected_run_epoch: int,
-        expected_generation: str,
-        idempotency_key: str,
-        policy: ExecutionSnapshotPolicy | None = None,
-    ) -> None:
-        """Retire snapshot authority before releasing its private artifact pins."""
-        await self._snapshot_controller(snapshot_store, policy).delete(
-            session_id,
-            environment_name,
-            snapshot_id,
-            expected_run_epoch=expected_run_epoch,
-            expected_generation=expected_generation,
-            idempotency_key=idempotency_key,
-        )
-
-    @_tracked_entrance
-    async def reconcile_execution_snapshot(
-        self,
-        session_id: str,
-        environment_name: str,
-        operation_id: str,
-        *,
-        snapshot_store: ArtifactStore,
-        expected_run_epoch: int,
-        expected_generation: str,
-        idempotency_key: str,
-        policy: ExecutionSnapshotPolicy | None = None,
-    ) -> ExecutionSnapshotOperation:
-        """Fence a crashed owner and prove its already-submitted snapshot operation."""
-        registered = self.get_environment(environment_name)
-        adapter = registered.environment.execution_snapshot_adapter
-        if adapter is None:
-            raise ExecutionSnapshotError("Environment does not support snapshot reconciliation.")
-        return await self._snapshot_controller(snapshot_store, policy).reconcile(
-            session_id,
-            environment_name,
-            operation_id,
-            adapter,
-            expected_run_epoch=expected_run_epoch,
-            expected_generation=expected_generation,
-            target_generation=registered.binding_generation_id,
-            idempotency_key=idempotency_key,
-        )
-
-    @_tracked_entrance
-    async def release_execution_snapshot_binding(
-        self,
-        session_id: str,
-        environment_name: str,
-        *,
-        snapshot_store: ArtifactStore,
-        expected_run_epoch: int,
-        expected_generation: str,
-        policy: ExecutionSnapshotPolicy | None = None,
-    ) -> None:
-        """Expose this process's registered allocation without restoring a snapshot.
-
-        The previously bound workload's process state is abandoned. Retained
-        snapshots stay restorable while their execution position still matches.
-        """
-        registered = self.get_environment(environment_name)
-        await self._snapshot_controller(snapshot_store, policy).release_binding(
-            session_id,
-            environment_name,
-            registered.environment.execution_snapshot_adapter,
-            expected_run_epoch=expected_run_epoch,
-            expected_generation=expected_generation,
-            target_generation=registered.binding_generation_id,
-        )
-
     def register_environment_factory(
         self,
         spec: EnvironmentSpec,
@@ -7387,252 +7224,6 @@ class CayuApp(
     ) -> EnqueueSessionMessageResult:
         """Queue steering; scoped/provenance admission requires trusted context."""
         return await self._session_message_coordinator.enqueue(request, context=context)
-
-    @_tracked_entrance
-    async def append_peer_content(
-        self,
-        request: PeerContentAppendRequest,
-        *,
-        context: CollaborationAccessContext,
-    ) -> PeerContentReceipt:
-        """Append one authenticated peer occurrence to a participant session.
-
-        The application facade intentionally remains thin: durable append-key
-        replay/conflict and target-incarnation fencing belong to SessionStore.
-        A collaboration access context is mandatory so ordinary unauthenticated
-        callers cannot turn a matching payload into peer authority.
-        """
-        return await self._append_peer_content(request, context=context)
-
-    async def _append_peer_content(
-        self,
-        request: PeerContentAppendRequest,
-        *,
-        context: CollaborationAccessContext,
-        pending_transcript_cursor: int | None = None,
-    ) -> PeerContentReceipt:
-        if type(request) is not PeerContentAppendRequest:
-            raise TypeError("Peer content append requires a PeerContentAppendRequest.")
-        request = PeerContentAppendRequest.model_validate(request)
-        if type(context) is not CollaborationAccessContext:
-            raise TypeError("Peer content append requires CollaborationAccessContext.")
-        _, grant = self._participant_coordinator.authorize_peer_content(context)
-        async with self._session_export_coordinator.acquire_peer_append(
-            context,
-            request=request,
-            append_key=request.append_key,
-            occurrence=request.occurrence,
-        ) as authorization:
-            if type(authorization) is not PeerContentAppendAuthorization or (
-                authorization.source_export_receipt_id
-                != request.occurrence.source_export_receipt_id
-                or authorization.producer_receipt_id != request.occurrence.producer_receipt_id
-                or authorization.source_session_id != request.occurrence.sender_session_id
-                or authorization.source_session_instance_id
-                != request.occurrence.sender_session_instance_id
-                or authorization.content_sha256 != request.occurrence.payload.content_sha256
-                or authorization.audience != request.occurrence.audience
-            ):
-                raise SessionExportDenied()
-            for participant_id, incarnation in (
-                (
-                    request.occurrence.sender_participant_id,
-                    request.occurrence.sender_participant_incarnation,
-                ),
-                (
-                    request.append_key.consumer_id,
-                    request.append_key.consumer_participant_incarnation,
-                ),
-            ):
-                await self._participant_coordinator.require_active_peer_participant(
-                    participant_id, incarnation, context=context
-                )
-            if grant.participants is not None:
-                allowed = {(ref.participant_id, ref.incarnation) for ref in grant.participants}
-                if (
-                    request.occurrence.sender_participant_id,
-                    request.occurrence.sender_participant_incarnation,
-                ) not in allowed or (
-                    request.append_key.consumer_id,
-                    request.append_key.consumer_participant_incarnation,
-                ) not in allowed:
-                    raise CollaborationAccessDenied(
-                        "Peer participants are outside the authorized scope."
-                    )
-            if self.session_store.peer_content_version != 1:
-                raise RuntimeError("The configured SessionStore cannot append peer content safely.")
-            return await self._session_engine.append_peer_content(
-                request, pending_transcript_cursor=pending_transcript_cursor
-            )
-
-    @_tracked_entrance
-    async def read_peer_content(
-        self,
-        append_key: PeerAppendKey,
-        *,
-        context: CollaborationAccessContext,
-        expected: PeerContentAppendRequest | None = None,
-    ) -> PeerContentReceipt | None:
-        """Read only the exact durable peer append receipt."""
-        if type(append_key) is not PeerAppendKey:
-            raise TypeError("Peer readback requires a PeerAppendKey.")
-        append_key = PeerAppendKey.model_validate(append_key)
-        if type(context) is not CollaborationAccessContext:
-            raise TypeError("Peer content readback requires CollaborationAccessContext.")
-        _, grant = self._participant_coordinator.authorize_peer_content(context)
-        if grant.participants is not None and (
-            append_key.consumer_id,
-            append_key.consumer_participant_incarnation,
-        ) not in {(ref.participant_id, ref.incarnation) for ref in grant.participants}:
-            raise CollaborationAccessDenied("Peer target is outside the authorized scope.")
-        if self.session_store.peer_content_version != 1:
-            raise RuntimeError("The configured SessionStore cannot read peer content safely.")
-        if expected is not None:
-            expected = PeerContentAppendRequest.model_validate(expected)
-            if expected.append_key != append_key:
-                raise PeerContentConflict()
-            receipt = await self.session_store.read_peer_content_attempt(expected)
-        else:
-            receipt = await self.session_store.read_peer_content(append_key)
-        if receipt is None:
-            return None
-        try:
-            async with self._session_export_coordinator.acquire_peer_read(
-                context, append_key=append_key, receipt=receipt
-            ):
-                return receipt
-        except (SessionExportDenied, PeerContentUnavailable):
-            return receipt.model_copy(update={"occurrence": None, "disclosure": "withheld"})
-
-    @_tracked_entrance
-    async def service_pending_peer_content(
-        self, session_id: str, *, context: CollaborationAccessContext
-    ) -> tuple[PeerContentReceipt, ...]:
-        """Service durable pending work with fresh authority, without starting a model."""
-        if type(context) is not CollaborationAccessContext:
-            raise TypeError("Peer servicing requires CollaborationAccessContext.")
-        self._participant_coordinator.authorize_peer_content(context)
-        session = await self.session_store.load(session_id)
-        if session is None:
-            raise PeerContentUnavailable()
-
-        cursor = await self.session_store.load_transcript_cursor(session_id)
-
-        async def admit(request, *, pending_transcript_cursor):
-            return await self._append_peer_content(
-                request, context=context, pending_transcript_cursor=pending_transcript_cursor
-            )
-
-        return await self.session_store.retry_pending_peer_content(
-            session_id,
-            expected_session_instance_id=session.instance_id,
-            expected_run_epoch=session.run_epoch,
-            expected_transcript_cursor=cursor,
-            admit=admit,
-        )
-
-    @_tracked_entrance
-    async def exclude_peer_content(
-        self,
-        request: PeerContentAppendRequest,
-        *,
-        reason: str,
-        context: CollaborationAccessContext,
-    ) -> PeerContentReceipt:
-        """Record a definitive, authenticated non-delivery outcome."""
-        reason = require_durable_clean_nonblank(reason, "reason")
-        if type(request) is not PeerContentAppendRequest:
-            raise TypeError("Peer content exclusion requires a PeerContentAppendRequest.")
-        request = PeerContentAppendRequest.model_validate(request)
-        if type(context) is not CollaborationAccessContext:
-            raise TypeError("Peer content exclusion requires CollaborationAccessContext.")
-        _, grant = self._participant_coordinator.authorize_peer_content(context)
-        if grant.participants is not None:
-            allowed = {(ref.participant_id, ref.incarnation) for ref in grant.participants}
-            if (
-                not {
-                    (
-                        request.occurrence.sender_participant_id,
-                        request.occurrence.sender_participant_incarnation,
-                    ),
-                    (
-                        request.append_key.consumer_id,
-                        request.append_key.consumer_participant_incarnation,
-                    ),
-                }
-                <= allowed
-            ):
-                raise CollaborationAccessDenied(
-                    "Peer participants are outside the authorized scope."
-                )
-        if self.session_store.peer_content_version != 1:
-            raise PeerContentUnavailable()
-        retained = await self.session_store.read_peer_content_attempt(request)
-        if retained is not None:
-            async with self._session_export_coordinator.acquire_peer_exclusion(
-                context, request=request, receipt=retained, reason=reason
-            ):
-                result = await self.session_store.exclude_peer_content(request, reason=reason)
-                # Cleanup authority is not content-read authority. A concurrent
-                # successful append remains truthful, but its payload is withheld.
-                if result.occurrence is not None:
-                    result = result.model_copy(
-                        update={"occurrence": None, "disclosure": "withheld"}
-                    )
-                return result
-        async with self._session_export_coordinator.acquire_peer_append(
-            context,
-            request=request,
-            append_key=request.append_key,
-            occurrence=request.occurrence,
-        ) as authorization:
-            if type(authorization) is not PeerContentAppendAuthorization or (
-                authorization.source_export_receipt_id
-                != request.occurrence.source_export_receipt_id
-                or authorization.producer_receipt_id != request.occurrence.producer_receipt_id
-                or authorization.source_session_id != request.occurrence.sender_session_id
-                or authorization.source_session_instance_id
-                != request.occurrence.sender_session_instance_id
-                or authorization.content_sha256 != request.occurrence.payload.content_sha256
-                or authorization.audience != request.occurrence.audience
-            ):
-                raise SessionExportDenied()
-            if grant.participants is not None:
-                allowed = {(ref.participant_id, ref.incarnation) for ref in grant.participants}
-                if (
-                    request.occurrence.sender_participant_id,
-                    request.occurrence.sender_participant_incarnation,
-                ) not in allowed or (
-                    request.append_key.consumer_id,
-                    request.append_key.consumer_participant_incarnation,
-                ) not in allowed:
-                    raise CollaborationAccessDenied(
-                        "Peer participants are outside the authorized scope."
-                    )
-            if self.session_store.peer_content_version != 1:
-                raise RuntimeError(
-                    "The configured SessionStore cannot exclude peer content safely."
-                )
-            return await self.session_store.exclude_peer_content(request, reason=reason)
-
-    @_tracked_entrance
-    async def expose_peer_content(
-        self,
-        request: PeerContentExposureRequest,
-        *,
-        context: CollaborationAccessContext,
-    ) -> PeerContentExposureReceipt:
-        """Reject caller-authored settlement; model-attempt owners settle exposure."""
-        if type(request) is not PeerContentExposureRequest:
-            raise TypeError("Peer exposure requires a PeerContentExposureRequest.")
-        if type(context) is not CollaborationAccessContext:
-            raise TypeError("Peer exposure requires CollaborationAccessContext.")
-        # Exposure evidence is authoritative only when minted by the model-step
-        # owner after provider serialization. Public callers may not forge an
-        # exposed receipt by selecting an attempt/provider identity.
-        raise PeerContentUnavailable(
-            "Peer exposure receipts are recorded only by the runtime owner."
-        )
 
     @_tracked_entrance
     async def inspect_session_messages(
