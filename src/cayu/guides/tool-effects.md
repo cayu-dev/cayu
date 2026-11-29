@@ -280,13 +280,20 @@ tied to the call, and leaves the call unknown (`not_found`, `conflict` or
 
 `slack_post_message` from `cayu.connectors.slack` carries one. Each post holds
 Slack message metadata with a digest of the call's idempotency key (never the
-key). A lookup reads the public channels the app is a member of (up to 50), the
-newest 200 messages in each, and the threads among them the app replied in (up
-to 20 in all), and settles the call as completed with the message it finds. A
+key). A lookup reads every public channel the app is a member of, all of each
+one's history and every thread in it the app replied in, a page at a time until
+Slack has no more, and settles the call as completed with the message it finds.
+It waits out each Slack rate limit (`Retry-After`) that ends within its wait,
+which is the longest `ToolEffectReconcilerSpec.timeout_seconds` allows. A
 receipt whose `structured` names `channel`, `ts` and `thread_ts` (null for a
 top-level message) is checked by reading that message, and is a `conflict` when
 it isn't the call's. Slack can't prove a message was never posted, so a lookup
-that finds nothing leaves the call unknown; one Slack refused is `retryable`.
+that read everything and found nothing leaves the call unknown (`not_found`). A
+lookup or receipt check that can't read everything (a channel or thread Slack
+refuses, a rate limit past its wait) raises `SlackLookupIncomplete` naming what
+it couldn't read and why; the call stays unknown, and a later lookup or a
+receipt can settle it. When the runtime's wait itself runs out, the caller gets
+`ToolEffectReconciliationTimeout` and the lookup stops at its next Slack call.
 
 ## Inspect a receipt-reconciliation target
 

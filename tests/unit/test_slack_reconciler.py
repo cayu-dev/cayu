@@ -15,8 +15,9 @@ from tests.core.test_targeted_tool_grants import _Provider
 
 from cayu import AgentSpec, CayuApp, EventType, Message, RunRequest
 from cayu.connectors import slack
-from cayu.connectors.slack._reconciler import RECEIPT_SCHEMA
-from cayu.connectors.slack.toolkit import call_metadata
+from cayu.connectors.slack import _reconciler as reconciler_module
+from cayu.connectors.slack._reconciler import RECEIPT_SCHEMA, SlackLookupIncomplete
+from cayu.connectors.slack.toolkit import MAX_PAGE_SIZE, call_metadata
 from cayu.messages import ToolResultPart
 from cayu.providers.base import ModelRequest, ModelStreamEvent
 from cayu.runtime._tool_effect_reconciliation import (
@@ -56,17 +57,17 @@ class FakeSlack:
             return _ok(user_id="UAPP")
         if method == "conversations.list":
             items = [{"id": id, "is_member": id in self.members} for id in self.channels]
-            return _ok(channels=items, response_metadata={"next_cursor": ""})
+            return _page(query, "channels", items)
         if method == "conversations.history":
             messages = self.channels[query["channel"]]
             if "oldest" in query:
                 messages = [item for item in messages if item["ts"] == query["oldest"]]
-            return _ok(messages=messages, has_more=False)
+            return _page(query, "messages", messages)
         if method == "conversations.replies":
             replies = self.threads.get(query["ts"], [])
             if "oldest" in query:
                 replies = [item for item in replies if item["ts"] == query["oldest"]]
-            return _ok(messages=replies)
+            return _page(query, "messages", replies)
         if method == "chat.postMessage":
             body = sent.json()
             message = {"ts": f"17000.{len(self.channels[body['channel']]) + 1}", "user": "UAPP"}
@@ -82,6 +83,18 @@ class FakeSlack:
 
 def _ok(**body: Any) -> Answer:
     return Answer(body={"ok": True, **body})
+
+
+def _page(query: dict[str, Any], name: str, items: list[dict[str, Any]]) -> Answer:
+    """One page of ``items`` as Slack answers it: ``limit`` of them from the cursor on."""
+
+    start, limit = int(query.get("cursor") or 0), int(query["limit"])
+    more = start + limit < len(items)
+    return _ok(
+        **{name: items[start : start + limit]},
+        has_more=more,
+        response_metadata={"next_cursor": str(start + limit) if more else ""},
+    )
 
 
 def _posted(ts: str, key: str = KEY, **fields: Any) -> dict[str, Any]:
@@ -243,17 +256,99 @@ def test_a_lookup_that_finds_nothing_leaves_the_post_unknown() -> None:
     assert result.receipt is None and result.retryable is False
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [Answer(status=429, headers={"retry-after": "3"}), Answer(body={"ok": False, "error": "x"})],
-)
-def test_a_lookup_slack_refuses_stays_unknown_and_may_be_asked_again(failure: Answer) -> None:
-    fake = FakeSlack({"C1": [_posted("1.0")]}, members={"C1"})
-    fake.broker.connector = lambda sent: failure if "history" in sent.path else fake.answer(sent)
+def test_a_lookup_reads_every_channel_page_and_thread_until_slack_has_no_more() -> None:
+    # More channels, messages and threads than one page of each holds.
+    pages = 3 * MAX_PAGE_SIZE
+    channels = {
+        f"C{index}": [{"ts": f"{index}.{n}"} for n in range(pages)] for index in range(pages)
+    }
+    last = f"C{pages - 1}"
+    channels[last] = [{"ts": f"9.{n}", "reply_users": ["UAPP"]} for n in range(MAX_PAGE_SIZE + 1)]
+    fake = FakeSlack(channels, members={*list(channels)[-MAX_PAGE_SIZE - 1 :]})
+    fake.threads[f"9.{MAX_PAGE_SIZE}"] = [{"ts": "9.9"}] * pages + [
+        _posted("10.0", thread_ts=f"9.{MAX_PAGE_SIZE}")
+    ]
     result = _reconcile(fake)
 
-    assert (result.outcome, result.observation) == ("not_found", "outcome_unknown")
-    assert result.retryable is True
+    assert result.outcome == "completed" and result.receipt is not None
+    assert result.receipt.structured == {
+        "channel": last,
+        "ts": "10.0",
+        "thread_ts": f"9.{MAX_PAGE_SIZE}",
+    }
+    assert fake.methods().count("conversations.list") == 3
+
+
+def test_a_lookup_waits_out_slacks_rate_limit() -> None:
+    fake = FakeSlack({"C1": [_posted("1.0")]}, members={"C1"})
+    limited = [Answer(status=429, headers={"retry-after": "1"})]
+    fake.broker.connector = lambda sent: (
+        limited.pop() if limited and "history" in sent.path else fake.answer(sent)
+    )
+    result = _reconcile(fake)
+
+    assert result.outcome == "completed"
+    assert fake.methods().count("conversations.history") == 2
+
+
+@pytest.mark.parametrize(
+    "failure,reason",
+    [
+        (
+            Answer(status=429, headers={"retry-after": "1000"}),
+            "rate-limited reading the history of C1 for 1000",
+        ),
+        (Answer(status=429), "rate-limited reading the history of C1, past"),
+        (
+            Answer(body={"ok": False, "error": "not_in_channel"}),
+            "Couldn't read the history of C1: Slack refused conversations.history: not_in_channel",
+        ),
+    ],
+)
+def test_a_lookup_that_cant_read_everything_says_what_and_why(failure: Answer, reason: str) -> None:
+    fake = FakeSlack({"C1": [_posted("1.0")]}, members={"C1"})
+    fake.broker.connector = lambda sent: failure if "history" in sent.path else fake.answer(sent)
+    with pytest.raises(SlackLookupIncomplete, match="look it up again") as raised:
+        _reconcile(fake)
+    assert reason in str(raised.value)
+    assert "chat.postMessage" not in fake.methods()
+
+
+def test_a_lookup_past_its_wait_stops_and_says_so() -> None:
+    fake = FakeSlack({"C1": [_posted("1.0")]}, members={"C1"})
+
+    async def search() -> None:
+        # A lookup that started a whole wait ago.
+        started = asyncio.get_running_loop().time() - reconciler_module.LOOKUP_TIMEOUT_SECONDS
+        await reconciler_module._Lookup(fake.broker.client, "slack", started).search(KEY)
+
+    with pytest.raises(SlackLookupIncomplete, match="wait ran out before reading who the app is"):
+        asyncio.run(search())
+    assert fake.broker.sent == []
+
+
+def test_a_recent_reply_is_found_before_older_history_is_read() -> None:
+    # Newest first: the thread on a channel's first page, before its older pages or the next
+    # channel's.
+    pages = 3 * MAX_PAGE_SIZE
+    history = [{"ts": "9.0", "reply_users": ["UAPP"]}] + [{"ts": f"1.{n}"} for n in range(pages)]
+    fake = FakeSlack({"C1": history, "C2": [{"ts": "8.0"}]}, members={"C1", "C2"})
+    fake.threads["9.0"] = [{"ts": "9.0"}, _posted("9.5", thread_ts="9.0")]
+    result = _reconcile(fake)
+
+    assert result.receipt is not None and result.receipt.structured["ts"] == "9.5"
+    assert fake.methods().count("conversations.history") == 1
+
+
+def test_every_channels_first_page_is_read_before_any_older_page() -> None:
+    old = [{"ts": f"1.{n}"} for n in range(MAX_PAGE_SIZE)]
+    fake = FakeSlack({"C1": [*old, {"ts": "0.5"}], "C2": [_posted("5.0")]}, members={"C1", "C2"})
+    result = _reconcile(fake)
+
+    assert result.receipt is not None and result.receipt.structured["channel"] == "C2"
+    histories = [sent for sent in fake.broker.sent if "history" in sent.path]
+    assert [sent.query["channel"] for sent in histories] == ["C1", "C2"]
+    assert all("cursor" not in sent.query for sent in histories)
 
 
 def test_a_receipt_is_checked_against_the_message_it_names() -> None:
@@ -337,11 +432,25 @@ def test_a_post_the_worker_lost_is_settled_by_lookup_without_posting_again(raise
                 assert (await store.load("weekly")).status is SessionStatus.INTERRUPTED
                 round_id, call_id = proposed.tool_round_id, proposed.tool_call_id
             assert round_id is not None and call_id is not None
-            target = await app.inspect_tool_effect(
-                "weekly", tool_round_id=round_id, tool_call_id=call_id
+
+            async def look_up() -> None:
+                target = await app.inspect_tool_effect(
+                    "weekly", tool_round_id=round_id, tool_call_id=call_id
+                )
+                request = ToolEffectReconciliationRequest(**target.model_dump(), lookup=True)
+                [event async for event in app.reconcile_tool_effect(request)]
+
+            # A lookup Slack won't let finish says why, and the call can be looked up again.
+            fake.broker.connector = lambda sent: (
+                Answer(body={"ok": False, "error": "ratelimited"})
+                if "history" in sent.path
+                else fake.answer(sent)
             )
-            request = ToolEffectReconciliationRequest(**target.model_dump(), lookup=True)
-            [event async for event in app.reconcile_tool_effect(request)]
+            with pytest.raises(SlackLookupIncomplete, match="Couldn't read the history of C1"):
+                await look_up()
+            assert (await store.load("weekly")).status is not SessionStatus.COMPLETED
+            fake.broker.connector = fake.answer
+            await look_up()
 
             assert fake.methods().count("chat.postMessage") == 1
             assert "conversations.history" in fake.methods()

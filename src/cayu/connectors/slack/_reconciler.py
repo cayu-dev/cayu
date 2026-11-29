@@ -1,15 +1,17 @@
 """Settling a ``slack_post_message`` call a restart left unknown, by asking Slack.
 
 Each post carries message metadata naming its call (``toolkit.call_metadata``). A lookup reads
-the public channels the app is a member of, their newest messages and the threads it replied in,
-and settles the call as completed when it finds that message. A receipt naming a message is
-checked the same way, by reading that message. Slack can't prove a message was never posted, so
-anything else leaves the call unknown.
+every public channel the app is a member of, all of each one's history and every thread the app
+replied in, and settles the call as completed when it finds that message. A receipt naming a
+message is checked the same way, by reading that message. Slack can't prove a message was never
+posted, so a lookup that read everything and found nothing leaves the call unknown; one that
+couldn't read everything raises ``SlackLookupIncomplete`` saying what it couldn't read and why.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import asyncio
+from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -33,12 +35,23 @@ from cayu.runtime.tool_effects import (
 )
 
 RECEIPT_SCHEMA = "cayu.slack.post_message"
-#: The pages of public channels a lookup reads to find the ones the app is a member of.
-LOOKUP_CHANNEL_PAGES = 5
-#: The member channels a lookup reads, and the threads (the app replied in) it reads in all.
-LOOKUP_MAX_CHANNELS = 50
-LOOKUP_MAX_THREADS = 20
+#: Each page asks Slack for the most the toolkit's reads ask for (Slack's advised page size).
 _PAGE = str(MAX_PAGE_SIZE)
+#: A lookup may take as long as the runtime lets any reconciler wait, since it reads everything
+#: the app can see: the upper bound of ``ToolEffectReconcilerSpec.timeout_seconds``.
+LOOKUP_TIMEOUT_SECONDS = float(
+    next(
+        bound.le
+        for bound in ToolEffectReconcilerSpec.model_fields["timeout_seconds"].metadata
+        if getattr(bound, "le", None) is not None
+    )
+)
+
+
+class SlackLookupIncomplete(RuntimeError):
+    """A lookup that couldn't read everything it must, so it can't say the post isn't there.
+    The call stays unknown; ask again later, or submit a receipt naming the message."""
+
 
 _RESULT_SCHEMA = {
     "type": "object",
@@ -68,7 +81,7 @@ def post_message_reconciler(
             receipt_schema=RECEIPT_SCHEMA,
             receipt_schema_version=1,
             supports_lookup=True,
-            timeout_seconds=120.0,
+            timeout_seconds=LOOKUP_TIMEOUT_SECONDS,
             result_schema=_RESULT_SCHEMA,
         ),
     )
@@ -88,75 +101,77 @@ class PostMessageReconciler:
         receipt: ToolEffectReceipt | None,
     ) -> ToolEffectReconciliationResult:
         key = context.idempotency_key
-        try:
-            if receipt is None:
-                found = await self._search(key)
-            else:
-                named = _named_message(receipt)
-                if named is None:
-                    return _unknown("conflict")
-                found = await self._read(key, *named)
-                if found is None:
-                    # The message the receipt names isn't this call's, or isn't there.
-                    return _unknown("conflict")
-        except SlackError:
-            return _unknown("not_found", retryable=True)
+        lookup = _Lookup(self._client, self._slot, asyncio.get_running_loop().time())
+        if receipt is None:
+            found = await lookup.search(key)
+            if found is None:
+                return _unknown("not_found")
+            return _completed(context, *found)
+        named = _named_message(receipt)
+        if named is None:
+            return _unknown("conflict")
+        found = await lookup.read(key, *named)
         if found is None:
-            return _unknown("not_found")
+            # The message the receipt names isn't this call's, or isn't there.
+            return _unknown("conflict")
         return _completed(context, *found)
 
-    async def _search(self, key: str) -> tuple[str, str, str | None] | None:
-        """The call's message among the newest messages and the app's threads of the channels
-        the app is a member of."""
 
-        user = (await self._get("auth.test", {})).get("user_id")
-        threads = 0
-        for channel in await self._member_channels():
-            history = await self._get(
-                "conversations.history",
-                {"channel": channel, "limit": _PAGE, "include_all_metadata": "true"},
+class _Lookup:
+    """One lookup: every page of every member channel and thread, newest first, waiting out
+    Slack's rate limits while the runtime's wait for it lasts."""
+
+    def __init__(self, client: ConnectionClient | None, slot: str, started: float) -> None:
+        self._client = client
+        self._slot = slot
+        self._deadline = started + LOOKUP_TIMEOUT_SECONDS
+
+    async def search(self, key: str) -> tuple[str, str, str | None] | None:
+        user = (await self._get("auth.test", {}, "who the app is")).get("user_id")
+        channels = [
+            item["id"]
+            async for item in self._pages(
+                "conversations.list",
+                {"types": "public_channel", "exclude_archived": "true"},
+                "channels",
+                "the public channels",
             )
-            messages = _messages(history)
-            for message in messages:
-                if posted_by_call(message, key):
-                    return _found(channel, message)
-            for parent in messages:
-                replied = parent.get("reply_users")
-                if threads >= LOOKUP_MAX_THREADS or not (
-                    isinstance(user, str) and isinstance(replied, list) and user in replied
-                ):
-                    continue
-                threads += 1
-                replies = await self._get(
-                    "conversations.replies",
-                    {
-                        "channel": channel,
-                        "ts": parent["ts"],
-                        "limit": _PAGE,
-                        "include_all_metadata": "true",
-                    },
-                )
-                for message in _messages(replies):
+            if item.get("is_member") is True and isinstance(item.get("id"), str)
+        ]
+        # Slack answers history newest first: read one page of every channel in turn, and the
+        # threads the app replied in on that page, before any channel's older pages, so a recent
+        # post is found early however long the histories are.
+        cursors: dict[str, str | None] = dict.fromkeys(channels)
+        while cursors:
+            for channel, cursor in list(cursors.items()):
+                query = {"channel": channel, "include_all_metadata": "true", "limit": _PAGE}
+                if cursor is not None:
+                    query["cursor"] = cursor
+                page = await self._get("conversations.history", query, f"the history of {channel}")
+                threads: list[str] = []
+                for message in _messages(page):
                     if posted_by_call(message, key):
                         return _found(channel, message)
+                    replied = message.get("reply_users")
+                    if isinstance(user, str) and isinstance(replied, list) and user in replied:
+                        threads.append(message["ts"])
+                for thread in threads:
+                    async for message in self._pages(
+                        "conversations.replies",
+                        {"channel": channel, "ts": thread, "include_all_metadata": "true"},
+                        "messages",
+                        f"the thread {thread} in {channel}",
+                    ):
+                        if posted_by_call(message, key):
+                            return _found(channel, message)
+                following = next_cursor(page)
+                if following is None:
+                    del cursors[channel]
+                else:
+                    cursors[channel] = following
         return None
 
-    async def _member_channels(self) -> list[str]:
-        channels: list[str] = []
-        query = {"types": "public_channel", "exclude_archived": "true", "limit": _PAGE}
-        for _ in range(LOOKUP_CHANNEL_PAGES):
-            answer = await self._get("conversations.list", query)
-            for item in answer.get("channels") or []:
-                member = isinstance(item, dict) and item.get("is_member") is True
-                if member and isinstance(item.get("id"), str):
-                    channels.append(item["id"])
-            cursor = next_cursor(answer)
-            if cursor is None or len(channels) >= LOOKUP_MAX_CHANNELS:
-                break
-            query = {**query, "cursor": cursor}
-        return channels[:LOOKUP_MAX_CHANNELS]
-
-    async def _read(
+    async def read(
         self, key: str, channel: str, ts: str, thread_ts: str | None
     ) -> tuple[str, str, str | None] | None:
         """The message at ``ts`` in ``channel`` (in the thread ``thread_ts``), if the call
@@ -164,28 +179,80 @@ class PostMessageReconciler:
 
         bounds = {"oldest": ts, "latest": ts, "inclusive": "true", "include_all_metadata": "true"}
         if thread_ts is None:
+            # The one message at ts.
             answer = await self._get(
-                "conversations.history", {"channel": channel, "limit": "1", **bounds}
+                "conversations.history",
+                {"channel": channel, "limit": "1", **bounds},
+                f"the message {ts} in {channel}",
             )
         else:
             answer = await self._get(
                 "conversations.replies",
                 {"channel": channel, "ts": thread_ts, "limit": _PAGE, **bounds},
+                f"the message {ts} in the thread {thread_ts} in {channel}",
             )
         for message in _messages(answer):
             if message.get("ts") == ts and posted_by_call(message, key):
                 return _found(channel, message)
         return None
 
-    async def _get(self, method: str, query: Mapping[str, str]) -> dict[str, Any]:
-        return await call(self._client, self._slot, method, query=query)
+    async def _pages(
+        self, method: str, query: Mapping[str, str], items: str, what: str
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Every item of every page Slack answers for ``method``, following its cursor."""
+
+        query = {**query, "limit": _PAGE}
+        while True:
+            answer = await self._get(method, query, what)
+            for item in answer.get(items) or []:
+                if isinstance(item, dict) and (items != "messages" or _has_ts(item)):
+                    yield item
+            cursor = next_cursor(answer)
+            if cursor is None:
+                return
+            query = {**query, "cursor": cursor}
+
+    async def _get(self, method: str, query: Mapping[str, str], what: str) -> dict[str, Any]:
+        """Slack's answer, after waiting out each rate limit that ends before the deadline."""
+
+        loop = asyncio.get_running_loop()
+        while True:
+            if loop.time() >= self._deadline:
+                # The runtime has stopped waiting too (ToolEffectReconciliationTimeout); stop
+                # reading rather than run on unheard.
+                raise SlackLookupIncomplete(
+                    f"The lookup's wait ran out before reading {what}. The post may be there; "
+                    "look it up again, or submit a receipt naming the message."
+                )
+            try:
+                return await call(self._client, self._slot, method, query=query)
+            except SlackError as error:
+                details = error.result.structured or {}
+                code = details.get("error")
+                delay = details.get("retry_after_seconds")
+                if code != "too_many_calls":
+                    raise SlackLookupIncomplete(
+                        f"Couldn't read {what}: {details.get('message') or code}. The post "
+                        "may be there; fix that and look it up again, or submit a receipt "
+                        "naming the message."
+                    ) from None
+                if not isinstance(delay, int | float) or loop.time() + delay >= self._deadline:
+                    raise SlackLookupIncomplete(
+                        f"Slack rate-limited reading {what}"
+                        + ("" if delay is None else f" for {delay} seconds")
+                        + ", past the lookup's wait. The post may be there; look it up again "
+                        "later, or submit a receipt naming the message."
+                    ) from None
+                await asyncio.sleep(delay)
+
+
+def _has_ts(message: Mapping[str, Any]) -> bool:
+    return isinstance(message.get("ts"), str)
 
 
 def _messages(answer: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [
-        item
-        for item in answer.get("messages") or []
-        if isinstance(item, dict) and isinstance(item.get("ts"), str)
+        item for item in answer.get("messages") or [] if isinstance(item, dict) and _has_ts(item)
     ]
 
 
@@ -233,10 +300,9 @@ def _completed(
 
 
 def _unknown(
-    outcome: Literal["not_found", "conflict"], *, retryable: bool = False
+    outcome: Literal["not_found", "conflict"],
 ) -> ToolEffectReconciliationResult:
     return ToolEffectReconciliationResult(
         outcome=outcome,
         observation="outcome_unknown",
-        retryable=retryable,
     )
