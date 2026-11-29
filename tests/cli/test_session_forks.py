@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from tests.core.test_completion_verifier_adapters import _contract
 from tests.server.server_test_support import UsageProvider
 
 from cayu import AgentSpec, CayuApp, Message, ResumeRequest, RunRequest
@@ -18,6 +20,7 @@ from cayu.server.auth import BasicAuth
 from cayu.sessions import ForkSessionRequest, compare_session_forks, fork_comparison
 from cayu.sessions.fork_comparison import workspace_delta_from_payloads
 from cayu.storage import SQLiteSessionStore
+from cayu.tasks import InMemoryTaskStore, TaskCreate
 from cayu.vaults.redaction import SecretRedactor
 
 
@@ -224,3 +227,106 @@ def test_more_windows_than_are_read_make_the_delta_incomplete(monkeypatch) -> No
 
     delta = asyncio.run(fork_comparison._workspace_delta(Store(), "fork"))
     assert (delta.status, delta.windows) == ("incomplete", 4)
+
+
+class _DecidedTaskStore(InMemoryTaskStore):
+    """Answers the verified-work reads with one recorded decision per decided task."""
+
+    def __init__(self, decided: dict[str, str]) -> None:
+        super().__init__()
+        self.decided = decided
+
+    async def load_latest_work_attempt_admission(self, task_id):
+        if task_id not in self.decided:
+            return None
+        return SimpleNamespace(attempt_id=f"attempt-{task_id}")
+
+    async def load_completion_proposal_for_attempt(self, attempt_id):
+        return SimpleNamespace(proposal_id=attempt_id.removeprefix("attempt-"))
+
+    async def load_completion_decision_for_proposal(self, proposal_id):
+        return SimpleNamespace(
+            attempt_id=f"attempt-{proposal_id}",
+            decision_id=f"decision-{proposal_id}",
+            verdict=self.decided[proposal_id],
+            verifier=SimpleNamespace(verifier_id="example-verifier"),
+            decided_at=datetime(2026, 1, 2, tzinfo=UTC),
+        )
+
+
+class _NoVerifiedWorkStore(InMemoryTaskStore):
+    supports_verified_work_contracts = False
+
+    async def load_latest_work_attempt_admission(self, task_id):
+        raise NotImplementedError("This TaskStore does not support verified-task discovery.")
+
+
+async def _verified_task(tasks: InMemoryTaskStore, session_id: str) -> str:
+    contract = _contract()
+    await tasks.publish_work_contract(contract)
+    created = await tasks.create_task(
+        TaskCreate(type="verified", session_id=session_id, work_contract=contract.reference())
+    )
+    return created.id
+
+
+def test_verification_reports_decisions_and_says_when_none_or_unavailable(
+    database: Path, monkeypatch
+) -> None:
+    async def read():
+        store = SQLiteSessionStore(database)
+        decided = _DecidedTaskStore({})
+        decided.decided[await _verified_task(decided, "fork-a")] = "rejected"
+        await _verified_task(decided, "fork-a")
+        await decided.create_task(TaskCreate(type="plain", session_id="fork-b"))
+        unsupported = _NoVerifiedWorkStore()
+        await _verified_task(unsupported, "fork-a")
+        try:
+            return (
+                await compare_session_forks(store, "source", task_store=decided),
+                await compare_session_forks(store, "source", task_store=unsupported),
+                await compare_session_forks(store, "source"),
+            )
+        finally:
+            await store.close()
+
+    monkeypatch.setattr(fork_comparison, "MAX_VERIFIED_TASKS", 1)
+    with_decisions, unsupported, without_store = asyncio.run(read())
+    unrun, ran = with_decisions.forks
+    assert with_decisions.source_verification.status == "none_recorded"
+    assert (unrun.verification.status, unrun.verification.undecided_tasks) == ("none_recorded", 0)
+    assert ran.verification.status == "recorded" and ran.verification.truncated
+    (decision,) = ran.verification.decisions
+    assert (decision.verdict.value, decision.verifier_id) == ("rejected", "example-verifier")
+    assert decision.decision_id == f"decision-{decision.task_id}"
+    for comparison in (unsupported, without_store):
+        assert comparison.source_verification.status == "unavailable"
+        assert {row.verification.status for row in comparison.forks} == {"unavailable"}
+
+
+def test_server_and_cli_show_verification(database: Path, capsys, monkeypatch) -> None:
+    tasks = _DecidedTaskStore({})
+    task_id = asyncio.run(_verified_task(tasks, "fork-a"))
+    tasks.decided[task_id] = "accepted"
+    cayu_app = CayuApp(
+        session_store=SQLiteSessionStore(database), task_store=tasks, enable_logging=False
+    )
+    server = create_server(
+        cayu_app,
+        config=ServerConfig.protected(BasicAuth(username="operator", password="s3cret-pass")),
+    )
+    monkeypatch.setenv("CAYU_API_AUTHORIZATION", "Basic b3BlcmF0b3I6czNjcmV0LXBhc3M=")
+    with TestClient(server, base_url="http://127.0.0.1") as client:
+        monkeypatch.setattr(client, "close", lambda: None)
+        monkeypatch.setattr("cayu.cli._cloud_agent_api.httpx.Client", lambda **_: client)
+        monkeypatch.setattr(cayu_app, "_secret_redactor", SecretRedactor(["accepted"]))
+        body = client.post(
+            "/api/sessions/source/forks", json={}, auth=("operator", "s3cret-pass")
+        ).json()
+        assert body["source_verification"]["status"] == "none_recorded"
+        verification = body["forks"][1]["verification"]
+        assert verification["status"] == "recorded"
+        assert verification["decisions"][0]["verdict"] == "accepted"
+        target = ["--server-url", "http://127.0.0.1/", "--table"]
+        assert main(["session", "forks", "source", *target]) == 0
+        assert "1 accepted" in capsys.readouterr().out

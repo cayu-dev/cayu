@@ -72,8 +72,24 @@ only when every window attributed its change to the fork's own tool; forks shari
 workspace usually can't claim that. The comparison reports facts side by side and doesn't
 pick a winner.
 
-Verifier decisions aren't part of the comparison: they are kept with a task's work attempt,
-not in session records.
+`verification` holds verifier decisions, which are kept with a task's work attempts in the
+task store, not in session records. For each verified task (one with a work contract) the
+session ran, oldest first and at most 20 (`truncated` when there were more), it gives the
+decision on the latest attempt's proposal: `task_id`, `attempt_id`, `decision_id`,
+`verdict` (`accepted`, `rejected`, `blocked` or `needs_review`), `verifier_id` and
+`decided_at`. `undecided_tasks` counts the tasks whose latest attempt has no decision yet.
+`source_verification` reads the source session the same way.
+
+| `status` | Meaning |
+| --- | --- |
+| `recorded` | At least one verified task has a decision. |
+| `none_recorded` | The session ran no verified task, or none has a decision yet. |
+| `unavailable` | No task store was given, or it doesn't keep verified work. |
+
+`compare_session_forks` reads decisions only when passed `task_store=`;
+`CayuApp.compare_session_forks`, a running server and a hosted Agent pass the
+application's task store. `cayu session forks` against a local store reads only the
+session store, so its `verification` is `unavailable`.
 
 From the terminal, against a local SQLite or PostgreSQL store, a running server or a
 hosted Agent, with the same output for each. A server or Agent answers

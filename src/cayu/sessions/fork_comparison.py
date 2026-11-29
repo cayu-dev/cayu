@@ -1,9 +1,10 @@
 """Compare the forks of one source session, side by side, from durable records.
 
-`compare_session_forks` reads only the session store: the source session, its direct
-forks (child sessions whose `session.forked` event names it as `source_session_id`), and
-each fork's own events. It needs no live workspace or provider, so it answers the same in
-any process. It reports each fork's facts and never ranks them.
+`compare_session_forks` reads the session store: the source session, its direct forks
+(child sessions whose `session.forked` event names it as `source_session_id`), and each
+fork's own events. Given a task store, it also reads the verifier decisions of the
+verified tasks each session ran. It needs no live workspace or provider, so it answers the
+same in any process. It reports each fork's facts and never ranks them.
 """
 
 from __future__ import annotations
@@ -21,6 +22,9 @@ from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.queries import SessionOrder, SessionQuery
 from cayu.sessions.records import Session, SessionStatus
 from cayu.sessions.store import SessionStore
+from cayu.tasks.contracts import CompletionVerdict
+from cayu.tasks.queries import TaskOrder, TaskQuery
+from cayu.tasks.store import TaskStore
 from cayu.workspaces.revisions import WorkspaceForkLineage, WorkspacePathRevisionDelta
 
 #: The most forks one comparison reports.
@@ -31,6 +35,8 @@ MAX_SCANNED_CHILDREN = 2000
 MAX_WORKSPACE_WINDOWS = 2000
 #: The most changed paths listed per fork.
 MAX_LISTED_PATHS = 100
+#: The most verified tasks read per session; past it the verification is truncated.
+MAX_VERIFIED_TASKS = 20
 
 _PAGE = 200
 _COMPLETE_DELTAS = frozenset({"changed", "no_change"})
@@ -64,6 +70,41 @@ class ForkWorkspaceDelta(BaseModel):
     truncated: StrictBool = False
 
 
+class ForkTaskVerification(BaseModel):
+    """The verifier's decision on the latest work attempt of one verified task."""
+
+    model_config = _CONFIG
+
+    task_id: str
+    attempt_id: str
+    decision_id: str
+    verdict: CompletionVerdict
+    verifier_id: str
+    decided_at: datetime
+
+
+class ForkVerification(BaseModel):
+    """The verifier decisions recorded for the verified tasks a session ran.
+
+    Read from the task store: the session's tasks with a work contract, oldest first, up
+    to `MAX_VERIFIED_TASKS` (``truncated`` when there were more), and for each the
+    decision on its latest attempt's proposal. ``status`` is ``recorded`` when at least
+    one task has a decision, ``none_recorded`` when none has, and ``unavailable`` when no
+    task store was given or it doesn't keep verified work. ``undecided_tasks`` counts the
+    tasks read whose latest attempt has no decision yet.
+    """
+
+    model_config = _CONFIG
+
+    status: Literal["recorded", "none_recorded", "unavailable"]
+    decisions: tuple[ForkTaskVerification, ...] = ()
+    undecided_tasks: StrictInt = Field(default=0, ge=0)
+    truncated: StrictBool = False
+
+
+_UNAVAILABLE = ForkVerification(status="unavailable")
+
+
 class SessionForkRow(BaseModel):
     """One fork's facts, as its session record and its own events hold them.
 
@@ -72,7 +113,8 @@ class SessionForkRow(BaseModel):
     record states none). ``activity`` sums the fork's own model calls, usage, cost, tool
     calls and time as `cayu session rollup` does; a fork's events start at the fork, so
     nothing of the source is counted. A fork that never ran keeps the source's status and
-    has no model calls.
+    has no model calls. ``verification`` holds the verifier decisions of the verified
+    tasks the fork ran.
     """
 
     model_config = _CONFIG
@@ -90,18 +132,21 @@ class SessionForkRow(BaseModel):
     workspace_lineage: WorkspaceForkLineage | None = None
     activity: RollupGroup
     workspace_delta: ForkWorkspaceDelta
+    verification: ForkVerification = _UNAVAILABLE
 
 
 class SessionForkComparison(BaseModel):
     """A source session and its direct forks, oldest fork first (creation time, then id).
 
     ``complete`` is false when more forks or children exist than were read.
+    ``source_verification`` is the source's own verification, read as each fork's is.
     """
 
     model_config = _CONFIG
 
     source_session_id: str
     source_status: SessionStatus
+    source_verification: ForkVerification = _UNAVAILABLE
     forks: tuple[SessionForkRow, ...]
     complete: StrictBool
 
@@ -125,12 +170,14 @@ async def compare_session_forks(
     *,
     pricing: PriceBook | None = None,
     limit: int = 50,
+    task_store: TaskStore | None = None,
 ) -> SessionForkComparison:
     """Compare up to ``limit`` direct forks of ``source_session_id``.
 
     Forks of forks are not included; compare them from their own source. ``pricing``
     prices each model call on its own date; without it ``activity.cost`` is empty.
-    Raises `KeyError` when the source session does not exist.
+    ``task_store`` supplies verifier decisions; without it each ``verification`` is
+    ``unavailable``. Raises `KeyError` when the source session does not exist.
     """
 
     if type(limit) is not int or not 1 <= limit <= MAX_COMPARED_FORKS:
@@ -139,10 +186,13 @@ async def compare_session_forks(
     if source is None:
         raise KeyError(f"Session not found: {source_session_id}")
     forks, complete = await _direct_forks(store, source.id, limit)
-    rows = [await _fork_row(store, session, record, pricing) for session, record in forks]
+    rows = [
+        await _fork_row(store, session, record, pricing, task_store) for session, record in forks
+    ]
     return SessionForkComparison(
         source_session_id=source.id,
         source_status=source.status,
+        source_verification=await _verification(task_store, source.id),
         forks=tuple(rows),
         complete=complete,
     )
@@ -186,6 +236,7 @@ async def _fork_row(
     session: Session,
     record: Mapping[str, Any],
     pricing: PriceBook | None,
+    task_store: TaskStore | None,
 ) -> SessionForkRow:
     facts = await session_facts(store, session.id, pricing=pricing)
     cursor = record.get("transcript_cursor")
@@ -204,6 +255,51 @@ async def _fork_row(
         workspace_lineage=_lineage(record.get("workspace_lineage")),
         activity=_session_group(session.agent_name, session, facts),
         workspace_delta=await _workspace_delta(store, session.id),
+        verification=await _verification(task_store, session.id),
+    )
+
+
+async def _verification(task_store: TaskStore | None, session_id: str) -> ForkVerification:
+    if task_store is None or task_store.supports_verified_work_contracts is not True:
+        return _UNAVAILABLE
+    tasks = await task_store.list_tasks(
+        TaskQuery(
+            session_id=session_id,
+            has_work_contract=True,
+            order_by=TaskOrder.CREATED_AT_ASC,
+            limit=MAX_VERIFIED_TASKS + 1,
+        )
+    )
+    read = tasks[:MAX_VERIFIED_TASKS]
+    decisions: list[ForkTaskVerification] = []
+    try:
+        for task in read:
+            admission = await task_store.load_latest_work_attempt_admission(task.id)
+            if admission is None:
+                continue
+            proposal = await task_store.load_completion_proposal_for_attempt(admission.attempt_id)
+            if proposal is None:
+                continue
+            decision = await task_store.load_completion_decision_for_proposal(proposal.proposal_id)
+            if decision is None:
+                continue
+            decisions.append(
+                ForkTaskVerification(
+                    task_id=task.id,
+                    attempt_id=decision.attempt_id,
+                    decision_id=decision.decision_id,
+                    verdict=decision.verdict,
+                    verifier_id=decision.verifier.verifier_id,
+                    decided_at=decision.decided_at,
+                )
+            )
+    except NotImplementedError:
+        return _UNAVAILABLE
+    return ForkVerification(
+        status="recorded" if decisions else "none_recorded",
+        decisions=tuple(decisions),
+        undecided_tasks=len(read) - len(decisions),
+        truncated=len(tasks) > MAX_VERIFIED_TASKS,
     )
 
 

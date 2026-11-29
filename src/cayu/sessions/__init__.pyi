@@ -317,6 +317,8 @@ from cayu.sessions.exports import SessionExportBoundary as SessionExportBoundary
 from cayu.sessions.exports import SessionExportLimits as SessionExportLimits
 from cayu.sessions.exports import SessionExportSnapshot as SessionExportSnapshot
 from cayu.sessions.exports import SessionExportTooLarge as SessionExportTooLarge
+from cayu.sessions.fork_comparison import ForkTaskVerification as ForkTaskVerification
+from cayu.sessions.fork_comparison import ForkVerification as ForkVerification
 from cayu.sessions.fork_comparison import ForkWorkspaceDelta as ForkWorkspaceDelta
 from cayu.sessions.fork_comparison import SessionForkComparison as SessionForkComparison
 from cayu.sessions.fork_comparison import SessionForkRow as SessionForkRow
@@ -709,6 +711,8 @@ __all__ = [
     "ForkSourceSnapshot",
     "ForkSystemPromptPolicy",
     "ForkSystemPromptReplacement",
+    "ForkTaskVerification",
+    "ForkVerification",
     "ForkWorkspaceBranchView",
     "ForkWorkspaceChanges",
     "ForkWorkspaceDelta",

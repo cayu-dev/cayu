@@ -22,6 +22,7 @@ TABLE_HEADERS = (
     "cost",
     "workspace_delta",
     "paths",
+    "verification",
 )
 
 
@@ -34,7 +35,8 @@ def add_session_forks_parser(
         description=(
             "Show each direct fork of SOURCE_SESSION_ID side by side, oldest first: its "
             "status, fork point, workspace lineage, its own usage and cost since the fork, "
-            "and the workspace paths its tool calls were recorded changing."
+            "the workspace paths its tool calls were recorded changing, and the verifier "
+            "decisions of its verified tasks."
         ),
     )
     parser.add_argument("source_session_id")
@@ -93,4 +95,15 @@ def _table_row(item: dict[str, Any]) -> dict[str, Any]:
         "cost": cost or "0",
         "workspace_delta": delta["status"],
         "paths": f"{delta['total_paths']}{'+' if delta['status'] == 'incomplete' else ''}",
+        "verification": _verification_cell(item["verification"]),
     }
+
+
+def _verification_cell(verification: dict[str, Any]) -> str:
+    if verification["status"] != "recorded":
+        return verification["status"]
+    counts: dict[str, int] = {}
+    for decision in verification["decisions"]:
+        counts[decision["verdict"]] = counts.get(decision["verdict"], 0) + 1
+    cell = ", ".join(f"{count} {verdict}" for verdict, count in sorted(counts.items()))
+    return f"{cell} +" if verification["truncated"] else cell

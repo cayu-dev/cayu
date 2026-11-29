@@ -357,6 +357,7 @@ def register_session_forks_route(
         # Stored names, paths and codes pass through the application's secret redaction,
         # as the session endpoints' fields do; typed status and time fields are kept.
         payload["forks"] = [_redacted(row, redact) for row in payload["forks"]]
+        payload["source_verification"] = _redacted(payload["source_verification"], redact)
         return SessionForkComparison.model_validate_json(json.dumps(payload))
 
     router.add_api_route(
@@ -371,12 +372,13 @@ def register_session_forks_route(
             "The direct forks of one source session side by side, as `cayu session forks` "
             "reports them: each fork's status, fork point, workspace lineage, its own "
             "usage, cost (priced from the body's price book) and time since the fork, and "
-            "the workspace paths its tool calls were recorded changing."
+            "the workspace paths its tool calls were recorded changing, with the verifier "
+            "decisions of the verified tasks the source and each fork ran."
         ),
     )
 
 
-_UNREDACTED_FORK_FIELDS = frozenset({"status", "created_at", "change"})
+_UNREDACTED_FORK_FIELDS = frozenset({"status", "created_at", "change", "verdict", "decided_at"})
 
 
 def _redacted(value: Any, redact: Callable[[Any], Any], key: str | None = None) -> Any:

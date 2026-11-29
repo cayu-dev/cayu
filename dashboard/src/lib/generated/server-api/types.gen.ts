@@ -6083,6 +6083,11 @@ export type ComparisonPricingProvenance = {
 };
 
 /**
+ * CompletionVerdict
+ */
+export type CompletionVerdict = 'accepted' | 'rejected' | 'blocked' | 'needs_review';
+
+/**
  * ConfigurationFieldProvenanceManifest
  */
 export type ConfigurationFieldProvenanceManifest = {
@@ -13714,6 +13719,66 @@ export type FinalOutputEqualsAssertionSpec = {
      * Kind
      */
     kind?: 'final_output_equals';
+};
+
+/**
+ * ForkTaskVerification
+ *
+ * The verifier's decision on the latest work attempt of one verified task.
+ */
+export type ForkTaskVerification = {
+    /**
+     * Attempt Id
+     */
+    attempt_id: string;
+    /**
+     * Decided At
+     */
+    decided_at: string;
+    /**
+     * Decision Id
+     */
+    decision_id: string;
+    /**
+     * Task Id
+     */
+    task_id: string;
+    verdict: CompletionVerdict;
+    /**
+     * Verifier Id
+     */
+    verifier_id: string;
+};
+
+/**
+ * ForkVerification
+ *
+ * The verifier decisions recorded for the verified tasks a session ran.
+ *
+ * Read from the task store: the session's tasks with a work contract, oldest first, up
+ * to `MAX_VERIFIED_TASKS` (``truncated`` when there were more), and for each the
+ * decision on its latest attempt's proposal. ``status`` is ``recorded`` when at least
+ * one task has a decision, ``none_recorded`` when none has, and ``unavailable`` when no
+ * task store was given or it doesn't keep verified work. ``undecided_tasks`` counts the
+ * tasks read whose latest attempt has no decision yet.
+ */
+export type ForkVerification = {
+    /**
+     * Decisions
+     */
+    decisions?: Array<ForkTaskVerification>;
+    /**
+     * Status
+     */
+    status: 'recorded' | 'none_recorded' | 'unavailable';
+    /**
+     * Truncated
+     */
+    truncated?: boolean;
+    /**
+     * Undecided Tasks
+     */
+    undecided_tasks?: number;
 };
 
 /**
@@ -22173,6 +22238,7 @@ export type SessionFollowContract = {
  * A source session and its direct forks, oldest fork first (creation time, then id).
  *
  * ``complete`` is false when more forks or children exist than were read.
+ * ``source_verification`` is the source's own verification, read as each fork's is.
  */
 export type SessionForkComparison = {
     /**
@@ -22188,6 +22254,7 @@ export type SessionForkComparison = {
      */
     source_session_id: string;
     source_status: SessionStatus;
+    source_verification?: ForkVerification;
 };
 
 /**
@@ -22200,7 +22267,8 @@ export type SessionForkComparison = {
  * record states none). ``activity`` sums the fork's own model calls, usage, cost, tool
  * calls and time as `cayu session rollup` does; a fork's events start at the fork, so
  * nothing of the source is counted. A fork that never ran keeps the source's status and
- * has no model calls.
+ * has no model calls. ``verification`` holds the verifier decisions of the verified
+ * tasks the fork ran.
  */
 export type SessionForkRow = {
     activity: RollupGroup;
@@ -22241,6 +22309,7 @@ export type SessionForkRow = {
      * Transcript Cursor
      */
     transcript_cursor?: number | null;
+    verification?: ForkVerification;
     workspace_delta: ForkWorkspaceDelta;
     workspace_lineage?: WorkspaceForkLineage | null;
 };

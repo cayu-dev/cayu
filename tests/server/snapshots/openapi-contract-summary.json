@@ -9786,6 +9786,16 @@
       "title": "CompactSessionBody",
       "type": "object"
     },
+    "CompletionVerdict": {
+      "enum": [
+        "accepted",
+        "rejected",
+        "blocked",
+        "needs_review"
+      ],
+      "title": "CompletionVerdict",
+      "type": "string"
+    },
     "ConfigurationFieldProvenanceManifest": {
       "additionalProperties": false,
       "properties": {
@@ -18192,6 +18202,85 @@
         "attachment"
       ],
       "title": "FilePart",
+      "type": "object"
+    },
+    "ForkTaskVerification": {
+      "additionalProperties": false,
+      "description": "The verifier's decision on the latest work attempt of one verified task.",
+      "properties": {
+        "attempt_id": {
+          "title": "Attempt Id",
+          "type": "string"
+        },
+        "decided_at": {
+          "format": "date-time",
+          "title": "Decided At",
+          "type": "string"
+        },
+        "decision_id": {
+          "title": "Decision Id",
+          "type": "string"
+        },
+        "task_id": {
+          "title": "Task Id",
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/components/schemas/CompletionVerdict"
+        },
+        "verifier_id": {
+          "title": "Verifier Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id",
+        "attempt_id",
+        "decision_id",
+        "verdict",
+        "verifier_id",
+        "decided_at"
+      ],
+      "title": "ForkTaskVerification",
+      "type": "object"
+    },
+    "ForkVerification": {
+      "additionalProperties": false,
+      "description": "The verifier decisions recorded for the verified tasks a session ran.\n\nRead from the task store: the session's tasks with a work contract, oldest first, up\nto `MAX_VERIFIED_TASKS` (``truncated`` when there were more), and for each the\ndecision on its latest attempt's proposal. ``status`` is ``recorded`` when at least\none task has a decision, ``none_recorded`` when none has, and ``unavailable`` when no\ntask store was given or it doesn't keep verified work. ``undecided_tasks`` counts the\ntasks read whose latest attempt has no decision yet.",
+      "properties": {
+        "decisions": {
+          "default": [],
+          "items": {
+            "$ref": "#/components/schemas/ForkTaskVerification"
+          },
+          "title": "Decisions",
+          "type": "array"
+        },
+        "status": {
+          "enum": [
+            "recorded",
+            "none_recorded",
+            "unavailable"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "truncated": {
+          "default": false,
+          "title": "Truncated",
+          "type": "boolean"
+        },
+        "undecided_tasks": {
+          "default": 0,
+          "minimum": 0.0,
+          "title": "Undecided Tasks",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "title": "ForkVerification",
       "type": "object"
     },
     "ForkWorkspaceBranchView": {
@@ -28877,7 +28966,7 @@
     },
     "SessionForkComparison": {
       "additionalProperties": false,
-      "description": "A source session and its direct forks, oldest fork first (creation time, then id).\n\n``complete`` is false when more forks or children exist than were read.",
+      "description": "A source session and its direct forks, oldest fork first (creation time, then id).\n\n``complete`` is false when more forks or children exist than were read.\n``source_verification`` is the source's own verification, read as each fork's is.",
       "properties": {
         "complete": {
           "title": "Complete",
@@ -28896,6 +28985,15 @@
         },
         "source_status": {
           "$ref": "#/components/schemas/SessionStatus"
+        },
+        "source_verification": {
+          "$ref": "#/components/schemas/ForkVerification",
+          "default": {
+            "decisions": [],
+            "status": "unavailable",
+            "truncated": false,
+            "undecided_tasks": 0
+          }
         }
       },
       "required": [
@@ -28909,7 +29007,7 @@
     },
     "SessionForkRow": {
       "additionalProperties": false,
-      "description": "One fork's facts, as its session record and its own events hold them.\n\n``transcript_cursor`` is the fork point (``None`` for a whole-transcript fork) and\n``workspace_lineage`` the relationship its fork record states (``None`` when the\nrecord states none). ``activity`` sums the fork's own model calls, usage, cost, tool\ncalls and time as `cayu session rollup` does; a fork's events start at the fork, so\nnothing of the source is counted. A fork that never ran keeps the source's status and\nhas no model calls.",
+      "description": "One fork's facts, as its session record and its own events hold them.\n\n``transcript_cursor`` is the fork point (``None`` for a whole-transcript fork) and\n``workspace_lineage`` the relationship its fork record states (``None`` when the\nrecord states none). ``activity`` sums the fork's own model calls, usage, cost, tool\ncalls and time as `cayu session rollup` does; a fork's events start at the fork, so\nnothing of the source is counted. A fork that never ran keeps the source's status and\nhas no model calls. ``verification`` holds the verifier decisions of the verified\ntasks the fork ran.",
       "properties": {
         "activity": {
           "$ref": "#/components/schemas/RollupGroup"
@@ -28981,6 +29079,15 @@
             }
           ],
           "title": "Transcript Cursor"
+        },
+        "verification": {
+          "$ref": "#/components/schemas/ForkVerification",
+          "default": {
+            "decisions": [],
+            "status": "unavailable",
+            "truncated": false,
+            "undecided_tasks": 0
+          }
         },
         "workspace_delta": {
           "$ref": "#/components/schemas/ForkWorkspaceDelta"
