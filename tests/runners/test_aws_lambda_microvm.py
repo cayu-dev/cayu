@@ -772,6 +772,29 @@ async def test_lambda_http_transport_omits_untrusted_error_body() -> None:
 
 
 @pytest.mark.anyio
+async def test_lambda_runner_asks_for_the_output_tail_only_when_told_and_never_redacted() -> None:
+    transport = FakeEndpointTransport()
+    runner = LambdaMicroVMRunner(
+        FakeLambdaMicroVMClient(),
+        microvm_id="mvm-tail",
+        endpoint="tail.lambda-microvm.us-east-1.on.aws",
+        endpoint_transport=transport,
+        poll_interval_s=0,
+    )
+
+    await runner.exec(ExecCommand.process("make", "test"), output_tail=True)
+    await runner.exec(ExecCommand.process("make", "test"))
+    await runner.exec_redacted(
+        ExecCommand.process("make", "test"), redactor=SecretRedactor("not-a-real-secret")
+    )
+    with pytest.raises(TypeError, match="output_tail must be a bool"):
+        await runner.exec(ExecCommand.process("make", "test"), output_tail="yes")  # type: ignore[arg-type]
+
+    payloads = [call["payload"] for call in transport.start_calls]
+    assert [payload.get("keep_output_tail") for payload in payloads] == [True, None, None]
+
+
+@pytest.mark.anyio
 async def test_lambda_runner_redacts_complete_output_and_omits_pretruncated_output() -> None:
     secret = "lambda-output-boundary-secret"
     complete = f"prefix:{secret}:suffix".encode()

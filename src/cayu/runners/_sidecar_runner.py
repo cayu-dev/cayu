@@ -247,6 +247,7 @@ class SidecarProtocolRunner(Runner):
         stdin: str | None = None,
         output_limit_bytes: int | None = DEFAULT_EXEC_OUTPUT_LIMIT_BYTES,
         command_id: str | None = None,
+        output_tail: bool = False,
     ) -> ExecResult:
         """Run one agent command to its end.
 
@@ -254,7 +255,16 @@ class SidecarProtocolRunner(Runner):
         so a successor can name it in ``carry_commands`` (1 to 128 of
         ``[A-Za-z0-9._:-]``). The caller keeps it unique within the sandbox:
         the sidecar answers a repeated ID with that command's existing state.
+
+        With ``output_tail`` a stream past ``output_limit_bytes`` keeps about
+        half from its start and half from its end, joined by a line
+        ``[... N bytes omitted ...]``, instead of its start alone; it is still
+        marked truncated. A sidecar that predates this keeps the start. It
+        applies only here: ``exec_redacted`` omits a truncated stream, since the
+        sidecar can't redact what it keeps.
         """
+        if type(output_tail) is not bool:
+            raise TypeError(f"{self._runner_name} output_tail must be a bool.")
         operation = self._exec(
             command,
             execution_profile="agent",
@@ -266,6 +276,7 @@ class SidecarProtocolRunner(Runner):
             stdin=stdin,
             output_limit_bytes=output_limit_bytes,
             command_id=_validate_command_id(command_id),
+            output_tail=output_tail,
         )
         del command, cwd, env, env_remove, timeout_s, stdin, output_limit_bytes
         return await operation
@@ -480,6 +491,7 @@ class SidecarProtocolRunner(Runner):
         stdin: str | None,
         output_limit_bytes: int | None,
         command_id: str | None = None,
+        output_tail: bool = False,
     ) -> ExecResult:
         try:
             (
@@ -519,6 +531,8 @@ class SidecarProtocolRunner(Runner):
                 # bounded-output contract.
                 "omit_truncated_output": output_redactor is not None,
             }
+            if output_tail and output_redactor is None:
+                payload["keep_output_tail"] = True
             if owned_command.kind == "process":
                 payload["argv"] = list(owned_command.argv or [])
             else:

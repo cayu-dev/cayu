@@ -404,6 +404,51 @@ def test_sidecar_executes_process_form_without_host_env_and_bounds_output(
     assert result["cancelled"] is False
 
 
+def test_sidecar_keeps_the_start_and_end_of_a_long_stream_when_asked(tmp_path: Path) -> None:
+    supervisor = CommandSupervisor(root=tmp_path)
+    script = "import sys\nfor n in range(20000): print(f'line {n}')\nsys.exit(1)"
+    for name, keep_tail in (("cmd-tail", True), ("cmd-head", False)):
+        supervisor.start(
+            name,
+            {
+                "kind": "process",
+                "argv": [sys.executable, "-c", script],
+                "cwd": str(tmp_path),
+                "env": {},
+                "stdin_base64": None,
+                "timeout_s": 10,
+                "output_limit_bytes": 4096,
+                "keep_output_tail": keep_tail,
+            },
+        )
+    tail = wait_for_terminal(supervisor, "cmd-tail")
+    head = wait_for_terminal(supervisor, "cmd-head")
+
+    kept = base64.b64decode(tail["stdout_base64"])
+    written = b"".join(f"line {n}\n".encode() for n in range(20000))
+    assert tail["stdout_truncated"] is True
+    assert tail["stdout_bytes"] == len(written)
+    assert len(kept) <= 4096
+    start, marker, end = kept.partition(b"\n[... ")
+    omitted, _, end = end.partition(b" bytes omitted ...]\n")
+    assert marker
+    assert written.startswith(start)
+    assert written.endswith(end)
+    assert end.endswith(b"line 19999\n")
+    assert len(start) + int(omitted) + len(end) == len(written)
+    # Without the option, the start alone, as before.
+    assert base64.b64decode(head["stdout_base64"]) == written[:4096]
+
+
+def test_a_tail_buffer_that_fits_is_kept_whole_and_a_tiny_limit_keeps_the_start() -> None:
+    whole = _LimitedBuffer(4096, keep_tail=True)
+    whole.add(b"x" * 4000)
+    assert whole.kept() == b"x" * 4000
+    tiny = _LimitedBuffer(16, keep_tail=True)
+    tiny.add(b"0123456789" * 4)
+    assert (tiny.kept(), tiny.truncated) == (b"0123456789012345", True)
+
+
 def test_sidecar_omits_only_negotiated_pretruncated_output(tmp_path: Path) -> None:
     supervisor = CommandSupervisor(root=tmp_path)
     supervisor.start(

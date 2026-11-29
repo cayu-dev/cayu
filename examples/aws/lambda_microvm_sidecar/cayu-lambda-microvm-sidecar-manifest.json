@@ -1,7 +1,7 @@
 {
   "artifact_version": 1,
   "cayu_version": "0.23.0",
-  "content_digest": "sha256:c758acc4104ba36fe1a2bf9b67676629b4a83d8c60583596b1a9b6883954a4d7",
+  "content_digest": "sha256:6eda1fb1b8d42e7a6cdc80caab2d300b2b734c7dec3711b36f782d05b360c67a",
   "files": [
     {
       "path": "Dockerfile",
@@ -10,8 +10,8 @@
     },
     {
       "path": "README.md",
-      "sha256": "sha256:62123e47b146b50eb05a8a2d083a09e8743206c172b1609825619f764dbb01d6",
-      "size": 42427
+      "sha256": "sha256:865ee96e540016d17cf18584f3588c92eeecc4aab52ad13471e412a7b26d18f4",
+      "size": 42966
     },
     {
       "path": "__init__.py",
@@ -65,8 +65,8 @@
     },
     {
       "path": "supervisor.py",
-      "sha256": "sha256:33047e88dda0efceb320f5a5c813889d18c9714c10fbbd4ba5e9e3267393a1c3",
-      "size": 87456
+      "sha256": "sha256:451b367eecc918e9d9b27bcc22e712de00a25b6027912652a51c75e0cae33c79",
+      "size": 89211
     },
     {
       "path": "token_auth.py",

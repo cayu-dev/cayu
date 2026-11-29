@@ -1021,23 +1021,54 @@ class _InteractiveStreams:
             return {"offset": self.stdin_offset, "closed": self.stdin_closed}
 
 
+# Room for the line that joins a kept start and end: "\n[... N bytes omitted ...]\n".
+_OMITTED_MARKER_RESERVE_BYTES = 64
+# The smallest limit worth splitting between a start and an end.
+_MIN_TAIL_LIMIT_BYTES = 1024
+
+
 class _LimitedBuffer:
-    def __init__(self, limit: int | None) -> None:
+    """A stream's bytes up to ``limit``: its start, or with ``keep_tail`` its start and end.
+
+    Kept whole when it fits. Past the limit a ``keep_tail`` buffer keeps about half from
+    the start and half from the end, joined by a line naming how many bytes were left out,
+    all within ``limit``; a limit too small for that keeps the start alone.
+    """
+
+    def __init__(self, limit: int | None, *, keep_tail: bool = False) -> None:
         self.limit = limit
         self.content = bytearray()
         self.total_bytes = 0
         self.truncated = False
+        self._tail_bytes = 0
+        if keep_tail and limit is not None and limit >= _MIN_TAIL_LIMIT_BYTES:
+            self._tail_bytes = (limit - _OMITTED_MARKER_RESERVE_BYTES) // 2
+        self._tail = bytearray()
 
     def add(self, chunk: bytes) -> None:
         self.total_bytes += len(chunk)
         if self.limit is None:
             self.content.extend(chunk)
             return
+        if self._tail_bytes:
+            self._tail.extend(chunk)
+            if len(self._tail) > self._tail_bytes:
+                del self._tail[: len(self._tail) - self._tail_bytes]
         remaining = self.limit - len(self.content)
         if remaining > 0:
             self.content.extend(chunk[:remaining])
         if len(chunk) > remaining:
             self.truncated = True
+
+    def kept(self) -> bytes:
+        """What the result carries: the whole stream, its start, or its start and end."""
+
+        if not self._tail_bytes or self.limit is None or self.total_bytes <= self.limit:
+            return bytes(self.content)
+        head = bytes(self.content[: self.limit - _OMITTED_MARKER_RESERVE_BYTES - self._tail_bytes])
+        tail = bytes(self._tail)
+        omitted = self.total_bytes - len(head) - len(tail)
+        return head + f"\n[... {omitted} bytes omitted ...]\n".encode("ascii") + tail
 
 
 class CommandSupervisor:
@@ -1363,8 +1394,9 @@ class CommandSupervisor:
             self.execution_boundary.close()
 
     def _run(self, record: _CommandRecord, payload: dict[str, Any]) -> None:
-        stdout = _LimitedBuffer(payload["output_limit_bytes"])
-        stderr = _LimitedBuffer(payload["output_limit_bytes"])
+        keep_tail = payload["keep_output_tail"]
+        stdout = _LimitedBuffer(payload["output_limit_bytes"], keep_tail=keep_tail)
+        stderr = _LimitedBuffer(payload["output_limit_bytes"], keep_tail=keep_tail)
         process: ProcessHandle | None = None
         readers: list[tuple[threading.Thread, _LimitedBuffer]] = []
         # Each of the process's pipes with the thread that reads or writes it.
@@ -1683,6 +1715,10 @@ def _validated_payload(
         "omit_truncated_output": _boolean(
             request.get("omit_truncated_output", False),
             "omit_truncated_output",
+        ),
+        "keep_output_tail": _boolean(
+            request.get("keep_output_tail", False),
+            "keep_output_tail",
         ),
         "interactive": interactive,
         "process_tree": processes.process_tree(
@@ -2021,12 +2057,12 @@ def _result(
         "stdout_base64": (
             ""
             if omit_truncated_output and stdout.truncated
-            else base64.b64encode(stdout.content).decode("ascii")
+            else base64.b64encode(stdout.kept()).decode("ascii")
         ),
         "stderr_base64": (
             ""
             if omit_truncated_output and stderr.truncated
-            else base64.b64encode(stderr.content).decode("ascii")
+            else base64.b64encode(stderr.kept()).decode("ascii")
         ),
         "stdout_bytes": stdout.total_bytes,
         "stderr_bytes": stderr.total_bytes,

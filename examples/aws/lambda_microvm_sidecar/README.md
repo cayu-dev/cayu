@@ -114,6 +114,12 @@ sending a command. The host requires the exact version, so an image built from a
 release must be rebuilt. Version 2 added the boolean `omit_truncated_output` command field: redacted
 executions use it to suppress a channel whose unavailable suffix could complete a workload
 secret, while ordinary and trusted executions retain their bounded output.
+An ordinary execution may also send the optional boolean `keep_output_tail`: a stream past
+`output_limit_bytes` then keeps about half from its start and half from its end, joined by a line
+`[... N bytes omitted ...]`, still within the limit and still marked truncated. A limit under
+1,024 bytes keeps the start alone. Without the field, or from an image that predates it, a stream
+keeps its start. The host sends it only from `exec(..., output_tail=True)`, never with
+`omit_truncated_output`, since the sidecar can't redact what it keeps.
 
 Version 3 adds a single-owner fence. A host claims the MicroVM with `POST /v1/owner` and a
 random 32 to 128 character `claim_id` that it keeps in memory; the sidecar stores only its
