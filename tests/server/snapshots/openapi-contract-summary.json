@@ -34843,6 +34843,17 @@
           "title": "Identity",
           "type": "string"
         },
+        "keep_inline_without_artifact_store": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Keep Inline Without Artifact Store"
+        },
         "max_inline_bytes": {
           "anyOf": [
             {

@@ -105,6 +105,17 @@ drift checks; it is never runtime authority. Projects without that declaration
 remain freeform. `AGENTS.md` is the compact authoring and proof contract, while
 `CLAUDE.md` imports that same contract without duplicating it.
 
+`policies/context.py` is the seam for what the model sees of a session. With the
+artifacts capability, its `build_tool_result_projection_policy()` returns an
+`ArtifactExternalizingToolResultPolicy`, so an oversized tool result is stored as a
+session artifact and the model sees a preview it can page through with
+`read_file(artifact_id=...)`. For an agent with no artifact store, such as a slice
+registered without an environment, the policy declines, and results are published
+as if no policy were configured. Return `None` to keep every result inline.
+Compaction is opt-in: give an agent one of the `cayu.context` policies, such as
+`CheckpointCompactionContextPolicy`. The coding preset builds its app in
+`operations/coding.py` and doesn't use this seam.
+
 Within a generated project, `configuration/settings.py` is the sole ambient
 environment-variable reader. It validates deployment inputs such as provider,
 model and storage; the other

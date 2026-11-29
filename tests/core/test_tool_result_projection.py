@@ -19,6 +19,11 @@ from tests.core.tool_result_projection_conformance import (
 )
 
 import cayu.artifacts.local as local_artifacts
+from cayu._validation import (
+    DURABLE_DOCUMENT_LIMITS,
+    DURABLE_EVENT_LIMITS,
+    MAX_DURABLE_JSON_NESTING,
+)
 from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
 from cayu.artifacts.base import ArtifactStoreUnavailableError
@@ -34,7 +39,7 @@ from cayu.artifacts.settlement import (
     register_artifact_write_operation,
 )
 from cayu.configuration import CayuConfig, ToolExecutionConfig
-from cayu.environments.base import Environment, EnvironmentSpec
+from cayu.environments.base import NO_ENVIRONMENT, Environment, EnvironmentSpec
 from cayu.events import Event, EventType, event_with_runtime_nested_payload_authority
 from cayu.mcp.base import (
     McpInitializeResult,
@@ -56,9 +61,11 @@ from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import EventRecord, SessionIdentity, SessionStatus
 from cayu.sessions.requests import InterruptSessionRequest, ResumeRequest, RunRequest
 from cayu.storage.sqlite import SQLiteSessionStore
+from cayu.tools._terminal_bounds import MIN_TOOL_TERMINAL_PAYLOAD_BYTES
 from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
 from cayu.tools.files import ReadFileTool
 from cayu.tools.result_projection import (
+    DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
     MAX_PROJECTED_TOOL_RESULT_CONTENT_BYTES,
     MAX_TOOL_RESULT_ARTIFACT_REFERENCE_BYTES,
     MAX_TOOL_RESULT_PREVIEW_BYTES,
@@ -749,6 +756,252 @@ def test_artifact_externalizing_policy_fails_bounded_without_artifact_store() ->
     assert projection.result.structured == result.structured
     assert projection.result.artifacts == result.artifacts
     assert projection.result.is_error is result.is_error
+
+
+def test_artifact_externalizing_policy_can_decline_calls_without_artifact_store(
+    tmp_path,
+) -> None:
+    policy = ArtifactExternalizingToolResultPolicy(keep_inline_without_artifact_store=True)
+    result = ToolResult(content="report")
+    store = LocalArtifactStore(tmp_path / "artifacts", store_id="artifacts")
+
+    assert policy.applies_to(_request(result=result, artifact_store=None)) is False
+    assert policy.applies_to(_request(result=result, artifact_store=store)) is True
+    assert ArtifactExternalizingToolResultPolicy().applies_to(
+        _request(result=result, artifact_store=None)
+    )
+    not_a_bool: Any = 1
+    with pytest.raises(TypeError, match="keep_inline_without_artifact_store"):
+        ArtifactExternalizingToolResultPolicy(keep_inline_without_artifact_store=not_a_bool)
+
+
+def _nested(depth: int) -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    for _ in range(depth):
+        value = {"n": value}
+    return value
+
+
+class _BoundedResultTool(_ResultTool):
+    spec = _ResultTool.spec.model_copy(
+        update={"max_terminal_payload_bytes": MIN_TOOL_TERMINAL_PAYLOAD_BYTES}
+    )
+
+
+def _outcome_without_environment(
+    result: ToolResult,
+    policy: ToolResultProjectionPolicy | None,
+    *,
+    bounded: bool = False,
+    secret_redactor: SecretRedactor | None = None,
+    environment: Environment | None = None,
+) -> dict[str, Any]:
+    """What a call publishes and sends the model next (with no environment by default)."""
+
+    provider = _FakeProvider(
+        [
+            [
+                ModelStreamEvent.tool_call(id="call_result", name="result_tool", arguments={}),
+                ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+            ],
+            [
+                ModelStreamEvent.text_delta("done"),
+                ModelStreamEvent.completed({"finish_reason": "stop"}),
+            ],
+        ]
+    )
+    app = CayuApp(
+        enable_logging=False,
+        tool_result_projection_policy=policy,
+        secret_redactor=secret_redactor,
+    )
+    app.register_provider(provider, default=True)
+    tool = _BoundedResultTool(result) if bounded else _ResultTool(result)
+    if environment is None:
+        app.register_agent(
+            AgentSpec(name="assistant", model="fake-model"),
+            tools=[tool],
+            environment_name=NO_ENVIRONMENT,
+        )
+    else:
+        app.register_environment(environment, default=True)
+        app.register_agent(AgentSpec(name="assistant", model="fake-model"), tools=[tool])
+    events = asyncio.run(
+        _collect(
+            app.run(
+                RunRequest(
+                    session_id="sess_no_store",
+                    agent_name="assistant",
+                    messages=[Message.text("user", "run the tool")],
+                )
+            )
+        )
+    )
+    terminal = next(
+        event
+        for event in events
+        if event.type in {EventType.TOOL_CALL_COMPLETED, EventType.TOOL_CALL_FAILED}
+    )
+    tool_message = (
+        next(message for message in provider.requests[1].messages if message.role == "tool")
+        if len(provider.requests) > 1
+        else None
+    )
+    return {
+        "event_types": [event.type for event in events],
+        "terminal_type": terminal.type,
+        "terminal_outcome": terminal.payload.get("terminal_outcome"),
+        "durable_value_error_code": terminal.payload.get("durable_value_error_code"),
+        "has_projection_record": "tool_result_projection" in terminal.payload,
+        "result": terminal.payload["result"],
+        # Ids such as the model attempt differ between runs; compare the result itself.
+        "model_sees": None
+        if tool_message is None
+        else {
+            key: tool_message.content[0].model_dump().get(key)
+            for key in ("content", "structured", "artifacts", "is_error")
+        },
+    }
+
+
+_DECLINE_CASES = {
+    # The built-in policy's own thresholds.
+    "inline-threshold-over": (
+        ToolResult(content="r" * (DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES + 1)),
+        False,
+    ),
+    "projection-ceiling-under": (
+        ToolResult(content="r" * (MAX_PROJECTED_TOOL_RESULT_CONTENT_BYTES - 1)),
+        False,
+    ),
+    "projection-ceiling-over": (
+        ToolResult(content="r" * (MAX_PROJECTED_TOOL_RESULT_CONTENT_BYTES + 1)),
+        False,
+    ),
+    # A tool's declared terminal payload bound.
+    "terminal-bound-under": (
+        ToolResult(content="r" * (MIN_TOOL_TERMINAL_PAYLOAD_BYTES // 2)),
+        True,
+    ),
+    "terminal-bound-over": (ToolResult(content="r" * (MIN_TOOL_TERMINAL_PAYLOAD_BYTES + 1)), True),
+    # The durable event and document limits on the terminal event.
+    "event-bytes-under": (ToolResult(content="r" * (DURABLE_EVENT_LIMITS.max_bytes // 2)), False),
+    "event-bytes-over": (ToolResult(content="r" * (DURABLE_EVENT_LIMITS.max_bytes + 1)), False),
+    "document-bytes-over": (
+        ToolResult(content="r" * (DURABLE_DOCUMENT_LIMITS.max_bytes + 1)),
+        False,
+    ),
+    "event-nodes-under": (
+        ToolResult(
+            content="rows", structured={"rows": [0] * (DURABLE_EVENT_LIMITS.max_nodes // 2)}
+        ),
+        False,
+    ),
+    "event-nodes-over": (
+        ToolResult(content="rows", structured={"rows": [0] * (DURABLE_EVENT_LIMITS.max_nodes + 1)}),
+        False,
+    ),
+    "nesting-under": (
+        ToolResult(content="tree", structured=_nested(MAX_DURABLE_JSON_NESTING // 2)),
+        False,
+    ),
+    # ToolResult itself rejects deeper structured data, so this is the deepest
+    # result a tool can return.
+    "nesting-at-limit": (
+        ToolResult(content="tree", structured=_nested(MAX_DURABLE_JSON_NESTING - 1)),
+        False,
+    ),
+}
+
+
+_SECRET = "projection-secret-canary"
+
+
+def _with_secret(result: ToolResult) -> ToolResult:
+    # The redaction marker is not the secret's length, so redaction moves the
+    # result across a limit differently than the plaintext would.
+    content = _SECRET + result.content[len(_SECRET) :]
+    return result.model_copy(update={"content": content})
+
+
+@pytest.mark.parametrize("redacted", [False, True], ids=["plain", "redacted"])
+@pytest.mark.parametrize("case", sorted(_DECLINE_CASES))
+def test_a_declined_call_publishes_exactly_as_with_no_policy(case, redacted) -> None:
+    result, bounded = _DECLINE_CASES[case]
+    redactor = SecretRedactor(_SECRET) if redacted else None
+    if redacted:
+        result = _with_secret(result)
+    policy = ArtifactExternalizingToolResultPolicy(keep_inline_without_artifact_store=True)
+
+    without_policy = _outcome_without_environment(
+        result, None, bounded=bounded, secret_redactor=redactor
+    )
+    declined = _outcome_without_environment(
+        result, policy, bounded=bounded, secret_redactor=redactor
+    )
+
+    assert declined == without_policy
+    assert declined["has_projection_record"] is False
+    if redacted:
+        assert _SECRET not in json.dumps(declined)
+
+
+class _RecordingPolicy(ToolResultProjectionPolicy):
+    """Delegates to the built-in policy and keeps every request it is handed."""
+
+    def __init__(self, inner: ArtifactExternalizingToolResultPolicy) -> None:
+        self.inner = inner
+        self.requests: list[ToolResultProjectionRequest] = []
+
+    @property
+    def identity(self) -> str:
+        return self.inner.identity
+
+    def applies_to(self, request: ToolResultProjectionRequest) -> bool:
+        self.requests.append(request)
+        return self.inner.applies_to(request)
+
+    async def project(self, request: ToolResultProjectionRequest) -> ToolResultProjection:
+        self.requests.append(request)
+        return await self.inner.project(request)
+
+
+@pytest.mark.parametrize("with_store", [False, True], ids=["declined", "projected"])
+@pytest.mark.parametrize(
+    "size",
+    [DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES + 1, DURABLE_EVENT_LIMITS.max_bytes + 1],
+    ids=["over-inline-threshold", "over-event-limit"],
+)
+def test_projection_policies_never_see_plaintext_secrets(tmp_path, with_store, size) -> None:
+    policy = _RecordingPolicy(
+        ArtifactExternalizingToolResultPolicy(keep_inline_without_artifact_store=True)
+    )
+    result = ToolResult(
+        content=_SECRET + "r" * size,
+        structured={"token": _SECRET},
+        artifacts=[{"type": "existing", "id": _SECRET}],
+    )
+    environment = (
+        Environment(
+            EnvironmentSpec(name="local"),
+            artifact_store=LocalArtifactStore(tmp_path / "artifacts", store_id="artifacts"),
+        )
+        if with_store
+        else None
+    )
+
+    outcome = _outcome_without_environment(
+        result, policy, secret_redactor=SecretRedactor(_SECRET), environment=environment
+    )
+
+    assert policy.requests
+    for request in policy.requests:
+        seen = json.dumps(request.result.model_dump(mode="json"))
+        assert _SECRET not in seen
+        assert REDACTED_SECRET in seen
+    assert _SECRET not in json.dumps(outcome)
+    if with_store and size == DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES + 1:
+        assert outcome["has_projection_record"] is True
 
 
 @pytest.mark.parametrize("store_id", ["s" * 257, "é" * 129])

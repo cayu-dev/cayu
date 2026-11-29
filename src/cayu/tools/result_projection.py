@@ -321,6 +321,17 @@ class ToolResultProjectionPolicy(ABC):
     ) -> ToolResultProjection:
         """Return a bounded model-facing result and content-free projection record."""
 
+    def applies_to(self, request: ToolResultProjectionRequest) -> bool:
+        """Return False to publish this call's result as if no policy were configured.
+
+        The runtime asks before ``project``, with the same redacted request. A
+        declined call gets no projection record, and the result takes the same
+        path it takes with no policy.
+        """
+
+        del request
+        return True
+
 
 @dataclass(frozen=True, slots=True, init=False)
 class ArtifactExternalizingToolResultPolicy(ToolResultProjectionPolicy):
@@ -330,6 +341,7 @@ class ArtifactExternalizingToolResultPolicy(ToolResultProjectionPolicy):
     max_inline_token_estimate: int | None
     preview_bytes: int
     chars_per_token: int
+    keep_inline_without_artifact_store: bool
 
     def __init__(
         self,
@@ -338,7 +350,10 @@ class ArtifactExternalizingToolResultPolicy(ToolResultProjectionPolicy):
         max_inline_token_estimate: int | None = (DEFAULT_TOOL_RESULT_MAX_INLINE_TOKEN_ESTIMATE),
         preview_bytes: int = DEFAULT_TOOL_RESULT_PREVIEW_BYTES,
         chars_per_token: int = DEFAULT_TOOL_RESULT_ESTIMATE_CHARS_PER_TOKEN,
+        keep_inline_without_artifact_store: bool = False,
     ) -> None:
+        if type(keep_inline_without_artifact_store) is not bool:
+            raise TypeError("keep_inline_without_artifact_store must be a bool.")
         resolved_max_inline_bytes = _optional_nonnegative_int(max_inline_bytes, "max_inline_bytes")
         if (
             resolved_max_inline_bytes is not None
@@ -381,10 +396,20 @@ class ArtifactExternalizingToolResultPolicy(ToolResultProjectionPolicy):
         )
         object.__setattr__(self, "preview_bytes", resolved_preview_bytes)
         object.__setattr__(self, "chars_per_token", resolved_chars_per_token)
+        object.__setattr__(
+            self,
+            "keep_inline_without_artifact_store",
+            keep_inline_without_artifact_store,
+        )
 
     @property
     def identity(self) -> str:
         return ARTIFACT_EXTERNALIZING_TOOL_RESULT_POLICY_ID
+
+    def applies_to(self, request: ToolResultProjectionRequest) -> bool:
+        # With no artifact store reachable for the call (an agent registered
+        # without an environment, say), decline rather than drop the result.
+        return request.artifact_store is not None or not self.keep_inline_without_artifact_store
 
     @property
     def token_estimation_method(self) -> str:

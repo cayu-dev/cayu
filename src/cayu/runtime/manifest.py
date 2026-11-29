@@ -438,6 +438,7 @@ class ToolResultProjectionPolicyManifest(_ManifestModel):
     max_inline_token_estimate: int | None = None
     preview_bytes: int | None = None
     token_estimation_method: str | None = None
+    keep_inline_without_artifact_store: bool | None = None
 
 
 class RequestFootprintConfigManifest(_ManifestModel):
@@ -804,6 +805,7 @@ def _tool_result_projection_policy_manifest(
             max_inline_token_estimate=policy.max_inline_token_estimate,
             preview_bytes=policy.preview_bytes,
             token_estimation_method=policy.token_estimation_method,
+            keep_inline_without_artifact_store=policy.keep_inline_without_artifact_store,
         )
     return ToolResultProjectionPolicyManifest(identity=policy.identity)
 

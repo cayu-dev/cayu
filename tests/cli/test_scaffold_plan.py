@@ -142,6 +142,8 @@ def test_without_memory_removes_its_files_and_composition_wiring() -> None:
     assert "tests/test_memory.py" not in files
     assert "memory.context" not in files["app.py"]
     assert "        context_policy=None,\n" in files["app.py"]
+    # Tool-result projection doesn't depend on memory.
+    assert "build_tool_result_projection_policy()" in files["app.py"]
     assert '    "memory",\n' not in files["tests/test_architecture.py"]
     assert "`--without` turned off `memory`" in files["README.md"]
     # Knowledge stays, and so does its retrieval seam.

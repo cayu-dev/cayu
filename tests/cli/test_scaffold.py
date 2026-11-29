@@ -228,10 +228,12 @@ def test_cayu_new_creates_a_valid_importable_project(tmp_path: Path, capsys) -> 
         "ask_user",
         "list_artifacts",
         "list_knowledge",
+        "read_file",
         "read_knowledge",
         "remember_knowledge",
         "search_knowledge",
     }
+    assert manifest.runtime.tool_result_projection_policy is not None
     assert (
         next(tool for tool in agent.tools if tool.name == "remember_knowledge").policy_coverage
         == "approval_required"

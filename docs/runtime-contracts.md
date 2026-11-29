@@ -16931,6 +16931,18 @@ page, then tells the model to repeat the same artifact ID and byte budget with
 does not externalize each successful readback page again. It never labels a
 truncated first page as the complete result.
 
+The policy needs an artifact store on the environment the tool call runs in.
+Without one (an agent registered with no environment, for example), an
+oversized result fails projection with `artifact_store_missing` and its content
+is not published. Pass `keep_inline_without_artifact_store=True` to have the
+policy decline such calls instead. Before projecting, the runtime asks the
+policy's `applies_to(request)`, with the same redacted request `project` would
+get; a policy that returns `False` gets no call to
+`project`, the result carries no projection record, and it is published exactly
+as with no projection policy, at any size. A custom policy can override
+`applies_to` the same way; the default applies to every call. The manifest
+reports the built-in policy's choice.
+
 Direct tools and MCP tools cross one shared runtime boundary. Cayu validates
 and redacts the result, runs `after_tool_call`, re-redacts any hook
 modification, and only then invokes the projection policy. For an oversized

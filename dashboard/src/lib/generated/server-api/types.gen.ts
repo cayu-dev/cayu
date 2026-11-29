@@ -25826,6 +25826,10 @@ export type ToolResultProjectionPolicyManifest = {
      */
     identity: string;
     /**
+     * Keep Inline Without Artifact Store
+     */
+    keep_inline_without_artifact_store?: boolean | null;
+    /**
      * Max Inline Bytes
      */
     max_inline_bytes?: number | null;

@@ -62,6 +62,7 @@ from configuration.storage import build_stores
 __ENVIRONMENT_IMPORTS__
 from knowledge.retrieval import build_knowledge_scope
 from memory.context import build_context_policy
+from policies.context import build_tool_result_projection_policy
 
 
 def build_app(
@@ -106,6 +107,7 @@ def build_app(
             knowledge_review_namespace=runtime.knowledge_review_namespace,
             request_footprint=runtime.request_footprint,
             enable_logging=runtime.enable_logging,
+            tool_result_projection_policy=build_tool_result_projection_policy(),
             model_policy=configured_model_policy(
                 None
                 if stores.configured is None
@@ -623,6 +625,7 @@ from cayu.runtime import ExecutionProfileBehaviorIdentity
 from cayu.tools import (
     ListArtifactsTool,
     ListKnowledgeTool,
+    ReadFileTool,
     ReadKnowledgeTool,
     RememberKnowledgePolicy,
     RememberKnowledgeTool,
@@ -645,7 +648,9 @@ def build_agent_tools() -> tuple[Tool, ...]:
 
     tools: list[Tool] = []
     if __ARTIFACTS_ENABLED__:
-        tools.append(ListArtifactsTool())
+        # read_file(artifact_id=...) also pages through a large tool result that
+        # policies/context.py stored as an artifact.
+        tools.extend((ListArtifactsTool(), ReadFileTool()))
     if __KNOWLEDGE_ENABLED__:
         tools.extend(
             (
@@ -853,6 +858,32 @@ def register_agents(
     )
     # <cayu:generated-registrations>
     # </cayu:generated-registrations>
+'''
+
+_POLICIES_CONTEXT_PY = '''"""Context selection, compaction, and large tool-result policy seam.
+
+Compaction is opt-in: give an agent one of the cayu.context policies, such as
+CheckpointCompactionContextPolicy, as its context policy.
+"""
+
+from cayu.tools import ArtifactExternalizingToolResultPolicy, ToolResultProjectionPolicy
+
+
+def build_tool_result_projection_policy() -> ToolResultProjectionPolicy | None:
+    """Store an oversized tool result as an artifact and show the model a preview.
+
+    The model reads the rest with read_file(artifact_id=...), page by page. The
+    artifact goes to the artifact store of the environment the tool runs in. An
+    agent without one (such as a slice registered with no environment) keeps its
+    results inline, as if this policy were off. Return None to keep every tool
+    result inline.
+    """
+
+    if not __ARTIFACTS_ENABLED__:
+        return None
+    return ArtifactExternalizingToolResultPolicy(
+        keep_inline_without_artifact_store=True,
+    )
 '''
 
 _KNOWLEDGE_RETRIEVAL_PY = '''"""Scoped reviewed knowledge configuration for this project."""
@@ -1320,6 +1351,25 @@ __TEST_KNOWLEDGE_SECOND_ARGUMENT__    )
 __TEST_KNOWLEDGE_ASSERTION__
 '''
 
+# The coding preset builds its app in operations/coding.py, which doesn't use
+# policies/context.py, so its projects leave this test out.
+_TEST_APPLICATION_CONTEXT_PY = """
+
+def test_large_tool_results_become_artifacts() -> None:
+    app = build_app(
+        provider=ScriptedModelProvider([]),
+        session_store=InMemorySessionStore(),
+        task_store=InMemoryTaskStore() if __TASKS_ENABLED__ else None,
+__TEST_KNOWLEDGE_SECOND_ARGUMENT__    )
+    manifest = app.describe()
+    tools = {tool.name for tool in manifest.agents[0].tools}
+
+    # policies/context.py builds the projection policy; read_file reads it back.
+    projection = manifest.runtime.tool_result_projection_policy
+    assert (projection is not None) is __ARTIFACTS_ENABLED__
+    assert ("read_file" in tools) is __ARTIFACTS_ENABLED__
+"""
+
 _TEST_MEMORY_PY = '''"""Hermetic acceptance for scoped automatic knowledge recall."""
 
 import asyncio
@@ -1676,7 +1726,6 @@ _OWNERSHIP_FILES: dict[str, str] = {
     "prompts/__init__.py": '"""System and developer prompt material."""\n',
     "tools/__init__.py": '"""Native model-callable capabilities and ToolEffect declarations."""\n',
     "policies/__init__.py": '"""Exposure, authorization, approval, execution, egress, and budget policy."""\n',
-    "policies/context.py": '"""Context selection, overflow, and compaction policy extension seam."""\n',
     "policies/execution.py": '"""Execution admission and isolation policy extension seam."""\n',
     "policies/egress.py": '"""Network egress and credential-release policy extension seam."""\n',
     "policies/budgets.py": '"""Token, cost, time, and operation budget policy extension seam."""\n',
@@ -2012,8 +2061,12 @@ def convention_files(
             "policies/tools.py": configured(_TOOL_POLICY_PY),
             "knowledge/retrieval.py": configured(_KNOWLEDGE_RETRIEVAL_PY),
             "memory/context.py": configured(_MEMORY_CONTEXT_PY),
+            "policies/context.py": configured(_POLICIES_CONTEXT_PY),
             "environments/local.py": configured(_LOCAL_ENVIRONMENT_PY),
-            "tests/test_application.py": configured(_TEST_APPLICATION_PY),
+            "tests/test_application.py": configured(
+                _TEST_APPLICATION_PY
+                + ("" if plan.preset == "coding" else _TEST_APPLICATION_CONTEXT_PY)
+            ),
             "tests/test_architecture.py": configured(_TEST_ARCHITECTURE_PY),
             "CLAUDE.md": _CLAUDE_MD,
         }

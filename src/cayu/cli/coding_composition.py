@@ -7057,6 +7057,7 @@ def _coding_app_source(source: str, *, app_build: str = _APP_BUILD) -> str:
         "from environments.local import build_local_environment\n",
         "from knowledge.retrieval import build_knowledge_scope\n",
         "from memory.context import build_context_policy\n",
+        "from policies.context import build_tool_result_projection_policy\n",
     ):
         source = source.replace(unused_import, "", 1)
     start = source.index("def build_app(")

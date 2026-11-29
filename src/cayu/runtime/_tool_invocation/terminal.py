@@ -188,6 +188,67 @@ def _bounded_tool_failure_event(
     return copied, result
 
 
+def _projection_request(
+    *,
+    result: ToolResult,
+    redactor: SecretRedactor,
+    session: Session,
+    registered_environment: runtime_records.RegisteredEnvironment | None,
+    tool_call: runtime_records.ToolCallRequest,
+) -> ToolResultProjectionRequest:
+    """Build every request a projection policy sees, from the redacted result.
+
+    The request promises a final redacted result, so no policy method is ever
+    handed plaintext secrets, whichever path reaches it.
+    """
+
+    return ToolResultProjectionRequest(
+        result=tool_results.redact_tool_result(result, redactor),
+        session_id=session.id,
+        agent_name=session.agent_name,
+        environment_name=_environment_name(registered_environment),
+        tool_call_id=tool_call.id,
+        artifact_store=_artifact_store(registered_environment),
+    )
+
+
+def _unprojected_result(
+    *,
+    event: Event,
+    result: ToolResult,
+    effect: ToolEffect,
+    redactor: SecretRedactor,
+) -> tuple[
+    Event,
+    ToolResult,
+    tool_execution.ToolExecutionOutcome | None,
+    asyncio.CancelledError | None,
+    int,
+]:
+    """Publish a result no projection policy applies to, bounded by durable limits."""
+
+    if "result" not in event.payload:
+        # A result-free scaffold must be measured with its result attached.
+        event = event.model_copy(
+            update={"payload": {**event.payload, "result": result.model_dump()}}
+        )
+    try:
+        validate_event_envelope(event)
+    except Exception as exc:
+        limit_error = extract_durable_value_error(exc)
+        if limit_error is None or limit_error.dimension is None:
+            raise
+        failure = tool_execution.durable_output_limit_failure(
+            error=limit_error,
+            effect=effect,
+            result=result,
+            redactor=redactor,
+        )
+        failed, failed_result = _bounded_tool_failure_event(event, failure)
+        return failed, failed_result, failure, None, 0
+    return event, result, None, None, 0
+
+
 def _consume_projection_task_outcome(task: asyncio.Task[Any]) -> None:
     """Observe a timed-out policy task after requesting cooperative cancellation."""
 
@@ -456,9 +517,23 @@ class ToolTerminalPublisher:
         The candidate is internal and has not entered an event writer or store.
         Neither an oversized result nor its serializer error is durable evidence.
         """
+        # A policy that declines this call leaves it on the no-policy path, with
+        # the same durable-limit checks and bounded failure.
+        request = (
+            None
+            if self._tool_result_projection_policy is None
+            else _projection_request(
+                result=result,
+                redactor=redactor,
+                session=session,
+                registered_environment=registered_environment,
+                tool_call=tool_call,
+            )
+        )
+        projecting = request is not None and not self._projection_declined(request)
         try:
             candidate = copy_event(event)
-            if self._tool_result_projection_policy is None:
+            if not projecting:
                 validate_event_envelope(candidate)
             return candidate, result, None, None, 0
         except Exception as exc:
@@ -466,17 +541,17 @@ class ToolTerminalPublisher:
             if limit_error is None or limit_error.dimension is None:
                 raise
         cancellation: asyncio.CancelledError | None = None
-        if self._tool_result_projection_policy is not None:
+        if projecting:
+            assert request is not None
             # Artifact projection sees only redacted output, and only the small
             # event scaffold crosses its await. The large body remains a result,
             # not an admitted Event payload.
-            projected_input = tool_results.redact_tool_result(result, redactor)
             scaffold_payload = dict(event.payload)
             scaffold_payload.pop("result", None)
             scaffold = copy_event(event.model_copy(update={"payload": scaffold_payload}))
             return await self.project_result(
                 event=scaffold,
-                result=projected_input,
+                result=request.result,
                 session=session,
                 registered_environment=registered_environment,
                 tool_call=tool_call,
@@ -1020,6 +1095,18 @@ class ToolTerminalPublisher:
 
         task.add_done_callback(settled)
 
+    def _projection_declined(self, request: ToolResultProjectionRequest) -> bool:
+        """Whether the configured policy declines to project this call."""
+
+        policy = self._tool_result_projection_policy
+        if policy is None:
+            return False
+        try:
+            return policy.applies_to(request) is False
+        except Exception:
+            # A failing check leaves the call to project(), which fails closed.
+            return False
+
     async def project_result(
         self,
         *,
@@ -1039,21 +1126,7 @@ class ToolTerminalPublisher:
     ]:
         policy = self._tool_result_projection_policy
         if policy is None:
-            try:
-                validate_event_envelope(event)
-            except Exception as exc:
-                limit_error = extract_durable_value_error(exc)
-                if limit_error is None or limit_error.dimension is None:
-                    raise
-                failure = tool_execution.durable_output_limit_failure(
-                    error=limit_error,
-                    effect=effect,
-                    result=result,
-                    redactor=redactor,
-                )
-                failed, failed_result = _bounded_tool_failure_event(event, failure)
-                return failed, failed_result, failure, None, 0
-            return event, result, None, None, 0
+            return _unprojected_result(event=event, result=result, effect=effect, redactor=redactor)
         if event.payload.get("terminal_outcome") == "invalid_tool_output" and event.payload.get(
             "durable_value_error_code"
         ) in {"json_value_too_large", "too_many_json_nodes", "nesting_too_deep"}:
@@ -1061,14 +1134,16 @@ class ToolTerminalPublisher:
             # for externalization. Re-running a policy here could create a
             # second artifact after the original projection already settled.
             return event, result, None, None, 0
-        request = ToolResultProjectionRequest(
+        request = _projection_request(
             result=result,
-            session_id=session.id,
-            agent_name=session.agent_name,
-            environment_name=_environment_name(registered_environment),
-            tool_call_id=tool_call.id,
-            artifact_store=_artifact_store(registered_environment),
+            redactor=redactor,
+            session=session,
+            registered_environment=registered_environment,
+            tool_call=tool_call,
         )
+        if self._projection_declined(request):
+            # The policy declined this call: publish as with no policy.
+            return _unprojected_result(event=event, result=result, effect=effect, redactor=redactor)
         settlement_observer = ArtifactWriteSettlementObserver()
         with settlement_observer:
             policy_task = asyncio.create_task(policy.project(request))
@@ -1136,7 +1211,7 @@ class ToolTerminalPublisher:
                         settlement_observer.snapshot()
                     ),
                 )
-        if _approved_with_changes(event) and projection.result.content != result.content:
+        if _approved_with_changes(event) and projection.result.content != request.result.content:
             # Replaced content (an externalization marker) gets the notice
             # here, before the record's byte and token accounting is fixed, so
             # the record describes the exact published content.
