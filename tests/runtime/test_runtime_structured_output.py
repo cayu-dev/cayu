@@ -737,6 +737,59 @@ def test_cayu_app_retries_invalid_native_structured_output_final_text():
     assert STRUCTURED_OUTPUT_TOOL_NAME not in repair_message
 
 
+@pytest.mark.parametrize("strategy", ["native", "tool"])
+def test_cayu_app_does_not_repair_structured_output_cut_by_the_output_limit(strategy):
+    store = InMemorySessionStore()
+    provider_type = NativeStructuredOutputFakeProvider if strategy == "native" else FakeProvider
+    provider = provider_type(
+        [
+            [
+                ModelStreamEvent.text_delta('{"answer":"cut'),
+                ModelStreamEvent.completed({"finish_reason": "length"}),
+            ],
+            [
+                ModelStreamEvent.text_delta('{"answer":"must not run"}'),
+                ModelStreamEvent.completed({"finish_reason": "stop"}),
+            ],
+        ]
+    )
+    app = CayuApp(session_store=store)
+    app.register_provider(provider, default=True)
+    app.register_agent(AgentSpec(name="assistant", model="fake-model"))
+
+    events = asyncio.run(
+        collect_events(
+            app,
+            RunRequest(
+                agent_name="assistant",
+                session_id=f"sess_structured_output_{strategy}_length",
+                messages=[Message.text("user", "answer with structured output")],
+                structured_output=StructuredOutputSpec(
+                    json_schema={
+                        "type": "object",
+                        "properties": {"answer": {"type": "string"}},
+                        "required": ["answer"],
+                    },
+                    max_retries=2,
+                    strategy=strategy,
+                ),
+            ),
+        )
+    )
+
+    assert len(provider.requests) == 1
+    types = [event.type for event in events]
+    assert EventType.STRUCTURED_OUTPUT_FAILED in types
+    assert EventType.STRUCTURED_OUTPUT_RETRY not in types
+    failed = events[-1]
+    assert failed.type == EventType.SESSION_FAILED
+    assert failed.payload["failure_code"] == "model_output_limit"
+    assert failed.payload["error"].startswith(
+        "Structured output validation failed after 1 attempt(s): "
+        "The model stopped at its output token limit"
+    )
+
+
 def test_cayu_app_redacts_native_structured_output_repair_prompt_errors():
     from cayu.vaults.redaction import REDACTED_SECRET, SecretRedactor
 

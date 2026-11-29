@@ -8687,6 +8687,20 @@ class SessionEngine(BeforeStopPolicies):
                             async for event in finish_interruption(pending=True):
                                 yield event
                             return
+                        if (
+                            assistant_step_result.completion.finish_reason
+                            is ModelFinishReason.LENGTH
+                        ):
+                            # A repair runs under the same output limit and would
+                            # be cut off again, so name the cause and stop here.
+                            raise ModelOutputLimitReached(
+                                "Structured output validation failed after "
+                                f"{structured_output_retries + 1} attempt(s): "
+                                + model_output_limit_message(
+                                    assistant_step_result.completion,
+                                    "its structured output",
+                                )
+                            )
                         if structured_output_retries >= structured_output.max_retries:
                             raise RuntimeError(
                                 "Structured output validation failed after "

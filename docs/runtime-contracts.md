@@ -10067,6 +10067,13 @@ model again. Cayu writes that repair message only when another model step is
 available. If retries are exhausted, or no model step remains for repair, the
 session fails with `session.failed`.
 
+A failed attempt whose model step stopped at its output token limit (finish
+reason `length`) without a final-output tool call, including a native-strategy
+answer cut off mid-JSON, is not repaired: a repair runs under the same limit and
+would be cut off again. Cayu emits `structured_output.failed` and fails the
+session with `failure_code="model_output_limit"` and an error that names the
+output token limit, the same code a cut-off ordinary answer gets.
+
 When `strategy="native"` is present, Cayu requires a provider that explicitly
 supports native structured output (`ModelProvider.supports_native_structured_output`).
 A run, resume, or pause continuation whose resolved provider lacks it raises
