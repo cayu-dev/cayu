@@ -14417,7 +14417,7 @@ export type InboxItem = {
      *
      * What this item accepts; empty when it is settled elsewhere.
      */
-    decisions: Array<'approve' | 'deny' | 'answer' | 'dismiss' | 'keep' | 'drop'>;
+    decisions: Array<'approve' | 'deny' | 'answer' | 'dismiss' | 'keep' | 'drop' | 'acknowledge'>;
     /**
      * Detail
      */
@@ -14433,8 +14433,9 @@ export type InboxItem = {
     /**
      * Kind
      */
-    kind: 'approval' | 'question' | 'recovery' | 'knowledge';
+    kind: 'approval' | 'question' | 'recovery' | 'knowledge' | 'notice';
     knowledge?: InboxKnowledgeEntry | null;
+    notice?: InboxNotice | null;
     /**
      * Options
      */
@@ -14481,7 +14482,7 @@ export type InboxItemState = {
     /**
      * Kind
      */
-    kind: 'approval' | 'question' | 'recovery' | 'knowledge';
+    kind: 'approval' | 'question' | 'recovery' | 'knowledge' | 'notice';
     /**
      * Session Id
      */
@@ -14511,6 +14512,26 @@ export type InboxKnowledgeEntry = {
      * Revision
      */
     revision: number;
+};
+
+/**
+ * InboxNotice
+ *
+ * The occurrence of an application notice an item names (``cayu.notices``).
+ */
+export type InboxNotice = {
+    /**
+     * Key
+     */
+    key: string;
+    /**
+     * Occurrence
+     */
+    occurrence: number;
+    /**
+     * Severity
+     */
+    severity: 'info' | 'warning' | 'error';
 };
 
 /**
@@ -14577,8 +14598,9 @@ export type InboxProfileAdoption = {
  * ``answer`` settles a question. ``dismiss`` settles a recovery item by
  * abandoning its session, or an approval or question whose session can't resume
  * by closing that session, and requires a ``reason``. ``keep`` and ``drop``
- * settle a knowledge proposal. An approval can carry ``profile_adoption`` to
- * settle after an upgrade changed the application's execution profile.
+ * settle a knowledge proposal, and ``acknowledge`` a notice. An approval can
+ * carry ``profile_adoption`` to settle after an upgrade changed the
+ * application's execution profile.
  * ``review_reference`` is
  * required when the application configures a human-review policy; read it from
  * ``GET /api/sessions/{id}/human-review``.
@@ -14601,7 +14623,7 @@ export type InboxSettleRequest = {
     /**
      * Decision
      */
-    decision: 'approve' | 'deny' | 'answer' | 'dismiss' | 'keep' | 'drop';
+    decision: 'approve' | 'deny' | 'answer' | 'dismiss' | 'keep' | 'drop' | 'acknowledge';
     profile_adoption?: InboxProfileAdoption | null;
     /**
      * Reason
@@ -14653,7 +14675,7 @@ export type InboxSettlement = {
     /**
      * Decision
      */
-    decision: 'approve' | 'deny' | 'expire' | 'answer' | 'recover' | 'dismiss' | 'keep' | 'drop';
+    decision: 'approve' | 'deny' | 'expire' | 'answer' | 'recover' | 'dismiss' | 'keep' | 'drop' | 'acknowledge' | 'resolve';
     /**
      * Reason
      */
@@ -31240,7 +31262,7 @@ export type ListInboxApiInboxGetData = {
         /**
          * Kind
          */
-        kind?: 'approval' | 'question' | 'recovery' | 'knowledge' | null;
+        kind?: 'approval' | 'question' | 'recovery' | 'knowledge' | 'notice' | null;
         /**
          * Q
          */

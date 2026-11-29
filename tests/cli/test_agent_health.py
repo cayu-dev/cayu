@@ -301,7 +301,13 @@ def test_agent_health_sums_up_tasks_inbox_and_service(cloud: FakeCloud) -> None:
     assert "ghp_abcdefghijklmnop" not in reason and "\n" not in reason
     assert shown["tasks"]["pass"]["failure_streak"] == 0
     assert shown["tasks"]["pass"]["last_failed_at"] is None
-    assert shown["inbox"] == {"approval": 2, "question": 1, "recovery": 0, "knowledge": 0}
+    assert shown["inbox"] == {
+        "approval": 2,
+        "question": 1,
+        "recovery": 0,
+        "knowledge": 0,
+        "notice": 0,
+    }
     assert shown["oldest_inbox_item_at"] == _at(7)
     assert shown["service"] == {
         "status": "running",

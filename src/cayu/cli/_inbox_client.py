@@ -43,7 +43,7 @@ MAX_LISTED_ITEMS = 10_000
 _PAGE_LIMIT = 100
 #: The page a Cloud listing reads through Cloud at a time: one request to the Agent each.
 _CLOUD_PAGE_LIMIT = 50
-_KINDS = ("approval", "question", "recovery", "knowledge")
+_KINDS = ("approval", "question", "recovery", "knowledge", "notice")
 #: What Cloud recorded the Agent answering a decision it carried (`GET /v1/inbox/decisions`).
 DECISION_OUTCOMES = ("pending", "settled", "replayed", "refused", "failed")
 #: Why decision records can't be chosen from a Cloud that doesn't echo the filters it applied.

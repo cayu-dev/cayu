@@ -260,8 +260,15 @@ export interface WatchTasksOptions {
   signal?: AbortSignal
 }
 
-export type InboxItemKind = "approval" | "question" | "recovery" | "knowledge"
-export type InboxDecision = "approve" | "deny" | "answer" | "dismiss" | "keep" | "drop"
+export type InboxItemKind = "approval" | "question" | "recovery" | "knowledge" | "notice"
+export type InboxDecision =
+  | "approve"
+  | "deny"
+  | "answer"
+  | "dismiss"
+  | "keep"
+  | "drop"
+  | "acknowledge"
 export type InboxSettledDecision =
   | "approve"
   | "deny"
@@ -271,6 +278,8 @@ export type InboxSettledDecision =
   | "dismiss"
   | "keep"
   | "drop"
+  | "acknowledge"
+  | "resolve"
 
 /**
  * One thing waiting on a person; see the OpenAPI `InboxItem` schema. Text fields
@@ -297,6 +306,7 @@ export interface InboxItem {
   question: string | null
   options: string[]
   knowledge: { entry_id: string; revision: number; kind: string } | null
+  notice: { key: string; occurrence: number; severity: "info" | "warning" | "error" } | null
   /** What the item accepts; empty for recovery items, settled in the Developer dashboard. */
   decisions: InboxDecision[]
 }

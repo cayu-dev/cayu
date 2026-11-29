@@ -2,9 +2,10 @@
 
 An item id is a locator, never authority: it names the session (by its public
 alias), the source event of the pause and its human-attention identity, or a
-knowledge entry and revision. Every read re-derives the exact pending action
-or proposal from durable state, and every settle goes through the Runtime's
-exact-action APIs with the verified caller as the decider. Dismissing a
+knowledge entry and revision, or a notice key and occurrence. Every read
+re-derives the exact pending action, proposal or notice from durable state,
+and every settle goes through the Runtime's exact-action APIs with the
+verified caller as the decider. Dismissing a
 recovery item abandons its session (``CayuApp.abandon_session``), and
 dismissing an approval or question closes its session
 (``CayuApp.close_session``), recording the person and reason either way.
@@ -49,6 +50,7 @@ from cayu.knowledge.activation_contracts import KnowledgeActivationConflict
 from cayu.knowledge.publication_contracts import KnowledgePublicationConflict
 from cayu.knowledge.records import KnowledgeRevisionConflict, KnowledgeStatus
 from cayu.knowledge.search import decode_knowledge_list_cursor, encode_knowledge_list_cursor
+from cayu.notices import NoticeConflict
 from cayu.runtime._approval_support import approval_resolution_request_digest
 from cayu.runtime._inbox_continuation import controlled_inbox_continuation
 from cayu.runtime._session_abandonment import (
@@ -83,9 +85,11 @@ from cayu.server.inbox import (
     InboxIssue,
     InboxItem,
     InboxItemKind,
+    InboxItemScope,
     InboxItemState,
     InboxItemStatus,
     InboxKnowledgeEntry,
+    InboxNotice,
     InboxPage,
     InboxProfileAdoption,
     InboxSettledDecision,
@@ -99,6 +103,7 @@ from cayu.sessions._inbox_item_ids import (
     INBOX_ITEM_ID_VERSION,
     INBOX_ITEM_KIND_CODES,
     encode_inbox_id,
+    inbox_notice_item_id,
     inbox_session_item_id,
 )
 from cayu.sessions._pending_approval_reader import approval_resolution_intent_from_checkpoint
@@ -120,6 +125,7 @@ if TYPE_CHECKING:
     from fastapi.params import Depends
 
     from cayu.knowledge.records import KnowledgeEntry
+    from cayu.notices import Notice, NoticeStore
     from cayu.runtime.loop_policies import LoopPolicy
     from cayu.server.auth import AuthContext
     from cayu.server.proxy_identity import ControlPlaneRoles
@@ -164,6 +170,7 @@ _ZERO_COUNTS: dict[InboxItemKind, int] = {
     "question": 0,
     "recovery": 0,
     "knowledge": 0,
+    "notice": 0,
 }
 
 ItemIdPath = Annotated[str, Path(pattern=_ITEM_ID_PATTERN)]
@@ -181,6 +188,12 @@ class _SessionLocator:
 class _KnowledgeLocator:
     entry_id: str
     revision: int
+
+
+@dataclass(frozen=True, slots=True)
+class _NoticeLocator:
+    key: str
+    occurrence: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,17 +236,23 @@ def _knowledge_item_id(locator: _KnowledgeLocator) -> str:
     )
 
 
-def _decode_item_id(value: str) -> _SessionLocator | _KnowledgeLocator | None:
+def _decode_item_id(
+    value: str,
+) -> _SessionLocator | _KnowledgeLocator | _NoticeLocator | None:
     document = _decode(_ITEM_ID_PREFIX, value)
     if document is None or len(document) < 2 or type(document[1]) is not str:
         return None
     kind = _KINDS_BY_CODE.get(document[1])
-    if kind == "knowledge" and len(document) == 4:
-        entry_id, revision = document[2], document[3]
-        if type(entry_id) is str and entry_id and type(revision) is int and revision >= 1:
-            return _KnowledgeLocator(entry_id, revision)
+    if kind in {"knowledge", "notice"} and len(document) == 4:
+        name, number = document[2], document[3]
+        if type(name) is str and name and type(number) is int and number >= 1:
+            return (
+                _KnowledgeLocator(name, number)
+                if kind == "knowledge"
+                else _NoticeLocator(name, number)
+            )
         return None
-    if kind is None or kind == "knowledge" or len(document) != 5:
+    if kind is None or kind in {"knowledge", "notice"} or len(document) != 5:
         return None
     public_session_id, sequence, attention_id = document[2], document[3], document[4]
     if (
@@ -247,7 +266,7 @@ def _decode_item_id(value: str) -> _SessionLocator | _KnowledgeLocator | None:
     return None
 
 
-_Phase = Literal["actions", "knowledge"]
+_Phase = Literal["actions", "notices", "knowledge"]
 
 
 def _encode_cursor(phase: _Phase, after: str | None, *, sealed: bool = False) -> str:
@@ -266,13 +285,19 @@ def _decode_cursor(value: str) -> tuple[_Phase, str | None, bool]:
         phase, after = document[1], document[2]
         # A decoded document can hold any JSON value, so check the type before
         # set membership: a list phase is unhashable.
-        if type(phase) is str and phase in {"actions", "knowledge"} and type(after) is str:
+        if (
+            type(phase) is str
+            and phase in {"actions", "notices", "knowledge"}
+            and type(after) is str
+        ):
             return cast("_Phase", phase), after, True
     elif document is not None and len(document) == 3:
         phase, after = document[1], document[2]
         try:
-            if phase == "knowledge" and after is None:
-                return "knowledge", None, False
+            if after is None and phase in ("knowledge", "notices"):
+                return cast("_Phase", phase), None, False
+            if phase == "notices" and type(after) is str and after:
+                return "notices", after, False
             if phase == "knowledge" and type(after) is str:
                 decode_knowledge_list_cursor(after)
                 return "knowledge", after, False
@@ -503,6 +528,54 @@ def _knowledge_item(entry: KnowledgeEntry, cayu_app: Any) -> InboxItem:
     )
 
 
+def _notice_item(notice: Notice, cayu_app: Any) -> InboxItem:
+    text = None if notice.text is None else cayu_app.redact_json(notice.text)
+    return InboxItem(
+        id=inbox_notice_item_id(notice.key, notice.occurrence),
+        kind="notice",
+        created_at=notice.raised_at,
+        title=cayu_app.redact_json(notice.title),
+        detail=None if text is None else knowledge_excerpt(text, INBOX_DETAIL_CHARS) or None,
+        notice=_inbox_notice(notice),
+        decisions=list(INBOX_DECISIONS["notice"]),
+    )
+
+
+def _inbox_notice(notice: Notice) -> InboxNotice:
+    return InboxNotice(key=notice.key, occurrence=notice.occurrence, severity=notice.severity)
+
+
+def _notice_scope(notice: Notice) -> InboxItemScope:
+    return InboxItemScope(kind="notice", notice=_inbox_notice(notice))
+
+
+def _notice_state(
+    notice: Notice | None, locator: _NoticeLocator, cayu_app: Any
+) -> InboxItemState | None:
+    """The occurrence's state; ``None`` when the store never had it."""
+
+    if notice is None or notice.occurrence < locator.occurrence:
+        return None
+    item_id = inbox_notice_item_id(locator.key, locator.occurrence)
+    if notice.occurrence > locator.occurrence:
+        # It was resolved and raised again; the store keeps only the newest occurrence.
+        return InboxItemState(id=item_id, kind="notice", status="superseded")
+    if notice.status == "open":
+        return _pending_state(_notice_item(notice, cayu_app))
+    if notice.acknowledged_at is not None:
+        settlement = InboxSettlement(
+            decision="acknowledge",
+            reason=notice.acknowledged_reason,
+            decided_by=None
+            if notice.acknowledged_by is None
+            else InboxDecider(subject=notice.acknowledged_by),
+            decided_at=notice.acknowledged_at,
+        )
+    else:
+        settlement = InboxSettlement(decision="resolve", decided_at=notice.resolved_at)
+    return InboxItemState(id=item_id, kind="notice", status="settled", settlement=settlement)
+
+
 def _inbox_item_matches_query(item: InboxItem, q: str | None) -> bool:
     """Match only the redacted public projection, never quarantined source fields."""
     if q is None:
@@ -519,6 +592,8 @@ def _inbox_item_matches_query(item: InboxItem, q: str | None) -> bool:
     ]
     if item.knowledge is not None:
         values.extend((item.knowledge.entry_id, item.knowledge.kind))
+    if item.notice is not None:
+        values.append(item.notice.key)
     folded_query = q.casefold()
     return any(value is not None and folded_query in value.casefold() for value in values)
 
@@ -624,11 +699,13 @@ def inbox_operations(
     inbox_gate: InboxAccessGate,
     inbox_cursor: InboxCursorSeal,
     control_plane_roles: ControlPlaneRoles | None = None,
+    notice_store: NoticeStore | None = None,
 ) -> InboxOperations:
-    """Build the inbox's operations over ``cayu_app``'s sessions and knowledge.
+    """Build the inbox's operations over ``cayu_app``'s sessions, notices and knowledge.
 
     ``control_plane_roles`` says which callers have full access; without it, every
-    caller has.
+    caller has. ``notice_store`` is the application's (``cayu_app.notice_store``);
+    without it the inbox lists no notices.
     """
 
     from cayu.server.routes import (
@@ -1619,11 +1696,108 @@ def inbox_operations(
         assert position is not None
         return items, continuation(position)
 
+    async def notice_items(
+        auth_context: AuthContext | None,
+        limit: int,
+        after: str | None = None,
+        sealed: bool = False,
+        filters: list[str | None] | None = None,
+        q: str | None = None,
+    ) -> tuple[list[InboxItem], str | None]:
+        """Open notices by key, scanning bounded store pages as ``knowledge_items`` does."""
+
+        assert notice_store is not None
+        limited = inbox_gate.applies(auth_context)
+        binding = {**principal(auth_context), "filters": filters or [None, None, None, None]}
+        position = after
+        if sealed:
+            assert after is not None
+            position = inbox_cursor.open("notices", after, binding)
+
+        def continuation(position: str) -> str:
+            if not limited:
+                return _encode_cursor("notices", position)
+            return _encode_cursor(
+                "notices", inbox_cursor.seal("notices", position, binding), sealed=True
+            )
+
+        items: list[InboxItem] = []
+        for _page in range(_KNOWLEDGE_SCAN_PAGES):
+            wanted = min(_PENDING_SCAN_LIMIT, limit - len(items))
+            listed = await notice_store.list_notices(after=position, limit=wanted)
+            for notice in listed:
+                position = notice.key
+                if await inbox_gate.permits(auth_context, _notice_scope(notice)):
+                    item = _notice_item(notice, cayu_app)
+                    if _inbox_item_matches_query(item, q):
+                        items.append(item)
+                if len(items) == limit:
+                    # A full page may end the notices; the next page then reads none.
+                    return items, continuation(position)
+            if len(listed) < wanted:
+                return items, None
+        assert position is not None
+        return items, continuation(position)
+
+    async def notice_state(locator: _NoticeLocator) -> InboxItemState | None:
+        assert notice_store is not None
+        return _notice_state(await notice_store.get_notice(locator.key), locator, cayu_app)
+
+    async def settle_notice_item(
+        locator: _NoticeLocator,
+        state: InboxItemState,
+        body: InboxSettleRequest,
+        auth_context: AuthContext | None,
+    ) -> InboxSettleResponse:
+        if body.decision not in INBOX_DECISIONS["notice"]:
+            raise HTTPException(status_code=422, detail="A notice accepts acknowledge.")
+        if state.status == "settled" and state.settlement is not None:
+            if state.settlement.decision == "acknowledge":
+                return InboxSettleResponse(replayed=True, item=state)
+            raise _state_conflict(state)
+        if state.status != "pending":
+            raise _state_conflict(state)
+        try:
+            await cayu_app.acknowledge_notice(
+                locator.key,
+                locator.occurrence,
+                by=None if auth_context is None else auth_context.subject,
+                reason=None if body.reason is None else cayu_app.redact_json(body.reason),
+            )
+        except NoticeConflict as exc:
+            current = await notice_state(locator)
+            if current is None:
+                raise HTTPException(status_code=404, detail=_NOT_FOUND) from exc
+            if current.settlement is not None and current.settlement.decision == "acknowledge":
+                return InboxSettleResponse(replayed=True, item=current)
+            raise _state_conflict(current) from exc
+        current = await notice_state(locator)
+        if current is None:
+            raise HTTPException(status_code=404, detail=_NOT_FOUND)
+        return InboxSettleResponse(replayed=False, item=current)
+
+    async def tail_items(
+        phase: _Phase,
+        auth_context: AuthContext | None,
+        limit: int,
+        after: str | None,
+        sealed: bool,
+        filters: list[str | None],
+        q: str | None,
+    ) -> tuple[list[InboxItem], str | None]:
+        """One page of the phases after the session items: notices, then knowledge."""
+
+        read = notice_items if phase == "notices" else knowledge_items
+        return await read(auth_context, limit, after, sealed, filters, q)
+
     # ── Routes ───────────────────────────────────────────────────────────────
 
     async def visible_item(
         item_id: str, auth_context: AuthContext | None
-    ) -> tuple[InboxItemState, _SessionItem | tuple[KnowledgeReviewWorkflow, _KnowledgeLocator]]:
+    ) -> tuple[
+        InboxItemState,
+        _SessionItem | tuple[KnowledgeReviewWorkflow, _KnowledgeLocator] | _NoticeLocator,
+    ]:
         """Resolve an item the caller may see; anything else is 404, like an unknown id."""
 
         locator = _decode_item_id(item_id)
@@ -1643,6 +1817,15 @@ def inbox_operations(
                 auth_context, inbox_gate.knowledge_scope(known[1])
             ):
                 return known[0], (workflow, locator)
+        elif isinstance(locator, _NoticeLocator) and notice_store is not None:
+            notice = await notice_store.get_notice(locator.key)
+            state = _notice_state(notice, locator, cayu_app)
+            if (
+                state is not None
+                and notice is not None
+                and await inbox_gate.permits(auth_context, _notice_scope(notice))
+            ):
+                return state, locator
         raise HTTPException(status_code=404, detail=_NOT_FOUND, headers=_NO_STORE)
 
     async def inbox_page(
@@ -1663,12 +1846,15 @@ def inbox_operations(
             if cursor is None
             else _decode_cursor(_unfilter_cursor(cursor, filters))
         )
+        sessionless = public_session is None and agent_name is None
         knowledge = (
-            knowledge_review_workflow is not None
-            and kind in (None, "knowledge")
-            and public_session is None
-            and agent_name is None
+            knowledge_review_workflow is not None and kind in (None, "knowledge") and sessionless
         )
+        notices = notice_store is not None and kind in (None, "notice") and sessionless
+        # The phases after the session items, in the order the inbox lists them.
+        tails: list[_Phase] = [
+            tail for tail, listed in (("notices", notices), ("knowledge", knowledge)) if listed
+        ]
         private_session = public_session
         if public_session is not None:
             try:
@@ -1684,31 +1870,31 @@ def inbox_operations(
             ),
             limit=limit,
         )
-        if phase == "knowledge":
-            if not knowledge:
+        issues: list[InboxIssue] = []
+        if phase != "actions":
+            if phase not in tails:
                 return InboxPage(items=[], next_cursor=None, has_more=False)
-            items, next_cursor = await knowledge_items(
-                auth_context, limit, after, sealed, filters, q
+            items, next_cursor = await tail_items(
+                phase, auth_context, limit, after, sealed, filters, q
             )
-            return InboxPage(
-                items=items,
-                next_cursor=_filtered_cursor(next_cursor, filters),
-                has_more=next_cursor is not None,
-            )
-        if kind == "knowledge":
-            items, issues, next_cursor = [], [], None
+            following = tails[tails.index(phase) + 1 :]
         else:
-            items, issues, next_cursor = await session_items(
-                auth_context, after, sealed, limit, query, filters, q
-            )
-        if next_cursor is None and knowledge:
-            if items:
-                next_cursor = _encode_cursor("knowledge", None)
+            if kind in {"knowledge", "notice"}:
+                items, next_cursor = [], None
             else:
-                proposals, next_cursor = await knowledge_items(
-                    auth_context, limit, filters=filters, q=q
+                items, issues, next_cursor = await session_items(
+                    auth_context, after, sealed, limit, query, filters, q
                 )
-                items.extend(proposals)
+            following = tails
+        for tail in following:
+            if next_cursor is not None:
+                break
+            if items:
+                next_cursor = _encode_cursor(tail, None)
+                break
+            items, next_cursor = await tail_items(
+                tail, auth_context, limit, None, False, filters, q
+            )
         return InboxPage(
             items=items,
             next_cursor=_filtered_cursor(next_cursor, filters),
@@ -1766,6 +1952,8 @@ def inbox_operations(
             if listed_knowledge.total_entries_known is None:
                 return None
             counts["knowledge"] = listed_knowledge.total_entries_known
+        if notice_store is not None and session_id is None and agent_name is None:
+            counts["notice"] = await notice_store.count_notices()
         return InboxCounts(counts=counts, total_count=sum(counts.values()), complete=True)
 
     async def item_state(item_id: str, auth_context: AuthContext | None) -> InboxItemState:
@@ -1786,6 +1974,8 @@ def inbox_operations(
             return repeated
         if isinstance(source, _SessionItem):
             answer = await settle_session_item(source, body, auth_context)
+        elif isinstance(source, _NoticeLocator):
+            answer = await settle_notice_item(source, state, body, auth_context)
         else:
             workflow, locator = source
             answer = await settle_knowledge_item(workflow, locator, state, body, auth_context)
@@ -1886,7 +2076,8 @@ def register_inbox_routes(
         },
         description=(
             "List what is waiting on a person: approvals, questions and recovery items "
-            "from this agent's sessions, then knowledge proposals on their own pages. A "
+            "from this agent's sessions, then the application's open notices and knowledge "
+            "proposals on their own pages. A "
             "configured inbox access rule hides items the caller may not see and settle, "
             "here and on every other route that lists or settles them. Follow "
             "`next_cursor` until it is null."
@@ -1962,8 +2153,8 @@ def register_inbox_routes(
         description=(
             "Settle one item as the authenticated caller: approve (optionally with "
             "changed arguments) or deny an approval, answer a question, keep or drop a "
-            "knowledge proposal. Returns once the Runtime durably accepted the decision; "
-            "the agent carries on in the background. Repeating the exact decision returns "
+            "knowledge proposal, acknowledge a notice. Returns once the Runtime durably "
+            "accepted the decision; the agent carries on in the background. Repeating the exact decision returns "
             "the recorded settlement with `replayed: true`. Any other settle of a settled, "
             "replaced or expired item gets 409 with the item's current state."
         ),

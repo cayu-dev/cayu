@@ -1,4 +1,4 @@
-"""The inbox's id for a session's pending approval, question or recovery item.
+"""The inbox's id for a session's pending approval, question or recovery item, or a notice.
 
 ``GET /api/inbox`` lists each pause under this id, and every inbox route takes it back. It
 is built from public parts only (the public session id, the pause's event sequence and its
@@ -23,6 +23,7 @@ INBOX_ITEM_KIND_CODES: dict[str, str] = {
     "question": "q",
     "recovery": "r",
     "knowledge": "k",
+    "notice": "n",
 }
 #: The pending actions the inbox lists, by the item kind it lists them as. A delegated
 #: parent is navigation to its child, which is listed itself.
@@ -52,4 +53,13 @@ def inbox_session_item_id(
             sequence,
             attention_id,
         ],
+    )
+
+
+def inbox_notice_item_id(key: str, occurrence: int) -> str:
+    """The id the inbox lists one occurrence of an application notice under."""
+
+    return encode_inbox_id(
+        INBOX_ITEM_ID_PREFIX,
+        [INBOX_ITEM_ID_VERSION, INBOX_ITEM_KIND_CODES["notice"], key, occurrence],
     )

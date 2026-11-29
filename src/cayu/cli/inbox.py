@@ -67,11 +67,11 @@ def add_inbox_parser(subparsers: Any) -> None:
         "inbox",
         help="Review and decide what an agent is waiting on a person for.",
         description=(
-            "List an agent's inbox (tool approvals, questions, recovery items and knowledge "
-            "proposals), show one item with the arguments the application's human-review "
-            "policy lets you see, approve or deny tool approvals, answer questions, and "
-            "dismiss items whose session won't continue. Without --application "
-            "it opens the project's application and its store in this process; with "
+            "List an agent's inbox (tool approvals, questions, recovery items, the "
+            "application's notices and knowledge proposals), show one item with the arguments "
+            "the application's human-review policy lets you see, approve or deny tool "
+            "approvals, answer questions, acknowledge notices, and dismiss items whose session "
+            "won't continue. Without --application it opens the project's application and its store in this process; with "
             "--application NAME it reads that Cayu Cloud Agent with your `cayu cloud login`."
         ),
     )
@@ -84,8 +84,8 @@ def add_inbox_parser(subparsers: Any) -> None:
             "List what is waiting, oldest first, reading the inbox page by page until every "
             "item is listed. Use an item's id with `cayu inbox show`. With --limit it lists one "
             "page in the inbox's own order (approvals, questions and recovery items, then "
-            "knowledge proposals) and prints where the next one starts; pass that to --cursor, "
-            "with the same filters, until there is none. It also says how many items of each "
+            "notices, then knowledge proposals) and prints where the next one starts; pass that "
+            "to --cursor, with the same filters, until there is none. It also says how many items of each "
             "kind wait (counts in --json). With --session it reads that session's pending "
             "actions directly. On a Cloud Agent, items asked before the Agent's current "
             "Release are listed in their own section (asked_before_release in --json): they "
@@ -217,6 +217,23 @@ def add_inbox_parser(subparsers: Any) -> None:
         help=f"Why, recorded with the abandonment (at most {_REASON_MAX_CHARS} characters).",
     )
     _add_target_options(dismiss)
+
+    acknowledge = commands.add_parser(
+        "acknowledge",
+        help="Acknowledge a notice the application raised.",
+        description=(
+            "Acknowledge a notice: say you saw it, which takes it out of the inbox. The "
+            "application still resolves it once the condition clears; if it raises the same "
+            "notice after that, it comes back as a new item. Your acknowledgement and reason "
+            "are recorded with it."
+        ),
+    )
+    _add_item_options(acknowledge)
+    acknowledge.add_argument(
+        "--reason",
+        help=f"Why, recorded with the acknowledgement (at most {_REASON_MAX_CHARS} characters).",
+    )
+    _add_target_options(acknowledge)
 
     decisions = commands.add_parser(
         "decisions",
@@ -808,9 +825,11 @@ async def _show(args: argparse.Namespace, inbox: InboxClient) -> int:
 
 async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
     decision = args.inbox_command
-    kinds = {"dismiss": _DISMISSABLE, "answer": frozenset({"question"})}.get(
-        decision, frozenset({"approval"})
-    )
+    kinds = {
+        "dismiss": _DISMISSABLE,
+        "answer": frozenset({"question"}),
+        "acknowledge": frozenset({"notice"}),
+    }.get(decision, frozenset({"approval"}))
     state = await inbox.item(await _resolve_item_id(args, inbox, kinds))
     item = state.get("item")
     if state.get("status") != "pending" or not isinstance(item, dict):
@@ -830,6 +849,11 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
             "not_a_question",
             f"`cayu inbox answer` answers questions; this item is a {item.get('kind')}.",
         )
+    if decision == "acknowledge" and item.get("kind") != "notice":
+        raise InboxClientError(
+            "not_a_notice",
+            f"`cayu inbox acknowledge` acknowledges notices; this item is a {item.get('kind')}.",
+        )
     if decision in {"approve", "deny"} and item.get("kind") != "approval":
         raise InboxClientError(
             "not_an_approval",
@@ -847,7 +871,7 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
             "idempotency_key": secrets.token_urlsafe(24),
             "reason": args.reason,
         }
-    if decision != "dismiss" and _has_review(item, inbox):
+    if decision in _CONTINUING and _has_review(item, inbox):
         reference = await _decision_reference(args, inbox, item, decision)
         if reference is not None:
             body["review_reference"] = reference
@@ -869,13 +893,13 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
             f"recorded as {decision}. Read it with `cayu inbox show` and try again.",
             item=settled or None,
         )
-    if inbox.where == "local" and decision != "dismiss" and args.output_format != "json":
+    if inbox.where == "local" and decision in _CONTINUING and args.output_format != "json":
         print(
             f"Recorded. Session {_plain(item.get('session_id'))} continues in this process...",
             file=sys.stderr,
         )
     session_status = (
-        None if decision == "dismiss" else await inbox.after_settle(item.get("session_id"))
+        None if decision not in _CONTINUING else await inbox.after_settle(item.get("session_id"))
     )
     if args.output_format == "json":
         _print_json(
@@ -891,9 +915,13 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
         return 0
     settlement = settled.get("settlement") or {}
     who = (settlement.get("decided_by") or {}).get("subject")
-    done = {"approve": "Approved", "deny": "Denied", "answer": "Answered", "dismiss": "Dismissed"}[
-        decision
-    ]
+    done = {
+        "approve": "Approved",
+        "deny": "Denied",
+        "answer": "Answered",
+        "dismiss": "Dismissed",
+        "acknowledge": "Acknowledged",
+    }[decision]
     again = " (already recorded)" if answer.get("replayed") is True else ""
     print(f"{done} {args.item_id}{again}" + (f" as {_plain(who)}." if who else "."))
     if grant is not None:
@@ -1034,6 +1062,7 @@ def _print_state(state: dict[str, Any]) -> None:
     if item:
         rows += [
             ("title", item.get("title")),
+            ("severity", (item.get("notice") or {}).get("severity")),
             ("tool", item.get("tool_name")),
             ("detail", item.get("detail")),
             ("question", item.get("question")),

@@ -19194,7 +19194,8 @@
                   "approval",
                   "question",
                   "recovery",
-                  "knowledge"
+                  "knowledge",
+                  "notice"
                 ]
               },
               "type": "object"
@@ -19383,7 +19384,8 @@
               "answer",
               "dismiss",
               "keep",
-              "drop"
+              "drop",
+              "acknowledge"
             ],
             "type": "string"
           },
@@ -19421,7 +19423,8 @@
             "approval",
             "question",
             "recovery",
-            "knowledge"
+            "knowledge",
+            "notice"
           ],
           "title": "Kind",
           "type": "string"
@@ -19430,6 +19433,16 @@
           "anyOf": [
             {
               "$ref": "#/components/schemas/InboxKnowledgeEntry"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "notice": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/InboxNotice"
             },
             {
               "type": "null"
@@ -19537,7 +19550,8 @@
             "approval",
             "question",
             "recovery",
-            "knowledge"
+            "knowledge",
+            "notice"
           ],
           "title": "Kind",
           "type": "string"
@@ -19606,6 +19620,37 @@
         "kind"
       ],
       "title": "InboxKnowledgeEntry",
+      "type": "object"
+    },
+    "InboxNotice": {
+      "additionalProperties": false,
+      "description": "The occurrence of an application notice an item names (``cayu.notices``).",
+      "properties": {
+        "key": {
+          "title": "Key",
+          "type": "string"
+        },
+        "occurrence": {
+          "minimum": 1.0,
+          "title": "Occurrence",
+          "type": "integer"
+        },
+        "severity": {
+          "enum": [
+            "info",
+            "warning",
+            "error"
+          ],
+          "title": "Severity",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "occurrence",
+        "severity"
+      ],
+      "title": "InboxNotice",
       "type": "object"
     },
     "InboxPage": {
@@ -19686,7 +19731,7 @@
     },
     "InboxSettleRequest": {
       "additionalProperties": false,
-      "description": "A person's decision on one inbox item.\n\n``approve`` and ``deny`` settle an approval. Every decision accepts an optional\ndurable ``reason``.\n``approve`` can carry the changed ``arguments`` the tool runs with, or an\n``approval_revision`` naming an edit the application stored itself.\n``answer`` settles a question. ``dismiss`` settles a recovery item by\nabandoning its session, or an approval or question whose session can't resume\nby closing that session, and requires a ``reason``. ``keep`` and ``drop``\nsettle a knowledge proposal. An approval can carry ``profile_adoption`` to\nsettle after an upgrade changed the application's execution profile.\n``review_reference`` is\nrequired when the application configures a human-review policy; read it from\n``GET /api/sessions/{id}/human-review``.\nTask-linked approvals and questions require ordinary worker/handoff authority,\nor explicit ``task_continuation=\"claim\"`` to acquire a new workerless handoff.\nControlled claims never borrow an active worker's authority.",
+      "description": "A person's decision on one inbox item.\n\n``approve`` and ``deny`` settle an approval. Every decision accepts an optional\ndurable ``reason``.\n``approve`` can carry the changed ``arguments`` the tool runs with, or an\n``approval_revision`` naming an edit the application stored itself.\n``answer`` settles a question. ``dismiss`` settles a recovery item by\nabandoning its session, or an approval or question whose session can't resume\nby closing that session, and requires a ``reason``. ``keep`` and ``drop``\nsettle a knowledge proposal, and ``acknowledge`` a notice. An approval can\ncarry ``profile_adoption`` to settle after an upgrade changed the\napplication's execution profile.\n``review_reference`` is\nrequired when the application configures a human-review policy; read it from\n``GET /api/sessions/{id}/human-review``.\nTask-linked approvals and questions require ordinary worker/handoff authority,\nor explicit ``task_continuation=\"claim\"`` to acquire a new workerless handoff.\nControlled claims never borrow an active worker's authority.",
       "properties": {
         "answer": {
           "anyOf": [
@@ -19729,7 +19774,8 @@
             "answer",
             "dismiss",
             "keep",
-            "drop"
+            "drop",
+            "acknowledge"
           ],
           "title": "Decision",
           "type": "string"
@@ -19861,7 +19907,9 @@
             "recover",
             "dismiss",
             "keep",
-            "drop"
+            "drop",
+            "acknowledge",
+            "resolve"
           ],
           "title": "Decision",
           "type": "string"
@@ -39883,7 +39931,8 @@
                     "approval",
                     "question",
                     "recovery",
-                    "knowledge"
+                    "knowledge",
+                    "notice"
                   ],
                   "type": "string"
                 },

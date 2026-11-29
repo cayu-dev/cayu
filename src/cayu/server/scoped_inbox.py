@@ -135,7 +135,7 @@ def resource_access_rule(app: Any) -> InboxAccess:
     """An ``InboxAccess`` rule that applies the scoped inbox's rule on ``/api``.
 
     A caller may see and settle an approval or question when it may continue the
-    item's session under ``app.resource_access_policy``; knowledge proposals and
+    item's session under ``app.resource_access_policy``; knowledge proposals, notices and
     recovery items are hidden from everyone it limits. Use it as
     ``[tool.cayu.serve] inbox_access = "cayu.server.inbox:resource_access_rule"``
     or pass ``resource_access_rule(app)`` as ``create_server(inbox_access=...)``.

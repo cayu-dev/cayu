@@ -97,7 +97,13 @@ def test_counts_cover_both_sources_and_filters_independent_of_page_size():
         response = client.get("/api/inbox/counts", headers=_as("priya"))
         assert response.status_code == 200, response.text
         assert response.json() == {
-            "counts": {"approval": 1, "question": 1, "recovery": 0, "knowledge": 2},
+            "counts": {
+                "approval": 1,
+                "question": 1,
+                "recovery": 0,
+                "knowledge": 2,
+                "notice": 0,
+            },
             "total_count": 4,
             "complete": True,
             "unavailable_reason": None,
@@ -109,6 +115,7 @@ def test_counts_cover_both_sources_and_filters_independent_of_page_size():
                 "question": 0,
                 "recovery": 0,
                 "knowledge": 0,
+                "notice": 0,
             }
             listed = client.get("/api/inbox", params=filters, headers=_as("priya")).json()
             assert len(listed["items"]) == 1

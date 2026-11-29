@@ -1134,7 +1134,13 @@ def test_a_large_cloud_inbox_is_listed_whole_page_by_page(monkeypatch, capsys) -
     assert (listing["complete"], listing["next_cursor"]) == (True, None)
     assert [call[2]["query"].get("cursor") for call in cloud.calls] == [None, "2", "4", "6"]
     # Counted from the whole listing, without another request.
-    assert listing["counts"] == {"approval": 2, "question": 0, "recovery": 3, "knowledge": 2}
+    assert listing["counts"] == {
+        "approval": 2,
+        "question": 0,
+        "recovery": 3,
+        "knowledge": 2,
+        "notice": 0,
+    }
     assert not any(path.endswith("/counts") for _method, path, _options in cloud.calls)
 
     # Each kind is listed whole the same way.
@@ -1151,7 +1157,7 @@ def test_a_large_cloud_inbox_is_listed_whole_page_by_page(monkeypatch, capsys) -
     out = capsys.readouterr().out
     current, earlier = out.split("Asked before the Agent's current Release (1).")
     assert "inbox_2" in earlier and "inbox_2" not in current
-    assert "Waiting: approval 2, question 0, recovery 3, knowledge 2." in out
+    assert "Waiting: approval 2, question 0, recovery 3, knowledge 2, notice 0." in out
 
 
 def test_a_cloud_inbox_is_paged_with_a_limit_and_cursor_in_a_stable_order(
@@ -1170,7 +1176,13 @@ def test_a_cloud_inbox_is_paged_with_a_limit_and_cursor_in_a_stable_order(
         page = _json(capsys)
         pages.append([item["id"] for item in page["items"]])
         # A page can't count what waits, so the inbox counts it.
-        assert page["counts"] == {"approval": 2, "question": 0, "recovery": 3, "knowledge": 2}
+        assert page["counts"] == {
+            "approval": 2,
+            "question": 0,
+            "recovery": 3,
+            "knowledge": 2,
+            "notice": 0,
+        }
         cursor = page["next_cursor"]
         assert page["complete"] is (cursor is None)
         if cursor is None:
@@ -1255,6 +1267,7 @@ def test_the_local_inbox_pages_every_kind_and_counts_it(tmp_path) -> None:
                 "question": 0,
                 "recovery": RECOVERIES,
                 "knowledge": PROPOSALS,
+                "notice": 0,
             }
         finally:
             await inbox.aclose()

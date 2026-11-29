@@ -201,6 +201,7 @@ def test_each_kind_and_the_combined_view_page_every_item_once_in_a_stable_order(
             "question": 0,
             "recovery": RECOVERIES,
             "knowledge": PROPOSALS,
+            "notice": 0,
         }
         assert counts["total_count"] == APPROVALS + RECOVERIES + PROPOSALS
 

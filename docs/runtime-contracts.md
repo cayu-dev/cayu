@@ -1900,15 +1900,25 @@ deployed application, workflow targets included, stay out of the receiver.
 
 | Call | Request | Response |
 | --- | --- | --- |
-| `GET state` | | `{"scan_cursor": str or null, "reconcile_interval_seconds": number}` |
+| `GET state` | | `{"scan_cursor": str or null, "reconcile_interval_seconds": number, "notices"?: bool}` |
 | `POST observations` | `{"observations": [observation, ...], "session_scope"?: {"session_id", "complete"}, "scan"?: {"cursor", "complete"}}`, at most 200 observations | `{"verify": [reference, ...]}`; other fields are the receiver's |
 | `GET references?after=&session_id=&limit=` | | `{"items": [reference, ...], "next_after": str or null}`, open requests ordered by `attention_id` |
+| `POST notices` | `{"notices": [notice, ...], "complete": bool}`, at most 200 notices; sent only when `GET state` returned `"notices": true` | any JSON object |
 | `POST reconciliations` | `{"scan_complete", "verify_complete", "pages", "observed", "issues": [code, ...]}` | any JSON object |
 
 A `reference` is the JSON form of `HumanAttentionReference`. An `observation` is
 `{"reference", "state", "reason", "summary"?, "requester_ref"?, "agent_name"?}` where
 `state` and `reason` come from `get_human_attention_state` and `summary` is Runtime's fixed
 summary. Observations carry no question text, choices, tool arguments or exception text.
+
+A `notice` is one open application notice (`CayuApp(notice_store=...)`, see
+[notices](inbox.md#notices)): `{"item_id", "key", "occurrence", "severity", "raised_at"}`,
+where `item_id` is the inbox item that shows and acknowledges it. Each repair pass sends
+the open notices by key; with `complete: true` they are all of them, so the receiver
+closes any notice it holds that the call doesn't list. Notices carry no title or text;
+the receiver reads them from the inbox. Raising, resolving or acknowledging a notice
+wakes the repair loop, and a pass that couldn't send every open notice reports the issue
+`notices_truncated`.
 
 A receiver:
 

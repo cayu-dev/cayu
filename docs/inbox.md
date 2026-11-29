@@ -1,8 +1,9 @@
 # The agent's inbox
 
 The inbox is what an agent is waiting on a person for: tool approvals, questions
-the agent asked with `ask_user`, recovery items after an interrupted tool call, and
-knowledge proposals waiting for review. Each item is the agent's own record, so a
+the agent asked with `ask_user`, recovery items after an interrupted tool call,
+notices the application raised for a person to know about, and knowledge proposals
+waiting for review. Each item is the agent's own record, so a
 decision made in one place is settled everywhere: Cayu Cloud, the agent's own app
 and its Developer dashboard (`/cayu/`) all read and settle the same records, and the
 settled record names the person who decided.
@@ -11,9 +12,9 @@ The optional server serves it next to the rest of the control plane:
 
 | Route | Does |
 | --- | --- |
-| `GET /api/inbox` | Lists what is waiting: approvals, questions and recovery items, then knowledge proposals |
+| `GET /api/inbox` | Lists what is waiting: approvals, questions and recovery items, then notices, then knowledge proposals |
 | `GET /api/inbox/{item_id}` | Reads one item's current state, wherever it was settled |
-| `POST /api/inbox/{item_id}/settle` | Approves, denies, answers, dismisses, keeps or drops one item as the caller |
+| `POST /api/inbox/{item_id}/settle` | Approves, denies, answers, dismisses, keeps, drops or acknowledges one item as the caller |
 
 `GET /api/contract` advertises the routes under `capabilities.surfaces.inbox`. A
 browser app uses them through the served `client.js`; see
@@ -22,7 +23,7 @@ is sent with `Cache-Control: private, no-store`.
 
 ## Items
 
-An item has an `id`, a `kind` (`approval`, `question`, `recovery` or `knowledge`),
+An item has an `id`, a `kind` (`approval`, `question`, `recovery`, `notice` or `knowledge`),
 `title` and `detail`, `created_at`, and the `decisions` it accepts:
 
 | Kind | Comes from | Decisions |
@@ -30,6 +31,7 @@ An item has an `id`, a `kind` (`approval`, `question`, `recovery` or `knowledge`
 | `approval` | A tool call a `ToolPolicy` sent for approval. `detail` is the policy's `reason`; `tool_name` names the tool. | `approve`, `deny` |
 | `question` | An `ask_user` call. `question` and `options` hold what the agent asked. | `answer` |
 | `recovery` | A tool call whose outcome is unknown after an interruption. | `dismiss`, when the session will never continue (see [Dismissing a recovery item](#dismissing-a-recovery-item)); otherwise recover it in the Developer dashboard, with the evidence of what happened |
+| `notice` | A notice the application raised (see [Notices](#notices)). `notice` names its `key`, `occurrence` and `severity` (`info`, `warning` or `error`); `title` is the notice's title and `detail` the start of its text. | `acknowledge` |
 | `knowledge` | A knowledge entry waiting for review. `knowledge` names its `entry_id`, `revision` and `kind`; `title` is the entry's title, or the start of its text when it has none, and `detail` is the start of its text (up to 500 characters). | `keep`, `drop` |
 
 Approvals, questions and recovery items also carry `session_id` (the public session
@@ -179,6 +181,45 @@ server = create_server(
 This environment name is an example host convention; Runtime does not read it
 automatically. Hosts using `mount_cayu` or `create_router` pass the same decoded
 bytes to that function instead. Neither this code nor Runtime prints a key.
+
+## Notices
+
+A notice tells a person about something with no session to pause: the application's
+scheduled work keeps failing, a quota is nearly used up. The application raises it and
+resolves it by a `key` of its own, and needs a notice store for that:
+
+```python
+from cayu.storage.notices_sqlite import SQLiteNoticeStore
+
+app = CayuApp(..., notice_store=SQLiteNoticeStore("app.db"))
+
+await app.raise_notice(
+    "nightly-scan", "Nightly scans are failing", text=last_error, severity="error"
+)
+...
+await app.resolve_notice("nightly-scan")  # once a scan succeeds again
+```
+
+Both are idempotent by `key`, so the application can call them on every run. Raising a
+notice that is open, or that a person acknowledged, updates its title, text and severity
+and keeps it one item; raising it after it was resolved opens a new `occurrence`, which
+is a new item with a new `id`. Resolving a resolved or unknown notice changes nothing.
+`PostgresNoticeStore` (`cayu.storage.notices_postgres`) shares notices between workers,
+`InMemoryNoticeStore` (`cayu.notices`) is for tests, and any `NoticeStore` works. Keys
+are at most 512 UTF-8 bytes, titles 512 characters and text 4096; title and text pass
+through the application's secret redactor when listed.
+
+A person acknowledges a notice with `{"decision": "acknowledge", "reason"?: "..."}` (or
+`cayu inbox acknowledge`): it leaves the inbox and its settlement names them. Repeating
+the acknowledgement replays. A notice the application resolved before anyone
+acknowledged it reads as settled with `decision: "resolve"`, and an occurrence followed
+by a newer one reads as `superseded`. The inbox lists open notices by key, after the
+session items and before knowledge proposals, and only when the listing isn't filtered
+by session or agent. `GET /api/inbox/counts` counts them under `notice`. An inbox access
+rule sees each one as `InboxItemScope(kind="notice", notice=...)`;
+`resource_access_rule` hides notices from every caller it limits, as it hides knowledge
+proposals. When the attention receiver takes notices, the handoff hands it the open ones
+(see the [receiver protocol](runtime-contracts.md#human-attention-handoff-receiver-protocol)).
 
 ## Item state
 
@@ -581,11 +622,13 @@ $ cayu inbox dismiss inbox_... --reason "The run ended on Oct 25."
 $ cayu inbox approve --session invoice-7 --reason "Checked."
 $ cayu inbox answer inbox_... "Week of 17 November"
 $ cayu inbox answer --session auditor-visit --option 1
+$ cayu inbox acknowledge inbox_... --reason "Disk cleaned up; watching the next run."
 $ cayu inbox list --as alice
 $ cayu inbox approve inbox_... --remember
 ```
 
 `dismiss` takes recovery items, approvals and questions, as described above.
+`acknowledge` takes notices.
 `answer` answers a question with TEXT, or with `--option N`, the question's choice
 number N as `show` numbers them (from 1). It goes through the same settle and
 human-review flow as `approve`, is recorded with you as its decider, and locally

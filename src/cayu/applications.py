@@ -41,6 +41,7 @@ from cayu._application_fork_workspaces import ForkWorkspaceEntrances
 from cayu._application_human_review import HumanReviewEntrances
 from cayu._application_managed_settings import ManagedSettingsEntrances
 from cayu._application_model_slots import ModelSlotEntrances
+from cayu._application_notices import NoticeEntrances
 from cayu._application_provider_registry import ApplicationProviderRegistry
 from cayu._application_registration import _registration_site, _validate_runtime_hooks
 from cayu._application_registration_entrances import RegistrationEntrances
@@ -347,6 +348,7 @@ from cayu.messages import (
     Message,
     PeerContentPart,
 )
+from cayu.notices import NoticeStore
 from cayu.observability._store_watchers import resolve_event_watcher_store
 from cayu.observability.events import EventSink
 from cayu.observability.hooks import (
@@ -953,6 +955,7 @@ class CayuApp(
     SessionAbandonmentEntrances,
     SessionForkEntrances,
     SessionRolloverEntrances,
+    NoticeEntrances,
     ForkWorkspaceEntrances,
 ):
     """Application runtime for registered specialists, providers, and session state."""
@@ -965,6 +968,7 @@ class CayuApp(
         resource_access_policy: ResourceAccessPolicy | None = None,
         task_store: TaskStore | None = None,
         task_progress_store: TaskProgressStore | None = None,
+        notice_store: NoticeStore | None = None,
         knowledge_store: KnowledgeStore | None = None,
         knowledge_access_scope: KnowledgeAccessScope | None = None,
         knowledge_review_namespace: str | None = None,
@@ -1099,6 +1103,8 @@ class CayuApp(
             task_progress_store, TaskProgressStore
         ):
             raise TypeError("task_progress_store must be a TaskProgressStore.")
+        if notice_store is not None and not isinstance(notice_store, NoticeStore):
+            raise TypeError("notice_store must be a NoticeStore.")
         if event_watcher_store is not None and not isinstance(
             event_watcher_store,
             EventWatcherStore,
@@ -1261,6 +1267,7 @@ class CayuApp(
                 raise TypeError("session_closure_stores must expose a string store_id.")
         self._task_store = task_store
         self._task_progress_store = task_progress_store
+        self._notice_store = notice_store
         # Set when an agent registers a wake tool; task workers then reconcile wakes.
         self._uses_session_wakes = False
         self._external_wait_hosting: ExternalWaitHosting | None = None

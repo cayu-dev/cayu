@@ -19,7 +19,13 @@ async def count_inbox(read_page: Callable[[str | None], Awaitable[InboxPage]]) -
     traversal cannot establish a coherent total. Cancellation and source errors
     propagate without publishing a partial count.
     """
-    counts: dict[InboxItemKind, int] = {"approval": 0, "question": 0, "recovery": 0, "knowledge": 0}
+    counts: dict[InboxItemKind, int] = {
+        "approval": 0,
+        "question": 0,
+        "recovery": 0,
+        "knowledge": 0,
+        "notice": 0,
+    }
     seen: dict[str, bytes] = {}
     positions: set[str] = set()
     cursor = None

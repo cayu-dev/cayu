@@ -761,3 +761,38 @@ def test_model_policy_stops_even_when_in_flight_work_uses_up_the_deadline(monkey
         await holder
 
     asyncio.run(scenario())
+
+
+def test_notice_writes_are_waited_for_and_refused_once_the_app_closed() -> None:
+    from cayu.notices import InMemoryNoticeStore
+
+    class SlowNotices(InMemoryNoticeStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.writing = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def _change(self, key, change):
+            self.writing.set()
+            await self.release.wait()
+            return await super()._change(key, change)
+
+    async def scenario() -> None:
+        notices = SlowNotices()
+        app = CayuApp(enable_logging=False, notice_store=notices)
+        raising = asyncio.create_task(app.raise_notice("scan", "Scans are failing"))
+        await asyncio.wait_for(notices.writing.wait(), 5)
+        outcome = await app.aclose(timeout_s=0.1)
+        assert outcome.status == "incomplete" and outcome.open_operations == 1
+        notices.release.set()
+        assert (await raising).status == "open"
+        assert (await app.aclose(timeout_s=5)).settled
+        for call in (
+            app.raise_notice("scan", "Again"),
+            app.resolve_notice("scan"),
+            app.acknowledge_notice("scan", 1),
+        ):
+            with pytest.raises(ApplicationAdmissionsSealed, match="closed"):
+                await call
+
+    asyncio.run(scenario())

@@ -29,6 +29,7 @@ import type {
   RecoveryRequest,
 } from "../types"
 import { isProfileChangedConflict, withProfileAdoption } from "./inbox-adoption"
+import { noticeLines } from "./inbox-notice"
 import { refreshAfterChange } from "./keys"
 
 const KIND: Record<InboxItem["kind"], { icon: KitIcon; label: string }> = {
@@ -36,6 +37,7 @@ const KIND: Record<InboxItem["kind"], { icon: KitIcon; label: string }> = {
   question: { icon: HelpCircleIcon, label: "Needs your answer" },
   recovery: { icon: RotateLeft01Icon, label: "Needs recovery" },
   knowledge: { icon: BulbIcon, label: "Knowledge to review" },
+  notice: { icon: BulbIcon, label: "For your information" },
 }
 
 // Shown when an Agent keeps a call's arguments out of the inbox.
@@ -241,6 +243,23 @@ export function InboxCard({
           </Button>
         </form>
       </div>
+    )
+  } else if (item.kind === "notice") {
+    const [heading, text] = noticeLines(item)
+    body = (
+      <>
+        <p className="whitespace-pre-wrap break-words font-medium">{heading}</p>
+        {text && <p className="whitespace-pre-wrap break-words">{text}</p>}
+      </>
+    )
+    actions = (
+      <Button
+        size="sm"
+        disabled={busy || !item.decisions.includes("acknowledge")}
+        onClick={() => decide("acknowledge")}
+      >
+        Acknowledge
+      </Button>
     )
   } else if (item.kind === "recovery") {
     body = (

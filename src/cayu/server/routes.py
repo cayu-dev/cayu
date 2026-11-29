@@ -9911,6 +9911,7 @@ def create_router(
         inbox_gate=inbox_gate,
         inbox_cursor=inbox_cursor,
         control_plane_roles=role_policy if isinstance(role_policy, ControlPlaneRoles) else None,
+        notice_store=getattr(cayu_app, "notice_store", None),
     )
 
     @router.get("/health", response_model=HealthResponse)

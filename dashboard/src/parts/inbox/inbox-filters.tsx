@@ -14,6 +14,7 @@ const KINDS: [InboxItem["kind"] | undefined, string][] = [
   ["approval", "Approvals"],
   ["question", "Questions"],
   ["recovery", "Recovery"],
+  ["notice", "Notices"],
   ["knowledge", "Knowledge"],
 ]
 

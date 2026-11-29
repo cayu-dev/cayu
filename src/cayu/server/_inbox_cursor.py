@@ -37,6 +37,7 @@ from cayu.tasks.index import decode_task_index_cursor
 
 SealedPurpose = Literal[
     "knowledge",
+    "notices",
     "actions",
     "pending-actions",
     "tasks",
@@ -63,6 +64,7 @@ _PURPOSES: dict[SealedPurpose, tuple[str, Callable[[str], object]]] = {
     "pending-knowledge": ("cayu.knowledge.pending.v1", decode_knowledge_list_cursor),
     "archived-knowledge": ("cayu.knowledge.archived.v1", decode_knowledge_list_cursor),
     "knowledge": ("cayu.inbox.knowledge.v1", decode_knowledge_list_cursor),
+    "notices": ("cayu.inbox.notices.v1", str),
     "actions": ("cayu.inbox.actions.v1", decode_session_cursor),
     "pending-actions": ("cayu.pending-actions.v1", decode_session_cursor),
     # A session-store position among one person's waiting sessions (``ScopedInboxAccess``),

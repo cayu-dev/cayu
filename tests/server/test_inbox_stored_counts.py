@@ -36,7 +36,7 @@ async def _pause(app, session_id: str, agent: str) -> None:
 
 
 async def _listed_counts(client: httpx.AsyncClient) -> dict[str, int]:
-    counts = {"approval": 0, "question": 0, "recovery": 0, "knowledge": 0}
+    counts = {"approval": 0, "question": 0, "recovery": 0, "knowledge": 0, "notice": 0}
     cursor = None
     for _ in range(20):
         params = {"limit": 1, **({"cursor": cursor} if cursor else {})}
@@ -86,7 +86,7 @@ def test_stored_counts_match_the_list_and_answer_304_when_unchanged(session_stor
 
     listed, first, unchanged, filtered, changed = asyncio.run(run())
 
-    assert listed == {"approval": 1, "question": 1, "recovery": 1, "knowledge": 0}
+    assert listed == {"approval": 1, "question": 1, "recovery": 1, "knowledge": 0, "notice": 0}
     assert first.status_code == 200, first.text
     if session_store_case[0] == "memory":
         # Without stored counts the route reads the list, where the leftover round
@@ -110,6 +110,7 @@ def test_stored_counts_match_the_list_and_answer_304_when_unchanged(session_stor
         "question": 0,
         "recovery": 1,
         "knowledge": 0,
+        "notice": 0,
     }
     assert changed.status_code == 200
     assert changed.json()["counts"]["approval"] == 2

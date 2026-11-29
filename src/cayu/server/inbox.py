@@ -1,11 +1,13 @@
 """The agent's inbox: what is waiting on a person, and how a person settles it.
 
 Approvals, questions and recovery items are the agent's own pending actions;
-knowledge proposals are its pending knowledge entries. The inbox lists them as
-one kind of record and settles approvals, questions and knowledge proposals
-through the Runtime's exact-action APIs, and dismisses a recovery item by
-abandoning its session, so a decision made from Cayu Cloud, the agent's own app
-or the Developer dashboard shows as settled in the other two. The person who
+knowledge proposals are its pending knowledge entries; notices are what the
+application raised for a person to know about (``cayu.notices``), with no session
+behind them. The inbox lists them as one kind of record, settles approvals,
+questions and knowledge proposals through the Runtime's exact-action APIs,
+dismisses a recovery item by abandoning its session, and records a person's
+acknowledgement of a notice, so a decision made from Cayu Cloud, the agent's own
+app or the Developer dashboard shows as settled in the other two. The person who
 decides is always the verified caller.
 
 ``InboxAccess`` is the deployment's rule for who may see and settle an item. It
@@ -33,12 +35,23 @@ from cayu.execution_profiles import (
     EXECUTION_PROFILE_ADOPTION_ID_MAX_CHARS,
     EXECUTION_PROFILE_ADOPTION_TEXT_MAX_CHARS,
 )
+from cayu.notices import NoticeSeverity
 from cayu.server.auth import AuthContext
 
-InboxItemKind = Literal["approval", "question", "recovery", "knowledge"]
-InboxDecision = Literal["approve", "deny", "answer", "dismiss", "keep", "drop"]
+InboxItemKind = Literal["approval", "question", "recovery", "knowledge", "notice"]
+InboxDecision = Literal["approve", "deny", "answer", "dismiss", "keep", "drop", "acknowledge"]
+# ``resolve``: the application resolved a notice before anyone acknowledged it.
 InboxSettledDecision = Literal[
-    "approve", "deny", "expire", "answer", "recover", "dismiss", "keep", "drop"
+    "approve",
+    "deny",
+    "expire",
+    "answer",
+    "recover",
+    "dismiss",
+    "keep",
+    "drop",
+    "acknowledge",
+    "resolve",
 ]
 InboxItemStatus = Literal["pending", "settled", "superseded", "unavailable"]
 # ``profile_changed``: the application changed while the approval was pending and
@@ -73,7 +86,10 @@ INBOX_DECISIONS: dict[str, tuple[InboxDecision, ...]] = {
     "question": ("answer",),
     "recovery": ("dismiss",),
     "knowledge": ("keep", "drop"),
+    "notice": ("acknowledge",),
 }
+#: Decisions that settle an item without continuing a session.
+_SESSIONLESS_DECISIONS = frozenset({"dismiss", "keep", "drop", "acknowledge"})
 
 
 def inbox_decisions(
@@ -100,6 +116,14 @@ class InboxKnowledgeEntry(_InboxModel):
     entry_id: str
     revision: int = Field(ge=1)
     kind: str
+
+
+class InboxNotice(_InboxModel):
+    """The occurrence of an application notice an item names (``cayu.notices``)."""
+
+    key: str
+    occurrence: int = Field(ge=1)
+    severity: NoticeSeverity
 
 
 class InboxItem(_InboxModel):
@@ -148,6 +172,7 @@ class InboxItem(_InboxModel):
     question: str | None = None
     options: list[str] = Field(default_factory=list)
     knowledge: InboxKnowledgeEntry | None = None
+    notice: InboxNotice | None = None
     decisions: list[InboxDecision] = Field(
         description="What this item accepts; empty when it is settled elsewhere."
     )
@@ -278,8 +303,9 @@ class InboxSettleRequest(_InboxModel):
     ``answer`` settles a question. ``dismiss`` settles a recovery item by
     abandoning its session, or an approval or question whose session can't resume
     by closing that session, and requires a ``reason``. ``keep`` and ``drop``
-    settle a knowledge proposal. An approval can carry ``profile_adoption`` to
-    settle after an upgrade changed the application's execution profile.
+    settle a knowledge proposal, and ``acknowledge`` a notice. An approval can
+    carry ``profile_adoption`` to settle after an upgrade changed the
+    application's execution profile.
     ``review_reference`` is
     required when the application configures a human-review policy; read it from
     ``GET /api/sessions/{id}/human-review``.
@@ -319,12 +345,12 @@ class InboxSettleRequest(_InboxModel):
         if self.task_continuation is not None and (
             self.task_worker_id is not None
             or self.task_handoff_id is not None
-            or self.decision in {"dismiss", "keep", "drop"}
+            or self.decision in _SESSIONLESS_DECISIONS
         ):
             raise ValueError("Controlled continuation is only for decisions without worker IDs.")
         if self.task_handoff_id is not None and self.task_worker_id is None:
             raise ValueError("task_handoff_id requires task_worker_id.")
-        if self.task_worker_id is not None and self.decision in {"dismiss", "keep", "drop"}:
+        if self.task_worker_id is not None and self.decision in _SESSIONLESS_DECISIONS:
             raise ValueError("Task continuation authority applies to approvals and questions.")
         if (self.arguments is not None or self.approval_revision is not None) and (
             self.decision != "approve"
@@ -336,7 +362,7 @@ class InboxSettleRequest(_InboxModel):
             raise ValueError("answer is required for decision=answer and allowed only there.")
         if self.decision == "dismiss" and self.reason is None:
             raise ValueError("reason is required for decision=dismiss.")
-        if self.review_reference is not None and self.decision in {"dismiss", "keep", "drop"}:
+        if self.review_reference is not None and self.decision in _SESSIONLESS_DECISIONS:
             raise ValueError("review_reference applies to approvals and questions.")
         if self.review_reference is not None and self.arguments is not None:
             # The review binds the proposal it showed; changed arguments would run
@@ -371,7 +397,8 @@ class InboxItemScope(_InboxModel):
 
     ``origin_tenant`` is the tenant the item's session was started under, when it
     recorded one, so a rule can keep each tenant to its own sessions. A
-    knowledge proposal belongs to no session and carries ``knowledge`` instead.
+    knowledge proposal belongs to no session and carries ``knowledge`` instead, and
+    a notice carries ``notice``.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
@@ -382,6 +409,7 @@ class InboxItemScope(_InboxModel):
     attention_id: str | None = None
     origin_tenant: str | None = None
     knowledge: InboxKnowledgeEntry | None = None
+    notice: InboxNotice | None = None
 
 
 #: Decides whether an authenticated caller may see and settle one item. Return
@@ -394,7 +422,7 @@ def resource_access_rule(app: Any) -> InboxAccess:
 
     A caller may see and settle an approval or question when it may continue the
     item's session under ``app.resource_access_policy``, as
-    ``(await app.access(subject)).inbox`` lists them; knowledge proposals and
+    ``(await app.access(subject)).inbox`` lists them; knowledge proposals, notices and
     recovery items are hidden from every caller it limits. Called as
     ``resource_access_rule(app)``, it is a ``[tool.cayu.serve] inbox_access``
     target: ``"cayu.server.inbox:resource_access_rule"``.
@@ -419,6 +447,7 @@ __all__ = [
     "InboxItemScope",
     "InboxItemState",
     "InboxKnowledgeEntry",
+    "InboxNotice",
     "InboxPage",
     "InboxProfileAdoption",
     "InboxSettleRequest",

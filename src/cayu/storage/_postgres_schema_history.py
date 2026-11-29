@@ -45,6 +45,7 @@ from cayu.storage._knowledge_lookup_schema import (
 )
 from cayu.storage._knowledge_order_schema import POSTGRES_KNOWLEDGE_ORDER_DDL
 from cayu.storage._model_policy_schema import POSTGRES_MODEL_POLICY_DDL
+from cayu.storage._notice_schema import NOTICE_REVISION, POSTGRES_NOTICE_DDL
 from cayu.storage._participant_bindings_schema import POSTGRES_PARTICIPANT_BINDINGS_DDL
 from cayu.storage._product_operation_schema import POSTGRES_PRODUCT_OPERATION_DDL
 from cayu.storage._retention_schema import POSTGRES_RETENTION_AUDIT_DDL
@@ -1077,6 +1078,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     TASK_SERIES_REVISION: POSTGRES_TASK_SERIES_DDL,
     # Preauthorizations of one exact tool call, issued before a task's sessions run.
     TOOL_CALL_PREAUTHORIZATION_REVISION: POSTGRES_TOOL_CALL_PREAUTHORIZATION_DDL,
+    # Notices an application raises and resolves by key.
+    NOTICE_REVISION: POSTGRES_NOTICE_DDL,
     128: (
         """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE "C" PRIMARY KEY,

@@ -19,6 +19,11 @@ runner causes), nor any session created under either as a child or fork: the run
 copies both marks to such a session when it creates it. Trials run in the deployed
 application but have nobody to answer them.
 
+When the application keeps notices (``CayuApp(notice_store=...)``, ``cayu.notices``) and the
+receiver's state says it takes them (``"notices": true``), each repair pass also hands it
+the open notices: their inbox item id, key, occurrence, severity and when they opened. A
+notice raised, resolved or acknowledged wakes the repair loop.
+
 Only identities and Runtime-owned facts leave the process: the exact attention reference,
 Runtime's fixed summary, the observed state and reason, the agent name, and an
 application-owned requester reference read from a session label. Never question text,
@@ -190,6 +195,17 @@ class HumanAttentionReceiver:
             params["session_id"] = session_id
         return _mapping(await self._call("GET", "references", params=params))
 
+    async def notices(self, notices: list[dict[str, Any]], *, complete: bool) -> dict[str, Any]:
+        if len(notices) > MAX_OBSERVATIONS:
+            raise ValueError(f"Submit at most {MAX_OBSERVATIONS} notices at once.")
+        body = {
+            "complete": complete,
+            "notices": notices,
+            "protocol": PROTOCOL,
+            "runtime_version": __version__,
+        }
+        return _mapping(await self._call("POST", "notices", json=body))
+
     async def reconciliation(self, report: Mapping[str, Any]) -> dict[str, Any]:
         body = {"protocol": PROTOCOL, "runtime_version": __version__, **report}
         return _mapping(await self._call("POST", "reconciliations", json=body))
@@ -302,6 +318,11 @@ class HumanAttentionHandoff:
 
     def may_be_open(self, session_id: str) -> bool:
         return session_id in self._open_sessions
+
+    def notices_changed(self) -> None:
+        """A notice was raised, resolved or acknowledged: run a repair pass soon."""
+
+        self._wake.set()
 
     # Handoff -----------------------------------------------------------------------------
 
@@ -521,6 +542,9 @@ class HumanAttentionHandoff:
             if after is None:
                 verify_complete = verify_clean
                 break
+        notices = state.get("notices") is True and app.notice_store is not None
+        if notices and not await self._hand_off_notices(receiver, app):
+            issues.add("notices_truncated")
         return await self._guarded(
             receiver.reconciliation(
                 {
@@ -532,6 +556,29 @@ class HumanAttentionHandoff:
                 }
             )
         )
+
+    async def _hand_off_notices(self, receiver: HumanAttentionReceiver, app: CayuApp) -> bool:
+        """Hand the receiver every open notice, up to one batch; whether that was all."""
+
+        from cayu.sessions._inbox_item_ids import inbox_notice_item_id
+
+        assert app.notice_store is not None
+        listed = await app.notice_store.list_notices(limit=MAX_OBSERVATIONS)
+        complete = len(listed) < MAX_OBSERVATIONS or not await app.notice_store.list_notices(
+            after=listed[-1].key, limit=1
+        )
+        notices = [
+            {
+                "item_id": inbox_notice_item_id(notice.key, notice.occurrence),
+                "key": notice.key,
+                "occurrence": notice.occurrence,
+                "raised_at": notice.raised_at.isoformat(),
+                "severity": notice.severity,
+            }
+            for notice in listed
+        ]
+        await self._guarded(receiver.notices(notices, complete=complete))
+        return complete
 
     async def run(self, *, interval_seconds: float | None = None) -> None:
         """Repair forever: once at start-up (enrollment backfill), then on a cadence.

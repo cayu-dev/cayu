@@ -36,6 +36,7 @@ from cayu.storage._knowledge_lookup_schema import (
 )
 from cayu.storage._knowledge_order_schema import SQLITE_KNOWLEDGE_ORDER_DDL
 from cayu.storage._model_policy_schema import SQLITE_MODEL_POLICY_DDL
+from cayu.storage._notice_schema import NOTICE_REVISION, SQLITE_NOTICE_DDL
 from cayu.storage._participant_bindings_schema import SQLITE_PARTICIPANT_BINDINGS_DDL
 from cayu.storage._pending_action_counts_sql import SQLITE_PENDING_ACTION_COUNTS_INDEX_DDL
 from cayu.storage._product_operation_schema import SQLITE_PRODUCT_OPERATION_DDL
@@ -857,6 +858,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     TASK_SERIES_REVISION: SQLITE_TASK_SERIES_DDL,
     # Preauthorizations of one exact tool call, issued before a task's sessions run.
     TOOL_CALL_PREAUTHORIZATION_REVISION: SQLITE_TOOL_CALL_PREAUTHORIZATION_DDL,
+    # Notices an application raises and resolves by key.
+    NOTICE_REVISION: SQLITE_NOTICE_DDL,
     128: """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE BINARY PRIMARY KEY,
         state_json TEXT NOT NULL

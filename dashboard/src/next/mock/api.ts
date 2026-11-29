@@ -655,7 +655,7 @@ export function createMockApi(initial = SEEDS[0]?.id ?? "month-end"): MockApi {
     resumeTask: async (id) => wait(resumeTask(tasksContext, id)),
     async inboxCounts(query = {}) {
       const items = filterInboxItems(data.inbox, query)
-      const counts = { approval: 0, question: 0, recovery: 0, knowledge: 0 }
+      const counts = { approval: 0, question: 0, recovery: 0, knowledge: 0, notice: 0 }
       for (const item of items) counts[item.kind]++
       return wait({ counts, total_count: items.length, complete: true, unavailable_reason: null })
     },

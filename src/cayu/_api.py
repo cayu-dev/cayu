@@ -16,6 +16,7 @@ OPTIONAL_EXTRA_MODULES = frozenset(
         "cayu.storage.work_context_postgres",
         "cayu.storage.tasks_postgres",
         "cayu.storage.task_progress_postgres",
+        "cayu.storage.notices_postgres",
         "cayu.storage.task_steps_postgres",
         "cayu.storage.budget_postgres",
         "cayu.storage.collaboration_postgres",
