@@ -1049,6 +1049,129 @@ initialize directly. A populated pre-65 knowledge schema fails before DDL or dat
 and must be explicitly replaced. There is no size backfill, legacy read fallback,
 compatibility wrapper, or dual-write path.
 
+## Knowledge flags
+
+A kept entry can go out of date while nothing in the store changes: the product it names
+is discontinued, its dates have passed, or people keep overriding the answers it led to.
+`cayu.knowledge.flags` records that one exact revision may no longer hold, and why, until
+a person answers it. A flag is an [inbox notice](inbox.md#notices) whose key names the
+entry, the revision and a reason code (`knowledge-flag:<entry>@<revision>:<reason>`), so
+it needs no storage of its own and shows wherever notices do:
+
+```python
+from cayu.knowledge.flags import current_knowledge_flags, raise_knowledge_flag
+from cayu.storage import KnowledgeRevisionRef
+
+ref = KnowledgeRevisionRef(entry_id="returns-policy", revision=3)
+await raise_knowledge_flag(
+    app,  # or the NoticeStore itself; through the app the attention handoff hears of it
+    ref,
+    "sku_discontinued",
+    "Returns policy names a discontinued product",
+    text="SKU 4411 is no longer in the product catalog.",
+)
+flags = await current_knowledge_flags(app.notice_store, [ref])  # open flags by revision
+```
+
+A person answers a flag in one of two ways, and each is an existing operation:
+
+- keeping the entry as it is acknowledges the flag's notice (`cayu inbox acknowledge`).
+  Raising the same flag again then keeps it acknowledged, so a confirmed revision isn't
+  flagged again for the same reason;
+- editing the entry publishes a new revision, and retiring it archives the revision. The
+  flag is then about a revision that is no longer current, and whoever raised it resolves
+  it with `resolve_knowledge_flag`.
+
+Raising is idempotent, so a check can raise its flags on every run. Reason codes are
+lowercase letters, digits, `_`, `.` and `-`, and each check should use its own, since the
+reason is what tells two checks' flags apart. A flag never changes the entry or its
+recall. Its title and text are shown to everyone who sees the inbox, so they should say
+what changed without copying private content. `list_knowledge_flags` reads the flags on
+whole entries, including acknowledged ones on request.
+
+The model sees open flags when the knowledge tools are given the notice store:
+`SearchKnowledgeTool(flags=app.notice_store)` marks each hit on a flagged revision
+"May be out of date" with the flag's title and text, lists them under the hit's `flags`,
+and ends the result with a note to check flagged knowledge before relying on it;
+`ReadKnowledgeTool(flags=...)` does the same for the revision it reads. An acknowledged
+flag, or one on an older revision, marks nothing. Without `flags` the tools are unchanged.
+
+### Keeping flags in step with checks
+
+`KnowledgeFlagMaintenance` (`cayu.knowledge.flag_maintenance`) runs checks, called
+producers, and keeps their flags current. A producer returns findings, each naming one
+exact revision, a reason code it owns, and the flag's title and text. The pass confirms
+every finding through `KnowledgeMaintenanceRouter`, so a finding about a revision that is
+no longer current, left the namespace or labels, or stopped being active is rejected and
+never flagged. It raises a flag for each confirmed finding and resolves the producer's
+earlier flags that it no longer finds, which covers entries that were edited, retired or
+fixed since:
+
+```python
+from datetime import timedelta
+
+from cayu.knowledge.flag_maintenance import (
+    KnowledgeFlagFinding,
+    KnowledgeFlagMaintenance,
+    KnowledgeFlagProducer,
+    KnowledgeFlagScan,
+    unused_knowledge,
+)
+
+
+async def discontinued_products() -> KnowledgeFlagScan:
+    findings = [
+        KnowledgeFlagFinding(
+            ref=KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision),
+            reason="sku_discontinued",
+            title="Knowledge names a discontinued product",
+            text=f"{entry.id} names SKU {sku}, which the product catalog no longer lists.",
+        )
+        for entry, sku in await entries_naming_retired_skus()
+    ]
+    return KnowledgeFlagScan(findings=tuple(findings))
+
+
+maintenance = KnowledgeFlagMaintenance(
+    knowledge_store,
+    app.notice_store,
+    writer=app,
+    namespace="support",
+    access_scope=scope,
+    producers=[
+        KnowledgeFlagProducer(
+            id="catalog-check",
+            version="1",
+            reasons=frozenset({"sku_discontinued"}),
+            scan=discontinued_products,
+        ),
+        unused_knowledge(
+            knowledge_store,
+            app.session_store,
+            namespace="support",
+            access_scope=scope,
+            unused_for=timedelta(days=90),
+        ),
+    ],
+)
+result = await maintenance.run()  # raised, resolved, rejected, unchecked, incomplete
+```
+
+The pass holds no state, so run it from a scheduled task or worker as often as the
+checks need. A producer that couldn't check everything it owns returns
+`KnowledgeFlagScan(..., complete=False)`, and its earlier flags stay as they are; so do
+the flags of findings a routing budget left unchecked. The pass resolves a flag only for a
+reason one of its producers owns, so reason codes must be unique to one producer of one
+pass. A finding is confirmed as `exact_reference` by default; `kind="expiry"` also
+checks the entry's `expires_at`, and `kind="low_usage"` its creation, revision and
+last-use times, against `threshold_at`.
+
+`unused_knowledge` is the producer Cayu ships. It flags active entries that no search has
+returned for `unused_for`, reading the `knowledge.lookup` events the session store keeps,
+and skips entries created or revised within the window. Lookups older than the session
+store's retention aren't counted, so keep `unused_for` within it. Past `max_entries`
+active entries its check is incomplete.
+
 ## Bounded maintenance planning and independent evaluation
 
 `KnowledgeMaintenancePlanningWorkflow` is the read-only semantic boundary after

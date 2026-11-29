@@ -221,6 +221,10 @@ rule sees each one as `InboxItemScope(kind="notice", notice=...)`;
 proposals. When the attention receiver takes notices, the handoff hands it the open ones
 (see the [receiver protocol](runtime-contracts.md#human-attention-handoff-receiver-protocol)).
 
+A [knowledge flag](memory-foundation.md#knowledge-flags) is a notice too: its key starts
+`knowledge-flag:` and names the knowledge revision that may be out of date. Acknowledging
+it records that the entry is still correct.
+
 ## Item state
 
 `GET /api/inbox/{item_id}` answers with the item's `status`:
