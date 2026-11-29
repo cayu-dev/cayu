@@ -471,6 +471,8 @@ async def apply_storage_retention(
     eval_store: Any = None,
     artifact_stores: Iterable[Any] = (),
     snapshot_stores: Iterable[Any] = (),
+    knowledge_store: Any = None,
+    knowledge_access_scope: Any = None,
     app: CayuApp | None = None,
     progress: RetentionProgressCallback | None = None,
 ) -> StorageRetentionReport:
@@ -479,7 +481,9 @@ async def apply_storage_retention(
     The session store is also the audit sink for targets without a database
     of their own (artifacts, workspaces). A target the policy names but that no
     configured store can serve is reported in ``skipped``; a target that fails
-    is reported in ``errors`` and the remaining targets still run.
+    is reported in ``errors`` and the remaining targets still run. With
+    ``policy.knowledge``, expired entries ``knowledge_access_scope`` reaches are
+    removed from ``knowledge_store``; its change log records each removal.
     """
 
     if type(policy) is not StorageRetentionPolicy:
@@ -609,6 +613,23 @@ async def apply_storage_retention(
                         ),
                     )
 
+    expired_knowledge_entries: int | None = None
+    if policy.knowledge:
+        if knowledge_store is None:
+            skipped["knowledge"] = "no knowledge store is configured"
+        else:
+            try:
+                expired_knowledge_entries = await knowledge_store.prune_expired(
+                    access_scope=knowledge_access_scope,
+                    dry_run=policy.dry_run,
+                    admit_expired=True,
+                )
+            except NotImplementedError:
+                skipped["knowledge"] = "the knowledge store cannot prune expired entries"
+            except Exception as error:
+                logger.warning("Storage retention for knowledge failed: %s", error)
+                errors["knowledge"] = _bounded_error(error)
+
     return StorageRetentionReport(
         dry_run=policy.dry_run,
         started_at=started_at,
@@ -616,6 +637,7 @@ async def apply_storage_retention(
         reports=tuple(reports),
         skipped=skipped,
         errors=errors,
+        expired_knowledge_entries=expired_knowledge_entries,
     )
 
 

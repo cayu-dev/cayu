@@ -3885,6 +3885,18 @@ class RetireKnowledgeRequest(_KnowledgeReviewReason):
     expected_revision: StrictInt | None = Field(default=None, ge=1, le=MAX_KNOWLEDGE_REVISION)
 
 
+class PruneExpiredKnowledgeRequest(ApiBaseModel):
+    """Remove knowledge entries past their ``expires_at``, or with ``dry_run`` count them."""
+
+    dry_run: StrictBool
+
+
+class PruneExpiredKnowledgeResponse(ApiBaseModel):
+    dry_run: bool
+    #: Entries removed, or with ``dry_run`` the entries a prune now would remove.
+    expired_entries: StrictInt = Field(ge=0)
+
+
 #: The most text one added knowledge entry may hold, in UTF-8 bytes.
 ADD_KNOWLEDGE_TEXT_MAX_BYTES = 512 * 1024
 

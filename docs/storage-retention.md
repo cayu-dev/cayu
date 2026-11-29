@@ -1,9 +1,9 @@
 # Storage retention
 
 Cayu keeps durable state until something removes it. Retention is the explicit
-way to remove old sessions, eval runs, artifacts and leftover workspaces while
-keeping everything that other runtime state still references. It is off by
-default. Nothing is compacted, deleted or disposed unless an operator runs
+way to remove old sessions, eval runs, artifacts, leftover workspaces and expired
+knowledge entries while keeping everything that other runtime state still
+references. It is off by default. Nothing is compacted, deleted or disposed unless an operator runs
 `cayu storage prune --apply`, application code applies a policy, or the
 application starts the optional retention worker.
 
@@ -16,6 +16,7 @@ Retention is built from parts that work on their own:
 | `apply_artifact_retention_policy` | `cayu.artifacts` | Artifacts in one artifact store |
 | `apply_workspace_retention` | `cayu.runtime` | Leftover runner and coding workspaces of terminal sessions |
 | `StorageRetentionPolicy`, `CayuApp.apply_storage_retention` | `cayu.storage`, `CayuApp` | All of the above with references collected from every configured store |
+| `KnowledgeStore.prune_expired` | every Cayu knowledge store | Knowledge entries past their `expires_at` |
 | `run_storage_retention_worker` | `cayu.runtime` | The same policy on an interval |
 
 `InMemorySessionStore` and `InMemoryEvalStore` report
@@ -275,6 +276,27 @@ Running, interrupted and other non-terminal sessions are never selected.
 Resources without a durable owner record (for example a container whose
 session row was removed by hand) are not touched.
 
+## Knowledge
+
+Knowledge entries with an `expires_at` stop showing up in search and reads once it
+passes, but their rows stay until something prunes them.
+`KnowledgeStore.prune_expired(access_scope=..., dry_run=...)` removes them (or counts
+them in a dry run) and records each removal in the knowledge change log. It selects
+through the scope (or the store's bound scope) as reads do, so a scope that leaves
+`include_expired` off prunes nothing. Host maintenance passes `admit_expired=True`,
+which admits that scope's expired entries and nothing else: only entries in the scope's
+namespaces and labels go. It is refused inside an agent run. There is no age or budget:
+expiry is the entry's own.
+
+`StorageRetentionPolicy(knowledge=True)` (or `for_targets(..., knowledge=True)`) adds it
+to an application-level policy, on its own or beside other targets, and
+`CayuApp.apply_storage_retention` prunes the application's knowledge store through the
+application's knowledge scope, with `admit_expired`. The
+report's `expired_knowledge_entries` is the count; it is `None` when the policy leaves
+knowledge out, and an application without a knowledge store is listed in `skipped`.
+`cayu knowledge prune` does the same against a running server or a Cayu Cloud Agent (see
+the [control plane](control-plane.md)).
+
 ## Application-level policy
 
 `StorageRetentionPolicy` combines the per-target policies. Only the targets
@@ -336,6 +358,7 @@ POLICY = StorageRetentionPolicy.for_targets(
     [StorageRetentionTarget.SESSIONS, StorageRetentionTarget.ARTIFACTS],
     older_than=timedelta(days=30),
     dry_run=False,
+    knowledge=True,
 )
 
 

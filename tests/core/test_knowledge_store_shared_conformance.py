@@ -500,6 +500,12 @@ def test_knowledge_store_shared_expiration_change_order_is_portable(
                     )
                 )
 
+            # A dry run counts what a prune would remove and changes nothing.
+            assert await store.prune_expired(now=cutoff, dry_run=True) == 2
+            assert all(
+                change.kind is not KnowledgeChangeKind.EXPIRED
+                for change in (await store.read_changes()).changes
+            )
             assert await store.prune_expired(now=cutoff) == 2
             changes = await store.read_changes()
             assert [

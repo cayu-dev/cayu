@@ -142,6 +142,11 @@ def _mutation_result(args: argparse.Namespace, body: dict[str, Any], result: Any
             or not _task_action_settled(args.task_command, result)
         ):
             raise invalid
+    elif args.knowledge_command == "prune":
+        expired = result.get("expired_entries")
+        if result.get("dry_run") is not args.dry_run or type(expired) is not int or expired < 0:
+            raise invalid
+        return {"dry_run": args.dry_run, "expired_entries": expired}
     elif args.knowledge_command == "add":
         if (
             not _receipt_identity(result.get("entry_id"))
@@ -386,6 +391,8 @@ def run_action(args: argparse.Namespace) -> int:
                         }
                 elif args.knowledge_command == "add":
                     path, body = "/knowledge", knowledge_addition_body(args)
+                elif args.knowledge_command == "prune":
+                    path, body = "/knowledge/prune", {"dry_run": args.dry_run}
                 else:
                     action = {"keep": "approve", "drop": "reject", "archive": "retire"}[
                         args.knowledge_command

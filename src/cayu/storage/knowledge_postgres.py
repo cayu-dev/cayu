@@ -900,8 +900,10 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
         *,
         access_scope: KnowledgeAccessScope | None = None,
         now: datetime | None = None,
+        dry_run: bool = False,
+        admit_expired: bool = False,
     ) -> int:
-        scope = self._operation_access_scope(access_scope)
+        scope = self._expiry_access_scope(access_scope, admit_expired=admit_expired)
         cutoff = _knowledge_change_now(now)
         access_sql, access_params = _postgres_knowledge_access_scope_filter_sql(
             scope,
@@ -931,10 +933,11 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                         (cutoff, *access_params),
                     )
                     candidate_ids = sorted(str(row[0]) for row in await cur.fetchall())
-                    await _lock_knowledge_write_identities(
-                        cur,
-                        entry_ids=tuple(candidate_ids),
-                    )
+                    if not dry_run:
+                        await _lock_knowledge_write_identities(
+                            cur,
+                            entry_ids=tuple(candidate_ids),
+                        )
                     entries = await self._load_entries(cur, candidate_ids)
                     eligible = [
                         entry
@@ -948,6 +951,9 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                             now=cutoff,
                         )
                     ]
+                    if dry_run:
+                        await conn.rollback()
+                        return len(eligible)
                     governed_entry_ids: set[str] = set()
                     if eligible and self._min_required_revision >= 75:
                         await cur.execute(

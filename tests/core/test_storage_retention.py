@@ -338,6 +338,141 @@ def test_targets_without_stores_are_skipped_not_guessed(tmp_path) -> None:
     asyncio.run(run())
 
 
+def test_application_policy_prunes_expired_knowledge(tmp_path) -> None:
+    from cayu.knowledge.records import KnowledgeEntry, KnowledgeStatus
+    from cayu.knowledge.scopes import KnowledgeAccessScope
+    from cayu.storage.memory import InMemoryKnowledgeStore
+
+    async def run() -> None:
+        scope = KnowledgeAccessScope(
+            allowed_namespaces=["agent"], allowed_statuses=[KnowledgeStatus.ACTIVE]
+        )
+        store = InMemoryKnowledgeStore()
+        await store.create_entry(
+            KnowledgeEntry(
+                id="expired",
+                text="Expired.",
+                namespace="agent",
+                expires_at=datetime.now(UTC) - timedelta(days=1),
+            ),
+            access_scope=KnowledgeAccessScope.privileged(),
+        )
+        sessions = SQLiteSessionStore(tmp_path / "sessions.db")
+        app = CayuApp(
+            session_store=sessions,
+            knowledge_store=store,
+            knowledge_access_scope=scope,
+            enable_logging=False,
+        )
+        try:
+            preview = await app.apply_storage_retention(StorageRetentionPolicy(knowledge=True))
+            assert preview.dry_run and preview.expired_knowledge_entries == 1
+            policy = StorageRetentionPolicy(knowledge=True, dry_run=False)
+            assert (await app.apply_storage_retention(policy)).expired_knowledge_entries == 1
+            assert (await app.apply_storage_retention(policy)).expired_knowledge_entries == 0
+            without = CayuApp(session_store=sessions, enable_logging=False)
+            skipped = await without.apply_storage_retention(policy)
+            assert skipped.skipped == {"knowledge": "no knowledge store is configured"}
+            assert skipped.expired_knowledge_entries is None
+        finally:
+            await sessions.close()
+
+    asyncio.run(run())
+
+
+def test_expired_knowledge_is_pruned_from_a_store_bound_to_a_read_scope(tmp_path) -> None:
+    # The generated project's setup: open_application_stores binds the knowledge store to
+    # an agent scope that leaves expired entries out of reads.
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from cayu.knowledge.records import KnowledgeEntry, KnowledgeStatus
+    from cayu.knowledge.scopes import KnowledgeAccessScope
+    from cayu.server import ServerConfig, create_server
+    from cayu.storage import SQLiteKnowledgeStore
+    from cayu.storage.application import open_application_stores
+
+    scope = KnowledgeAccessScope(
+        allowed_namespaces=["agent"],
+        allowed_statuses=[KnowledgeStatus.ACTIVE, KnowledgeStatus.PENDING],
+    )
+    assert not scope.include_expired
+    everything = KnowledgeAccessScope.privileged()
+
+    async def seed(*entries: tuple[str, str]) -> None:
+        store = SQLiteKnowledgeStore(tmp_path / "cayu.db")
+        past = datetime.now(UTC) - timedelta(days=1)
+        try:
+            for name, namespace in entries:
+                await store.create_entry(
+                    KnowledgeEntry(id=name, text="Made-up.", namespace=namespace, expires_at=past),
+                    access_scope=everything,
+                )
+        finally:
+            await store.close()
+
+    asyncio.run(seed(("first", "agent"), ("other", "other")))
+    stores = open_application_stores(
+        None, sqlite_path=tmp_path / "cayu.db", tasks=False, knowledge_scope=scope
+    )
+    knowledge = stores.knowledge_store
+    assert knowledge.bound_access_scope() == scope
+    app = CayuApp(
+        session_store=stores.session_store, knowledge_store=knowledge, enable_logging=False
+    )
+    try:
+        policy = StorageRetentionPolicy(knowledge=True, dry_run=False)
+        assert asyncio.run(app.apply_storage_retention(policy)).expired_knowledge_entries == 1
+        # Reads through the bound scope still leave expired entries out.
+        asyncio.run(seed(("second", "agent")))
+        assert asyncio.run(knowledge.get_entry("second")) is None
+        # An ordinary caller of the store, as an agent's tools are, prunes nothing.
+        assert asyncio.run(knowledge.prune_expired()) == 0
+        assert asyncio.run(knowledge.prune_expired(access_scope=scope)) == 0
+        with TestClient(create_server(app, config=ServerConfig.local_development())) as client:
+            prune = client.post("/api/knowledge/prune", json={"dry_run": True})
+            assert prune.json() == {"dry_run": True, "expired_entries": 1}
+            prune = client.post("/api/knowledge/prune", json={"dry_run": False})
+            assert prune.json() == {"dry_run": False, "expired_entries": 1}
+            assert client.post("/api/knowledge/prune", json={"dry_run": True}).json() == {
+                "dry_run": True,
+                "expired_entries": 0,
+            }
+    finally:
+        asyncio.run(stores.close())
+
+    async def remaining() -> set[str]:
+        store = SQLiteKnowledgeStore(tmp_path / "cayu.db")
+        try:
+            names = ("first", "second", "other")
+            return {n for n in names if await store.get_entry(n, access_scope=everything)}
+        finally:
+            await store.close()
+
+    assert asyncio.run(remaining()) == {"other"}
+
+
+def test_admitting_expired_knowledge_is_refused_inside_an_agent_run() -> None:
+    from cayu.knowledge.records import KnowledgeStatus
+    from cayu.knowledge.scopes import KnowledgeAccessDenied, KnowledgeAccessScope
+    from cayu.resource_access import _active
+    from cayu.storage.memory import InMemoryKnowledgeStore
+
+    scope = KnowledgeAccessScope(
+        allowed_namespaces=["agent"], allowed_statuses=[KnowledgeStatus.ACTIVE]
+    )
+    store = InMemoryKnowledgeStore(access_scope=scope)
+    widened = store._expiry_access_scope(None, admit_expired=True)
+    assert widened == scope.model_copy(update={"include_expired": True})
+    assert store._expiry_access_scope(None, admit_expired=False) == scope
+    token = _active.set(object())  # ty: ignore[invalid-argument-type]
+    try:
+        with pytest.raises(KnowledgeAccessDenied, match="admit_expired"):
+            store._expiry_access_scope(None, admit_expired=True)
+    finally:
+        _active.reset(token)
+
+
 def test_worker_applies_on_an_interval_until_stopped(tmp_path) -> None:
     async def run() -> None:
         sessions = SQLiteSessionStore(tmp_path / "sessions.db")

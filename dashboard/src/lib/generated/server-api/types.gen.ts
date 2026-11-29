@@ -19063,6 +19063,32 @@ export type ProviderStatePart = {
 };
 
 /**
+ * PruneExpiredKnowledgeRequest
+ *
+ * Remove knowledge entries past their ``expires_at``, or with ``dry_run`` count them.
+ */
+export type PruneExpiredKnowledgeRequest = {
+    /**
+     * Dry Run
+     */
+    dry_run: boolean;
+};
+
+/**
+ * PruneExpiredKnowledgeResponse
+ */
+export type PruneExpiredKnowledgeResponse = {
+    /**
+     * Dry Run
+     */
+    dry_run: boolean;
+    /**
+     * Expired Entries
+     */
+    expired_entries: number;
+};
+
+/**
  * PublicJudgeReferenceDraftV1
  *
  * Revision-free public reference truth accepted from an editor.
@@ -31730,6 +31756,31 @@ export type GetPendingKnowledgeApiKnowledgePendingEntryIdGetResponses = {
 };
 
 export type GetPendingKnowledgeApiKnowledgePendingEntryIdGetResponse = GetPendingKnowledgeApiKnowledgePendingEntryIdGetResponses[keyof GetPendingKnowledgeApiKnowledgePendingEntryIdGetResponses];
+
+export type PruneExpiredKnowledgeApiKnowledgePrunePostData = {
+    body: PruneExpiredKnowledgeRequest;
+    path?: never;
+    query?: never;
+    url: '/api/knowledge/prune';
+};
+
+export type PruneExpiredKnowledgeApiKnowledgePrunePostErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type PruneExpiredKnowledgeApiKnowledgePrunePostError = PruneExpiredKnowledgeApiKnowledgePrunePostErrors[keyof PruneExpiredKnowledgeApiKnowledgePrunePostErrors];
+
+export type PruneExpiredKnowledgeApiKnowledgePrunePostResponses = {
+    /**
+     * Successful Response
+     */
+    200: PruneExpiredKnowledgeResponse;
+};
+
+export type PruneExpiredKnowledgeApiKnowledgePrunePostResponse = PruneExpiredKnowledgeApiKnowledgePrunePostResponses[keyof PruneExpiredKnowledgeApiKnowledgePrunePostResponses];
 
 export type ApproveKnowledgeApiKnowledgeEntryIdApprovePostData = {
     /**

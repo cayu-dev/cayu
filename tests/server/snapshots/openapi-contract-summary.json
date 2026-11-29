@@ -24027,6 +24027,41 @@
       "title": "ProviderStatePart",
       "type": "object"
     },
+    "PruneExpiredKnowledgeRequest": {
+      "additionalProperties": false,
+      "description": "Remove knowledge entries past their ``expires_at``, or with ``dry_run`` count them.",
+      "properties": {
+        "dry_run": {
+          "title": "Dry Run",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "dry_run"
+      ],
+      "title": "PruneExpiredKnowledgeRequest",
+      "type": "object"
+    },
+    "PruneExpiredKnowledgeResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "dry_run": {
+          "title": "Dry Run",
+          "type": "boolean"
+        },
+        "expired_entries": {
+          "minimum": 0.0,
+          "title": "Expired Entries",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "dry_run",
+        "expired_entries"
+      ],
+      "title": "PruneExpiredKnowledgeResponse",
+      "type": "object"
+    },
     "PublishForkWorkspaceBody": {
       "additionalProperties": false,
       "properties": {
@@ -40875,6 +40910,36 @@
             "content": {
               "application/json": {
                 "$ref": "#/components/schemas/PendingKnowledgeDetailResponse"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/knowledge/prune": {
+      "post": {
+        "operation_id": "prune_expired_knowledge_api_knowledge_prune_post",
+        "parameters": [],
+        "request_body": {
+          "content": {
+            "application/json": {
+              "$ref": "#/components/schemas/PruneExpiredKnowledgeRequest"
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/PruneExpiredKnowledgeResponse"
               }
             }
           },

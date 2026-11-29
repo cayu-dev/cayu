@@ -40,7 +40,10 @@ def add_knowledge_parser(subparsers: Any) -> None:
 
     knowledge = subparsers.add_parser(
         "knowledge",
-        help="Inspect and add knowledge, keep or drop proposals, and archive kept entries.",
+        help=(
+            "Inspect and add knowledge, keep or drop proposals, archive kept entries, and "
+            "prune expired ones."
+        ),
         description=(
             "Read knowledge entries from a local store (--sqlite, --postgres, or the "
             "project's store) or from a Cayu Cloud Agent (--application NAME). Start with "
@@ -107,6 +110,22 @@ def add_knowledge_parser(subparsers: Any) -> None:
                 ),
             )
         add_action_target_options(action)
+
+    prune = commands.add_parser(
+        "prune",
+        help="Remove knowledge entries past their expiry, or count them with --dry-run.",
+        description=(
+            "Remove the knowledge entries whose expires_at has passed, from a running agent "
+            "(--server-url) or a Cayu Cloud Agent (--application NAME). Search already hides "
+            "them; pruning frees their storage. Only entries the agent's knowledge scope "
+            "reaches are removed, and it needs full access. --dry-run prints how many it "
+            "would remove and changes nothing."
+        ),
+    )
+    mode = prune.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dry-run", action="store_true", help="Count them; change nothing.")
+    mode.add_argument("--apply", action="store_true", help="Remove them.")
+    add_action_target_options(prune, output_format="json")
 
     add_parser = commands.add_parser(
         "add",
@@ -291,7 +310,7 @@ def run_knowledge(args: argparse.Namespace) -> int:
         from cayu.cli._knowledge_duplicates import run_drop_duplicates
 
         return run_drop_duplicates(args)
-    if args.knowledge_command in {"add", "keep", "drop", "archive"}:
+    if args.knowledge_command in {"add", "keep", "drop", "archive", "prune"}:
         from cayu.cli._control_plane_actions import run_action
 
         return run_action(args)

@@ -461,6 +461,63 @@ def test_cli_archives_a_kept_entry_with_its_reason_and_retries(tmp_path, monkeyp
     assert "dropped_reason" in shown and "Duplicate" in shown
 
 
+def test_cli_prunes_expired_knowledge_the_agent_scope_reaches(tmp_path, monkeypatch, capsys):
+    from datetime import UTC, datetime, timedelta
+
+    from cayu.cli import _control_plane_actions
+    from cayu.cli._cloud_agent_api import CayuApi
+    from cayu.knowledge.records import KnowledgeEntry, KnowledgeStatus
+    from cayu.knowledge.scopes import KnowledgeAccessScope
+    from cayu.storage import SQLiteKnowledgeStore
+
+    # An agent's scope leaves expired entries out of reads; prune still reaches them.
+    scope = KnowledgeAccessScope(
+        allowed_namespaces=["agent"],
+        allowed_statuses=[KnowledgeStatus.ACTIVE, KnowledgeStatus.PENDING],
+    )
+    everything = KnowledgeAccessScope.privileged()
+    store = SQLiteKnowledgeStore(tmp_path / "knowledge.sqlite")
+    past, future = datetime.now(UTC) - timedelta(days=1), datetime.now(UTC) + timedelta(days=1)
+    for name, namespace, expires_at in (
+        ("expired", "agent", past),
+        ("current", "agent", future),
+        ("elsewhere", "other", past),
+    ):
+        asyncio.run(
+            store.create_entry(
+                KnowledgeEntry(
+                    id=name, text="Made-up entry", namespace=namespace, expires_at=expires_at
+                ),
+                access_scope=everything,
+            )
+        )
+    app = CayuApp(knowledge_store=store, knowledge_access_scope=scope, enable_logging=False)
+    with TestClient(create_server(app, config=ServerConfig.local_development())) as client:
+        monkeypatch.setattr(
+            _control_plane_actions,
+            "open_action_api",
+            lambda args: CayuApi("http://testserver", http=client),
+        )
+
+        def run(*args):
+            assert main(["knowledge", "prune", *args, "--json"]) == 0
+            return json.loads(capsys.readouterr().out)["result"]
+
+        assert run("--dry-run") == {"dry_run": True, "expired_entries": 1}
+        assert run("--dry-run") == {"dry_run": True, "expired_entries": 1}
+        assert run("--apply") == {"dry_run": False, "expired_entries": 1}
+        assert run("--apply") == {"dry_run": False, "expired_entries": 0}
+        with pytest.raises(SystemExit):
+            main(["knowledge", "prune", "--json"])
+    remaining = {
+        name
+        for name in ("expired", "current", "elsewhere")
+        if asyncio.run(store.get_entry(name, access_scope=everything)) is not None
+    }
+    assert remaining == {"current", "elsewhere"}
+    asyncio.run(store.close())
+
+
 def test_cli_shows_and_lists_what_it_archived_on_a_recall_scope(monkeypatch, capsys):
     """On an Agent whose knowledge scope admits only active and pending entries (the
     scaffold's), `show` and `list --status archived` read back an archived entry with its

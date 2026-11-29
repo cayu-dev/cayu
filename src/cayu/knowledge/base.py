@@ -127,6 +127,33 @@ class KnowledgeStore(ABC):
             raise KnowledgeAccessDenied("access_scope_override")
         return _intersect_resource_knowledge_scope(explicit_scope)
 
+    def _expiry_access_scope(
+        self,
+        access_scope: KnowledgeAccessScope | None,
+        *,
+        admit_expired: bool,
+    ) -> KnowledgeAccessScope:
+        """The scope ``prune_expired`` selects through.
+
+        It is the operation scope. With ``admit_expired`` it also admits the expired
+        entries that scope hides from reads, and nothing else: namespaces, labels,
+        visibility, sources and statuses stay the operation scope's. That is a host's
+        maintenance act, so inside an agent run it is refused.
+        """
+
+        if admit_expired:
+            from cayu.resource_access import _active
+
+            if _active.get() is not None:
+                raise KnowledgeAccessDenied(
+                    "prune_expired",
+                    reason="admit_expired is for host maintenance, not agent runs.",
+                )
+        scope = self._operation_access_scope(access_scope)
+        if not admit_expired or scope.include_expired:
+            return scope
+        return scope.model_copy(update={"include_expired": True})
+
     def _presented_access_scope(
         self,
         access_scope: KnowledgeAccessScope | None,
@@ -752,12 +779,19 @@ class KnowledgeStore(ABC):
         *,
         access_scope: KnowledgeAccessScope | None = None,
         now: datetime | None = None,
+        dry_run: bool = False,
+        admit_expired: bool = False,
     ) -> int:
         """Hard-delete entries whose ``expires_at`` is at or before ``now`` (default: current UTC).
 
         Returns the count removed. Read-time expiry filtering only *hides* expired entries;
         this reclaims their storage. Hosts call it on a schedule or opportunistically.
-        ``now`` is injectable for deterministic tests.
+        ``now`` is injectable for deterministic tests. With ``dry_run`` nothing changes and
+        the count is how many entries a prune with the same scope and ``now`` would remove.
+        The scope selects as it does for reads, so a scope without ``include_expired``
+        prunes nothing. A host's maintenance (storage retention, the server's prune route)
+        passes ``admit_expired`` to prune through such a scope with only its expired
+        entries admitted; agent runs can't.
 
         Default raises ``NotImplementedError`` so out-of-tree stores keep working.
         """

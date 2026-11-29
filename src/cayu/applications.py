@@ -6711,8 +6711,8 @@ class CayuApp(
     ) -> StorageRetentionReport:
         """Apply an application-level storage retention policy on demand.
 
-        Uses the configured session store, task store and every registered
-        artifact store. Pass the application's eval store and agent snapshot
+        Uses the configured session store, task store, knowledge store and every
+        registered artifact store. Pass the application's eval store and agent snapshot
         stores, if any, so their references protect what they name. Retention
         is off by default and never runs implicitly.
         """
@@ -6726,6 +6726,8 @@ class CayuApp(
             eval_store=eval_store,
             artifact_stores=self._environment_registry.registered_artifact_stores(),
             snapshot_stores=snapshot_stores,
+            knowledge_store=self.knowledge_store,
+            knowledge_access_scope=self.knowledge_access_scope,
             app=self,
             progress=progress,
         )

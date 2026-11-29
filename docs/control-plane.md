@@ -1247,6 +1247,14 @@ the entry is now archived; another reason under that key, or a different revisio
 returns 409. Members cannot retire entries. Retirement does not replace Keep or Drop
 for pending proposals: a pending entry returns 409.
 
+Entries past their `expires_at` stop showing up in reads, but stay stored until they are
+pruned. Full-access callers remove them with `POST /api/knowledge/prune` and
+`{"dry_run": false}`; `{"dry_run": true}` only counts them. Either way the response is
+`{"dry_run": ..., "expired_entries": N}`. The prune goes through the server's knowledge
+scope with expired entries admitted, even when the scope leaves `include_expired` off for
+reads: its namespaces, labels, visibility, sources and statuses still decide which
+entries go. The knowledge change log records each removal. Members cannot prune.
+
 `POST /api/knowledge/{entry_id}/approve` and `/reject` take an optional JSON body
 `{"reason": "..."}`, and both take `Idempotency-Key`. Keep records the redacted reason
 in its activation receipt's reviewer annotations, where the inbox's Keep records it.
@@ -1300,7 +1308,14 @@ cayu knowledge list --status pending --server-url http://127.0.0.1:8000 --json
 cayu knowledge keep ENTRY_ID --operation-id review-2026-10-29 --reason "Matches the runbook" --json
 cayu knowledge drop ENTRY_ID --operation-id drop-2026-10-29 --reason "Duplicates ENTRY_ID2" --json
 cayu knowledge archive ENTRY_ID --reason "The worker now runs three processes" --json
+cayu knowledge prune --dry-run --application acme-agent
+cayu knowledge prune --apply --application acme-agent
 ```
+
+Prune removes the entries whose `expires_at` has passed, through `POST /api/knowledge/prune`.
+It needs `--dry-run`, which prints how many it would remove and changes nothing, or
+`--apply`. To prune on a schedule instead, see the `knowledge` field of
+[`StorageRetentionPolicy`](storage-retention.md#knowledge).
 
 Add sends one entry to `POST /api/knowledge` and prints it as one JSON document. It takes
 the text as an argument or from `--file PATH` (`-` reads standard input), and `--kind`,

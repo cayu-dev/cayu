@@ -41,6 +41,8 @@ from cayu.server.contracts import (
     KeptKnowledgeListResponse,
     PendingKnowledgeClustersResponse,
     PendingKnowledgeDetailResponse,
+    PruneExpiredKnowledgeRequest,
+    PruneExpiredKnowledgeResponse,
     RetireKnowledgeRequest,
     RetireKnowledgeResponse,
 )
@@ -635,6 +637,39 @@ def register_kept_knowledge(
             "chunk_limit": max_chunks,
             "chunk_max_bytes": max_bytes,
         }
+
+    @router.post(
+        "/knowledge/prune",
+        response_model=PruneExpiredKnowledgeResponse,
+        dependencies=protected,
+    )
+    async def prune_expired_knowledge(
+        body: PruneExpiredKnowledgeRequest,
+        auth_context: AuthContext | None = auth_default,
+    ):
+        """Remove the entries past their ``expires_at`` in the server's knowledge scope, or
+        with ``dry_run`` count them. Search already hides them; this frees their storage.
+        Callers whose access is limited to some entries can't prune."""
+
+        if gate.applies(auth_context):
+            raise HTTPException(403, "Knowledge access denied.")
+        owner = workflow()
+        store = cast("KnowledgeStore", owner.store)
+        try:
+            expired = await store.prune_expired(
+                access_scope=owner.access_scope, dry_run=body.dry_run, admit_expired=True
+            )
+        except NotImplementedError:
+            raise HTTPException(
+                501, "This store does not support pruning expired knowledge."
+            ) from None
+        except PermissionError:
+            raise HTTPException(403, "Knowledge access denied.") from None
+        except KnowledgeActivationConflict:
+            raise HTTPException(
+                409, "An expired entry conflicts with its recorded retirement."
+            ) from None
+        return {"dry_run": body.dry_run, "expired_entries": expired}
 
     @router.post(
         "/knowledge/{entry_id}/retire",

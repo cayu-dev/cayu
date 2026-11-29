@@ -371,7 +371,9 @@ class StorageRetentionPolicy(BaseModel):
     Only the targets given are pruned. ``dry_run`` applies to every target and
     overrides the sub-policies' own flags. The protected identifier sets cover
     references outside the application; references held by the application's
-    configured stores are collected automatically.
+    configured stores are collected automatically. ``knowledge`` also prunes
+    knowledge entries past their ``expires_at``, within the knowledge store's
+    access scope.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
@@ -380,6 +382,7 @@ class StorageRetentionPolicy(BaseModel):
     evals: EvalRetentionPolicy | None = None
     artifacts: ArtifactRetentionPolicy | None = None
     workspaces: WorkspaceRetentionPolicy | None = None
+    knowledge: StrictBool = False
     dry_run: StrictBool = True
     protected_session_ids: frozenset[str] = frozenset()
     protected_eval_ids: frozenset[str] = frozenset()
@@ -394,7 +397,7 @@ class StorageRetentionPolicy(BaseModel):
 
     @model_validator(mode="after")
     def validate_targets(self) -> StorageRetentionPolicy:
-        if not self.targets:
+        if not self.targets and not self.knowledge:
             raise ValueError("A storage retention policy needs at least one target policy.")
         return self
 
@@ -426,8 +429,12 @@ class StorageRetentionPolicy(BaseModel):
         protected_session_ids: Collection[str] = (),
         protected_eval_ids: Collection[str] = (),
         protected_artifact_ids: Collection[str] = (),
+        knowledge: bool = False,
     ) -> StorageRetentionPolicy:
-        """Build one policy that applies the same age and budget to each target."""
+        """Build one policy that applies the same age and budget to each target.
+
+        ``knowledge`` also prunes expired knowledge entries, which have no age or budget.
+        """
 
         selected = {StorageRetentionTarget(target) for target in targets}
         common: dict[str, Any] = {
@@ -457,6 +464,7 @@ class StorageRetentionPolicy(BaseModel):
                 if StorageRetentionTarget.WORKSPACES in selected
                 else None
             ),
+            knowledge=knowledge,
             dry_run=dry_run,
             protected_session_ids=copy_protected_ids(
                 protected_session_ids, "protected_session_ids"
@@ -574,6 +582,9 @@ class StorageRetentionReport(BaseModel):
     skipped: dict[str, str] = Field(default_factory=dict)
     #: Targets that failed, with a bounded error message.
     errors: dict[str, str] = Field(default_factory=dict)
+    #: Expired knowledge entries removed (or, in a dry run, that would be); ``None``
+    #: when the policy left knowledge out or it was skipped or failed.
+    expired_knowledge_entries: StrictInt | None = Field(default=None, ge=0)
 
     def totals(self) -> dict[str, dict[str, int]]:
         totals: dict[str, dict[str, int]] = {}

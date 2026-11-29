@@ -38437,6 +38437,41 @@
         "title": "ProviderStatePart",
         "type": "object"
       },
+      "PruneExpiredKnowledgeRequest": {
+        "additionalProperties": false,
+        "description": "Remove knowledge entries past their ``expires_at``, or with ``dry_run`` count them.",
+        "properties": {
+          "dry_run": {
+            "title": "Dry Run",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "dry_run"
+        ],
+        "title": "PruneExpiredKnowledgeRequest",
+        "type": "object"
+      },
+      "PruneExpiredKnowledgeResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "title": "Dry Run",
+            "type": "boolean"
+          },
+          "expired_entries": {
+            "minimum": 0.0,
+            "title": "Expired Entries",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "dry_run",
+          "expired_entries"
+        ],
+        "title": "PruneExpiredKnowledgeResponse",
+        "type": "object"
+      },
       "PublicJudgeReferenceDraftV1": {
         "additionalProperties": false,
         "description": "Revision-free public reference truth accepted from an editor.",
@@ -60708,6 +60743,45 @@
           }
         },
         "summary": "Get Pending Knowledge"
+      }
+    },
+    "/api/knowledge/prune": {
+      "post": {
+        "description": "Remove the entries past their ``expires_at`` in the server's knowledge scope, or\nwith ``dry_run`` count them. Search already hides them; this frees their storage.\nCallers whose access is limited to some entries can't prune.",
+        "operationId": "prune_expired_knowledge_api_knowledge_prune_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PruneExpiredKnowledgeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PruneExpiredKnowledgeResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Prune Expired Knowledge"
       }
     },
     "/api/knowledge/{entry_id}/approve": {

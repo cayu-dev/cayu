@@ -683,8 +683,10 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         *,
         access_scope: KnowledgeAccessScope | None = None,
         now: datetime | None = None,
+        dry_run: bool = False,
+        admit_expired: bool = False,
     ) -> int:
-        scope = self._operation_access_scope(access_scope)
+        scope = self._expiry_access_scope(access_scope, admit_expired=admit_expired)
         cutoff = _knowledge_change_now(now)
         access_sql, access_params = _knowledge_access_scope_filter_sql(
             scope,
@@ -703,8 +705,8 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                     [sqlite_records.format_datetime(cutoff), *access_params],
                 ).fetchall()
                 expired_ids = [str(row["id"]) for row in rows]
-                if not expired_ids:
-                    return 0
+                if dry_run or not expired_ids:
+                    return len(expired_ids)
                 # FTS is a virtual table (no FK cascade), so clear chunks/FTS explicitly; the
                 # entries DELETE then cascades to labels/aspects/impact_targets.
                 retired_at = datetime.now(UTC)

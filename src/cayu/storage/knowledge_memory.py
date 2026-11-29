@@ -653,8 +653,10 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         *,
         access_scope: KnowledgeAccessScope | None = None,
         now: datetime | None = None,
+        dry_run: bool = False,
+        admit_expired: bool = False,
     ) -> int:
-        scope = self._operation_access_scope(access_scope)
+        scope = self._expiry_access_scope(access_scope, admit_expired=admit_expired)
         cutoff = _knowledge_change_now(now)
         expired_entries = sorted(
             (
@@ -668,6 +670,8 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             ),
             key=lambda entry: entry.id,
         )
+        if dry_run:
+            return len(expired_entries)
         prepared_changes = [
             (entry, self._prepare_change(entry, kind=KnowledgeChangeKind.EXPIRED))
             for entry in expired_entries
