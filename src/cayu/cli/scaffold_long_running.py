@@ -372,6 +372,7 @@ NO_REPLY_ANSWER = "No reply arrived before the deadline."
 # treated as abandoned: its process died. Live sessions are never taken over.
 ABANDONED_AFTER = timedelta(minutes=15)
 SWEEP_INTERVAL_S = 60.0
+TIMER_CONCURRENCY = 4
 # Timer handlers consume continuations inline. Leave their handler unbounded
 # so user sessions keep their own deadlines through approval and input recovery.
 
@@ -643,6 +644,10 @@ async def run_timer_worker(
             recover_interrupted_handoffs=False,
             # Continuations follow the session deadline, without a timer-task cap.
             execution_timeout_s=None,
+            # How many timers run at once in this process. A timer that continues a
+            # session runs that agent's whole turn, so with one slot every other due
+            # reminder and deadline would wait for it.
+            concurrency=TIMER_CONCURRENCY,
             stop=stop,
         )
 

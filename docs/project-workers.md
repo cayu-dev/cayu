@@ -99,8 +99,10 @@ async def run_fresh_tasks(app: CayuApp, stop) -> None:
         handle_task,
         worker_id=worker_id("fresh"),
         query=TaskQuery(type="domain_job"),
+        # How many tasks run at once in this process; the default is one.
+        concurrency=4,
         # Bounds each handler call; a hung or endlessly retrying job fails.
-        execution_timeout_s=600,
+        execution_timeout_s=3600,
         stop=stop,
     )
 ```
@@ -610,7 +612,9 @@ naming the flag. A run with `--until-idle` uses one process, whatever the CPU
 count, `CAYU_WORKER_PROCESSES` or `[tool.cayu.worker_processes]` say, and
 `--processes` above 1 is refused with it; use `concurrency` instead. The long-running preset's `cayu worker timers` supports
 it; it creates timers only for pauses it sees when it starts, so also start it
-after a session pauses.
+after a session pauses. That worker runs `TIMER_CONCURRENCY` timers at once
+(`operations/timers.py`), because a timer that continues a session runs the
+agent's whole turn.
 
 ## One process is one CPU core
 

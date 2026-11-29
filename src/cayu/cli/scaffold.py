@@ -1377,9 +1377,12 @@ def build_service(
             product_access=selected_product_access,
             operator_access=selected_operator_access,
             product_store=stores.product_store,
-            # Choose a cap for the slowest expected job, including provider/tool waits.
-            # Set None only when deliberately allowing unbounded execution.
-            execution_timeout_s=600,
+            # The longest one operation may run, from when it starts (queue wait
+            # excluded) to its finish; past it the run stops and the operation fails
+            # as timed out. An agent job with many model and tool calls can take tens
+            # of minutes, so this allows an hour. Raise it for longer jobs; set None
+            # only to allow unbounded execution deliberately.
+            execution_timeout_s=3600,
         )
 '''
 

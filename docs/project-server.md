@@ -551,9 +551,10 @@ Maintained product creation accepts at most 1 MiB of encoded JSON and rejects
 duplicate object keys before FastAPI validation. Product responses are marked
 `Cache-Control: private, no-store`.
 
-The generated service sets `execution_timeout_s=600` on `create_agent_service`.
-Choose a duration for the slowest expected job, including model and tool waits;
-set it to `None` only to deliberately allow unbounded execution. The framework
+The generated service sets `execution_timeout_s=3600` (an hour) on
+`create_agent_service`, since an agent job with many model and tool calls can take
+tens of minutes. Choose a duration for the slowest expected job, including model and
+tool waits; set it to `None` only to deliberately allow unbounded execution. The framework
 constructor defaults to `None`, so existing applications keep their configured
 behavior. The timer starts when a new product operation begins running, and its
 stored finish-by deadline survives recovery. Queue wait is excluded.
