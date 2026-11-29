@@ -836,6 +836,21 @@ def _session(session: int) -> list[int]:
     ]
 
 
+def _sandbox_of(monkeypatch: pytest.MonkeyPatch, session: int) -> None:
+    """Let the watchdog see only one session's processes, as in a sandbox running only it.
+
+    The watchdog counts every task in its sandbox, and a command must hold a real share of
+    them to be ended; on a test machine that would be every task the machine runs.
+    """
+    every_process = watchdog_module.process_table
+
+    def table(proc_root: str = "/proc") -> dict[int, Any]:
+        processes = every_process(proc_root).items()
+        return {pid: entry for pid, entry in processes if entry.session == session}
+
+    monkeypatch.setattr(watchdog_module, "process_table", table)
+
+
 def _supervisor(root: Path) -> tuple[CommandSupervisor, SpawnedCommands]:
     spawned = SpawnedCommands()
     processes = LocalProcesses(spawned=spawned)
@@ -879,7 +894,9 @@ def test_the_lambda_supervisor_reports_the_command_its_watchdog_ended(tmp_path: 
 
 
 @_linux_proc
-def test_the_process_watchdog_ends_every_process_of_a_forking_command(tmp_path: Path) -> None:
+def test_the_process_watchdog_ends_every_process_of_a_forking_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     supervisor, spawned = _supervisor(tmp_path)
     _start(supervisor, "forks", _FORKS, tmp_path)
     _await_running(supervisor, "forks")
@@ -888,9 +905,9 @@ def test_the_process_watchdog_ends_every_process_of_a_forking_command(tmp_path: 
     while len(members := _session(root)) < 31:
         assert time.monotonic() < deadline, members
         time.sleep(0.05)
-    tasks = sum(process.threads for process in process_table().values())
-    limits = WatchdogLimits(max_processes=tasks - 10)
-    watchdog = Watchdog(limits, spawned, log=lambda _m: None)
+    _sandbox_of(monkeypatch, root)
+    # The command and its 30 children are the sandbox's 31 tasks.
+    watchdog = Watchdog(WatchdogLimits(max_processes=20), spawned, log=lambda _m: None)
 
     [ended_by] = watchdog.check()
 
@@ -901,26 +918,27 @@ def test_the_process_watchdog_ends_every_process_of_a_forking_command(tmp_path: 
 
 
 @_linux_proc
-def test_children_left_by_a_command_that_exited_are_ended_with_it(tmp_path: Path) -> None:
+def test_children_left_by_a_command_that_exited_are_ended_with_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     supervisor, spawned = _supervisor(tmp_path)
     supervisor.start(
         "left",
         {
             "kind": "process",
-            "argv": ["/bin/sh", "-c", "for i in $(seq 40); do sleep 60 & done"],
+            # The shell leads the command's session and writes down its ID.
+            "argv": ["/bin/sh", "-c", "echo $$ > leader; for i in $(seq 40); do sleep 60 & done"],
             "cwd": str(tmp_path),
         },
     )
     result = _terminal(supervisor, "left")
     assert result["exit_code"] == 0
-    tasks = sum(process.threads for process in process_table().values())
-    watchdog = Watchdog(WatchdogLimits(max_processes=tasks - 20), spawned, log=lambda _m: None)
-    left = [
-        pid
-        for pid, process in process_table().items()
-        if not process.zombie and Path(f"/proc/{pid}/cmdline").read_bytes().startswith(b"sleep")
-    ]
-    assert len(left) >= 40
+    session = int((tmp_path / "leader").read_text(encoding="ascii"))
+    left = _session(session)
+    assert len(left) == 40
+    _sandbox_of(monkeypatch, session)
+    # The 40 sleeps the command left are the sandbox's tasks.
+    watchdog = Watchdog(WatchdogLimits(max_processes=20), spawned, log=lambda _m: None)
 
     [ended_by] = watchdog.check()
 
@@ -943,7 +961,9 @@ _ZOMBIES = (
 
 
 @_linux_proc
-def test_unreaped_children_count_and_their_parent_is_ended(tmp_path: Path) -> None:
+def test_unreaped_children_count_and_their_parent_is_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     supervisor, spawned = _supervisor(tmp_path)
     _start(supervisor, "zombies", _ZOMBIES, tmp_path)
     _await_running(supervisor, "zombies")
@@ -952,8 +972,9 @@ def test_unreaped_children_count_and_their_parent_is_ended(tmp_path: Path) -> No
     while sum(process.session == root for process in process_table().values()) < 201:
         assert time.monotonic() < deadline
         time.sleep(0.05)
-    tasks = sum(process.threads for process in process_table().values())
-    watchdog = Watchdog(WatchdogLimits(max_processes=tasks - 50), spawned, log=lambda _m: None)
+    _sandbox_of(monkeypatch, root)
+    # The command and its 200 zombies are the sandbox's 201 tasks.
+    watchdog = Watchdog(WatchdogLimits(max_processes=150), spawned, log=lambda _m: None)
 
     [ended_by] = watchdog.check()
 
