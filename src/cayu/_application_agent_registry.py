@@ -441,23 +441,28 @@ class ApplicationAgentRegistry:
                 raise ValueError(f"Duplicate tool registered for agent: {registered_tool.name}")
             tools_by_name[registered_tool.name] = registered_tool
 
-        if tool_effect_reconcilers is not None:
-            if not isinstance(tool_effect_reconcilers, Mapping):
-                raise TypeError(
-                    "tool_effect_reconcilers must map exact tool names to registrations."
-                )
-            for tool_name, registration in tool_effect_reconcilers.items():
-                if type(tool_name) is not str or tool_name not in tools_by_name:
-                    raise ValueError("Effect reconciler targets an unregistered tool.")
-                registered_tool = tools_by_name[tool_name]
-                tools_by_name[tool_name] = replace(
-                    registered_tool,
-                    effect_reconciler=register_tool_effect_reconciler(
-                        registration,
-                        effect=registered_tool.effect,
-                        redactor=self._secret_redactor,
-                    ),
-                )
+        if tool_effect_reconcilers is not None and not isinstance(tool_effect_reconcilers, Mapping):
+            raise TypeError("tool_effect_reconcilers must map exact tool names to registrations.")
+        # Every tool the agent can run, proposal-only ones included, brings its own reconciler
+        # (``Tool.tool_effect_reconciler``); an explicit entry for the tool replaces it.
+        reconcilers = {
+            tool.name: tool.tool_effect_reconciler
+            for tool in agent_tools
+            if tool.tool_effect_reconciler is not None
+        }
+        reconcilers.update(tool_effect_reconcilers or {})
+        for tool_name, registration in reconcilers.items():
+            if type(tool_name) is not str or tool_name not in tools_by_name:
+                raise ValueError("Effect reconciler targets an unregistered tool.")
+            registered_tool = tools_by_name[tool_name]
+            tools_by_name[tool_name] = replace(
+                registered_tool,
+                effect_reconciler=register_tool_effect_reconciler(
+                    registration,
+                    effect=registered_tool.effect,
+                    redactor=self._secret_redactor,
+                ),
+            )
 
         runtime_tools_by_name: dict[str, runtime_records.RegisteredTool] = {}
         if stored_tool_discovery_mode is not None:
@@ -1045,6 +1050,17 @@ def _proposal_only_tools(
     return listed
 
 
+def _refuse_unregistered_reconciler(tool: Tool) -> None:
+    """Refuse a tool that carries its own reconciler where only ``register_agent`` registers
+    one, so it is never dropped unseen."""
+
+    if tool.tool_effect_reconciler is not None:
+        raise ValueError(
+            f"Tool {tool.name!r} carries an effect reconciler, which only register_agent "
+            "registers; register the tool with the agent."
+        )
+
+
 def _registered_agent_with_fork_controller_tools(
     base: runtime_records.RegisteredAgentState,
     *,
@@ -1059,6 +1075,7 @@ def _registered_agent_with_fork_controller_tools(
     tools_by_name = dict(base.tools)
     controller_tool_names: list[str] = []
     for adapter in adapters:
+        _refuse_unregistered_reconciler(adapter)
         registered = _validate_registered_tool(
             adapter,
             redactor=redactor,
@@ -1131,6 +1148,7 @@ def _registered_agent_after_mcp_refresh(
         tools_by_name[name] = registered
     for toolset in refreshed_toolsets:
         for adapter in sorted(toolset.tools, key=lambda tool: tool.name):
+            _refuse_unregistered_reconciler(adapter)
             registered = _validate_registered_tool(
                 adapter,
                 redactor=redactor,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -25,6 +26,9 @@ _READ_TEXT_LIMITS = (4_000, 1_000, 300, 100)
 #: How long a channel's topic and purpose may be, tried in turn until the page fits.
 _TOPIC_LIMITS = (250, 80, 0)
 _JSON = {"content-type": "application/json; charset=utf-8"}
+#: The message metadata a post carries, naming the call that made it, so a lookup can find it.
+_CALL_EVENT_TYPE = "cayu_tool_call"
+_CALL_MARKER_NAMESPACE = b"cayu.connectors.slack.post_message:"
 
 POST_MESSAGE = "slack_post_message"
 UPDATE_MESSAGE = "slack_update_message"
@@ -59,11 +63,13 @@ def tools(
     too (pair them with ``approval_policy()``), calling through ``client`` (default: Cayu
     Cloud's broker)."""
 
+    from cayu.connectors.slack._reconciler import post_message_reconciler
+
     resolved = _common.resolved_client(client)
     kinds: tuple[type[_SlackTool], ...] = (_ListChannels, _ReadChannel, _ReadThread, _LookupUser)
     if include_writes is True:
         kinds = (_PostMessage, _UpdateMessage, *kinds)
-    return [
+    made: list[Tool] = [
         _common.declaring(
             kind(resolved, slot),
             slot,
@@ -73,6 +79,10 @@ def tools(
         )
         for kind in kinds
     ]
+    for tool in made:
+        if isinstance(tool, _PostMessage):
+            tool.tool_effect_reconciler = post_message_reconciler(resolved, slot)
+    return made
 
 
 def approval_policy(inner: ToolPolicy | None = None) -> ToolPolicy:
@@ -108,7 +118,9 @@ _REASONS: dict[str, Callable[[Mapping[str, Any]], str]] = {
 }
 
 
-class _SlackError(Exception):
+class SlackError(Exception):
+    """A Slack call that failed, holding the tool error that says so."""
+
     def __init__(self, result: ToolResult) -> None:
         super().__init__(result.content)
         self.result = result
@@ -129,13 +141,13 @@ class _SlackTool(Tool):
 
     async def run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         try:
-            return await self._run(args)
-        except _SlackError as error:
+            return await self._run(ctx, args)
+        except SlackError as error:
             return error.result
         except _InvalidArguments as error:
             return _common.invalid_arguments(str(error))
 
-    async def _run(self, args: dict[str, Any]) -> ToolResult:
+    async def _run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         raise NotImplementedError
 
     async def _call(
@@ -147,39 +159,73 @@ class _SlackTool(Tool):
     ) -> dict[str, Any]:
         """Slack's answer to ``method``: its JSON body when ``ok``; otherwise a tool error."""
 
-        if self._client is None:
-            raise _SlackError(_common.no_client_result())
-        try:
-            if body is None:
-                response = await self._client.request(
-                    self._slot, "GET", f"/api/{method}", query=query
-                )
-            else:
-                response = await self._client.request(
-                    self._slot,
-                    "POST",
-                    f"/api/{method}",
-                    headers=_JSON,
-                    body=json.dumps(body, ensure_ascii=False).encode(),
-                )
-        except ConnectionCallError as error:
-            raise _SlackError(
-                _common.call_error_result(
-                    error,
-                    self._slot,
-                    write=body is not None,
-                    check="read the channel's latest messages",
-                )
-            ) from None
-        return _answer(method, response)
+        return await call(self._client, self._slot, method, query=query, body=body)
+
+
+async def call(
+    client: ConnectionClient | None,
+    slot: str,
+    method: str,
+    *,
+    query: Mapping[str, str] | None = None,
+    body: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Slack's answer to ``method`` on ``slot``: its JSON body when ``ok``; otherwise raises
+    ``SlackError`` holding the tool error."""
+
+    if client is None:
+        raise SlackError(_common.no_client_result())
+    try:
+        if body is None:
+            response = await client.request(slot, "GET", f"/api/{method}", query=query)
+        else:
+            response = await client.request(
+                slot,
+                "POST",
+                f"/api/{method}",
+                headers=_JSON,
+                body=json.dumps(body, ensure_ascii=False).encode(),
+            )
+    except ConnectionCallError as error:
+        raise SlackError(
+            _common.call_error_result(
+                error, slot, write=body is not None, check="read the channel's latest messages"
+            )
+        ) from None
+    return _answer(method, response)
+
+
+def call_metadata(idempotency_key: str) -> dict[str, Any]:
+    """The message metadata a post carries for the call with ``idempotency_key``: a digest of
+    the key, never the key itself."""
+
+    return {
+        "event_type": _CALL_EVENT_TYPE,
+        "event_payload": {"call": _call_marker(idempotency_key)},
+    }
+
+
+def posted_by_call(message: Mapping[str, Any], idempotency_key: str) -> bool:
+    """Whether Slack's ``message`` (read with ``include_all_metadata``) is the one the call with
+    ``idempotency_key`` posted."""
+
+    metadata = message.get("metadata")
+    if not isinstance(metadata, dict) or metadata.get("event_type") != _CALL_EVENT_TYPE:
+        return False
+    payload = metadata.get("event_payload")
+    return isinstance(payload, dict) and payload.get("call") == _call_marker(idempotency_key)
+
+
+def _call_marker(idempotency_key: str) -> str:
+    return hashlib.sha256(_CALL_MARKER_NAMESPACE + idempotency_key.encode()).hexdigest()
 
 
 def _answer(method: str, response: ConnectionResponse) -> dict[str, Any]:
     if response.status == 429:
-        raise _SlackError(_common.connector_rate_limited(response, "Slack"))
+        raise SlackError(_common.connector_rate_limited(response, "Slack"))
     answer = _common.json_body(response)
     if response.status != 200 or answer is None:
-        raise _SlackError(
+        raise SlackError(
             _common.error_result(
                 "upstream_status",
                 f"Slack answered {method} with HTTP {response.status}.",
@@ -190,7 +236,7 @@ def _answer(method: str, response: ConnectionResponse) -> dict[str, Any]:
     if answer.get("ok") is not True:
         error = answer.get("error")
         error = error if isinstance(error, str) and error else "unknown_error"
-        raise _SlackError(
+        raise SlackError(
             _common.error_result(
                 "slack_error", f"Slack refused {method}: {error}.", slack_error=error
             )
@@ -224,7 +270,7 @@ def _items(answer: Mapping[str, Any], name: str) -> list[dict[str, Any]]:
     return [item for item in answer.get(name) or [] if isinstance(item, dict)]
 
 
-def _next_cursor(answer: Mapping[str, Any]) -> str | None:
+def next_cursor(answer: Mapping[str, Any]) -> str | None:
     metadata = answer.get("response_metadata")
     cursor = metadata.get("next_cursor") if isinstance(metadata, dict) else None
     return cursor if isinstance(cursor, str) and cursor else None
@@ -253,7 +299,7 @@ def _messages_result(channel: str, answer: Mapping[str, Any]) -> ToolResult:
                 "channel": channel,
                 "messages": [_message(item, limit) for item in items],
                 "has_more": answer.get("has_more") is True,
-                "next_cursor": _next_cursor(answer),
+                "next_cursor": next_cursor(answer),
             }
         )
         if _common.answer_fits(result):
@@ -283,7 +329,8 @@ def _spec(
 
 
 class _PostMessage(_SlackTool):
-    SCOPES = ("chat:write",)
+    # Reading the channels and their messages is how a lookup finds a post a restart left unknown.
+    SCOPES = ("chat:write", "channels:read", "channels:history")
     spec = _spec(
         POST_MESSAGE,
         "Post a message to a public Slack channel, or reply in a thread with thread_ts. It may "
@@ -298,11 +345,13 @@ class _PostMessage(_SlackTool):
         parallel_safe=False,
     )
 
-    async def _run(self, args: dict[str, Any]) -> ToolResult:
+    async def _run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         body: dict[str, Any] = {"channel": _required(args, "channel"), "text": _message_text(args)}
         thread_ts = _optional(args, "thread_ts")
         if thread_ts is not None:
             body["thread_ts"] = thread_ts
+        if ctx.idempotency_key is not None:
+            body["metadata"] = call_metadata(ctx.idempotency_key)
         answer = await self._call("chat.postMessage", body=body)
         return _common.answer_result(
             {"channel": answer.get("channel"), "ts": answer.get("ts"), "thread_ts": thread_ts}
@@ -325,7 +374,7 @@ class _UpdateMessage(_SlackTool):
         parallel_safe=False,
     )
 
-    async def _run(self, args: dict[str, Any]) -> ToolResult:
+    async def _run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         answer = await self._call(
             "chat.update",
             body={
@@ -354,7 +403,7 @@ class _ListChannels(_SlackTool):
         effect=ToolEffect.NONE,
     )
 
-    async def _run(self, args: dict[str, Any]) -> ToolResult:
+    async def _run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         query = {"types": "public_channel", "exclude_archived": "true", **_page(args)}
         answer = await self._call("conversations.list", query=query)
         items = _items(answer, "channels")
@@ -377,7 +426,7 @@ def _channels_result(
     return _common.answer_result(
         {
             "channels": [_channel(item, topic_limit) for item in items],
-            "next_cursor": _next_cursor(answer),
+            "next_cursor": next_cursor(answer),
         }
     )
 
@@ -412,7 +461,7 @@ class _ReadChannel(_SlackTool):
         effect=ToolEffect.NONE,
     )
 
-    async def _run(self, args: dict[str, Any]) -> ToolResult:
+    async def _run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         channel = _required(args, "channel")
         query = {"channel": channel, **_page(args)}
         for bound in ("oldest", "latest"):
@@ -436,7 +485,7 @@ class _ReadThread(_SlackTool):
         effect=ToolEffect.NONE,
     )
 
-    async def _run(self, args: dict[str, Any]) -> ToolResult:
+    async def _run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         channel = _required(args, "channel")
         query = {"channel": channel, "ts": _required(args, "thread_ts"), **_page(args)}
         return _messages_result(channel, await self._call("conversations.replies", query=query))
@@ -452,7 +501,7 @@ class _LookupUser(_SlackTool):
         effect=ToolEffect.NONE,
     )
 
-    async def _run(self, args: dict[str, Any]) -> ToolResult:
+    async def _run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         user_id = _optional(args, "user_id")
         email = _optional(args, "email")
         if user_id is not None and email is None:

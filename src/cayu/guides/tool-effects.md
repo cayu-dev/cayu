@@ -261,6 +261,33 @@ exactly-once execution for arbitrary external systems. `ToolEffect` classifies
 replay risk; it does not authorize execution. Policy, authenticated approval,
 durable ownership, and downstream reconciliation remain separate controls.
 
+## Register a reconciler
+
+A reconciler settles an `EXTERNAL` call whose outcome is unknown by asking the
+downstream system, through a lookup or by checking a supplied receipt. Pass one
+per tool as `register_agent(tool_effect_reconcilers={"tool_name": registration})`,
+or let the tool carry its own in `Tool.tool_effect_reconciler`: registering the
+tool, in `tools` or `proposal_tools`, registers it, and an entry in
+`tool_effect_reconcilers` replaces it. Tools that reach an agent another way
+(a fork controller's tools, a refreshed MCP toolset) can't bring one and are
+refused if they do. The
+reconciler gets the call's identity and its `idempotency_key`, never its
+arguments, so the tool must leave something downstream that the key finds.
+
+A reconciler never guesses. It answers `completed` only with positive evidence
+tied to the call, and leaves the call unknown (`not_found`, `conflict` or
+`unsupported`) whenever the system can't prove it either way.
+
+`slack_post_message` from `cayu.connectors.slack` carries one. Each post holds
+Slack message metadata with a digest of the call's idempotency key (never the
+key). A lookup reads the public channels the app is a member of (up to 50), the
+newest 200 messages in each, and the threads among them the app replied in (up
+to 20 in all), and settles the call as completed with the message it finds. A
+receipt whose `structured` names `channel`, `ts` and `thread_ts` (null for a
+top-level message) is checked by reading that message, and is a `conflict` when
+it isn't the call's. Slack can't prove a message was never posted, so a lookup
+that finds nothing leaves the call unknown; one Slack refused is `retryable`.
+
 ## Inspect a receipt-reconciliation target
 
 For an external call interrupted while resolving a user-input pause, include the

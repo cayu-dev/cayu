@@ -184,6 +184,16 @@ Slack again for fewer channels from the same cursor, so no channel is skipped. T
 connection holds only public-channel scopes, so private channels and direct messages aren't
 reachable. Looking a user up by email needs the binding to hold `users:read.email`.
 
+`slack_post_message` is `external`: when a restart leaves a post's outcome unknown, Cayu never
+posts it again on its own. The tool carries a reconciler (`Tool.tool_effect_reconciler`), so
+registering it with an agent registers that too. Each post holds Slack message metadata naming
+its call by a digest of its idempotency key, and a lookup (`reconcile_tool_effect` with
+`lookup=True`) reads the channels the app is a member of for that message, which is why the
+tool also declares `channels:read` and `channels:history`. A post it finds settles the call as
+completed; one it doesn't find stays unknown, since Slack can't prove a message wasn't posted.
+The [tool-effects guide](../src/cayu/guides/tool-effects.md#register-a-reconciler) says what a
+lookup reads and how a receipt naming a message is checked.
+
 ## Approval
 
 A tool can't ask for approval itself, so each toolkit has `approval_policy(inner)`. It asks for

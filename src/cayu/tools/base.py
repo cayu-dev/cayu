@@ -55,6 +55,7 @@ from cayu.tools.inference import (
 if TYPE_CHECKING:
     from cayu.connections.slots import ConnectionSlot
     from cayu.runners.base import ExecCommand, ExecResult
+    from cayu.runtime.tool_effects import ToolEffectReconciliationRegistration
     from cayu.tools.agent_runs import AgentRuns
     from cayu.workspaces.references import WorkspaceReferenceBinding
 
@@ -1432,6 +1433,11 @@ class Tool(ABC):
     #: The registered agents this tool may run during a call, through ``ctx.agents``
     #: (``cayu.tools.AgentRuns``). Empty, the default, binds no handle.
     runs_agents: tuple[str, ...] = ()
+    #: How Cayu settles an ``EXTERNAL`` call of this tool whose outcome was left unknown
+    #: (``cayu.runtime.ToolEffectReconciliationRegistration``). Registering the tool with an agent
+    #: registers it, unless ``tool_effect_reconcilers`` names one for the tool; a connector
+    #: toolkit sets it. None, the default, registers none.
+    tool_effect_reconciler: ToolEffectReconciliationRegistration | None = None
 
     def __init__(self, spec: ToolSpec | None = None) -> None:
         if spec is not None:
