@@ -1329,6 +1329,11 @@ async def chat_completions_stream_events(
     # completed event. Deferring normalization lets trailing usage or repeated
     # identical finish metadata arrive without producing multiple terminal events.
     lifecycle.require_terminal()
+    if finish_reason in _CHAT_OUTPUT_LIMIT_FINISH_REASONS:
+        # The output limit cut the last call's arguments mid-stream. Keep the
+        # complete calls before the cut; the runtime reports a turn left with
+        # no calls as stopped at the output limit.
+        tool_calls.drop_calls_cut_by_output_limit()
     provider_state = [
         *reasoning_details.provider_state_items(
             target_sha256=provider_state_target_sha256,
@@ -1551,6 +1556,18 @@ def _tool_call_names_function(tool_call: Mapping[str, Any]) -> bool:
     return _optional_string(function, "name") is not None
 
 
+_CHAT_OUTPUT_LIMIT_FINISH_REASONS = frozenset(
+    {"length", "max_tokens", "max_output_tokens", "model_context_window_exceeded"}
+)
+
+
+def _complete_tool_arguments(arguments: str) -> bool:
+    try:
+        return type(json.loads(arguments)) is dict
+    except ValueError:
+        return False
+
+
 def _canonical_chat_finish_reason(value: str) -> str:
     return "tool_calls" if value == "function_call" else value
 
@@ -1749,6 +1766,22 @@ class _ToolCallAccumulator:
 
     def has_pending(self) -> bool:
         return bool(self._pending)
+
+    def drop_calls_cut_by_output_limit(self) -> None:
+        """Drop the call an output limit cut off and every call after it.
+
+        Calls stream in order, so the first call whose arguments are not a
+        complete JSON object is the one the limit cut. A last call with no
+        arguments at all was cut right after its name.
+        """
+
+        for position, pending in enumerate(self._pending):
+            last = position == len(self._pending) - 1
+            arguments = pending.arguments
+            if _complete_tool_arguments(arguments) if arguments else not last:
+                continue
+            del self._pending[position:]
+            return
 
     def events(self) -> list[ModelStreamEvent]:
         tool_call_events: list[ModelStreamEvent] = []

@@ -1891,6 +1891,75 @@ async def test_chat_completions_stream_events_preserves_terminal_tool_call_valid
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("cut_arguments", "kept"),
+    [('{"path": "b', ["call_a"]), ("", ["call_a"]), ('{"path": "a"}', ["call_a", "call_b"])],
+)
+async def test_chat_completions_output_limit_keeps_complete_calls_before_the_cut(
+    cut_arguments: str, kept: list[str]
+) -> None:
+    async def raw_events():
+        yield _tool_call_chunk(
+            [{"index": 0, "id": "call_a", "function": {"name": "read", "arguments": "{}"}}]
+        )
+        yield _tool_call_chunk(
+            [
+                {
+                    "index": 1,
+                    "id": "call_b",
+                    "function": {"name": "write", "arguments": cut_arguments},
+                }
+            ],
+            finish_reason="length",
+        )
+
+    events = [event async for event in chat_completions_stream_events(raw_events())]
+
+    calls = [event for event in events if event.type is ModelStreamEventType.TOOL_CALL]
+    assert [event.payload["id"] for event in calls] == kept
+    assert events[-1].payload["finish_reason"] == "length"
+
+
+@pytest.mark.anyio
+async def test_chat_completions_output_limit_cut_of_the_only_call_leaves_no_call() -> None:
+    async def raw_events():
+        yield _tool_call_chunk(
+            [{"index": 0, "id": "call_a", "function": {"name": "submit", "arguments": '{"a": ['}}],
+            finish_reason="length",
+        )
+
+    events = [event async for event in chat_completions_stream_events(raw_events())]
+
+    assert [event.type for event in events] == [ModelStreamEventType.COMPLETED]
+    assert events[-1].payload["finish_reason"] == "length"
+
+
+@pytest.mark.anyio
+async def test_a_run_whose_only_tool_call_is_cut_fails_at_the_output_limit() -> None:
+    from cayu.evals import ScriptedModelProvider
+    from cayu.sessions.outcomes import run_to_completion
+
+    async def raw_events():
+        yield _tool_call_chunk(
+            [{"index": 0, "id": "call_a", "function": {"name": "write", "arguments": '{"p'}}],
+            finish_reason="length",
+        )
+
+    events = [event async for event in chat_completions_stream_events(raw_events())]
+    app = CayuApp()
+    app.register_provider(ScriptedModelProvider(events=[events]), default=True)
+    app.register_agent(AgentSpec(name="assistant", model="model"))
+
+    outcome = await run_to_completion(
+        app,
+        RunRequest(agent_name="assistant", session_id="s1", messages=[Message.text("user", "go")]),
+    )
+
+    assert outcome.failure_code == "model_output_limit"
+    assert outcome.finish_reason == "length"
+
+
+@pytest.mark.anyio
 async def test_chat_completions_stream_events_handles_gemini_tool_call_without_index() -> None:
     # Gemini's OpenAI-compatible endpoint omits the per-tool-call ``index`` and
     # delivers the complete call (with an ``id``) in a single delta. The index

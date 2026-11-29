@@ -12740,6 +12740,13 @@ the cut. Bedrock therefore emits a turn's tool calls at `messageStop`, in their
 stream order relative to any later text or reasoning. Invalid tool input with
 any other stop reason, or a stream without `messageStop`, remains a protocol
 error.
+Chat Completions does the same at an output-limit finish (`length`,
+`max_tokens`, `max_output_tokens` or `model_context_window_exceeded`): calls
+stream in order, so the first call whose arguments are not a complete JSON
+object, or a last call with no arguments, is the one the limit cut, and it and
+any calls after it are dropped. The complete calls before it are emitted and
+the turn keeps its `length` finish reason. Invalid arguments at any other finish
+reason remain a protocol error.
 
 OpenAI background streams restore response identity from the exact operation
 state and carry model-identity comparison evidence in private, bounded recovery
