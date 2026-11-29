@@ -10430,7 +10430,9 @@ completion verifiers send their own prompts and carry no key.
 | Provider | `cache_affinity_key` on the wire |
 | --- | --- |
 | OpenAI Responses (`OpenAIProvider`, including background, and `OpenAISubscriptionProvider`) | `prompt_cache_key`, unless the caller set `options["openai"]["prompt_cache_key"]` (or `AgentSpec.provider_options`), which always wins. The Responses token-count request omits it. |
-| Chat Completions, Gateway, Anthropic, Vertex, Bedrock | not sent; these adapters cache by prefix only and have no matching field |
+| Chat Completions (`ChatCompletionsProvider`) | `prompt_cache_key` when the provider's `prompt_cache_key` setting is on, unless the caller set it in the provider's options, which always wins. The setting defaults on for OpenAI's own API and off for every other endpoint, since many compatible servers refuse unknown fields. |
+| Gateway (`GatewayProvider`) | `prompt_cache_key` only with `GatewayProvider(prompt_cache_key=True)`, which needs a Gateway whose Chat Completions accepts the field; off by default. |
+| Anthropic, Vertex, Bedrock | not sent; these adapters cache by prefix only and have no matching field |
 
 The key is a routing hint derived from session identity, like the session id,
 so it is not part of the execution profile or of the provider-neutral request

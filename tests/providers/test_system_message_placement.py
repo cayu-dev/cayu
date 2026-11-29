@@ -392,7 +392,7 @@ def test_non_openai_payloads_never_carry_the_cache_affinity_key(build) -> None:
     ],
     ids=lambda item: item.name,
 )
-async def test_only_openai_responses_send_the_cache_affinity_key(registration) -> None:
+async def test_only_endpoints_that_accept_it_send_the_cache_affinity_key(registration) -> None:
     harness = await registration.factory("text")
     assert harness.sent_payloads is not None
     try:
@@ -408,9 +408,12 @@ async def test_only_openai_responses_send_the_cache_affinity_key(registration) -
         await harness.aclose()
 
     assert events[-1].type is ModelStreamEventType.COMPLETED
+    # The Chat Completions registration uses OpenAI's own endpoint, where the
+    # field is documented; the Gateway leaves it off by default.
     openai_family = registration in {
         registrations_module.OPENAI,
         registrations_module.OPENAI_SUBSCRIPTION,
+        registrations_module.CHAT_COMPLETIONS,
     }
     rendered = repr(sent)
     assert (_AFFINITY_KEY in rendered) is openai_family

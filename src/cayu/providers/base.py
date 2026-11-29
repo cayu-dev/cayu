@@ -963,7 +963,8 @@ class ModelRequest(BaseModel):
     The runtime sets it to a digest of the session's fork-lineage root; direct
     callers may supply their own. Adapters whose API accepts a cache routing key
     send it (OpenAI Responses maps it to ``prompt_cache_key`` unless the caller
-    set that option); other adapters ignore it.
+    set that option, and Chat Completions does the same when its
+    ``prompt_cache_key`` setting is on); other adapters ignore it.
     """
     session_key: str | None = Field(default=None, exclude=True)
     """Non-secret token for the one session this request serves.

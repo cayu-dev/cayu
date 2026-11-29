@@ -183,7 +183,10 @@ cached and are not an error.
 OpenAI Responses caches prefixes automatically; Cayu also sends a stable
 `prompt_cache_key` per conversation lineage (forks share it), described under
 "Prompt-cache affinity" in `docs/runtime-contracts.md`. Chat Completions
-endpoints follow their own provider's caching rules. Measured before/after
+endpoints follow their own provider's caching rules; `ChatCompletionsProvider`
+sends the same key as `prompt_cache_key` when its `prompt_cache_key` setting is on,
+which it is by default only for OpenAI's own API (pass `prompt_cache_key=True` for a
+compatible endpoint that documents the field). Measured before/after
 numbers are in `docs/late-system-message-caching-results.md`.
 
 ## Malformed Bedrock tool calls
@@ -416,6 +419,9 @@ answer, reasoning tokens included, so set it only when you want a lower ceiling
 than the model's: an answer that reaches it is cut off. Leave it out and the
 Gateway applies the route's own output bound. `await provider.get_models()`
 reads the models visible to the key; it does not change an agent's model or limits.
+`GatewayProvider(..., prompt_cache_key=True)` sends the conversation's cache key as
+`prompt_cache_key`; leave it off unless the Gateway's Chat Completions accepts that
+field, because a Gateway that refuses unknown fields refuses the whole request.
 
 Completed model events retain the response `id` and raw `usage`, including token
 counters and Gateway-reported `cost`, `cost_currency`, and `cost_status`. Cost is

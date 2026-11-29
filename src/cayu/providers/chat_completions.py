@@ -509,6 +509,7 @@ class ChatCompletionsProvider(ModelProvider):
         strip_additional_properties: bool | None = None,
         document_encoding: str = DEFAULT_DOCUMENT_ENCODING,
         usage_dialect: UsageDialect | str | None = None,
+        prompt_cache_key: bool | None = None,
     ) -> None:
         self.name = require_clean_nonblank(name, "name")
         self.api_key_env = require_clean_nonblank(api_key_env, "api_key_env")
@@ -606,6 +607,14 @@ class ChatCompletionsProvider(ModelProvider):
             else strip_additional_properties
         )
         self.document_encoding = _validate_document_encoding(document_encoding)
+        if prompt_cache_key is not None and type(prompt_cache_key) is not bool:
+            raise TypeError("prompt_cache_key must be a bool or None.")
+        # Many compatible servers refuse unknown body fields, so the cache key is
+        # sent by default only to OpenAI's own API, which documents it.
+        self._prompt_cache_key_default = _is_openai_api_host(urlsplit(effective_url).hostname)
+        self.send_prompt_cache_key = (
+            self._prompt_cache_key_default if prompt_cache_key is None else prompt_cache_key
+        )
 
     def request_footprint_options(self, request: ModelRequest) -> dict[str, Any]:
         effective_options = _effective_chat_completions_request_options(
@@ -659,6 +668,7 @@ class ChatCompletionsProvider(ModelProvider):
                 document_encoding=self.document_encoding,
                 include_usage=self.stream_include_usage,
                 provider_state_target_sha256=provider_state_target_sha256,
+                prompt_cache_key=self.send_prompt_cache_key,
             )
             from cayu.providers.base import record_peer_serialization
 
@@ -811,9 +821,17 @@ def build_chat_completions_payload(
     document_encoding: str = DEFAULT_DOCUMENT_ENCODING,
     include_usage: bool = True,
     provider_state_target_sha256: str | None = None,
+    prompt_cache_key: bool = False,
 ) -> dict[str, Any]:
+    """Build one Chat Completions request body.
+
+    With ``prompt_cache_key``, the request's ``cache_affinity_key`` is sent as
+    ``prompt_cache_key`` unless the caller's options already set one.
+    """
     if type(request) is not ModelRequest:
         raise TypeError("request must be a ModelRequest.")
+    if type(prompt_cache_key) is not bool:
+        raise TypeError("prompt_cache_key must be a bool.")
     if type(clean_schemas) is not bool:
         raise TypeError("clean_schemas must be a bool.")
     if type(strip_additional_properties) is not bool:
@@ -873,6 +891,12 @@ def build_chat_completions_payload(
         if include_usage:
             payload["stream_options"] = {"include_usage": True}
     payload.update(options)
+    if (
+        prompt_cache_key
+        and request.cache_affinity_key is not None
+        and "prompt_cache_key" not in payload
+    ):
+        payload["prompt_cache_key"] = request.cache_affinity_key
     return copy_json_value(payload, "chat_completions_payload")
 
 
@@ -2539,4 +2563,11 @@ def _configuration_material(provider: ChatCompletionsProvider) -> dict[str, Any]
         "openrouter_http_referer_configured": provider.openrouter_http_referer is not None,
         "openrouter_app_title_configured": provider.openrouter_app_title is not None,
         "openrouter_router_metadata": provider.openrouter_router_metadata,
+        # Present only when it differs from the endpoint's default, so providers
+        # built before the setting existed keep their material.
+        **(
+            {}
+            if provider.send_prompt_cache_key == provider._prompt_cache_key_default
+            else {"prompt_cache_key": provider.send_prompt_cache_key}
+        ),
     }

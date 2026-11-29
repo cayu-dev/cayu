@@ -550,3 +550,38 @@ async def test_lookup_deadline_and_cancellation_close_response(caller_cancels):
         assert closed.is_set()
     finally:
         await provider.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_gateway_sends_prompt_cache_key_only_when_enabled(enabled):
+    from cayu.providers.gateway import _execution_profile_material
+
+    bodies = []
+
+    def handle(request):
+        bodies.append(json.loads(request.content))
+        return ok_stream()
+
+    transport = HttpxGatewayTransport()
+    transport._client._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    provider = GatewayProvider(
+        base_url="https://gateway.example/v1",
+        api_key="private-key-canary",
+        transport=transport,
+        prompt_cache_key=enabled,
+    )
+    try:
+        async for _ in provider.stream(
+            ModelRequest(
+                model="example/model",
+                messages=[Message.text("user", "Go")],
+                cache_affinity_key="cayu-lineage",
+            )
+        ):
+            pass
+        material = _execution_profile_material(provider)
+    finally:
+        await provider.aclose()
+    assert bodies[0].get("prompt_cache_key") == ("cayu-lineage" if enabled else None)
+    assert ("prompt_cache_key" in material["chat_completions"]) is enabled

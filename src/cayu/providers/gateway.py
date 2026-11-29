@@ -129,6 +129,7 @@ class GatewayProvider(ChatCompletionsProvider):
         timeout_s: float = 60.0,
         stream_deadlines: ProviderStreamDeadlines | None = None,
         transport: GatewayTransport | None = None,
+        prompt_cache_key: bool = False,
     ) -> None:
         self.gateway_transport = transport if transport is not None else HttpxGatewayTransport()
         super().__init__(
@@ -139,6 +140,9 @@ class GatewayProvider(ChatCompletionsProvider):
             timeout_s=timeout_s,
             stream_deadlines=stream_deadlines,
             transport=self.gateway_transport,
+            # Off by default: a Gateway that refuses unknown Chat Completions
+            # fields would refuse every request that carried it.
+            prompt_cache_key=prompt_cache_key,
         )
         parts = urlsplit(self.base_url)
         if (

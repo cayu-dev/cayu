@@ -571,6 +571,49 @@ def test_build_chat_completions_payload_passes_provider_options() -> None:
     assert payload["reasoning_effort"] == "low"
 
 
+def test_build_chat_completions_payload_sends_cache_affinity_only_when_asked() -> None:
+    request = ModelRequest(
+        model="gpt-test",
+        messages=[Message.text("user", "Hi.")],
+        cache_affinity_key="cayu-lineage",
+    )
+
+    assert "prompt_cache_key" not in build_chat_completions_payload(request)
+    assert (
+        build_chat_completions_payload(request, prompt_cache_key=True)["prompt_cache_key"]
+        == "cayu-lineage"
+    )
+    explicit = request.model_copy(update={"options": {"openai": {"prompt_cache_key": "mine"}}})
+    assert (
+        build_chat_completions_payload(explicit, prompt_cache_key=True)["prompt_cache_key"]
+        == "mine"
+    )
+
+
+@pytest.mark.parametrize(
+    "base_url,setting,sends",
+    [
+        ("https://api.openai.com/v1", None, True),
+        ("https://api.openai.com/v1", False, False),
+        ("https://compatible.example/v1", None, False),
+        ("https://compatible.example/v1", True, True),
+    ],
+)
+def test_prompt_cache_key_defaults_on_only_for_openai(
+    base_url: str, setting: bool | None, sends: bool
+) -> None:
+    provider = ChatCompletionsProvider(
+        api_key="test-key", base_url=base_url, prompt_cache_key=setting
+    )
+    assert provider.send_prompt_cache_key is sends
+    material = chat_completions_module._configuration_material(provider)
+    assert material is not None
+    # The endpoint's default leaves the material as it was before the setting.
+    assert ("prompt_cache_key" in material) is (
+        setting is not None and setting is not (base_url == "https://api.openai.com/v1")
+    )
+
+
 def test_chat_completions_fingerprint_options_follow_dynamic_payload_namespace() -> None:
     provider = ChatCompletionsProvider(api_key="test-key", name="gemini")
     request = ModelRequest(
