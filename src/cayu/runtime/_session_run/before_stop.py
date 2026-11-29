@@ -31,6 +31,7 @@ from cayu.runtime.loop_policies import (
 from cayu.runtime.model_steps import (
     AssistantStepResult,
     StepClassification,
+    StepClassificationType,
     classify_assistant_step,
 )
 from cayu.runtime.stop_policy import StopDecision, StopLimit
@@ -266,7 +267,10 @@ class BeforeStopPolicies:
                     ),
                     None,
                 )
-                if decision.action != BeforeStopAction.COMPLETE:
+                if decision.action != BeforeStopAction.COMPLETE or (
+                    decision.accept_output_limit
+                    and classification.type is StepClassificationType.LENGTH
+                ):
                     yield (
                         await self._event_writer.emit(
                             _before_stop_policy_event(

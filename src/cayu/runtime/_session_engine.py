@@ -322,6 +322,7 @@ from cayu.providers._credential_boundary import (
     provider_cancellation_failures,
 )
 from cayu.providers.base import (
+    ModelFinishReason,
     NativeStructuredOutputSchemaInvalid,
 )
 from cayu.providers.hosted import HostedToolCapabilityError
@@ -499,7 +500,9 @@ from cayu.runtime.loop_policies import (
 )
 from cayu.runtime.model_steps import (
     AssistantStepResult,
+    ModelOutputLimitReached,
     completion_requests_follow_up,
+    model_output_limit_message,
 )
 from cayu.runtime.stop_policy import StopDecision, StopLimit
 from cayu.runtime.tool_completion import (
@@ -8758,6 +8761,23 @@ class SessionEngine(BeforeStopPolicies):
                         if policy_decision is not None:
                             before_stop_decision = policy_decision.decision
                             selected_policy_key = policy_decision.policy_key
+                    if (
+                        before_stop_decision is None
+                        and assistant_step_result.completion.finish_reason
+                        is ModelFinishReason.LENGTH
+                    ):
+                        # A cut-off answer is not a completed turn. A policy can
+                        # continue the turn or accept the truncated answer.
+                        raise ModelOutputLimitReached(
+                            model_output_limit_message(
+                                assistant_step_result.completion,
+                                "its answer",
+                                alternative=(
+                                    "add a before-stop policy that continues the turn "
+                                    "or accepts the truncated answer"
+                                ),
+                            )
+                        )
                     if execution_to_wait is not None and (
                         before_stop_decision is None
                         or before_stop_decision.action == BeforeStopAction.COMPLETE

@@ -39,10 +39,32 @@ class BeforeStopDecision(BaseModel):
     reason: str = "complete"
     message: Message | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    accept_output_limit: bool = False
+    """Complete even though the step stopped at its output token limit.
+
+    Without it, a step with no tool calls whose finish reason is ``length`` fails
+    the run with ``failure_code="model_output_limit"``.
+    """
 
     @classmethod
     def complete(cls, reason: str = "complete", **metadata: Any) -> BeforeStopDecision:
         return cls(action=BeforeStopAction.COMPLETE, reason=reason, metadata=metadata)
+
+    @classmethod
+    def accept_truncated(
+        cls,
+        reason: str = "accept truncated answer",
+        *,
+        metadata: dict[str, Any] | None = None,
+    ) -> BeforeStopDecision:
+        """Complete with an answer that the model's output token limit cut off."""
+
+        return cls(
+            action=BeforeStopAction.COMPLETE,
+            reason=reason,
+            metadata={} if metadata is None else metadata,
+            accept_output_limit=True,
+        )
 
     @classmethod
     def continue_with(
@@ -111,6 +133,8 @@ class BeforeStopDecision(BaseModel):
                 raise ValueError("Continue before-stop decisions require a user message.")
         elif self.message is not None:
             raise ValueError("Only continue before-stop decisions can include a message.")
+        if self.accept_output_limit and self.action != BeforeStopAction.COMPLETE:
+            raise ValueError("Only complete before-stop decisions can accept an output limit.")
         return self
 
 

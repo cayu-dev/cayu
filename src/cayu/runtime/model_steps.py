@@ -24,6 +24,28 @@ class StepClassificationType(StrEnum):
     THINK_ONLY = "think_only"
 
 
+class ModelOutputLimitReached(RuntimeError):
+    """A model step stopped at its output token limit and its output was unusable.
+
+    Runs that fail with it carry ``failure_code="model_output_limit"``.
+    """
+
+
+def model_output_limit_message(
+    completion: ModelCompletion, what: str, *, alternative: str | None = None
+) -> str:
+    """Name an output-limit stop the same way wherever the runtime reports one."""
+
+    raw = completion.raw_finish_reason or completion.finish_reason.value
+    remedy = "Raise the model's output token limit"
+    if alternative is not None:
+        remedy += f", or {alternative}"
+    return (
+        f"The model stopped at its output token limit (finish reason {raw!r}) "
+        f"before it finished {what}. {remedy}."
+    )
+
+
 @dataclass(frozen=True)
 class AssistantStepResult:
     session_id: str

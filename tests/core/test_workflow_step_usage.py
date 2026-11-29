@@ -9,6 +9,7 @@ from cayu import AgentSpec, CayuApp
 from cayu.evals import ScriptedModelProvider
 from cayu.events import Event, EventType
 from cayu.providers import ModelFinishReason, ModelStreamEvent
+from cayu.runtime.loop_policies import BeforeStopContext, BeforeStopDecision, LoopPolicy
 from cayu.workflows import StepResult, StepUsage, WorkflowBase, WorkflowSpec, step
 from cayu.workflows.workflow import _StepRunEventState
 
@@ -20,6 +21,11 @@ class _Workflow(WorkflowBase):
         ctx = self.context(session_id)
         yield await ctx.start()
         yield await ctx.completed()
+
+
+class _AcceptTruncated(LoopPolicy):
+    async def before_stop(self, context: BeforeStopContext) -> BeforeStopDecision:
+        return BeforeStopDecision.accept_truncated()
 
 
 def _usage(input_tokens: int, output_tokens: int, *, cached: int, reasoning: int) -> dict:
@@ -61,7 +67,10 @@ def _app() -> tuple[CayuApp, ScriptedModelProvider]:
         name="openai",
     )
     app.register_provider(provider, default=True)
-    app.register_agent(AgentSpec(name="writer", model="scripted-model"))
+    # A cut-off final answer fails the run unless a policy accepts it.
+    app.register_agent(
+        AgentSpec(name="writer", model="scripted-model"), loop_policies=[_AcceptTruncated()]
+    )
     return app, provider
 
 

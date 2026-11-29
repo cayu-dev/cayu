@@ -9616,6 +9616,7 @@ instead of matching error text:
 | Code | Where | Meaning |
 | --- | --- | --- |
 | `provider_stream_capacity_exhausted` | `RunOutcome`, `session.failed` | A model call found `ProviderStreamDeadlines.max_concurrent_streams` streams already open in the process and failed before reaching the provider. |
+| `model_output_limit` | `RunOutcome`, `session.failed` | A model step stopped at its output token limit (finish reason `length`) before it produced a usable answer. Raise the provider's output token limit, or see [Before-Stop Loop Policies](#before-stop-loop-policies). |
 | `tool_output_too_large` | `ToolCallSummary` | The tool's result was over its `max_terminal_payload_bytes` bound or the durable record limit, and the call failed with a bounded result. |
 
 The codes are plain strings, so a code added later still reads on an older
@@ -9771,6 +9772,11 @@ boundary. Without a terminal event its status remains `INTERRUPTED`.
   dedicated approval/input/recovery/delegation action; `None` means ordinary
   resumability was not established. These hints confer no authority and do not
   bypass current access, checkpoint or execution-profile checks.
+- `finish_reason` is the normalized finish reason of the last completed model
+  step (`"stop"`, `"tool_calls"`, `"length"` and so on), or `None` when none
+  completed. A run whose final answer stopped at the output token limit fails
+  with `failure_code="model_output_limit"`; a run that a policy let complete
+  anyway keeps `finish_reason="length"`.
 - `limit_reached` names the run or budget limit that stopped the run
   (`"output_tokens"`, `"estimated_cost"` and so on): the interruption's `limit`
   when the run ended `INTERRUPTED` at a limit, else `None`. A limit reached
@@ -9845,8 +9851,11 @@ types are:
 - `invalid`: the step had no visible content, tool calls, or provider state.
 
 This classification is observability and policy input. The default runtime loop
-continues on tool calls and on `end_turn=false`; otherwise it retains the
-existing no-tool terminal behavior. Repair policies, structured-output retry,
+continues on tool calls and on `end_turn=false`. A no-tool step classified
+`length` does not complete the run: its answer was cut off, so unless a
+before-stop policy continues the turn or accepts the truncated answer, the run
+fails with `failure_code="model_output_limit"` and an error naming the output
+token limit. Other no-tool steps keep the existing terminal behavior. Repair policies, structured-output retry,
 length continuation, and goal/task gates should build on this typed step outcome
 instead of parsing raw provider payloads or guessing from transcript shape.
 
@@ -9890,6 +9899,17 @@ Construct these validated results with `BeforeStopDecision.complete(...)`,
 `BeforeStopDecision.interrupt(reason, ...)`, or
 `BeforeStopDecision.fail(reason, ...)`. `continue_with(...)` requires a user
 `Message`; the other decisions reject a message payload.
+
+A step classified `length` (the provider stopped at its output token limit with
+no tool calls) fails the run with `failure_code="model_output_limit"` when no
+policy selects a decision. A policy that wants the turn to go on returns
+`continue_with(...)`, for example asking the model to continue where it
+stopped. A policy that accepts the cut-off answer returns
+`BeforeStopDecision.accept_truncated(reason, ...)`, a `complete` decision with
+`accept_output_limit=True`; for a `length` step it is selected like a
+non-`complete` decision and the run completes. A plain `complete(...)` does not
+accept a truncated answer, and `accept_output_limit` is rejected on any other
+action.
 
 Cayu emits durable `custom.loop.before_stop.started`,
 `custom.loop.before_stop.completed`, `custom.loop.before_stop.selected`, and

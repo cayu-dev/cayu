@@ -66,6 +66,10 @@ class RunFailureCode(StrEnum):
     """A model call found ``ProviderStreamDeadlines.max_concurrent_streams``
     streams already open in the process and failed before reaching the provider."""
 
+    MODEL_OUTPUT_LIMIT = "model_output_limit"
+    """A model step stopped at its output token limit (finish reason ``length``)
+    before it produced a usable answer or structured output."""
+
     TOOL_OUTPUT_TOO_LARGE = "tool_output_too_large"
     """A tool returned a result over its ``ToolSpec.max_terminal_payload_bytes``
     bound or the durable record limit, and the call failed with a bounded result."""
@@ -80,9 +84,11 @@ def failure_code_of(error: BaseException) -> RunFailureCode | None:
 
     from cayu._exception_groups import exception_cause, iter_exception_tree
     from cayu.providers.deadlines import ProviderStreamCapacityExhausted
+    from cayu.runtime.model_steps import ModelOutputLimitReached
 
     codes: dict[type[BaseException], RunFailureCode] = {
         ProviderStreamCapacityExhausted: RunFailureCode.PROVIDER_STREAM_CAPACITY_EXHAUSTED,
+        ModelOutputLimitReached: RunFailureCode.MODEL_OUTPUT_LIMIT,
     }
     pending: list[BaseException] = [error]
     seen: set[int] = set()
@@ -183,6 +189,9 @@ class RunOutcome:
       including valid JSON ``null``, or ``None`` when the run had no validated output.
     - ``tool_completion`` is the successful final tool's durable host-rendering basis,
       or ``None`` for ordinary model completion. It does not synthesize ``final_text``.
+    - ``finish_reason`` is the provider-neutral finish reason of the last completed
+      model step (``"stop"``, ``"tool_calls"``, ``"length"`` and so on), or ``None``
+      when no model step completed.
     - ``interaction_id`` identifies the interaction that produced ``final_text`` or
       the final interaction-scoped terminal outcome.
     """
@@ -206,6 +215,7 @@ class RunOutcome:
     interruption: RunInterruption | None = None
     failure_code: str | None = None
     failure: RunFailure | None = None
+    finish_reason: str | None = None
 
     def __post_init__(self) -> None:
         if self.failure is not None:
@@ -400,6 +410,7 @@ class _OutcomeCollector:
         self.failure_code: str | None = None
         self.tool_completion: ToolCompletionResult | None = None
         self.structured_output: StructuredOutputResult | None = None
+        self.finish_reason: str | None = None
         self.projection = InvocationProjection()
 
     def observe(self, event: Event) -> None:
@@ -414,6 +425,7 @@ class _OutcomeCollector:
             self.tool_completion = self.structured_output = None
             self.current_turn_text = []
             self.final_text = ""
+            self.finish_reason = None
         elif event.type == EventType.MODEL_STARTED:
             self.current_turn_text = []
             self.final_text = ""
@@ -423,6 +435,9 @@ class _OutcomeCollector:
                 self.current_turn_text.append(delta)
         elif event.type == EventType.MODEL_COMPLETED:
             self.final_text = "".join(self.current_turn_text)
+            completion = payload.get("completion")
+            reason = completion.get("finish_reason") if isinstance(completion, dict) else None
+            self.finish_reason = reason if isinstance(reason, str) else None
         elif event.type == EventType.STRUCTURED_OUTPUT_VALIDATED:
             self.structured_output = StructuredOutputResult(
                 output=copy_json_value(payload.get("output"), "structured_output"),
@@ -464,6 +479,7 @@ class _OutcomeCollector:
             tool_completion=self.tool_completion,
             error_detail=self.error_detail,
             failure_code=self.failure_code,
+            finish_reason=self.finish_reason,
             interruption=None if interruption is None else RunInterruption(**interruption),
             failure=None if failure is None else RunFailure(**failure),
             **projection,
