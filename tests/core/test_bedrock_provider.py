@@ -2380,3 +2380,110 @@ async def test_bedrock_runtime_persists_message_stop_before_stalled_optional_tai
     assert EventType.MODEL_RETRY not in {event.type for event in observed}
     assert await app.session_store.load_active_model_completion_stage(session_id) is None
     assert stream.closed is True
+
+
+class _BarrierBedrockClient(FakeBedrockClient):
+    """Each stream opens only once every other stream has opened too."""
+
+    def __init__(self, parties: int) -> None:
+        super().__init__(
+            [
+                {"messageStart": {"role": "assistant"}},
+                {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "ok"}}},
+                {"contentBlockStop": {"contentBlockIndex": 0}},
+                {"messageStop": {"stopReason": "end_turn"}},
+            ]
+        )
+        self.barrier = threading.Barrier(parties, timeout=10)
+
+    def converse_stream(self, **kwargs: Any) -> dict[str, Any]:
+        self.barrier.wait()
+        return super().converse_stream(**kwargs)
+
+
+@pytest.mark.anyio
+async def test_bedrock_streams_do_not_wait_for_the_default_executor() -> None:
+    # A one-thread default executor: if streams held its threads, the second
+    # stream could never open and the barrier would break.
+    from concurrent.futures import ThreadPoolExecutor
+
+    loop = asyncio.get_running_loop()
+    executor = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(executor)
+    parties = 3
+    client = _BarrierBedrockClient(parties)
+    provider = BedrockProvider(client=client)
+    request = ModelRequest(model="anthropic.claude-test", messages=[Message.text("user", "Hi")])
+
+    async def consume() -> list[Any]:
+        return [event async for event in provider.stream(request)]
+
+    try:
+        results = await asyncio.wait_for(
+            asyncio.gather(*(consume() for _ in range(parties))), timeout=20
+        )
+    finally:
+        executor.shutdown(wait=False)
+    for events in results:
+        assert events[-1].completion is not None
+    assert len(client.converse_calls) == parties
+
+
+class _GatedBedrockClient(FakeBedrockClient):
+    """The first stream blocks in ``converse_stream`` until ``release`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            [
+                {"messageStart": {"role": "assistant"}},
+                {"messageStop": {"stopReason": "end_turn"}},
+            ]
+        )
+        self.release = threading.Event()
+        self.finished = threading.Event()
+        self.calls = 0
+
+    def converse_stream(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls += 1
+        if self.calls == 1:
+            self.release.wait(10)
+            self.finished.set()
+        return super().converse_stream(**kwargs)
+
+
+def test_bedrock_stream_outliving_its_loop_releases_admission_when_it_finishes() -> None:
+    client = _GatedBedrockClient()
+    provider = BedrockProvider(
+        client=client,
+        stream_deadlines=ProviderStreamDeadlines(
+            transport_idle_timeout_s=0.2,
+            protocol_idle_timeout_s=0.2,
+            semantic_progress_timeout_s=0.2,
+            absolute_stream_timeout_s=0.3,
+            max_concurrent_streams=1,
+        ),
+        stream_close_timeout_s=0.1,
+    )
+    request = ModelRequest(model="anthropic.claude-test", messages=[Message.text("user", "Hi")])
+    existing_owners = set(provider_deadlines_module._PROVIDER_DEADLINE_AWAIT_OWNERS)
+
+    async def consume() -> list[Any]:
+        return [event async for event in provider.stream(request)]
+
+    # The first stream times out while its read is still blocked, and its loop closes.
+    first = asyncio.run(consume())
+    assert first[-1].type is ModelStreamEventType.ERROR
+    assert provider_deadlines_module._PROVIDER_DEADLINE_AWAIT_OWNERS - existing_owners
+
+    client.release.set()
+    assert client.finished.wait(5)
+    deadline = time.monotonic() + 5
+    while (
+        provider_deadlines_module._PROVIDER_DEADLINE_AWAIT_OWNERS - existing_owners
+        and time.monotonic() < deadline
+    ):
+        time.sleep(0.02)
+    assert not provider_deadlines_module._PROVIDER_DEADLINE_AWAIT_OWNERS - existing_owners
+
+    second = asyncio.run(consume())
+    assert second[-1].completion is not None

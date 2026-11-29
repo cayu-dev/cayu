@@ -3,13 +3,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
 import hashlib
 import importlib
 import json
 import math
 import re
 import threading
-from collections.abc import AsyncIterator, Mapping, Sequence
+import time
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
 from typing import Any, Literal, get_args
@@ -1437,6 +1439,120 @@ def _model_tool_arguments(raw_input: str) -> dict[str, Any] | None:
         return None
 
 
+class _StreamThreadFuture(asyncio.Future[Any]):
+    """An event-loop Future settled from a stream thread, even after the loop closes.
+
+    It keeps its done callbacks and notes which ones ran. When the loop closes
+    before running them (the thread finished after the loop, or the loop stopped
+    first), the thread runs the rest itself; that is what releases provider stream
+    admission for an abandoned read.
+    """
+
+    def __init__(self, *, loop: asyncio.AbstractEventLoop) -> None:
+        super().__init__(loop=loop)
+        # Each entry is [callback, context]; it leaves the list when it runs or is removed.
+        self._pending_callbacks: list[list[Any]] = []
+        self._callback_lock = threading.Lock()
+
+    def add_done_callback(self, fn: Callable[[Any], object], *, context: Any = None) -> None:
+        entry: list[Any] = [fn, context]
+        with self._callback_lock:
+            self._pending_callbacks.append(entry)
+        super().add_done_callback(lambda _future: self._run_callback(entry), context=context)
+
+    def remove_done_callback(self, fn: Callable[[Any], object]) -> int:
+        with self._callback_lock:
+            kept = [entry for entry in self._pending_callbacks if entry[0] != fn]
+            removed = len(self._pending_callbacks) - len(kept)
+            self._pending_callbacks = kept
+        # The registered wrappers stay with the base Future; they find no entry and return.
+        return removed
+
+    def _take_callback(self, entry: list[Any]) -> bool:
+        with self._callback_lock:
+            for index, pending in enumerate(self._pending_callbacks):
+                if pending is entry:
+                    del self._pending_callbacks[index]
+                    return True
+        return False
+
+    def _run_callback(self, entry: list[Any]) -> None:
+        if self._take_callback(entry):
+            entry[0](self)
+
+    def _settle(self, result: Any, error: BaseException | None) -> None:
+        if self.done():
+            return
+        if error is None:
+            self.set_result(result)
+        else:
+            self.set_exception(error)
+
+    def _settle_after_loop_closed(self, result: Any, error: BaseException | None) -> None:
+        # Scheduling callbacks on the closed loop raises after the state is set.
+        with contextlib.suppress(RuntimeError):
+            self._settle(result, error)
+        with self._callback_lock:
+            pending = self._pending_callbacks
+            self._pending_callbacks = []
+        for callback, context in pending:
+            with contextlib.suppress(Exception):
+                if context is None:
+                    callback(self)
+                else:
+                    context.run(callback, self)
+
+
+_STREAM_THREAD_SETTLE_POLL_S = 0.05
+
+
+def _run_in_stream_thread(function: Callable[[], Any]) -> asyncio.Future[Any]:
+    """Run a blocking stream call on a thread of its own and await it as a Future.
+
+    A Bedrock stream blocks a thread for as long as it is open. On the event loop's
+    default executor (``asyncio.to_thread``) that would cap concurrent streams at
+    the executor's size, a few dozen, and further streams, their closes and every
+    other ``to_thread`` call in the process would wait for a free thread without
+    any error. Provider stream admission
+    (``ProviderStreamDeadlines.max_concurrent_streams``) already bounds how many
+    streams are open, so each one gets its own daemon thread.
+
+    A call that outlives its event loop still settles the Future and runs its done
+    callbacks, so the admission it holds is released when the thread finishes.
+    """
+
+    loop = asyncio.get_running_loop()
+    future = _StreamThreadFuture(loop=loop)
+    context = contextvars.copy_context()
+
+    def run() -> None:
+        try:
+            result = context.run(function)
+        except BaseException as exc:
+            outcome: tuple[Any, BaseException | None] = (None, exc)
+        else:
+            outcome = (result, None)
+        try:
+            loop.call_soon_threadsafe(future._settle, *outcome)
+        except RuntimeError:  # The loop already closed.
+            future._settle_after_loop_closed(*outcome)
+            return
+        # A loop that stops and closes before running the settlement or the done
+        # callbacks drops them; finish them here once it has closed.
+        while True:
+            with future._callback_lock:
+                finished = future.done() and not future._pending_callbacks
+            if finished:
+                return
+            if loop.is_closed():
+                future._settle_after_loop_closed(*outcome)
+                return
+            time.sleep(_STREAM_THREAD_SETTLE_POLL_S)
+
+    threading.Thread(target=run, name="cayu-bedrock-stream", daemon=True).start()
+    return future
+
+
 async def _boto3_stream_events(
     client: Any,
     payload: Mapping[str, Any],
@@ -1480,8 +1596,8 @@ async def _boto3_stream_events(
         finally:
             put("done", None)
 
-    worker = asyncio.create_task(asyncio.to_thread(consume))
-    close_task: asyncio.Task[Any] | None = None
+    worker = _run_in_stream_thread(consume)
+    close_task: asyncio.Future[Any] | None = None
     deadline_failure: ProviderStreamDeadlineExceeded | None = None
     cleanup_failed = False
     try:
@@ -1526,7 +1642,7 @@ async def _boto3_stream_events(
                 if callable(close):
                     remaining = max(0.0, close_deadline - loop.time())
                     if remaining > 0:
-                        pending_close = asyncio.create_task(asyncio.to_thread(close))
+                        pending_close = _run_in_stream_thread(close)
                         close_task = pending_close
                         try:
                             await asyncio.wait_for(
