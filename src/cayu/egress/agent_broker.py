@@ -32,7 +32,11 @@ import certifi
 import httpcore
 import httpx
 
-from cayu.egress.errors import EgressDestinationDeniedError
+from cayu.egress.errors import (
+    EgressDestinationDeniedError,
+    EgressError,
+    _bounded_denial_reason,
+)
 from cayu.egress.proxy_exposure import HttpProxyEndpoint
 
 #: The server name the listener presents a certificate for, from its session CA.
@@ -42,8 +46,6 @@ AGENT_BROKER_UPSTREAM_HEADER = "Cayu-Upstream-Proxy"
 #: The ports a listener may take: the kernel's ephemeral range.
 AGENT_BROKER_LISTENER_PORTS = range(32768, 61000)
 _UPSTREAM_CREDENTIAL_CONTEXT = b"cayu-agent-broker-upstream"
-# Bounds on the upstream entry's answer to a CONNECT.
-_UPSTREAM_CONNECT_TIMEOUT_S = 10.0
 _THIS_NETWORK = IPv4Network("0.0.0.0/8")
 
 
@@ -218,6 +220,7 @@ class _TunnelTransport(httpx.AsyncHTTPTransport):
             raise RuntimeError("This HTTPX version can't carry the agent broker tunnel.")
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=ssl_context,
+            # Each pool carries exactly one request, so it needs one connection.
             max_connections=1,
             http1=True,
             http2=False,
@@ -245,15 +248,12 @@ class _TunnelBackend(httpcore.AsyncNetworkBackend):
         if port != 443:
             raise EgressDestinationDeniedError("Cayu Cloud's upstream entry reaches only port 443.")
         route = self._route
-        bounded = (
-            _UPSTREAM_CONNECT_TIMEOUT_S
-            if timeout is None
-            else min(timeout, _UPSTREAM_CONNECT_TIMEOUT_S)
-        )
+        # HTTPX's connect timeout bounds each step of the CONNECT, as it bounds a
+        # direct connection's; HttpxUpstream's total deadline bounds the whole request.
         stream = await self._network.connect_tcp(
             route.entry_host,
             route.entry_port,
-            timeout=bounded,
+            timeout=timeout,
             local_address=route.local_address,
         )
         target = f"[{host}]:443" if ":" in host else f"{host}:443"
@@ -275,7 +275,7 @@ class _TunnelBackend(httpcore.AsyncNetworkBackend):
                         (b"Host", target.encode("ascii")),
                         (b"Proxy-Authorization", route.authorization.encode("ascii")),
                     ],
-                    extensions={"timeout": {"connect": bounded, "read": bounded, "write": bounded}},
+                    extensions={"timeout": {"connect": timeout, "read": timeout, "write": timeout}},
                 )
             )
         except BaseException:
@@ -284,11 +284,12 @@ class _TunnelBackend(httpcore.AsyncNetworkBackend):
         if response.status == 200:
             return response.extensions["network_stream"]
         await connection.aclose()
+        answer = _entry_answer(response)
         if response.status == 403:
             raise EgressDestinationDeniedError(
-                "Cayu Cloud's upstream entry refused the destination."
+                f"Cayu Cloud's upstream entry refused the destination ({answer})."
             )
-        raise httpcore.ConnectError("Cayu Cloud's upstream entry didn't connect the destination.")
+        raise AgentBrokerEntryRefusedError(answer)
 
     async def connect_unix_socket(self, *args: Any, **kwargs: Any) -> httpcore.AsyncNetworkStream:
         del args, kwargs
@@ -296,6 +297,29 @@ class _TunnelBackend(httpcore.AsyncNetworkBackend):
 
     async def sleep(self, seconds: float) -> None:
         await self._network.sleep(seconds)
+
+
+class AgentBrokerEntryRefusedError(EgressError):
+    """Cayu Cloud's upstream entry answered a CONNECT with something other than 200 or 403.
+
+    ``reason`` carries the entry's status and reason phrase, as untrusted text made
+    printable and bounded like a denial reason; the broker answers it as a 502
+    ``upstream_entry_refused`` and records it. The entry names its own reason (such
+    as ``upstream_tunnel_limit``) only in Cloud's broker log lines for the sandbox.
+    """
+
+    def __init__(self, answer: str) -> None:
+        self.reason = _bounded_denial_reason(
+            f"Cayu Cloud's upstream entry didn't connect the destination ({answer}); "
+            "the sandbox's sandbox_egress_refused log lines in Cayu Cloud name why."
+        )
+        super().__init__(self.reason)
+
+
+def _entry_answer(response: httpcore.Response) -> str:
+    phrase = response.extensions.get("reason_phrase", b"")
+    text = phrase.decode("latin-1") if isinstance(phrase, bytes) else ""
+    return f"{response.status} {text}".strip()
 
 
 class _ClosingStream(httpx.AsyncByteStream):
@@ -320,6 +344,7 @@ __all__ = [
     "AGENT_BROKER_LISTENER_NAME",
     "AGENT_BROKER_LISTENER_PORTS",
     "AGENT_BROKER_UPSTREAM_HEADER",
+    "AgentBrokerEntryRefusedError",
     "AgentBrokerRoute",
     "AgentBrokerUpstreamTransport",
     "agent_broker_route",

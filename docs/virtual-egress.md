@@ -1537,8 +1537,10 @@ The install must offer the mode; a sandbox create answers 422
 `egress_mode_unsupported` otherwise. For each session the adapter:
 
 - starts a listener on this pod's IPv4 address (`listener_host`, or the address
-  the pod's host name resolves to) on a random port from 32768 to 60999, with a
-  fresh session CA and a fresh 32-byte transport token;
+  the pod's host name resolves to) on a port from 32768 to 60999, the range the
+  contract opens: from a random one on, skipping taken ports, and failing only when
+  the whole range is taken. Each gets a fresh session CA and a fresh 32-byte
+  transport token;
 - creates the sandbox with `egress` `agent_broker` naming that address, port and
   token and the CA's public certificate. Cloud keeps the token only while the
   sandbox lives and never returns it; nothing Cloud holds enters the sandbox.
@@ -1559,12 +1561,17 @@ then sends the transport preamble
 (`CONNECT cayu-transport.invalid:443` with `Proxy-Authorization: Basic
 base64("cayu:" + token)`) and `Cayu-Upstream-Proxy: http://<address>:<port>`,
 the session's upstream entry, which must be a non-public IPv4 address. Until both
-pass, within ten seconds, the listener reads nothing more and answers nothing;
-a wrong token, a missing or malformed upstream, a repeated header or a head over
-the usual size limits closes the connection. The token is compared in constant
-time, and each sandbox's listener has its own CA and token. Every later wait is
-bounded too, and connections over the listener's limit (`max_connections`) are
-closed unanswered. The sandbox's own CONNECT then runs inside that TLS as on any
+pass the listener reads nothing more and answers nothing: a handshake or preamble
+over the proxy's usual time and size limits for a TLS handshake and a request
+head, a wrong token, a missing or malformed upstream or a repeated header closes
+the connection. So does a connection over the listener's connection limit
+(`max_connections`, the proxy's usual default), which covers connections before
+and after authentication, as on the other listeners. Each such close is logged as
+a warning from `cayu.egress.proxy_server` that names the limit or check, so a
+legitimate connection that was refused can be told apart; nothing the peer sent is
+logged. The token is compared in constant time, and each sandbox's listener has
+its own CA and token. After authentication every wait has the proxy's usual
+bounds, and a refusal answers with its reason in `X-Cayu-Egress-Error`. The sandbox's own CONNECT then runs inside that TLS as on any
 listener: 200, or 403 `destination_denied`. A connection that ends after the
 preamble (Cloud's probe) is not an error.
 
@@ -1577,8 +1584,11 @@ the request's server name. The derived credential means what the Agent sends
 Cloud in the clear is never what Cloud proves itself with. The transport reads no
 proxy settings from the environment, never retries or connects directly, and
 follows no redirect; a request that didn't come in on such a connection fails,
-the entry's 403 is a `destination_denied` refusal, and any other answer is an
-upstream connection failure. Routes to private origins (`HttpxUpstream(routes=...)`)
+the entry's 403 is a `destination_denied` refusal and any other answer a 502
+`upstream_entry_refused`, each with the entry's status and reason phrase in its
+reason (Cloud names its own reason, such as `upstream_tunnel_limit`, in the
+sandbox's `sandbox_egress_refused` log lines). The exchange has no bound of its
+own beyond the upstream's total deadline and HTTPX's per-step timeouts. Routes to private origins (`HttpxUpstream(routes=...)`)
 can't work through the entry, which reaches only public addresses. A factory whose
 upstream is anything else is refused before a listener starts, since that
 upstream could reach destinations from the Agent's own network.

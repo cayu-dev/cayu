@@ -421,6 +421,7 @@ class SandboxAgentBrokerListener:
         }
 
 
+# The contract's bound on an agent broker CA: one PEM certificate of at most 8 KiB.
 _MAX_CA_CERTIFICATE_CHARS = 8 * 1024
 #: Cloud's bound on each id a sandbox's ``provenance`` names.
 MAX_PROVENANCE_ID_CHARS = 256

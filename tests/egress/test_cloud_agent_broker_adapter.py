@@ -529,33 +529,20 @@ class _SessionCa:
         self._authority.close()
 
 
-def test_the_listener_takes_a_random_ephemeral_port_and_retries_a_taken_one(
+def test_the_listener_takes_the_next_free_port_after_a_taken_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import socket
 
-    def bound(port: int) -> socket.socket | None:
-        candidate = socket.socket()
+    taken = socket.socket()
+    for port in range(45000, 46000):
         try:
-            candidate.bind(("127.0.0.1", port))
+            taken.bind(("127.0.0.1", port))
         except OSError:
-            candidate.close()
-            return None
-        return candidate
-
-    held: list[socket.socket] = []
-    for port in range(40000, 40100):
-        candidate = bound(port)
-        if candidate is not None:
-            held.append(candidate)
-        if len(held) == 2:
-            break
-    taken, free = held
+            continue
+        break
     taken.listen()
-    free_port = free.getsockname()[1]
-    free.close()
-    picks = iter([taken.getsockname()[1] - 32768, free_port - 32768])
-    monkeypatch.setattr(adapter_module.secrets, "randbelow", lambda _n: next(picks))
+    monkeypatch.setattr(adapter_module.secrets, "randbelow", lambda _n: port - 32768)
 
     async def run() -> int | None:
         async with (
@@ -566,11 +553,43 @@ def test_the_listener_takes_a_random_ephemeral_port_and_retries_a_taken_one(
             binding = await adapter.prepare(
                 session_id="sess_1", grants=(), broker=_broker(_upstream(origin))
             )
-            port = binding.proxy_port
+            chosen = binding.proxy_port
             await binding.close()
-            return port
+            return chosen
 
     try:
-        assert asyncio.run(run()) == free_port
+        chosen = asyncio.run(run())
     finally:
         taken.close()
+    assert chosen is not None and chosen > port
+
+
+def test_a_full_port_range_is_refused_after_trying_every_port(tmp_path: Path) -> None:
+    import errno
+
+    attempts: list[int] = []
+
+    class Taken:
+        def __init__(self, broker: Any, *, port: int, **_options: Any) -> None:
+            del broker
+            attempts.append(port)
+
+        async def start(self) -> int:
+            raise OSError(errno.EADDRINUSE, "taken")
+
+        async def close(self) -> None:
+            return None
+
+    async def run() -> None:
+        async with (
+            FakeOrigin() as origin,
+            FakeUpstreamEntry("127.0.0.1", "", origin) as entry,
+        ):
+            adapter = _adapter(_cloud(tmp_path, entry), proxy_server_factory=Taken)
+            with pytest.raises(UnsupportedEgressError, match="every port from 32768 to 60999"):
+                await adapter.prepare(
+                    session_id="sess_1", grants=(), broker=_broker(_upstream(origin))
+                )
+
+    asyncio.run(run())
+    assert sorted(attempts) == list(range(32768, 61000))

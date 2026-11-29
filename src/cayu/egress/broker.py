@@ -38,7 +38,7 @@ from cayu.egress._resolution import (
 from cayu.egress._resolution import (
     validated_resolved_address as _validated_resolved_address,
 )
-from cayu.egress.agent_broker import AgentBrokerUpstreamTransport
+from cayu.egress.agent_broker import AgentBrokerEntryRefusedError, AgentBrokerUpstreamTransport
 from cayu.egress.credential_kinds import (
     extract_presented_credential,
     supported_credential_kind_descriptor,
@@ -2381,6 +2381,16 @@ class TransparentEgressBroker:
                 exc.reason,
                 authorization_kind=authorization.authorization_kind,
                 error_code="destination_denied",
+            )
+        except AgentBrokerEntryRefusedError as exc:
+            return self._deny(
+                request,
+                authorization.grant_id,
+                authorization.policy_name,
+                502,
+                exc.reason,
+                authorization_kind=authorization.authorization_kind,
+                error_code="upstream_entry_refused",
             )
         except _UpstreamDnsError:
             return self._deny(

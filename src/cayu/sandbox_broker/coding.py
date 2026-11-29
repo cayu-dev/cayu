@@ -156,7 +156,9 @@ BROKERED_SANDBOX_LEASE_ENV = "CAYU_CLOUD_SANDBOX_LEASE_SECONDS"
 _LOGGER = logging.getLogger(__name__)
 DEFAULT_IMAGE = "coding-python"
 DEFAULT_LEASE_SECONDS = 900
-# Cloud fails a sandbox still provisioning after five minutes.
+# Cloud's contract tells clients to wait up to queue_seconds plus 330 seconds for
+# ``ready``: its provisioning limit counts from the provider submission, after any
+# queueing, so the queue time a create asks for is added to this.
 DEFAULT_READY_TIMEOUT_SECONDS = 330.0
 # How often a queued sandbox's position is read, and reported when unchanged, while
 # lifecycle progress is reported.

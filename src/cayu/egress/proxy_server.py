@@ -66,14 +66,12 @@ _BROKER_TIMEOUT_S = 60.0
 # Forwarded requests wait for the broker's own upstream deadline plus this margin.
 _BROKER_RESPONSE_MARGIN_S = 30.0
 _TRANSPORT_TUNNEL_TARGET = "cayu-transport.invalid:443"
-# TLS and the authenticated preamble of an agent broker connection must both
-# complete within this; once authenticated it gets the usual per-wait bounds.
-_AGENT_BROKER_PREAMBLE_TIMEOUT_S = 10.0
-_AGENT_BROKER_RELAY_CHUNK_BYTES = 64 * 1024
+# The agent broker relay reads at most one TLS record's plaintext at a time
+# (2**14 bytes, RFC 8446 section 5.1), which is all one SSL read returns.
+_TLS_MAX_RECORD_PLAINTEXT_BYTES = 2**14
 _AGENT_BROKER_PREAMBLE_UNIQUE_HEADERS = frozenset(
     {"proxy-authorization", _agent_broker.AGENT_BROKER_UPSTREAM_HEADER.lower()}
 )
-_AGENT_BROKER_RELAY_JOIN_S = 5.0
 _PLAIN_HTTP_DENIAL_RESPONSE = (
     "HTTP/1.1 403 Forbidden\r\n"
     f"{CAYU_EGRESS_ERROR_HEADER}: destination_denied\r\n"
@@ -368,6 +366,7 @@ class TransparentEgressProxyServer:
         self._sockets: list[socket.socket] = []
         self._executor = ThreadPoolExecutor(max_workers=max_workers)
         self._connection_slots = threading.BoundedSemaphore(max_workers)
+        self._connection_limit = max_workers
         self._accept_threads: list[threading.Thread] = []
         self._stop = threading.Event()
         self._connections: set[socket.socket] = set()
@@ -568,7 +567,10 @@ class TransparentEgressProxyServer:
                     conn.close()
                 continue
             if not self._connection_slots.acquire(blocking=False):
-                # An agent broker listener answers nothing before TLS and the token check.
+                # An agent broker listener answers nothing before TLS and the token
+                # check, so its operator is told instead.
+                if self._agent_broker_listener:
+                    _log_agent_broker_refusal("connection_limit", limit=self._connection_limit)
                 with contextlib.suppress(Exception):
                     if not self._agent_broker_listener:
                         _send_all(
@@ -657,12 +659,13 @@ class TransparentEgressProxyServer:
 
         TLS for ``AGENT_BROKER_LISTENER_NAME`` from the session CA comes first,
         then the transport preamble with this listener's token and the session's
-        upstream entry. Until both pass, within one deadline, nothing is parsed
-        or answered: any failure closes the connection. The sandbox's CONNECT
-        then runs inside that TLS as it would on a plain connection.
+        upstream entry. Each is bounded as on every other listener: the handshake
+        by ``_TLS_HANDSHAKE_TIMEOUT_S``, the preamble by ``_read_head``'s time and
+        size limits. Until both pass nothing is answered: any failure closes the
+        connection, and is logged with the limit or check that refused it. The
+        sandbox's CONNECT then runs inside that TLS as on a plain connection.
         """
 
-        deadline = time.monotonic() + _AGENT_BROKER_PREAMBLE_TIMEOUT_S
         context = self._authority.server_ssl_context(
             _agent_broker.AGENT_BROKER_LISTENER_NAME, stop=self._stop
         )
@@ -672,20 +675,30 @@ class TransparentEgressProxyServer:
             return
         try:
             try:
-                _complete_tls_handshake(
-                    outer, stop=self._stop, timeout_s=deadline - time.monotonic()
-                )
+                _complete_tls_handshake(outer, stop=self._stop, timeout_s=_TLS_HANDSHAKE_TIMEOUT_S)
+            except _ProxyProtocolError as exc:
+                _log_agent_broker_refusal(exc.error_code)
+                return
+            except OSError:
+                _log_agent_broker_refusal("tls_handshake_failed")
+                return
+            try:
                 request_line, headers = _read_head(
                     outer,
                     stop=self._stop,
-                    timeout_s=deadline - time.monotonic(),
+                    timeout_s=_REQUEST_HEAD_TIMEOUT_S,
                     unique=_AGENT_BROKER_PREAMBLE_UNIQUE_HEADERS,
                 )
-            except (_ProxyProtocolError, OSError):
+            except _ProxyProtocolError as exc:
+                _log_agent_broker_refusal(exc.error_code)
+                return
+            except OSError:
+                _log_agent_broker_refusal("preamble_read_failed")
                 return
             route = self._agent_broker_route(request_line, headers)
             if route is None:
-                _logger.debug("Rejected unauthenticated agent broker connection.")
+                if request_line:
+                    _log_agent_broker_refusal("preamble_not_authenticated")
                 return
             with self._connections_lock:
                 self._authenticated_transports += 1
@@ -763,10 +776,10 @@ class TransparentEgressProxyServer:
         finally:
             self._discard_tracked_connection(inner)
             _shutdown(inner)
-            relay.join(_AGENT_BROKER_RELAY_JOIN_S)
-            if relay.is_alive():
-                _interrupt(outer)
-                relay.join(_AGENT_BROKER_RELAY_JOIN_S)
+            # The relay ends once it has passed on what the handler wrote and read
+            # its end: each of its waits is a poll of the stop signal, and each
+            # write is bounded by _REQUEST_BODY_TIMEOUT_S, as on other listeners.
+            relay.join()
             relay_end.close()
 
     def _handle_connection(self, conn: socket.socket) -> None:
@@ -1627,6 +1640,21 @@ def _send_protocol_rejection(
         _send_all(sock, response, stop=stop, timeout_s=1.0)
 
 
+def _log_agent_broker_refusal(reason: str, *, limit: int | None = None) -> None:
+    """Say why an unauthenticated agent broker connection was closed unanswered.
+
+    ``reason`` names the limit or check (``connection_limit``, ``tls_handshake_timeout``,
+    ``request_head_timeout``, ``request_head_too_large`` and the other head limits,
+    ``preamble_not_authenticated``); nothing the peer sent is logged.
+    """
+
+    _logger.warning(
+        "Cayu agent broker listener closed a connection before authentication: %s%s.",
+        reason,
+        "" if limit is None else f" ({limit})",
+    )
+
+
 def _relay_tunnel(outer: ssl.SSLSocket, relay_end: socket.socket, stop: threading.Event) -> None:
     """Carry bytes both ways between a TLS connection and a socket pair's end.
 
@@ -1651,7 +1679,7 @@ def _relay_tunnel(outer: ssl.SSLSocket, relay_end: socket.socket, stop: threadin
                 destination = relay_end if source is outer else outer
                 source.settimeout(_SOCKET_POLL_INTERVAL_S)
                 try:
-                    data = source.recv(_AGENT_BROKER_RELAY_CHUNK_BYTES)
+                    data = source.recv(_TLS_MAX_RECORD_PLAINTEXT_BYTES)
                 except (TimeoutError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
                     continue
                 if not data:

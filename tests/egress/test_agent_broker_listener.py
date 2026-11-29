@@ -150,7 +150,10 @@ def test_a_sandbox_request_reaches_its_destination_only_through_the_upstream_ent
         assert secret not in logged
 
 
-@pytest.mark.parametrize(("refuse", "status"), [(403, b"HTTP/1.1 403 "), (502, b"HTTP/1.1 502 ")])
+@pytest.mark.parametrize(
+    ("refuse", "status"),
+    [(403, b"HTTP/1.1 403 "), (502, b"HTTP/1.1 502 "), (503, b"HTTP/1.1 502 ")],
+)
 def test_a_destination_the_entry_refuses_is_refused_to_the_sandbox(
     refuse: int, status: bytes
 ) -> None:
@@ -179,10 +182,12 @@ def test_a_destination_the_entry_refuses_is_refused_to_the_sandbox(
     answer = asyncio.run(run())
 
     assert answer.startswith(status)
+    # The entry's own answer reaches the sandbox and the decision record.
+    assert f"({refuse} Refused)".encode() in answer
     if refuse == 403:
         assert b"destination_denied" in answer
     else:
-        assert b"upstream_connect_failed" in answer
+        assert b"upstream_entry_refused" in answer
 
 
 def test_each_connection_uses_the_upstream_entry_its_own_preamble_names() -> None:
@@ -372,9 +377,13 @@ def test_nothing_is_read_or_answered_before_tls() -> None:
 
 
 @pytest.mark.parametrize("stage", ["before_tls", "before_preamble", "after_preamble"])
-def test_every_wait_on_the_listener_is_bounded(monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
-    monkeypatch.setattr(proxy_server_module, "_AGENT_BROKER_PREAMBLE_TIMEOUT_S", 0.5)
+def test_every_wait_on_the_listener_is_bounded(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, stage: str
+) -> None:
+    # The listener's waits are the proxy's own limits for a TLS handshake and a head.
+    monkeypatch.setattr(proxy_server_module, "_TLS_HANDSHAKE_TIMEOUT_S", 0.5)
     monkeypatch.setattr(proxy_server_module, "_REQUEST_HEAD_TIMEOUT_S", 0.5)
+    caplog.set_level(logging.WARNING, logger="cayu.egress.proxy_server")
 
     async def run() -> tuple[bytes, float]:
         async with FakeOrigin() as origin:
@@ -409,12 +418,22 @@ def test_every_wait_on_the_listener_is_bounded(monkeypatch: pytest.MonkeyPatch, 
 
     answer, waited = asyncio.run(run())
 
-    # Before the preamble passes nothing is answered; after it, a timeout may be.
-    assert answer == b"" or (stage == "after_preamble" and answer.startswith(b"HTTP/1.1 408 "))
+    # Before the preamble passes nothing is answered, but the operator is told which
+    # limit closed it; after it, the timeout answers with its reason.
     assert waited < 3.0
+    if stage == "after_preamble":
+        assert answer == b"" or b"X-Cayu-Egress-Error: request_head_timeout" in answer
+    else:
+        assert answer == b""
+        expected = "tls_handshake_timeout" if stage == "before_tls" else "request_head_timeout"
+        assert f"before authentication: {expected}" in caplog.text
 
 
-def test_connections_over_the_limit_are_closed_unanswered() -> None:
+def test_connections_over_the_limit_are_closed_unanswered(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger="cayu.egress.proxy_server")
+
     async def run() -> tuple[bytes, bool]:
         async with FakeOrigin() as origin:
             server = await _listener(_broker(origin), max_workers=1)
@@ -453,6 +472,7 @@ def test_connections_over_the_limit_are_closed_unanswered() -> None:
                 await server.close()
 
     assert asyncio.run(run()) == (b"", True)
+    assert "before authentication: connection_limit (1)" in caplog.text
 
 
 def test_a_request_outside_an_agent_broker_connection_reaches_nothing() -> None:
@@ -560,8 +580,9 @@ def test_a_slow_origin_ends_at_the_upstream_deadline(origin_kind: str) -> None:
 def test_a_sandbox_that_pauses_reading_still_gets_the_whole_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Only the unauthenticated phase has the short deadline; make it shorter than the pause.
-    monkeypatch.setattr(proxy_server_module, "_AGENT_BROKER_PREAMBLE_TIMEOUT_S", 0.5)
+    # The unauthenticated phase's waits don't reach the relay; make them shorter than
+    # the pause.
+    monkeypatch.setattr(proxy_server_module, "_TLS_HANDSHAKE_TIMEOUT_S", 0.5)
     body = b"x" * (24 * 1024 * 1024)
     origin = FakeOrigin(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
 

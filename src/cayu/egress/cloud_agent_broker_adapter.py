@@ -31,8 +31,12 @@ from cayu.egress.broker import HttpxUpstream, TransparentEgressBroker
 from cayu.egress.capabilities import EgressCapabilityClaim, EgressCapabilityEvidence
 from cayu.egress.errors import UnsupportedEgressError
 from cayu.egress.grants import VirtualCredentialGrant
+
+# The same preflight bound as the Kubernetes sandbox adapter, whose preflight this runs.
+from cayu.egress.kubernetes_sandbox_adapter import DEFAULT_PREFLIGHT_TIMEOUT_SECONDS
 from cayu.egress.proxy_server import (
     DEFAULT_EGRESS_PROXY_MAX_CONNECTIONS,
+    SessionCertificateAuthority,
     validate_egress_proxy_max_connections,
 )
 from cayu.environments._cleanup_handoff import keep_cleanup_owners
@@ -49,15 +53,15 @@ from cayu.sandbox_broker.client import (
     SandboxRecord,
     validate_lease_seconds,
 )
+
+# The brokered sandbox defaults: Cloud's default lease, and the wait Cloud's contract
+# tells clients to allow for a create that doesn't queue.
+from cayu.sandbox_broker.coding import DEFAULT_LEASE_SECONDS, DEFAULT_READY_TIMEOUT_SECONDS
 from cayu.sandbox_broker.lease import SandboxLeaseKeeper
 from cayu.sandbox_broker.runner import BrokeredSandboxRunner, sandbox_capability_claims
 
 #: Where Cayu Cloud writes the CA an ``agent_broker`` sandbox trusts.
 CLOUD_AGENT_BROKER_CA_PATH = "/var/lib/cayu-sandbox/home/.cayu/egress-ca.pem"
-DEFAULT_READY_TIMEOUT_SECONDS = 360.0
-DEFAULT_PREFLIGHT_TIMEOUT_SECONDS = 30
-DEFAULT_LEASE_SECONDS = 900
-_PORT_ATTEMPTS = 16
 # The capabilities this adapter proves itself, never from Cloud's record.
 _BROKER_CLAIMS: dict[str, Literal["denied", "reachable"]] = {
     "deny_by_default_network": "denied",
@@ -215,32 +219,47 @@ class CloudAgentBrokerEgressAdapter(SandboxEgressAdapter):
         return binding
 
     async def _start_listener(self, broker: TransparentEgressBroker, host: str, token: str) -> Any:
-        """Start a listener on a random port of the ephemeral range, retrying a taken one."""
+        """Start a listener on a free port of the ephemeral range, from a random one on.
+
+        Taken ports are skipped in order, so every port of the range is tried at
+        most once before the range counts as full.
+        """
 
         ports = _agent_broker.AGENT_BROKER_LISTENER_PORTS
         loop = self.loop or asyncio.get_running_loop()
-        for _attempt in range(_PORT_ATTEMPTS):
-            port = ports.start + secrets.randbelow(len(ports))
-            server = self.proxy_server_factory(
-                broker,
-                loop=loop,
-                host=host,
-                port=port,
-                max_workers=self.max_connections,
-                transport_auth_token=token.encode("ascii"),
-                agent_broker_listener=True,
+        # One session CA for every attempt; the listener that binds takes it over.
+        authority = SessionCertificateAuthority()
+        first = secrets.randbelow(len(ports))
+        try:
+            for offset in range(len(ports)):
+                port = ports[(first + offset) % len(ports)]
+                server = self.proxy_server_factory(
+                    broker,
+                    loop=loop,
+                    host=host,
+                    port=port,
+                    max_workers=self.max_connections,
+                    transport_auth_token=token.encode("ascii"),
+                    agent_broker_listener=True,
+                    authority=authority,
+                    owns_authority=False,
+                )
+                try:
+                    await server.start()
+                except OSError as error:
+                    await server.close()
+                    if error.errno == errno.EADDRINUSE:
+                        continue
+                    raise
+                server.adopt_authority_ownership(authority)
+                return server
+            raise UnsupportedEgressError(
+                "Cayu Cloud agent broker egress found every port from "
+                f"{ports.start} to {ports.stop - 1} taken on this pod; free one for its listener."
             )
-            try:
-                await server.start()
-            except OSError as error:
-                await server.close()
-                if error.errno == errno.EADDRINUSE:
-                    continue
-                raise
-            return server
-        raise UnsupportedEgressError(
-            "Cayu Cloud agent broker egress found no free port for its listener."
-        )
+        except BaseException:
+            authority.close()
+            raise
 
     async def create_runner(self, request: VirtualEgressRunnerRequest) -> Runner:
         if request.runner_kind != self.runner_kind:
