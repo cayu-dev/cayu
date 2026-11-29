@@ -9,8 +9,8 @@
     "evals/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "evals/agent.py": "da3badf7fd30d8aff5f129befc7e751472bd48fbb5fa43bbda0527411a009197",
     "pyproject.toml": "99e010dc2c7037266e769ef95b0756bfec9281e4ee8a7ff93d1a2f9001607c6b",
-    "README.md": "63850f7449da3c9f590b4ce665ef2dd7e519824b79851618dae526a89db765d8",
-    "AGENTS.md": "adab903dd84b5d6cf5a93cff82f448cc504321020a30d2c72ff632dee4301cec",
+    "README.md": "3d70e04920facbbcf664625fc5928c3b540f5f3d9b67188c70617635f4dd9185",
+    "AGENTS.md": "b451c496c674fed12f1c92e89e770215299d0c5696984d72c21cfded9d78b5b3",
     ".gitignore": "5445abda44e437cf821fe71cb903c0b165f63bdf7e331e75d93b8e0f83daca92",
     "prompts/__init__.py": "8976b112f24bab9fad5523eb4f81dc2bb5fbc26f6cd60a9f6f88092ade9b83c3",
     "tools/__init__.py": "cb7d16f8eef087d6cb76b20b2f1b3199f0914f88cfb3df5ab601b7849d790ac4",
@@ -82,6 +82,6 @@
     "agents/reviewer.py": "22f690ae401d18d3669e95f10356564fa9ae7d1115cee0736d2800ea5b9dc1bf",
     "tests/test_coding_composition.py": "3b9c5b1515e2061326b2350db91c103e2be2b33e16b2bf4d202b815737a893a5",
     "cayu-objectives.toml": "21d1ff3185bebdcb45c4a0986d136357f50147891684b0ccbd7e28a8a59420ca",
-    ".github/workflows/ci.yml": "121c4a5908cf6e74fad0d2962ae5dcf0aa2ec1972245c1bf50e512ba31c6e946"
+    ".github/workflows/ci.yml": "13f97b0f104fc3c552cbb9391ae8c5dcbfbd4890d4f0783e8bf80f19ea00a243"
   }
 }

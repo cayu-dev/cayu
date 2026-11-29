@@ -34,6 +34,10 @@ _POSTGRES_URL = "postgresql://postgres:postgres@localhost:5432/postgres"
 _HEADER = """\
 # Runs the tests and `cayu check` on every pull request and every push to main.
 # It needs no secrets. `cayu new` wrote it; change it like any other project file.
+#
+# Jobs run on GitHub's ubuntu-latest runners unless the repository or organization
+# variable CI_RUNNER names other runner labels as a JSON list, such as
+# '["self-hosted","linux","x64"]' for your own runners.
 name: CI
 
 on:
@@ -56,7 +60,7 @@ env:
 jobs:
   check:
     name: Tests and checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '["ubuntu-latest"]') }}
     timeout-minutes: 20
     steps:
 """
@@ -99,7 +103,7 @@ _EVALS_WITHOUT_MEMORY = """\
 _WEB_JOB = """
   web:
     name: Web app
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '["ubuntu-latest"]') }}
     timeout-minutes: 15
     defaults:
       run:
@@ -240,8 +244,9 @@ def ci_guidance(plan: ApplicationPlan, files: Mapping[str, str]) -> str:
     return (
         _GUIDANCE_MARKER + f"`{CI_WORKFLOW_PATH}` runs `uv sync`, `uv run --no-sync pytest -q` and "
         f"`{plan.ci_check_command()}` on GitHub Actions for every pull request and every "
-        f"push to `main`. It needs no secrets.{deploy}{image}{web}{evals} Keep it passing, and add a "
-        "command there when the project gains another check.\n"
+        f"push to `main`, on the runners the `CI_RUNNER` variable names (GitHub's "
+        f"`ubuntu-latest` without it). It needs no secrets.{deploy}{image}{web}{evals} "
+        "Keep it passing, and add a command there when the project gains another check.\n"
     )
 
 

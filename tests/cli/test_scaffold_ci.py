@@ -53,6 +53,11 @@ def test_every_preset_gets_a_pinned_workflow_that_needs_no_secrets(
     # 0.13.4 shipped a compromised one.
     (uv_version,) = re.findall(r'^ +version: "(\d+\.\d+\.\d+)"$', workflow, re.MULTILINE)
     assert tuple(map(int, uv_version.split("."))) >= (0, 13, 4)
+    # Every job runs where the CI_RUNNER variable says, on GitHub's runners without it.
+    runs_on = [line.strip() for line in code if line.strip().startswith("runs-on:")]
+    assert runs_on and set(runs_on) == {
+        "runs-on: ${{ fromJSON(vars.CI_RUNNER || '[\"ubuntu-latest\"]') }}"
+    }
     # Only a commented step names a secret; the default run needs none.
     assert not any("secrets." in line for line in code)
     commands = _commands(workflow)
