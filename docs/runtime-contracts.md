@@ -11901,6 +11901,18 @@ after model completions.
 Strict concurrent hard caps use `BudgetLimit.reservation` plus a
 `BudgetLedger`. A reservation declares the maximum input, output, cache-read,
 and cache-write tokens the application is willing to fund for one provider dispatch.
+Before reserving, Cayu holds each model step's output to the smallest positive
+`max_output_tokens` among the reservations it will take (a zero-output reservation
+prices input only and sets no figure). When the adapter reports the cap it will
+send (`ModelProvider.request_controls`) and that cap is within the figure, the
+request is sent as it is. Otherwise its output caps, at the adapter's
+`ModelProvider.output_token_option_path()` and any older cap field beside it, are
+lowered to the figure, never raised. If the adapter would still send more, as
+Anthropic-family adapters do for a thinking budget at or above the figure, the step
+fails before any reservation or dispatch. Every retry attempt is held the same way.
+An adapter that declares no output-token option, or a step whose reservations fund
+no output tokens, leaves the request as it is, and its output can then cost more
+than was reserved.
 Before the provider call, Cayu prices that worst-case step with the same
 price book at one runtime-selected pricing instant, passes that instant to the
 ledger as `effective_at`, then atomically reserves it. For tiered pricing,

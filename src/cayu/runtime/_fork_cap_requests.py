@@ -10,6 +10,9 @@ structured-output schema), which is at least its token count for text; input
 whose tokens bytes cannot bound (files, peer content, tool-result artifacts,
 provider-hosted tools) is refused. Output is clamped through the adapter's own
 output-token option, and an adapter that declares none is refused.
+
+An ordinary step's output is held to its budget reservations the same way, so a
+reservation-bearing budget is never charged more output than it reserved.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from cayu._validation import compact_json_utf8_size
 from cayu.artifacts.attachments import RESOLVED_FILE_ATTACHMENTS_OPTION
 from cayu.budgets.base import (
     BudgetLimit,
+    BudgetReservation,
     _is_fork_controller_session_cap,
     fork_controller_total_owner,
 )
@@ -119,6 +123,92 @@ def bound_fork_cap_request(
     max_input_tokens, max_output_tokens = reserved
     path = _option_path(provider)
     _require_input_within(request, max_input_tokens)
+    return _clamp_output_tokens(request, path, max_output_tokens)
+
+
+class ReservedOutputRequestRefused(ValueError):
+    """A model request would produce more output than its budget reservations fund."""
+
+
+# The option names adapters read an output-token cap from. Lowering one never
+# raises what a request may spend, so a clamp lowers every one it finds beside
+# the adapter's own field: an older alias left above the cap could still win.
+_OUTPUT_CAP_OPTION_NAMES = frozenset(
+    {"max_output_tokens", "max_tokens", "max_completion_tokens", "maxTokens"}
+)
+
+
+def reserved_output_tokens(reservations: Iterable[BudgetReservation | None]) -> int | None:
+    """The fewest output tokens any of a step's reservations funds, if any funds some.
+
+    A reservation of zero output tokens prices input only, so it sets no output
+    figure and does not stop another reservation's figure from applying.
+    """
+
+    caps = [
+        reservation.max_output_tokens
+        for reservation in reservations
+        if reservation is not None and reservation.max_output_tokens > 0
+    ]
+    return min(caps) if caps else None
+
+
+def bound_reserved_output_request(
+    request: ModelRequest, provider: ModelProvider, max_output_tokens: int | None
+) -> ModelRequest:
+    """Hold an ordinary step's output within the output its budget reservations fund.
+
+    A reservation prices one dispatch's worst case from its ``max_output_tokens``.
+    A request allowed more output could cost more than was reserved, so a hard
+    budget could end above its cap by the difference. When the adapter reports
+    the cap it will send (``request_controls``) and that cap is already within
+    the reservation, the request is left exactly as it is. Otherwise its output
+    caps are lowered to the reservation's, never raised. If the adapter would
+    still send more (for example it raises the cap above a thinking budget), the
+    request is refused before any dispatch. An adapter that cannot cap output,
+    and a step with no funded output figure, leave the request as it is.
+    """
+
+    if max_output_tokens is None or max_output_tokens < 1:
+        return request
+    path = provider.output_token_option_path()
+    if path is None:
+        return request
+    if _sent_output_cap_within(provider, request, max_output_tokens) is True:
+        return request
+    bounded = _clamp_output_tokens(request, path, max_output_tokens, lower_aliases=True)
+    if _sent_output_cap_within(provider, bounded, max_output_tokens) is False:
+        raise ReservedOutputRequestRefused(
+            f"The request would let the model write more than the {max_output_tokens} output "
+            "tokens its budget reservation funds, even with its output cap lowered (a thinking "
+            "budget at or above that figure does this). Raise the reservation's "
+            "max_output_tokens or lower the thinking budget."
+        )
+    return bounded
+
+
+def _sent_output_cap_within(
+    provider: ModelProvider, request: ModelRequest, max_output_tokens: int
+) -> bool | None:
+    """Whether the cap the adapter reports it will send is within the figure.
+
+    ``None`` when the adapter does not report its controls.
+    """
+
+    controls = provider.request_controls(request)
+    if controls is None:
+        return None
+    sent = controls.max_output_tokens
+    return sent is not None and 0 < sent <= max_output_tokens
+
+
+def _clamp_output_tokens(
+    request: ModelRequest,
+    path: tuple[str, ...],
+    max_output_tokens: int,
+    *,
+    lower_aliases: bool = False,
+) -> ModelRequest:
     options: dict[str, Any] = deepcopy(request.options)
     target: dict[str, Any] = options
     for key in path[:-1]:
@@ -130,6 +220,10 @@ def bound_fork_cap_request(
     current = target.get(path[-1])
     if not (type(current) is int and 0 < current <= max_output_tokens):
         target[path[-1]] = max_output_tokens
+    if lower_aliases:
+        for key, value in target.items():
+            if key in _OUTPUT_CAP_OPTION_NAMES and type(value) is int and value > max_output_tokens:
+                target[key] = max_output_tokens
     return request.model_copy(update={"options": options})
 
 

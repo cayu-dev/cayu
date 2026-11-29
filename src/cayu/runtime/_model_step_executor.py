@@ -211,7 +211,11 @@ from cayu.runtime._environment_exposure import (
     require_environment_exposed,
 )
 from cayu.runtime._event_writer import RuntimeEventWriter
-from cayu.runtime._fork_cap_requests import bound_fork_cap_request
+from cayu.runtime._fork_cap_requests import (
+    bound_fork_cap_request,
+    bound_reserved_output_request,
+    reserved_output_tokens,
+)
 from cayu.runtime._invocation_lifecycle import InvocationContext
 from cayu.runtime._live_model_attempt import (
     LiveModelAttempt,
@@ -1620,6 +1624,7 @@ class ModelStepExecutor:
         prior_provider_effect_observed: bool = False,
         context_overflow: _ModelFailoverContextOverflow | None = None,
         retry_window_started_at: float | None = None,
+        reserved_output_tokens: int | None = None,
     ) -> AsyncIterator[tuple[Event | None, AssistantStepResult | None]]:
         if type(prior_provider_effect_observed) is not bool:
             raise TypeError("Prior model effect observation must be a boolean.")
@@ -1629,6 +1634,11 @@ class ModelStepExecutor:
             model_request,
             provider,
             await self._run_limit_controller.fork_lineage_budget_limits(session),
+        )
+        # Each attempt reserves against the same budget limits, so its output
+        # stays within what those reservations price.
+        model_request = bound_reserved_output_request(
+            model_request, provider, reserved_output_tokens
         )
         provider_effect_observed = prior_provider_effect_observed
         if context_overflow is not None:
@@ -3797,6 +3807,24 @@ class ModelStepRun:
             },
             binding=None,
         )
+        # Every reservation this step and its retries take comes from these
+        # limits, so hold the request to their output figure before reserving:
+        # a request that can't be held fails here, with nothing reserved.
+        step_reserved_output_tokens = reserved_output_tokens(
+            limit.reservation
+            for limit in (
+                *await controller.provider_reservation_limits(
+                    session=self._session,
+                    agent_name=self._registered_agent.spec.name,
+                    budget_policy=self._budget_policy,
+                    request_budget_limits=self._request_budget_limits,
+                ),
+                *(() if resolved_budget_binding is None else resolved_budget_binding.limits),
+            )
+        )
+        model_request = bound_reserved_output_request(
+            model_request, self._request_provider, step_reserved_output_tokens
+        )
         reservation_setup = await controller.reserve_for_model_step(
             session=self._session,
             agent_name=self._registered_agent.spec.name,
@@ -4382,6 +4410,7 @@ class ModelStepRun:
             targeted_tool_gateway=targeted_tool_gateway,
             targeted_tool_grants=targeted_tool_grants,
             native_tool_grant_ids=native_grant_ids,
+            reserved_output_tokens=step_reserved_output_tokens,
         )
         guarded_events = controller.model_step_events_with_heartbeat(
             model_step_events,
@@ -4598,6 +4627,7 @@ class ModelStepRun:
         targeted_tool_gateway: TargetedToolGatewayProjection | None,
         targeted_tool_grants: TargetedToolGrantFootprint | None,
         native_tool_grant_ids: Mapping[str, str],
+        reserved_output_tokens: int | None = None,
     ) -> AsyncIterator[tuple[Event | None, ModelStepFlowOutcome | None]]:
         model_step_identity = copy_model_step_identity(model_step_identity)
         request_variant = RequestVariant(request_variant)
@@ -4682,6 +4712,7 @@ class ModelStepRun:
                 native_tool_grant_ids=request_native_grant_ids,
                 memory_evidence_reference=evidence_reference,
                 child_session_notification_binding=child_notification_binding,
+                reserved_output_tokens=reserved_output_tokens,
             )
 
         attempt_events = run_attempt(

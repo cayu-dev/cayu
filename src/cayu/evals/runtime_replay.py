@@ -561,6 +561,9 @@ class _RecordedProvider(ModelProvider):
     def request_controls(self, request: ModelRequest):
         return self._source.request_controls(request)
 
+    def output_token_option_path(self):
+        return self._source.output_token_option_path()
+
     def preflight_model_target(self, *, model: str) -> None:
         self._source.preflight_model_target(model=model)
 

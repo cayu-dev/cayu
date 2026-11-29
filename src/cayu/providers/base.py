@@ -1525,9 +1525,11 @@ class ModelProvider(ABC):
         """Where this adapter reads a request's output-token cap in ``options``.
 
         A fork controller's per-fork cap clamps the value at this path on every
-        model request it admits. ``None``, the default, means the adapter cannot
-        cap output, so a capped fork cannot run on it. Transparent wrappers
-        delegate this hook.
+        model request it admits, and a model step under budget reservations is
+        held to the reservations' output tokens here. ``None``, the default,
+        means the adapter cannot cap output, so a capped fork cannot run on it
+        and reserved output is not enforced. Transparent wrappers delegate this
+        hook.
         """
 
         return None
