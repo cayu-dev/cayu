@@ -405,13 +405,16 @@ app.register_provider(provider, default=True)
 app.register_agent(AgentSpec(
     name="assistant",
     model="YOUR_MODEL",
-    provider_options={"cayu_gateway": {"max_completion_tokens": 2048}},
+    provider_options={"cayu_gateway": {"max_completion_tokens": 32_000}},
 ))
 ```
 
 The provider uses ordinary Chat Completions streaming, tools, reasoning, and
 native JSON schema output when supported by the selected Gateway model. Options
-belong under `provider_options["cayu_gateway"]`. `await provider.get_models()`
+belong under `provider_options["cayu_gateway"]`. `max_completion_tokens` caps one
+answer, reasoning tokens included, so set it only when you want a lower ceiling
+than the model's: an answer that reaches it is cut off. Leave it out and the
+Gateway applies the route's own output bound. `await provider.get_models()`
 reads the models visible to the key; it does not change an agent's model or limits.
 
 Completed model events retain the response `id` and raw `usage`, including token
