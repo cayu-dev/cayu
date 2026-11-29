@@ -8,6 +8,7 @@ import hashlib
 import pytest
 
 from cayu import AgentSpec, CayuApp, EventType, Message, RunRequest
+from cayu.context import AdaptiveCompactionContextPolicy, TranscriptDigestCompactor
 from cayu.context._rollover_seed import successor_context_seed
 from cayu.context.base import (
     CheckpointCompactionContextPolicy,
@@ -302,29 +303,25 @@ def test_size_based_seed_keeps_the_original_task_and_renders_later_messages() ->
     assert "user: again\nassistant: second answer" in record["summary"]
 
 
-def test_adaptive_seed_keeps_the_original_task_without_a_fixed_trigger() -> None:
-    from cayu.context import AdaptiveCompactionContextPolicy, TranscriptDigestCompactor
-
+def test_adaptive_seed_keeps_the_original_task_and_renders_later_messages() -> None:
     policy = AdaptiveCompactionContextPolicy(compactor=TranscriptDigestCompactor())
     messages = [
         Message.text("system", "prompt"),
         Message.text("user", "the task"),
         Message.text("assistant", "first answer"),
         Message.text("user", "again"),
+        Message.text("assistant", "second answer"),
     ]
-    checkpoint = {
-        "context_compaction": {
-            "version": 2,
-            "summary": "the first answer",
-            "compacted_transcript_cursor": 3,
-            "metadata": {},
-        }
-    }
 
-    seed = successor_context_seed(policy, messages, checkpoint)
+    seed = successor_context_seed(policy, messages, _summary_checkpoint("the first answer", 3))
 
     assert seed.transcript_cursor == 2
-    assert "user: again" in seed.checkpoint["context_compaction"]["summary"]
+    assert seed.summarized_through == 3
+    assert seed.carried_message_count == 2
+    record = seed.checkpoint["context_compaction"]
+    assert record["compacted_transcript_cursor"] == 2
+    assert "the first answer" in record["summary"]
+    assert "user: again\nassistant: second answer" in record["summary"]
 
 
 def test_seed_refuses_a_session_holding_peer_content() -> None:

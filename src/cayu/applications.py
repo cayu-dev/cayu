@@ -1580,6 +1580,7 @@ class CayuApp(
             terminal_evidence=self._terminal_evidence,
             terminal_finalization=self._terminal_finalization,
             terminal_event_publication=self._terminal_event_publication,
+            tool_terminal_publisher=self._tool_invocation.terminals,
             foreground_gate_policy_owner=self._foreground_gate_policy_owner,
             background_interruption_coordinator=self._background_interruption_coordinator,
             deferred_input=self._deferred_input,

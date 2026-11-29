@@ -213,6 +213,7 @@ from cayu.runtime._terminal_evidence_reader import (
 )
 from cayu.runtime._tool_effect_state import ToolEffectReconciliationRequired
 from cayu.runtime._tool_invocation.context import _restore_targeted_tool_invocation_event_authority
+from cayu.runtime._tool_invocation.terminal import ToolTerminalPublisher
 from cayu.runtime._tool_round_executor import (
     ToolRoundFinishCutoffRequest,
     ToolRoundLimitRequest,
@@ -1304,6 +1305,7 @@ class SessionFinalization:
         terminal_evidence: TerminalEvidenceReader,
         terminal_finalization: TerminalEvidenceFinalization,
         terminal_event_publication: TerminalEventPublication,
+        tool_terminal_publisher: ToolTerminalPublisher,
         foreground_gate_policy_owner: ForegroundGatePolicyOwner,
         background_interruption_coordinator: BackgroundInterruptionCoordinator,
         deferred_input: DeferredInteractionInput,
@@ -1325,6 +1327,7 @@ class SessionFinalization:
         self._terminal_evidence = terminal_evidence
         self._terminal_finalization = terminal_finalization
         self._terminal_event_publication = terminal_event_publication
+        self._tool_terminal_publisher = tool_terminal_publisher
         self._foreground_gate_policy_owner = foreground_gate_policy_owner
         self._background_interruption_coordinator = background_interruption_coordinator
         self._deferred_input = deferred_input
@@ -4201,6 +4204,13 @@ class SessionFinalization:
         # append. Publish them before deciding which calls a limit may skip.
         for staged in staged_terminal_reader.staged_terminal_records(publication_round):
             if staged.tool_call_id in completed_ids:
+                # The append may have committed before its acknowledgement was lost.
+                self._tool_terminal_publisher.governor.published(
+                    session_id=session.id,
+                    event_id=staged.event.id,
+                    published_at=self._clock(),
+                )
+                coordinator.terminal_published(staged.event.id)
                 continue
             if staged.hooks_state != "completed":
                 # Like ordinary approval recovery, do not replay hooks whose
@@ -4230,7 +4240,7 @@ class SessionFinalization:
                 redactor=self._secret_redactor,
             )
             terminal = event_with_runtime_payload_authority(terminal, "approval_id")
-            yield await self._event_writer.emit(terminal)
+            yield await self._tool_terminal_publisher.emit_staged(terminal)
             coordinator.terminal_published(terminal.id)
             completed_tool_outcomes.append(
                 resume_ledger.tool_call_outcome_from_terminal_event(
@@ -4239,6 +4249,10 @@ class SessionFinalization:
                 )
             )
             completed_ids.add(staged.tool_call_id)
+        self._tool_terminal_publisher.governor.release_round(
+            session_id=session.id,
+            tool_round_id=tool_round_identity.tool_round_id,
+        )
         remaining_tool_calls = [
             tool_call for tool_call in tool_calls if tool_call.id not in completed_ids
         ]
