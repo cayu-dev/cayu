@@ -294,7 +294,7 @@ def test_bedrock_provider_streams_text_and_usage_through_converse() -> None:
             # Claude Sonnet 4 models cache by default on Bedrock.
             "system": [{"text": "Be concise."}, {"cachePoint": {"type": "default"}}],
             "messages": [{"role": "user", "content": [{"text": "Say hello."}]}],
-            "inferenceConfig": {"maxTokens": 4096},
+            "inferenceConfig": {"maxTokens": 32_000},
         }
     ]
 

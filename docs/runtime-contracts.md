@@ -12778,6 +12778,22 @@ Providers that require opaque response items for stateless continuation may retu
 
 Once a provider has completed a request, structurally invalid `provider_state` cannot make that completed call disappear or become retryable. The runtime publishes `model.completed` with any valid usage and bounded `invalid_model_completion_transcript` evidence, does not append the unusable assistant transcript entry, and fails the session without dispatching the completed provider request again.
 
+Anthropic Messages and Bedrock Converse require an output cap on every request.
+`AnthropicProvider`, `VertexProvider` and `BedrockProvider` send the request's own
+cap (`options["anthropic"]["max_tokens"]`, or Bedrock
+`options["bedrock"]["inferenceConfig"]["maxTokens"]`) when it names one, then the
+provider's `max_tokens=` when it is set. Otherwise they send the model's
+`max_output_tokens` from the bundled model catalog (`default_model_catalog()`),
+looked up under the provider's catalog name (`anthropic`, `vertex` or `bedrock`).
+An uncatalogued model from an older Claude generation (Claude 3.x, Claude 2 and
+Claude Instant) gets that generation's own lower ceiling. Any other model the
+catalog does not know gets `DEFAULT_ANTHROPIC_MAX_TOKENS` or
+`DEFAULT_VERTEX_MAX_TOKENS`; on Bedrock, an uncatalogued Claude model ID gets
+`DEFAULT_BEDROCK_CLAUDE_MAX_TOKENS` and any other model `DEFAULT_BEDROCK_MAX_TOKENS`,
+since other model families there have lower ceilings. The cap is decided before
+the request is fingerprinted, and `request_controls` reports it. A legacy thinking
+budget at or above the cap raises the cap to the budget plus a bounded headroom.
+
 `AnthropicProvider` adapts the Anthropic Messages API to Cayu's provider-neutral transcript. It keeps Cayu `system` messages as Anthropic's top-level `system` field, maps assistant tool calls to Anthropic `tool_use` blocks, and maps Cayu tool-result messages back to Anthropic user `tool_result` blocks. Callers can override Anthropic request options through `ModelRequest.options["anthropic"]` except for fields owned by the provider contract.
 
 `BedrockProvider` adapts Amazon Bedrock `ConverseStream` to the same transcript without requiring an Anthropic API key. Install `cayu[aws]`, configure the standard AWS credential chain and region (or pass `profile_name=` for a named Boto3 profile), and pass an explicit Bedrock model ID or inference-profile ARN through the agent's `model`; Cayu never guesses a provider from the model name. The caller needs `bedrock:CountTokens` and `bedrock:InvokeModel` for `CountTokens`, plus `bedrock:InvokeModelWithResponseStream` for streaming. System messages, reasoning text and its required signature/redacted round-trip state, tools/tool results, images/PDFs, tool-strategy structured output, stop reasons, `CountTokens`, cache-aware usage (including cache-write TTL details), effective service tier, and typed AWS errors are normalized behind the provider interface. `CountTokens` availability remains model-specific: some Claude models offered only through cross-Region inference require the separate Bedrock Mantle endpoint, which this adapter does not call. `ModelRequest.options["bedrock"]` accepts copied Converse options, including `serviceTier`, but the adapter owns `modelId`, `messages`, `system`, and `toolConfig`. AWS credentials are resolved by Boto3 and are never copied into events or request metadata. Native structured output is not claimed; use Cayu's provider-neutral tool strategy. Bedrock cost and reservation accounting use one durable identity containing the exact invoked resource, actual Boto client source region, requested tier (omission is Standard/`default`), and provider-reported effective tier. Unknown combinations are unpriced; opaque application-profile ARNs require an explicit price or mapping. `ModelCatalog` is never consulted for this billing decision.

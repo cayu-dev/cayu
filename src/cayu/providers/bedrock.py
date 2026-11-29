@@ -48,6 +48,10 @@ from cayu.providers._http import (
     credential_safe_post_completion_failure,
     sanitize_provider_cancellation,
 )
+from cayu.providers._output_caps import (
+    catalog_max_output_tokens,
+    older_claude_max_output_tokens,
+)
 from cayu.providers._reasoning_state import (
     BEDROCK_REASONING_PROTOCOL,
     BEDROCK_REASONING_PROTOCOL_VERSION,
@@ -105,7 +109,11 @@ from cayu.providers.deadlines import (
 )
 from cayu.providers.request_controls import ModelRequestControls, request_controls_from_values
 
+# Caps sent when neither the request nor the provider names one and the bundled catalog
+# does not know the model: Claude models take the larger one; other families on
+# Bedrock each have their own, often lower, ceiling and keep the conservative one.
 DEFAULT_BEDROCK_MAX_TOKENS = 4096
+DEFAULT_BEDROCK_CLAUDE_MAX_TOKENS = 32_000
 DEFAULT_BEDROCK_STREAM_CLOSE_TIMEOUT_SECONDS = 5.0
 _BEDROCK_STREAM_POLICY = StreamPolicy(
     max_terminal_repeats=1,
@@ -417,7 +425,7 @@ class BedrockProvider(ModelProvider):
     def request_footprint_options(self, request: ModelRequest) -> dict[str, Any]:
         inference, _ = _bedrock_request_options(
             request.options,
-            default_max_tokens=self.max_tokens,
+            default_max_tokens=self.request_max_tokens(request.model),
         )
         return {
             "bedrock": {
@@ -433,12 +441,14 @@ class BedrockProvider(ModelProvider):
     def request_fingerprint_options(self, request: ModelRequest) -> dict[str, Any]:
         inference, options = _bedrock_request_options(
             request.options,
-            default_max_tokens=self.max_tokens,
+            default_max_tokens=self.request_max_tokens(request.model),
         )
         return {"bedrock": {"inferenceConfig": inference, **options}}
 
     def request_controls(self, request: ModelRequest) -> ModelRequestControls:
-        return bedrock_request_controls(request, default_max_tokens=self.max_tokens)
+        return bedrock_request_controls(
+            request, default_max_tokens=self.request_max_tokens(request.model)
+        )
 
     def _resolved_cache_policy(
         self,
@@ -475,7 +485,7 @@ class BedrockProvider(ModelProvider):
             return None
         payload = build_bedrock_converse_payload(
             request,
-            default_max_tokens=self.max_tokens,
+            default_max_tokens=self.request_max_tokens(request.model),
             cache_policy=policy,
         )
         applied: list[CacheBreakpoint] = []
@@ -503,7 +513,7 @@ class BedrockProvider(ModelProvider):
         endpoint_url: str | None = None,
         client: Any | None = None,
         name: str = "bedrock",
-        max_tokens: int = DEFAULT_BEDROCK_MAX_TOKENS,
+        max_tokens: int | None = None,
         stream_deadlines: ProviderStreamDeadlines | None = None,
         stream_close_timeout_s: float = DEFAULT_BEDROCK_STREAM_CLOSE_TIMEOUT_SECONDS,
         cache_policy: CachePolicy | None = None,
@@ -525,10 +535,11 @@ class BedrockProvider(ModelProvider):
             raise ValueError(
                 "An injected client cannot be combined with profile_name or endpoint_url."
             )
-        if type(max_tokens) is not int:
-            raise TypeError("max_tokens must be an integer.")
-        if max_tokens <= 0:
+        if max_tokens is not None and type(max_tokens) is not int:
+            raise TypeError("max_tokens must be an integer or None.")
+        if max_tokens is not None and max_tokens <= 0:
             raise ValueError("max_tokens must be greater than zero.")
+        # None sends each model's own output ceiling (see request_max_tokens).
         self.max_tokens = max_tokens
         self._stream_deadlines = _resolve_provider_stream_deadlines(
             stream_deadlines=stream_deadlines,
@@ -539,6 +550,13 @@ class BedrockProvider(ModelProvider):
         self._owns_client = client is None
         self._client = client
         self._client_lock = threading.Lock()
+
+    def request_max_tokens(self, model: str) -> int:
+        """The ``maxTokens`` sent for ``model`` when the request names none."""
+
+        if self.max_tokens is not None:
+            return self.max_tokens
+        return bedrock_default_max_tokens(model)
 
     async def aclose(self) -> None:
         if not self._owns_client:
@@ -636,7 +654,7 @@ class BedrockProvider(ModelProvider):
         try:
             payload = build_bedrock_converse_payload(
                 request,
-                default_max_tokens=self.max_tokens,
+                default_max_tokens=self.request_max_tokens(request.model),
                 cache_policy=self._resolved_cache_policy(request.model, request.options),
             )
             from cayu.providers.base import record_peer_serialization
@@ -713,7 +731,9 @@ class BedrockProvider(ModelProvider):
         from cayu.providers.base import reject_peer_token_counting
 
         reject_peer_token_counting(request)
-        payload = build_bedrock_converse_payload(request, default_max_tokens=self.max_tokens)
+        payload = build_bedrock_converse_payload(
+            request, default_max_tokens=self.request_max_tokens(request.model)
+        )
         model_id = payload.pop("modelId")
         count_input = {
             key: payload[key]
@@ -852,11 +872,13 @@ def _safe_bedrock_structured_field(value: str | None) -> str | None:
 def build_bedrock_converse_payload(
     request: ModelRequest,
     *,
-    default_max_tokens: int = DEFAULT_BEDROCK_MAX_TOKENS,
+    default_max_tokens: int | None = None,
     cache_policy: CachePolicy | None = None,
 ) -> dict[str, Any]:
     if type(request) is not ModelRequest:
         raise TypeError("request must be a ModelRequest.")
+    if default_max_tokens is None:
+        default_max_tokens = bedrock_default_max_tokens(request.model)
     inference_config, copied_options = _bedrock_request_options(
         request.options,
         default_max_tokens=default_max_tokens,
@@ -1008,6 +1030,30 @@ def _json_safe_bedrock_value(value: Any) -> Any:
     if isinstance(value, list | tuple):
         return [_json_safe_bedrock_value(item) for item in value]
     return value
+
+
+def bedrock_default_max_tokens(model: str) -> int:
+    """The ``maxTokens`` for a Bedrock model ID when neither request nor provider sets one.
+
+    The bundled catalog's ceiling wins (looked up by the full ID, then by an ARN's
+    resource ID). An uncatalogued Claude model gets its generation's ceiling when it is
+    an older one, else ``DEFAULT_BEDROCK_CLAUDE_MAX_TOKENS``;
+    any other model, including an opaque application inference profile ARN, gets
+    ``DEFAULT_BEDROCK_MAX_TOKENS``.
+    """
+
+    base = model.rsplit("/", 1)[-1]
+    for candidate in dict.fromkeys((model, base)):
+        catalogued = catalog_max_output_tokens(provider_name="bedrock", model=candidate)
+        if catalogued is not None:
+            return catalogued
+    head, separator, rest = base.partition(".")
+    if separator and head in _BEDROCK_CROSS_REGION_PREFIXES:
+        base = rest
+    if base.startswith("anthropic.claude"):
+        older = older_claude_max_output_tokens(base.removeprefix("anthropic."))
+        return DEFAULT_BEDROCK_CLAUDE_MAX_TOKENS if older is None else older
+    return DEFAULT_BEDROCK_MAX_TOKENS
 
 
 def bedrock_model_supports_default_prompt_caching(model: str) -> bool:

@@ -33,6 +33,7 @@ from cayu.providers._http import (
     validate_base_url,
     validate_url,
 )
+from cayu.providers._output_caps import model_default_max_tokens
 from cayu.providers._reasoning_state import (
     ANTHROPIC_REASONING_PROTOCOL,
     ReasoningStateProvenance,
@@ -78,7 +79,9 @@ from cayu.providers.request_controls import ModelRequestControls
 
 DEFAULT_VERTEX_REGION = "global"
 DEFAULT_VERTEX_ANTHROPIC_VERSION = "vertex-2023-10-16"
-DEFAULT_VERTEX_MAX_TOKENS = 4096
+# The cap sent for a model the bundled catalog does not know, when neither the request
+# nor the provider names one. Catalogued models get their own output ceiling.
+DEFAULT_VERTEX_MAX_TOKENS = 32_000
 DEFAULT_VERTEX_TIMEOUT_SECONDS = 60.0
 VERTEX_OAUTH_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 
@@ -348,7 +351,7 @@ class VertexProvider(ModelProvider):
         effective_options = _effective_anthropic_request_options(
             request.options,
             model=request.model,
-            default_max_tokens=self.max_tokens,
+            default_max_tokens=self.request_max_tokens(request.model),
         )
         projected = privacy_safe_provider_option_projection(effective_options)
         return {"anthropic": projected} if projected else {}
@@ -358,12 +361,25 @@ class VertexProvider(ModelProvider):
             "anthropic": _effective_anthropic_request_options(
                 request.options,
                 model=request.model,
-                default_max_tokens=self.max_tokens,
+                default_max_tokens=self.request_max_tokens(request.model),
             )
         }
 
     def request_controls(self, request: ModelRequest) -> ModelRequestControls:
-        return anthropic_request_controls(request, default_max_tokens=self.max_tokens)
+        return anthropic_request_controls(
+            request, default_max_tokens=self.request_max_tokens(request.model)
+        )
+
+    def request_max_tokens(self, model: str) -> int:
+        """The ``max_tokens`` sent for ``model`` when the request names none."""
+
+        if self.max_tokens is not None:
+            return self.max_tokens
+        return model_default_max_tokens(
+            provider_name="vertex",
+            model=model,
+            fallback=DEFAULT_VERTEX_MAX_TOKENS,
+        )
 
     @property
     def anthropic_version(self) -> str:
@@ -375,7 +391,7 @@ class VertexProvider(ModelProvider):
         projection = _anthropic_request_cache_projection(
             request,
             cache_policy=self.cache_policy,
-            default_max_tokens=self.max_tokens,
+            default_max_tokens=self.request_max_tokens(request.model),
             reasoning_provenance=self._reasoning_state_provenance,
             include_conversation_prefix=False,
         )
@@ -385,7 +401,7 @@ class VertexProvider(ModelProvider):
         return _anthropic_request_cache_projection(
             request,
             cache_policy=self.cache_policy,
-            default_max_tokens=self.max_tokens,
+            default_max_tokens=self.request_max_tokens(request.model),
             reasoning_provenance=self._reasoning_state_provenance,
             include_conversation_prefix=True,
         )
@@ -401,7 +417,7 @@ class VertexProvider(ModelProvider):
         base_url: str | None = None,
         name: str = "vertex",
         anthropic_version: str = DEFAULT_VERTEX_ANTHROPIC_VERSION,
-        max_tokens: int = DEFAULT_VERTEX_MAX_TOKENS,
+        max_tokens: int | None = None,
         timeout_s: float = DEFAULT_VERTEX_TIMEOUT_SECONDS,
         stream_deadlines: ProviderStreamDeadlines | None = None,
         transport: VertexTransport | None = None,
@@ -428,10 +444,11 @@ class VertexProvider(ModelProvider):
             protocol_version=validated_anthropic_version,
         )
         self.base_url = _validate_base_url(base_url) if base_url is not None else None
-        if type(max_tokens) is not int:
-            raise TypeError("max_tokens must be an integer.")
-        if max_tokens <= 0:
+        if max_tokens is not None and type(max_tokens) is not int:
+            raise TypeError("max_tokens must be an integer or None.")
+        if max_tokens is not None and max_tokens <= 0:
             raise ValueError("max_tokens must be greater than zero.")
+        # None sends each model's own output ceiling (see request_max_tokens).
         self.max_tokens = max_tokens
         self.timeout_s = positive_finite_seconds(timeout_s, "timeout_s")
         self._stream_deadlines = _resolve_provider_stream_deadlines(
@@ -465,7 +482,7 @@ class VertexProvider(ModelProvider):
         try:
             payload = build_anthropic_payload(
                 request,
-                default_max_tokens=self.max_tokens,
+                default_max_tokens=self.request_max_tokens(request.model),
                 cache_policy=resolve_cache_policy(self.cache_policy, request.options),
                 reasoning_provenance=self._reasoning_state_provenance,
             )
@@ -601,7 +618,7 @@ class VertexProvider(ModelProvider):
             return None
         payload = build_anthropic_token_count_payload(
             request,
-            default_max_tokens=self.max_tokens,
+            default_max_tokens=self.request_max_tokens(request.model),
             cache_policy=resolve_cache_policy(self.cache_policy, request.options),
             reasoning_provenance=self._reasoning_state_provenance,
         )

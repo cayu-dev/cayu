@@ -5,7 +5,6 @@ import json
 import re
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import replace
-from functools import cache
 from hashlib import sha256
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
@@ -24,7 +23,7 @@ from cayu.artifacts.attachments import (
     file_attachment_from_payload,
     resolved_file_attachments_from_options,
 )
-from cayu.budgets.pricing import ModelCatalog, default_model_catalog
+from cayu.budgets.pricing import ModelCatalog
 from cayu.context.thinking import ThinkingConfig
 from cayu.embeddings import (
     TextEmbedding,
@@ -97,6 +96,7 @@ from cayu.providers._openai_search_trace import (
     SearchStreamDiagnostic,
     SearchStreamTrace,
 )
+from cayu.providers._output_caps import bundled_model_catalog
 from cayu.providers._rejection_diagnostics import (
     project_rejection_error,
     project_rejection_response,
@@ -267,12 +267,6 @@ _OPENAI_HOSTED_TOOL_LIST_ITEM_RE = re.compile(
 _OPENAI_TOOL_LIST_PREFIX_RE = re.compile(r"[^\S\n]*+(?:[^\s,:]++[^\S\n]*+,[^\S\n]*+)*+")
 
 
-@cache
-def _bundled_model_catalog() -> ModelCatalog:
-    # Private, never-exposed copy: ``default_model_catalog()`` reparses on every call.
-    return default_model_catalog()
-
-
 def _copy_model_catalog(value: ModelCatalog | None) -> ModelCatalog | None:
     if value is None:
         return None
@@ -292,7 +286,7 @@ def _openai_hosted_web_search_support(
     backend decides, and a rejection becomes ``HostedToolCapabilityError``.
     """
 
-    catalog = _bundled_model_catalog() if model_catalog is None else model_catalog
+    catalog = bundled_model_catalog() if model_catalog is None else model_catalog
     info = catalog.resolve(provider_name="openai", model=model)
     if info is not None:
         return "supported" if info.hosted_web_search else "unsupported"

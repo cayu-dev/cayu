@@ -46,11 +46,13 @@ def cases():
 # default (AnthropicProvider().cache_policy is now CachePolicy()).
 # Every streaming provider changed deliberately when the absolute stream deadline
 # began counting from the last output (absolute output-idle policy v1).
+# The default Anthropic and Bedrock entries changed deliberately when an unset
+# max_tokens began meaning each model's catalogued output ceiling.
 _BASE_MATERIAL_SHA256 = {
-    "anthropic": "5752745f4e9163a4c25e92d1a6807617e11d175535d5ba4e202ebbf28cee8359",
+    "anthropic": "30749df9e06404042fa13b0e37c6f34f27e8df222f07cda6b4f6b86bd0a825ef",
     "anthropic-tokens": "f0ab2706bce94d182651a849de81c9dd8628bb4df87281a7e2ace761a81d1d68",
-    "bedrock": "d044630621b700d8cf9ccae560ecc8e7d7c775367838c1c51114474d0022c6e8",
-    "bedrock-route": "3870ad81f70e1544041527d7b480d00484287480ec1b011e746f862fface6044",
+    "bedrock": "c351a6ab889352ad420cf66b58c0eb5ab2500da0a0ec8a0a93c77103dec86c85",
+    "bedrock-route": "018d199f0005fcaaf44746a6ad3d1737c33e0608d04e1a99602c75d1aef2d3ff",
     "chat": "3a152f2176015ef97e16dca84cf78da7a7b08dbc710bd73b7557464c2c74ad09",
     "openai": "6c2a30c9eefa61c650f0b986e28f85390e4ff432775b7844f6c132d450a05956",
     "openai-background": "49c21fb2d544ac9dc29466e452c40816fbbc194541dd3fb4689f7344a7c16634",

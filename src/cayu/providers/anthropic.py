@@ -58,6 +58,7 @@ from cayu.providers._http import (
     validate_base_url,
     validate_url,
 )
+from cayu.providers._output_caps import model_default_max_tokens
 from cayu.providers._reasoning_state import (
     ANTHROPIC_REASONING_PROTOCOL,
     ReasoningStateProvenance,
@@ -122,7 +123,11 @@ if TYPE_CHECKING:
 
 DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 DEFAULT_ANTHROPIC_VERSION = "2023-06-01"
-DEFAULT_ANTHROPIC_MAX_TOKENS = 4096
+# The cap sent for a model the bundled catalog does not know, when neither the request
+# nor the provider names one. Catalogued models get their own output ceiling.
+DEFAULT_ANTHROPIC_MAX_TOKENS = 32_000
+# Response room left above a legacy thinking budget that meets or exceeds the cap.
+_THINKING_RESPONSE_HEADROOM_TOKENS = 4096
 DEFAULT_ANTHROPIC_TIMEOUT_SECONDS = 60.0
 _MESSAGES_STREAM_POLICY = StreamPolicy(require_start=True)
 ANTHROPIC_CONTEXT_PRESSURE_IMAGE_MIN_TOKENS = 100
@@ -446,7 +451,7 @@ class AnthropicProvider(ModelProvider):
         return _anthropic_request_cache_projection(
             request,
             cache_policy=self.cache_policy,
-            default_max_tokens=self.max_tokens,
+            default_max_tokens=self.request_max_tokens(request.model),
             reasoning_provenance=self._reasoning_state_provenance,
             include_conversation_prefix=include_conversation_prefix,
         )
@@ -455,7 +460,7 @@ class AnthropicProvider(ModelProvider):
         effective_options = _effective_anthropic_request_options(
             request.options,
             model=request.model,
-            default_max_tokens=self.max_tokens,
+            default_max_tokens=self.request_max_tokens(request.model),
         )
         projected = privacy_safe_provider_option_projection(effective_options)
         return {"anthropic": projected} if projected else {}
@@ -465,12 +470,14 @@ class AnthropicProvider(ModelProvider):
             "anthropic": _effective_anthropic_request_options(
                 request.options,
                 model=request.model,
-                default_max_tokens=self.max_tokens,
+                default_max_tokens=self.request_max_tokens(request.model),
             )
         }
 
     def request_controls(self, request: ModelRequest) -> ModelRequestControls:
-        return anthropic_request_controls(request, default_max_tokens=self.max_tokens)
+        return anthropic_request_controls(
+            request, default_max_tokens=self.request_max_tokens(request.model)
+        )
 
     def __init__(
         self,
@@ -482,7 +489,7 @@ class AnthropicProvider(ModelProvider):
         base_url: str = DEFAULT_ANTHROPIC_BASE_URL,
         allow_http: bool = False,
         anthropic_version: str = DEFAULT_ANTHROPIC_VERSION,
-        max_tokens: int = DEFAULT_ANTHROPIC_MAX_TOKENS,
+        max_tokens: int | None = None,
         timeout_s: float = DEFAULT_ANTHROPIC_TIMEOUT_SECONDS,
         stream_deadlines: ProviderStreamDeadlines | None = None,
         transport: AnthropicTransport | None = None,
@@ -526,10 +533,11 @@ class AnthropicProvider(ModelProvider):
             protocol=ANTHROPIC_REASONING_PROTOCOL,
             protocol_version=validated_anthropic_version,
         )
-        if type(max_tokens) is not int:
-            raise TypeError("max_tokens must be an integer.")
-        if max_tokens <= 0:
+        if max_tokens is not None and type(max_tokens) is not int:
+            raise TypeError("max_tokens must be an integer or None.")
+        if max_tokens is not None and max_tokens <= 0:
             raise ValueError("max_tokens must be greater than zero.")
+        # None sends each model's own output ceiling (see request_max_tokens).
         self.max_tokens = max_tokens
         self.timeout_s = positive_finite_seconds(timeout_s, "timeout_s")
         self._stream_deadlines = _resolve_provider_stream_deadlines(
@@ -549,6 +557,13 @@ class AnthropicProvider(ModelProvider):
             if cache_policy is None
             else CachePolicy.model_validate(cache_policy.model_dump(mode="python"))
         )
+
+    def request_max_tokens(self, model: str) -> int:
+        """The ``max_tokens`` sent for ``model`` when the request names none."""
+
+        if self.max_tokens is not None:
+            return self.max_tokens
+        return anthropic_default_max_tokens(model)
 
     async def aclose(self) -> None:
         """Close the transport's shared HTTP client, if it owns one."""
@@ -574,7 +589,7 @@ class AnthropicProvider(ModelProvider):
             policy = resolve_cache_policy(self.cache_policy, request.options)
             payload = build_anthropic_payload(
                 request,
-                default_max_tokens=self.max_tokens,
+                default_max_tokens=self.request_max_tokens(request.model),
                 cache_policy=policy,
                 reasoning_provenance=self._reasoning_state_provenance,
             )
@@ -711,7 +726,7 @@ class AnthropicProvider(ModelProvider):
         policy = resolve_cache_policy(self.cache_policy, request.options)
         payload = build_anthropic_token_count_payload(
             request,
-            default_max_tokens=self.max_tokens,
+            default_max_tokens=self.request_max_tokens(request.model),
             cache_policy=policy,
             reasoning_provenance=self._reasoning_state_provenance,
         )
@@ -838,10 +853,20 @@ class AnthropicProvider(ModelProvider):
         return headers
 
 
+def anthropic_default_max_tokens(model: str) -> int:
+    """The model's catalogued output ceiling, or ``DEFAULT_ANTHROPIC_MAX_TOKENS``."""
+
+    return model_default_max_tokens(
+        provider_name="anthropic",
+        model=model,
+        fallback=DEFAULT_ANTHROPIC_MAX_TOKENS,
+    )
+
+
 def build_anthropic_payload(
     request: ModelRequest,
     *,
-    default_max_tokens: int = DEFAULT_ANTHROPIC_MAX_TOKENS,
+    default_max_tokens: int | None = None,
     cache_policy: CachePolicy | None = None,
     reasoning_provenance: ReasoningStateProvenance = _DEFAULT_ANTHROPIC_REASONING_PROVENANCE,
 ) -> dict[str, Any]:
@@ -958,7 +983,7 @@ def _anthropic_request_cache_projection(
 def build_anthropic_token_count_payload(
     request: ModelRequest,
     *,
-    default_max_tokens: int = DEFAULT_ANTHROPIC_MAX_TOKENS,
+    default_max_tokens: int | None = None,
     cache_policy: CachePolicy | None = None,
     reasoning_provenance: ReasoningStateProvenance = _DEFAULT_ANTHROPIC_REASONING_PROVENANCE,
 ) -> dict[str, Any]:
@@ -1020,7 +1045,7 @@ def _reconcile_thinking_budget(payload: dict[str, Any], *, default_max_tokens: i
     Anthropic requires `max_tokens > thinking.budget_tokens` (the budget is part of the
     output allowance). A caller who only set a thinking budget would otherwise leave
     `max_tokens` at the default and get a 400, so raise it to leave response headroom
-    above the budget.
+    above the budget: the default cap, at most ``_THINKING_RESPONSE_HEADROOM_TOKENS``.
     """
     thinking = payload.get("thinking")
     if not isinstance(thinking, dict):
@@ -1028,7 +1053,7 @@ def _reconcile_thinking_budget(payload: dict[str, Any], *, default_max_tokens: i
     budget = thinking.get("budget_tokens")
     max_tokens = payload.get("max_tokens")
     if isinstance(budget, int) and isinstance(max_tokens, int) and budget >= max_tokens:
-        payload["max_tokens"] = budget + default_max_tokens
+        payload["max_tokens"] = budget + min(default_max_tokens, _THINKING_RESPONSE_HEADROOM_TOKENS)
 
 
 def _apply_cache_breakpoints(
@@ -1679,7 +1704,7 @@ def _anthropic_options(options: Mapping[str, Any]) -> dict[str, Any]:
 def anthropic_request_controls(
     request: ModelRequest,
     *,
-    default_max_tokens: int,
+    default_max_tokens: int | None = None,
 ) -> ModelRequestControls:
     """The generation controls an Anthropic Messages payload for ``request`` carries."""
 
@@ -1712,9 +1737,11 @@ def _effective_anthropic_request_options(
     options: Mapping[str, Any],
     *,
     model: str = "",
-    default_max_tokens: int,
+    default_max_tokens: int | None,
 ) -> dict[str, Any]:
     validate_thinking_effort(options, protocol="anthropic", model=model)
+    if default_max_tokens is None:
+        default_max_tokens = anthropic_default_max_tokens(model)
     if type(default_max_tokens) is not int:
         raise TypeError("default_max_tokens must be an integer.")
     if default_max_tokens <= 0:

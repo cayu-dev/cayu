@@ -118,13 +118,13 @@ def test_vertex_provider_projects_privacy_safe_anthropic_options() -> None:
 
     assert provider.request_footprint_options(request) == {
         "anthropic": {
-            "max_tokens": provider.max_tokens,
+            "max_tokens": 128_000,
             "temperature": 0.5,
         }
     }
     assert provider.request_fingerprint_options(request) == {
         "anthropic": {
-            "max_tokens": provider.max_tokens,
+            "max_tokens": 128_000,
             "temperature": 0.5,
             "metadata": {"private": "provider-option-secret"},
         }
