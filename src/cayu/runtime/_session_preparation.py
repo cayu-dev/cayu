@@ -36,6 +36,7 @@ from cayu.execution_profiles import (
     unavailable_execution_profile_components,
 )
 from cayu.knowledge.access import inherited_session_labels
+from cayu.knowledge.scopes import metadata_with_own_agent_knowledge_scope
 from cayu.messages import Message
 from cayu.providers.retry_policy import RetryPolicy
 from cayu.runtime import _execution_profile_admission as execution_profile_admission
@@ -643,6 +644,16 @@ class SessionPreparation:
         request = request.model_copy(
             update={"tool_capability_ceiling": effective_tool_capability_ceiling}
         )
+        if runtime_prepared_session_authority(request) is None:
+            # A new session stores its whole effective knowledge scope, its own agent's
+            # included (a prepared durable child took it at submission).
+            request = request.model_copy(
+                update={
+                    "metadata": metadata_with_own_agent_knowledge_scope(
+                        request.metadata, registered_agent.knowledge_scope
+                    )
+                }
+            )
         targeted_tool_grants = self._prepare_targeted_tool_grants(
             request.tool_grants,
             registered_agent=registered_agent,

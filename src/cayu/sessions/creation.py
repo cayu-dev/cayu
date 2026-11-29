@@ -25,6 +25,7 @@ from cayu.execution_profiles import (
     direct_tool_capability_ceiling_component,
 )
 from cayu.session_metadata import (
+    AGENT_KNOWLEDGE_SCOPE_METADATA_KEY,
     SESSION_SETTINGS_METADATA_KEY,
     TITLE_METADATA_KEY,
     reject_session_display_metadata,
@@ -191,7 +192,15 @@ def session_metadata_for_creation(
     if TASK_METADATA_KEY in copied:
         raise ValueError("Session metadata contains the runtime-owned task mark.")
     copied[RUN_LINEAGE_METADATA_KEY] = run_lineage_for_creation(parent_session)
-    copied.update(run_marks_for_creation(parent_session))
+    marks = (
+        run_marks_for_creation(
+            parent_session,
+            supplied_agent_knowledge_scope=copied.pop(AGENT_KNOWLEDGE_SCOPE_METADATA_KEY),
+        )
+        if AGENT_KNOWLEDGE_SCOPE_METADATA_KEY in copied
+        else run_marks_for_creation(parent_session)
+    )
+    copied.update(marks)
     copied.update(
         run_task_for_creation(
             parent_session, None if prepared_request is None else prepared_request.task_id

@@ -42,6 +42,7 @@ from cayu.tools.knowledge import (
     _missing_knowledge_store_result,
     _optional_arg_string,
     _optional_positive_int,
+    _policy_for_running_agent,
     _require_arg_string,
     _require_knowledge_store,
     _validate_bounded_positive_int,
@@ -199,7 +200,7 @@ class FindKnowledgeTool(Tool):
                 default=DEFAULT_FIND_KNOWLEDGE_LIMIT,
                 maximum=MAX_FIND_KNOWLEDGE_LIMIT,
             )
-            policy = self._policy
+            policy = _policy_for_running_agent(self._policy)
             labels, _ = policy.labels_for(ctx.session_labels)
             subject = KnowledgeComparable(
                 text=text,

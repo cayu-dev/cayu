@@ -10,6 +10,7 @@ from functools import wraps
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from cayu.knowledge.scopes import AgentKnowledgeLineage, AgentKnowledgeScope
     from cayu.sessions._access_rules import _SessionAccessBounds
 
 from cayu._resource_access_errors import ResourceAccessDenied
@@ -28,6 +29,48 @@ _constraints: ContextVar[tuple[str, ...] | None] = ContextVar(
 _session_labels: ContextVar[tuple[tuple[tuple[str, str], ...], ...]] = ContextVar(
     "knowledge_session_labels", default=()
 )
+
+
+#: The agent knowledge scopes of the sessions whose work is running here. The runtime sets
+#: them around a session's tool calls and context building. A session nested in another's
+#: work (a subagent run inside its coordinator's tool call) adds its own lineage to the
+#: outer one rather than replacing it, so it can only narrow further.
+_agent_lineage: ContextVar[AgentKnowledgeLineage | None] = ContextVar(
+    "knowledge_agent_lineage", default=None
+)
+
+#: The action of the store operation running here (``runtime_knowledge_operation``).
+_operation_action: ContextVar[str | None] = ContextVar("knowledge_operation_action", default=None)
+
+
+@contextmanager
+def agent_knowledge_scope(
+    scope: AgentKnowledgeScope | AgentKnowledgeLineage | None,
+) -> Iterator[None]:
+    """Run the enclosed work in ``scope`` (a session's lineage, or one agent's scope) as
+    well as in whatever scopes the work around it already runs in."""
+
+    from cayu.knowledge.scopes import AgentKnowledgeLineage
+
+    if scope is None:
+        lineage = AgentKnowledgeLineage()
+    elif isinstance(scope, AgentKnowledgeLineage):
+        lineage = scope
+    else:
+        lineage = AgentKnowledgeLineage(scopes=(scope,))
+    outer = _agent_lineage.get()
+    token = _agent_lineage.set(lineage if outer is None else outer.within(lineage))
+    try:
+        yield
+    finally:
+        _agent_lineage.reset(token)
+
+
+def running_agent_knowledge_lineage() -> AgentKnowledgeLineage | None:
+    """The agent knowledge scopes the work running here is narrowed by, if any."""
+
+    lineage = _agent_lineage.get()
+    return lineage if lineage else None
 
 
 @contextmanager
@@ -81,6 +124,33 @@ def inherited_session_labels(
     return inherited
 
 
+def child_request_from_parent(request, parent, unbound: bool, app_scope, agents):
+    """``request`` for a child session of ``parent``, carrying what knowledge needs of it.
+
+    Kept on the child's own record, since a worker may run it outside the parent's run
+    and the parent may be gone by then: unless a resource binding decides them, the
+    parent's labels (``inherited_session_labels``), and always the parent's agent
+    knowledge scopes. A prepared durable child took both at submission and must stay as
+    submitted, so callers skip it.
+    """
+
+    from cayu.knowledge.scopes import metadata_with_parent_agent_knowledge_scope
+
+    registered_parent = agents.registrations.get(parent.agent_name)
+    update = {
+        "metadata": metadata_with_parent_agent_knowledge_scope(
+            request.metadata,
+            parent.metadata,
+            None if registered_parent is None else registered_parent.knowledge_scope,
+        )
+    }
+    if unbound:
+        update["labels"] = inherited_session_labels(
+            parent.labels, request.labels, pinned_label_keys(app_scope)
+        )
+    return request.model_copy(update=update)
+
+
 def pinned_label_keys(scope) -> tuple[str, ...]:
     """The session labels ``scope`` (a knowledge scope or ``None``) pins knowledge to."""
 
@@ -129,6 +199,10 @@ def validate_constraints(values):
 
 
 def intersect_scope(scope):
+    lineage = _agent_lineage.get()
+    if lineage:
+        # Every action but a read writes, so it lands only in the agents' own namespace.
+        scope = lineage.narrow(scope, write=_operation_action.get() not in (None, "read"))
     constraints = _constraints.get()
     if constraints is None:
         from cayu.resource_access import current_binding
@@ -219,6 +293,13 @@ def runtime_knowledge_operation(action):
     def decorate(operation):
         @wraps(operation)
         async def guarded(self, *args, **kwargs):
+            action_token = _operation_action.set(action)
+            try:
+                return await _guarded(self, *args, **kwargs)
+            finally:
+                _operation_action.reset(action_token)
+
+        async def _guarded(self, *args, **kwargs):
             from cayu.resource_access import (
                 _active,
                 effective_bounds,

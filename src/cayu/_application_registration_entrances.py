@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from cayu._application_registration import _registration_site
 from cayu.fork_controllers import fork_controller_access
+from cayu.knowledge.scopes import AgentKnowledgeScope, copy_agent_knowledge_scope
 from cayu.tasks import session_wakes as _session_wakes
 from cayu.tools.base import Tool
 from cayu.tools.policy import ApprovalFloorToolPolicy, ToolPolicy
@@ -62,7 +63,14 @@ class RegistrationEntrances:
         environment_name: str | NoEnvironment | None = None,
         settings: Iterable[ManagedSetting] | None = None,
         model_slot: str | None = None,
+        knowledge_scope: AgentKnowledgeScope | None = None,
     ) -> AgentSpec:
+        if knowledge_scope is not None:
+            knowledge_scope = copy_agent_knowledge_scope(knowledge_scope)
+            if self.knowledge_access_scope is not None:
+                knowledge_scope.require_within(
+                    self.knowledge_access_scope, owner=f"Agent {spec.name!r}"
+                )
         spec, declared = self._agent_managed_settings(
             spec, settings, default_thinking=self._config.run.thinking
         )
@@ -94,6 +102,7 @@ class RegistrationEntrances:
             execution_requirements=execution_requirements,
             environment_name=environment_name,
             model_slot=slot,
+            knowledge_scope=knowledge_scope,
         )
         self._add_managed_settings(declared)
         self._add_agent_slots(registered.name, setting_slot, kits)

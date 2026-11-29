@@ -23,6 +23,7 @@ from cayu.execution_profiles import (
 )
 from cayu.execution_units import ToolRoundIdentity
 from cayu.knowledge._publication import KnowledgePublicationScope
+from cayu.knowledge.scopes import agent_knowledge_lineage_for_session
 from cayu.runtime import _invocation_secrets as invocation_secrets
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime._browser_control_bootstrap import BrowserGuestBootstrap
@@ -284,6 +285,9 @@ class ToolInvocationResources:
             ),
             knowledge_store=_knowledge_store(registered_environment),
             knowledge_access_scope=_knowledge_access_scope(registered_environment),
+            agent_knowledge_scope=agent_knowledge_lineage_for_session(
+                session.metadata, registered_agent.knowledge_scope
+            ),
             mcp_servers=_mcp_servers(registered_environment),
             metadata=ctx_metadata,
         )

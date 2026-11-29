@@ -13,6 +13,10 @@ from cayu.execution_profiles import (
     ExecutionProfileIdentity,
 )
 from cayu.knowledge.access import inherited_session_labels
+from cayu.knowledge.scopes import (
+    metadata_with_own_agent_knowledge_scope,
+    metadata_with_parent_agent_knowledge_scope,
+)
 from cayu.runtime import _invocation_secrets as invocation_secrets
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime._checkpoint_store import load_runtime_session_checkpoint_snapshot
@@ -328,7 +332,16 @@ class DurableSubagentCoordinator:
             task_type=self.dispatcher.prepared_subagent_task_type,
             dispatch_id=dispatch_id,
         )
-        metadata = copy_durable_metadata(request.metadata, "durable_subagent.metadata")
+        # The child is created and runs later, perhaps in a worker that doesn't register
+        # the parent's agent: it carries the parent's knowledge scopes from here.
+        metadata = metadata_with_own_agent_knowledge_scope(
+            metadata_with_parent_agent_knowledge_scope(
+                copy_durable_metadata(request.metadata, "durable_subagent.metadata"),
+                parent.metadata,
+                registered_parent.knowledge_scope,
+            ),
+            registered_child.knowledge_scope,
+        )
         subagent_metadata = metadata.get("subagent")
         if type(subagent_metadata) is not dict:
             raise ValueError("Durable subagent request has no subagent identity metadata.")

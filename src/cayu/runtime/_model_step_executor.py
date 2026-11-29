@@ -139,6 +139,7 @@ from cayu.execution_units import (
     copy_model_attempt_identity,
     copy_model_step_identity,
 )
+from cayu.knowledge.scopes import agent_knowledge_lineage_for_session
 from cayu.memory.evidence import ContextExposure, ContextExposureEvidenceKind, ContextExposureState
 from cayu.messages import (
     FilePart,
@@ -3423,6 +3424,9 @@ class ModelStepRun:
                 environment_name=self._environment_name,
                 knowledge_store=self._knowledge_store,
                 knowledge_access_scope=self._knowledge_access_scope,
+                agent_knowledge_scope=agent_knowledge_lineage_for_session(
+                    self._session.metadata, self._registered_agent.knowledge_scope
+                ),
                 request_metadata=self._request_metadata,
                 pressure_overhead=_context_pressure_overhead(
                     registered_provider=self._request_registered_provider,
@@ -4777,6 +4781,9 @@ class ModelStepRun:
                 environment_name=self._environment_name,
                 knowledge_store=self._knowledge_store,
                 knowledge_access_scope=self._knowledge_access_scope,
+                agent_knowledge_scope=agent_knowledge_lineage_for_session(
+                    self._session.metadata, self._registered_agent.knowledge_scope
+                ),
                 request_metadata=self._request_metadata,
                 pressure_overhead=_context_pressure_overhead(
                     registered_provider=self._request_registered_provider,
@@ -5991,6 +5998,7 @@ async def _build_context(
     environment_name: str | None,
     knowledge_store: Any,
     knowledge_access_scope: Any,
+    agent_knowledge_scope: Any,
     request_metadata: dict[str, Any],
     pressure_overhead: ContextPressureOverhead,
     count_input_tokens: Callable[[list[Message]], Awaitable[int | None]] | None,
@@ -6008,6 +6016,7 @@ async def _build_context(
     list[ContextRecallTelemetry],
     MemoryEvidenceReference | None,
 ]:
+    from cayu.knowledge.access import agent_knowledge_scope as agent_knowledge_scope_for
     from cayu.knowledge.access import session_knowledge_labels
     from cayu.resource_access import current_binding
 
@@ -6065,6 +6074,7 @@ async def _build_context(
         try:
             with (
                 session_knowledge_labels(session.labels),
+                agent_knowledge_scope_for(agent_knowledge_scope),
                 _context_secret_redactor_scope(secret_redactor),
                 _context_recall_telemetry_publisher_scope(publish_recall_telemetry),
                 _defer_billing_identity_cancellation_scope(),
@@ -6120,7 +6130,11 @@ async def _build_context(
             reference,
         )
 
-    with session_knowledge_labels(session.labels), _context_secret_redactor_scope(secret_redactor):
+    with (
+        session_knowledge_labels(session.labels),
+        agent_knowledge_scope_for(agent_knowledge_scope),
+        _context_secret_redactor_scope(secret_redactor),
+    ):
         result = await context_policy.build(request)
     return copy_context_messages(result), None, None, [], [], None
 

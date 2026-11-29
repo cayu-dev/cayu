@@ -617,6 +617,71 @@ Runtime environments and `CayuApp` defensively copy the application scope and
 carry it to model tools and automatic knowledge context. Administrative review
 routes require the app's explicit scope as well.
 
+### Per-agent scope
+
+Agents on one store share its knowledge unless one is registered with an
+`AgentKnowledgeScope`, which narrows the application's scope for that agent:
+
+```python
+from cayu.storage import AgentKnowledgeScope
+
+app.register_agent(
+    AgentSpec(name="researcher", model="..."),
+    tools=[SearchKnowledgeTool(), RememberKnowledgeTool()],
+    knowledge_scope=AgentKnowledgeScope(
+        namespace="research",
+        read_namespaces=["shared"],
+        required_labels={"team": "research"},
+    ),
+)
+```
+
+The agent reads `namespace` and `read_namespaces`, sees only entries carrying
+every `required_labels` label, and writes only into `namespace`. Registration
+refuses a scope naming a namespace the application's scope doesn't allow, or a
+label value the application's scope requires otherwise. Visibility, lifecycle
+state, source and expiry stay the application's.
+
+The runtime narrows every knowledge operation the agent's sessions make in their
+tool calls and context building, inside the store, whatever scope the operation
+was given and whichever store it reaches: the knowledge tools, a tool holding a
+store of its own, and automatic recall. `remember_knowledge` writes into the
+agent's namespace with its labels, and `search_knowledge` and `find_knowledge`
+look there when the model names no namespace; point an automatic recall policy's
+`knowledge_namespace` at one of the agent's namespaces. Agents sharing a
+namespace with different required labels keep separate entries for the same
+text.
+
+A child session (a subagent, or a run a tool starts through `ctx.agents`) works
+under its coordinator's scope and its own agent's together: every scope narrows
+in turn, so an unscoped subagent inherits its coordinator's and a scoped one can
+only narrow it further. Its writes land in the innermost scope's namespace, and
+must also be one every enclosing scope writes to.
+
+A session's whole effective scope is decided once, when it is created, and
+stored on the session itself as data, in the runtime-owned
+`cayu:agent_knowledge_scope` metadata entry: the scopes its parent stored, its
+parent's own agent's scope, those of the agent work it is created in, and its
+own agent's registered scope. Caller metadata can add to it but never remove
+it, and later changes to the session's ancestry don't touch it. At run time a
+session's scope is that entry narrowed again by its own agent's currently
+registered scope, so tightening an agent's scope applies to its existing
+sessions, while loosening it doesn't widen sessions created before. A
+background or durable subagent run by a worker that registers only that
+subagent, a child whose coordinator was deleted, a workflow step and a fork all
+keep the scope of the session they came from. A fork (including a rollover
+successor, and a fork onto another agent) also takes the source agent's
+registered scope at the fork boundary, which covers a source stored before its
+agent had a scope; forking requires the source's agent to be registered, so it
+can't come out unrestricted where that agent is unknown. A workflow started
+outside any agent's session adds none. An entry that can't be read refuses the
+session's knowledge operations.
+An agent without a scope and outside any scoped session works in the whole
+application scope. Work outside an agent's session (application code, curation,
+maintenance, review routes, and a task's handler) isn't narrowed. A scope that
+shares no namespace with an operation's scope, or requires a label value it
+excludes, is refused with `KnowledgeAccessDenied` rather than widened.
+
 Publication receipts retain an immutable authorization projection, so an exact
 idempotency replay remains available after hard deletion without depending on a
 current entry or leaking a different namespace. Database revision 41 is a clean

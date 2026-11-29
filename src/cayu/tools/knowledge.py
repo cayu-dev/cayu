@@ -29,7 +29,11 @@ from cayu.knowledge._publication import (
     KnowledgePublicationScope,
     RetainedKnowledgePublicationOwner,
 )
-from cayu.knowledge.access import KNOWLEDGE_NOT_ADMITTED_MESSAGE, knowledge_not_admitted
+from cayu.knowledge.access import (
+    KNOWLEDGE_NOT_ADMITTED_MESSAGE,
+    knowledge_not_admitted,
+    running_agent_knowledge_lineage,
+)
 from cayu.knowledge.activation_contracts import (
     MAX_KNOWLEDGE_ACTIVATION_CHUNKS,
     MAX_KNOWLEDGE_ACTIVATION_EVIDENCE_RECORDS,
@@ -376,6 +380,52 @@ class RememberKnowledgePolicy(BaseModel):
         return {**copied, **self.require_labels}, copied
 
 
+def _policy_for_running_agent(policy: RememberKnowledgePolicy) -> RememberKnowledgePolicy:
+    """``policy`` writing where the running agent's knowledge scope says writes land.
+
+    In an agent with an ``AgentKnowledgeScope``, notes go to its namespace and carry the
+    labels its scope and the scopes of the agents that started its session require (in
+    place of copying those keys from the session).
+    """
+
+    lineage = running_agent_knowledge_lineage()
+    home = None if lineage is None else lineage.home
+    if lineage is None or home is None:
+        return policy
+    required = lineage.required_labels
+    return policy.model_copy(
+        update={
+            "default_namespace": home.namespace,
+            "require_labels": {**policy.require_labels, **required},
+            "copy_session_labels": tuple(
+                key for key in policy.copy_session_labels if key not in required
+            ),
+        }
+    )
+
+
+def _identity_labels_for_running_agent(copied_labels: Mapping[str, str]) -> dict[str, str]:
+    """The labels that tell one note's entry from the same text remembered elsewhere.
+
+    Those copied from the session, and the labels the running agent's knowledge scopes
+    require: agents sharing a namespace with different required labels keep separate
+    entries, as sessions copying different labels do.
+    """
+
+    lineage = running_agent_knowledge_lineage()
+    if lineage is None:
+        return dict(copied_labels)
+    return {**copied_labels, **lineage.required_labels}
+
+
+def _default_namespace_for_running_agent(default_namespace: str) -> str:
+    """The namespace a read without one names: the running agent's own, if it has one."""
+
+    lineage = running_agent_knowledge_lineage()
+    home = None if lineage is None else lineage.home
+    return default_namespace if home is None else home.namespace
+
+
 def _remember_entry_id(content_entry_id: str, copied_labels: Mapping[str, str]) -> str:
     """The entry a note is remembered as: its content's id, scoped to its session labels.
 
@@ -639,7 +689,8 @@ class SearchKnowledgeTool(Tool):
                 all_terms=_optional_string_list(args, "all") or [],
                 none_terms=_optional_string_list(args, "none") or [],
                 phrases=_optional_string_list(args, "phrases") or [],
-                namespace=_optional_arg_string(args, "namespace") or self._default_namespace,
+                namespace=_optional_arg_string(args, "namespace")
+                or _default_namespace_for_running_agent(self._default_namespace),
                 labels=_optional_labels(args, "labels"),
                 kinds=_optional_string_list(args, "kinds"),
                 visibilities=_optional_visibilities(args, "visibilities"),
@@ -937,7 +988,7 @@ class RememberKnowledgeTool(Tool):
         if await knowledge_not_admitted("modify" if args.get("same_as") is not None else "create"):
             return _knowledge_not_admitted_result()
         with tool_argument_validation():
-            policy = _copy_remember_knowledge_policy(self._policy)
+            policy = _policy_for_running_agent(_copy_remember_knowledge_policy(self._policy))
             same_as = _optional_entry_id(args, "same_as")
             reason = _optional_arg_string(args, "reason")
             if reason is not None and same_as is None:
@@ -1051,7 +1102,7 @@ class RememberKnowledgeTool(Tool):
                     kind=kind,
                     source_hash=source_hash,
                 ),
-                copied_labels,
+                _identity_labels_for_running_agent(copied_labels),
             )
         )
         revision_parent: KnowledgeEntry | None = None

@@ -69,6 +69,10 @@ from cayu.fork_controllers import (
     require_requested_fork_controller_host_tools,
     require_verified_fork_controller,
 )
+from cayu.knowledge.scopes import (
+    agent_knowledge_lineage_for_session,
+    metadata_with_agent_knowledge_lineage,
+)
 from cayu.messages import Message, MessageRole, detach_message
 from cayu.providers.retry_policy import RetryPolicy
 from cayu.runtime import _approval_support as approval_support
@@ -146,7 +150,7 @@ from cayu.sessions._model_failover import ModelFailoverPolicy, ModelTarget
 from cayu.sessions._run_identity import (
     RUN_LINEAGE_METADATA_KEY,
     run_lineage_for_creation,
-    run_marks_for_creation,
+    run_marks_for_fork,
     run_task_for_creation,
 )
 from cayu.sessions.authority import SessionRunFenced
@@ -2055,7 +2059,15 @@ class SessionFork:
             ).model_dump(mode="json")
         fork_lineage = fork_lineage_for_fork(source_lineage, controller=fork_owner)
         fork_metadata[RUN_LINEAGE_METADATA_KEY] = run_lineage_for_creation(source_session)
-        fork_metadata.update(run_marks_for_creation(source_session))
+        # The fork stores its whole effective knowledge scope: the source's (what it
+        # inherited and its agent's registered scope) and then its own agent's.
+        fork_metadata = metadata_with_agent_knowledge_lineage(
+            fork_metadata,
+            agent_knowledge_lineage_for_session(
+                source_session.metadata, source_registered_agent.knowledge_scope
+            ).within(agent_knowledge_lineage_for_session({}, registered_agent.knowledge_scope)),
+        )
+        fork_metadata.update(run_marks_for_fork(source_session, fork_metadata))
         fork_metadata.update(run_task_for_creation(source_session, None))
         if fork_lineage is not None:
             fork_metadata[FORK_LINEAGE_METADATA_KEY] = fork_lineage

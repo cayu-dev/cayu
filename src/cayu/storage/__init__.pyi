@@ -211,6 +211,7 @@ from cayu.knowledge.relations import (
 from cayu.knowledge.relations import KnowledgeRelationQuery as KnowledgeRelationQuery
 from cayu.knowledge.relations import KnowledgeRelationResult as KnowledgeRelationResult
 from cayu.knowledge.relations import prepare_knowledge_relations as prepare_knowledge_relations
+from cayu.knowledge.scopes import AgentKnowledgeScope as AgentKnowledgeScope
 from cayu.knowledge.scopes import KnowledgeAccessDenied as KnowledgeAccessDenied
 from cayu.knowledge.scopes import KnowledgeAccessScope as KnowledgeAccessScope
 from cayu.knowledge.scopes import knowledge_access_scope_sha256 as knowledge_access_scope_sha256
@@ -410,6 +411,7 @@ __all__ = [
     "RETENTION_TERMINAL_EVAL_RUN_STATUSES",
     "RETENTION_TERMINAL_SESSION_STATUSES",
     "AgentHealth",
+    "AgentKnowledgeScope",
     "AgentReadError",
     "AgentReaders",
     "AgentStatusReader",

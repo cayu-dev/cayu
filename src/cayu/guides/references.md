@@ -286,6 +286,13 @@ hits = await store.search(KnowledgeQuery(text="empty input", namespace="default"
 Models get the same split through the `list_knowledge`, `search_knowledge` and
 `read_knowledge` tools.
 
+To keep one agent's memory apart from another's on the same store, register it with
+`knowledge_scope=AgentKnowledgeScope(namespace="research", read_namespaces=["shared"])`
+(from `cayu.storage`, with optional `required_labels`). Its tools and automatic recall
+then read only those namespaces and write only into `namespace`. A subagent works under
+its coordinator's scope as well as its own, so delegating never widens what an agent
+reads. Registration refuses a scope wider than the application's.
+
 ## background-work
 
 Resubmitters calling `create_task` must handle `TaskRetryBudgetExhausted` and

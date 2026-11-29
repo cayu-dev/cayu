@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 from cayu._validation import canonical_durable_json_bytes
 from cayu.session_metadata import (
+    AGENT_KNOWLEDGE_SCOPE_METADATA_KEY,
     ATTENTION_HANDOFF_METADATA_KEY,
     EVAL_TRIAL_METADATA_KEY,
     ISOLATED_WORKSPACE_METADATA_KEY,
@@ -133,14 +134,21 @@ def attention_withheld(session: Session) -> bool:
     return session.metadata.get(ATTENTION_HANDOFF_METADATA_KEY) is False or is_eval_trial(session)
 
 
-def run_marks_for_creation(parent: Session | None) -> dict[str, Any]:
+_NO_SUPPLIED_SCOPE = object()
+
+
+def run_marks_for_creation(
+    parent: Session | None, *, supplied_agent_knowledge_scope: Any = _NO_SUPPLIED_SCOPE
+) -> dict[str, Any]:
     """The runtime marks a new session takes from its parent and the eval runner.
 
     They are copied at the creation boundary so that deleting or replacing an
     ancestor later can never change them.
     """
 
-    marks: dict[str, Any] = {}
+    marks: dict[str, Any] = agent_knowledge_mark_for_creation(
+        parent, supplied=supplied_agent_knowledge_scope
+    )
     if _EVAL_TRIAL.get() or (parent is not None and is_eval_trial(parent)):
         marks[EVAL_TRIAL_METADATA_KEY] = True
     if parent is not None and parent.metadata.get(ATTENTION_HANDOFF_METADATA_KEY) is False:
@@ -149,6 +157,54 @@ def run_marks_for_creation(parent: Session | None) -> dict[str, Any]:
     if type(isolated) is dict:
         marks[ISOLATED_WORKSPACE_METADATA_KEY] = dict(isolated)
     return marks
+
+
+def run_marks_for_fork(source: Session, fork_metadata: dict[str, Any]) -> dict[str, Any]:
+    """``run_marks_for_creation`` for a fork, keeping the scopes its metadata carries.
+
+    The runtime's fork boundary puts the source's and the fork's own agent scopes in the
+    fork's metadata; a store applying the source's marks after that must not drop them.
+    """
+
+    if AGENT_KNOWLEDGE_SCOPE_METADATA_KEY not in fork_metadata:
+        return run_marks_for_creation(source)
+    return run_marks_for_creation(
+        source, supplied_agent_knowledge_scope=fork_metadata[AGENT_KNOWLEDGE_SCOPE_METADATA_KEY]
+    )
+
+
+def agent_knowledge_mark_for_creation(
+    parent: Session | None, *, supplied: Any = _NO_SUPPLIED_SCOPE
+) -> dict[str, Any]:
+    """The agent knowledge scopes a new session inherits, decided as it is created.
+
+    The scopes its parent inherited, those of the agent work it is created in (a
+    subagent run inside its coordinator's tool call), and any the request carries (a
+    child submitted earlier for a worker to create): each only narrows, so none of them
+    can be dropped by the others or widened later.
+    """
+
+    from cayu.knowledge.access import running_agent_knowledge_lineage
+    from cayu.knowledge.scopes import (
+        AgentKnowledgeLineage,
+        _parse_lineage_metadata,
+        agent_knowledge_lineage_metadata,
+        inherited_agent_knowledge_lineage,
+    )
+
+    lineage = (
+        AgentKnowledgeLineage()
+        if parent is None
+        else inherited_agent_knowledge_lineage(parent.metadata)
+    )
+    running = running_agent_knowledge_lineage()
+    if running is not None:
+        lineage = lineage.within(running)
+    if supplied is not _NO_SUPPLIED_SCOPE:
+        lineage = lineage.within(_parse_lineage_metadata(supplied))
+    if not lineage:
+        return {}
+    return {AGENT_KNOWLEDGE_SCOPE_METADATA_KEY: agent_knowledge_lineage_metadata(lineage)}
 
 
 def run_task_for_creation(parent: Session | None, attached_task_id: str | None) -> dict[str, str]:

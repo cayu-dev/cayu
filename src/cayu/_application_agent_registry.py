@@ -32,6 +32,7 @@ from cayu.context.thinking import ThinkingConfig
 from cayu.environments.admission import ExecutionRequirements
 from cayu.environments.base import NO_ENVIRONMENT, NoEnvironment
 from cayu.fork_controllers import ForkController, fork_lineage_budget_limits
+from cayu.knowledge.scopes import AgentKnowledgeScope, copy_agent_knowledge_scope
 from cayu.mcp.tools import (
     McpToolAdapter,
     McpToolset,
@@ -234,6 +235,7 @@ class ApplicationAgentRegistry:
         execution_requirements: ExecutionRequirements | None = None,
         environment_name: str | NoEnvironment | None = None,
         model_slot: str | None = None,
+        knowledge_scope: AgentKnowledgeScope | None = None,
     ) -> AgentSpec:
         if type(spec) is not AgentSpec:
             raise TypeError("Agent registration requires an AgentSpec.")
@@ -580,6 +582,9 @@ class ApplicationAgentRegistry:
             child_session_context_contributor=stored_child_session_context,
             model_slot=model_slot,
             proposal_tool_names=frozenset(tool.name for tool in proposal_tool_list),
+            knowledge_scope=(
+                None if knowledge_scope is None else copy_agent_knowledge_scope(knowledge_scope)
+            ),
         )
         if self._environment_registry is not None:
             # Runs before any MCP ownership is claimed or anything is published.

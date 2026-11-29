@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 from typing import Any
@@ -16,6 +17,23 @@ from cayu.knowledge.records import (
     KnowledgeVisibility,
     _dedupe_strings,
 )
+
+
+def _clean_name_tuple(value, field: str, noun: str) -> tuple[str, ...]:
+    """A sorted, deduplicated tuple of clean non-blank names from an iterable of strings."""
+
+    if isinstance(value, str) or value is None:
+        raise ValueError(f"`{field}` must be an iterable of {noun}.")
+    try:
+        items = list(value)
+    except TypeError as exc:
+        raise ValueError(f"`{field}` must be an iterable of {noun}.") from exc
+    names: list[str] = []
+    for index, item in enumerate(items):
+        if type(item) is not str:
+            raise ValueError(f"`{field}[{index}]` must be a string.")
+        names.append(require_clean_nonblank(item, f"{field}[{index}]"))
+    return tuple(sorted(dict.fromkeys(names)))
 
 
 class KnowledgeAccessDenied(PermissionError):
@@ -62,18 +80,7 @@ class KnowledgeAccessScope(BaseModel):
     @field_validator("session_label_keys", mode="before")
     @classmethod
     def validate_session_label_keys(cls, value) -> tuple[str, ...]:
-        if isinstance(value, str) or value is None:
-            raise ValueError("`session_label_keys` must be an iterable of label keys.")
-        try:
-            items = list(value)
-        except TypeError as exc:
-            raise ValueError("`session_label_keys` must be an iterable of label keys.") from exc
-        keys: list[str] = []
-        for index, item in enumerate(items):
-            if type(item) is not str:
-                raise ValueError(f"`session_label_keys[{index}]` must be a string.")
-            keys.append(require_clean_nonblank(item, f"session_label_keys[{index}]"))
-        return tuple(sorted(dict.fromkeys(keys)))
+        return _clean_name_tuple(value, "session_label_keys", "label keys")
 
     allowed_namespaces: list[str] = Field(default_factory=list)
     allow_all_namespaces: bool = False
@@ -176,6 +183,291 @@ class KnowledgeAccessScope(BaseModel):
             allowed_statuses=list(KnowledgeStatus),
             include_expired=True,
         )
+
+
+class AgentKnowledgeScope(BaseModel):
+    """The part of the application's knowledge one agent works in.
+
+    Passed to ``CayuApp.register_agent(knowledge_scope=...)``, it narrows every knowledge
+    operation the agent's sessions make in their tool calls and context building
+    (automatic recall included), whatever scope or store the operation was given. The
+    agent reads only ``namespace`` and ``read_namespaces``, only entries carrying every
+    ``required_labels`` label, and writes only into ``namespace``; ``remember_knowledge``
+    writes there with those labels. Visibility, status, source and expiry stay the
+    application's. A subagent's session works under its coordinator's scope as well as
+    its own agent's (``AgentKnowledgeLineage``), so it can only narrow it.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    #: The agent's own namespace: where its writes land, and what it reads by default.
+    namespace: str
+    #: Further namespaces it may read but not write.
+    read_namespaces: tuple[str, ...] = ()
+    #: Labels every entry it reads or writes carries.
+    required_labels: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("namespace")
+    @classmethod
+    def validate_namespace(cls, value: str) -> str:
+        return require_clean_nonblank(value, "namespace")
+
+    @field_validator("read_namespaces", mode="before")
+    @classmethod
+    def validate_read_namespaces(cls, value) -> tuple[str, ...]:
+        return _clean_name_tuple(value, "read_namespaces", "namespaces")
+
+    @field_validator("required_labels", mode="before")
+    @classmethod
+    def copy_required_labels(cls, value) -> dict[str, str]:
+        return copy_label_map(value, "required_labels")
+
+    @property
+    def readable_namespaces(self) -> tuple[str, ...]:
+        """Every namespace the agent reads: its own and ``read_namespaces``."""
+
+        return tuple(sorted({self.namespace, *self.read_namespaces}))
+
+    def require_within(self, scope: KnowledgeAccessScope, *, owner: str) -> None:
+        """Refuse this scope when it reaches past ``scope``, the application's.
+
+        A namespace ``scope`` doesn't allow, or a required label whose value differs from
+        one ``scope`` requires, is wider than the application's knowledge.
+        """
+
+        if not scope.allow_all_namespaces:
+            outside = [
+                name for name in self.readable_namespaces if name not in scope.allowed_namespaces
+            ]
+            if outside:
+                raise ValueError(
+                    f"{owner}'s knowledge scope names namespaces outside the application's "
+                    f"knowledge scope: {', '.join(repr(name) for name in outside)}."
+                )
+        conflicting = sorted(
+            key
+            for key, value in self.required_labels.items()
+            if scope.required_labels.get(key, value) != value
+        )
+        if conflicting:
+            raise ValueError(
+                f"{owner}'s knowledge scope requires labels the application's knowledge scope "
+                f"sets otherwise: {', '.join(repr(key) for key in conflicting)}."
+            )
+
+    def narrow(self, scope: KnowledgeAccessScope, *, write: bool) -> KnowledgeAccessScope:
+        """``scope`` limited to this agent: its namespaces (only its own to write) and labels.
+
+        Raises ``KnowledgeAccessDenied`` when nothing of ``scope`` is left.
+        """
+
+        operation = "agent_knowledge_scope"
+        wanted = (self.namespace,) if write else self.readable_namespaces
+        namespaces = (
+            list(wanted)
+            if scope.allow_all_namespaces
+            else [name for name in wanted if name in scope.allowed_namespaces]
+        )
+        if not namespaces:
+            raise KnowledgeAccessDenied(
+                operation,
+                reason=(
+                    "The agent's knowledge scope shares no namespace with this operation's "
+                    "access scope."
+                ),
+            )
+        required = dict(scope.required_labels)
+        for key, value in self.required_labels.items():
+            if required.setdefault(key, value) != value:
+                raise KnowledgeAccessDenied(
+                    operation,
+                    reason=(
+                        f"The agent's knowledge scope requires label {key!r} with a value "
+                        "this operation's access scope excludes."
+                    ),
+                )
+        return scope.model_copy(
+            update={
+                "allowed_namespaces": namespaces,
+                "allow_all_namespaces": False,
+                "required_labels": required,
+            }
+        )
+
+
+@dataclass(frozen=True)
+class AgentKnowledgeLineage:
+    """The agent knowledge scopes one session works under, outermost first.
+
+    A session's effective lineage is the one stored on it when it was created (what it
+    inherited and its own agent's scope then, see ``inherited_agent_knowledge_lineage``)
+    followed by its own agent's currently registered scope. Every scope narrows in turn, so a child session never reaches past the
+    session that started it, and an unscoped agent adds none. ``unresolved`` marks a
+    lineage that couldn't be read; its knowledge operations are refused.
+    """
+
+    scopes: tuple[AgentKnowledgeScope, ...] = ()
+    unresolved: bool = False
+
+    def __bool__(self) -> bool:
+        return self.unresolved or bool(self.scopes)
+
+    def within(self, inner: AgentKnowledgeLineage) -> AgentKnowledgeLineage:
+        """This lineage with ``inner``'s scopes added after its own."""
+
+        return AgentKnowledgeLineage(
+            scopes=(*self.scopes, *(scope for scope in inner.scopes if scope not in self.scopes)),
+            unresolved=self.unresolved or inner.unresolved,
+        )
+
+    @property
+    def home(self) -> AgentKnowledgeScope | None:
+        """The innermost scope: where the session's writes land."""
+
+        return self.scopes[-1] if self.scopes else None
+
+    @property
+    def required_labels(self) -> dict[str, str]:
+        """Every label the lineage's scopes require, an inner scope's over an outer's."""
+
+        labels: dict[str, str] = {}
+        for scope in self.scopes:
+            labels.update(scope.required_labels)
+        return labels
+
+    def narrow(self, scope: KnowledgeAccessScope, *, write: bool) -> KnowledgeAccessScope:
+        """``scope`` narrowed by every scope in the lineage."""
+
+        if self.unresolved:
+            raise KnowledgeAccessDenied(
+                "agent_knowledge_scope",
+                reason=(
+                    "The knowledge scopes of the agents that started this session could not "
+                    "be established."
+                ),
+            )
+        for agent in self.scopes:
+            scope = agent.narrow(scope, write=write)
+        return scope
+
+
+_LINEAGE_METADATA_VERSION = 1
+
+
+def agent_knowledge_lineage_metadata(lineage: AgentKnowledgeLineage) -> dict[str, Any]:
+    """``lineage`` as the durable JSON stored under the session's metadata key."""
+
+    if lineage.unresolved:
+        return {"version": _LINEAGE_METADATA_VERSION, "unresolved": True}
+    return {
+        "version": _LINEAGE_METADATA_VERSION,
+        "scopes": [scope.model_dump(mode="json") for scope in lineage.scopes],
+    }
+
+
+def inherited_agent_knowledge_lineage(metadata: Any) -> AgentKnowledgeLineage:
+    """The lineage a session inherited, read from its metadata.
+
+    No entry means none. An entry that isn't a valid lineage is unresolved, so the
+    session's knowledge operations are refused rather than left unrestricted.
+    """
+
+    from cayu.session_metadata import AGENT_KNOWLEDGE_SCOPE_METADATA_KEY
+
+    if not isinstance(metadata, dict) or AGENT_KNOWLEDGE_SCOPE_METADATA_KEY not in metadata:
+        return AgentKnowledgeLineage()
+    return _parse_lineage_metadata(metadata[AGENT_KNOWLEDGE_SCOPE_METADATA_KEY])
+
+
+def _parse_lineage_metadata(value: Any) -> AgentKnowledgeLineage:
+    unresolved = AgentKnowledgeLineage(unresolved=True)
+    if type(value) is not dict or value.get("version") != _LINEAGE_METADATA_VERSION:
+        return unresolved
+    if set(value) == {"version", "unresolved"} and value["unresolved"] is True:
+        return unresolved
+    scopes = value.get("scopes")
+    if set(value) != {"version", "scopes"} or type(scopes) is not list:
+        return unresolved
+    try:
+        parsed = tuple(AgentKnowledgeScope.model_validate(scope) for scope in scopes)
+    except ValueError:
+        return unresolved
+    return AgentKnowledgeLineage().within(AgentKnowledgeLineage(scopes=parsed))
+
+
+def agent_knowledge_lineage_for_session(
+    metadata: Any, own_scope: AgentKnowledgeScope | None
+) -> AgentKnowledgeLineage:
+    """A session's effective lineage: what it inherited, then its own agent's scope."""
+
+    inherited = inherited_agent_knowledge_lineage(metadata)
+    if own_scope is None:
+        return inherited
+    return inherited.within(AgentKnowledgeLineage(scopes=(own_scope,)))
+
+
+def metadata_with_agent_knowledge_lineage(
+    metadata: dict[str, Any], lineage: AgentKnowledgeLineage
+) -> dict[str, Any]:
+    """``metadata`` (a request's or a fork's) that also carries ``lineage``.
+
+    Anything it already carries is kept: each only narrows. Session creation merges it
+    into the entry it stores.
+    """
+
+    from cayu.session_metadata import AGENT_KNOWLEDGE_SCOPE_METADATA_KEY
+
+    if not lineage:
+        return metadata
+    copied = dict(metadata)
+    if AGENT_KNOWLEDGE_SCOPE_METADATA_KEY in copied:
+        lineage = _parse_lineage_metadata(copied[AGENT_KNOWLEDGE_SCOPE_METADATA_KEY]).within(
+            lineage
+        )
+    copied[AGENT_KNOWLEDGE_SCOPE_METADATA_KEY] = agent_knowledge_lineage_metadata(lineage)
+    return copied
+
+
+def metadata_with_parent_agent_knowledge_scope(
+    metadata: dict[str, Any], parent_metadata: Any, parent_scope: AgentKnowledgeScope | None
+) -> dict[str, Any]:
+    """Request ``metadata`` for a child of a session, carrying that session's lineage.
+
+    Set where the child is admitted, by the process that knows the parent's agent, so a
+    child created later (by a worker, or on recovery) still inherits the parent's own
+    agent's scope.
+    """
+
+    return metadata_with_agent_knowledge_lineage(
+        metadata, agent_knowledge_lineage_for_session(parent_metadata, parent_scope)
+    )
+
+
+def metadata_with_own_agent_knowledge_scope(
+    metadata: dict[str, Any], own_scope: AgentKnowledgeScope | None
+) -> dict[str, Any]:
+    """Request ``metadata`` for a new session of an agent with ``own_scope``.
+
+    The session's stored entry is then its whole effective scope at creation, so what is
+    created from it (a fork, a rollover successor, a child, a workflow step) copies the
+    full restriction without looking its agent up.
+    """
+
+    if own_scope is None:
+        return metadata
+    return metadata_with_agent_knowledge_lineage(
+        metadata, AgentKnowledgeLineage(scopes=(own_scope,))
+    )
+
+
+def copy_agent_knowledge_scope(scope: AgentKnowledgeScope) -> AgentKnowledgeScope:
+    if type(scope) is not AgentKnowledgeScope:
+        raise TypeError("knowledge_scope must be an AgentKnowledgeScope.")
+    return AgentKnowledgeScope(
+        namespace=scope.namespace,
+        read_namespaces=scope.read_namespaces,
+        required_labels=scope.required_labels,
+    )
 
 
 def copy_knowledge_access_scope(scope: KnowledgeAccessScope) -> KnowledgeAccessScope:

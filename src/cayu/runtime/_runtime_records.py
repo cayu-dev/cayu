@@ -44,6 +44,7 @@ from cayu.tools.targeted_projection import TargetedToolMode
 from cayu.vaults.redaction import contains_redacted_secret
 
 if TYPE_CHECKING:
+    from cayu.knowledge.scopes import AgentKnowledgeScope
     from cayu.mcp.tools import McpToolset
     from cayu.runtime._tool_effect_reconciliation import RegisteredToolEffectReconciler
     from cayu.runtime.loop_policies import LoopPolicy
@@ -109,6 +110,8 @@ class RegisteredAgentState:
     # are never offered to the model, and a call is admitted only when it matches the
     # proposal session's runtime-owned record.
     proposal_tool_names: frozenset[str] = frozenset()
+    # Narrows the knowledge this agent's sessions read and write (``AgentKnowledgeScope``).
+    knowledge_scope: AgentKnowledgeScope | None = None
 
     def executable_tool(self, name: str) -> RegisteredTool | None:
         """Resolve an application or runtime-owned executable without merging catalogues."""

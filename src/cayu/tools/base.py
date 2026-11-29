@@ -1222,6 +1222,10 @@ class ToolContext(BaseModel):
     proxy: CredentialProxyHandle | None = Field(default=None, exclude=True)
     knowledge_store: KnowledgeStoreHandle | None = Field(default=None, exclude=True)
     knowledge_access_scope: Any = Field(default=None, exclude=True)
+    #: The calling session's agent knowledge scopes (an ``AgentKnowledgeLineage``: its own
+    #: agent's and those of the agents that started it); the runtime narrows the tool's
+    #: knowledge operations to them.
+    agent_knowledge_scope: Any = Field(default=None, exclude=True)
     mcp_servers: tuple[Any, ...] = Field(default_factory=tuple, exclude=True)
     metadata: dict[str, Any] = Field(default_factory=dict)
 

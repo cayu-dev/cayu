@@ -331,7 +331,7 @@ from cayu.fork_controllers import (
     require_verified_fork_controller,
 )
 from cayu.knowledge._publication import KnowledgePublicationScope
-from cayu.knowledge.access import inherited_session_labels, pinned_label_keys
+from cayu.knowledge.access import child_request_from_parent, pinned_label_keys
 from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.scopes import (
     KnowledgeAccessScope,
@@ -6986,13 +6986,10 @@ class CayuApp(
                     ),
                 }
             )
-        elif parent is not None and runtime_prepared_session_authority(request) is None:
-            # Kept on the child's own record: a worker may resume it outside the parent's run.
-            # A prepared durable child took them at submission and must stay as submitted.
-            labels = inherited_session_labels(
-                parent.labels, request.labels, pinned_label_keys(self.knowledge_access_scope)
+        if parent is not None and runtime_prepared_session_authority(request) is None:
+            request = child_request_from_parent(
+                request, parent, binding is None, self.knowledge_access_scope, self._agent_registry
             )
-            request = request.model_copy(update={"labels": labels})
         admission = DeadlineOutcomeAdmission(handler_limit=handler_limit)
         stream = self._session_engine.run(
             request=request,

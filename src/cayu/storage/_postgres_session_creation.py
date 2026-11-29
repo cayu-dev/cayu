@@ -29,7 +29,7 @@ from cayu.sessions._model_stage import MODEL_COMPLETION_ACTIVE_STAGE_STORAGE_KEY
 from cayu.sessions._run_identity import (
     RUN_LINEAGE_METADATA_KEY,
     run_lineage_for_creation,
-    run_marks_for_creation,
+    run_marks_for_fork,
     run_task_for_creation,
 )
 from cayu.sessions._runtime_publication import (
@@ -535,7 +535,7 @@ async def create_fork(
                 )
                 fork.metadata.update(inherited_display_metadata(source_session.metadata))
                 fork.metadata[RUN_LINEAGE_METADATA_KEY] = run_lineage_for_creation(source_session)
-                fork.metadata.update(run_marks_for_creation(source_session))
+                fork.metadata.update(run_marks_for_fork(source_session, fork.metadata))
                 fork.metadata.update(run_task_for_creation(source_session, None))
                 await cur.execute(
                     "SELECT 1 FROM cayu_session_operations "

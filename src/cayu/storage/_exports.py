@@ -1,6 +1,7 @@
 """Explicit public exports; implementations load on first access."""
 
 EXPORTS: dict[str, tuple[str, str]] = {
+    "AgentKnowledgeScope": ("cayu.knowledge.scopes", "AgentKnowledgeScope"),
     "AgentReadError": ("cayu.storage.agent_readers", "AgentReadError"),
     "AgentHealth": ("cayu.storage.agent_health_summary", "AgentHealth"),
     "AgentReaders": ("cayu.storage.agent_readers", "AgentReaders"),
@@ -440,6 +441,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
 
 PUBLIC_NAMES = [
     "AgentHealth",
+    "AgentKnowledgeScope",
     "AgentReadError",
     "AgentReaders",
     "AgentStatusReader",

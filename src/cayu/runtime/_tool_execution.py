@@ -21,7 +21,7 @@ from cayu._validation import (
 from cayu.deadlines import ExecutionDeadlineExceeded, current_execution_deadline
 from cayu.environments.admission import ExecutionAdmissionError
 from cayu.failure_evidence import FailureEvidence, exception_evidence
-from cayu.knowledge.access import session_knowledge_labels
+from cayu.knowledge.access import agent_knowledge_scope, session_knowledge_labels
 from cayu.resource_access import model_data_access
 from cayu.runners._adapter_identity import trusted_runner_adapter_name
 from cayu.runners.base import (
@@ -785,13 +785,15 @@ async def _run_tool(
                     timer.stops_at() if timer is not None and run_time_limited else None
                 )
                 # Knowledge the tool reads or writes is pinned to its session's labels
-                # (a scope's `session_label_keys`), with or without a member binding.
+                # (a scope's `session_label_keys`), with or without a member binding, and
+                # narrowed to its agent's knowledge scope.
                 if inference_scope is not None:
                     async with inference_scope.lifetime():
                         with tool_invocation_lifetime(ctx, run_time_stops_at=run_time_stops_at):
                             async with model_data_access():
                                 with (
                                     session_knowledge_labels(ctx.session_labels),
+                                    agent_knowledge_scope(ctx.agent_knowledge_scope),
                                     phase_scope("execution"),
                                 ):
                                     return await tool.run(ctx, arguments)
@@ -799,6 +801,7 @@ async def _run_tool(
                     async with model_data_access():
                         with (
                             session_knowledge_labels(ctx.session_labels),
+                            agent_knowledge_scope(ctx.agent_knowledge_scope),
                             phase_scope("execution"),
                         ):
                             return await tool.run(ctx, arguments)

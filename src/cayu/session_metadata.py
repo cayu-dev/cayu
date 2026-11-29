@@ -23,6 +23,10 @@ ISOLATED_WORKSPACE_METADATA_KEY = "cayu:isolated_workspace"
 ATTENTION_HANDOFF_METADATA_KEY = "cayu:attention_handoff"
 RUN_LINEAGE_METADATA_KEY = "cayu:run_lineage"
 TASK_METADATA_KEY = "cayu:task_id"
+#: The agent knowledge scopes a session inherits from the sessions above it, as data:
+#: ``{"version": 1, "scopes": [{"namespace", "read_namespaces", "required_labels"}]}``.
+#: Runtime authority, decided when the session is created and never widened.
+AGENT_KNOWLEDGE_SCOPE_METADATA_KEY = "cayu:agent_knowledge_scope"
 #: The ``next_session`` managed settings a session's SettingToolPolicy reads, with the
 #: values the session started with: ``{key: {"value", "source", "refused"}}``. Runtime
 #: authority, written when the session is created.

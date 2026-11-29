@@ -18698,6 +18698,18 @@ text remembered from sessions labelled differently becomes separate entries; a p
 that copies none keeps the content-derived id. Any tool can read
 `ToolContext.session_labels` the same way.
 
+In an agent registered with `knowledge_scope=AgentKnowledgeScope(...)`, the policy's
+namespace becomes the scope's `namespace` and its required labels gain the scope's
+`required_labels` (a key it requires is no longer copied from the session, and the
+entry id covers it, so agents with different required labels keep separate entries);
+`find_knowledge` looks in the same place and `search_knowledge` defaults to that
+namespace. Stores narrow every operation of the agent's tool calls and context building
+to the scope's namespaces and labels, with writes limited to its own namespace
+(`AgentKnowledgeScope.narrow`). Each session stores its whole effective scope when it is
+created (its `cayu:agent_knowledge_scope` metadata: what it inherits from its parent or
+fork source, and its own agent's scope) and runs under that entry and its agent's current
+scope, so a child or fork can only narrow the session it came from.
+
 `same_as=ENTRY_ID` records corroboration instead of a new proposal. When the model
 finds that its fact is already stated by an existing entry, it passes that entry's id,
 with an optional `reason` of at most 280 characters, and the calling session is
