@@ -21,7 +21,6 @@ from cayu.sessions.records import Session, SessionStatus
 from cayu.sessions.requests import ForkSessionRequest
 from cayu.sessions.rollover import (
     SESSION_ROLLOVER_CHECKPOINT_REASON,
-    SESSION_ROLLOVER_DEFAULT_MAX_SUMMARY_CHARS,
     SESSION_ROLLOVER_METADATA_KEY,
     SessionRollover,
 )
@@ -37,7 +36,6 @@ class SessionRolloverEntrances:
         session_id: str,
         *,
         successor_session_id: str | None = None,
-        max_summary_chars: int = SESSION_ROLLOVER_DEFAULT_MAX_SUMMARY_CHARS,
     ) -> SessionRollover:
         """Start a fresh successor of a completed session from its context summary.
 
@@ -76,7 +74,6 @@ class SessionRolloverEntrances:
             self._get_registered_agent(source.agent_name).context_policy,
             [record.message for record in transcript.records],
             checkpoint,
-            max_summary_chars=max_summary_chars,
         )
         require_secret_free_durable_object(
             seed.checkpoint,

@@ -63,7 +63,12 @@ the source's direct children (`session_lineage`) list it.
 - Its agent must use `CheckpointCompactionContextPolicy`, and its checkpoint must hold a
   summary. `compact_session` makes one on request. Under size-based compaction the
   successor also keeps the original user task, which that mode always sends verbatim.
-- `max_summary_chars` (default 32,000) refuses a rollover whose summary would be longer.
+- The summary has no length cap of its own: it holds what the source would send at its next
+  turn, and the successor runs under the same policy. Under size-based selection a
+  successor whose first request would already reach `compact_after_estimated_context_tokens`
+  is refused, naming the estimate and that setting, since a summary on its own can't be
+  compacted further. Under turn-based selection the provider's context window applies to
+  the successor's first request, as to any other.
 - A session holding peer content is refused: the policy keeps that content typed under the
   source's disclosure authority, and a summary in another session can't carry it.
 - The source is left as it was. Continue the successor; resuming the source continues the

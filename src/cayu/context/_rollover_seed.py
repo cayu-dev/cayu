@@ -11,13 +11,15 @@ from cayu.context.base import (
     _COMPACTION_CHECKPOINT_KEY,
     _COMPACTION_CHECKPOINT_VERSION,
     CheckpointCompactionContextPolicy,
+    ContextUsageState,
+    ObservedDeltaContextEstimator,
     _compaction_checkpoint,
     _is_compaction_boundary,
     _messages_digest,
     _preserve_original_user_task,
     _split_system_prefix,
 )
-from cayu.messages import Message, PeerContentPart
+from cayu.messages import Message, MessageRole, PeerContentPart
 
 _SUMMARY_HEADER = "Summary of the session this one continues:\n"
 _LATEST_HEADER = "Latest messages of that session, after the summary:\n"
@@ -49,8 +51,6 @@ def successor_context_seed(
     policy: object,
     messages: Sequence[Message],
     checkpoint: dict[str, Any] | None,
-    *,
-    max_summary_chars: int,
 ) -> SuccessorContextSeed:
     """Build a successor's seed from a source's transcript and compaction checkpoint.
 
@@ -58,9 +58,16 @@ def successor_context_seed(
     ``AdaptiveCompactionContextPolicy`` and hold a compaction summary. Messages
     after that summary are rendered after it the way
     ``TranscriptDigestCompactor`` renders them, so nothing the model last saw is
-    dropped. Raises ``ValueError`` when there is no summary to carry, when the
-    session holds peer content (which the policy keeps typed, not summarized), or
-    when the result would be longer than ``max_summary_chars``.
+    dropped. Raises ``ValueError`` when there is no summary to carry or when the
+    session holds peer content (which the policy keeps typed, not summarized).
+
+    The seed has no length cap of its own. It holds what the source would send at
+    its next turn, and the successor runs under the same policy. Under size-based
+    selection the policy's ``compact_after_estimated_context_tokens`` bounds every
+    request, and a summary alone can't be compacted further, so a seed whose
+    successor request would already pass that bound is refused here, naming it.
+    Under turn-based selection the policy sets no size bound and the provider's own
+    context window applies to the successor's first request, as to any other.
     """
 
     if not isinstance(policy, CheckpointCompactionContextPolicy | AdaptiveCompactionContextPolicy):
@@ -68,8 +75,6 @@ def successor_context_seed(
             "Rolling a session over needs an agent with CheckpointCompactionContextPolicy "
             "or AdaptiveCompactionContextPolicy, whose summary seeds the successor."
         )
-    if type(max_summary_chars) is not int or max_summary_chars < 1:
-        raise ValueError("max_summary_chars must be a positive integer.")
     messages = list(messages)
     if any(type(part) is PeerContentPart for message in messages for part in message.content):
         # The policy keeps peer content typed beside its summary, under the
@@ -105,12 +110,28 @@ def successor_context_seed(
     seed = summary
     if latest:
         seed = _SUMMARY_HEADER + summary + _JOINER + _LATEST_HEADER + _messages_digest(latest)
-    if len(seed) > max_summary_chars:
-        raise ValueError(
-            f"The successor's summary would be {len(seed)} characters, more than "
-            f"max_summary_chars={max_summary_chars}; compact the session first or "
-            "allow a longer summary."
+    trigger = policy.compact_after_estimated_context_tokens
+    if trigger is not None:
+        # The successor's first request before any new input: what it keeps, then
+        # the summary as the policy places it. Tools and new input only add to it.
+        projected = [
+            *kept,
+            Message.text(MessageRole.USER, f"{policy.summary_prefix}\n{seed}"),
+        ]
+        estimate = ObservedDeltaContextEstimator().estimate_full_request(
+            usage=ContextUsageState(),
+            messages=projected,
+            reserved_output_tokens=policy.reserved_output_tokens,
         )
+        if estimate.estimated_context_window_tokens >= trigger:
+            raise ValueError(
+                "The successor would start at an estimated "
+                f"{estimate.estimated_context_window_tokens} tokens, at or over the "
+                f"policy's compact_after_estimated_context_tokens={trigger}, and a summary "
+                "on its own can't be compacted further. Compact the session so its "
+                "summary and latest messages are smaller, or raise that setting to what "
+                "the model's context window allows."
+            )
     return SuccessorContextSeed(
         transcript_cursor=len(kept),
         checkpoint={

@@ -49,7 +49,8 @@ def test_rollover_in_the_project_application(tmp_path: Path, monkeypatch, capsys
     assert main([*argv, "--successor-id", "daily-check-2", "--table"]) == 0
     assert "over into daily-check-2" in capsys.readouterr().out
 
-    assert main([*argv, "--max-summary-chars", "10", "--json"]) == 1
+    missing = ["session", "rollover", "no-such-session", "--target", f"{__name__}:build_app"]
+    assert main([*missing, "--json"]) == 1
     refused = json.loads(capsys.readouterr().out)["error"]
     assert refused["code"] == "SESSION_ROLLOVER_FAILED"
-    assert "max_summary_chars" in refused["message"]
+    assert "not found" in refused["message"]

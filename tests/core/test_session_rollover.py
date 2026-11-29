@@ -257,15 +257,13 @@ def test_rollover_refuses_without_a_summary_or_a_compacting_policy() -> None:
     asyncio.run(scenario())
 
 
-def test_rollover_refuses_a_session_that_is_not_completed_or_a_long_summary() -> None:
+def test_rollover_refuses_a_session_that_is_not_completed() -> None:
     async def scenario() -> None:
         provider = ScriptedModelProvider(
             [_answer("monday ok"), _answer("tuesday ok"), _answer("wednesday ok")], name="fake"
         )
         app = _app(provider)
         source_id = await _compacted_source(app)
-        with pytest.raises(ValueError, match="max_summary_chars"):
-            await app.roll_over_session(source_id, max_summary_chars=10)
         await app.session_store.update_status(source_id, SessionStatus.FAILED)
         with pytest.raises(ValueError, match="Only a completed session"):
             await app.roll_over_session(source_id)
@@ -293,7 +291,7 @@ def test_size_based_seed_keeps_the_original_task_and_renders_later_messages() ->
         }
     }
 
-    seed = successor_context_seed(policy, messages, checkpoint, max_summary_chars=1000)
+    seed = successor_context_seed(policy, messages, checkpoint)
 
     assert seed.transcript_cursor == 2
     assert seed.summarized_through == 3
@@ -335,4 +333,39 @@ def test_seed_refuses_a_session_holding_peer_content() -> None:
     }
 
     with pytest.raises(ValueError, match="peer content"):
-        successor_context_seed(policy, messages, checkpoint, max_summary_chars=1000)
+        successor_context_seed(policy, messages, checkpoint)
+
+
+def _summary_checkpoint(summary: str, cursor: int) -> dict:
+    return {
+        "context_compaction": {
+            "version": 2,
+            "summary": summary,
+            "compacted_transcript_cursor": cursor,
+            "metadata": {},
+        }
+    }
+
+
+def test_seed_length_is_bounded_only_by_what_the_policy_can_send() -> None:
+    messages = [
+        Message.text("system", "prompt"),
+        Message.text("user", "the task"),
+        Message.text("assistant", "answer"),
+    ]
+    long_summary = " ".join(["fact"] * 50_000)
+
+    # Turn-based selection sets no size bound: a long seed is kept whole.
+    turns = successor_context_seed(
+        CheckpointCompactionContextPolicy(), messages, _summary_checkpoint(long_summary, 3)
+    )
+    assert turns.summary_chars == len(long_summary)
+
+    # Size-based selection refuses a successor that would start past its trigger.
+    sized = CheckpointCompactionContextPolicy(
+        compact_after_estimated_context_tokens=4_000, max_recent_context_tokens=1_000
+    )
+    with pytest.raises(ValueError, match="compact_after_estimated_context_tokens=4000"):
+        successor_context_seed(sized, messages, _summary_checkpoint(long_summary, 3))
+    fits = successor_context_seed(sized, messages, _summary_checkpoint("short summary", 3))
+    assert fits.summary_chars == len("short summary")

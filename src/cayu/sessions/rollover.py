@@ -8,7 +8,6 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from cayu._validation import MAX_DURABLE_JSON_INTEGER
 
-SESSION_ROLLOVER_DEFAULT_MAX_SUMMARY_CHARS = 32_000
 SESSION_ROLLOVER_CHECKPOINT_REASON = "session_rollover"
 #: Successor metadata naming the source position and seed it was started from.
 SESSION_ROLLOVER_METADATA_KEY = "cayu:session_rollover"

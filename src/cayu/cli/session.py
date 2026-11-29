@@ -56,7 +56,7 @@ from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.interactions import InteractionStatus
 from cayu.sessions.queries import SessionOrder, SessionQuery
 from cayu.sessions.records import EventRecord, SessionStatus
-from cayu.sessions.rollover import SESSION_ROLLOVER_DEFAULT_MAX_SUMMARY_CHARS, SessionRollover
+from cayu.sessions.rollover import SessionRollover
 from cayu.sessions.store import SessionStore
 from cayu.sessions.transcript_queries import TranscriptQuery
 from cayu.storage import SQLiteSessionStore
@@ -569,13 +569,6 @@ def add_session_parser(subparsers: Any) -> None:
         ),
     )
     rollover_parser.add_argument(
-        "--max-summary-chars",
-        type=int,
-        default=SESSION_ROLLOVER_DEFAULT_MAX_SUMMARY_CHARS,
-        metavar="N",
-        help="Refuse when the successor's summary would be longer than this.",
-    )
-    rollover_parser.add_argument(
         "--target",
         metavar="MODULE:FACTORY",
         help="Override project discovery with a module:factory target.",
@@ -829,7 +822,6 @@ async def _roll_over_local_session(args: argparse.Namespace) -> SessionRollover:
             return await app.roll_over_session(
                 args.session_id,
                 successor_session_id=args.successor_id,
-                max_summary_chars=args.max_summary_chars,
             )
         except KeyError:
             raise ValueError(f"Session not found: {args.session_id}") from None
