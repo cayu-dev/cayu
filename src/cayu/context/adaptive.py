@@ -29,6 +29,7 @@ from enum import StrEnum
 from typing import Any
 
 from cayu._validation import compact_json_utf8_size, require_clean_nonblank
+from cayu.agents import AgentSpec
 from cayu.budgets.pricing import ModelCatalog, default_model_catalog, dump_model_catalog
 from cayu.context.base import (
     CheckpointCompactionContextPolicy,
@@ -50,6 +51,7 @@ from cayu.context.base import (
 )
 from cayu.events import EventType
 from cayu.messages import Message
+from cayu.providers.base import ModelProvider
 from cayu.runtime._request_controls import output_token_cap
 
 logger = logging.getLogger(__name__)
@@ -226,6 +228,16 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
         self.max_attachment_results = _validate_max_attachment_results(max_attachment_results)
         bound = self._compactor_summary_bound(compactor)
         if self.reserved_summary_tokens is None:
+            if bound is None and type(compactor) is ModelCompactor:
+                catalog_name = self.catalog_provider_name(
+                    compactor.provider.name, compactor.provider.billing_provider_name
+                )
+                raise UnknownModelCapacityError(
+                    f"The model catalog has no output limit for {catalog_name}/"
+                    f"{compactor.model}, and the ModelCompactor's options set no output cap. "
+                    "Add its ModelInfo to model_catalog, cap the compactor's output, or pass "
+                    "reserved_summary_tokens."
+                )
             if bound is None:
                 raise ValueError(
                     f"Cayu cannot tell how long a {type(compactor).__name__} summary can be; "
@@ -261,9 +273,41 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
 
         if type(request) is not ContextRequest:
             raise TypeError("request must be a ContextRequest.")
-        provider_name = request.agent.provider_name or request.session.provider_name
-        catalog_name = self.catalog_provider_name(provider_name, request.billing_provider_name)
-        model = request.agent.model
+        return self._budget(
+            provider_name=request.agent.provider_name or request.session.provider_name,
+            billing_provider_name=request.billing_provider_name,
+            model=request.agent.model,
+            cap=request.max_output_tokens,
+        )
+
+    def resolve_agent_budget(
+        self, agent: AgentSpec, provider: ModelProvider
+    ) -> ContextWindowBudget:
+        """Divide the window of ``agent``'s requests through ``provider``; raises when it cannot.
+
+        It uses the output cap and catalog key the runtime gives those requests, so
+        a caller can check when registering the agent that this policy fits its model.
+        """
+
+        # Imported here: cayu.runtime._context_request imports cayu.context.
+        from cayu.runtime._context_request import agent_request_options
+
+        return self._budget(
+            provider_name=agent.provider_name or provider.name,
+            billing_provider_name=provider.billing_provider_name,
+            model=agent.model,
+            cap=output_token_cap(provider, model=agent.model, options=agent_request_options(agent)),
+        )
+
+    def _budget(
+        self,
+        *,
+        provider_name: str,
+        billing_provider_name: str | None,
+        model: str,
+        cap: int | None,
+    ) -> ContextWindowBudget:
+        catalog_name = self.catalog_provider_name(provider_name, billing_provider_name)
         info = self.model_catalog.resolve(provider_name=catalog_name, model=model)
         window = None if info is None else info.context_window
         model_output_limit = None if info is None else info.max_output_tokens
@@ -282,7 +326,6 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
                 f"provider key, pass catalog_provider_names={{{provider_name!r}: <that key>}}; "
                 "or set fallback_context_window."
             )
-        cap = request.max_output_tokens
         if cap is not None:
             reply = cap if model_output_limit is None else min(cap, model_output_limit)
             reply_source = ReplyReserveSource.REQUEST_LIMIT

@@ -112,9 +112,24 @@ session artifact and the model sees a preview it can page through with
 `read_file(artifact_id=...)`. For an agent with no artifact store, such as a slice
 registered without an environment, the policy declines, and results are published
 as if no policy were configured. Return `None` to keep every result inline.
-Compaction is opt-in: give an agent one of the `cayu.context` policies, such as
-`CheckpointCompactionContextPolicy`. The coding preset builds its app in
-`operations/coding.py` and doesn't use this seam.
+The coding preset builds its app in `operations/coding.py` and doesn't use this
+projection.
+
+Its `build_compaction_policy(app, agent)` gives every preset's primary agent
+`AdaptiveCompactionContextPolicy` with a `ModelCompactor` on the agent's own model
+and its default prompt (a custom prompt would keep a paused session from resuming
+after a restart). It compacts when the next request would leave too little of the
+model's context window, read from the model catalog, for the reply and the summary.
+With the memory capability, `memory/context.py` wraps it in automatic recall. A model
+the policy can't budget (one the catalog doesn't list, or one whose window can't hold
+its output limit twice, for the reply and the summary, plus recent context) gets no
+compaction: `build_compaction_policy` checks with `resolve_agent_budget` and returns
+`None`, with a warning unless the provider is a `ScriptedModelProvider` (tests, or no
+provider set up yet), and the agent sends its whole history. Pass `model_catalog=` with a
+`ModelInfo` for an unlisted model, or cap the reply in the agent's provider options. The
+configured model is checked when the app is built; a session that runs on another model
+(one a model slot binds) is budgeted for that model, and one the policy can't budget
+fails before its first request.
 
 Within a generated project, `configuration/settings.py` is the sole ambient
 environment-variable reader. It validates deployment inputs such as provider,

@@ -600,8 +600,8 @@ def _registration(source: str) -> str:
     source = _add_imports(source, "from cayu.approvals import ToolAuthorizationGrantStore\n")
     source = _replace_once(
         source,
-        "    context_policy: ContextPolicy | None = None,\n",
-        "    context_policy: ContextPolicy | None = None,\n"
+        "    provider_override: ModelProvider | None = None,\n",
+        "    provider_override: ModelProvider | None = None,\n"
         "    grant_store: ToolAuthorizationGrantStore | None = None,\n",
     )
     return _replace_once(

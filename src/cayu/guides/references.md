@@ -238,7 +238,9 @@ the reply's output cap and the compactor's summary bound, read from the model
 catalog on every request. Near the trigger it decides on the provider's exact
 input-token count, or on a byte upper bound when the provider has none.
 `max_context_tokens=` or `max_context_ratio=` makes it compact earlier;
-`resolve_budget(request)` shows the numbers. Unknown models need a catalog entry,
+`resolve_budget(request)` shows the numbers, and
+`resolve_agent_budget(agent, provider)` checks at registration that an agent's
+model can be budgeted. Unknown models need a catalog entry,
 `catalog_provider_names=` for a renamed provider, or `fallback_context_window=`.
 
 ## knowledge

@@ -208,6 +208,35 @@ def test_the_cap_is_the_one_the_adapter_will_send():
     assert output_token_cap(FakeProvider([]), model="fake-model", options={}) is None
 
 
+def test_an_agent_is_budgeted_as_its_requests_are():
+    provider = AnthropicProvider(api_key="test-key")
+    options = {"anthropic": {"max_tokens": 2_000}}
+    policy = AdaptiveCompactionContextPolicy(
+        compactor=ModelCompactor(provider=provider, model="claude-haiku-4-5", options=options)
+    )
+    agent = AgentSpec(
+        name="assistant",
+        model="claude-haiku-4-5",
+        provider_name="anthropic",
+        provider_options=options,
+    )
+    # The agent's provider options give the reply cap its requests will carry.
+    assert policy.resolve_agent_budget(agent, provider) == policy.resolve_budget(
+        _request([], cap=2_000)
+    )
+    # Uncapped, the reply and the summary each take the model's whole output limit.
+    uncapped = AdaptiveCompactionContextPolicy(
+        compactor=ModelCompactor(provider=provider, model="claude-haiku-4-5")
+    )
+    with pytest.raises(ValueError, match="too small"):
+        uncapped.resolve_agent_budget(agent.model_copy(update={"provider_options": {}}), provider)
+    # A provider that sends no cap, for a model the catalog doesn't list.
+    with pytest.raises(UnknownModelCapacityError, match="no output limit for fake/unlisted"):
+        AdaptiveCompactionContextPolicy(
+            compactor=ModelCompactor(provider=FakeProvider([]), model="unlisted")
+        )
+
+
 @pytest.mark.parametrize(
     ("cap", "reserve", "source"),
     [

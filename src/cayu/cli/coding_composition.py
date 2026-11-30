@@ -1539,6 +1539,7 @@ from cayu.environments import ExecutionRequirements
 from cayu.providers import ModelProvider
 
 from configuration import resolve_configured_agent
+from policies.context import build_compaction_policy
 
 # Generated tool-backed slices add imports only inside this owned region.
 # <cayu:generated-imports>
@@ -1597,6 +1598,7 @@ def register_coding_agents(
         app.register_agent(
             primary_agent,
             tools=starter_tools,
+            context_policy=build_compaction_policy(app, primary_agent),
             context_overflow_policy=build_context_overflow_policy(app, primary_agent),
             tool_exposure_policy=AllRegisteredToolsExposurePolicy(),
             tool_policy=tool_policy,
@@ -1605,6 +1607,7 @@ def register_coding_agents(
         app.register_agent(
             primary_agent,
             tools=starter_tools,
+            context_policy=build_compaction_policy(app, primary_agent),
             context_overflow_policy=build_context_overflow_policy(app, primary_agent),
             tool_exposure_policy=AllRegisteredToolsExposurePolicy(),
             tool_policy=tool_policy,
@@ -7082,7 +7085,6 @@ def _coding_app_source(source: str, *, app_build: str = _APP_BUILD) -> str:
         "from configuration.runtime import build_runtime_options\n",
         "from environments.local import build_local_environment\n",
         "from knowledge.retrieval import build_knowledge_scope\n",
-        "from memory.context import build_context_policy\n",
         "from policies.context import build_tool_result_projection_policy\n",
     ):
         source = source.replace(unused_import, "", 1)

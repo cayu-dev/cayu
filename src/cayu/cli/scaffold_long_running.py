@@ -1295,8 +1295,8 @@ def long_running_project_files(
                     "    payments: PaymentService | None = None,\n) -> CayuApp:",
                 ),
                 (
-                    "            context_policy=build_context_policy(),\n        )",
-                    "            context_policy=build_context_policy(),\n"
+                    "            provider_override=provider,\n        )",
+                    "            provider_override=provider,\n"
                     "            payments=payments if payments is not None else LocalPaymentService(),\n"
                     "        )",
                 ),
@@ -1310,8 +1310,8 @@ def long_running_project_files(
                     "from agents.agent import AGENT\nfrom integrations.payments import PaymentService\n",
                 ),
                 (
-                    "    context_policy: ContextPolicy | None = None,\n) -> None:",
-                    "    context_policy: ContextPolicy | None = None,\n"
+                    "    provider_override: ModelProvider | None = None,\n) -> None:",
+                    "    provider_override: ModelProvider | None = None,\n"
                     "    payments: PaymentService,\n) -> None:",
                 ),
                 (

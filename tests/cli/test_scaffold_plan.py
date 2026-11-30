@@ -141,7 +141,9 @@ def test_without_memory_removes_its_files_and_composition_wiring() -> None:
     assert not [path for path in files if path.startswith("memory/")]
     assert "tests/test_memory.py" not in files
     assert "memory.context" not in files["app.py"]
-    assert "        context_policy=None,\n" in files["app.py"]
+    assert "memory.context" not in files["agents/registration.py"]
+    # Compaction doesn't depend on memory either.
+    assert "        context_policy=build_compaction_policy(\n" in files["agents/registration.py"]
     # Tool-result projection doesn't depend on memory.
     assert "build_tool_result_projection_policy()" in files["app.py"]
     assert '    "memory",\n' not in files["tests/test_architecture.py"]

@@ -733,7 +733,7 @@ def _without_model_facing_parts(project: Path) -> None:
     tools.write_text(tools.read_text().replace("    return tuple(tools)\n", "    return ()\n", 1))
     context = project / "memory/context.py"
     source = context.read_text()
-    marker = '    """Recall active scoped knowledge; pending and out-of-scope entries stay excluded."""\n'
+    marker = '    policies/context.py); the recalled knowledge is added to it.\n    """\n'
     assert marker in source
     context.write_text(source.replace(marker, marker + "    return None\n", 1))
 

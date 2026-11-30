@@ -60,7 +60,6 @@ from configuration.runtime import build_runtime_options
 from configuration.storage import build_stores
 __ENVIRONMENT_IMPORTS__
 from knowledge.retrieval import build_knowledge_scope
-from memory.context import build_context_policy
 from policies.context import build_tool_result_projection_policy
 
 
@@ -125,7 +124,6 @@ def build_app(
 __ENVIRONMENT_REGISTRATION__        register_agents(
             app,
             provider_override=provider,
-            context_policy=build_context_policy(),
         )
         return app
 '''
@@ -791,6 +789,8 @@ import warnings
 
 from agents.agent import AGENT
 from configuration import resolve_configured_agent
+from memory.context import build_context_policy
+from policies.context import build_compaction_policy
 from policies.tools import build_tool_exposure_policy, build_tool_policy
 from tools.registration import build_agent_tools, external_effect_tool_names
 
@@ -850,7 +850,6 @@ def register_agents(
     app: CayuApp,
     *,
     provider_override: ModelProvider | None = None,
-    context_policy: ContextPolicy | None = None,
 ) -> None:
     """Register every agent and its explicitly constructed capabilities."""
 
@@ -865,7 +864,13 @@ def register_agents(
         _agent_for_provider_override(AGENT, provider_override),
         model_slot=_primary_model_slot(app, resolve_configured_agent(AGENT).model),
         tools=starter_tools,
-        context_policy=context_policy,
+        # Model-aware compaction (policies/context.py), with automatic recall
+        # (memory/context.py) around it when memory is selected.
+        context_policy=build_context_policy(
+            build_compaction_policy(
+                app, _agent_for_provider_override(AGENT, provider_override)
+            )
+        ),
         context_overflow_policy=build_context_overflow_policy(
             app, _agent_for_provider_override(AGENT, provider_override)
         ),
@@ -878,13 +883,55 @@ def register_agents(
     # </cayu:generated-registrations>
 '''
 
-_POLICIES_CONTEXT_PY = '''"""Context selection, compaction, and large tool-result policy seam.
+_POLICIES_CONTEXT_PY = '''"""Context selection, compaction, and large tool-result policy seam."""
 
-Compaction is opt-in: give an agent one of the cayu.context policies, such as
-CheckpointCompactionContextPolicy, as its context policy.
-"""
+import warnings
 
+from cayu import AgentSpec, CayuApp
+from cayu.context import AdaptiveCompactionContextPolicy, ContextPolicy, ModelCompactor
+from cayu.evals import ScriptedModelProvider
 from cayu.tools import ArtifactExternalizingToolResultPolicy, ToolResultProjectionPolicy
+
+
+def build_compaction_policy(app: CayuApp, agent: AgentSpec) -> ContextPolicy | None:
+    """Compact a long session before its next request outgrows the model's window.
+
+    On every request the policy looks up the model's context window and output
+    limit in Cayu's model catalog, and compacts when the next request would leave
+    too little room for the reply and the summary. The agent's own model writes
+    the summary, which is kept in the session checkpoint; the transcript itself is
+    not changed. max_context_tokens= or max_context_ratio= make it compact earlier.
+
+    A model the catalog doesn't list, or one whose window can't hold the reply,
+    the summary and recent context, can't be budgeted, so this returns None (with
+    a warning for a live provider) and the agent sends its whole history. To
+    compact for an unlisted model, pass model_catalog= with a ModelInfo for it; for
+    a large output limit, cap the reply in the agent's provider options. Return
+    None to turn compaction off.
+    """
+
+    provider = app.get_provider(agent.provider_name)
+    try:
+        # Keep ModelCompactor's default prompt: a custom prompt makes the compaction's
+        # identity local to this process, so a paused session can't resume after a
+        # restart.
+        policy = AdaptiveCompactionContextPolicy(
+            compactor=ModelCompactor(provider=provider, model=agent.model)
+        )
+        # Budget the agent's requests now, the way the runtime will, so a model the
+        # policy can't size is found here and not on every request.
+        policy.resolve_agent_budget(agent, provider)
+    except ValueError as error:
+        # A scripted provider (in tests, or before a provider is set up) runs no
+        # real model, so only a live one is worth a warning.
+        if not isinstance(provider, ScriptedModelProvider):
+            warnings.warn(
+                f"This agent does not compact its history (see policies/context.py): "
+                f"{error}",
+                stacklevel=2,
+            )
+        return None
+    return policy
 
 
 def build_tool_result_projection_policy() -> ToolResultProjectionPolicy | None:
@@ -940,12 +987,19 @@ from knowledge.retrieval import KNOWLEDGE_NAMESPACE
 _FUSION_VERSION = "standard-local-knowledge-v1"
 
 
-def build_context_policy() -> ContextPolicy | None:
-    """Recall active scoped knowledge; pending and out-of-scope entries stay excluded."""
+def build_context_policy(
+    base_policy: ContextPolicy | None = None,
+) -> ContextPolicy | None:
+    """Recall active scoped knowledge; pending and out-of-scope entries stay excluded.
+
+    base_policy selects the history the model sees (compaction, from
+    policies/context.py); the recalled knowledge is added to it.
+    """
 
     if not __MEMORY_ENABLED__:
-        return None
+        return base_policy
     return AutomaticRecallContextPolicy(
+        base_policy,
         admission_policy=AutomaticRecallPolicy(
             calibration_version="standard-local-recall-query-concepts-v6",
             relevance_policy="cayu.query_concepts.v5",
@@ -2056,12 +2110,24 @@ def convention_files(
             "    knowledge_scope = build_knowledge_scope()\n",
             "    knowledge_scope = None\n",
         )
+    registration = configured(_AGENT_REGISTRATION_PY)
     if "memory/context.py" in removed:
-        app = _replace_once(app, "from memory.context import build_context_policy\n", "")
-        app = _replace_once(
-            app,
-            "        context_policy=build_context_policy(),\n",
-            "        context_policy=None,\n",
+        registration = _replace_once(
+            registration, "from memory.context import build_context_policy\n", ""
+        )
+        registration = _replace_once(
+            registration,
+            "        # Model-aware compaction (policies/context.py), with automatic recall\n"
+            "        # (memory/context.py) around it when memory is selected.\n"
+            "        context_policy=build_context_policy(\n"
+            "            build_compaction_policy(\n"
+            "                app, _agent_for_provider_override(AGENT, provider_override)\n"
+            "            )\n"
+            "        ),\n",
+            "        # Model-aware compaction (policies/context.py).\n"
+            "        context_policy=build_compaction_policy(\n"
+            "            app, _agent_for_provider_override(AGENT, provider_override)\n"
+            "        ),\n",
         )
     files = dict(_OWNERSHIP_FILES)
     files.update(
@@ -2073,7 +2139,7 @@ def convention_files(
             "configuration/storage.py": configured(_STORAGE_PY),
             "configuration/runtime.py": configured(_RUNTIME_PY),
             "agents/agent.py": configured(_AGENT_PY),
-            "agents/registration.py": configured(_AGENT_REGISTRATION_PY),
+            "agents/registration.py": registration,
             "prompts/agent.py": configured(_PROMPT_PY),
             "tools/registration.py": configured(_TOOLS_REGISTRATION_PY),
             "policies/tools.py": configured(_TOOL_POLICY_PY),
