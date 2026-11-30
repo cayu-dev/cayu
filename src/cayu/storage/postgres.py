@@ -28,6 +28,7 @@ from cayu.sessions import _page_reads as page_reads
 from cayu.sessions import creation_fence
 from cayu.sessions._access_rules import runtime_session_mutation, runtime_session_query
 from cayu.sessions._closure_records import (
+    CLOSURE_INVENTORY_SUMMARY,
     _check_closure_lineage_owner,
     _closure_owners_of,
     _closure_progress_targets,
@@ -35,6 +36,9 @@ from cayu.sessions._closure_records import (
     _require_releasable_closure_progress,
     _validate_closure_progress_update,
     _validate_session_closure_detach_replay,
+    closure_record_result,
+    closure_size_chunks,
+    ranked_closure_statement,
 )
 from cayu.sessions._event_snapshot import EventSnapshotConsumer
 from cayu.sessions.event_delivery import (
@@ -2123,13 +2127,25 @@ class PostgresSessionStore(
             await self._lock_closure_lineage(cur)
             # The claims share no session, so one read of their owners serves each.
             owners = await self._closure_lineage_owners(cur, _disjoint_closure_targets(documents))
-            inventories: dict[str, dict[str, Any]] = {}
+            bounds: dict[tuple[int, int], list[str]] = {}
             for progress in documents:
-                inventories.update(
-                    await self._claim_session_closure_progress_in_transaction(
-                        cur, progress, finished_only=finished_only, owners=owners
+                if await self._claim_session_closure_progress_in_transaction(
+                    cur, progress, finished_only=finished_only, owners=owners
+                ):
+                    bounds.setdefault((progress["max_records"], progress["max_bytes"]), []).extend(
+                        _closure_progress_targets(progress)
                     )
+            inventories: dict[str, dict[str, Any]] = {}
+            for (max_records, max_bytes), targets in bounds.items():
+                read = await self._load_session_closure_records_set(
+                    cur,
+                    sorted(targets),
+                    max_records=max_records,
+                    max_bytes=max_bytes,
+                    summary=True,
                 )
+                for target_id in sorted(targets):
+                    inventories[target_id] = closure_record_result(read, target_id)
         return inventories
 
     async def _claim_session_closure_progress_in_transaction(
@@ -2139,7 +2155,9 @@ class PostgresSessionStore(
         *,
         finished_only: bool,
         owners: tuple[dict[str, Any], ...],
-    ) -> dict[str, dict[str, Any]]:
+    ) -> bool:
+        """Claim one closure's lineage; whether it is new, its targets' records still to read."""
+
         targets = _closure_progress_targets(progress)
         if finished_only:
             root = await self._load_for_update(cur, progress["root_session_id"])
@@ -2154,7 +2172,7 @@ class PostgresSessionStore(
                 progress["plan_id"],
             ):
                 _validate_closure_progress_update(owner, progress)
-                return {}
+                return False
             _check_closure_lineage_owner(owner, targets)
         await cur.execute(
             "SELECT id, parent_session_id FROM cayu_sessions WHERE id = ANY(%s) FOR UPDATE",
@@ -2177,28 +2195,17 @@ class PostgresSessionStore(
             )
             if set(await cur.fetchall()) != expected:
                 raise ValueError("Child lineage changed before closure admission.")
-        inventories = {}
         for target_id in targets:
             target = await self._load_for_update(cur, target_id)
             if target is None:
                 raise ValueError("Closure target disappeared before admission.")
             await self._require_session_erasure_quiescence(cur, target)
-            records = await self._load_session_closure_records(
-                cur,
-                target_id,
-                max_records=progress["max_records"],
-                max_bytes=progress["max_bytes"],
-            )
-            inventories[target_id] = {
-                "counts": records["counts"],
-                "record_bytes": records["record_bytes"],
-            }
         await cur.execute(
             "INSERT INTO cayu_session_closure_progress "
             "(root_session_id, plan_id, progress_json) VALUES (%s, %s, %s)",
             (progress["root_session_id"], progress["plan_id"], Jsonb(progress)),
         )
-        return inventories
+        return True
 
     async def release_session_closure_progress(self, session_id: str, plan_id: str) -> bool:
         session_id = require_clean_nonblank(session_id, "session_id")
@@ -6110,39 +6117,38 @@ class PostgresSessionStore(
     async def _load_session_closure_records(
         self, cur: Any, session_id: str, *, max_records: int, max_bytes: int
     ) -> dict[str, Any]:
-        from cayu.sessions._closure_records import (
-            ClosureRecordsBuilder,
-            ClosureRecordsTooLarge,
-        )
-        from cayu.storage._session_closure_sql import closure_size_statement
-
         session_id = require_clean_nonblank(session_id, "session_id")
-        builder = ClosureRecordsBuilder(max_records=max_records, max_bytes=max_bytes)
-        statement, source_count = closure_size_statement(postgres=True)
-        await cur.execute(statement, (session_id, max_records + 1) * source_count)
-        count, size = await cur.fetchone()
-        if count > max_records or size > max_bytes:
-            raise ClosureRecordsTooLarge()
-        session = await self._load(cur, session_id)
-        builder.add_class(
-            "session",
-            ()
-            if session is None
-            else (
-                {
-                    name: getattr(session, name)
-                    for name in type(session).model_fields
-                    if name not in {"labels", "metadata"}
-                },
+        return closure_record_result(
+            await self._load_session_closure_records_set(
+                cur, (session_id,), max_records=max_records, max_bytes=max_bytes
             ),
+            session_id,
         )
-        builder.add_class(
-            "labels",
-            ()
-            if session is None
-            else ({"key": key, "value": value} for key, value in session.labels.items()),
+
+    async def _load_session_closure_records_set(
+        self,
+        cur: Any,
+        session_ids: Sequence[str],
+        *,
+        max_records: int,
+        max_bytes: int,
+        summary: bool = False,
+    ) -> dict[str, Any]:
+        """Each session's bounded closure inventory, or what refused it, read for the set.
+
+        A few statements read every session: their sizes, their rows, then each record
+        class. With ``summary`` only each inventory's counts and bytes are kept.
+        """
+
+        from cayu.sessions._closure_records import ClosureRecordsBuilder
+        from cayu.storage._session_closure_sql import closure_sizes_statement
+
+        ids = list(dict.fromkeys(session_ids))
+        statement, sources = closure_sizes_statement(postgres=True)
+        await cur.execute(statement, (ids, *((max_records + 1,) * sources)))
+        results, chunks = closure_size_chunks(
+            await cur.fetchall(), max_records=max_records, max_bytes=max_bytes
         )
-        builder.add_class("metadata", () if session is None else (session.metadata,))
 
         def project_grant(row):
             codec = self.public_authority_alias_codec
@@ -6152,53 +6158,67 @@ class PostgresSessionStore(
                 _targeted_tool_grant_from_postgres_row(row), codec
             )
 
-        queries: tuple[tuple[str, str, Callable[[Any], Any]], ...] = (
+        # (class, columns, source, session column, order, convert)
+        classes: tuple[tuple[str, str, str, str, str, Callable[[Any], Any]], ...] = (
             (
                 "recall_receipts",
-                "SELECT receipt_id, session_id, interaction_id, model_step_id, created_at, "
-                "receipt_json, document_bytes FROM cayu_recall_receipts WHERE session_id = %s "
-                "ORDER BY created_at, receipt_id LIMIT %s",
+                "receipt_id, session_id, interaction_id, model_step_id, created_at, "
+                "receipt_json, document_bytes",
+                "cayu_recall_receipts",
+                "session_id",
+                "created_at, receipt_id",
                 memory_evidence_ops.recall_receipt_from_row,
             ),
             (
                 "context_exposures",
-                "SELECT exposure_id, session_id, interaction_id, model_step_id, model_attempt_id, "
-                "provider_attempt_id, state, state_revision, created_at, updated_at, exposure_json, "
-                "document_bytes FROM cayu_context_exposures WHERE session_id = %s "
-                "ORDER BY created_at, exposure_id LIMIT %s",
+                "exposure_id, session_id, interaction_id, model_step_id, model_attempt_id, "
+                "provider_attempt_id, state, state_revision, created_at, updated_at, "
+                "exposure_json, document_bytes",
+                "cayu_context_exposures",
+                "session_id",
+                "created_at, exposure_id",
                 memory_evidence_ops.context_exposure_from_row,
             ),
             (
                 "recall_item_exposures",
-                "SELECT item.item_json FROM cayu_recall_item_exposures AS item "
-                "JOIN cayu_context_exposures AS exposure ON exposure.exposure_id = item.exposure_id "
-                "WHERE exposure.session_id = %s "
-                "ORDER BY exposure.created_at, exposure.exposure_id, item.ordinal LIMIT %s",
+                "item.item_json",
+                "cayu_recall_item_exposures AS item JOIN cayu_context_exposures AS exposure "
+                "ON exposure.exposure_id = item.exposure_id",
+                "exposure.session_id",
+                "exposure.created_at, exposure.exposure_id, item.ordinal",
                 lambda row: pg_support._json_obj(row[0]),
             ),
             (
                 "events",
-                "SELECT sequence, event FROM cayu_events WHERE session_id = %s ORDER BY sequence LIMIT %s",
+                "sequence, event",
+                "cayu_events",
+                "session_id",
+                "sequence",
                 lambda row: pg_stored_events.event_record_from_document(row[0], row[1]),
             ),
             (
                 "transcript",
-                "SELECT session_order, interaction_id, message FROM cayu_transcript_messages WHERE session_id = %s ORDER BY session_order LIMIT %s",
-                lambda row: {
-                    "transcript_index": row[0] - 1,
-                    "interaction_id": row[1],
-                    "message": pg_support._json_obj(row[2]),
-                },
+                "session_order, interaction_id, message",
+                "cayu_transcript_messages",
+                "session_id",
+                "session_order",
+                lambda row: row,
             ),
             (
                 "checkpoint",
                 # The logical checkpoint, its receipt ledger joined from its own row.
-                locked_reads.CHECKPOINT_WITH_RECEIPT_LEDGER_QUERY + " LIMIT %s",
+                "checkpoint.state, ledger.record_sha256, ledger.ledger",
+                locked_reads.CHECKPOINT_WITH_RECEIPT_LEDGER_JOIN,
+                "checkpoint.session_id",
+                "checkpoint.session_id",
                 lambda row: locked_reads.decode_checkpoint_row(row),
             ),
             (
                 "queued_messages",
-                f"SELECT {message_ops.QUEUE_COLUMNS} FROM cayu_session_message_queue WHERE session_id = %s ORDER BY ordering_key LIMIT %s",
+                message_ops.QUEUE_COLUMNS,
+                "cayu_session_message_queue",
+                "session_id",
+                "ordering_key",
                 lambda row: {
                     "message": message_ops.message_from_row(row),
                     "terminal": None if row[18] is None else pg_support._json_obj(row[18]),
@@ -6206,60 +6226,124 @@ class PostgresSessionStore(
             ),
             (
                 "session_operations",
-                "SELECT idempotency_key, record FROM cayu_session_operations WHERE session_id = %s ORDER BY idempotency_key LIMIT %s",
+                "idempotency_key, record",
+                "cayu_session_operations",
+                "session_id",
+                "idempotency_key",
                 lambda row: {"idempotency_key": row[0], "record": pg_support._json_obj(row[1])},
             ),
             (
                 "event_side_effect_deliveries",
-                "SELECT session_id, event_id, event_sequence, status, attempts, claim_id, lease_expires_at, next_attempt_at, last_error, updated_at FROM cayu_persisted_event_side_effects WHERE session_id = %s ORDER BY event_sequence LIMIT %s",
+                "session_id, event_id, event_sequence, status, attempts, claim_id, "
+                "lease_expires_at, next_attempt_at, last_error, updated_at",
+                "cayu_persisted_event_side_effects",
+                "session_id",
+                "event_sequence",
                 event_delivery_ops.delivery_from_row,
             ),
             (
                 "queue_deliveries",
-                "SELECT to_jsonb(d) - 'created_at' FROM cayu_session_message_deliveries AS d WHERE session_id = %s ORDER BY created_at, delivery_id LIMIT %s",
+                "to_jsonb(d) - 'created_at'",
+                "cayu_session_message_deliveries AS d",
+                "d.session_id",
+                "d.created_at, d.delivery_id",
                 lambda row: pg_support._json_obj(row[0]),
             ),
             (
                 "deferred_interaction_inputs",
-                "SELECT interaction_id, source_messages FROM cayu_deferred_interaction_inputs WHERE session_id = %s LIMIT %s",
+                "interaction_id, source_messages",
+                "cayu_deferred_interaction_inputs",
+                "session_id",
+                "interaction_id",
                 lambda row: deferred_interaction_input_from_storage_payload(
                     row[0], pg_support._json_obj(row[1])
                 ),
             ),
             (
                 "targeted_tool_grants",
-                "SELECT grant_id, session_id, interaction_id, request_id, tool_ref, generation_id, tool_id, tool_name, catalogue_revision, descriptor_version, issued_at, expires_at, max_calls, used_calls, revoked_at, record FROM cayu_targeted_tool_grants WHERE session_id = %s ORDER BY issued_at, grant_id LIMIT %s",
+                "grant_id, session_id, interaction_id, request_id, tool_ref, generation_id, "
+                "tool_id, tool_name, catalogue_revision, descriptor_version, issued_at, "
+                "expires_at, max_calls, used_calls, revoked_at, record",
+                "cayu_targeted_tool_grants",
+                "session_id",
+                "issued_at, grant_id",
                 project_grant,
             ),
             (
                 "targeted_tool_grant_uses",
-                "SELECT use_id, grant_id, session_id, interaction_id, model_step_id, outer_tool_call_id, arguments_sha256, invocation_id, bound_at, record FROM cayu_targeted_tool_grant_uses WHERE session_id = %s ORDER BY bound_at, use_id LIMIT %s",
+                "use_id, grant_id, session_id, interaction_id, model_step_id, "
+                "outer_tool_call_id, arguments_sha256, invocation_id, bound_at, record",
+                "cayu_targeted_tool_grant_uses",
+                "session_id",
+                "bound_at, use_id",
                 _targeted_tool_use_from_postgres_row,
             ),
         )
-        for name, statement, convert in queries:
-            builder.add_class(name, ())
-            await cur.execute(statement, (session_id, max_records + 1))
-            if name == "transcript":
-                # Tool results stored in their tool event are read back here.
-                rows = await cur.fetchall()
-                decode = await transcript_content.document_decoder(
-                    cur, session_id, [row[2] for row in rows]
+        for chunk in chunks:
+            sessions = await page_read_ops.load_sessions(cur, chunk)
+            rows: dict[tuple[str, str], list[Any]] = {}
+            for name, columns, source, session_column, order, _convert in classes:
+                await cur.execute(
+                    ranked_closure_statement(columns, source, session_column, order),
+                    (chunk, max_records + 1),
                 )
-                for row in rows:
-                    builder.add_record(
-                        name,
-                        {
-                            "transcript_index": row[0] - 1,
-                            "interaction_id": row[1],
-                            "message": decode(row[2]),
-                        },
+                for row in await cur.fetchall():
+                    rows.setdefault((name, row[0]), []).append(row[1:-1])
+            for session_id in chunk:
+                try:
+                    builder = ClosureRecordsBuilder(max_records=max_records, max_bytes=max_bytes)
+                    session = sessions.get(session_id)
+                    builder.add_class(
+                        "session",
+                        ()
+                        if session is None
+                        else (
+                            {
+                                name: getattr(session, name)
+                                for name in type(session).model_fields
+                                if name not in {"labels", "metadata"}
+                            },
+                        ),
                     )
-                continue
-            while rows := await cur.fetchmany(100):
-                for row in rows:
-                    builder.add_record(name, convert(row))
-        return builder.finish()
+                    builder.add_class(
+                        "labels",
+                        ()
+                        if session is None
+                        else (
+                            {"key": key, "value": value} for key, value in session.labels.items()
+                        ),
+                    )
+                    builder.add_class("metadata", () if session is None else (session.metadata,))
+                    for name, *_query, convert in classes:
+                        found = rows.get((name, session_id), [])
+                        if name == "transcript":
+                            # Tool results stored in their tool event are read back here.
+                            decode = await transcript_content.document_decoder(
+                                cur, session_id, [row[2] for row in found]
+                            )
+                            builder.add_class(
+                                name,
+                                (
+                                    {
+                                        "transcript_index": row[0] - 1,
+                                        "interaction_id": row[1],
+                                        "message": decode(row[2]),
+                                    }
+                                    for row in found
+                                ),
+                            )
+                            continue
+                        builder.add_class(name, (convert(row) for row in found))
+                    document = builder.finish()
+                except Exception as exc:
+                    results[session_id] = exc
+                    continue
+                results[session_id] = (
+                    {key: document[key] for key in CLOSURE_INVENTORY_SUMMARY}
+                    if summary
+                    else document
+                )
+        return results
 
     async def _complete_native_producer_cleanup(self, registration, *, authority):
         from cayu.storage._producer_cleanup import postgres_cleanup

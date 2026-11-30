@@ -379,11 +379,11 @@ def test_postgres_cancellation_during_native_admission_rolls_back(
             app = CayuApp(enable_logging=False, session_store=store)
             policy = SessionClosurePolicy(child_policy=SessionClosureChildPolicy.RECURSIVE)
             plan_id = (await app.inspect_session_closure(root, policy=policy)).plan_id
-            original = store._load_session_closure_records
+            original = store._load_session_closure_records_set
             entered, release = asyncio.Event(), asyncio.Event()
 
-            async def inventory(cur, session_id, **limits):
-                result = await original(cur, session_id, **limits)
+            async def inventory(cur, session_ids, **limits):
+                result = await original(cur, session_ids, **limits)
                 # Inspection uses a read-only connection; pause only the claim's
                 # write transaction, after its actual inventory query settles.
                 await cur.execute("SHOW transaction_read_only")
@@ -392,7 +392,7 @@ def test_postgres_cancellation_during_native_admission_rolls_back(
                     await release.wait()
                 return result
 
-            monkeypatch.setattr(store, "_load_session_closure_records", inventory)
+            monkeypatch.setattr(store, "_load_session_closure_records_set", inventory)
             closing = asyncio.create_task(app.erase_session_closure(root, policy=policy))
             try:
                 await asyncio.wait_for(entered.wait(), 10)

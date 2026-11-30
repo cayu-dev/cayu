@@ -228,6 +228,59 @@ class ClosureRecordsBuilder:
         return document
 
 
+#: The part of a closure inventory a caller keeps when it reads many sessions at once.
+CLOSURE_INVENTORY_SUMMARY = ("counts", "record_bytes")
+
+
+def closure_record_result(results: Mapping[str, Any], session_id: str) -> dict[str, Any]:
+    """One session's inventory from a set read, raising what its read raised."""
+
+    result = results[session_id]
+    if isinstance(result, Exception):
+        raise result
+    return result
+
+
+def closure_size_chunks(
+    sizes: Iterable[tuple[str, int, int]], *, max_records: int, max_bytes: int
+) -> tuple[dict[str, Any], list[list[str]]]:
+    """Refuse each session over its bounds, and group the rest for reading.
+
+    ``sizes`` are ``(session_id, count, stored bytes)`` from ``closure_sizes_statement``.
+    A group holds no more stored bytes than one session's inventory may, which a
+    single read already holds at once.
+    """
+
+    refused: dict[str, Any] = {}
+    chunks: list[list[str]] = []
+    held = 0
+    for session_id, count, size in sizes:
+        if count > max_records or size > max_bytes:
+            refused[session_id] = ClosureRecordsTooLarge()
+            continue
+        if not chunks or held + size > max_bytes:
+            chunks.append([])
+            held = 0
+        chunks[-1].append(session_id)
+        held += size
+    return refused, chunks
+
+
+def ranked_closure_statement(columns: str, source: str, session_column: str, order: str) -> str:
+    """One record class's rows for a set of sessions, at most a bound per session.
+
+    Rows are ``(session_id, *columns, rank)`` in each session's ``order``; the
+    parameters are the sessions as a list, then the bound.
+    """
+
+    return (
+        f"SELECT * FROM (SELECT {session_column} AS closure_session, {columns}, "
+        f"ROW_NUMBER() OVER (PARTITION BY {session_column} ORDER BY {order}) AS closure_rank "
+        f"FROM {source} WHERE {session_column} = ANY(%s::text[])) AS ranked "
+        "WHERE closure_rank <= %s ORDER BY closure_session, closure_rank"
+    )
+
+
 def session_closure_target_plan_id(root_plan_id: str, target_session_id: str) -> str:
     """Derive a stable per-descendant receipt identity from the root plan."""
 

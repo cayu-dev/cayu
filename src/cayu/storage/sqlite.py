@@ -28,6 +28,7 @@ from cayu.sessions import _page_reads as page_reads
 from cayu.sessions import creation_fence
 from cayu.sessions._access_rules import runtime_session_mutation, runtime_session_query
 from cayu.sessions._closure_records import (
+    CLOSURE_INVENTORY_SUMMARY,
     _check_closure_lineage_owner,
     _closure_owners_of,
     _closure_progress_targets,
@@ -35,6 +36,8 @@ from cayu.sessions._closure_records import (
     _require_releasable_closure_progress,
     _validate_closure_progress_update,
     _validate_session_closure_detach_replay,
+    closure_record_result,
+    closure_size_chunks,
 )
 from cayu.sessions._event_snapshot import EventSnapshotConsumer
 from cayu.sessions.event_delivery import (
@@ -2617,13 +2620,25 @@ class SQLiteSessionStore(
                 self._connection.execute("BEGIN IMMEDIATE")
                 # The claims share no session, so one read of their owners serves each.
                 owners = self._closure_lineage_owners_unlocked(_disjoint_closure_targets(documents))
-                inventories: dict[str, dict[str, Any]] = {}
+                bounds: dict[tuple[int, int], list[str]] = {}
                 for progress in documents:
-                    inventories.update(
-                        self._claim_session_closure_progress_unlocked(
-                            progress, finished_only=finished_only, owners=owners
-                        )
+                    if self._claim_session_closure_progress_unlocked(
+                        progress, finished_only=finished_only, owners=owners
+                    ):
+                        bounds.setdefault(
+                            (progress["max_records"], progress["max_bytes"]), []
+                        ).extend(_closure_progress_targets(progress))
+                inventories: dict[str, dict[str, Any]] = {}
+                for (max_records, max_bytes), targets in bounds.items():
+                    read = self._load_session_closure_records_set_unlocked(
+                        self._connection,
+                        sorted(targets),
+                        max_records=max_records,
+                        max_bytes=max_bytes,
+                        summary=True,
                     )
+                    for target_id in sorted(targets):
+                        inventories[target_id] = closure_record_result(read, target_id)
                 self._connection.commit()
                 return inventories
             except BaseException:
@@ -2636,7 +2651,9 @@ class SQLiteSessionStore(
         *,
         finished_only: bool,
         owners: tuple[dict[str, Any], ...],
-    ) -> dict[str, dict[str, Any]]:
+    ) -> bool:
+        """Claim one closure's lineage; whether it is new, its targets' records still to read."""
+
         targets = _closure_progress_targets(progress)
         if finished_only:
             root = self._load_unlocked(progress["root_session_id"])
@@ -2651,7 +2668,7 @@ class SQLiteSessionStore(
                 progress["plan_id"],
             ):
                 _validate_closure_progress_update(owner, progress)
-                return {}
+                return False
             _check_closure_lineage_owner(owner, targets)
         if self._load_unlocked(progress["root_session_id"]) is None:
             raise ValueError("Closure root disappeared before lineage admission.")
@@ -2670,22 +2687,11 @@ class SQLiteSessionStore(
             )
             if {(row["id"], row["parent_session_id"]) for row in rows} != expected:
                 raise ValueError("Child lineage changed before closure admission.")
-        inventories = {}
         for target_id in targets:
             target = self._load_unlocked(target_id)
             if target is None:
                 raise ValueError("Closure target disappeared before admission.")
             self._require_session_erasure_quiescence_unlocked(target)
-            records = self._load_session_closure_records_unlocked(
-                self._connection,
-                target_id,
-                max_records=progress["max_records"],
-                max_bytes=progress["max_bytes"],
-            )
-            inventories[target_id] = {
-                "counts": records["counts"],
-                "record_bytes": records["record_bytes"],
-            }
         self._connection.execute(
             "INSERT INTO cayu_session_closure_progress "
             "(root_session_id, plan_id, progress_json) VALUES (?, ?, ?)",
@@ -2695,7 +2701,7 @@ class SQLiteSessionStore(
                 json.dumps(progress, ensure_ascii=False, separators=(",", ":")),
             ),
         )
-        return inventories
+        return True
 
     async def release_session_closure_progress(self, session_id: str, plan_id: str) -> bool:
         session_id = require_clean_nonblank(session_id, "session_id")
@@ -6459,21 +6465,63 @@ class SQLiteSessionStore(
     def _load_session_closure_records_unlocked(
         self, connection: sqlite3.Connection, session_id: str, *, max_records: int, max_bytes: int
     ) -> dict[str, Any]:
-        from cayu.sessions._closure_records import (
-            ClosureRecordsBuilder,
-            ClosureRecordsTooLarge,
-        )
-        from cayu.storage._session_closure_sql import closure_size_statement
-
         session_id = require_clean_nonblank(session_id, "session_id")
-        builder = ClosureRecordsBuilder(max_records=max_records, max_bytes=max_bytes)
+        return closure_record_result(
+            self._load_session_closure_records_set_unlocked(
+                connection, (session_id,), max_records=max_records, max_bytes=max_bytes
+            ),
+            session_id,
+        )
 
-        statement, source_count = closure_size_statement(postgres=False)
-        count, size = connection.execute(
-            statement, (session_id, max_records + 1) * source_count
-        ).fetchone()
-        if count > max_records or size > max_bytes:
-            raise ClosureRecordsTooLarge()
+    def _load_session_closure_records_set_unlocked(
+        self,
+        connection: sqlite3.Connection,
+        session_ids: Sequence[str],
+        *,
+        max_records: int,
+        max_bytes: int,
+        summary: bool = False,
+    ) -> dict[str, Any]:
+        """Each session's bounded closure inventory, or what refused it, read for the set.
+
+        One statement sizes every session; an in-process store reads each admitted
+        one's classes in turn. With ``summary`` only counts and bytes are kept.
+        """
+
+        from cayu.sessions._closure_records import ClosureRecordsBuilder
+        from cayu.storage._session_closure_sql import closure_sizes_statement
+
+        statement, sources = closure_sizes_statement(postgres=False)
+        sizes = [
+            (session_id, *json.loads(sized))
+            for session_id, sized in connection.execute(
+                statement,
+                ((max_records + 1,) * sources) + (json.dumps(list(dict.fromkeys(session_ids))),),
+            )
+        ]
+        results, chunks = closure_size_chunks(sizes, max_records=max_records, max_bytes=max_bytes)
+        for session_id in (session_id for chunk in chunks for session_id in chunk):
+            try:
+                builder = ClosureRecordsBuilder(max_records=max_records, max_bytes=max_bytes)
+                document = self._closure_records_unlocked(
+                    connection, session_id, builder, max_records=max_records
+                )
+            except Exception as exc:
+                results[session_id] = exc
+                continue
+            results[session_id] = (
+                {key: document[key] for key in CLOSURE_INVENTORY_SUMMARY} if summary else document
+            )
+        return results
+
+    def _closure_records_unlocked(
+        self,
+        connection: sqlite3.Connection,
+        session_id: str,
+        builder: Any,
+        *,
+        max_records: int,
+    ) -> dict[str, Any]:
         session = sqlite_records.load_session(connection, session_id)
         builder.add_class(
             "session",

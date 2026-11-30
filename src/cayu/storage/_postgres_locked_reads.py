@@ -67,12 +67,14 @@ def closure_owners(targets: Iterable[str]) -> FollowRead:
 
 # A checkpoint row and the receipt ledger row it refers to, as ``checkpoint``
 # and ``ledger``.
-CHECKPOINT_WITH_RECEIPT_LEDGER_SOURCE = (
-    "FROM cayu_checkpoints AS checkpoint "
+CHECKPOINT_WITH_RECEIPT_LEDGER_JOIN = (
+    "cayu_checkpoints AS checkpoint "
     "LEFT JOIN cayu_invocation_receipt_ledgers AS ledger "
     "ON ledger.session_id = checkpoint.session_id AND ledger.record_sha256 = "
-    "checkpoint.state->'invocation_lifecycle_receipt'->>'record_sha256' "
-    "WHERE checkpoint.session_id = %s"
+    "checkpoint.state->'invocation_lifecycle_receipt'->>'record_sha256'"
+)
+CHECKPOINT_WITH_RECEIPT_LEDGER_SOURCE = (
+    "FROM " + CHECKPOINT_WITH_RECEIPT_LEDGER_JOIN + " WHERE checkpoint.session_id = %s"
 )
 CHECKPOINT_WITH_RECEIPT_LEDGER_QUERY = (
     "SELECT checkpoint.state, ledger.record_sha256, ledger.ledger "

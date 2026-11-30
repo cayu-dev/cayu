@@ -103,7 +103,9 @@ def task_closure_deletion_steps(
     return unplanned + ordered
 
 
-def closure_size_statement(*, postgres: bool, many: bool = False) -> tuple[str, int]:
+def closure_size_statement(
+    *, postgres: bool, many: bool = False, target: str | None = None
+) -> tuple[str, int]:
     """Count and stored bytes of one session's native closure rows, each source bounded.
 
     With ``many`` the identity parameter is a set of sessions (a list on PostgreSQL, a
@@ -111,7 +113,9 @@ def closure_size_statement(*, postgres: bool, many: bool = False) -> tuple[str, 
     """
 
     parameter = "%s" if postgres else "?"
-    if not many:
+    if target is not None:
+        match = f"= {target}"
+    elif not many:
         match = f"= {parameter}"
     elif postgres:
         match = f"= ANY({parameter})"
@@ -227,10 +231,33 @@ def closure_size_statement(*, postgres: bool, many: bool = False) -> tuple[str, 
             f"WHERE {identity} {match} LIMIT {parameter}) AS source_{index}"
         )
     return (
-        "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM ("
+        "SELECT COUNT(*) AS closure_count, COALESCE(SUM(size), 0) AS closure_size FROM ("
         + " UNION ALL ".join(selects)
         + ") AS closure_sizes",
         len(sources),
+    )
+
+
+def closure_sizes_statement(*, postgres: bool) -> tuple[str, int]:
+    """``closure_size_statement`` for each of a set of sessions, each source bounded per session.
+
+    Its parameters are each source's bound, then the sessions (a list on PostgreSQL, a
+    JSON array on SQLite); its rows are ``(session_id, count, stored bytes)``.
+    """
+
+    if postgres:
+        inner, sources = closure_size_statement(postgres=True, target="closure_target.id")
+        return (
+            "SELECT closure_target.id, sizes.closure_count, sizes.closure_size FROM "
+            "unnest(%s::text[]) AS closure_target(id) CROSS JOIN LATERAL (" + inner + ") AS sizes",
+            sources,
+        )
+    inner, sources = closure_size_statement(postgres=False, target="closure_target.value")
+    return (
+        "SELECT closure_target.value, (SELECT json_array(closure_count, closure_size) FROM ("
+        + inner
+        + ")) FROM json_each(?) AS closure_target",
+        sources,
     )
 
 
