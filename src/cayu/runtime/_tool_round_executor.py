@@ -2675,15 +2675,16 @@ class ToolRoundRun:
                     ):
                         # A cancelled external effect must remain unresolved.
                         continue
-                item = await self._abnormal_tool_termination_item(
+                stream = self._abnormal_tool_termination_items(
                     tool_call=tool_call,
                     tool_round_identity=tool_round_identity,
                     cancellation=child_cancellations[index],
                     deferred_terminal_stager=deferred_terminal_stager,
                     publication_snapshot=publication_snapshots.get(tool_call.id),
                 )
-                if item is not None:
-                    buffers[index].append(item)
+                async with aclosing(stream) as owned_stream:
+                    async for item in owned_stream:
+                        buffers[index].append(item)
         for buffer in buffers:
             for item in buffer:
                 yield item
@@ -2704,7 +2705,7 @@ class ToolRoundRun:
         if not (self.stopped_for_limit or self.closed_for_finish):
             raise RuntimeError("Parallel tool calls ran out of time without a limit decision.")
 
-    async def _abnormal_tool_termination_item(
+    async def _abnormal_tool_termination_items(
         self,
         *,
         tool_call: runtime_records.ToolCallRequest,
@@ -2712,7 +2713,7 @@ class ToolRoundRun:
         cancellation: asyncio.CancelledError | None = None,
         deferred_terminal_stager: DeferredTerminalStager | None = None,
         publication_snapshot: invocation_secrets.InvocationPublicationSnapshot | None = None,
-    ) -> tuple[Event, runtime_records.ToolCallOutcome] | None:
+    ) -> AsyncGenerator[tuple[Event, runtime_records.ToolCallOutcome | None], None]:
         result = ToolResult(
             content="Tool call did not complete: the parallel task terminated abnormally.",
             artifacts=(
@@ -2757,11 +2758,11 @@ class ToolRoundRun:
             ),
             tool_call,
         )
-        outcome = runtime_records.ToolCallOutcome(
-            call=replace(tool_call, arguments={}, arguments_state="unavailable"),
-            result=result,
-        )
         if deferred_terminal_stager is not None:
+            outcome = runtime_records.ToolCallOutcome(
+                call=replace(tool_call, arguments={}, arguments_state="unavailable"),
+                result=result,
+            )
             if publication_snapshot is None:
                 # Missing sealed evidence cannot establish a complete secret scope.
                 publication_snapshot = invocation_secrets.InvocationPublicationSnapshot(
@@ -2770,8 +2771,23 @@ class ToolRoundRun:
                     secret_scope_incomplete=True,
                 )
             await deferred_terminal_stager(event, outcome, False, False, publication_snapshot)
-            return None
-        return await self._executor._event_writer.emit(event), outcome
+            return
+        stream = self._executor.invocation.terminals.publish_result(
+            event=event,
+            session=self._session,
+            registered_agent=self._registered_agent,
+            registered_environment=self._registered_environment,
+            tool_call=tool_call,
+            result=result,
+            task_id=self._task_id,
+            execution_profile=self._execution_profile,
+            invocation_context=self._invocation_context,
+            redactor=None if publication_snapshot is None else publication_snapshot.redactor,
+            allow_modification=False,
+        )
+        async with aclosing(stream) as owned_stream:
+            async for item in owned_stream:
+                yield item
 
 
 def ordered_tool_result_messages(
