@@ -2678,6 +2678,7 @@ class ToolRoundRun:
                 item = await self._abnormal_tool_termination_item(
                     tool_call=tool_call,
                     tool_round_identity=tool_round_identity,
+                    cancellation=child_cancellations[index],
                     deferred_terminal_stager=deferred_terminal_stager,
                     publication_snapshot=publication_snapshots.get(tool_call.id),
                 )
@@ -2708,11 +2709,17 @@ class ToolRoundRun:
         *,
         tool_call: runtime_records.ToolCallRequest,
         tool_round_identity: ToolRoundIdentity,
+        cancellation: asyncio.CancelledError | None = None,
         deferred_terminal_stager: DeferredTerminalStager | None = None,
         publication_snapshot: invocation_secrets.InvocationPublicationSnapshot | None = None,
     ) -> tuple[Event, runtime_records.ToolCallOutcome] | None:
         result = ToolResult(
             content="Tool call did not complete: the parallel task terminated abnormally.",
+            artifacts=(
+                invocation_secrets.cancellation_artifacts(cancellation)
+                if cancellation is not None
+                else []
+            ),
             structured={
                 "tool_call_id": tool_call.id,
                 "tool_name": tool_call.name,
