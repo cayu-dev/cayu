@@ -48,6 +48,8 @@ top-level commands are:
 - `env list|set|unset` for Agent-owned configuration, and `settings list|set|unset`
   for the Agent's [managed settings](#agent-settings);
 - `data ls|cat|get|stat` to [read the files in an Agent's `/data`](#reading-an-agents-data-files);
+- `database snapshot|snapshots|delete-snapshot|dump|restore|query|statements` to
+  [snapshot, dump, restore and query an Agent's database](#snapshots-dumps-and-queries-of-an-agents-database);
 - `sandboxes list|show|archives|logs` to [read an Agent's brokered sandboxes](#reading-an-agents-sandboxes);
 - `activity status` to [read how Cloud reads an Agent's activity](#clouds-activity-reader);
 - `compass agents|show|enroll|disable|verify|pass|passes|job|missions|findings|grants` for
@@ -2149,6 +2151,77 @@ Shared db.t4g.small (every Agent of the install):
 with the reason, for example `no PgBouncer lines for this Agent in the window` for an idle Agent.
 `--json` prints the JSON envelope the other `cayu cloud` commands print. Its result keeps only
 the fields above, each checked (numbers stay numbers), so it never carries a host or credential.
+
+## Snapshots, dumps and queries of an Agent's database
+
+`cayu cloud database` works on an Agent's whole PostgreSQL database, the Runtime's tables and
+the Agent's own, through Cayu Cloud: no database credential reaches your machine. Use it to
+keep a copy before a risky change (a reset, a migration, a bulk delete), to take a dump for
+`pg_restore`, to put an Agent back as it was, and to look inside or repair it in an emergency.
+Changes with rules of their own, such as withdrawing an Agent's learnings, stay with the
+Agent's own routes. The commands need an organization administrator signed in with
+`cayu cloud login` (`admin_required` otherwise; an Organization API key is refused).
+
+```bash
+cayu cloud database snapshot --application my-agent       # waits; prints the snapshot's id
+cayu cloud database snapshots --application my-agent      # newest first
+cayu cloud database dump --application my-agent --output my-agent.pgdump
+pg_restore --list my-agent.pgdump
+cayu cloud database restore --application my-agent --snapshot SNAPSHOT_ID --stop
+cayu cloud database delete-snapshot SNAPSHOT_ID --application my-agent
+```
+
+- A snapshot is one of the Agent's [exports](#export-and-import-an-agents-data): its database,
+  dumped as the Agent's own role, and its `/data` files in one archive in the install's
+  storage, kept until you delete it. `snapshot` waits until it is stored (`--wait-seconds`,
+  `--no-wait`). Deleting one that is still being taken is refused with `export_not_finished`,
+  and one a restore is using with `export_in_use`.
+- `dump` takes a snapshot, or uses `--snapshot ID`, and writes its database to `--output` as a
+  `pg_dump --format=custom` file. Cloud gives the CLI a short-lived link to the archive, which
+  holds its manifest, then the database, then the files; the CLI streams it and stops once the
+  database is written, so the files are never downloaded. `--include-files` writes the whole
+  archive instead (a tar of `manifest.json`, `database.pgdump` and `files.tar.gz`). Each size
+  is checked against what Cloud recorded, and nothing is written when it differs
+  (`database_dump_incomplete`). An existing file is replaced only with `--force`.
+- `restore` replaces the Agent's database and `/data` with a snapshot's. Before it does, Cloud
+  takes a snapshot of what the Agent holds and the result names it (`safety_snapshot_id`):
+  restoring that one undoes the restore. Cloud restores only a stopped Agent and refuses a
+  running one with `target_not_stopped`. `--stop` deletes the Agent's service the way
+  `cayu cloud service destroy` does, restores, and publishes its selected Release again, which
+  checks and migrates the restored database. If the restore fails, the Agent stays stopped and
+  the command names `service redeploy` to start it.
+
+`query` runs one SQL statement on the Agent's database as its own role and prints the rows:
+
+```console
+$ cayu cloud database query --application my-agent "SELECT id, status FROM cayu_sessions LIMIT 2"
+id     status
+s_one  completed
+s_two  NULL
+(2 rows; SELECT 2)
+```
+
+- A query is read-only: a statement that writes fails with `read_only` and changes nothing.
+  Cloud runs one statement, bounds the time to the CLI's request timeout and the answer's size;
+  a cut answer says so (`truncated`), and `--max-bytes` asks for less.
+- `--write --yes-write` is the break-glass write: the statement runs read-write and is
+  committed if it succeeds. `--write` alone is refused, so it can't be typed by accident.
+- Cayu Cloud records every statement, read or write, with who ran it, before it runs.
+  `cayu cloud database statements --application my-agent` lists the record, newest first.
+- A refused statement exits `2` with Cloud's `code` (`statement_failed`, `statement_timeout`,
+  `statement_not_supported` for `COPY`, `statement_invalid`) and message, and its
+  `statement_id` and PostgreSQL's `sqlstate` when Cloud gives them.
+
+Every command takes `--json` for the JSON envelope the other `cayu cloud` commands print, and
+passes Cloud's refusals through with their `code` and message. A Cayu Cloud that doesn't serve
+one of these yet fails with `database_commands_unsupported`. A Cayu platform administrator works
+on any Organization's Agent with `--organization ORG_ID` and its exact slug; `restore --stop`
+is refused there, so stop that Agent in its own Organization first.
+
+`snapshot`, `delete-snapshot`, `dump`, `restore` and a write are checked like other changes: when
+this machine records that the Agent deploys to another Cayu Cloud or Organization, they are
+refused with `agent_organization_mismatch` ([Where an Agent deploys](#where-an-agent-deploys)).
+A platform administrator's `--organization` target is not checked.
 
 ## Reading an Agent's /data files
 

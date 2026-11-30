@@ -17,7 +17,7 @@ import webbrowser
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Never
+from typing import TYPE_CHECKING, Any, Never
 from urllib.parse import quote, urlsplit
 
 from cayu.cli._cloud_access_requests import add_access_requests_parser, submit_access_request
@@ -81,6 +81,11 @@ from cayu.cli._cloud_data_transfers import (
     AgentDataTransferStillRunningError,
     add_data_transfer_parsers,
     data_transfer_command,
+)
+from cayu.cli._cloud_database import (
+    DatabaseRefusalError,
+    add_database_parser,
+    database_command,
 )
 from cayu.cli._cloud_database_health import add_service_database_arguments, service_database
 from cayu.cli._cloud_deployment_lifecycle import (
@@ -168,6 +173,9 @@ from cayu.cli._cloud_team import (
 )
 from cayu.cli._cloud_writes import CloudWriteError
 from cayu.cli._output import terminal_safe
+
+if TYPE_CHECKING:
+    import httpx
 
 _DEPLOYMENT_FAILURES = {"cancelled", "destroyed", "failed"}
 _DEPLOYMENT_IN_PROGRESS = {
@@ -1045,6 +1053,7 @@ def _cloud_failure(
             OperatorCheckFailedError,
             ServiceStillSwitchingError,
             SourceDownloadError,
+            DatabaseRefusalError,
         ),
     ):
         error.update(exc.details)
@@ -1731,6 +1740,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     add_activity_parser(commands)
 
     add_data_parser(commands)
+    add_database_parser(commands, seconds=_positive_finite_seconds)
     add_data_move_parser(commands)
 
     add_api_keys_parser(commands)
@@ -2920,6 +2930,8 @@ def _client_command(
             client=client,
             application_id=_application_id(client, arguments.application),
         )
+    if arguments.command == "database":
+        return _database(arguments, client=client)
     if arguments.command == "data-move":
         return data_move_command(
             arguments,
@@ -5770,23 +5782,122 @@ def _service(
     elif action == "health":
         return service_health(arguments, client=client, application_id=application_id)
     else:
-        result = change("DELETE", path)
-        result_status = None if not result else _service_status(result)
-        if result_status == "deleting":
-            _validate_wait(arguments.poll_seconds, arguments.wait_seconds)
-            deadline = monotonic() + arguments.wait_seconds
-            while result_status == "deleting":
-                if monotonic() >= deadline:
-                    raise _CloudServiceStillRunningError(
-                        application_id=application_id,
-                        deleting=True,
-                        recovery_arguments=_cloud_recovery_arguments(arguments),
-                        status=result_status,
-                    )
-                sleep(arguments.poll_seconds)
-                result = client.request("GET", path)
-                result_status = _service_status(result)
+        result = _until_service_deleted(
+            client,
+            change("DELETE", path),
+            application_id=application_id,
+            poll_seconds=arguments.poll_seconds,
+            wait_seconds=arguments.wait_seconds,
+            recovery_arguments=_cloud_recovery_arguments(arguments),
+            sleep=sleep,
+            monotonic=monotonic,
+        )
     return {"operation": f"service.{action}", "result": result}
+
+
+def _until_service_deleted(
+    client: CloudApiClient,
+    result: dict[str, Any],
+    *,
+    application_id: str,
+    poll_seconds: float,
+    wait_seconds: float,
+    recovery_arguments: Sequence[str],
+    sleep: Callable[[float], None],
+    monotonic: Callable[[], float],
+) -> dict[str, Any]:
+    """Cloud's answer to a service delete, read again while the service is `deleting`."""
+
+    path = f"/v1/applications/{application_id}/service"
+    result_status = None if not result else _service_status(result)
+    if result_status == "deleting":
+        _validate_wait(poll_seconds, wait_seconds)
+        deadline = monotonic() + wait_seconds
+        while result_status == "deleting":
+            if monotonic() >= deadline:
+                raise _CloudServiceStillRunningError(
+                    application_id=application_id,
+                    deleting=True,
+                    recovery_arguments=recovery_arguments,
+                    status=result_status,
+                )
+            sleep(poll_seconds)
+            result = client.request("GET", path)
+            result_status = _service_status(result)
+    return result
+
+
+def _database(
+    arguments: argparse.Namespace,
+    *,
+    client: CloudApiClient,
+    sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+    http: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """`cayu cloud database`, with `service destroy` and a publication of the selected Release
+    to stop and start the Agent around `restore --stop`."""
+
+    application_id = (
+        _application_id(client, arguments.application)
+        if arguments.organization is None
+        else _application_slug(arguments.application)
+    )
+    recovery_arguments = _cloud_recovery_arguments(arguments)
+    service = f"/v1/applications/{application_id}/service"
+
+    def stop() -> dict[str, Any]:
+        deleted = send_when_not_switching(
+            lambda: client.request("DELETE", service),
+            wait=True,
+            application_id=application_id,
+            poll_seconds=arguments.poll_seconds,
+            wait_seconds=arguments.wait_seconds,
+            recovery_arguments=recovery_arguments,
+            sleep=sleep,
+            monotonic=monotonic,
+        )
+        return _until_service_deleted(
+            client,
+            deleted,
+            application_id=application_id,
+            poll_seconds=arguments.poll_seconds,
+            wait_seconds=arguments.wait_seconds,
+            recovery_arguments=recovery_arguments,
+            sleep=sleep,
+            monotonic=monotonic,
+        )
+
+    def start() -> dict[str, Any]:
+        selected = client.request("GET", f"/v1/applications/{application_id}").get(
+            "current_deployment_id"
+        )
+        client.request("PUT", service)
+        return _wait_for_service(
+            client,
+            application_id=application_id,
+            initial=None,
+            expected_deployment_id=selected if isinstance(selected, str) else None,
+            poll_seconds=arguments.poll_seconds,
+            recovery_arguments=recovery_arguments,
+            wait_seconds=arguments.wait_seconds,
+            sleep=sleep,
+            monotonic=monotonic,
+        )
+
+    return database_command(
+        arguments,
+        client=client,
+        application_id=application_id,
+        stop_service=stop,
+        start_service=start,
+        validate_wait=_validate_wait,
+        transient=_transient_api_error,
+        recovery_arguments=recovery_arguments,
+        sleep=sleep,
+        monotonic=monotonic,
+        http=http,
+    )
 
 
 def _resume_command(arguments: argparse.Namespace, application_id: str) -> str:

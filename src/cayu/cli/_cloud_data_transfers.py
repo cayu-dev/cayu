@@ -189,14 +189,46 @@ def data_transfer_command(
         *(("--organization", arguments.organization) if arguments.organization else ()),
     ]
     path = f"{collection}/{quote(str(transfer['id']), safe='')}"
-    deadline = monotonic() + arguments.wait_seconds
+    transfer = wait_for_transfer(
+        client,
+        path,
+        transfer,
+        kind=kind,
+        status_command=status_command,
+        poll_seconds=arguments.poll_seconds,
+        wait_seconds=arguments.wait_seconds,
+        transient=transient,
+        sleep=sleep,
+        monotonic=monotonic,
+    )
+    return {"operation": operation, "result": transfer}
+
+
+def wait_for_transfer(
+    client: CloudApiClient,
+    path: str,
+    transfer: dict[str, Any],
+    *,
+    kind: Kind,
+    status_command: Sequence[str],
+    poll_seconds: float,
+    wait_seconds: float,
+    transient: Callable[[CloudApiError], bool],
+    sleep: Callable[[float], None],
+    monotonic: Callable[[], float],
+) -> dict[str, Any]:
+    """Read the export or import at ``path`` until Cloud finishes it, and answer it; a failed
+    one raises `AgentDataTransferFailedError`, a wait that runs out
+    `AgentDataTransferStillRunningError` naming ``status_command``."""
+
+    deadline = monotonic() + wait_seconds
     transient_failures = 0
     while transfer.get("status") not in _FINISHED:
         if monotonic() >= deadline:
             raise AgentDataTransferStillRunningError(
                 kind=kind, transfer=transfer, command=status_command
             )
-        sleep(arguments.poll_seconds)
+        sleep(poll_seconds)
         try:
             transfer = _transfer(client.request("GET", path))
             transient_failures = 0
@@ -207,17 +239,23 @@ def data_transfer_command(
             transient_failures += 1
     if transfer.get("status") == "failed":
         raise AgentDataTransferFailedError(kind=kind, transfer=transfer)
-    return {"operation": operation, "result": transfer}
+    return transfer
 
 
 def _agent_path(arguments: argparse.Namespace) -> str:
-    agent = quote(str(arguments.application), safe="")
-    organization = arguments.organization
+    return agent_path(str(arguments.application), arguments.organization)
+
+
+def agent_path(application: str, organization: str | None) -> str:
+    """The Agent's routes: an Organization admin's, or a platform administrator's with
+    ``organization``."""
+
+    agent = quote(application, safe="")
     if organization is not None and not str(organization).strip():
         # An empty variable in a script must never fall back to the selected Organization.
         raise CloudApiError("invalid_input", "--organization must name an Organization.")
     if organization:
-        return f"/v1/admin/organizations/{quote(str(organization), safe='')}/applications/{agent}"
+        return f"/v1/admin/organizations/{quote(organization, safe='')}/applications/{agent}"
     return f"/v1/applications/{agent}"
 
 

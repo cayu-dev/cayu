@@ -194,6 +194,21 @@ _REPORTED_API_REFUSALS = frozenset(
         (409, "export_not_ready"),
         (409, "target_not_stopped"),
         (503, "agent_data_transfers_unavailable"),
+        # `cayu cloud database`: why Cloud refused a snapshot, its download or deletion, a
+        # restore or a statement; a statement's refusal also names its `statement_id` and
+        # PostgreSQL's `sqlstate`.
+        (400, "read_only"),
+        (400, "statement_failed"),
+        (400, "statement_invalid"),
+        (400, "statement_not_supported"),
+        (400, "statement_timeout"),
+        (409, "builtin_agent"),
+        (409, "export_in_use"),
+        (409, "export_not_finished"),
+        (503, "agent_database_queries_unavailable"),
+        (503, "agent_database_unavailable"),
+        (503, "statement_not_recorded"),
+        (504, "statement_timeout"),
         # `cayu cloud team set-agent-people|people`: someone chosen who isn't in the
         # Organization, or its people can't be read right now.
         (422, "person_unknown"),
