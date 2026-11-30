@@ -114,6 +114,8 @@ from cayu.cli._cloud_project import (
     schedule_input_json,
     schedule_option,
 )
+from cayu.cli._cloud_reach import WRITES as REACH_WRITES
+from cayu.cli._cloud_reach import add_reach_parser, reach_command
 from cayu.cli._cloud_reference import APPLICATION_HELP
 from cayu.cli._cloud_release_sbom import SbomDownloadError, download_release_sbom, render_sbom
 from cayu.cli._cloud_release_source import (
@@ -245,6 +247,8 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
     ("team", "set-agent-people"): "agent",
     **{("ai-connections", action): "organization" for action in AI_CONNECTION_WRITES},
     **{("features", action): "organization" for action in FEATURE_WRITES},
+    # Ending a grant removes one Agent's fork controller.
+    **{("reach", action): "agent" for action in REACH_WRITES},
     # An optional --application names the Agent a Gateway change acts on.
     ("gateway", "keys", "create"): "agent",
     **{("gateway", "keys", action): "organization" for action in ("rotate", "restrict", "revoke")},
@@ -1734,6 +1738,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     add_gateway_parser(commands)
     add_ai_connections_parser(commands)
     add_features_parser(commands)
+    add_reach_parser(commands)
 
     add_connections_parsers(commands, seconds=_positive_finite_seconds)
     add_models_parser(commands)
@@ -2937,6 +2942,17 @@ def _client_command(
         return ai_connections_command(arguments, client=client)
     if arguments.command == "features":
         return features_command(arguments, client=client)
+    if arguments.command == "reach":
+        return reach_command(
+            arguments,
+            client=client,
+            recovery_arguments=_cloud_recovery_arguments(arguments),
+            application_id=(
+                _application_id(client, arguments.application)
+                if getattr(arguments, "application", None) is not None
+                else None
+            ),
+        )
     if arguments.command == "gateway":
         return gateway_command(
             arguments,

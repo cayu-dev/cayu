@@ -69,6 +69,7 @@ top-level commands are:
   Organization's [AI connections](#ai-connections) and what its AI runs on;
 - `features list|show|enable|disable` for the Organization's
   [built-in features](#built-in-features), such as continuous improvement and Console;
+- `reach list|end` for [which of the Organization's Agents may reach which](#reach-between-agents);
 - `connectors` and `connections list|show|add|authorize|check|activity|repositories|agents|rotate|remove|bound|bind|unbind` for the
   Organization's [connections](#connections);
 - `models list` for an Agent's [model slots](#model-slots);
@@ -1371,7 +1372,7 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `settings set|unset`, `schedule run`, `compass enroll|disable|verify|pass`,
 `compass findings accept|dismiss`, `compass grants propose|approve|reject|revoked|keep`,
 `eval run|baseline`, `eval runs cancel`,
-`api-keys create|revoke`, `team invite|revoke|set-role|remove|set-agent-people`,
+`api-keys create|revoke`, `team invite|revoke|set-role|remove|set-agent-people`, `reach end`,
 `gateway keys create|rotate|restrict|revoke`,
 `gateway models set`, `gateway limits set|alerts` and
 `connections add|authorize|agents|rotate|remove|bind|unbind`. Commands that
@@ -3094,6 +3095,35 @@ developer or an admin, or an API key that can read; `enable` and `disable` need 
 Organization admin and take `--organization` like every change, since Cloud refuses an API key
 there. A Cayu Cloud older than built-in features answers that it doesn't support them
 (`builtin_features_unsupported`).
+
+## Reach between Agents
+
+One Agent reaches another of its Organization's Agents, to read and fork its sessions, only
+through the reached Agent's fork controller, a grant a signed-in person made. A Compass
+enrollment is one such grant; a grant made on Cloud's general fork controller route is the
+other kind. `cayu cloud reach` lists them all and ends one:
+
+```console
+cayu cloud reach list
+cayu cloud reach end --application example-agent
+```
+
+`list` prints, for each of the Organization's active Agents that may be reached, the calling
+Agent when Cayu Cloud knows it, the controller's name, the agents it may read, its mode, the
+host tools and whether it may run the model (and each fork's cap), who granted it and when, and
+the command that ends it, with the same `--context`, `--api-key-file` and `--organization` the
+list was read with, so a copied command acts in the same Cloud and Organization; `--json` prints
+the JSON envelope with Cloud's entries as they are, each with that command as `end_command`.
+Reading needs a developer or an admin, or an API key that can read; Cloud refuses a member
+(`developer_required`). Cloud answers no token or digest.
+
+`end` removes the Agent's fork controller and its token's digest, and Cloud rolls the Agent's
+service out again without them, so no Agent reaches it through the controller any more. It needs
+a signed-in developer or admin and takes `--organization` like every change; Cloud refuses an
+API key with `person_required`. A Compass enrollment is ended with
+`cayu cloud compass disable AGENT`, and Cloud refuses `end` for one with
+`fork_controller_conflict`; both refusals come through with Cloud's message. A Cayu Cloud older
+than the list answers that it doesn't list them (`reach_grants_unsupported`).
 
 ## Connections
 
