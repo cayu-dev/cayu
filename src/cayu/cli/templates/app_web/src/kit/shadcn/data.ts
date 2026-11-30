@@ -2,6 +2,9 @@ import * as React from "react";
 import { MutationCache, QueryCache, QueryClient, queryOptions } from "@tanstack/react-query";
 import type { ActionResult } from "./patterns/action";
 import type { ContentState } from "./patterns/async-content";
+import { renewSignIn, signInRequired, signedIn } from "./sign-in";
+
+export { SIGN_IN_REQUIRED_HEADER, signInRequired } from "./sign-in";
 
 /*
  * Data access for an app's screens: one fetch wrapper with typed failures, the
@@ -27,12 +30,15 @@ export class ApiError extends Error {
   readonly kind: ApiErrorKind;
   readonly status?: number;
   readonly detail?: string;
-  constructor(kind: ApiErrorKind, message: string, options: { status?: number; detail?: string; cause?: unknown } = {}) {
+  /** An `unauthorized` failure that loading the page again signs in (`signInRequired`). */
+  readonly signInRequired: boolean;
+  constructor(kind: ApiErrorKind, message: string, options: { status?: number; detail?: string; cause?: unknown; signInRequired?: boolean } = {}) {
     super(message, { cause: options.cause });
     this.name = "ApiError";
     this.kind = kind;
     this.status = options.status;
     this.detail = options.detail;
+    this.signInRequired = options.signInRequired ?? false;
   }
 }
 
@@ -71,7 +77,7 @@ async function failure(response: Response, write: boolean): Promise<ApiError> {
     // No JSON body; the default message stands.
   }
   const answer = (kind: ApiErrorKind, fallback: string) => new ApiError(kind, detail ?? fallback, { status, detail });
-  if (status === 401) return new ApiError("unauthorized", "Your sign-in expired.", { status, detail });
+  if (status === 401) return new ApiError("unauthorized", "Your sign-in expired.", { status, detail, signInRequired: signInRequired(response) });
   if (status === 403) return answer("forbidden", "You don't have access to this.");
   if (status === 404) return answer("not-found", "Not found.");
   if (status === 409) return answer("conflict", "This changed since it was loaded. Reload it, then try again.");
@@ -125,6 +131,7 @@ export function createRequester({
       throw new ApiError("network", "Couldn't reach the server. Check your connection.", { cause });
     }
     if (!response.ok) throw await failure(response, write);
+    signedIn();
     if (response.status === 204 || !schema) return undefined as T;
     const parsed = schema.safeParse(await response.json().catch(() => undefined));
     if (parsed.success) return parsed.data;
@@ -137,19 +144,19 @@ const QUIET: ReadonlySet<ApiErrorKind> = new Set(["aborted", "forbidden", "not-f
 
 /**
  * The app's QueryClient: reads retry twice and only before a definitive answer,
- * writes never retry, 30s stale time, and any 401 calls `onUnauthorized`.
+ * writes never retry, 30s stale time, and any 401 calls `onUnauthorized` with its error.
  */
 export function createQueryClient({
   onUnauthorized,
   reportError = (error: unknown) => console.error(error),
   staleTime = 30_000,
 }: {
-  onUnauthorized?: () => void;
+  onUnauthorized?: (error: ApiError) => void;
   reportError?: (error: unknown, context: { source: "query" | "mutation" }) => void;
   staleTime?: number;
 } = {}) {
   const onError = (source: "query" | "mutation") => (error: unknown) => {
-    if (isApiError(error, "unauthorized")) return onUnauthorized?.();
+    if (isApiError(error, "unauthorized")) return onUnauthorized?.(error);
     if (isApiError(error) && QUIET.has(error.kind)) return;
     reportError(error, { source });
   };
@@ -226,7 +233,11 @@ export function queryTableProps(query: QueryView, failure: string) {
   return { contentState: state === "ready" ? undefined : state, contentMessage: message, busy: query.isFetching, onRetry };
 }
 
-/** Whether the sign-in still holds. Any 401 calls `expire()`; the layout then asks to sign in again. */
+/**
+ * Whether the sign-in still holds. Any 401 calls `expire(...)`: one that a sign-in proxy in
+ * front of the app marks (`signInRequired`) loads the page again to sign in, once until a
+ * signed-in answer; any other, or that one again, makes the layout ask to sign in again.
+ */
 export function createSessionStore() {
   let expired = false;
   const listeners = new Set<() => void>();
@@ -238,8 +249,9 @@ export function createSessionStore() {
     };
   };
   return {
-    expire() {
+    expire(cause: { signInRequired?: boolean } = {}) {
       if (expired) return;
+      if (cause.signInRequired && renewSignIn()) return;
       expired = true;
       notify();
     },

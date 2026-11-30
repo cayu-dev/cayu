@@ -17,7 +17,7 @@ jwt = pytest.importorskip("jwt")
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric import ec
-from fastapi import Depends, FastAPI, WebSocket
+from fastapi import Depends, FastAPI, HTTPException, WebSocket
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from jwt.algorithms import ECAlgorithm
@@ -222,12 +222,64 @@ def test_two_identity_headers_are_refused(client, signing_key) -> None:
     assert client.get("/api/sessions", headers=headers).status_code == 401
 
 
-def test_without_the_header_the_fallback_decides(client) -> None:
-    assert client.get("/api/sessions", auth=OPERATOR).status_code == 200
-    refused = client.get("/api/sessions")
+@pytest.mark.parametrize(
+    "path",
+    ["/api/sessions", "/cayu/", "/api/sessions/missing/events/stream", "/app/whoami"],
+    ids=["dashboard-api", "dashboard-shell", "event-stream", "own-route"],
+)
+def test_without_the_header_the_fallback_decides(jwks, signing_key, path) -> None:
+    auth = _auth(jwks, fallback=BasicAuth(username=OPERATOR[0], password=OPERATOR[1]))
+    server = create_server(CayuApp(), config=ServerConfig.protected(auth))
+
+    @server.get("/app/whoami")
+    async def whoami(context: AuthContext = Depends(auth.authenticate)) -> dict[str, Any]:  # noqa: B008
+        return {"subject": context.subject}
+
+    client = TestClient(server)
+
+    # No credentials at all, as a page's background fetch after the proxy sign-in expired:
+    # no Basic challenge, so the browser shows no credential prompt.
+    refused = client.get(path)
     assert refused.status_code == 401
-    assert refused.headers["www-authenticate"].startswith("Basic")
-    assert client.get("/api/sessions", auth=("operator", "wrong")).status_code == 401
+    assert refused.headers["www-authenticate"] == 'ProxyIdentity realm="Cayu"'
+    assert refused.json() == {"detail": "Sign-in required."}
+    # A request that tried another scheme hasn't tried the fallback's login either.
+    other = client.get(path, headers={"Authorization": "Bearer not-a-token"})
+    assert other.headers["www-authenticate"] == 'ProxyIdentity realm="Cayu"'
+    # A Basic login that is wrong gets the fallback's own answer.
+    for wrong in ({"Authorization": "Basic not-base64!"}, {"Authorization": "basic b3A6d3Jvbmc="}):
+        assert client.get(path, headers=wrong).headers["www-authenticate"] == 'Basic realm="Cayu"'
+    wrong_password = client.get(path, auth=("operator", "wrong"))
+    assert wrong_password.status_code == 401
+    assert wrong_password.headers["www-authenticate"] == 'Basic realm="Cayu"'
+    if path != "/api/sessions/missing/events/stream":
+        assert client.get(path, auth=OPERATOR).status_code == 200
+        assert client.get(path, headers=_as(_token(signing_key))).status_code == 200
+
+
+def test_the_basic_login_alone_still_asks_the_browser() -> None:
+    client = TestClient(
+        create_server(
+            CayuApp(),
+            config=ServerConfig.protected(BasicAuth(username=OPERATOR[0], password=OPERATOR[1])),
+        )
+    )
+
+    refused = client.get("/api/sessions")
+
+    assert refused.status_code == 401
+    assert refused.headers["www-authenticate"] == 'Basic realm="Cayu"'
+
+
+def test_a_fallback_refusal_without_a_challenge_is_kept(jwks) -> None:
+    def refuse(request) -> AuthContext:
+        raise HTTPException(status_code=401, detail="Not you.")
+
+    refused = _server(_auth(jwks, fallback=refuse)).get("/api/sessions")
+
+    assert refused.status_code == 401
+    assert refused.json() == {"detail": "Not you."}
+    assert "www-authenticate" not in refused.headers
 
 
 def test_without_a_fallback_a_request_without_the_header_is_refused(jwks) -> None:

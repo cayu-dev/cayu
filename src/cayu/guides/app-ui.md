@@ -65,7 +65,9 @@ opens, and `routes`, its React Router routes under the app's layout.
 - `areas`: its areas, in navigation order;
 - `shell`: an optional `SignIn` page for when nobody is signed in (without one, the
   app asks a person whose sign-in ended to reload and sign in again), and
-  `ProfileItems` for the end of the profile menu.
+  `ProfileItems` for the end of the profile menu. When a sign-in proxy in front of the app
+  answers `401` with `X-Cayu-Sign-In: required`, the app first loads the page again, which signs
+  the person in; it shows that page only if the reload meets the same answer.
 
 ### Add an area
 
@@ -284,6 +286,12 @@ What the client guarantees, so your code does not have to:
   contract stop the operation and call `onError` with a `CayuClientError`
   whose `kind` says why (`auth`, `not_found`, `contract`, `http`). A stopped
   `followSession` also rejects `done` with that error.
+- **Signing in again.** When a sign-in proxy in front of the server answers
+  `401` with `X-Cayu-Sign-In: required`, the person's sign-in at the proxy lapsed and loading
+  the page again signs them in. The client then loads the current page again, once until
+  a request succeeds (remembered in `sessionStorage`); the request still fails with
+  `kind` `auth`, which is what the page shows if the reload meets the same answer. Pass
+  `connect({ renewSignIn: false })` to handle it yourself.
 
 `interrupted` includes pauses for tool approval or user input. After the UI
 answers one with `settleInboxItem`, call `followSession` again with

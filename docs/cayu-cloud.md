@@ -4424,6 +4424,18 @@ with the `web-app` capability have), and otherwise no `home`, because init canno
 page of the project's own. Add `home` yourself when the Agent serves one elsewhere; a
 `home` already in the file is kept.
 
+When a person's Cloud sign-in lapses while a page is open, the next background request
+(a `fetch` or a stream, not a page load) gets Cayu Cloud's own `401` with
+`X-Cayu-Sign-In: required`. The generated web app, the Developer dashboard and `client.js`
+answer it by loading the page again, which goes through Cloud's sign-in: it renews the
+session without asking, or shows the sign-in page when the person has to sign in. They
+do this once until a request succeeds again (remembered in the tab's `sessionStorage`), so
+a second such `401` right after the reload shows the page's own sign-in-again message
+instead of reloading again; `connect({ renewSignIn: false })` turns it off for
+`client.js`. A `401` from the Agent itself has no such header: with proxy identity
+configured, a request that sent no credentials gets `WWW-Authenticate: ProxyIdentity`, not
+a Basic challenge, so the browser never shows its own credential box.
+
 ## Webhooks to a sleeping Agent
 
 An Agent's web process sleeps when it is idle. An Agent that receives webhooks lists their

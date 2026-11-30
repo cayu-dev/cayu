@@ -22075,7 +22075,13 @@ The server's answer:
   be fetched, it gets 503 with `Retry-After: 5`.
 - A request without the header goes to the configured fallback, an ordinary auth
   dependency such as the Developer dashboard's Basic login, which then acts as `admin`.
-  Without a fallback it gets 401.
+  Without a fallback it gets 401. When the fallback refuses with 401 a request that
+  sent no `Authorization` of the scheme its challenge names (no credentials at all,
+  say), the answer is 401 `{"detail": "Sign-in required."}` with
+  `WWW-Authenticate: ProxyIdentity realm="Cayu"` instead of the fallback's challenge,
+  so a browser whose sign-in expired shows no Basic credential prompt and the page's
+  own 401 handling takes over. A request that tried the fallback's login, such as a
+  wrong `Authorization: Basic`, gets the fallback's own answer.
 - A write with the header (any method but `GET`, `HEAD` and `OPTIONS`, and every
   WebSocket) whose `Sec-Fetch-Site` is neither `same-origin` nor `none` gets 403.
   `Origin`, or `Referer` when Origin is absent, must match the token's `origin`

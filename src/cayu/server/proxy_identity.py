@@ -12,7 +12,9 @@ wire format is the ``cayu.proxy-identity`` v1 contract in
 When the header is present it must verify, or the request gets 401: an invalid
 identity never falls through to another kind of authentication. When it is
 absent, the ``fallback`` dependency decides, so machine callers and an
-operator login keep working beside the proxy.
+operator login keep working beside the proxy. A request that didn't try the
+fallback's login gets the proxy's own 401 instead of the fallback's challenge,
+so a browser whose sign-in expired shows no credential prompt.
 
 On the control plane, ``ControlPlaneRoles`` decides which routes each role may
 use. ``cayu.server.environment_auth`` builds a ``ProxyIdentityAuth`` with the
@@ -31,6 +33,7 @@ from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 from pydantic import ValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import (
     HTTPConnection,  # noqa: TC002 - Auth annotations are inspected at runtime.
 )
@@ -393,7 +396,12 @@ class ProxyIdentityAuth:
     ``fallback`` would have said, and 503 while no signing keys can be fetched.
 
     A request without ``header`` goes to ``fallback``, an ordinary auth
-    dependency such as ``BasicAuth``; without one it gets 401. The fallback's
+    dependency such as ``BasicAuth``; without one it gets 401. When the fallback
+    refuses with 401 a request that sent no ``Authorization`` of the scheme its
+    ``WWW-Authenticate`` names, the request gets 401 with
+    ``WWW-Authenticate: ProxyIdentity realm="Cayu"`` instead, so a browser shows no
+    Basic credential prompt when the person's proxy sign-in has expired; a wrong
+    ``Authorization: Basic`` still gets the fallback's own answer. The fallback's
     ``AuthContext`` gets ``role`` ``fallback_role`` (``admin`` by default; pass
     ``None`` to keep the fallback's own claim).
 
@@ -698,7 +706,15 @@ class ProxyIdentityAuth:
     async def _fallback_context(self, request: HTTPConnection) -> AuthContext:
         if self.fallback is None:
             raise _unauthorized()
-        context = await resolve_auth_context(self.fallback, request)
+        try:
+            context = await resolve_auth_context(self.fallback, request)
+        except StarletteHTTPException as exc:
+            if exc.status_code == 401 and not _tried_challenged_scheme(request, exc):
+                # The caller never tried the fallback's login, so what it lacks is the
+                # proxy's sign-in. Its challenge (Basic) would make a browser whose proxy
+                # session expired show its own credential prompt for a background fetch.
+                raise _unauthorized() from None
+            raise
         if self.fallback_role is None:
             return context
         return AuthContext(
@@ -819,6 +835,23 @@ def _value(source: Mapping[str, str], name: str) -> str:
 def _reject(reason: str) -> OidcTokenError:
     logger.debug("Rejected a proxy identity: %s.", reason)
     return OidcTokenError(reason)
+
+
+def _tried_challenged_scheme(request: HTTPConnection, refusal: StarletteHTTPException) -> bool:
+    """Whether ``request`` sent credentials of the scheme ``refusal`` challenges for.
+
+    A refusal without a challenge has none to compare, and is kept as it is.
+    """
+
+    headers = refusal.headers or {}
+    challenge = next(
+        (value for name, value in headers.items() if name.lower() == "www-authenticate"), None
+    )
+    if challenge is None:
+        return True
+    challenged = challenge.strip().partition(" ")[0].rstrip(",").lower()
+    tried = request.headers.get("authorization", "").strip().partition(" ")[0].lower()
+    return tried == challenged
 
 
 def _unauthorized() -> HTTPException:

@@ -354,6 +354,137 @@ test("connect reports an authentication failure", async () => {
   )
 })
 
+/**
+ * A browser tab on globalThis while `run` runs: `location`, `sessionStorage` and `pagehide`
+ * listeners. A reload unloads the page (its `pagehide` listeners run) and starts a new one,
+ * unless `unloads` is false, as when a `beforeunload` handler cancels it. With
+ * `storageBlocked`, reading `sessionStorage` throws, as it does where the browser blocks it.
+ */
+async function inPage(run, { unloads = true, storageBlocked = false } = {}) {
+  const names = ["location", "sessionStorage", "addEventListener", "removeEventListener"]
+  const kept = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name))
+  const stored = new Map()
+  const listeners = new Set()
+  const page = { href: "https://agent.example/#/sessions?tab=open", reloads: 0, stored }
+  const newLocation = () => ({
+    href: page.href,
+    assign: () => assert.fail("assigning the same URL doesn't load a page with a fragment"),
+    reload() {
+      page.reloads += 1
+      if (!unloads) return
+      for (const listener of listeners) listener()
+      listeners.clear()
+      globalThis.location = newLocation()
+    },
+  })
+  const storage = {
+    getItem: (key) => (stored.has(key) ? stored.get(key) : null),
+    setItem: (key, value) => stored.set(key, String(value)),
+    removeItem: (key) => stored.delete(key),
+  }
+  const values = {
+    location: { value: newLocation(), writable: true },
+    sessionStorage: storageBlocked
+      ? {
+          get() {
+            throw new DOMException("The operation is insecure.", "SecurityError")
+          },
+        }
+      : { value: storage, writable: true },
+    addEventListener: {
+      value: (type, listener) => type === "pagehide" && listeners.add(listener),
+      writable: true,
+    },
+    removeEventListener: {
+      value: (type, listener) => listeners.delete(listener),
+      writable: true,
+    },
+  }
+  for (const name of names) {
+    Object.defineProperty(globalThis, name, { ...values[name], configurable: true })
+  }
+  try {
+    await run(page)
+  } finally {
+    names.forEach((name, index) => {
+      if (kept[index]) Object.defineProperty(globalThis, name, kept[index])
+      else delete globalThis[name]
+    })
+  }
+}
+
+const signInRequired = () =>
+  json({ detail: "Sign-in required." }, { status: 401, headers: { "X-Cayu-Sign-In": "required" } })
+
+test("a 401 the router marks reloads the page once until a signed-in answer", async () => {
+  await inPage(async (page) => {
+    const server = new FakeServer()
+    server.once("/contract", signInRequired)
+    await assert.rejects(connect({ apiBaseUrl: API, fetch: server.fetch }), {
+      kind: "auth",
+      status: 401,
+    })
+    // Reloaded, not assigned: the URL has a fragment.
+    assert.equal(page.reloads, 1)
+
+    // The reloaded page met the same answer: no second reload, only the error.
+    server.once("/contract", signInRequired)
+    await assert.rejects(connect({ apiBaseUrl: API, fetch: server.fetch }), { kind: "auth" })
+    assert.equal(page.reloads, 1)
+
+    // A signed-in answer lets a later lapse reload again.
+    await connect({ apiBaseUrl: API, fetch: server.fetch })
+    assert.equal(page.stored.size, 0)
+    server.once("/contract", signInRequired)
+    await assert.rejects(connect({ apiBaseUrl: API, fetch: server.fetch }), { kind: "auth" })
+    assert.equal(page.reloads, 2)
+  })
+})
+
+test("a reload that never unloads the page leaves no guard behind", async () => {
+  await inPage(
+    async (page) => {
+      const server = new FakeServer()
+      server.once("/contract", signInRequired)
+      await assert.rejects(connect({ apiBaseUrl: API, fetch: server.fetch }), { kind: "auth" })
+      assert.equal(page.reloads, 1)
+      assert.equal(page.stored.size, 0)
+      // This page asked once; another marked 401 is only the error.
+      server.once("/contract", signInRequired)
+      await assert.rejects(connect({ apiBaseUrl: API, fetch: server.fetch }), { kind: "auth" })
+      assert.equal(page.reloads, 1)
+    },
+    { unloads: false },
+  )
+})
+
+test("blocked storage neither breaks requests nor reloads", async () => {
+  await inPage(
+    async (page) => {
+      const server = new FakeServer()
+      await connect({ apiBaseUrl: API, fetch: server.fetch })
+      server.once("/contract", signInRequired)
+      await assert.rejects(connect({ apiBaseUrl: API, fetch: server.fetch }), { kind: "auth" })
+      assert.equal(page.reloads, 0)
+    },
+    { storageBlocked: true },
+  )
+})
+
+test("a 401 without the router's mark, or with renewSignIn off, doesn't reload", async () => {
+  await inPage(async (page) => {
+    const server = new FakeServer()
+    server.once("/contract", () => json({ detail: "Not authenticated" }, { status: 401 }))
+    await assert.rejects(connect({ apiBaseUrl: API, fetch: server.fetch }), { kind: "auth" })
+    server.once("/contract", signInRequired)
+    await assert.rejects(
+      connect({ apiBaseUrl: API, fetch: server.fetch, renewSignIn: false }),
+      { kind: "auth" },
+    )
+    assert.equal(page.reloads, 0)
+  })
+})
+
 test("followSession streams events once, in order, and stops at the end frame", async () => {
   const server = new FakeServer(makeContract({ stream: true }))
   const client = await connect({ apiBaseUrl: API, fetch: server.fetch })

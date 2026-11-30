@@ -1,6 +1,7 @@
 import { conditionalGets } from "./conditional-get.ts"
 import { apiUrl } from "./config.ts"
 import { parseDashboardIdentity, roleForbiddenMessage } from "./dashboard-access.ts"
+import { renewSignIn, signedIn, signInRequired } from "./sign-in-renewal.ts"
 import type {
   AgentsResponse,
   ApiAgentSummary,
@@ -369,6 +370,7 @@ async function requestResponse(path: string, init: RequestInit = {}): Promise<Re
   if (!res.ok) {
     await throwResponseError(res)
   }
+  signedIn()
   return res
 }
 
@@ -391,7 +393,10 @@ function patchJson<T>(path: string, body: unknown): Promise<T> {
   })
 }
 
+/** Every failed dashboard request ends here; a 401 a sign-in proxy in front of the server marks
+ * loads the page again to sign in (`renewSignIn`), and the error is thrown either way. */
 export async function throwResponseError(response: Response): Promise<never> {
+  if (signInRequired(response)) renewSignIn()
   const prefix = `Request failed with HTTP ${response.status}`
   const contentType = response.headers.get("content-type") || ""
   if (contentType.includes("application/json")) {

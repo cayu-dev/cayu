@@ -117,7 +117,7 @@
     },
     "web/src/agent/api.ts": {
       "reference_sha256": "ed1aaa1fe4390cd7a543da1b07a9ff7a9fc08aec2fe09f4c03fb1872d904292d",
-      "deviation": "The conversation list query is marked read: true; unused demoSignOut removed; statusOf has one branch. No departments: Cayu's organizations have members and roles only, and grouping people inside an organization is the application's choice; the reference is to make the same change. Formatted with Vite+ (`vp fmt`)."
+      "deviation": "The conversation list query is marked read: true; unused demoSignOut removed; statusOf has one branch. No departments: Cayu's organizations have members and roles only, and grouping people inside an organization is the application's choice; the reference is to make the same change. Formatted with Vite+ (`vp fmt`). The reply stream's 401 passes signInRequired(response) to session.expire. A 401 from a hosting proxy that answers expired sign-ins with the X-Cayu-Sign-In header loads the page again once (kit/sign-in.ts), which signs the person in, before the sign-in-again page."
     },
     "web/src/agent/conversations.tsx": {
       "reference_sha256": "fa380b682c42072b9b220b0d2b6790a02a49ced2c745f814dfa382abf97ba165",
@@ -173,7 +173,7 @@
     },
     "web/src/app/services.tsx": {
       "reference_sha256": "f5a6419e455a1088ab6835c510b766f1c3a23d0d0862dcd58453d704e85b385a",
-      "same": true
+      "deviation": "The session store's comment says a 401 may load the page again instead. A 401 from a hosting proxy that answers expired sign-ins with the X-Cayu-Sign-In header loads the page again once (kit/sign-in.ts), which signs the person in, before the sign-in-again page."
     },
     "web/src/app/status-pages.tsx": {
       "reference_sha256": "0a7e231bfa2f85d2a5a7f382b45f466865dfdebdb546222dc47f5a2fd574a112",
@@ -325,7 +325,7 @@
     },
     "web/src/kit/shadcn/data.ts": {
       "reference_sha256": "83a7ec973d43d6030564f213c33150d4d93099ad24c4cf58ffc4a3c7cf6e5052",
-      "deviation": "RequestOptions takes read: true for a read sent with another method (a query POST), so its failures are read failures, retried as reads. Adds watchInterval, a refetchInterval with Cayu's watch cadence for reads of /app. The fetch wrapper's comment says reads revalidate through the browser's HTTP cache, which turns a 304 into the kept answer."
+      "deviation": "RequestOptions takes read: true for a read sent with another method (a query POST), so its failures are read failures, retried as reads. Adds watchInterval, a refetchInterval with Cayu's watch cadence for reads of /app. The fetch wrapper's comment says reads revalidate through the browser's HTTP cache, which turns a 304 into the kept answer. ApiError carries signInRequired, onUnauthorized gets the error, and the session store's expire takes it. A 401 from a hosting proxy that answers expired sign-ins with the X-Cayu-Sign-In header loads the page again once (kit/sign-in.ts), which signs the person in, before the sign-in-again page."
     },
     "web/src/kit/shadcn/hooks/index.tsx": {
       "reference_sha256": "1641ceaa3daeed1ab5929b0d179d7e37c25a3a297e1e99ae2f47fc9b9e5a10c4",
@@ -411,6 +411,10 @@
       "reference_sha256": "66709c1bafa7340e3d9d43cf0a147e68f76458d5607b2d8f98fad038eacefb50",
       "same": true
     },
+    "web/src/kit/shadcn/sign-in.ts": {
+      "reference_sha256": null,
+      "deviation": "New: answers the 401 of a hosting proxy that answers expired sign-ins with the X-Cayu-Sign-In header by loading the page again once until a signed-in answer; the reference has no such answer."
+    },
     "web/src/kit/shadcn/styles.css": {
       "reference_sha256": "d13e0007d2f3a9fa447a59956f69e5f7e9e9c8351d762aea0ddd2756041c6241",
       "deviation": "The reference also builds on a second component kit; Cayu ships only the shadcn kit, so its scripts, aliases and comments are gone. No @source for the ejected dashboard's parts."
@@ -421,7 +425,7 @@
     },
     "web/src/main.tsx": {
       "reference_sha256": "1ccd124f71fded2eea9a24bb0402273194216c63c3f333d99c9f497b4206273f",
-      "deviation": "The browser router has no /app/ui basename. Served at / by `cayu serve` ([tool.cayu.serve] ui), not under /app/ui/ by the project's own router. Calls `session.expire()` from an arrow function, as Oxlint's unbound-method rule asks."
+      "deviation": "The browser router has no /app/ui basename. Served at / by `cayu serve` ([tool.cayu.serve] ui), not under /app/ui/ by the project's own router. Calls `session.expire(error)` from an arrow function, as Oxlint's unbound-method rule asks. A 401 from a hosting proxy that answers expired sign-ins with the X-Cayu-Sign-In header loads the page again once (kit/sign-in.ts), which signs the person in, before the sign-in-again page."
     },
     "web/third_party/shadcn-ui.LICENSE": {
       "reference_sha256": "1564074e13439397221ffd522e2e504d56561994a23d371aa5e3ad43e4f5423f",

@@ -121,6 +121,12 @@ export interface ConnectOptions {
   credentials?: RequestCredentials
   /** Fetch implementation. Defaults to `globalThis.fetch`. */
   fetch?: typeof fetch
+  /**
+   * Load the page again when a sign-in proxy in front of the server answers 401
+   * with `X-Cayu-Sign-In: required`, which signs the person in again; once until a signed-in
+   * answer. The request still fails with `kind` `auth`. Defaults to `true`.
+   */
+  renewSignIn?: boolean
   signal?: AbortSignal
 }
 

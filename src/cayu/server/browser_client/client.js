@@ -33,6 +33,16 @@ export const MIN_WATCH_INTERVAL_MS = 15_000
 
 const STREAM_HEALTHY_AFTER_MS = 10_000
 
+// Set by a sign-in proxy in front of the server on its own 401, to `required`, when
+// loading the page again signs the person in: it renews the session without asking, or shows
+// its sign-in page when the person has to sign in.
+const SIGN_IN_REQUIRED_HEADER = "X-Cayu-Sign-In"
+// In sessionStorage once a reload for sign-in unloaded the page, until a signed-in answer, so
+// a proxy that keeps asking gets the `auth` error instead of a reload loop. The Developer
+// dashboard and the generated web app use the same key, so a page that uses several reloads
+// once.
+const SIGN_IN_RENEWING_KEY = "cayu.sign-in-renewal"
+
 const DEFAULTS = Object.freeze({
   followPollIntervalMs: 2_000,
   followMaxPollIntervalMs: 30_000,
@@ -83,6 +93,7 @@ export async function connect(options = {}) {
     fetch: fetchImpl,
     headers: { ...(options.headers ?? {}) },
     credentials: options.credentials ?? "same-origin",
+    renewSignIn: options.renewSignIn ?? true,
     contract: null,
     streamPath: null,
   }
@@ -1023,8 +1034,9 @@ async function send(context, path, { signal, headers = {}, method = "GET", body 
     init.headers["Content-Type"] = "application/json"
     init.body = JSON.stringify(body)
   }
+  let response
   try {
-    return await context.fetch(`${context.apiBase}${path}`, init)
+    response = await context.fetch(`${context.apiBase}${path}`, init)
   } catch (error) {
     if (isAbortError(error)) throw error
     throw new CayuClientError("network", "The request did not reach the server.", {
@@ -1032,6 +1044,9 @@ async function send(context, path, { signal, headers = {}, method = "GET", body 
       cause: error,
     })
   }
+  if (response.ok) signedIn()
+  else if (context.renewSignIn && signInRequired(response)) renewSignIn()
+  return response
 }
 
 async function requestJson(context, path, options) {
@@ -1079,6 +1094,60 @@ async function httpError(response) {
     retryable,
     retryAfterMs: retryable ? retryAfterMs(response.headers.get("Retry-After")) : null,
   })
+}
+
+function signInRequired(response) {
+  return (
+    response.status === 401 &&
+    response.headers?.get(SIGN_IN_REQUIRED_HEADER)?.trim().toLowerCase() === "required"
+  )
+}
+
+// Pages that already asked for a reload, by their location: a reload a `beforeunload`
+// handler cancelled is asked for once, and the next marked 401 is only the `auth` error.
+const signInReloadsAsked = new WeakSet()
+
+// Loads the page again so the sign-in proxy signs the person in, once until a signed-in answer.
+// The request still fails with its `auth` error. The guard is written only when the page
+// actually unloads (`pagehide`), so a reload that never happens can't hold back a later
+// page's error. `reload`, not assigning the same URL: with a fragment that wouldn't load.
+function renewSignIn() {
+  const page = globalThis
+  const location = page.location
+  if (!location || typeof page.addEventListener !== "function") return
+  if (signInReloadsAsked.has(location)) return
+  let storage
+  try {
+    // Reading `sessionStorage` throws where the browser blocks storage.
+    storage = page.sessionStorage
+    if (!storage || storage.getItem(SIGN_IN_RENEWING_KEY) !== null) return
+  } catch {
+    return
+  }
+  const remember = () => {
+    try {
+      storage.setItem(SIGN_IN_RENEWING_KEY, "1")
+    } catch {
+      // Storage was readable a moment ago; nothing better to do while unloading.
+    }
+  }
+  page.addEventListener("pagehide", remember, { once: true })
+  signInReloadsAsked.add(location)
+  try {
+    location.reload()
+  } catch {
+    page.removeEventListener("pagehide", remember)
+  }
+}
+
+function signedIn() {
+  const location = globalThis.location
+  if (location) signInReloadsAsked.delete(location)
+  try {
+    globalThis.sessionStorage?.removeItem(SIGN_IN_RENEWING_KEY)
+  } catch {
+    // Nothing was remembered either.
+  }
 }
 
 function retryAfterMs(value) {

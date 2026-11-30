@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { Requester } from "@kit/data";
+import { signInRequired, type Requester } from "@kit/data";
 import { session } from "../app/services";
 
 /**
@@ -171,7 +171,7 @@ export async function stream(path: "resources/runs" | "resources/resume", body: 
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
-  if (response.status === 401) session.expire();
+  if (response.status === 401) session.expire({ signInRequired: signInRequired(response) });
   if (!response.ok || response.body === null) {
     throw new RequestFailed(response.status, await errorDetail(response));
   }

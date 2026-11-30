@@ -268,7 +268,12 @@ Organization is `tenant`, and `claims` holds their `role`, `name` and `email`. O
 the control plane `admin` and `developer` use every route, and `member` may only
 read and decide (approvals, questions, inbox items and knowledge proposals);
 pass `control_plane_roles=ControlPlaneRoles(...)` to change which roles do which.
-The fallback acts as `admin`. `auth.product_dependency(roles=...)` gives a
+The fallback acts as `admin`. A request with neither the header nor the
+fallback's credentials gets 401 with `WWW-Authenticate: ProxyIdentity
+realm="Cayu"`, not the fallback's Basic challenge, so a person whose proxy
+sign-in expired sees the page's own sign-in-again message instead of the
+browser's credential box; a wrong Basic login still gets the Basic challenge.
+`auth.product_dependency(roles=...)` gives a
 product the person as a `ProductPrincipal`, with the token's `name` and `email`
 as its display `name` and `email`. `create_resource_router(authenticate=...)`
 accepts that dependency with `principal_subject=`, which maps the principal to the

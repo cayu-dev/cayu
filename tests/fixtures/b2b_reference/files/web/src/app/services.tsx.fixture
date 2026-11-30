@@ -12,7 +12,8 @@ export function useAreaApi<T>(create: (request: Requester) => T): T {
   return React.useMemo(() => create(request), [create, request]);
 }
 
-/** A 401 marks the session expired; the layout then shows the sign-in-again page. */
+/** A 401 marks the session expired; the layout then shows the sign-in-again page, unless
+ * loading the page again signs the person in. */
 export const session = createSessionStore();
 
 export const meQuery = (request: Requester) => whoamiQuery((signal) => whoamiApi(request).me(signal));
