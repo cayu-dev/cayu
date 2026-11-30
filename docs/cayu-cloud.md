@@ -67,6 +67,8 @@ top-level commands are:
   [Gateway keys, model policy, limits and usage](#gateway-keys-models-limits-and-usage);
 - `ai-connections list|connect|complete|default|disconnect|usage|settings|use|use-cayu` for the
   Organization's [AI connections](#ai-connections) and what its AI runs on;
+- `features list|show|enable|disable` for the Organization's
+  [built-in features](#built-in-features), such as continuous improvement and Console;
 - `connectors` and `connections list|show|add|authorize|check|activity|repositories|agents|rotate|remove|bound|bind|unbind` for the
   Organization's [connections](#connections);
 - `models list` for an Agent's [model slots](#model-slots);
@@ -3031,6 +3033,47 @@ Reading needs a developer or an admin; `connect`, `complete`, `default`, `discon
 answers HTTP 409 when `use` names a connection that isn't ready or a model it doesn't serve, or
 `default` a connection that isn't ready, HTTP 404 for a connection that doesn't exist, and HTTP
 503 when the provider's sign-in can't be reached.
+
+## Built-in features
+
+Cayu Cloud can run some features for an Organization as built-in Agents: continuous improvement
+(Compass alone at level `compass`, or Compass, Compound and Arena at level `full`) and Console.
+`cayu cloud features` shows them and turns them on or off:
+
+```console
+cayu cloud features list
+cayu cloud features show improvement
+cayu cloud features enable improvement --level compass
+cayu cloud features disable improvement --expected-revision 3
+```
+
+`list` shows every built-in feature, the ones the Organization never asked for included, and
+`show` one of them. For each it prints the status, what the Organization asked for and at which
+level, the feature's levels, its revision and the revision Cloud last carried out, each built-in
+Agent with the version it runs, and the last error when there is one; `--json` prints the JSON
+envelope instead. The status is `not_requested` (never asked for), `pending` (asked for, not yet
+carried out), `applied`, or `failed` (the last attempt failed and `last_error` says why; the
+request still stands).
+
+`enable` and `disable` ask Cloud for a change and print the feature, which stays `pending` until
+Cloud has carried it out; run `show` to see it applied. A feature with levels needs `--level` the
+first time it is turned on; later, leaving it out keeps the level it had. `disable` stops the
+feature's Agents and keeps their data, so turning it on again resumes them. `--expected-revision
+N` makes the change only if the feature is still at revision `N` (0 for one never asked for);
+otherwise Cloud refuses with `builtin_feature_conflict` and the error says the revision it is at
+now.
+
+The commands send the feature and level names as given, and report Cloud's refusal of one it
+doesn't have (`builtin_feature_unknown`, `builtin_feature_level_invalid`,
+`builtin_feature_level_required`), so they work with features a newer Cloud adds. Cloud's other
+refusals of a change come through with their code and message too, such as
+`builtin_feature_unavailable` for a feature this Cloud can't run yet, or
+`compass_enrollments_active` while Agents are enrolled in the Compass the change would move the
+Organization away from. Reading needs a
+developer or an admin, or an API key that can read; `enable` and `disable` need a signed-in
+Organization admin and take `--organization` like every change, since Cloud refuses an API key
+there. A Cayu Cloud older than built-in features answers that it doesn't support them
+(`builtin_features_unsupported`).
 
 ## Connections
 

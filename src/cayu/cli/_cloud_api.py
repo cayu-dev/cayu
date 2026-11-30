@@ -253,6 +253,20 @@ _REPORTED_API_REFUSALS = frozenset(
         (422, "invalid_model"),
         (503, "models_unavailable"),
         (503, "models_unreadable"),
+        # `cayu cloud features`: a feature or level Cloud doesn't have, a change made since
+        # the revision read (its `revision` is the feature's now), no such Organization, a
+        # feature this Cloud can't run, or Compass or Compound work the change would strand.
+        (404, "builtin_feature_unknown"),
+        (404, "organization_unknown"),
+        (409, "builtin_feature_conflict"),
+        (409, "builtin_feature_unavailable"),
+        (409, "compass_busy"),
+        (409, "compass_enrollments_active"),
+        (409, "compound_busy"),
+        (409, "compound_missions_active"),
+        (503, "compound_missions_unknown"),
+        (422, "builtin_feature_level_invalid"),
+        (422, "builtin_feature_level_required"),
         # `cayu cloud gateway usage month`: why Cloud has no monthly usage to send.
         (503, "billing_usage_unavailable"),
         # `cayu cloud compound`: why Cloud refused to start, read or change a mission.

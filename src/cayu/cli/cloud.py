@@ -94,6 +94,8 @@ from cayu.cli._cloud_diagnostics import CloudDeploymentFailure as _CloudDeployme
 from cayu.cli._cloud_diagnostics import parse_build_failure, safe_text
 from cayu.cli._cloud_evals import CloudEvalError, add_eval_parser, eval_command
 from cayu.cli._cloud_evidence import EvidenceRecorder
+from cayu.cli._cloud_features import WRITES as FEATURE_WRITES
+from cayu.cli._cloud_features import add_features_parser, features_command
 from cayu.cli._cloud_gateway import add_gateway_parser, gateway_command
 from cayu.cli._cloud_inbox import DECISIONS as INBOX_DECISIONS
 from cayu.cli._cloud_inbox import add_inbox_parser, inbox_command
@@ -242,6 +244,7 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
     **{("team", action): "organization" for action in TEAM_CHANGES},
     ("team", "set-agent-people"): "agent",
     **{("ai-connections", action): "organization" for action in AI_CONNECTION_WRITES},
+    **{("features", action): "organization" for action in FEATURE_WRITES},
     # An optional --application names the Agent a Gateway change acts on.
     ("gateway", "keys", "create"): "agent",
     **{("gateway", "keys", action): "organization" for action in ("rotate", "restrict", "revoke")},
@@ -1730,6 +1733,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     add_team_parser(commands)
     add_gateway_parser(commands)
     add_ai_connections_parser(commands)
+    add_features_parser(commands)
 
     add_connections_parsers(commands, seconds=_positive_finite_seconds)
     add_models_parser(commands)
@@ -2931,6 +2935,8 @@ def _client_command(
         )
     if arguments.command == "ai-connections":
         return ai_connections_command(arguments, client=client)
+    if arguments.command == "features":
+        return features_command(arguments, client=client)
     if arguments.command == "gateway":
         return gateway_command(
             arguments,
