@@ -264,6 +264,27 @@ def _closure_progress_targets(progress: dict[str, Any]) -> set[str]:
     return {progress["root_session_id"], *(item["session_id"] for item in progress["descendants"])}
 
 
+def _closure_owners_of(
+    owners: Iterable[dict[str, Any]], session_ids: Iterable[str]
+) -> tuple[dict[str, Any], ...]:
+    """The closures among ``owners`` that claim any of ``session_ids``, as the store reads them."""
+
+    wanted = set(session_ids)
+    return tuple(owner for owner in owners if wanted & _closure_progress_targets(owner))
+
+
+def _disjoint_closure_targets(progresses: Iterable[dict[str, Any]]) -> set[str]:
+    """Every target of ``progresses``, which must not share one."""
+
+    targets: set[str] = set()
+    for progress in progresses:
+        claimed = _closure_progress_targets(progress)
+        if targets & claimed:
+            raise ValueError("Closures claimed together must not share a session.")
+        targets |= claimed
+    return targets
+
+
 class ClosureProgressIndex(dict[tuple[str, str], dict[str, Any]]):
     """Closure progress keyed by ``(root_session_id, plan_id)`` and indexed by target.
 

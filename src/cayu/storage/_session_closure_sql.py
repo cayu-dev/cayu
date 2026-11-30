@@ -103,8 +103,20 @@ def task_closure_deletion_steps(
     return unplanned + ordered
 
 
-def closure_size_statement(*, postgres: bool) -> tuple[str, int]:
+def closure_size_statement(*, postgres: bool, many: bool = False) -> tuple[str, int]:
+    """Count and stored bytes of one session's native closure rows, each source bounded.
+
+    With ``many`` the identity parameter is a set of sessions (a list on PostgreSQL, a
+    JSON array on SQLite), which is how a set deletion proves none of its rows remain.
+    """
+
     parameter = "%s" if postgres else "?"
+    if not many:
+        match = f"= {parameter}"
+    elif postgres:
+        match = f"= ANY({parameter})"
+    else:
+        match = f"IN (SELECT value FROM json_each({parameter}))"
     sources = (
         ("cayu_recall_receipts", "session_id", ("receipt_json",)),
         ("cayu_context_exposures", "session_id", ("exposure_json",)),
@@ -212,7 +224,7 @@ def closure_size_statement(*, postgres: bool) -> tuple[str, int]:
         sizes = [stored_column_size(column, postgres=postgres) for column in columns]
         selects.append(
             f"SELECT size FROM (SELECT {' + '.join(sizes)} AS size FROM {table} "
-            f"WHERE {identity} = {parameter} LIMIT {parameter}) AS source_{index}"
+            f"WHERE {identity} {match} LIMIT {parameter}) AS source_{index}"
         )
     return (
         "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM ("

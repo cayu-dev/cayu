@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from cayu._validation import require_durable_clean_nonblank
@@ -75,6 +76,41 @@ async def delete_app_session(
     # Deleted forks, including descendants erased with it, give their branches back.
     await self._session_fork.fork_workspaces.discard_deleted(self.session_store)
     return report
+
+
+async def delete_finished_app_session_set(
+    self: CayuApp, session_ids: Sequence[str]
+) -> tuple[str, ...]:
+    """Delete finished sessions' trees together, as ``delete_session(..., RECURSIVE)`` would.
+
+    Returns the roots deleted. A root that sleeps or waits on an external event, or
+    whose tree the set closure doesn't plan or erase, is left for ``delete_session``.
+    """
+
+    from cayu import external_wait_tasks
+    from cayu.tasks import session_wakes
+
+    closure = self._environment_registry.session_closure
+    if not closure.supports_sets:
+        return ()
+    candidates = []
+    for session_id in session_ids:
+        session_id = require_durable_clean_nonblank(session_id, "session_id")
+        if (
+            await session_wakes._open_wake_id(self, session_id) is None
+            and await external_wait_tasks.parked_external_wait(self, session_id) is None
+        ):
+            candidates.append(session_id)
+    policy = SessionClosurePolicy(child_policy=SessionClosureChildPolicy.RECURSIVE)
+    admitted = [
+        plan
+        for plan in await closure.plan_set(candidates, policy=policy)
+        if await self.discard_parked_egress_allocations(plan.session_id)
+    ]
+    erased = await closure.erase_set(admitted, policy=policy)
+    if erased:
+        await self._session_fork.fork_workspaces.discard_deleted(self.session_store)
+    return erased
 
 
 async def export_app_session_closure(

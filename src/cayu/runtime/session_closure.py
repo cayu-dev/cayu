@@ -8,13 +8,15 @@ and application stores have independent ownership and retention rules.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
+from time import perf_counter
 from typing import Any, Protocol, cast
 
 from pydantic import (
@@ -67,6 +69,8 @@ SESSION_CLOSURE_DEFAULT_MAX_BYTES = 16 * 1024 * 1024
 SESSION_CLOSURE_MAX_FIELD_CHARS = 4096
 SESSION_CLOSURE_DEFAULT_MAX_DESCENDANTS = 10_000
 _COMPLETED_PLAN_ID_LIMIT = 10_000
+_FINISHED_STATUSES = frozenset({"completed", "failed"})
+_logger = logging.getLogger(__name__)
 
 
 class SessionClosureDisposition(StrEnum):
@@ -1205,24 +1209,7 @@ class SessionClosureCoordinator:
         phase: str = "target",
         finished_only: bool = False,
     ) -> dict[str, Any]:
-        progress = {
-            "schema_version": 1,
-            "root_session_id": session_id,
-            "plan_id": plan_id,
-            "policy_digest": sha256(
-                canonical_durable_json_bytes(
-                    policy.model_dump(mode="json"), "session_closure.policy"
-                )
-            ).hexdigest(),
-            "phase": phase,
-            "max_records": policy.max_records,
-            "max_bytes": policy.max_bytes,
-            "descendants": [
-                {"session_id": child_id, "parent_session_id": parent_id}
-                for child_id, parent_id in descendants
-            ],
-            "completed": [],
-        }
+        progress = _progress_document(session_id, plan_id, policy, descendants, phase)
         claim = getattr(self._session_store, "claim_session_closure_progress", None)
         if claim is None:
             raise ValueError("Session store does not support closure lineage claims.")
@@ -1377,6 +1364,20 @@ class SessionClosureCoordinator:
             descendants,
         )
 
+    async def _require_context_view_closure(self, session_id: str) -> None:
+        if getattr(self._session_store, "context_view_version", None) is not None:
+            validate_context_views = getattr(
+                self._session_store, "validate_context_view_source_closure", None
+            )
+            if validate_context_views is None:
+                raise ValueError("Session store cannot prove context-view retention safety.")
+            try:
+                await validate_context_views(session_id)
+            except NotImplementedError as exc:
+                raise ValueError(
+                    "Session store cannot prove context-view retention safety."
+                ) from exc
+
     async def _require_quiescent_session(self, session_id: str) -> Any:
         session = await self._session_store.load(session_id)
         if session is None:
@@ -1407,30 +1408,34 @@ class SessionClosureCoordinator:
             raise ValueError("Closure session disappeared during native admission.")
 
     async def _require_dependent_admission(
-        self, session_id: str, policy: SessionClosurePolicy
+        self,
+        session_id: str,
+        policy: SessionClosurePolicy,
+        inspection: SessionClosureManifest | None = None,
     ) -> None:
+        """Each dependent store admits the closure; ``inspection`` spares a second inventory."""
+
         for store in self._dependent_stores:
             if type(store) is ArtifactSessionClosureStore and not store.can_fence_closure:
                 # Refuse before the closure claims anything: the claim step would
                 # fail on this store anyway, after the lineage claim was published.
                 raise ValueError(ARTIFACT_CLOSURE_UNFENCED)
+            if inspection is not None:
+                record = next(
+                    (item for item in inspection.records if item.store_id == store.store_id),
+                    None,
+                )
+                if record is None:
+                    raise ValueError("Dependent closure admission is unavailable.")
+                _require_admitted_dependent(store, record)
+                continue
             try:
                 record = self._copy_adapter_record(
                     await store.inspect_session_closure(session_id, policy=policy)
                 )
             except Exception:
                 raise ValueError("Dependent closure admission is unavailable.") from None
-            if (
-                record.store_id != store.store_id
-                or record.erasure_blocked
-                or record.disposition
-                in {
-                    SessionClosureDisposition.UNSUPPORTED,
-                    SessionClosureDisposition.UNAVAILABLE,
-                    SessionClosureDisposition.TRUNCATED,
-                }
-            ):
-                raise ValueError("Dependent closure admission is blocked or incomplete.")
+            _require_admitted_dependent(store, record)
 
     async def _claim_dependent_sets(
         self, session_id: str, policy: SessionClosurePolicy, plan_id: str
@@ -1460,13 +1465,79 @@ class SessionClosureCoordinator:
             raise ValueError("Dependent closure settlement is incomplete.")
         return record
 
+    def _erased_manifest(
+        self,
+        inspection: SessionClosureManifest,
+        records: list[SessionClosureRecord],
+        policy: SessionClosurePolicy,
+        completed_descendants: tuple[tuple[str, str], ...],
+        detached_edges: tuple[dict[str, Any], ...],
+    ) -> SessionClosureManifest:
+        """The manifest an erase receipt records once every store settled."""
+
+        completion_metadata = dict(inspection.metadata)
+        if policy.child_policy is SessionClosureChildPolicy.RECURSIVE:
+            completion_metadata.update(
+                descendant_session_ids=[child_id for child_id, _ in completed_descendants],
+                descendant_dispositions=[
+                    {"session_id": child_id, "parent_session_id": parent_id}
+                    for child_id, parent_id in completed_descendants
+                ],
+            )
+        return inspection.model_copy(
+            update={
+                "operation": SessionClosureOperation.ERASE,
+                "metadata": {
+                    **completion_metadata,
+                    "detached_edges": list(detached_edges),
+                    "descendant_dispositions": [
+                        {
+                            **item,
+                            "disposition": "retained"
+                            if policy.child_policy is SessionClosureChildPolicy.DETACH
+                            else "erased",
+                        }
+                        for item in completion_metadata.get("descendant_dispositions", [])
+                    ],
+                },
+                "records": tuple(
+                    record.model_copy(
+                        update={
+                            "disposition": SessionClosureDisposition.RETAINED
+                            if record.record_class == "child_sessions"
+                            and policy.child_policy is SessionClosureChildPolicy.DETACH
+                            else SessionClosureDisposition.ERASED,
+                            **(
+                                {
+                                    "count": len(completed_descendants)
+                                    if policy.child_policy is SessionClosureChildPolicy.RECURSIVE
+                                    else max(record.count, len(detached_edges))
+                                }
+                                if record.record_class == "child_sessions"
+                                else {}
+                            ),
+                        }
+                    )
+                    if record.store_id == "session-store"
+                    or record.store_id in self._session_cascade_store_ids
+                    else record
+                    for record in records
+                ),
+            }
+        )
+
     async def inspect(
         self,
         session_id: str,
         *,
         policy: SessionClosurePolicy | None = None,
+        include_native: bool = True,
     ) -> SessionClosureManifest:
-        """Build a bounded inventory; unsupported adapters remain visible."""
+        """Build a bounded inventory; unsupported adapters remain visible.
+
+        Without ``include_native`` the session store's own record classes are left out, for a
+        caller that reads them under its claim (``_with_native_records``).
+        """
 
         policy = SessionClosurePolicy() if policy is None else policy
         plan_id = self._plan_id(session_id, policy)
@@ -1497,6 +1568,8 @@ class SessionClosureCoordinator:
         else:
             source_complete = True
             try:
+                if not include_native:
+                    raise _NativeDeferred
                 load_records = getattr(self._session_store, "load_session_closure_records", None)
                 if load_records is None:
                     raise NotImplementedError
@@ -1513,19 +1586,9 @@ class SessionClosureCoordinator:
                     or native["records"]["session"][0].get("id") != session_id
                 ):
                     raise ValueError("Closure session disappeared during enumeration.")
-                records.extend(
-                    SessionClosureRecord(
-                        store_id="session-store",
-                        record_class=name,
-                        disposition=SessionClosureDisposition.OWNED_ELIGIBLE
-                        if native["counts"][name]
-                        else SessionClosureDisposition.ABSENT,
-                        count=native["counts"][name],
-                        bytes=native["record_bytes"][name],
-                        capability="session.load_session_closure_records",
-                    )
-                    for name in SESSION_CLOSURE_NATIVE_CLASSES
-                )
+                records.extend(_native_closure_records(native))
+            except _NativeDeferred:
+                pass
             except Exception as exc:
                 source_complete = False
                 disposition = (
@@ -1666,6 +1729,286 @@ class SessionClosureCoordinator:
             except NotImplementedError as exc:
                 raise ValueError("Session store cannot release closure progress.") from exc
 
+    @property
+    def supports_sets(self) -> bool:
+        """Whether the session store can claim and delete a set of closures at once."""
+
+        return all(
+            getattr(self._session_store, name, False) is True
+            for name in (
+                "supports_session_closure_sets",
+                "supports_session_closure_recursive_deletion",
+                "supports_session_closure_progress",
+            )
+        )
+
+    async def plan_set(
+        self, session_ids: Iterable[str], *, policy: SessionClosurePolicy
+    ) -> tuple[SessionClosureSetPlan, ...]:
+        """Plan the finished trees a set erase takes, with the checks ``erase`` makes.
+
+        Each root is inspected once with its descendants. A root whose tree isn't all
+        finished, has a closure already under way, or fails any check is left out, for
+        the per-session ``erase`` to delete or refuse; so is a root inside another
+        planned tree, which that tree takes.
+        """
+
+        if policy.child_policy is not SessionClosureChildPolicy.RECURSIVE:
+            raise ValueError("Set closure deletes recursively.")
+        started = perf_counter()
+        roots = tuple(dict.fromkeys(session_ids))
+        plans: list[SessionClosureSetPlan] = []
+        for session_id in roots:
+            try:
+                plan = await self._plan_set_member(session_id, policy)
+            except Exception:
+                # Any refusal (an adapter's included) is the per-session erase's to report.
+                plan = None
+            if plan is not None:
+                plans.append(plan)
+        inside = {child for plan in plans for child in plan.descendant_ids}
+        plans = [plan for plan in plans if plan.session_id not in inside]
+        _logger.info(
+            "Session set closure planned %d of %d trees (%d sessions) in %.3fs.",
+            len(plans),
+            len(roots),
+            sum(len(plan.targets) for plan in plans),
+            perf_counter() - started,
+        )
+        return tuple(plans)
+
+    async def _plan_set_member(
+        self, session_id: str, policy: SessionClosurePolicy
+    ) -> SessionClosureSetPlan | None:
+        plan_id = self._plan_id(session_id, policy)
+        load_receipt = getattr(self._session_store, "load_session_closure_receipt", None)
+        if load_receipt is not None and await load_receipt(session_id, plan_id) is not None:
+            return None
+        if await self._load_progress(session_id, plan_id) is not None:
+            return None
+        session = await self._session_store.load(session_id)
+        if session is None or session.status.value not in _FINISHED_STATUSES:
+            return None
+        # The session store's own records are read once, by the claim, under its lock;
+        # each tree's claim refuses the bounds the per-session admission refuses.
+        inspection = await self.inspect(session_id, policy=policy, include_native=False)
+        if not inspection.complete:
+            return None
+        descendants = tuple(
+            (item["session_id"], item["parent_session_id"])
+            for item in inspection.metadata["descendant_dispositions"]
+        )
+        await self._require_context_view_closure(session_id)
+        await self._require_dependent_admission(session_id, policy, inspection)
+        for child_id, _parent_id in descendants:
+            child = await self._session_store.load(child_id)
+            if child is None or child.status.value not in _FINISHED_STATUSES:
+                return None
+            await self._require_dependent_admission(child_id, policy)
+        return SessionClosureSetPlan(
+            session_id=session_id,
+            plan_id=plan_id,
+            descendants=descendants,
+            inspection=inspection,
+        )
+
+    async def erase_set(
+        self, plans: Iterable[SessionClosureSetPlan], *, policy: SessionClosurePolicy
+    ) -> tuple[str, ...]:
+        """Erase planned trees together and return the roots erased.
+
+        Trees are claimed, then each one's dependent stores settle, then the session
+        store deletes them, in transactions bounded as one recursive closure's claim
+        is. A tree that fails a step after its claim keeps the claim, which the
+        per-session ``erase`` of the same root resumes; one that fails before is
+        left untouched.
+        """
+
+        plans = tuple(plans)
+        if not self.supports_sets:
+            raise ValueError("Session store cannot claim and delete closures as a set.")
+        erased: list[str] = []
+        # One claim transaction already admits a root and up to max_descendants
+        # sessions below it; a batch holds no more sessions than that.
+        for batch in _set_batches(plans, policy.max_descendants + 1):
+            async with AsyncExitStack() as locks:
+                # The roots' own erases wait for the batch; one order, so no deadlock.
+                for session_id in sorted(plan.session_id for plan in batch):
+                    await locks.enter_async_context(self._session_lock(session_id))
+                erased.extend(await self._erase_set_batch(batch, policy))
+        return tuple(erased)
+
+    async def _erase_set_batch(
+        self, batch: list[SessionClosureSetPlan], policy: SessionClosurePolicy
+    ) -> list[str]:
+        started = perf_counter()
+        claimed = await self._claim_set(batch, policy)
+        # Every deletion guard passes before any dependent store erases anything, as
+        # the per-session erase deletes each child before its parent's stores settle.
+        # A tree that fails keeps its claim, and the per-session erase resumes it.
+        claimed = await self._delete_set(
+            [(plan, _set_guard_items(plan)) for plan in claimed], check_only=True
+        )
+        claim_done = perf_counter()
+        ready: list[tuple[SessionClosureSetPlan, list[tuple[str, dict[str, Any]]]]] = []
+        for plan in claimed:
+            try:
+                ready.append((plan, await self._settle_set_dependents(plan, policy)))
+            except Exception:
+                continue
+        settle_done = perf_counter()
+        deleted = await self._delete_set(ready)
+        delete_done = perf_counter()
+        for plan in deleted:
+            if plan.descendants:
+                progress = _progress_document(
+                    plan.session_id, plan.plan_id, policy, plan.descendants, "recursive"
+                )
+                progress["completed"] = sorted(plan.descendant_ids)
+                await self._save_progress(progress)
+            self._completed_plan_ids[plan.plan_id] = None
+            self._completed_plan_ids.move_to_end(plan.plan_id)
+        while len(self._completed_plan_ids) > _COMPLETED_PLAN_ID_LIMIT:
+            self._completed_plan_ids.popitem(last=False)
+        _logger.info(
+            "Session set closure erased %d of %d trees (%d sessions): claim %.3fs, "
+            "dependent stores %.3fs, delete and verify %.3fs, progress %.3fs.",
+            len(deleted),
+            len(batch),
+            sum(len(plan.targets) for plan in deleted),
+            claim_done - started,
+            settle_done - claim_done,
+            delete_done - settle_done,
+            perf_counter() - delete_done,
+        )
+        return [plan.session_id for plan in deleted]
+
+    async def _claim_set(
+        self, batch: list[SessionClosureSetPlan], policy: SessionClosurePolicy
+    ) -> list[SessionClosureSetPlan]:
+        """Claim every tree's lineage at once, or each alone when one of them is refused.
+
+        The claim reads each session's own records under its lock, as the per-session
+        claim does; each claimed root's manifest takes its counts from that read.
+        """
+
+        claim = self._session_store.claim_session_closure_progress_set
+
+        def document(plan: SessionClosureSetPlan) -> dict[str, Any]:
+            return _progress_document(
+                plan.session_id, plan.plan_id, policy, plan.descendants, "recursive"
+            )
+
+        def with_native(
+            plans: list[SessionClosureSetPlan], inventories: dict[str, Any]
+        ) -> list[SessionClosureSetPlan]:
+            claimed = []
+            for plan in plans:
+                native = inventories.get(plan.session_id)
+                if native is None or native["counts"]["session"] != 1:
+                    continue  # Claimed; the per-session erase resumes it.
+                records = (*_native_closure_records(native), *plan.inspection.records)
+                inspection = plan.inspection.model_copy(update={"records": records})
+                claimed.append(replace(plan, inspection=inspection))
+            return claimed
+
+        try:
+            return with_native(
+                batch, await claim([document(plan) for plan in batch], finished_only=True)
+            )
+        except Exception:
+            if len(batch) == 1:
+                return []
+        claimed = []
+        for plan in batch:
+            try:
+                claimed.extend(
+                    with_native([plan], await claim([document(plan)], finished_only=True))
+                )
+            except Exception:
+                continue
+        return claimed
+
+    async def _settle_set_dependents(
+        self, plan: SessionClosureSetPlan, policy: SessionClosurePolicy
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Settle one claimed tree's dependent stores; its sessions' deletions, children first."""
+
+        session_id, plan_id = plan.session_id, plan.plan_id
+        await self._claim_dependent_sets(session_id, policy, plan_id)
+        for child_id in plan.descendant_ids:
+            await self._claim_dependent_sets(
+                child_id, policy, session_closure_target_plan_id(plan_id, child_id)
+            )
+        load_stage = getattr(self._session_store, "load_active_model_completion_stage", None)
+        if load_stage is not None:
+            try:
+                if await load_stage(session_id) is not None:
+                    raise ValueError("Session closure requires no active model operation.")
+            except NotImplementedError:
+                pass
+        deletions: list[tuple[str, dict[str, Any]]] = []
+        for child_id, parent_id in reversed(plan.descendants):
+            child_plan_id = session_closure_target_plan_id(plan_id, child_id)
+            for store in self._dependent_stores:
+                outcome = await store.erase_session_closure(
+                    child_id, policy=policy, plan_id=child_plan_id
+                )
+                self._validated_settlement(store, outcome)
+            deletions.append(
+                (child_id, _recursive_child_receipt(session_id, child_id, parent_id, child_plan_id))
+            )
+        records = list(plan.inspection.records)
+        for store in self._dependent_stores:
+            outcome = await store.erase_session_closure(session_id, policy=policy, plan_id=plan_id)
+            for index, existing in enumerate(records):
+                if existing.store_id == store.store_id:
+                    records[index] = self._validated_settlement(store, outcome)
+                    break
+        erased = self._erased_manifest(plan.inspection, records, policy, plan.descendants, ())
+        deletions.append(
+            (
+                session_id,
+                SessionClosureReport(
+                    session_id=session_id,
+                    plan_id=plan_id,
+                    operation=SessionClosureOperation.ERASE,
+                    complete=True,
+                    manifest=erased,
+                ).model_dump(mode="json"),
+            )
+        )
+        return deletions
+
+    async def _delete_set(
+        self,
+        ready: list[tuple[SessionClosureSetPlan, list[tuple[str, dict[str, Any]]]]],
+        *,
+        check_only: bool = False,
+    ) -> list[SessionClosureSetPlan]:
+        """Delete every settled tree in one transaction, or each alone when one is refused.
+
+        With ``check_only`` it returns the trees whose deletion guards pass.
+        """
+
+        delete = self._session_store.delete_session_closure_set
+        if not ready:
+            return []
+        try:
+            await delete([item for _plan, items in ready for item in items], check_only=check_only)
+            return [plan for plan, _items in ready]
+        except Exception:
+            if len(ready) == 1:
+                return []
+        deleted = []
+        for plan, items in ready:
+            try:
+                await delete(items, check_only=check_only)
+            except Exception:
+                continue
+            deleted.append(plan)
+        return deleted
+
     async def descendant_ids(
         self, session_id: str, *, policy: SessionClosurePolicy | None = None
     ) -> tuple[str, ...] | None:
@@ -1688,18 +2031,7 @@ class SessionClosureCoordinator:
         session = await self._session_store.load(session_id)
         if session is None:
             return inspection
-        if getattr(self._session_store, "context_view_version", None) is not None:
-            validate_context_views = getattr(
-                self._session_store, "validate_context_view_source_closure", None
-            )
-            if validate_context_views is None:
-                raise ValueError("Session store cannot prove context-view retention safety.")
-            try:
-                await validate_context_views(session_id)
-            except NotImplementedError as exc:
-                raise ValueError(
-                    "Session store cannot prove context-view retention safety."
-                ) from exc
+        await self._require_context_view_closure(session_id)
         await self._require_quiescent_session(session_id)
         await self._require_dependent_admission(session_id, policy)
         child_record = next(
@@ -1792,18 +2124,7 @@ class SessionClosureCoordinator:
                 error="The session is absent without a durable closure receipt.",
             )
         await self._require_quiescent_session(session_id)
-        if getattr(self._session_store, "context_view_version", None) is not None:
-            validate_context_views = getattr(
-                self._session_store, "validate_context_view_source_closure", None
-            )
-            if validate_context_views is None:
-                raise ValueError("Session store cannot prove context-view retention safety.")
-            try:
-                await validate_context_views(session_id)
-            except NotImplementedError as exc:
-                raise ValueError(
-                    "Session store cannot prove context-view retention safety."
-                ) from exc
+        await self._require_context_view_closure(session_id)
         await self._require_dependent_admission(session_id, policy)
         saved_progress = (
             await self._load_progress(session_id, plan_id)
@@ -1969,14 +2290,9 @@ class SessionClosureCoordinator:
                             self._validated_settlement(store, outcome)
                         await self._session_store.delete_session(
                             child_id,
-                            closure_receipt={
-                                "root_session_id": session_id,
-                                "target_session_id": child_id,
-                                "original_parent_session_id": _parent_id,
-                                "plan_id": child_plan_id,
-                                "operation": "recursive",
-                                "complete": True,
-                            },
+                            closure_receipt=_recursive_child_receipt(
+                                session_id, child_id, _parent_id, child_plan_id
+                            ),
                         )
                         completed.add(child_id)
                         progress["completed"] = sorted(completed)
@@ -2012,56 +2328,8 @@ class SessionClosureCoordinator:
                     if existing.store_id == store.store_id:
                         records[record_index] = self._validated_settlement(store, erased_record)
                         break
-            completion_metadata = dict(inspection.metadata)
-            if policy.child_policy is SessionClosureChildPolicy.RECURSIVE:
-                completion_metadata.update(
-                    descendant_session_ids=[child_id for child_id, _ in completed_descendants],
-                    descendant_dispositions=[
-                        {"session_id": child_id, "parent_session_id": parent_id}
-                        for child_id, parent_id in completed_descendants
-                    ],
-                )
-            erased = inspection.model_copy(
-                update={
-                    "operation": SessionClosureOperation.ERASE,
-                    "metadata": {
-                        **completion_metadata,
-                        "detached_edges": list(detached_edges),
-                        "descendant_dispositions": [
-                            {
-                                **item,
-                                "disposition": "retained"
-                                if policy.child_policy is SessionClosureChildPolicy.DETACH
-                                else "erased",
-                            }
-                            for item in completion_metadata.get("descendant_dispositions", [])
-                        ],
-                    },
-                    "records": tuple(
-                        record.model_copy(
-                            update={
-                                "disposition": SessionClosureDisposition.RETAINED
-                                if record.record_class == "child_sessions"
-                                and policy.child_policy is SessionClosureChildPolicy.DETACH
-                                else SessionClosureDisposition.ERASED,
-                                **(
-                                    {
-                                        "count": len(completed_descendants)
-                                        if policy.child_policy
-                                        is SessionClosureChildPolicy.RECURSIVE
-                                        else max(record.count, len(detached_edges))
-                                    }
-                                    if record.record_class == "child_sessions"
-                                    else {}
-                                ),
-                            }
-                        )
-                        if record.store_id == "session-store"
-                        or record.store_id in self._session_cascade_store_ids
-                        else record
-                        for record in records
-                    ),
-                }
+            erased = self._erased_manifest(
+                inspection, records, policy, completed_descendants, detached_edges
             )
             await self._session_store.delete_session(
                 session_id,
@@ -2337,6 +2605,137 @@ class SessionClosureCoordinator:
         export._max_bytes = policy.max_bytes
         export.to_bytes()
         return export
+
+
+@dataclass(frozen=True)
+class SessionClosureSetPlan:
+    """One finished tree a set closure erases: its root, plan and inspected descendants."""
+
+    session_id: str
+    plan_id: str
+    #: ``(child, parent)`` pairs, parents before children.
+    descendants: tuple[tuple[str, str], ...]
+    inspection: SessionClosureManifest
+
+    @property
+    def descendant_ids(self) -> tuple[str, ...]:
+        return tuple(child_id for child_id, _parent_id in self.descendants)
+
+    @property
+    def targets(self) -> tuple[str, ...]:
+        return (self.session_id, *self.descendant_ids)
+
+
+def _set_guard_items(plan: SessionClosureSetPlan) -> list[tuple[str, dict[str, Any]]]:
+    """A tree's deletions as its guards see them, before its root's report exists."""
+
+    items = [
+        (
+            child_id,
+            _recursive_child_receipt(
+                plan.session_id,
+                child_id,
+                parent_id,
+                session_closure_target_plan_id(plan.plan_id, child_id),
+            ),
+        )
+        for child_id, parent_id in reversed(plan.descendants)
+    ]
+    items.append(
+        (
+            plan.session_id,
+            {"plan_id": plan.plan_id, "operation": SessionClosureOperation.ERASE.value},
+        )
+    )
+    return items
+
+
+def _set_batches(
+    plans: tuple[SessionClosureSetPlan, ...], max_sessions: int
+) -> list[list[SessionClosureSetPlan]]:
+    batches: list[list[SessionClosureSetPlan]] = []
+    size = 0
+    for plan in plans:
+        if not batches or size + len(plan.targets) > max_sessions:
+            batches.append([])
+            size = 0
+        batches[-1].append(plan)
+        size += len(plan.targets)
+    return batches
+
+
+class _NativeDeferred(Exception):
+    """The caller reads the session store's own records later, under its claim."""
+
+
+def _native_closure_records(native: dict[str, Any]) -> list[SessionClosureRecord]:
+    """The manifest's records for the session store's own classes, from their counts."""
+
+    return [
+        SessionClosureRecord(
+            store_id="session-store",
+            record_class=name,
+            disposition=SessionClosureDisposition.OWNED_ELIGIBLE
+            if native["counts"][name]
+            else SessionClosureDisposition.ABSENT,
+            count=native["counts"][name],
+            bytes=native["record_bytes"][name],
+            capability="session.load_session_closure_records",
+        )
+        for name in SESSION_CLOSURE_NATIVE_CLASSES
+    ]
+
+
+def _require_admitted_dependent(store: Any, record: SessionClosureRecord) -> None:
+    if (
+        record.store_id != store.store_id
+        or record.erasure_blocked
+        or record.disposition
+        in {
+            SessionClosureDisposition.UNSUPPORTED,
+            SessionClosureDisposition.UNAVAILABLE,
+            SessionClosureDisposition.TRUNCATED,
+        }
+    ):
+        raise ValueError("Dependent closure admission is blocked or incomplete.")
+
+
+def _progress_document(
+    session_id: str,
+    plan_id: str,
+    policy: SessionClosurePolicy,
+    descendants: tuple[tuple[str, str], ...],
+    phase: str,
+) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "root_session_id": session_id,
+        "plan_id": plan_id,
+        "policy_digest": sha256(
+            canonical_durable_json_bytes(policy.model_dump(mode="json"), "session_closure.policy")
+        ).hexdigest(),
+        "phase": phase,
+        "max_records": policy.max_records,
+        "max_bytes": policy.max_bytes,
+        "descendants": [
+            {"session_id": child_id, "parent_session_id": parent_id}
+            for child_id, parent_id in descendants
+        ],
+        "completed": [],
+    }
+
+
+def _recursive_child_receipt(
+    root_id: str, child_id: str, parent_id: str, child_plan_id: str
+) -> dict[str, Any]:
+    return {
+        "root_session_id": root_id,
+        "target_session_id": child_id,
+        "original_parent_session_id": parent_id,
+        "plan_id": child_plan_id,
+        "operation": "recursive",
+        "complete": True,
+    }
 
 
 def session_closure_plan_id(

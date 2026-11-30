@@ -6,7 +6,15 @@ import asyncio
 import json
 import logging
 import mimetypes
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import replace
 from datetime import datetime
@@ -45,7 +53,11 @@ from cayu._application_provider_registry import ApplicationProviderRegistry
 from cayu._application_registration import _registration_site, _validate_runtime_hooks
 from cayu._application_registration_entrances import RegistrationEntrances
 from cayu._application_session_abandonment import SessionAbandonmentEntrances
-from cayu._application_session_deletion import delete_app_session, export_app_session_closure
+from cayu._application_session_deletion import (
+    delete_app_session,
+    delete_finished_app_session_set,
+    export_app_session_closure,
+)
 from cayu._application_session_forks import SessionForkEntrances
 from cayu._application_session_rollover import SessionRolloverEntrances
 from cayu._application_task_types import ApplicationTaskTypes
@@ -4734,6 +4746,16 @@ class CayuApp(
         if wake_id is not None and await self.session_store.load(session_id) is None:
             await _session_wakes._cancel_session_wake_attempts(self, wake_id)
         return report
+
+    @_tracked_entrance
+    async def _delete_finished_session_set(self, session_ids: Sequence[str]) -> tuple[str, ...]:
+        """Delete finished sessions' trees as one set; the roots it deleted.
+
+        Each root it leaves is still for ``delete_session``; see
+        ``cayu.sessions.bulk_deletion``.
+        """
+
+        return await delete_finished_app_session_set(self, session_ids)
 
     @_tracked_entrance
     async def session_descendant_ids(self, session_id: str) -> tuple[str, ...] | None:

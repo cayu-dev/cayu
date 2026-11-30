@@ -8,6 +8,11 @@ reason, or when the close is refused, it is reported and nothing below it is tou
 Then it is deleted with ``CayuApp.delete_session(..., child_policy=RECURSIVE)``, the
 dependent-first closure that takes its child sessions, events and records under its own
 bounds and checks. Every refusal is one of those checks'.
+
+Matches whose whole tree has finished by then are first deleted together, when the
+session store can: the same closure, planned and checked once per tree, claimed and
+deleted for many trees in a few statements a transaction. Whatever that set closure
+doesn't take goes through ``delete_session`` one at a time, as above.
 """
 
 from __future__ import annotations
@@ -141,6 +146,21 @@ async def delete_sessions(
                 covered.add(session.id)
                 break
             parent_id, depth = parent.parent_session_id, depth + 1
+    roots = [
+        session.id for session in sessions if session.id not in covered and session.id not in owner
+    ]
+    outcomes: dict[str, str | None] = {}
+    ready: list[str] = []
+    for root in roots:
+        is_ready, outcome = await _prepare_root(app, root, close_reason, closed_by, closed)
+        if is_ready:
+            ready.append(root)
+        else:
+            outcomes[root] = outcome
+    # The finished trees go as a set; the rest, and any the set leaves, one at a time.
+    together = set(await app._delete_finished_session_set(ready)) if ready else set()
+    for root in ready:
+        outcomes[root] = None if root in together else await _delete_root(app, root)
     gone: set[str] = set()
     for session in sessions:
         if session.id in covered:
@@ -152,7 +172,7 @@ async def delete_sessions(
             continue
         if session.id in owner:
             continue
-        refusal = await _delete_root(app, session.id, close_reason, closed_by, closed)
+        refusal = outcomes[session.id]
         if refusal is None:
             deleted.append(session.id)
             gone.add(session.id)
@@ -224,21 +244,24 @@ async def _ancestor_matches(app: CayuApp, session, query: SessionQuery) -> bool:
     return True
 
 
-async def _delete_root(
+async def _prepare_root(
     app: CayuApp,
     session_id: str,
     close_reason: str | None,
     closed_by: ResolutionActor | None,
     closed: list[str],
-) -> str | None:
-    """Close and delete one match with everything below it; the refusal, or ``None``."""
+) -> tuple[bool, str | None]:
+    """Close one match and everything below it: whether to delete it, else its outcome.
+
+    An outcome of ``None`` means it is already gone; a string is the refusal.
+    """
 
     current = await app.session_store.load(session_id)
     if current is None:
-        return None
+        return False, None
     # The recursive closure erases descendants whatever their state, so an unfinished
     # one needs the same close a matching session does. They are found as the closure
-    # finds them; when it can't, its own deletion below refuses.
+    # finds them; when it can't, its own deletion refuses.
     descendants = await app.session_descendant_ids(session_id)
     unfinished = await _unfinished(app, descendants or ())
     if close_reason is None and (current.status not in _FINISHED or unfinished):
@@ -247,17 +270,23 @@ async def _delete_root(
             if current.status not in _FINISHED
             else f"A session below it is {unfinished[0][1].value}"
         )
-        return f"{which}; give a close reason."
+        return False, f"{which}; give a close reason."
     if current.status not in _FINISHED:
         # Its close also closes its open child sessions.
         refusal = await _close(app, session_id, close_reason, closed_by, closed)
         if refusal is not None:
-            return refusal
+            return False, refusal
     # Any still open below it, deepest first.
     for descendant_id, _status in reversed(await _unfinished(app, descendants or ())):
         refusal = await _close(app, descendant_id, close_reason, closed_by, closed)
         if refusal is not None:
-            return refusal
+            return False, refusal
+    return True, None
+
+
+async def _delete_root(app: CayuApp, session_id: str) -> str | None:
+    """Delete one match with everything below it; the refusal, or ``None``."""
+
     try:
         await app.delete_session(
             session_id, finished_only=False, child_policy=SessionClosureChildPolicy.RECURSIVE

@@ -29,7 +29,9 @@ from cayu.sessions import creation_fence
 from cayu.sessions._access_rules import runtime_session_mutation, runtime_session_query
 from cayu.sessions._closure_records import (
     _check_closure_lineage_owner,
+    _closure_owners_of,
     _closure_progress_targets,
+    _disjoint_closure_targets,
     _require_releasable_closure_progress,
     _validate_closure_progress_update,
     _validate_session_closure_detach_replay,
@@ -1204,6 +1206,8 @@ class SQLiteSessionStore(
     supports_session_closure_recursive_deletion: ClassVar[bool] = True
     supports_session_closure_finished_only: ClassVar[bool] = True
     supports_session_closure_progress: ClassVar[bool] = True
+    #: ``claim_session_closure_progress_set`` and ``delete_session_closure_set``.
+    supports_session_closure_sets: ClassVar[bool] = True
     supports_storage_retention: ClassVar[bool] = True
     participant_session_binding_version: ClassVar[int | None] = 1
     recipient_continuation_selection_version: ClassVar[int | None] = 1
@@ -2594,66 +2598,104 @@ class SQLiteSessionStore(
     async def claim_session_closure_progress(
         self, progress: dict[str, Any], *, finished_only: bool = False
     ) -> None:
-        payload = json.dumps(progress, ensure_ascii=False, separators=(",", ":"))
-        progress = json.loads(payload)
-        targets = _closure_progress_targets(progress)
+        await self.claim_session_closure_progress_set((progress,), finished_only=finished_only)
+
+    async def claim_session_closure_progress_set(
+        self, progresses: Sequence[dict[str, Any]], *, finished_only: bool = False
+    ) -> dict[str, dict[str, Any]]:
+        """Claim each closure's lineage in one transaction: every claim or none.
+
+        Returns each newly claimed session's record counts and bytes, as read under the claim.
+        """
+
+        documents = [
+            json.loads(json.dumps(progress, ensure_ascii=False, separators=(",", ":")))
+            for progress in progresses
+        ]
         async with self._lock:
             try:
                 self._connection.execute("BEGIN IMMEDIATE")
-                if finished_only:
-                    root = self._load_unlocked(progress["root_session_id"])
-                    if root is None or root.status not in {
-                        SessionStatus.COMPLETED,
-                        SessionStatus.FAILED,
-                    }:
-                        raise ValueError("Only completed or failed sessions can be deleted.")
-                for owner in self._closure_lineage_owners_unlocked(targets):
-                    if (owner["root_session_id"], owner["plan_id"]) == (
-                        progress["root_session_id"],
-                        progress["plan_id"],
-                    ):
-                        _validate_closure_progress_update(owner, progress)
-                        self._connection.rollback()
-                        return
-                    _check_closure_lineage_owner(owner, targets)
-                if self._load_unlocked(progress["root_session_id"]) is None:
-                    raise ValueError("Closure root disappeared before lineage admission.")
-                for item in progress["descendants"]:
-                    child = self._load_unlocked(item["session_id"])
-                    if child is None or child.parent_session_id != item["parent_session_id"]:
-                        raise ValueError("Child lineage changed before closure admission.")
-                if progress["phase"] in {"recursive", "reject"}:
-                    expected = {
-                        (item["session_id"], item["parent_session_id"])
-                        for item in progress["descendants"]
-                    }
-                    rows = self._connection.execute(
-                        "SELECT id, parent_session_id FROM cayu_sessions "
-                        "WHERE parent_session_id IN (SELECT value FROM json_each(?)) LIMIT ?",
-                        (json.dumps(list(targets)), len(expected) + 1),
+                # The claims share no session, so one read of their owners serves each.
+                owners = self._closure_lineage_owners_unlocked(_disjoint_closure_targets(documents))
+                inventories: dict[str, dict[str, Any]] = {}
+                for progress in documents:
+                    inventories.update(
+                        self._claim_session_closure_progress_unlocked(
+                            progress, finished_only=finished_only, owners=owners
+                        )
                     )
-                    if {(row["id"], row["parent_session_id"]) for row in rows} != expected:
-                        raise ValueError("Child lineage changed before closure admission.")
-                for target_id in targets:
-                    target = self._load_unlocked(target_id)
-                    if target is None:
-                        raise ValueError("Closure target disappeared before admission.")
-                    self._require_session_erasure_quiescence_unlocked(target)
-                    self._load_session_closure_records_unlocked(
-                        self._connection,
-                        target_id,
-                        max_records=progress["max_records"],
-                        max_bytes=progress["max_bytes"],
-                    )
-                self._connection.execute(
-                    "INSERT INTO cayu_session_closure_progress "
-                    "(root_session_id, plan_id, progress_json) VALUES (?, ?, ?)",
-                    (progress["root_session_id"], progress["plan_id"], payload),
-                )
                 self._connection.commit()
+                return inventories
             except BaseException:
                 self._connection.rollback()
                 raise
+
+    def _claim_session_closure_progress_unlocked(
+        self,
+        progress: dict[str, Any],
+        *,
+        finished_only: bool,
+        owners: tuple[dict[str, Any], ...],
+    ) -> dict[str, dict[str, Any]]:
+        targets = _closure_progress_targets(progress)
+        if finished_only:
+            root = self._load_unlocked(progress["root_session_id"])
+            if root is None or root.status not in {
+                SessionStatus.COMPLETED,
+                SessionStatus.FAILED,
+            }:
+                raise ValueError("Only completed or failed sessions can be deleted.")
+        for owner in _closure_owners_of(owners, targets):
+            if (owner["root_session_id"], owner["plan_id"]) == (
+                progress["root_session_id"],
+                progress["plan_id"],
+            ):
+                _validate_closure_progress_update(owner, progress)
+                return {}
+            _check_closure_lineage_owner(owner, targets)
+        if self._load_unlocked(progress["root_session_id"]) is None:
+            raise ValueError("Closure root disappeared before lineage admission.")
+        for item in progress["descendants"]:
+            child = self._load_unlocked(item["session_id"])
+            if child is None or child.parent_session_id != item["parent_session_id"]:
+                raise ValueError("Child lineage changed before closure admission.")
+        if progress["phase"] in {"recursive", "reject"}:
+            expected = {
+                (item["session_id"], item["parent_session_id"]) for item in progress["descendants"]
+            }
+            rows = self._connection.execute(
+                "SELECT id, parent_session_id FROM cayu_sessions "
+                "WHERE parent_session_id IN (SELECT value FROM json_each(?)) LIMIT ?",
+                (json.dumps(list(targets)), len(expected) + 1),
+            )
+            if {(row["id"], row["parent_session_id"]) for row in rows} != expected:
+                raise ValueError("Child lineage changed before closure admission.")
+        inventories = {}
+        for target_id in targets:
+            target = self._load_unlocked(target_id)
+            if target is None:
+                raise ValueError("Closure target disappeared before admission.")
+            self._require_session_erasure_quiescence_unlocked(target)
+            records = self._load_session_closure_records_unlocked(
+                self._connection,
+                target_id,
+                max_records=progress["max_records"],
+                max_bytes=progress["max_bytes"],
+            )
+            inventories[target_id] = {
+                "counts": records["counts"],
+                "record_bytes": records["record_bytes"],
+            }
+        self._connection.execute(
+            "INSERT INTO cayu_session_closure_progress "
+            "(root_session_id, plan_id, progress_json) VALUES (?, ?, ?)",
+            (
+                progress["root_session_id"],
+                progress["plan_id"],
+                json.dumps(progress, ensure_ascii=False, separators=(",", ":")),
+            ),
+        )
+        return inventories
 
     async def release_session_closure_progress(self, session_id: str, plan_id: str) -> bool:
         session_id = require_clean_nonblank(session_id, "session_id")
@@ -3140,11 +3182,19 @@ class SQLiteSessionStore(
         session: Session,
         *,
         closure_receipt: dict[str, Any] | None = None,
+        owners: tuple[dict[str, Any], ...] | None = None,
     ) -> None:
-        """Check deletion guards that do not depend on remaining child edges."""
+        """Check deletion guards that do not depend on remaining child edges.
+
+        ``owners`` is a read of closure owners that covers this session, if one was made.
+        """
 
         session_id = session.id
-        for owner in self._closure_lineage_owners_unlocked((session_id,)):
+        for owner in (
+            self._closure_lineage_owners_unlocked((session_id,))
+            if owners is None
+            else _closure_owners_of(owners, (session_id,))
+        ):
             _check_closure_lineage_owner(owner, (session_id,), closure_receipt)
         if (
             self._connection.execute(
@@ -3197,51 +3247,152 @@ class SQLiteSessionStore(
             _access_bounds.require_action(session, "delete")
         if session is None:
             return False
-        self._require_session_deletion_admission_unlocked(session, closure_receipt=closure_receipt)
+        self._require_session_deletable_unlocked(
+            session,
+            closure_receipt=closure_receipt,
+            check_child_edges=closure_receipt is not None or _access_bounds is not None,
+        )
+        self._erase_sessions_unlocked(((session, closure_receipt),))
+        return True
+
+    def _require_session_deletable_unlocked(
+        self,
+        session: Session,
+        *,
+        closure_receipt: dict[str, Any] | None,
+        check_child_edges: bool,
+        deleting_json: str = "[]",
+        owners: tuple[dict[str, Any], ...] | None = None,
+    ) -> None:
+        """Every guard on deleting ``session``; children in ``deleting_json`` go with it."""
+
+        session_id = session.id
+        self._require_session_deletion_admission_unlocked(
+            session, closure_receipt=closure_receipt, owners=owners
+        )
         durable_child = self._connection.execute(
             "SELECT id FROM cayu_sessions "
             "WHERE parent_session_id = ? "
             "AND json_extract(metadata_json, '$.subagent.mode') = ? "
+            "AND id NOT IN (SELECT value FROM json_each(?)) "
             "ORDER BY id LIMIT 1",
-            (session_id, "durable"),
+            (session_id, "durable", deleting_json),
         ).fetchone()
-        if (closure_receipt is not None or _access_bounds is not None) and self._connection.execute(
-            "SELECT 1 FROM cayu_sessions WHERE parent_session_id = ? LIMIT 1",
-            (session_id,),
-        ).fetchone() is not None:
+        if (
+            check_child_edges
+            and self._connection.execute(
+                "SELECT 1 FROM cayu_sessions WHERE parent_session_id = ? "
+                "AND id NOT IN (SELECT value FROM json_each(?)) LIMIT 1",
+                (session_id, deleting_json),
+            ).fetchone()
+            is not None
+        ):
             raise ValueError("Closure deletion requires no remaining child edges.")
         if durable_child is not None:
             raise ValueError(_durable_subagent_parent_delete_block_reason(durable_child["id"]))
         self._require_session_erasure_quiescence_unlocked(session)
-        self._connection.execute(
+
+    def _erase_sessions_unlocked(
+        self, items: Sequence[tuple[Session, dict[str, Any] | None]]
+    ) -> None:
+        """Delete admitted sessions and record their closure receipts, a few statements in all."""
+
+        committed_at = datetime.now(UTC).isoformat()
+        receipts = []
+        for session, closure_receipt in items:
+            if closure_receipt is None:
+                continue
+            receipt_plan_id = closure_receipt.get("plan_id")
+            if type(receipt_plan_id) is not str:
+                raise ValueError("Session closure receipt is missing plan identity.")
+            receipts.append(
+                (
+                    session.id,
+                    receipt_plan_id,
+                    committed_at,
+                    json.dumps(closure_receipt, ensure_ascii=False, separators=(",", ":")),
+                )
+            )
+        self._connection.executemany(
             "UPDATE cayu_peer_content_receipts SET target_deleted = 1 "
             "WHERE json_extract(receipt_json, '$.status') = 'appended' "
             "AND json_extract(receipt_json, '$.target_session_id') = ? "
             "AND json_extract(receipt_json, '$.target_session_instance_id') = ?",
-            (session.id, session.instance_id),
+            [(session.id, session.instance_id) for session, _receipt in items],
         )
-        # ON DELETE CASCADE removes events/labels/checkpoint/transcript;
-        # the self-FK is ON DELETE SET NULL so children keep loading.
+        # ON DELETE CASCADE removes every native record class (events, labels,
+        # checkpoint, transcript and the rest); the self-FK is ON DELETE SET NULL
+        # so children outside the deleted set keep loading.
         self._connection.execute(
-            "DELETE FROM cayu_sessions WHERE id = ?",
-            (session_id,),
+            "DELETE FROM cayu_sessions WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps([session.id for session, _receipt in items]),),
         )
-        if closure_receipt is not None:
-            receipt_plan_id = closure_receipt.get("plan_id")
-            if type(receipt_plan_id) is not str:
-                raise ValueError("Session closure receipt is missing plan identity.")
-            self._connection.execute(
-                "INSERT INTO cayu_session_closure_receipts "
-                "(session_id, plan_id, committed_at, receipt_json) VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(session_id, plan_id) DO UPDATE SET receipt_json = excluded.receipt_json",
-                (
-                    session_id,
-                    receipt_plan_id,
-                    datetime.now(UTC).isoformat(),
-                    json.dumps(closure_receipt, ensure_ascii=False, separators=(",", ":")),
-                ),
-            )
-        return True
+        self._connection.executemany(
+            "INSERT INTO cayu_session_closure_receipts "
+            "(session_id, plan_id, committed_at, receipt_json) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(session_id, plan_id) DO UPDATE SET receipt_json = excluded.receipt_json",
+            receipts,
+        )
+
+    @runtime_session_mutation
+    async def delete_session_closure_set(
+        self,
+        items: Sequence[tuple[str, dict[str, Any]]],
+        *,
+        check_only: bool = False,
+        _access_bounds: _SessionAccessBounds | None = None,
+    ) -> None:
+        """Delete each ``(session_id, closure_receipt)`` in one transaction, all or none.
+
+        Each session passes the guards ``delete_session`` applies, except that its
+        children in the set don't count as remaining edges. The transaction commits
+        only when no native closure record of the set remains. With ``check_only``
+        the guards run and nothing changes.
+        """
+
+        from cayu.storage._session_closure_sql import closure_size_statement
+
+        if _access_bounds is not None:
+            raise ValueError("Set deletion is for the trusted operator interface.")
+        session_ids = [require_clean_nonblank(session_id, "session_id") for session_id, _ in items]
+        if len(set(session_ids)) != len(session_ids):
+            raise ValueError("Set deletion session IDs must be unique.")
+        deleting_json = json.dumps(session_ids)
+        await self._participant_creation_lock.acquire()
+        try:
+            async with self._lock:
+                try:
+                    self._connection.execute("BEGIN IMMEDIATE")
+                    owners = self._closure_lineage_owners_unlocked(session_ids)
+                    admitted = []
+                    for session_id, closure_receipt in items:
+                        session = self._load_unlocked(session_id)
+                        if session is None:
+                            raise ValueError("Closure target disappeared before deletion.")
+                        self._require_session_deletable_unlocked(
+                            session,
+                            closure_receipt=closure_receipt,
+                            check_child_edges=True,
+                            deleting_json=deleting_json,
+                            owners=owners,
+                        )
+                        admitted.append((session, closure_receipt))
+                    if check_only:
+                        self._connection.rollback()
+                        return
+                    self._erase_sessions_unlocked(admitted)
+                    statement, sources = closure_size_statement(postgres=False, many=True)
+                    remaining, _size = self._connection.execute(
+                        statement, (json.dumps(session_ids), 1) * sources
+                    ).fetchone()
+                    if remaining:
+                        raise ValueError("Set deletion left native closure records behind.")
+                    self._connection.commit()
+                except Exception:
+                    self._connection.rollback()
+                    raise
+        finally:
+            self._participant_creation_lock.release()
 
     @runtime_session_mutation
     async def update_labels(
