@@ -1,5 +1,259 @@
 # Release notes
 
+## v0.24.0
+
+Upgrade: Run `cayu storage migrate` before using a notice store; v0.23.x
+processes can keep sharing a migrated store. Check the breaking changes before
+upgrading: execution-profile fingerprints change once, so sessions paused under
+v0.23.x need an execution-profile adoption or a new session; Claude providers
+send larger output caps; provider calls wait longer by default; a run that
+stops at its output token limit now fails; and the Gateway model policy reader
+is removed. Storage advances from revision 162 to 163 (additive); the
+compatibility floor stays 161, server contract stays 94 and app manifest
+schema stays 19. No CLI JSON `schema_version` changed.
+
+### Breaking changes
+
+- Execution profiles no longer hash settings that only decide how long or how
+  often something runs: provider timeouts and stream deadlines, credential
+  sources, the Gateway's URL, compactor retry policies, environment lifecycle
+  deadlines, checkpoint caps and runner host paths. Tool timeouts count only
+  when they differ from the default. The `provider_adapter`,
+  `context_compaction`, `execution_environment` and `tool_implementations`
+  fingerprints change once, with no adoption shim. The execution environment
+  also pins a `LocalArtifactStore`'s declared `store_id` instead of its path
+  and inode, so processes and deploys that keep the store in different
+  directories agree. Sessions and pending approvals paused under v0.23.x,
+  including those with automatic recall or a `LocalArtifactStore`, need an
+  execution-profile adoption or a new session. A context view with retained
+  resources from a turn completed before the upgrade can't be published
+  again; start a new turn. After that, changing those settings no longer
+  blocks a resume.
+- `ModelPolicyController`, `CayuApp(model_policy=...)`,
+  `CAYU_MODEL_POLICY_CONFIG`, `cayu.model_policy`,
+  `open_application_stores(model_policy=...)` and the
+  `CayuApp.start_model_policy`, `stop_model_policy` and `model_policy_lifespan`
+  methods are removed; model slots bound in Cayu Cloud choose an agent's
+  model. Generated projects no longer wire the policy reader. The shutdown
+  step that stops Cayu Cloud pollers is now `cloud_workers`, so
+  `app.shutdown_outcome.step("model_policy")` becomes
+  `step("cloud_workers")`. Sessions that recorded a policy selection still
+  read and replay.
+- Provider HTTP calls default to a 600-second timeout (was 60) with a
+  5-second connect timeout, following the official Anthropic and OpenAI SDKs,
+  and a silent stream socket ends after 600 seconds (was 300). The protocol
+  idle, semantic progress and absolute stream clocks and
+  `max_concurrent_streams` are unset by default (were 300, 300 and 600
+  seconds and 1,000 streams), so a slow call waits longer instead of failing.
+  `DEFAULT_MAX_CONCURRENT_PROVIDER_STREAMS`,
+  `DEFAULT_PROTOCOL_IDLE_TIMEOUT_SECONDS`,
+  `DEFAULT_SEMANTIC_PROGRESS_TIMEOUT_SECONDS` and
+  `DEFAULT_ABSOLUTE_STREAM_TIMEOUT_SECONDS` are removed. To keep a bound, set
+  `timeout_s` or `ProviderStreamDeadlines(...)` on the provider, or an
+  `execution_deadline` on the run.
+- `AnthropicProvider`, `VertexProvider` and `BedrockProvider` built without
+  `max_tokens` now send the model's catalogued output ceiling (32,000 for a
+  Claude model the catalog doesn't know) instead of 4,096 tokens, so long
+  answers are no longer cut off and can cost more. Pass `max_tokens=4096` to
+  keep the old cap.
+- A model step that stops at its output token limit without tool calls now
+  fails the run with failure code `model_output_limit` instead of completing
+  with the cut-off text. A before-stop policy can return
+  `BeforeStopDecision.accept_truncated(...)` to keep the old result, or
+  `continue_with(...)` to continue the turn. Structured output cut off at the
+  limit fails at once instead of being repaired under the same limit.
+- Each model step's request is held to the output tokens its budget
+  reservations fund: a larger or missing cap is lowered, and a request that
+  can't be held, such as an Anthropic thinking budget at or above that figure,
+  fails before anything is reserved.
+- Automatic recall has no deadlines by default: `source_timeout_seconds`,
+  `overall_timeout_seconds` and every `semantic_timeout_seconds` default to
+  `None`, so recall is bounded only by the run's `execution_deadline` unless a
+  value is set. A set overall timeout keeps the sources that finished. Recall's
+  execution-profile identity no longer covers its timeouts or
+  `max_parallel_sources`, so a session paused under v0.23.x with automatic
+  recall needs an execution-profile adoption to resume, or a new session.
+- Approving a paused tool call no longer refuses when only settings the call
+  never reads changed (context selection, recall, compaction, the system
+  projection, and the provider unless the tool uses auxiliary inference). The
+  call runs under its recorded profile, then the whole profile is compared
+  before the model continues, and a change there fails the session instead of
+  leaving the approval pending.
+- `CheckpointCompactionContextPolicy(enforce_recent_context_target=False)` now
+  keeps compacting toward its target within `max_compaction_passes`. Its
+  identity changes, so sessions started under it need an adoption to resume.
+- A task series row written by this release (with a retry policy or a
+  missed-occurrence count) is refused by v0.23.x workers, so rolling back
+  workers that share a task store needs care.
+- `cayu cloud connections add`, `check`, `rotate` and sign-ins exit 2 when
+  Cayu Cloud leaves the connection in error (they exited 0), and
+  `cayu cloud compass pass --wait` and `verify --wait` exit 2 with
+  `compass_job_failed` when a job failed.
+- `cayu cloud gateway models show --json` now gives in `allowed_models` only
+  the models the policies list, which is empty for an Organization that
+  follows the install's catalog. Scripts that read what a scope may use should
+  read the new `admitted_models`.
+- `cayu cloud deploy` never uploads `.cayu/`, and outside a Git repository it
+  now honours `.gitignore` files when Git is installed. A nested Git
+  repository is left out there too.
+
+### Changes
+
+Runs and providers:
+
+- `RunOutcome.failure` carries a failed run's error type, failure
+  classification and the provider's name, status code, error code and retry
+  facts; `RunOutcome.finish_reason` gives the last step's finish reason.
+- Run ceilings cap every run's steps and limits, explicit values included:
+  `RunDefaults.ceiling` and the managed settings `config.run.ceiling.*`.
+  `budget.ceiling.app-day` and `budget.ceiling.app-month` add application USD
+  limits whether or not the code declares a budget.
+- `GatewayProvider` has a portable execution-profile identity, so its sessions
+  resume after a worker restart. Sessions saved with the old process-local
+  identity are adopted once on upgrade when nothing else changed and no
+  `ExecutionProfilePolicy` is configured.
+- `GatewayProvider` sends an `Idempotency-Key` derived from the model step and
+  request body, and retries rate limits, Gateway unavailability, upstream
+  overload and keyed requests that got no answer, never after content started.
+  A step resumed after a crash whose request already ran fails with
+  `response_unavailable` instead of being charged twice.
+- `ChatCompletionsProvider` sends the cache affinity key as `prompt_cache_key`
+  to OpenAI's API by default; `prompt_cache_key=True` turns it on for other
+  endpoints and for `GatewayProvider`.
+- Chat Completions keeps the complete tool calls of a step cut off at the
+  output limit and drops only the cut one.
+- Slow stores no longer fail sessions: a tool result's artifact write,
+  compaction's event-store writes and dispatch's wait for a runner renewal
+  have no deadline of their own until the run is cancelled, and explicit
+  compaction waits at most its claim lease.
+- Model provider HTTP clients no longer cap connections below stream
+  admission, and a pool timeout says the request was never sent. Each Bedrock
+  stream reads on its own thread, so concurrent streams no longer wait on the
+  default executor.
+
+Context and knowledge:
+
+- `AdaptiveCompactionContextPolicy` decides when to compact from the active
+  model's context window and output limit in the model catalog.
+- `PlanTool` (`update_plan`), `PlanContextPolicy` and `RequirePlanDone` let an
+  agent keep a plan, see its open steps on every request and not finish while
+  steps are open.
+- `CayuApp.roll_over_session` and `cayu session rollover` start a fresh
+  successor from a completed session's compaction summary. When the summary
+  would not fit the successor's model, the source is compacted first, and
+  the rollover is refused, naming the bound, when even that can't make it fit.
+- `register_agent(knowledge_scope=AgentKnowledgeScope(...))` narrows what an
+  agent's knowledge tools and recall read and write; child sessions and forks
+  keep their coordinator's scope.
+- `cayu knowledge prune` and `StorageRetentionPolicy.knowledge` remove expired
+  knowledge entries.
+- `cayu.knowledge.flags` records that a knowledge revision may be out of date,
+  as an inbox notice.
+- A tool result projection policy can decline a call (`applies_to`), and
+  `ArtifactExternalizingToolResultPolicy(keep_inline_without_artifact_store=True)`
+  leaves results inline where there is no artifact store.
+
+Sessions, tasks and inbox:
+
+- Inbox notices: `CayuApp(notice_store=...)` with `raise_notice`,
+  `resolve_notice` and `acknowledge_notice`, SQLite and PostgreSQL notice
+  stores, the inbox kind `notice`, `cayu inbox acknowledge` and dashboard
+  notice cards. The attention handoff sends open notices to receivers that ask
+  for them.
+- `compare_session_forks`, `cayu session forks` and
+  `POST /api/sessions/{session_id}/forks` compare a session's forks: status,
+  usage, cost, workspace changes and verifier decisions.
+- A fork can run on an isolated workspace branch
+  (`ForkSessionRequest.workspace`), and `cayu session workspace list`,
+  `changes`, `publish` and `discard` manage fork branches.
+- Task series take a `retry_policy` their occurrences copy and record the
+  occurrences skipped after an outage (`missed_occurrences`,
+  `last_missed_at`).
+- A tool can carry its own effect reconciler (`Tool.tool_effect_reconciler`).
+  The Slack post tool ships one that finds a post whose outcome a restart left
+  unknown.
+- `cayu check` warns about asyncio timeouts around runs, `allow_unpriced=True`
+  and approvals a worker resolves itself, and `cayu guide authoring` lists the
+  part to use for each kind of durable work.
+
+Sandboxes and egress:
+
+- Lambda MicroVM and Kubernetes sandboxes end a command that would exhaust
+  memory or processes and keep the sandbox running. `ExecResult.ended_by` says
+  why, for Cayu Cloud's brokered sandboxes too.
+- Sidecar runners keep the end of a long command's output with
+  `exec(output_tail=True)`.
+- `CloudAgentBrokerEgressAdapter` runs the egress broker behind Cayu Cloud's
+  sandbox proxy for `network_access="brokered_egress"`. Its listener serves up
+  to the tunnel limit Cayu Cloud publishes for a ready sandbox (above the
+  default of 64, up to 512), and `AgentBrokerEntryRefusedError.code` carries
+  Cloud's refusal reason.
+
+Generated projects:
+
+- New projects' agents use `AdaptiveCompactionContextPolicy` for models the
+  catalog lists (and warn and keep whole history for others), keep large tool
+  results as artifacts the model reads with `read_file`, register a
+  context-overflow policy with checkpoint compaction,
+  give service operations an hour, run four timers at once, read CI runners
+  from a `CI_RUNNER` variable and install uv 0.13.10 in CI (older uv bundles a
+  compromised certificate authority).
+- The organizations app's conversation page no longer shows a streamed reply
+  twice.
+
+Cayu Cloud:
+
+- `cayu cloud agent call` calls an Agent's own routes as the signed-in person.
+- `cayu cloud admin gateway usage` reports a month's Gateway usage for the
+  whole install, and `cayu cloud admin gateway policy` manages an
+  Organization's Gateway model policy.
+- `cayu cloud gateway models set --follow-catalog` lets an Organization's
+  Gateway models follow the install's catalog.
+- `cayu cloud features list`, `show`, `enable` and `disable` read and switch
+  an Organization's built-in features.
+- `cayu cloud models list` shows each model's token bounds and marks Agents on
+  their own provider as not gated.
+- `cayu cloud eval runs show` explains incomplete cases, the failed provider
+  call and spend. Eval trials record identifiers of a provider failure; its
+  message is published only when the evidence policy sets
+  `include_provider_error_text`.
+- `cayu cloud compass` and `compound` commands wait and resend reads and keyed
+  writes while Compass or Compound starts.
+- Device-code sign-ins print their code, and `cayu cloud deploy` prints the
+  compressed upload size.
+- When a person's proxy sign-in lapses, the server answers with its own
+  sign-in challenge instead of the operator login's Basic prompt. The
+  generated web app, the Developer dashboard and `client.js` reload the page
+  once on a 401 marked `X-Cayu-Sign-In: required`; `connect({ renewSignIn:
+  false })` turns that off.
+- The bundled model catalog and price book refresh their provenance, add
+  Google's `gemini-4-neon` and Gemini 4 Argon's prices from December 1, 2026,
+  lower Gemini 3.5 Flash-Lite's batch cache-read price to $0.015 per million
+  tokens, and drop the deprecated `anthropic/claude-fable-5`; a budget that
+  prices it needs its own price. The catalog check accepts Google's Gemini
+  docs on aistudio.google.com.
+
+### Fixes
+
+- The lockfile moves wcmatch to 11.2 and bracex to 3.2.4 for
+  GHSA-53pm-wgxf-c6qf, a regular-expression denial of service reachable only
+  through the E2B extra.
+- Recovered task continuations count in active-handler metrics.
+- Receipt reconciliation keeps a Gateway call's model-facing attribution, so
+  reconciled calls continue.
+- An approval retried after an upgrade is refused while its round holds an
+  unresolved external effect, so the version that prepared the effect can
+  still reconcile it.
+- The Docker egress fence reads process names with spaces or parentheses and
+  no longer skips a zombie leader whose threads still run.
+- A limit that closes an approval round releases its publication capacity.
+- A parallel tool cancelled on its own, while its siblings succeed, keeps its
+  runner cleanup receipts in its result, and after-tool hooks see the failures
+  synthesized for abnormal ends in parallel rounds.
+- Recovery settles a session left running after an approved call's round
+  closed when the new build's profile refuses the model step: it fails the
+  task and session once instead of leaving it running.
+
 ## v0.23.0
 
 Upgrade: Run `cayu storage migrate` before starting this release's workers or
