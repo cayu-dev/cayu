@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from cayu._resource_access_binding import ResourceExecutionBinding
 from cayu._resource_access_errors import ResourceAccessDenied
+from cayu._task_wait import ConsumedCancellationScope
 
 if TYPE_CHECKING:
     from cayu.sessions._access_rules import SessionAccessScope, _SessionAccessBounds
@@ -745,13 +746,17 @@ def runtime_stream_entrance(operation):
             # The owning entrance sanitizes rejected inputs. Do not retain a
             # second raw copy in this wrapper's propagated traceback.
             del args, kwargs
+        # A cancellation this stream consumes and handles stays with it: the
+        # caller's next stream in the same task starts without one.
+        cancellation_scope = ConsumedCancellationScope()
         try:
             advance = anext(iterator)
             while True:
                 token = _model_data_access.set(False)
                 try:
                     try:
-                        event = await advance
+                        with cancellation_scope.step():
+                            event = await advance
                     except StopAsyncIteration:
                         return
                 finally:
@@ -769,7 +774,8 @@ def runtime_stream_entrance(operation):
         finally:
             token = _model_data_access.set(False)
             try:
-                await iterator.aclose()
+                with cancellation_scope.step():
+                    await iterator.aclose()
             finally:
                 _model_data_access.reset(token)
 

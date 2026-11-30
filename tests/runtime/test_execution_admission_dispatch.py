@@ -3456,7 +3456,7 @@ def test_environment_admission_renewal_preserves_real_task_cancellation(
     assert runner.refresh_calls == 1
 
 
-@pytest.mark.parametrize("failure", ["cancel", "timeout", "cancel_settlement", "cancel_lock"])
+@pytest.mark.parametrize("failure", ["cancel", "slow", "cancel_settlement", "cancel_lock"])
 def test_cancelled_environment_admission_renewal_fences_binding_cleanup(
     evidence_clock: type[_EvidenceClock],
     monkeypatch: pytest.MonkeyPatch,
@@ -3581,22 +3581,22 @@ def test_cancelled_environment_admission_renewal_fences_binding_cleanup(
         task = asyncio.create_task(_run(app, "sess_cancelled_renewal_settlement"))
         await asyncio.wait_for(renewal_runner.refresh_started.wait(), timeout=10)
         try:
-            if failure == "cancel_settlement":
+            if failure in ("cancel_settlement", "slow"):
                 await asyncio.wait_for(settlement_started.wait(), timeout=5)
-            if failure != "timeout":
-                task.cancel("cancel renewal with transferred owner")
-                assert task.cancelling() == 1
+            if failure == "slow":
+                # Dispatch waits for the owner to settle, however slowly,
+                # instead of failing the session at a fixed bound.
+                done, _ = await asyncio.wait((task,), timeout=0.3)
+                assert not done, "A slow settlement must not fail the session"
+            task.cancel("cancel renewal with transferred owner")
+            assert task.cancelling() == 1
             done, _ = await asyncio.wait((task,), timeout=2)
             assert task in done, "Caller must exit while settlement is still blocked"
-            if failure != "timeout":
-                with pytest.raises(asyncio.CancelledError) as raised:
-                    await task
-                assert raised.value.args == ("cancel renewal with transferred owner",)
-                assert task.cancelled() is True
-                assert task.cancelling() == 1
-            else:
-                events = await task
-                assert any(event.type is EventType.SESSION_FAILED for event in events)
+            with pytest.raises(asyncio.CancelledError) as raised:
+                await task
+            assert raised.value.args == ("cancel renewal with transferred owner",)
+            assert task.cancelled() is True
+            assert task.cancelling() == 1
             assert binding.finalize_calls == 0
             assert not renewal_runner.settled
             assert factory.release_actions == []
@@ -3630,7 +3630,7 @@ def test_cancelled_environment_admission_renewal_fences_binding_cleanup(
 
     task, provider, runner, binding = asyncio.run(run())
 
-    assert task.cancelled() is (failure != "timeout")
+    assert task.cancelled() is True
     assert provider.requests == []
     assert runner.refresh_calls == 1
     assert runner.settled is True

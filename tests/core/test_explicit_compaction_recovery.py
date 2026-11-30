@@ -18,6 +18,7 @@ from tests.core._explicit_compaction_fixtures import (
     _create_profiled_session,
     _public_ids_for_private_event_ids,
 )
+from tests.core.test_tool_effect_verification import _ManualClockLoop
 
 from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
@@ -284,7 +285,7 @@ def test_compact_session_cancellation_does_not_wait_forever_for_stalled_publicat
     async def run() -> None:
         monkeypatch.setattr(
             _session_compaction,
-            "_SESSION_OPERATION_STORE_WAIT_TIMEOUT_SECONDS",
+            "_SESSION_OPERATION_STORE_WAIT_AFTER_CANCELLATION_SECONDS",
             0.01,
         )
         store = StalledPublicationStore()
@@ -457,7 +458,7 @@ def test_compact_session_cancellation_does_not_wait_for_stalled_completion_sink(
     async def run() -> None:
         monkeypatch.setattr(
             _session_compaction,
-            "_SESSION_OPERATION_STORE_WAIT_TIMEOUT_SECONDS",
+            "_SESSION_OPERATION_STORE_WAIT_AFTER_CANCELLATION_SECONDS",
             0.01,
         )
         store = InMemorySessionStore()
@@ -550,6 +551,74 @@ def test_compact_session_cancellation_does_not_wait_for_stalled_completion_sink(
         assert operation["status"] == "failed"
 
     asyncio.run(run())
+
+
+def test_compact_session_waits_for_a_slow_completion_publication() -> None:
+    class SlowCompletionStore(InMemorySessionStore):
+        invocation_lifecycle_command_version = 1
+
+        async def publish_session_operation_guarded_with_store_time(
+            self, session_id: str, **kwargs
+        ):
+            if any(event.type == EventType.MODEL_COMPLETED for event in kwargs.get("events", [])):
+                # A minute of loop time: slow, but well within the claim lease.
+                loop = asyncio.get_running_loop()
+                assert isinstance(loop, _ManualClockLoop)
+                loop.offset_s += 60
+                await asyncio.sleep(0.05)
+            return await super().publish_session_operation_guarded_with_store_time(
+                session_id, **kwargs
+            )
+
+    class CompletionProvider(ModelProvider):
+        name = "slow-completion-provider"
+
+        async def stream(self, request: ModelRequest):
+            yield ModelStreamEvent.text_delta("summary")
+            yield ModelStreamEvent.completed(
+                {"model": request.model, "usage": {"input_tokens": 1, "output_tokens": 1}}
+            )
+
+    async def run() -> tuple[list[Event], dict | None]:
+        store = SlowCompletionStore()
+        app = CayuApp(session_store=store, enable_logging=False)
+        app.register_agent(
+            AgentSpec(name="assistant", model="fake-model"),
+            context_policy=CheckpointCompactionContextPolicy(
+                compactor=ModelCompactor(provider=CompletionProvider(), model="summary-model"),
+                max_user_turns=1,
+            ),
+        )
+        created = await _create_profiled_session(
+            app,
+            store,
+            RunRequest(agent_name="assistant", session_id="sess_slow_completion", messages=[]),
+            identity=SessionIdentity(provider_name="fake", model="fake-model"),
+        )
+        transcript = [
+            Message.text("user", "old"),
+            Message.text("assistant", "old answer"),
+            Message.text("user", "current"),
+        ]
+        await store.append_transcript_messages(created.id, transcript)
+        completed = await store.update_status(created.id, SessionStatus.COMPLETED)
+        request = CompactSessionRequest(
+            session_id=created.id,
+            idempotency_key="slow-completion",
+            expected_run_epoch=completed.run_epoch,
+            expected_transcript_cursor=len(transcript),
+        )
+        events = [event async for event in app.compact_session(request)]
+        operation = await store.load_session_operation(created.id, request.idempotency_key)
+        return events, operation
+
+    with asyncio.Runner(loop_factory=_ManualClockLoop) as runner:
+        events, operation = runner.run(run())
+
+    types = [event.type for event in events]
+    assert EventType.CONTEXT_COMPACTION_FAILED not in types
+    assert types.count(EventType.MODEL_COMPLETED) == 1
+    assert operation is not None and operation["status"] == "completed"
 
 
 def test_compact_session_late_completion_commit_is_not_republished(

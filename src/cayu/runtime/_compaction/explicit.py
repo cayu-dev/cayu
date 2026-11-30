@@ -20,6 +20,7 @@ from cayu._task_wait import (
     LateFailures,
     ShieldedTaskOutcome,
     await_shielded_task_outcome,
+    cancellation_in_progress,
     retained_task_failure,
     unexpected_child_cancellation_error,
     wait_until_idle,
@@ -121,6 +122,9 @@ from cayu.runtime import (
 )
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _session_request_boundary as session_request_boundary
+from cayu.runtime._compaction.automatic import (
+    _CONTEXT_EVENT_STORE_WAIT_AFTER_CANCELLATION_TIMEOUT_S,
+)
 from cayu.runtime._compaction.identity import _CompactionExecutionIdentityLedger
 from cayu.runtime._context_request import agent_request_options, runtime_context_request
 from cayu.runtime._durable_tool_round import _environment_name
@@ -197,7 +201,18 @@ _SESSION_OPERATION_CLAIM_HEARTBEAT_RETRY_SECONDS = 5.0
 
 _SESSION_OPERATION_CLAIM_HEARTBEAT_STOP_TIMEOUT_SECONDS = 0.1
 
-_SESSION_OPERATION_STORE_WAIT_TIMEOUT_SECONDS = 5.0
+# A store wait in an explicit compaction is bounded by the operation's claim:
+# past one lease the attempt no longer owns the operation (a guarded commit
+# checks the claim's expiry, and recovery may take the operation over), so
+# waiting longer cannot help it. A shorter, fixed wait would only fail the
+# compaction while the store is slow.
+_SESSION_OPERATION_STORE_WAIT_TIMEOUT_SECONDS = _SESSION_OPERATION_CLAIM_LEASE.total_seconds()
+
+# Once the caller is cancelled, or this task already consumed a cancellation,
+# the same bound automatic compaction gives its store waits after cancellation.
+_SESSION_OPERATION_STORE_WAIT_AFTER_CANCELLATION_SECONDS = (
+    _CONTEXT_EVENT_STORE_WAIT_AFTER_CANCELLATION_TIMEOUT_S
+)
 
 
 def _session_operation_heartbeat_failure(task: asyncio.Task[None]) -> BaseException:
@@ -974,7 +989,12 @@ class SessionCompaction:
         outcome = await await_shielded_task_outcome(
             task,
             cancellation=cancellation,
-            timeout_s=_SESSION_OPERATION_STORE_WAIT_TIMEOUT_SECONDS,
+            timeout_s=(
+                _SESSION_OPERATION_STORE_WAIT_AFTER_CANCELLATION_SECONDS
+                if cancellation_in_progress()
+                else _SESSION_OPERATION_STORE_WAIT_TIMEOUT_SECONDS
+            ),
+            timeout_after_cancellation_s=_SESSION_OPERATION_STORE_WAIT_AFTER_CANCELLATION_SECONDS,
         )
         if outcome.timed_out:
             task.cancel()
@@ -1005,8 +1025,7 @@ class SessionCompaction:
         if outcome.timed_out:
             return (
                 TimeoutError(
-                    "Session operation event side-effect delivery exceeded "
-                    f"{_SESSION_OPERATION_STORE_WAIT_TIMEOUT_SECONDS:g} seconds."
+                    "Session operation event side-effect delivery exceeded its bounded store wait."
                 ),
                 outcome.cancellation,
             )

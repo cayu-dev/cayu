@@ -12,6 +12,7 @@ from typing import Any, cast
 
 from cayu._task_wait import (
     await_shielded_task_outcome,
+    bound_once_cancelled,
     unexpected_child_cancellation_error,
 )
 from cayu._validation import (
@@ -19,6 +20,7 @@ from cayu._validation import (
     canonical_durable_json_bytes,
     extract_durable_value_error,
 )
+from cayu.artifacts._settlement import _DEFAULT_SETTLEMENT_TIMEOUT_SECONDS
 from cayu.artifacts.settlement import ArtifactWriteSettlementObserver
 from cayu.events import (
     Event,
@@ -95,7 +97,16 @@ from .context import (
 )
 from .hooks import ToolInvocationHooks, _project_tool_call_for_hook
 
-_TOOL_RESULT_PROJECTION_TIMEOUT_SECONDS = 30.0
+# Projection has no deadline of its own: the tool already ran, so a slow
+# artifact write must not replace its result with a failure. The write is
+# bounded by the store (an S3 client's own timeouts, say) and by whatever bounds
+# the run (its execution deadline, an interruption, shutdown), all of which
+# reach this wait as cancellation. After cancellation (including one this task
+# consumed before projection began) the projection gets the window a built-in
+# artifact store gives an in-flight write once cancelled; past it the store
+# keeps owning the write and reports it reconciliation-required, so waiting
+# longer only delays the interruption.
+_TOOL_RESULT_PROJECTION_AFTER_CANCELLATION_SECONDS = _DEFAULT_SETTLEMENT_TIMEOUT_SECONDS
 
 
 def _approved_with_changes(event: Event) -> bool:
@@ -1149,7 +1160,9 @@ class ToolTerminalPublisher:
             policy_task = asyncio.create_task(policy.project(request))
         outcome = await await_shielded_task_outcome(
             policy_task,
-            timeout_s=_TOOL_RESULT_PROJECTION_TIMEOUT_SECONDS,
+            # A caller that already consumed a cancellation gets only the window.
+            timeout_s=bound_once_cancelled(_TOOL_RESULT_PROJECTION_AFTER_CANCELLATION_SECONDS),
+            timeout_after_cancellation_s=_TOOL_RESULT_PROJECTION_AFTER_CANCELLATION_SECONDS,
         )
         error = outcome.error
         if outcome.timed_out:

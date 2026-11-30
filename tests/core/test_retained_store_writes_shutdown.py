@@ -279,10 +279,12 @@ def test_shutdown_waits_for_a_timed_out_tool_result_projection(
     from cayu.tools.base import ToolResult
     from cayu.tools.result_projection import ArtifactExternalizingToolResultPolicy
 
-    monkeypatch.setattr(invocation_terminal, "_TOOL_RESULT_PROJECTION_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(
+        invocation_terminal, "_TOOL_RESULT_PROJECTION_AFTER_CANCELLATION_SECONDS", 0.05
+    )
 
     class OwnedSlowArtifactStore(LocalArtifactStore):
-        """Its write ignores cancellation, outliving the projection timeout."""
+        """Its write ignores cancellation, outliving the projection's wait."""
 
         def __init__(self, root, *, store_id) -> None:
             super().__init__(root, store_id=store_id)
@@ -333,7 +335,7 @@ def test_shutdown_waits_for_a_timed_out_tool_result_projection(
             AgentSpec(name="assistant", model="fake-model"),
             tools=[_ResultTool(ToolResult(content="x" * 10_000))],
         )
-        await asyncio.wait_for(
+        run = asyncio.create_task(
             _collect(
                 app.run(
                     RunRequest(
@@ -342,10 +344,14 @@ def test_shutdown_waits_for_a_timed_out_tool_result_projection(
                         messages=[Message.text("user", "run")],
                     )
                 )
-            ),
-            30,
+            )
         )
-        assert store.started.is_set()
+        await asyncio.wait_for(store.started.wait(), 30)
+        # Projection has no deadline of its own; cancelling the run ends its
+        # wait and leaves the write to the app's shutdown.
+        run.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(run, 30)
         try:
             outcome = await app.aclose(timeout_s=1)
             step = outcome.step("environment_cleanups")

@@ -8,7 +8,11 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, SupportsIndex
 
-from cayu._task_wait import await_shielded_task_outcome, restore_task_cancellation_requests
+from cayu._task_wait import (
+    await_shielded_task_outcome,
+    bound_once_cancelled,
+    restore_task_cancellation_requests,
+)
 from cayu.environments.admission import (
     _CAPABILITY_IDENTITY_ADAPTER,
     ExecutionAdmissionCandidate,
@@ -41,6 +45,8 @@ if TYPE_CHECKING:
 
 
 _ENVIRONMENT_EXPOSURE_AUTHORITY_TOKEN = object()
+# Bounds only terminal cleanup's foreground wait, which leaves an unsettled
+# owner retained for a later cleanup pass instead of failing anything.
 _EXPOSURE_ADMISSION_SETTLEMENT_TIMEOUT_SECONDS = 1.0
 
 
@@ -615,9 +621,12 @@ def _refusals_allow_renewal(decision: ExecutionAdmissionDecision) -> bool:
     return all(clauses.values())
 
 
-async def _await_exposure_admission_settlement(
-    exposure: _EnvironmentExposure, *, background: bool = False
-) -> None:
+async def _await_exposure_admission_settlement(exposure: _EnvironmentExposure) -> None:
+    # No deadline of its own: dispatch cannot proceed until this exact owner
+    # settles, so a fixed wait would only fail the session while the runner is
+    # slow. The caller's cancellation (interruption, the run's execution
+    # deadline, shutdown) ends the wait at once and retains the owner, also when
+    # the task consumed that cancellation before this wait began.
     task = exposure.admission.settlement_task
     if task is None:
         return
@@ -636,9 +645,7 @@ async def _await_exposure_admission_settlement(
             exposure.admission.settlement_task = None
             return
     outcome = await await_shielded_task_outcome(
-        task,
-        timeout_s=None if background else _EXPOSURE_ADMISSION_SETTLEMENT_TIMEOUT_SECONDS,
-        timeout_after_cancellation_s=0,
+        task, timeout_s=bound_once_cancelled(0.0), timeout_after_cancellation_s=0
     )
     cancellation = outcome.cancellation or outcome.subsequent_cancellation
     if not outcome.timed_out and outcome.error is None:
@@ -689,7 +696,7 @@ async def await_environment_exposure_settlement(
 
     async def settle() -> None:
         async with exposure.admission.renewal_lock:
-            await _await_exposure_admission_settlement(exposure, background=True)
+            await _await_exposure_admission_settlement(exposure)
 
     def start() -> asyncio.Task[None]:
         task = asyncio.create_task(settle(), name="cayu-exposure-terminal-settlement")

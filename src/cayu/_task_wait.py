@@ -2,11 +2,76 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar, cast
 
 _ResultT = TypeVar("_ResultT")
+
+# The task that consumed its own cancellation to finish cleanup and has not
+# redelivered it yet. Compared by identity, so a task created from this context
+# does not inherit the state.
+_CONSUMED_CANCELLATION_OWNER: ContextVar[asyncio.Task[Any] | None] = ContextVar(
+    "cayu_consumed_cancellation_owner", default=None
+)
+
+
+class ConsumedCancellationScope:
+    """Keep consumed-cancellation state inside one unit of work, such as a run.
+
+    A run that handles its interruption consumes the cancellation and then
+    returns normally, without redelivering it. Entering ``step()`` around each
+    advance of that run gives the run its own state, starting from none, and
+    restores the caller's state afterwards, so a later run in the same task
+    does not inherit the finished interruption.
+    """
+
+    def __init__(self) -> None:
+        self._owner: asyncio.Task[Any] | None = None
+
+    @contextlib.contextmanager
+    def step(self) -> Iterator[None]:
+        token = _CONSUMED_CANCELLATION_OWNER.set(self._owner)
+        try:
+            yield
+        finally:
+            self._owner = _CONSUMED_CANCELLATION_OWNER.get()
+            _CONSUMED_CANCELLATION_OWNER.reset(token)
+
+
+def note_consumed_cancellation() -> None:
+    """Record that the current task consumed its cancellation to finish cleanup."""
+
+    current_task = asyncio.current_task()
+    if current_task is not None:
+        _CONSUMED_CANCELLATION_OWNER.set(current_task)
+
+
+def cancellation_in_progress() -> bool:
+    """Whether the current task is still handling a cancellation it was sent.
+
+    True while asyncio still counts a delivered request (``Task.cancelling()``),
+    or after Cayu consumed it to finish cleanup and before it redelivered it.
+    A runtime stream keeps the consumed state to itself
+    (``ConsumedCancellationScope``), so it ends with the interrupted run.
+    """
+
+    current_task = asyncio.current_task()
+    if current_task is None:
+        return False
+    return current_task.cancelling() > 0 or _CONSUMED_CANCELLATION_OWNER.get() is current_task
+
+
+def bound_once_cancelled(timeout_s: float) -> float | None:
+    """Return ``timeout_s`` while a cancellation is in progress, else no deadline.
+
+    A wait with no deadline of its own uses this with its post-cancellation
+    bound, so cleanup that runs after its caller consumed a cancellation stays
+    bounded without every caller having to say so.
+    """
+
+    return timeout_s if cancellation_in_progress() else None
 
 
 @dataclass(frozen=True)
@@ -79,6 +144,7 @@ def consume_pending_task_cancellation(
         )
     while current_task.cancelling() > preserve_requests:
         current_task.uncancel()
+    note_consumed_cancellation()
     return captured
 
 
@@ -151,6 +217,9 @@ def restore_task_cancellation_requests(
             has_cancellation_message = True
     current_task = asyncio.current_task()
     if current_task is not None:
+        if count and _CONSUMED_CANCELLATION_OWNER.get() is current_task:
+            # Redelivered: asyncio counts it again until it is handled.
+            _CONSUMED_CANCELLATION_OWNER.set(None)
         for _request in range(count):
             if has_cancellation_message:
                 current_task.cancel(cancellation_message)

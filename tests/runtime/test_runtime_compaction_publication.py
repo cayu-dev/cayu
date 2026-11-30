@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import subprocess
 import sys
@@ -29,6 +30,7 @@ from tests.core._session_operation_fault_harness import (
     SessionOperationFaultRule,
     SessionOperationSelector,
 )
+from tests.core.test_tool_effect_verification import _ManualClockLoop
 from tests.runtime.runtime_compaction_support import (
     _AUTOMATIC_COMPACTION_PROCESS_EXIT_CODE,
     ProcessLossAutomaticCompactionStore,
@@ -68,7 +70,7 @@ from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import Session, SessionStatus
 from cayu.sessions.recovery import IncompleteSessionRecoveryRequest
-from cayu.sessions.requests import ResumeRequest, RunRequest
+from cayu.sessions.requests import InterruptSessionRequest, ResumeRequest, RunRequest
 from cayu.storage.budget_ledger import SQLiteBudgetLedger
 from cayu.storage.sqlite import SQLiteSessionStore
 from cayu.tasks.creation import TaskCreate
@@ -194,6 +196,184 @@ def test_automatic_compaction_cancellation_during_publication_reconciliation_pro
 
         assert task.cancelled()
         assert compaction_provider.calls == expected_compactor_calls
+
+    asyncio.run(run())
+
+
+def test_compaction_after_an_interrupted_run_in_the_same_task_waits_for_a_slow_sink() -> None:
+    """A finished interruption does not bound the caller's next run."""
+
+    class SlowCompactionSink(InMemoryEventSink):
+        async def emit(self, event: Event) -> None:
+            if (
+                event.type == EventType.MODEL_COMPLETED
+                and event.payload.get("purpose") == "context_compaction"
+            ):
+                # A minute of loop time: slow, but nothing bounds this run.
+                loop = asyncio.get_running_loop()
+                assert isinstance(loop, _ManualClockLoop)
+                loop.offset_s += 60
+                await asyncio.sleep(0.05)
+            await super().emit(event)
+
+    class BlockingProvider(ModelProvider):
+        name = "blocking-first-run-provider"
+
+        def __init__(self) -> None:
+            self.streaming = asyncio.Event()
+
+        async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
+            yield ModelStreamEvent.text_delta("partial")
+            self.streaming.set()
+            await asyncio.Event().wait()
+            yield ModelStreamEvent.completed({"model": request.model})
+
+    class SummaryProvider(ModelProvider):
+        name = "summary-provider"
+
+        async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
+            yield ModelStreamEvent.text_delta("summary")
+            yield ModelStreamEvent.completed(
+                {"model": request.model, "usage": {"input_tokens": 1, "output_tokens": 1}}
+            )
+
+    async def run() -> tuple[list[Event], list[Event]]:
+        blocking = BlockingProvider()
+        app = CayuApp(event_sinks=[SlowCompactionSink()], enable_logging=False)
+        app.register_provider(FakeProvider([ModelStreamEvent.completed({})]), default=True)
+        app.register_provider(blocking)
+        app.register_agent(
+            AgentSpec(name="interrupted", model="blocking-model", provider_name=blocking.name)
+        )
+        app.register_agent(
+            AgentSpec(name="assistant", model="fake-model"),
+            context_policy=CheckpointCompactionContextPolicy(
+                compactor=ModelCompactor(provider=SummaryProvider(), model="summary-model"),
+                max_user_turns=1,
+                compact_after_messages=1,
+            ),
+        )
+
+        async def interrupt() -> None:
+            await blocking.streaming.wait()
+            async for _event in app.interrupt_session(
+                InterruptSessionRequest(session_id="sess_interrupted_first", reason="stop")
+            ):
+                pass
+
+        interrupter = asyncio.create_task(interrupt())
+        # Both runs are consumed by this one task, as an SDK caller would.
+        first = await collect_events(
+            app,
+            RunRequest(
+                agent_name="interrupted",
+                session_id="sess_interrupted_first",
+                messages=[Message.text("user", "run")],
+            ),
+        )
+        await interrupter
+        second = await collect_events(
+            app,
+            RunRequest(
+                agent_name="assistant",
+                session_id="sess_compaction_after_interruption",
+                messages=[
+                    Message.text("user", "old"),
+                    Message.text("assistant", "old answer"),
+                    Message.text("user", "current"),
+                ],
+            ),
+        )
+        return first, second
+
+    with asyncio.Runner(loop_factory=_ManualClockLoop) as runner:
+        first, second = runner.run(run())
+
+    assert first[-1].type == EventType.SESSION_INTERRUPTED
+    assert second[-1].type == EventType.SESSION_COMPLETED
+
+
+def test_interrupted_compaction_accounting_does_not_wait_for_stalled_sink(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Accounting published after the run consumed its cancellation stays bounded."""
+
+    class BlockingCompletionSink(InMemoryEventSink):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocked = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def emit(self, event: Event) -> None:
+            if (
+                event.type == EventType.MODEL_COMPLETED
+                and event.payload.get("purpose") == "context_compaction"
+            ):
+                self.blocked.set()
+                while not self.release.is_set():
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await self.release.wait()
+            await super().emit(event)
+
+    class InterruptedCompactionProvider(ModelProvider):
+        name = "interrupted-compaction-provider"
+
+        def __init__(self) -> None:
+            self.streaming = asyncio.Event()
+
+        async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
+            yield ModelStreamEvent.text_delta("partial")
+            self.streaming.set()
+            await asyncio.Event().wait()
+            yield ModelStreamEvent.completed({"model": request.model})
+
+    async def run() -> None:
+        monkeypatch.setattr(
+            _automatic_compaction,
+            "_CONTEXT_EVENT_STORE_WAIT_AFTER_CANCELLATION_TIMEOUT_S",
+            0.01,
+        )
+        sink = BlockingCompletionSink()
+        provider = InterruptedCompactionProvider()
+        app = CayuApp(event_sinks=[sink], enable_logging=False)
+        app.register_provider(FakeProvider([ModelStreamEvent.completed({})]), default=True)
+        app.register_agent(
+            AgentSpec(name="assistant", model="fake-model"),
+            context_policy=CheckpointCompactionContextPolicy(
+                compactor=ModelCompactor(provider=provider, model="summary-model"),
+                max_user_turns=1,
+                compact_after_messages=1,
+            ),
+        )
+        task = asyncio.create_task(
+            collect_events(
+                app,
+                RunRequest(
+                    agent_name="assistant",
+                    session_id="sess_interrupted_compaction_accounting",
+                    messages=[
+                        Message.text("user", "old"),
+                        Message.text("assistant", "old answer"),
+                        Message.text("user", "current"),
+                    ],
+                ),
+            )
+        )
+        try:
+            await asyncio.wait_for(provider.streaming.wait(), timeout=10)
+            task.cancel("interrupt compaction")
+            await asyncio.wait_for(sink.blocked.wait(), timeout=10)
+            done, _pending = await asyncio.wait({task}, timeout=5)
+            # The run consumed its cancellation before publishing the failed
+            # attempt's accounting; that delivery still ends at its bound.
+            assert task in done
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            sink.release.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())
 
@@ -342,8 +522,10 @@ def test_automatic_compaction_cancellation_does_not_wait_for_stalled_completion_
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("ending", ["slow", "cancelled"])
 def test_automatic_compaction_late_completion_commit_keeps_one_accounting_event(
     monkeypatch: pytest.MonkeyPatch,
+    ending: str,
 ) -> None:
     class DelayedCompletionStore(InMemorySessionStore):
         invocation_lifecycle_command_version = 1
@@ -363,6 +545,11 @@ def test_automatic_compaction_late_completion_commit_keeps_one_accounting_event(
                 for event in publication.events
             ):
                 self.blocked_once = True
+                if ending == "slow":
+                    # A minute of loop time: longer than any picked store wait.
+                    loop = asyncio.get_running_loop()
+                    assert isinstance(loop, _ManualClockLoop)
+                    loop.offset_s += 60
                 self.blocked.set()
                 while not self.release.is_set():
                     try:
@@ -388,7 +575,7 @@ def test_automatic_compaction_late_completion_commit_keeps_one_accounting_event(
     async def run() -> None:
         monkeypatch.setattr(
             _automatic_compaction,
-            "_CONTEXT_EVENT_STORE_WAIT_TIMEOUT_S",
+            "_CONTEXT_EVENT_STORE_WAIT_AFTER_CANCELLATION_TIMEOUT_S",
             0.01,
         )
         store = DelayedCompletionStore()
@@ -426,10 +613,18 @@ def test_automatic_compaction_late_completion_commit_keeps_one_accounting_event(
             await asyncio.wait_for(store.blocked.wait(), timeout=5)
             await asyncio.sleep(0.05)
             assert not task.done()
+            if ending == "cancelled":
+                task.cancel()
+                await asyncio.sleep(0.05)
         finally:
             store.release.set()
-        events = await asyncio.wait_for(task, timeout=5)
-        assert events[-1].type == EventType.SESSION_FAILED
+        if ending == "slow":
+            # A slow store delays compaction; it does not fail the session.
+            events = await asyncio.wait_for(task, timeout=5)
+            assert events[-1].type == EventType.SESSION_COMPLETED
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
         for _ in range(100):
             durable = await store.load_events("sess_automatic_late_completion_commit")
             completions = [
@@ -460,7 +655,8 @@ def test_automatic_compaction_late_completion_commit_keeps_one_accounting_event(
             public_event_id(completion_records[0].sequence)
         ]
 
-    asyncio.run(run())
+    with asyncio.Runner(loop_factory=_ManualClockLoop) as runner:
+        runner.run(run())
 
 
 def test_automatic_compaction_late_start_commit_reuses_original_event(

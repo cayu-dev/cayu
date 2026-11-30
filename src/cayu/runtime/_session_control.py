@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
+from cayu._task_wait import note_consumed_cancellation
 from cayu._validation import copy_json_value, require_clean_nonblank
 from cayu.events import Event, EventType, copy_event
 from cayu.runtime import _runtime_records as runtime_records
@@ -83,6 +84,7 @@ def clear_current_task_cancellation() -> None:
         return
     while current_task.cancelling():
         current_task.uncancel()
+    note_consumed_cancellation()
 
 
 async def _close_async_iterator(iterator: AsyncIterator[Any]) -> None:

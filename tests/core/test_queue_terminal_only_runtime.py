@@ -587,10 +587,10 @@ def test_queued_exposure_preserves_pending_admission_settlement(
             assert exposure.admission.settlement_task is settlement
             return successor
 
-        async def observe_settlement(exposure, *, background=False):
+        async def observe_settlement(exposure):
             if settlement is not None and exposure.admission.settlement_task is settlement:
                 waiting.set()
-            await original_wait(exposure, background=background)
+            await original_wait(exposure)
 
         monkeypatch.setattr(EnvironmentLifecycle, "accept_queued_interaction", transfer)
         monkeypatch.setattr(

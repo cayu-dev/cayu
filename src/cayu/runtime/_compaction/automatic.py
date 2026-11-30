@@ -15,6 +15,7 @@ from cayu._exception_groups import (
 from cayu._task_wait import (
     _consume_detached_task_outcome,
     await_shielded_task_outcome,
+    bound_once_cancelled,
     consume_pending_task_cancellation,
     unexpected_child_cancellation_error,
     wait_until_idle,
@@ -183,10 +184,16 @@ _CONTEXT_TERMINATION_PERSIST_TIMEOUT_S = 5.0
 
 _COMPACTION_UNREPRESENTED_CALLS_KEY = "compaction_model_calls_unrepresented"
 
-_CONTEXT_EVENT_STORE_WAIT_TIMEOUT_S = 5.0
-
 _AUTOMATIC_COMPACTION_PREDISPATCH_EVENT_STORE_WAIT_TIMEOUT_S = 60.0
 
+# Compaction's own event-store waits (publication, reconciliation, side-effect
+# delivery) have no deadline of their own, like every other event write of the
+# session (RuntimeEventWriter.persist_many has none): a slow store would
+# otherwise fail compaction while the session's next write simply waits. They
+# are bounded by what bounds the run (its execution deadline, an interruption,
+# shutdown), which reaches them as cancellation; this applies after it, and
+# from the start when the task already consumed a cancellation
+# (``bound_once_cancelled``).
 _CONTEXT_EVENT_STORE_WAIT_AFTER_CANCELLATION_TIMEOUT_S = 5.0
 
 _AUTOMATIC_COMPACTION_PREDISPATCH_PUBLICATION_ATTEMPTS = 3
@@ -476,6 +483,7 @@ class AutomaticCompactionRun:
         *,
         cancellation: asyncio.CancelledError | None,
         operation: str,
+        timeout_s: float | None = None,
     ) -> tuple[
         list[bool] | None,
         BaseException | None,
@@ -490,15 +498,18 @@ class AutomaticCompactionRun:
         outcome = await await_shielded_task_outcome(
             reconciliation_task,
             cancellation=cancellation,
-            timeout_s=_CONTEXT_EVENT_STORE_WAIT_TIMEOUT_S,
+            timeout_s=(
+                timeout_s
+                if timeout_s is not None
+                else bound_once_cancelled(_CONTEXT_EVENT_STORE_WAIT_AFTER_CANCELLATION_TIMEOUT_S)
+            ),
             timeout_after_cancellation_s=(_CONTEXT_EVENT_STORE_WAIT_AFTER_CANCELLATION_TIMEOUT_S),
         )
         if outcome.timed_out:
             reconciliation_task.cancel()
             self._owner._retain_detached_task(reconciliation_task)
             reconciliation_error = TimeoutError(
-                f"{operation} reconciliation exceeded "
-                f"{_CONTEXT_EVENT_STORE_WAIT_TIMEOUT_S:g} seconds."
+                f"{operation} reconciliation exceeded its bounded store wait."
             )
             return None, reconciliation_error, outcome.cancellation
         reconciliation_error = outcome.error
@@ -524,7 +535,7 @@ class AutomaticCompactionRun:
         outcome = await await_shielded_task_outcome(
             fan_out_task,
             cancellation=cancellation,
-            timeout_s=_CONTEXT_EVENT_STORE_WAIT_TIMEOUT_S,
+            timeout_s=bound_once_cancelled(_CONTEXT_EVENT_STORE_WAIT_AFTER_CANCELLATION_TIMEOUT_S),
             timeout_after_cancellation_s=(_CONTEXT_EVENT_STORE_WAIT_AFTER_CANCELLATION_TIMEOUT_S),
         )
         if outcome.timed_out:
@@ -532,8 +543,9 @@ class AutomaticCompactionRun:
             self._owner._retain_detached_task(fan_out_task)
             return (
                 TimeoutError(
-                    f"{operation} side-effect delivery exceeded "
-                    f"{_CONTEXT_EVENT_STORE_WAIT_TIMEOUT_S:g} seconds."
+                    f"{operation} side-effect delivery did not settle within "
+                    f"{_CONTEXT_EVENT_STORE_WAIT_AFTER_CANCELLATION_TIMEOUT_S:g} seconds "
+                    "of cancellation."
                 ),
                 outcome.cancellation,
             )
@@ -1186,7 +1198,8 @@ class AutomaticCompactionRun:
         publication_task = asyncio.create_task(publish_exactly())
         outcome = await await_shielded_task_outcome(
             publication_task,
-            timeout_s=_CONTEXT_EVENT_STORE_WAIT_TIMEOUT_S,
+            timeout_s=bound_once_cancelled(_CONTEXT_EVENT_STORE_WAIT_AFTER_CANCELLATION_TIMEOUT_S),
+            timeout_after_cancellation_s=(_CONTEXT_EVENT_STORE_WAIT_AFTER_CANCELLATION_TIMEOUT_S),
         )
         if outcome.timed_out:
             publication_task.cancel()
@@ -1195,8 +1208,9 @@ class AutomaticCompactionRun:
                 cancellation=outcome.cancellation,
             )
             error: BaseException | None = TimeoutError(
-                "Context-compaction durable publication exceeded "
-                f"{_CONTEXT_EVENT_STORE_WAIT_TIMEOUT_S:g} seconds."
+                "Context-compaction durable publication did not settle within "
+                f"{_CONTEXT_EVENT_STORE_WAIT_AFTER_CANCELLATION_TIMEOUT_S:g} seconds "
+                "of cancellation."
             )
             if drained.error is not None:
                 error.add_note(
@@ -1557,7 +1571,7 @@ class AutomaticCompactionRun:
         )
         outcome = await await_shielded_task_outcome(
             persistence_task,
-            timeout_s=_CONTEXT_EVENT_STORE_WAIT_TIMEOUT_S,
+            timeout_s=bound_once_cancelled(_CONTEXT_EVENT_STORE_WAIT_AFTER_CANCELLATION_TIMEOUT_S),
             timeout_after_cancellation_s=(_CONTEXT_EVENT_STORE_WAIT_AFTER_CANCELLATION_TIMEOUT_S),
         )
         cancellation = outcome.cancellation
@@ -1572,8 +1586,9 @@ class AutomaticCompactionRun:
             )
             cancellation = drain_outcome.cancellation
             publication_error: BaseException = TimeoutError(
-                "Compaction completion publication exceeded "
-                f"{_CONTEXT_EVENT_STORE_WAIT_TIMEOUT_S:g} seconds."
+                "Compaction completion publication did not settle within "
+                f"{_CONTEXT_EVENT_STORE_WAIT_AFTER_CANCELLATION_TIMEOUT_S:g} seconds "
+                "of cancellation."
             )
         else:
             publication_error = outcome.error
@@ -2081,6 +2096,9 @@ class AutomaticCompactionRun:
                 [compaction_start_event],
                 cancellation=None,
                 operation="Compaction start termination cleanup",
+                # The session is already terminating: this read decides only
+                # termination telemetry, so it takes that telemetry's bound.
+                timeout_s=_CONTEXT_TERMINATION_PERSIST_TIMEOUT_S,
             )
             if reconciliation_error is not None:
                 error.add_note(

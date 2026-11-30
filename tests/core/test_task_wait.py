@@ -481,3 +481,51 @@ def test_captured_owned_cancellation_keeps_its_cause_through_task_completion() -
     assert type(outcome.error) is asyncio.CancelledError
     assert outcome.error.args == ("stop",)
     assert outcome.error.__cause__ is cleanup
+
+
+def test_consumed_cancellation_stays_in_progress_until_redelivered() -> None:
+    async def run() -> list[bool]:
+        task = asyncio.current_task()
+        assert task is not None
+        observed = [task_wait.cancellation_in_progress()]
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.sleep(1)
+        observed.append(task_wait.cancellation_in_progress())
+        consume_pending_task_cancellation()
+        # Consumed to finish cleanup: still handling it.
+        observed.append(task.cancelling() == 0 and task_wait.cancellation_in_progress())
+        restore_task_cancellation_requests(1)
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.sleep(1)
+        while task.cancelling():
+            task.uncancel()
+        # Redelivered and handled by the caller: no longer in progress.
+        observed.append(task_wait.cancellation_in_progress())
+        return observed
+
+    assert asyncio.run(run()) == [False, True, True, False]
+
+
+def test_consumed_cancellation_scope_keeps_state_inside_its_unit_of_work() -> None:
+    async def run() -> list[bool]:
+        task = asyncio.current_task()
+        assert task is not None
+        scope = task_wait.ConsumedCancellationScope()
+        observed = []
+        with scope.step():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.sleep(1)
+            consume_pending_task_cancellation()
+            observed.append(task_wait.cancellation_in_progress())
+        # The finished unit's interruption does not reach the caller ...
+        observed.append(task_wait.cancellation_in_progress())
+        # ... while the unit's own later steps still see it.
+        with scope.step():
+            observed.append(task_wait.cancellation_in_progress())
+        with task_wait.ConsumedCancellationScope().step():
+            observed.append(task_wait.cancellation_in_progress())
+        return observed
+
+    assert asyncio.run(run()) == [True, False, True, False]

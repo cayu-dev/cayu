@@ -17186,12 +17186,16 @@ reuses the same deterministic identity and the terminal projection rather than
 executing the tool or externalizing again. Operators can identify a possible
 orphan by artifact metadata type, session scope, logical identity hash, and the
 absence of the artifact id from terminal tool evidence; automatic garbage
-collection is intentionally outside this policy. Projection persistence has a
-30-second runtime deadline. Cayu records active artifact-write candidates,
-asks a timed-out policy task to cancel, publishes a bounded
-`projection_timeout` failure, and continues interruption or terminal
-publication instead of leaving a session in `interrupting` indefinitely. A
-failed projection record may carry one nested
+collection is intentionally outside this policy. Projection persistence has no
+deadline of its own, since the tool already ran: a slow write delays the
+result but does not replace it. It is bounded by the store and by whatever
+bounds the run (its execution deadline, an interruption, shutdown), which
+reaches projection as cancellation. Once cancelled, projection waits as long as
+a built-in artifact store lets a cancelled write settle; after that Cayu
+records active artifact-write candidates, asks the policy task to cancel,
+publishes a bounded `projection_timeout` failure, and continues interruption or
+terminal publication instead of leaving a session in `interrupting`
+indefinitely. A failed projection record may carry one nested
 `ArtifactWriteSettlementEvidence` only when it is reconciliation-required. The
 nested record is diagnostic evidence and never populates the projection's
 artifact-reference fields or result artifacts. Custom stores participate by

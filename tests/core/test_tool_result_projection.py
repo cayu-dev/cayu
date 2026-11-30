@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from pydantic import SecretStr
+from tests.core.test_tool_effect_verification import _ManualClockLoop
 from tests.core.tool_result_projection_conformance import (
     assert_tool_result_projection_orphan_evidence_conformance,
     assert_tool_result_projection_recovery_conformance,
@@ -3218,7 +3219,7 @@ def test_projection_timeout_allows_interrupt_to_finish_without_store_release(
 
     monkeypatch.setattr(
         invocation_terminal,
-        "_TOOL_RESULT_PROJECTION_TIMEOUT_SECONDS",
+        "_TOOL_RESULT_PROJECTION_AFTER_CANCELLATION_SECONDS",
         0.01,
     )
 
@@ -3312,7 +3313,7 @@ def test_projection_timeout_records_active_local_write_without_artifact_authorit
 
     monkeypatch.setattr(
         invocation_terminal,
-        "_TOOL_RESULT_PROJECTION_TIMEOUT_SECONDS",
+        "_TOOL_RESULT_PROJECTION_AFTER_CANCELLATION_SECONDS",
         0.01,
     )
     started = threading.Event()
@@ -3435,6 +3436,351 @@ def test_projection_timeout_records_active_local_write_without_artifact_authorit
     assert terminal.payload["result"]["artifacts"] == []
 
 
+class _SlowArtifactStore(LocalArtifactStore):
+    """A write that takes a minute of loop time, longer than a picked deadline."""
+
+    def __init__(self, root, *, store_id: str) -> None:
+        super().__init__(root, store_id=store_id)
+        self.writes = 0
+
+    async def put_bytes(self, content: bytes, *, filename: str, **kwargs: Any):
+        self.writes += 1
+        loop = asyncio.get_running_loop()
+        assert isinstance(loop, _ManualClockLoop)
+        loop.offset_s += 60
+        # Let every timer the jump made due fire before the write commits.
+        await asyncio.sleep(0.05)
+        return await super().put_bytes(content, filename=filename, **kwargs)
+
+
+def test_slow_artifact_write_keeps_the_completed_tool_result(tmp_path) -> None:
+    original = "slow-" + ("x" * 10_000)
+
+    async def scenario() -> tuple[list[Event], _FakeProvider, _SlowArtifactStore]:
+        artifact_store = _SlowArtifactStore(tmp_path / "slow-artifacts", store_id="slow")
+        provider = _FakeProvider(
+            [
+                [
+                    ModelStreamEvent.tool_call(id="call_slow", name="result_tool", arguments={}),
+                    ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+                ],
+                [
+                    ModelStreamEvent.text_delta("done"),
+                    ModelStreamEvent.completed({"finish_reason": "stop"}),
+                ],
+            ]
+        )
+        app = CayuApp(
+            enable_logging=False,
+            tool_result_projection_policy=ArtifactExternalizingToolResultPolicy(
+                max_inline_bytes=256,
+                max_inline_token_estimate=None,
+            ),
+        )
+        app.register_provider(provider, default=True)
+        app.register_environment(
+            Environment(EnvironmentSpec(name="local"), artifact_store=artifact_store),
+            default=True,
+        )
+        app.register_agent(
+            AgentSpec(name="assistant", model="fake-model"),
+            tools=[_ResultTool(ToolResult(content=original))],
+        )
+        events = await _collect(
+            app.run(
+                RunRequest(
+                    session_id="sess_slow_projection",
+                    agent_name="assistant",
+                    messages=[Message.text("user", "run")],
+                )
+            )
+        )
+        return events, provider, artifact_store
+
+    with asyncio.Runner(loop_factory=_ManualClockLoop) as runner:
+        events, provider, artifact_store = runner.run(scenario())
+
+    assert events[-1].type is EventType.SESSION_COMPLETED
+    assert artifact_store.writes == 1
+    terminal = next(event for event in events if event.type is EventType.TOOL_CALL_COMPLETED)
+    projection = terminal.payload["tool_result_projection"]
+    assert projection["status"] == "externalized"
+    assert "failure_type" not in projection
+    # The model's next request carries the externalized result, not a failure.
+    tool_message = next(
+        message for message in provider.requests[1].messages if message.role == "tool"
+    )
+    assert projection["artifact_id"] in json.dumps(tool_message.model_dump(mode="json"))
+
+
+def test_run_after_an_interrupted_run_in_the_same_task_waits_for_a_slow_write(
+    tmp_path,
+) -> None:
+    """A finished interruption does not bound the caller's next run."""
+
+    class BlockingTool(Tool):
+        spec = ToolSpec(
+            name="blocking_tool",
+            description="Wait until interrupted.",
+            input_schema={"type": "object"},
+            effect=ToolEffect.NONE,
+        )
+
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+
+        async def run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+            del ctx, args
+            self.started.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    async def scenario() -> tuple[list[Event], list[Event]]:
+        artifact_store = _SlowArtifactStore(tmp_path / "slow-artifacts", store_id="slow")
+        blocking = BlockingTool()
+        provider = _FakeProvider(
+            [
+                [
+                    ModelStreamEvent.tool_call(id="call_block", name="blocking_tool", arguments={}),
+                    ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+                ],
+                [
+                    ModelStreamEvent.tool_call(id="call_slow", name="result_tool", arguments={}),
+                    ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+                ],
+                [
+                    ModelStreamEvent.text_delta("done"),
+                    ModelStreamEvent.completed({"finish_reason": "stop"}),
+                ],
+            ]
+        )
+        app = CayuApp(
+            enable_logging=False,
+            tool_result_projection_policy=ArtifactExternalizingToolResultPolicy(
+                max_inline_bytes=256,
+                max_inline_token_estimate=None,
+            ),
+        )
+        app.register_provider(provider, default=True)
+        app.register_environment(
+            Environment(EnvironmentSpec(name="local"), artifact_store=artifact_store),
+            default=True,
+        )
+        app.register_agent(
+            AgentSpec(name="assistant", model="fake-model"),
+            tools=[_ResultTool(ToolResult(content="slow-" + ("x" * 10_000))), blocking],
+        )
+
+        async def interrupt() -> None:
+            await blocking.started.wait()
+            await _collect(
+                app.interrupt_session(
+                    InterruptSessionRequest(session_id="sess_interrupted_first", reason="stop")
+                )
+            )
+
+        interrupter = asyncio.create_task(interrupt())
+        # Both runs are consumed by this one task, as an SDK caller would.
+        first = await _collect(
+            app.run(
+                RunRequest(
+                    session_id="sess_interrupted_first",
+                    agent_name="assistant",
+                    messages=[Message.text("user", "run")],
+                )
+            )
+        )
+        await interrupter
+        second = await _collect(
+            app.run(
+                RunRequest(
+                    session_id="sess_after_interruption",
+                    agent_name="assistant",
+                    messages=[Message.text("user", "run")],
+                )
+            )
+        )
+        return first, second
+
+    with asyncio.Runner(loop_factory=_ManualClockLoop) as runner:
+        first, second = runner.run(scenario())
+
+    assert first[-1].type is EventType.SESSION_INTERRUPTED
+    assert second[-1].type is EventType.SESSION_COMPLETED
+    terminal = next(event for event in second if event.type is EventType.TOOL_CALL_COMPLETED)
+    assert terminal.payload["tool_result_projection"]["status"] == "externalized"
+
+
+def test_interrupted_projection_still_ends_within_its_settlement_window(
+    tmp_path, monkeypatch
+) -> None:
+    from cayu.runtime._tool_invocation import terminal as invocation_terminal
+
+    monkeypatch.setattr(
+        invocation_terminal, "_TOOL_RESULT_PROJECTION_AFTER_CANCELLATION_SECONDS", 0.01
+    )
+
+    async def scenario() -> tuple[list[Event], _BlockingArtifactStore]:
+        artifact_store = _BlockingArtifactStore(tmp_path / "hung-artifacts", store_id="hung")
+        provider = _FakeProvider(
+            [
+                [
+                    ModelStreamEvent.tool_call(id="call_hung", name="result_tool", arguments={}),
+                    ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+                ]
+            ]
+        )
+        app = CayuApp(
+            enable_logging=False,
+            tool_result_projection_policy=ArtifactExternalizingToolResultPolicy(
+                max_inline_bytes=256,
+                max_inline_token_estimate=None,
+            ),
+        )
+        app.register_provider(provider, default=True)
+        app.register_environment(
+            Environment(EnvironmentSpec(name="local"), artifact_store=artifact_store),
+            default=True,
+        )
+        app.register_agent(
+            AgentSpec(name="assistant", model="fake-model"),
+            tools=[_ResultTool(ToolResult(content="x" * 10_000))],
+        )
+        session_id = "sess_hung_projection"
+        run_task = asyncio.create_task(
+            _collect(
+                app.run(
+                    RunRequest(
+                        session_id=session_id,
+                        agent_name="assistant",
+                        messages=[Message.text("user", "run")],
+                    )
+                )
+            )
+        )
+        await asyncio.wait_for(artifact_store.started.wait(), timeout=30)
+        await asyncio.wait_for(
+            _collect(
+                app.interrupt_session(
+                    InterruptSessionRequest(session_id=session_id, reason="store hung")
+                )
+            ),
+            timeout=30,
+        )
+        run_events = await asyncio.wait_for(run_task, timeout=30)
+        return run_events, artifact_store
+
+    run_events, artifact_store = asyncio.run(scenario())
+
+    assert run_events[-1].type is EventType.SESSION_INTERRUPTED
+    terminal = next(event for event in run_events if event.type is EventType.TOOL_CALL_COMPLETED)
+    assert terminal.payload["tool_result_projection"]["failure_type"] == "projection_timeout"
+    assert not artifact_store.release.is_set()
+    assert artifact_store.writes == 1
+
+
+def test_deferred_terminal_after_interruption_ends_within_its_settlement_window(
+    tmp_path, monkeypatch
+) -> None:
+    """A staged result projected only once the round is interrupted stays bounded."""
+    from cayu.observability import AfterToolCallDecision, RuntimeHook
+    from cayu.runtime._tool_invocation import terminal as invocation_terminal
+
+    monkeypatch.setattr(
+        invocation_terminal, "_TOOL_RESULT_PROJECTION_AFTER_CANCELLATION_SECONDS", 0.01
+    )
+    blocking_started = asyncio.Event()
+
+    class PassThroughHook(RuntimeHook):
+        # A hook that may modify results keeps completed results unprojected
+        # in the durable stage until the round publishes them.
+        async def after_tool_call(self, context: Any) -> AfterToolCallDecision:
+            return AfterToolCallDecision(action="pass_through")
+
+    class BlockingTool(Tool):
+        # An external effect makes the round stage its terminals.
+        spec = ToolSpec(
+            name="blocking_tool",
+            description="Wait until interrupted.",
+            input_schema={"type": "object"},
+            effect=ToolEffect.EXTERNAL,
+        )
+
+        async def run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+            del ctx, args
+            blocking_started.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    async def scenario() -> tuple[list[Event], list[Event], _BlockingArtifactStore]:
+        artifact_store = _BlockingArtifactStore(tmp_path / "hung-artifacts", store_id="hung")
+        provider = _FakeProvider(
+            [
+                [
+                    ModelStreamEvent.tool_call(id="call_large", name="result_tool", arguments={}),
+                    ModelStreamEvent.tool_call(id="call_block", name="blocking_tool", arguments={}),
+                    ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+                ]
+            ]
+        )
+        app = CayuApp(
+            enable_logging=False,
+            runtime_hooks=[PassThroughHook()],
+            tool_result_projection_policy=ArtifactExternalizingToolResultPolicy(
+                max_inline_bytes=256,
+                max_inline_token_estimate=None,
+            ),
+        )
+        app.register_provider(provider, default=True)
+        app.register_environment(
+            Environment(EnvironmentSpec(name="local"), artifact_store=artifact_store),
+            default=True,
+        )
+        app.register_agent(
+            AgentSpec(name="assistant", model="fake-model"),
+            tools=[_ResultTool(ToolResult(content="x" * 10_000)), BlockingTool()],
+        )
+        session_id = "sess_deferred_projection"
+        run_task = asyncio.create_task(
+            _collect(
+                app.run(
+                    RunRequest(
+                        session_id=session_id,
+                        agent_name="assistant",
+                        messages=[Message.text("user", "run")],
+                    )
+                )
+            )
+        )
+        await asyncio.wait_for(blocking_started.wait(), timeout=30)
+        for _ in range(100):
+            await asyncio.sleep(0)
+        # The completed result waits unprojected in the round's stage.
+        assert not artifact_store.started.is_set()
+        await asyncio.wait_for(
+            _collect(
+                app.interrupt_session(
+                    InterruptSessionRequest(session_id=session_id, reason="store hung")
+                )
+            ),
+            timeout=30,
+        )
+        run_events = await asyncio.wait_for(run_task, timeout=30)
+        return run_events, await app.session_store.load_events(session_id), artifact_store
+
+    run_events, durable, artifact_store = asyncio.run(scenario())
+
+    assert run_events[-1].type is EventType.SESSION_INTERRUPTED
+    assert artifact_store.started.is_set(), "the staged result was not projected"
+    terminal = next(
+        event
+        for event in durable
+        if event.type is EventType.TOOL_CALL_COMPLETED and event.tool_name == "result_tool"
+    )
+    assert terminal.payload["tool_result_projection"]["failure_type"] == "projection_timeout"
+    assert not artifact_store.release.is_set()
+
+
 def test_late_projection_completion_is_an_identifiable_publication_orphan(
     tmp_path,
     monkeypatch,
@@ -3443,7 +3789,7 @@ def test_late_projection_completion_is_an_identifiable_publication_orphan(
 
     monkeypatch.setattr(
         invocation_terminal,
-        "_TOOL_RESULT_PROJECTION_TIMEOUT_SECONDS",
+        "_TOOL_RESULT_PROJECTION_AFTER_CANCELLATION_SECONDS",
         0.01,
     )
 
@@ -3498,20 +3844,28 @@ def test_late_projection_completion_is_an_identifiable_publication_orphan(
                 events.append(event)
 
         run_task = asyncio.create_task(collect_run())
+        await asyncio.wait_for(artifact_store.started.wait(), timeout=30)
+        # Projection has no deadline of its own; only cancellation (here an
+        # interruption) ends its wait while the write is still running.
+        await asyncio.wait_for(
+            _collect(
+                app.interrupt_session(
+                    InterruptSessionRequest(
+                        session_id="sess_late_projection",
+                        reason="projection store did not settle",
+                    )
+                )
+            ),
+            timeout=30,
+        )
         await asyncio.wait_for(artifact_store.cancellation_observed.wait(), timeout=30)
-
-        async def wait_for_terminal_projection() -> None:
-            while not any(event.type is EventType.TOOL_CALL_COMPLETED for event in events):
-                await asyncio.sleep(0)
-
-        await asyncio.wait_for(wait_for_terminal_projection(), timeout=30)
+        await asyncio.wait_for(run_task, timeout=30)
         terminal = next(event for event in events if event.type is EventType.TOOL_CALL_COMPLETED)
         settlement = terminal.payload["tool_result_projection"]["artifact_write_settlement"]
         assert settlement["status"] == "reconciliation_required"
         assert settlement["phase"] == "content"
-        assert not run_task.done()
+        assert not artifact_store.release.is_set()
         artifact_store.release.set()
-        await asyncio.wait_for(run_task, timeout=30)
 
         async def wait_for_orphan() -> dict[str, Any]:
             while True:

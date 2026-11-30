@@ -2251,11 +2251,6 @@
     "AutomaticCompactionRun._persist_automatic_compaction_completions",
     "AutomaticCompactionRun._persist_automatic_compaction_predispatch_event",
     "AutomaticCompactionRun._persist_automatic_compaction_started",
-    "AutomaticCompactionRun._reconcile_automatic_compaction_events"
-  ],
-  "cayu.runtime._compaction.automatic:_CONTEXT_EVENT_STORE_WAIT_TIMEOUT_S": [
-    "AutomaticCompactionRun._fan_out_reconciled_automatic_compaction_events",
-    "AutomaticCompactionRun._persist_automatic_compaction_completions",
     "AutomaticCompactionRun._publish_owned_automatic_compaction_completion",
     "AutomaticCompactionRun._reconcile_automatic_compaction_events"
   ],
@@ -2285,9 +2280,11 @@
     "SessionCompaction.run.<locals>.claim_operation",
     "_renew_session_operation_claim_publication"
   ],
+  "cayu.runtime._compaction.explicit:_SESSION_OPERATION_STORE_WAIT_AFTER_CANCELLATION_SECONDS": [
+    "SessionCompaction._await_session_operation_store_task"
+  ],
   "cayu.runtime._compaction.explicit:_SESSION_OPERATION_STORE_WAIT_TIMEOUT_SECONDS": [
-    "SessionCompaction._await_session_operation_store_task",
-    "SessionCompaction._fan_out_reconciled_session_operation_events"
+    "SessionCompaction._await_session_operation_store_task"
   ],
   "cayu.runtime._continuation_wait_settlement:acknowledge_retirement": [
     "cayu.collaboration._wait_coordinator:WaitCoordinator._exclude_owned",
@@ -2297,7 +2294,6 @@
     "worker_event_loop_lag_monitor"
   ],
   "cayu.runtime._environment_exposure:_EXPOSURE_ADMISSION_SETTLEMENT_TIMEOUT_SECONDS": [
-    "_await_exposure_admission_settlement",
     "await_environment_exposure_settlement"
   ],
   "cayu.runtime._environment_exposure:_await_exposure_admission_settlement": [
@@ -2758,7 +2754,7 @@
     "ToolInvocation.execute",
     "ToolInvocation.execute.<locals>.stage_workspace_terminal"
   ],
-  "cayu.runtime._tool_invocation.terminal:_TOOL_RESULT_PROJECTION_TIMEOUT_SECONDS": [
+  "cayu.runtime._tool_invocation.terminal:_TOOL_RESULT_PROJECTION_AFTER_CANCELLATION_SECONDS": [
     "ToolTerminalPublisher.project_result"
   ],
   "cayu.runtime._tool_invocation.terminal:await_shielded_task_outcome": [
