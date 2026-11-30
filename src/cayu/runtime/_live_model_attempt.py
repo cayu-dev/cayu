@@ -240,6 +240,14 @@ def _assistant_step_result_with_published_targeted_authority(
     )
 
 
+# A request fingerprint is a digest of the whole request, of which only the hash
+# is kept. The request is therefore not one durable document, and a long
+# transcript of individually bounded messages passes the document bounds well
+# inside a model's context. These bounds only stop a runaway walk.
+_REQUEST_FINGERPRINT_MAX_BYTES = 1024 * 1024 * 1024
+_REQUEST_FINGERPRINT_MAX_NODES = 100_000_000
+
+
 def _model_request_fingerprint(
     *,
     provider_name: str,
@@ -252,6 +260,8 @@ def _model_request_fingerprint(
             "request": model_request.model_dump(mode="json"),
         },
         "model_request_fingerprint",
+        max_bytes=_REQUEST_FINGERPRINT_MAX_BYTES,
+        max_nodes=_REQUEST_FINGERPRINT_MAX_NODES,
     )
     return sha256(material).hexdigest()
 

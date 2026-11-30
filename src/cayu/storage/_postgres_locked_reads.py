@@ -190,7 +190,7 @@ async def load_session_then_read(
             (
                 (
                     cur,
-                    f"SELECT {pg_support.SESSION_COLUMNS} FROM cayu_sessions WHERE id = %s{lock}",
+                    f"SELECT {pg_support.SESSION_ROW_COLUMNS} FROM cayu_sessions WHERE id = %s{lock}",
                     (session_id,),
                 ),
                 (followers[0], SESSION_LABELS_QUERY, (session_id,)),

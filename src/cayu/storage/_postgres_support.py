@@ -22,6 +22,7 @@ from cayu.sessions.records import (
 )
 from cayu.sessions.topology import SessionTopologyNode
 from cayu.storage import _session_store_sql as session_store_sql
+from cayu.storage._validated_cache import validated_row_cache
 from cayu.tasks.contracts import WorkContractRef
 from cayu.tasks.queries import TaskOrder
 from cayu.tasks.records import Task, TaskRetrySeriesSnapshot, TaskStatus
@@ -72,6 +73,7 @@ def session_label_insert_values(session: Session) -> list[tuple[str, str, str]]:
     return [(session.id, key, value) for key, value in sorted(session.labels.items())]
 
 
+@validated_row_cache
 def session_from_row(row: tuple[Any, ...], labels: dict[str, str] | None = None) -> Session:
     return Session(
         id=row[0],
@@ -95,11 +97,15 @@ def session_from_row(row: tuple[Any, ...], labels: dict[str, str] | None = None)
     )
 
 
-SESSION_COLUMNS = (
+_SESSION_SCALAR_COLUMNS = (
     "id, instance_id, agent_name, provider_name, model, parent_session_id, causal_budget_id, "
     "runtime_name, runtime_version, environment_name, status, created_at, updated_at, "
-    "last_activity_at, run_epoch, invocation, metadata"
+    "last_activity_at, run_epoch"
 )
+SESSION_COLUMNS = f"{_SESSION_SCALAR_COLUMNS}, invocation, metadata"
+# What `session_from_row` reads. The JSONB columns arrive as text, so a row is
+# keyed for the validated-row cache as it is and decoded only to be validated.
+SESSION_ROW_COLUMNS = f"{_SESSION_SCALAR_COLUMNS}, invocation::text, metadata::text"
 
 SESSION_TOPOLOGY_COLUMNS = (
     "id, agent_name, provider_name, model, parent_session_id, causal_budget_id, "

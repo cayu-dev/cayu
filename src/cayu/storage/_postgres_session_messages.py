@@ -178,7 +178,7 @@ async def _read_session(
     # binds session identity, queue pages, transcript and checkpoint reads.
     await cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
     await cur.execute(
-        f"SELECT {pg_support.SESSION_COLUMNS} FROM cayu_sessions WHERE id = %s",
+        f"SELECT {pg_support.SESSION_ROW_COLUMNS} FROM cayu_sessions WHERE id = %s",
         (session_id,),
     )
     row = await cur.fetchone()

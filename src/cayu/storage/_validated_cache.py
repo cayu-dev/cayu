@@ -1,7 +1,9 @@
-"""Bounded, content-addressed copies of validated SQLite row projections.
+"""Bounded, content-addressed copies of validated row projections.
 
 Never key by timestamps: external writers and same-tick updates must invalidate
 validation too. Cached values are private; every caller receives its own copy.
+A key holds its own copy of a row's content, so a decoded JSON value a caller
+mutates after the call cannot reach a cached entry.
 """
 
 from __future__ import annotations
@@ -17,7 +19,9 @@ from typing import Any, ParamSpec, TypeVar
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
 _MAX_SOURCE_BYTES = 8 * 1024 * 1024
-_MAX_ENTRIES = 64
+# A session list page validates one row per session; the cache has to hold more
+# than one page for a repeated page to hit. Source bytes bound the memory.
+_MAX_ENTRIES = 1024
 _IMMUTABLE_SCALARS = frozenset({str, int, float, bool})
 
 
@@ -29,6 +33,11 @@ def _key(value: Any) -> tuple[Any, int]:
     if isinstance(value, tuple):
         parts = tuple(_key(item) for item in value)
         return tuple(part[0] for part in parts), 64 + sum(part[1] for part in parts)
+    if isinstance(value, list):
+        # A decoded JSON array. The stores select JSON as text; a caller that
+        # reads a JSONB column decoded still gets a key, apart from a tuple's.
+        items, size = _key(tuple(value))
+        return (list, items), size
     if isinstance(value, str):
         return (str, value), 64 + 4 * len(value)
     if isinstance(value, bytes):
@@ -58,7 +67,8 @@ def _detached_copy(value: Any) -> Any:
 def validated_row_cache(function: Callable[_P, _T]) -> Callable[_P, _T]:
     """Cache successful validation, bounded by entry count and source size.
 
-    Only use for context-independent projections of immutable SQL scalar values.
+    Only use for context-independent projections of SQL scalar values, or of
+    JSON a caller decoded from one.
     Failed validation is never cached. Copies and validation run outside the
     cache lock; duplicate concurrent misses are harmless.
     """

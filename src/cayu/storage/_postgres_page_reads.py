@@ -47,7 +47,7 @@ async def load_sessions(cur: Any, session_ids: Sequence[str]) -> dict[str, Sessi
     await cur.execute(
         cast(
             "LiteralString",
-            f"SELECT {pg_support.SESSION_COLUMNS} FROM cayu_sessions WHERE id = ANY(%s::text[])",
+            f"SELECT {pg_support.SESSION_ROW_COLUMNS} FROM cayu_sessions WHERE id = ANY(%s::text[])",
         ),
         (list(session_ids),),
     )
@@ -393,7 +393,7 @@ async def count_child_runs(cur: Any, parents: Sequence[Session]) -> dict[str, in
     await cur.execute(
         cast(
             "LiteralString",
-            f"SELECT {pg_support.SESSION_COLUMNS} FROM cayu_sessions "
+            f"SELECT {pg_support.SESSION_ROW_COLUMNS} FROM cayu_sessions "
             "WHERE parent_session_id = ANY(%s::text[])",
         ),
         ([parent.id for parent in parents],),

@@ -544,9 +544,17 @@ class _ValidatedContent(
     validator cannot distinguish a validated Message from a `model_construct`
     bypass. The content tuple type can: only the `copy_content` field
     validator — which runs exclusively during full validation — produces it.
+
+    `within_durable_bounds` records that `Message.validate_role_content` has
+    walked this exact tuple and found it within the durable document bounds,
+    so the reruns described above do not walk it again. It lives on the
+    content, not on the message, so a `model_copy` that replaces the content
+    is walked afresh and message equality is unaffected. The record does not
+    follow payloads mutated in place afterwards; `detach_message` builds a new
+    tuple and therefore always walks.
     """
 
-    __slots__ = ()
+    within_durable_bounds: bool = False
 
 
 class Message(BaseModel):
@@ -607,6 +615,9 @@ class Message(BaseModel):
             )
         elif self.role == MessageRole.TOOL:
             _require_parts(self.role, self.content, ToolResultPart, StructuredOutputPart)
+        content = self.content
+        if type(content) is _ValidatedContent and content.within_durable_bounds:
+            return self
         # Display evidence adds an owned envelope around an independently
         # bounded JSON value. Keep the old envelope bound for every other part.
         has_structured_output = any(type(part) is StructuredOutputPart for part in self.content)
@@ -639,6 +650,8 @@ class Message(BaseModel):
             allow_models=True,
             allow_tuples=True,
         )
+        if type(content) is _ValidatedContent:
+            content.within_durable_bounds = True
         return self
 
     @classmethod

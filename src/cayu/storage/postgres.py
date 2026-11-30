@@ -657,7 +657,7 @@ class PostgresSessionStore(
         async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             await cur.execute(
-                f"SELECT {pg_support.SESSION_COLUMNS} FROM cayu_sessions WHERE id = %s AND ({clause.sql})",
+                f"SELECT {pg_support.SESSION_ROW_COLUMNS} FROM cayu_sessions WHERE id = %s AND ({clause.sql})",
                 (session_id, *clause.params),
             )
             row = await cur.fetchone()

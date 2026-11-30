@@ -1644,7 +1644,7 @@ async def query_child_session_lifecycle(
                 }
                 if retained_ids:
                     await cur.execute(
-                        f"SELECT {pg_support.SESSION_COLUMNS} FROM cayu_sessions "
+                        f"SELECT {pg_support.SESSION_ROW_COLUMNS} FROM cayu_sessions "
                         "WHERE id = ANY(%s)",
                         (retained_ids,),
                     )
@@ -1913,7 +1913,7 @@ async def list_sessions(
                 extra_clause,
             ),
         )
-        # Interpolations are trusted: SESSION_COLUMNS is a constant, order_sql is
+        # Interpolations are trusted: SESSION_ROW_COLUMNS is a constant, order_sql is
         # an enum-derived literal, the clauses are hard-coded; values bind via %s.
         total_count: int | None = None
         if query.include_total_count:
@@ -1930,7 +1930,7 @@ async def list_sessions(
             cast(
                 "LiteralString",
                 f"""
-                SELECT {pg_support.SESSION_COLUMNS}
+                SELECT {pg_support.SESSION_ROW_COLUMNS}
                 FROM {session_source_sql}
                 {plan.page_where_sql}
                 ORDER BY {plan.order_sql}

@@ -227,6 +227,49 @@ def test_tool_result_and_context_are_frozen() -> None:
         ctx.session_id = "sess_2"  # type: ignore[misc]
 
 
+def test_validated_message_is_walked_once_across_model_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cayu.messages as messages
+    from cayu.sessions.records import TranscriptRecord
+
+    walks: list[object] = []
+    inspect = messages.inspect_bounded_durable_json
+
+    def counting(value, field_name, **kwargs):
+        if field_name == "transcript.message":
+            walks.append(value)
+        return inspect(value, field_name, **kwargs)
+
+    monkeypatch.setattr(messages, "inspect_bounded_durable_json", counting)
+    message = Message.tool_call(tool_call_id="call_1", tool_name="echo", arguments={"a": 1})
+    assert len(walks) == 1
+
+    # Pydantic reruns the after-validator when an instance passes through a
+    # model-typed field; the content it already walked is not walked again.
+    record = TranscriptRecord(index=0, message=message)
+    assert record.message is message
+    assert len(walks) == 1
+
+    # The role check still runs on every pass.
+    with pytest.raises(ValidationError, match="user messages only support"):
+        TranscriptRecord(index=0, message=message.model_copy(update={"role": MessageRole.USER}))
+    assert len(walks) == 1
+
+    # Replaced content and a bypassed instance hold content no validation walked:
+    # the field's pass walks it, and so does the rebuild `copy_message` then makes.
+    replaced = message.model_copy(update={"content": (*message.content, *message.content)})
+    assert TranscriptRecord(index=0, message=replaced).message == replaced
+    assert len(walks) == 3
+    bypassed = Message.model_construct(role=MessageRole.USER, content=(TextPart(text="ok"),))
+    assert TranscriptRecord(index=0, message=bypassed).message == bypassed
+    assert len(walks) == 5
+
+    # A detached copy is new content, so a storage or trust boundary always walks.
+    detach_message(message)
+    assert len(walks) == 6
+
+
 def test_model_requests_validate_each_message_once(monkeypatch: pytest.MonkeyPatch) -> None:
     import cayu.messages as messages
     from cayu.providers.base import ModelRequest
@@ -239,14 +282,25 @@ def test_model_requests_validate_each_message_once(monkeypatch: pytest.MonkeyPat
             walks.append(value)
         return inspect(value, field_name, **kwargs)
 
+    validator_runs: list[object] = []
+    require_parts = messages._require_parts
+
+    def counting_parts(role, content, *allowed_types):
+        validator_runs.append(content)
+        return require_parts(role, content, *allowed_types)
+
     monkeypatch.setattr(messages, "inspect_bounded_durable_json", counting)
+    monkeypatch.setattr(messages, "_require_parts", counting_parts)
     message = Message.tool_call(tool_call_id="call_1", tool_name="echo", arguments={"a": 1})
     walks.clear()
+    validator_runs.clear()
 
-    # A request detaches each message through full validation, once; the field's
-    # own pass would rerun Message's after-validator and walk it again.
+    # A request detaches each message through full validation, once. The field's
+    # own pass is skipped for an instance: it would rerun Message's
+    # after-validator on the caller's message as well as on the detached copy.
     request = ModelRequest(model="m", messages=[message])
     assert len(walks) == 1
+    assert len(validator_runs) == 1 and validator_runs[0] is request.messages[0].content
     assert request.messages == [message] and request.messages[0] is not message
 
     # Payloads stay mutable after validation, so each request still checks the

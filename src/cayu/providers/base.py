@@ -1043,9 +1043,10 @@ class ModelRequest(BaseModel):
     @field_validator("messages", mode="wrap")
     @classmethod
     def copy_messages(cls, value, handler):
-        # Detaching validates each message in full. Existing instances skip the
-        # field's own pass, which reruns Message's after-validator and so walks
-        # every message's JSON a second time per request.
+        # Detaching validates each message in full, which is the one check of a
+        # message per request. Existing instances skip the field's own pass: it
+        # would only rerun Message's after-validator on the caller's instance,
+        # whose walk that content already records as done.
         if type(value) is not list or any(type(message) is not Message for message in value):
             value = handler(value)
         return [

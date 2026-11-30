@@ -38,6 +38,75 @@ def test_checkpoint_cache_rejects_changed_invalid_content():
         _checkpoint_from_json('{"cache-regression": NaN}')
 
 
+def test_validated_cache_keys_decoded_json_by_content():
+    calls = []
+
+    @validated_row_cache
+    def project(row):
+        calls.append(row)
+        return {"metadata": row[1]}
+
+    source = ("session", {"nested": [1, {"deep": ["a"]}]})
+    first = project(source)
+    assert len(calls) == 1
+    # Neither the caller's row nor the returned projection reaches the cached entry.
+    source[1]["nested"].append(2)
+    first["metadata"]["nested"].append(3)
+    assert project(("session", {"nested": [1, {"deep": ["a"]}]})) == {
+        "metadata": {"nested": [1, {"deep": ["a"]}]}
+    }
+    assert len(calls) == 1
+    # Changed content, and an array against a tuple of the same items, are other entries.
+    project(("session", {"nested": [1, {"deep": ["b"]}]}))
+    project(("session", {"nested": (1, {"deep": ["a"]})}))
+    project(("session", {"nested": [1.0, {"deep": ["a"]}]}))
+    assert len(calls) == 4
+
+
+def test_postgres_session_rows_are_cached_by_content(monkeypatch):
+    from cayu.sessions.memory import InMemorySessionStore
+    from cayu.sessions.records import Session, SessionIdentity
+    from cayu.sessions.requests import RunRequest
+    from cayu.storage import _postgres_support as pg_support
+
+    async def create() -> Session:
+        return await InMemorySessionStore().create(
+            RunRequest(agent_name="agent", messages=[], metadata={"nested": [1, {"deep": ["a"]}]}),
+            identity=SessionIdentity(provider_name="test", model="test"),
+        )
+
+    session = asyncio.run(create())
+    # Insert values are the session columns in order, the JSONB columns as text.
+    row = pg_support.session_insert_values(session)
+    validations = []
+
+    def counting_session(**fields):
+        validations.append(fields["id"])
+        return Session(**fields)
+
+    monkeypatch.setattr(pg_support, "Session", counting_session)
+
+    first = pg_support.session_from_row(row, labels={"team": "a"})
+    assert first == session.model_copy(update={"labels": {"team": "a"}})
+    first.metadata["nested"].append(2)
+    assert pg_support.session_from_row(row, labels={"team": "a"}).metadata == session.metadata
+    assert len(validations) == 1
+    # Other labels, and other JSON text, are other rows.
+    pg_support.session_from_row(row, labels={"team": "b"})
+    changed = (*row[:-1], json.dumps(session.metadata | {"nested": [3]}))
+    assert pg_support.session_from_row(changed, labels={"team": "a"}).metadata["nested"] == [3]
+    assert len(validations) == 3
+    # A row read with decoded JSONB columns is keyed by the decoded content.
+    decoded = (*row[:-2], json.loads(row[-2]), json.loads(row[-1]))
+    for _ in range(2):
+        assert pg_support.session_from_row(decoded, labels={}).metadata == session.metadata
+    assert len(validations) == 4
+    invalid = (*row[:-1], '{"nested": NaN}')
+    for _ in range(2):
+        with pytest.raises(ValueError):
+            pg_support.session_from_row(invalid, labels={})
+
+
 def test_validated_cache_is_bounded(monkeypatch):
     from cayu.storage import _validated_cache
 

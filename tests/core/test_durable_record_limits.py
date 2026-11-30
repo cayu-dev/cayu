@@ -9,10 +9,12 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from cayu._validation import (
+    DURABLE_DOCUMENT_LIMITS,
     DURABLE_METADATA_LIMITS,
     SESSION_LABEL_MAX_ENTRIES,
     SESSION_METADATA_LIMITS,
     DurableValueError,
+    canonical_durable_json_bytes,
     copy_durable_metadata,
     copy_label_map,
     copy_session_metadata,
@@ -324,3 +326,64 @@ def test_limit_diagnostic_rejects_mutated_numeric_authority(value) -> None:
     assert "durable_value_error_limit" not in payload
     assert "durable_value_error_observed_lower_bound" not in payload
     assert "private-bound" not in json.dumps(payload)
+
+
+def _fingerprint_material(request: Any) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "provider_name": "provider",
+        "request": request.model_dump(mode="json"),
+    }
+
+
+def test_request_fingerprint_digest_is_the_document_bounded_digest() -> None:
+    from hashlib import sha256
+
+    from cayu.providers.base import ModelRequest
+    from cayu.runtime._live_model_attempt import _model_request_fingerprint
+
+    request = ModelRequest(
+        model="m",
+        messages=[
+            Message.text("user", 'caf\u00e9 "quoted"\n'),
+            Message.tool_call(
+                tool_call_id="call_1",
+                tool_name="echo",
+                arguments={"whole": 1e18, "fraction": 1.5e-7, "tenth": 0.1, "zero": 0.0, "n": -3},
+            ),
+        ],
+        options={"temperature": 0.25, "b": [1.0, 2.5], "a": None},
+    )
+    # Fingerprint-specific bounds must preserve the canonical encoding and digest.
+    document_bounded = canonical_durable_json_bytes(
+        _fingerprint_material(request), "model_request_fingerprint"
+    )
+    assert (
+        _model_request_fingerprint(provider_name="provider", model_request=request)
+        == sha256(document_bounded).hexdigest()
+    )
+
+
+def test_request_fingerprint_is_not_held_to_one_durable_document() -> None:
+    from hashlib import sha256
+
+    from cayu.providers.base import ModelRequest
+    from cayu.runtime._live_model_attempt import _model_request_fingerprint
+
+    message_bytes = 1024 * 1024
+    messages = [
+        Message.text("user", f"{index}:" + "x" * message_bytes)
+        for index in range(DURABLE_DOCUMENT_LIMITS.max_bytes // message_bytes + 1)
+    ]
+    request = ModelRequest(model="m", messages=messages)
+    material = _fingerprint_material(request)
+    with pytest.raises(DurableValueError) as caught:
+        canonical_durable_json_bytes(material, "model_request_fingerprint")
+    assert caught.value.code == "json_value_too_large"
+    expected = json.dumps(
+        material, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")
+    assert (
+        _model_request_fingerprint(provider_name="provider", model_request=request)
+        == sha256(expected).hexdigest()
+    )

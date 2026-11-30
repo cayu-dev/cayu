@@ -3444,6 +3444,55 @@ def test_postgres_session_store_rejects_duplicate_sessions_and_mismatched_events
     _run(postgres_dsn, ops)
 
 
+def test_postgres_session_reads_hand_json_columns_to_the_row_cache_as_text(
+    postgres_dsn, monkeypatch
+):
+    from pathlib import Path
+
+    import cayu.storage as storage
+    from cayu.storage import _postgres_support as pg_support
+
+    # A read that selected the insert column list would hand decoded JSONB to
+    # the cache, which then walks the decoded value to key the row.
+    selects = [
+        path.name
+        for path in sorted(Path(storage.__file__).parent.glob("*.py"))
+        if "SELECT {pg_support.SESSION_COLUMNS}" in path.read_text(encoding="utf-8")
+    ]
+    assert selects == []
+    assert pg_support.SESSION_ROW_COLUMNS.endswith("invocation::text, metadata::text")
+
+    json_column_types: list[tuple[type, type]] = []
+    session_from_row = pg_support.session_from_row
+
+    def recording(row, **kwargs):
+        json_column_types.append((type(row[-2]), type(row[-1])))
+        return session_from_row(row, **kwargs)
+
+    monkeypatch.setattr(pg_support, "session_from_row", recording)
+
+    async def ops(store):
+        parent = await store.create(
+            RunRequest(
+                agent_name="builder",
+                session_id="sess_text_columns",
+                messages=[Message.text("user", "build")],
+                metadata={"nested": [1, {"deep": ["a"]}]},
+            ),
+            identity=_identity(),
+        )
+        json_column_types.clear()
+        loaded = await store.load(parent.id)
+        assert loaded is not None and loaded.metadata["nested"] == [1, {"deep": ["a"]}]
+        assert parent.id in await store.load_sessions([parent.id])
+        assert [s.id for s in (await store.list_sessions(SessionQuery())).sessions] == [parent.id]
+        await store.count_child_runs([loaded])
+
+    _run(postgres_dsn, ops)
+    assert len(json_column_types) >= 3
+    assert set(json_column_types) == {(str, str)}
+
+
 def test_postgres_session_store_lists_sessions_with_filters_and_pagination(postgres_dsn):
     async def ops(store):
         await store.create(
