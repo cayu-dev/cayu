@@ -450,28 +450,26 @@ def test_a_tree_a_deletion_guard_refuses_keeps_its_roots_dependents(backend, mon
         store = backend.open(backend.location())
         await _session(store, "tree")
         await _session(store, "tree-child", parent="tree", labelled=False)
-        name = (
-            "_require_session_deletable_unlocked"
-            if backend.kind == "sqlite"
-            else "_require_session_deletable"
-        )
-        original = getattr(type(store), name)
-
-        def refuse(session) -> None:
-            # As an active context-view pin on the child refuses its deletion.
-            if session.id == "tree-child":
-                raise ValueError("Session has an active context-view retention pin.")
-
+        # As an active context-view pin on the child refuses its deletion.
+        pinned = ValueError("Session has an active context-view retention pin.")
         if backend.kind == "sqlite":
+            name = "_require_session_deletable_unlocked"
+            original = getattr(type(store), name)
 
             def guarded(self, session, **kwargs):
-                refuse(session)
+                if session.id == "tree-child":
+                    raise pinned
                 return original(self, session, **kwargs)
         else:
+            name = "_session_deletion_failures"
+            original = getattr(type(store), name)
 
-            async def guarded(self, cur, session, **kwargs):
-                refuse(session)
-                return await original(self, cur, session, **kwargs)
+            async def guarded(self, cur, items, **kwargs):
+                failures = await original(self, cur, items, **kwargs)
+                for session, _receipt in items:
+                    if session.id == "tree-child":
+                        failures.setdefault(session.id, pinned)
+                return failures
 
         monkeypatch.setattr(type(store), name, guarded)
         dependent = Dependent()

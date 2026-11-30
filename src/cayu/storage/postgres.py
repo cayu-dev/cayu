@@ -2125,16 +2125,14 @@ class PostgresSessionStore(
         await self._ensure_ready()
         async with self._connection() as conn, conn.cursor() as cur:
             await self._lock_closure_lineage(cur)
-            # The claims share no session, so one read of their owners serves each.
-            owners = await self._closure_lineage_owners(cur, _disjoint_closure_targets(documents))
+            claimed = await self._claim_session_closure_progresses(
+                cur, documents, finished_only=finished_only
+            )
             bounds: dict[tuple[int, int], list[str]] = {}
-            for progress in documents:
-                if await self._claim_session_closure_progress_in_transaction(
-                    cur, progress, finished_only=finished_only, owners=owners
-                ):
-                    bounds.setdefault((progress["max_records"], progress["max_bytes"]), []).extend(
-                        _closure_progress_targets(progress)
-                    )
+            for progress in claimed:
+                bounds.setdefault((progress["max_records"], progress["max_bytes"]), []).extend(
+                    _closure_progress_targets(progress)
+                )
             inventories: dict[str, dict[str, Any]] = {}
             for (max_records, max_bytes), targets in bounds.items():
                 read = await self._load_session_closure_records_set(
@@ -2148,64 +2146,92 @@ class PostgresSessionStore(
                     inventories[target_id] = closure_record_result(read, target_id)
         return inventories
 
-    async def _claim_session_closure_progress_in_transaction(
-        self,
-        cur: Any,
-        progress: dict[str, Any],
-        *,
-        finished_only: bool,
-        owners: tuple[dict[str, Any], ...],
-    ) -> bool:
-        """Claim one closure's lineage; whether it is new, its targets' records still to read."""
+    async def _claim_session_closure_progresses(
+        self, cur: Any, documents: Sequence[dict[str, Any]], *, finished_only: bool
+    ) -> list[dict[str, Any]]:
+        """Claim each closure's lineage, checked for the set in a few statements.
 
-        targets = _closure_progress_targets(progress)
-        if finished_only:
-            root = await self._load_for_update(cur, progress["root_session_id"])
-            if root is None or root.status not in {
-                SessionStatus.COMPLETED,
-                SessionStatus.FAILED,
-            }:
-                raise ValueError("Only completed or failed sessions can be deleted.")
-        for owner in _closure_owners_of(owners, targets):
-            if (owner["root_session_id"], owner["plan_id"]) == (
-                progress["root_session_id"],
-                progress["plan_id"],
-            ):
-                _validate_closure_progress_update(owner, progress)
-                return False
-            _check_closure_lineage_owner(owner, targets)
+        Returns the claims that are new; their targets' records are still to read.
+        """
+
+        # The claims share no session, so one read of each kind serves them all.
+        all_targets = sorted(_disjoint_closure_targets(documents))
+        owners = await self._closure_lineage_owners(cur, all_targets)
         await cur.execute(
-            "SELECT id, parent_session_id FROM cayu_sessions WHERE id = ANY(%s) FOR UPDATE",
-            (list(targets),),
+            "SELECT id, parent_session_id FROM cayu_sessions WHERE id = ANY(%s::text[]) "
+            "ORDER BY id FOR UPDATE",
+            (all_targets,),
         )
         parents = dict(await cur.fetchall())
-        if progress["root_session_id"] not in parents:
-            raise ValueError("Closure root disappeared before lineage admission.")
-        for item in progress["descendants"]:
-            if parents.get(item["session_id"]) != item["parent_session_id"]:
-                raise ValueError("Child lineage changed before closure admission.")
-        if progress["phase"] in {"recursive", "reject"}:
-            expected = {
-                (item["session_id"], item["parent_session_id"]) for item in progress["descendants"]
-            }
-            await cur.execute(
-                "SELECT id, parent_session_id FROM cayu_sessions "
-                "WHERE parent_session_id = ANY(%s) LIMIT %s",
-                (list(targets), len(expected) + 1),
-            )
-            if set(await cur.fetchall()) != expected:
-                raise ValueError("Child lineage changed before closure admission.")
-        for target_id in targets:
-            target = await self._load_for_update(cur, target_id)
-            if target is None:
-                raise ValueError("Closure target disappeared before admission.")
-            await self._require_session_erasure_quiescence(cur, target)
+        sessions = await page_read_ops.load_sessions(cur, list(parents))
+        checked = [
+            progress for progress in documents if progress["phase"] in {"recursive", "reject"}
+        ]
+        expected_count = sum(len(progress["descendants"]) for progress in checked)
         await cur.execute(
-            "INSERT INTO cayu_session_closure_progress "
-            "(root_session_id, plan_id, progress_json) VALUES (%s, %s, %s)",
-            (progress["root_session_id"], progress["plan_id"], Jsonb(progress)),
+            "SELECT id, parent_session_id FROM cayu_sessions "
+            "WHERE parent_session_id = ANY(%s::text[]) LIMIT %s",
+            (
+                sorted(
+                    target for progress in checked for target in _closure_progress_targets(progress)
+                ),
+                expected_count + 1,
+            ),
         )
-        return True
+        children = await cur.fetchall()
+        if len(children) > expected_count:
+            raise ValueError("Child lineage changed before closure admission.")
+        quiescence = await self._erasure_quiescence_failures(cur, list(sessions.values()))
+        claimed = []
+        for progress in documents:
+            targets = _closure_progress_targets(progress)
+            if finished_only:
+                root = sessions.get(progress["root_session_id"])
+                if root is None or root.status not in {
+                    SessionStatus.COMPLETED,
+                    SessionStatus.FAILED,
+                }:
+                    raise ValueError("Only completed or failed sessions can be deleted.")
+            owned = False
+            for owner in _closure_owners_of(owners, targets):
+                if (owner["root_session_id"], owner["plan_id"]) == (
+                    progress["root_session_id"],
+                    progress["plan_id"],
+                ):
+                    _validate_closure_progress_update(owner, progress)
+                    owned = True
+                    break
+                _check_closure_lineage_owner(owner, targets)
+            if owned:
+                continue
+            if progress["root_session_id"] not in parents:
+                raise ValueError("Closure root disappeared before lineage admission.")
+            for item in progress["descendants"]:
+                if parents.get(item["session_id"]) != item["parent_session_id"]:
+                    raise ValueError("Child lineage changed before closure admission.")
+            if progress["phase"] in {"recursive", "reject"}:
+                expected = {
+                    (item["session_id"], item["parent_session_id"])
+                    for item in progress["descendants"]
+                }
+                if {(child, parent) for child, parent in children if parent in targets} != expected:
+                    raise ValueError("Child lineage changed before closure admission.")
+            for target_id in sorted(targets):
+                if target_id not in sessions:
+                    raise ValueError("Closure target disappeared before admission.")
+                if target_id in quiescence:
+                    raise quiescence[target_id]
+            claimed.append(progress)
+        if claimed:
+            await cur.executemany(
+                "INSERT INTO cayu_session_closure_progress "
+                "(root_session_id, plan_id, progress_json) VALUES (%s, %s, %s)",
+                [
+                    (progress["root_session_id"], progress["plan_id"], Jsonb(progress))
+                    for progress in claimed
+                ],
+            )
+        return claimed
 
     async def release_session_closure_progress(self, session_id: str, plan_id: str) -> bool:
         session_id = require_clean_nonblank(session_id, "session_id")
@@ -2350,172 +2376,265 @@ class PostgresSessionStore(
 
     async def _require_session_erasure_quiescence(self, cur, session: Session) -> None:
         """Shared admission for closure and final deletion; no mutations."""
+        failure = (await self._erasure_quiescence_failures(cur, (session,))).get(session.id)
+        if failure is not None:
+            raise failure
+
+    async def _erasure_quiescence_failures(
+        self, cur: Any, sessions: Sequence[Session]
+    ) -> dict[str, Exception]:
+        """What refuses erasing each of ``sessions``, read for the set in a few statements.
+
+        Sessions are checked in groups whose checkpoints and retained operation
+        records hold no more stored bytes than one durable document, the most a single
+        session's check already holds; a session larger than that is a group alone.
+        """
+
+        from cayu._validation import DURABLE_DOCUMENT_LIMITS
+
+        sessions = list({session.id: session for session in sessions}.values())
+        if not sessions:
+            return {}
         await cur.execute(
-            "SELECT 1 FROM cayu_external_waits WHERE session_id=%s "
-            "AND session_instance_id=%s AND pending_handoff=1 LIMIT 1",
-            (session.id, session.instance_id),
+            "SELECT target.id, COALESCE((SELECT octet_length(checkpoint.state::text) + "
+            "COALESCE(octet_length(ledger.ledger::text), 0) FROM "
+            + locked_reads.CHECKPOINT_WITH_RECEIPT_LEDGER_JOIN
+            + " WHERE checkpoint.session_id = target.id), 0) + "
+            "COALESCE((SELECT SUM(LEAST(octet_length(record::text), %s)) "
+            "FROM cayu_session_operations WHERE session_id = target.id "
+            "AND (idempotency_key LIKE 'tool-effect:%%' "
+            "OR idempotency_key LIKE 'session-export:%%' "
+            "OR idempotency_key LIKE 'producer-output:%%' "
+            "OR idempotency_key LIKE 'session-continuation:%%')), 0) "
+            "FROM unnest(%s::text[]) AS target(id)",
+            (8 * DURABLE_DOCUMENT_LIMITS.max_bytes, [session.id for session in sessions]),
         )
-        if await cur.fetchone() is not None:
-            raise ValueError("Session has a pending external-wait handoff.")
+        sizes = dict(await cur.fetchall())
+        by_id = {session.id: session for session in sessions}
+        failures: dict[str, Exception] = {}
+        group: list[Session] = []
+        held = 0
+        for session_id, size in sizes.items():
+            if group and held + size > DURABLE_DOCUMENT_LIMITS.max_bytes:
+                failures.update(await self._erasure_quiescence_group_failures(cur, group))
+                group, held = [], 0
+            group.append(by_id[session_id])
+            held += size
+        if group:
+            failures.update(await self._erasure_quiescence_group_failures(cur, group))
+        return failures
+
+    async def _erasure_quiescence_group_failures(
+        self, cur: Any, sessions: Sequence[Session]
+    ) -> dict[str, Exception]:
         from cayu._validation import DURABLE_DOCUMENT_LIMITS
         from cayu.collaboration import _session_export_store as session_exports
+        from cayu.runtime._producer_output_store import require_erasure_quiescence
         from cayu.sessions import _session_continuation_store as continuations
         from cayu.sessions._closure_records import require_terminal_protected_effect
 
-        session_id = session.id
-        export_records: dict[str, dict[str, Any]] = {}
-        continuation_records: dict[str, dict[str, Any]] = {}
-        producer_records = {}
-        after_key = ""
+        ids = [session.id for session in sessions]
+        failures: dict[str, Exception] = {}
+        await cur.execute(
+            "SELECT DISTINCT session_id FROM cayu_external_waits WHERE pending_handoff=1 "
+            "AND (session_id, session_instance_id) IN "
+            "(SELECT * FROM unnest(%s::text[], %s::text[]))",
+            (ids, [session.instance_id for session in sessions]),
+        )
+        for (session_id,) in await cur.fetchall():
+            failures[session_id] = ValueError("Session has a pending external-wait handoff.")
+        instance_ids = {session.id: session.instance_id for session in sessions}
+        export_records: dict[str, dict[str, dict[str, Any]]] = {sid: {} for sid in ids}
+        continuation_records: dict[str, dict[str, dict[str, Any]]] = {sid: {} for sid in ids}
+        producer_records: dict[str, dict[str, Any]] = {sid: {} for sid in ids}
+        after: tuple[str, str] = ("", "")
         while True:
             # Read one bounded document at a time, allowing JSON text overhead.
             # The shared validator applies the durable document limit.
             await cur.execute(
-                "SELECT idempotency_key, CASE WHEN octet_length(record::text) <= %s "
-                "THEN record END FROM cayu_session_operations "
-                "WHERE session_id = %s AND (idempotency_key LIKE 'tool-effect:%%' "
+                "SELECT session_id, idempotency_key, "
+                "CASE WHEN octet_length(record::text) <= %s THEN record END "
+                "FROM cayu_session_operations "
+                "WHERE session_id = ANY(%s::text[]) AND (idempotency_key LIKE 'tool-effect:%%' "
                 "OR idempotency_key LIKE 'session-export:%%' "
                 "OR idempotency_key LIKE 'producer-output:%%' "
                 "OR idempotency_key LIKE 'session-continuation:%%') "
-                "AND idempotency_key > %s ORDER BY idempotency_key LIMIT 1",
-                (8 * DURABLE_DOCUMENT_LIMITS.max_bytes, session_id, after_key),
+                "AND (session_id, idempotency_key) > (%s, %s) "
+                "ORDER BY session_id, idempotency_key LIMIT 1",
+                (8 * DURABLE_DOCUMENT_LIMITS.max_bytes, ids, *after),
             )
             effects = await cur.fetchall()
-            for key, raw in effects:
-                if key.startswith(continuations.CONTINUATION_OPERATION_PREFIX):
-                    continuations.collect_retained_record(continuation_records, key, raw)
-                elif key.startswith("producer-output:"):
-                    producer_records[key] = raw
-                elif key.startswith(session_exports.OPERATION_PREFIX):
-                    if type(raw) is not dict:
-                        raise ValueError("Session export retention evidence is malformed.")
-                    export_records[key] = raw
-                else:
-                    require_terminal_protected_effect(session_id, session.instance_id, key, raw)
             if not effects:
                 break
-            after_key = effects[-1][0]
-        if session.status in DELETE_BLOCKED_SESSION_STATUSES:
-            raise ValueError("Session closure requires a non-running target.")
+            for session_id, key, raw in effects:
+                if session_id in failures:
+                    continue
+                try:
+                    if key.startswith(continuations.CONTINUATION_OPERATION_PREFIX):
+                        continuations.collect_retained_record(
+                            continuation_records[session_id], key, raw
+                        )
+                    elif key.startswith("producer-output:"):
+                        producer_records[session_id][key] = raw
+                    elif key.startswith(session_exports.OPERATION_PREFIX):
+                        if type(raw) is not dict:
+                            raise ValueError("Session export retention evidence is malformed.")
+                        export_records[session_id][key] = raw
+                    else:
+                        require_terminal_protected_effect(
+                            session_id, instance_ids[session_id], key, raw
+                        )
+                except Exception as exc:
+                    failures[session_id] = exc
+            after = (effects[-1][0], effects[-1][1])
         await cur.execute(
-            "SELECT 1 FROM cayu_persisted_event_side_effects "
-            "WHERE session_id = %s AND status = 'leased' LIMIT 1",
-            (session_id,),
+            "SELECT DISTINCT session_id FROM cayu_persisted_event_side_effects "
+            "WHERE session_id = ANY(%s::text[]) AND status = 'leased'",
+            (ids,),
         )
-        if await cur.fetchone() is not None:
-            raise ValueError("Session closure requires settled event side-effect deliveries.")
-        checkpoint = await self._load_checkpoint(cur, session_id)
+        leased = {row[0] for row in await cur.fetchall()}
+        checkpoints = {
+            session_id: locked_reads.decode_checkpoint_row(row)
+            for session_id, row in (await page_read_ops.load_checkpoints(cur, ids)).items()
+        }
         deletion_now = await self._session_store_now(cur)
-        from cayu.runtime._producer_output_store import require_erasure_quiescence
-
-        require_erasure_quiescence(session=session, checkpoint=checkpoint, records=producer_records)
-        continuations.require_erasure_quiescence(
-            session=session, checkpoint=checkpoint, records=continuation_records
-        )
-        session_exports.require_erasure_quiescence(
-            session=session, checkpoint=checkpoint, export_records=export_records
-        )
-        active_recovery_claim_id = _active_unexpired_incomplete_recovery_claim_id(
-            checkpoint,
-            now=deletion_now,
-        )
-        if active_recovery_claim_id is not None:
-            raise ValueError(
-                "Cannot delete a session while incomplete-session recovery claim "
-                f"{active_recovery_claim_id} is active: {session_id}"
-            )
-        run_operation = _session_run_operation_from_checkpoint(checkpoint)
-        if run_operation is not None:
-            raise ValueError(
-                "Cannot delete a session while terminal publication "
-                f"{run_operation.operation_id} is incomplete: {session_id}"
-            )
-        if _queued_dispatch_terminal_receipts_from_checkpoint(checkpoint):
-            raise ValueError(
-                "Cannot delete a session while queued dispatch terminal "
-                f"acknowledgement is incomplete: {session_id}"
-            )
         await cur.execute(
-            "SELECT event FROM cayu_events "
-            "WHERE session_id = %s AND event_type = ANY(%s) "
-            "ORDER BY session_order DESC LIMIT %s",
+            "SELECT session_id, event FROM (SELECT session_id, event, ROW_NUMBER() OVER "
+            "(PARTITION BY session_id ORDER BY session_order DESC) AS evidence_rank "
+            "FROM cayu_events WHERE session_id = ANY(%s::text[]) AND event_type = ANY(%s)) "
+            "AS evidence WHERE evidence_rank <= %s ORDER BY session_id, evidence_rank",
             (
-                session_id,
+                ids,
                 [str(event_type) for event_type in _TERMINAL_PUBLICATION_EVIDENCE_EVENT_TYPES],
                 _TERMINAL_PUBLICATION_EVIDENCE_QUERY_LIMIT,
             ),
         )
-        terminal_publication_block = _terminal_publication_delete_block_reason(
-            session=session,
-            checkpoint=checkpoint,
-            evidence_events=[
-                pg_stored_events.event_from_document(row[0]) for row in await cur.fetchall()
-            ],
+        evidence: dict[str, list[Any]] = {}
+        for session_id, event in await cur.fetchall():
+            evidence.setdefault(session_id, []).append(event)
+        await cur.execute(
+            "SELECT DISTINCT session_id FROM cayu_session_operations "
+            "WHERE session_id = ANY(%s::text[]) AND idempotency_key = %s",
+            (ids, MODEL_COMPLETION_ACTIVE_STAGE_STORAGE_KEY),
         )
-        if terminal_publication_block is not None:
-            raise ValueError(
-                f"Cannot delete a session while {terminal_publication_block}: {session_id}"
-            )
-        active_operation_id = _active_unexpired_session_operation_id(
-            checkpoint,
-            now=deletion_now,
+        active_stages = {row[0] for row in await cur.fetchall()}
+        await cur.execute(
+            """
+            SELECT DISTINCT unsettled.publication_session_id FROM (
+                SELECT identity.publication_session_id
+                FROM cayu_budget_reservation_identities AS identity
+                LEFT JOIN cayu_events AS event
+                  ON event.session_id = identity.publication_session_id
+                 AND event.event_type IN (
+                     'budget.reconciled',
+                     'budget.reservation_released'
+                 )
+                 AND event.payload ->> 'reservation_id'
+                     = identity.reservation_id
+                LEFT JOIN cayu_persisted_event_side_effects AS delivery
+                  ON delivery.session_id = event.session_id
+                 AND delivery.event_id = event.event_id
+                WHERE identity.publication_session_id = ANY(%s::text[])
+                GROUP BY identity.publication_session_id, identity.reservation_id
+                HAVING COUNT(event.event_id) <> 1
+                    OR COUNT(*) FILTER (
+                        WHERE delivery.status = 'delivered'
+                    ) <> 1
+            ) AS unsettled
+            """,
+            (ids,),
         )
-        if active_operation_id is not None:
-            raise ValueError(
-                "Cannot delete a session while durable operation "
-                f"{active_operation_id} is active: {session_id}"
+        unsettled_budgets = {row[0] for row in await cur.fetchall()}
+
+        def check(session: Session) -> None:
+            session_id = session.id
+            if session.status in DELETE_BLOCKED_SESSION_STATUSES:
+                raise ValueError("Session closure requires a non-running target.")
+            if session_id in leased:
+                raise ValueError("Session closure requires settled event side-effect deliveries.")
+            checkpoint = checkpoints.get(session_id)
+            require_erasure_quiescence(
+                session=session, checkpoint=checkpoint, records=producer_records[session_id]
             )
-        completion_result_publication_block = (
-            _completion_result_event_publication_delete_block_reason(
+            continuations.require_erasure_quiescence(
+                session=session,
+                checkpoint=checkpoint,
+                records=continuation_records[session_id],
+            )
+            session_exports.require_erasure_quiescence(
+                session=session, checkpoint=checkpoint, export_records=export_records[session_id]
+            )
+            active_recovery_claim_id = _active_unexpired_incomplete_recovery_claim_id(
                 checkpoint,
                 now=deletion_now,
             )
-        )
-        if completion_result_publication_block is not None:
-            raise ValueError(
-                f"Cannot delete a session while {completion_result_publication_block}: {session_id}"
+            if active_recovery_claim_id is not None:
+                raise ValueError(
+                    "Cannot delete a session while incomplete-session recovery claim "
+                    f"{active_recovery_claim_id} is active: {session_id}"
+                )
+            run_operation = _session_run_operation_from_checkpoint(checkpoint)
+            if run_operation is not None:
+                raise ValueError(
+                    "Cannot delete a session while terminal publication "
+                    f"{run_operation.operation_id} is incomplete: {session_id}"
+                )
+            if _queued_dispatch_terminal_receipts_from_checkpoint(checkpoint):
+                raise ValueError(
+                    "Cannot delete a session while queued dispatch terminal "
+                    f"acknowledgement is incomplete: {session_id}"
+                )
+            terminal_publication_block = _terminal_publication_delete_block_reason(
+                session=session,
+                checkpoint=checkpoint,
+                evidence_events=[
+                    pg_stored_events.event_from_document(event)
+                    for event in evidence.get(session_id, ())
+                ],
             )
-        await cur.execute(
-            "SELECT 1 FROM cayu_session_operations WHERE session_id = %s AND idempotency_key = %s",
-            (
-                session_id,
-                MODEL_COMPLETION_ACTIVE_STAGE_STORAGE_KEY,
-            ),
-        )
-        if await cur.fetchone() is not None:
-            raise ValueError(
-                f"Cannot delete a session while a model-completion stage is active: {session_id}"
+            if terminal_publication_block is not None:
+                raise ValueError(
+                    f"Cannot delete a session while {terminal_publication_block}: {session_id}"
+                )
+            active_operation_id = _active_unexpired_session_operation_id(
+                checkpoint,
+                now=deletion_now,
             )
-        await cur.execute(
-            """
-            SELECT identity.reservation_id
-            FROM cayu_budget_reservation_identities AS identity
-            LEFT JOIN cayu_events AS event
-              ON event.session_id = identity.publication_session_id
-             AND event.event_type IN (
-                 'budget.reconciled',
-                 'budget.reservation_released'
-             )
-             AND event.payload ->> 'reservation_id'
-                 = identity.reservation_id
-            LEFT JOIN cayu_persisted_event_side_effects AS delivery
-              ON delivery.session_id = event.session_id
-             AND delivery.event_id = event.event_id
-            WHERE identity.publication_session_id = %s
-            GROUP BY identity.reservation_id
-            HAVING COUNT(event.event_id) <> 1
-                OR COUNT(*) FILTER (
-                    WHERE delivery.status = 'delivered'
-                ) <> 1
-            LIMIT 1
-            """,
-            (session_id,),
-        )
-        if await cur.fetchone() is not None:
-            raise ValueError(
-                "Cannot delete a session while a budget settlement audit "
-                f"event is pending: {session_id}"
+            if active_operation_id is not None:
+                raise ValueError(
+                    "Cannot delete a session while durable operation "
+                    f"{active_operation_id} is active: {session_id}"
+                )
+            completion_result_publication_block = (
+                _completion_result_event_publication_delete_block_reason(
+                    checkpoint,
+                    now=deletion_now,
+                )
             )
+            if completion_result_publication_block is not None:
+                raise ValueError(
+                    "Cannot delete a session while "
+                    f"{completion_result_publication_block}: {session_id}"
+                )
+            if session_id in active_stages:
+                raise ValueError(
+                    "Cannot delete a session while a model-completion stage is active: "
+                    f"{session_id}"
+                )
+            if session_id in unsettled_budgets:
+                raise ValueError(
+                    "Cannot delete a session while a budget settlement audit "
+                    f"event is pending: {session_id}"
+                )
+
+        for session in sessions:
+            if session.id in failures:
+                continue
+            try:
+                check(session)
+            except Exception as exc:
+                failures[session.id] = exc
+        return failures
 
     async def validate_session_closure_admission(self, session_id: str) -> None:
         session_id = require_clean_nonblank(session_id, "session_id")
@@ -2671,48 +2790,68 @@ class PostgresSessionStore(
         session: Session,
         *,
         closure_receipt: dict[str, Any] | None = None,
-        owners: tuple[dict[str, Any], ...] | None = None,
     ) -> None:
-        """Check deletion guards that do not depend on remaining child edges.
+        """Check deletion guards that do not depend on remaining child edges."""
 
-        ``owners`` is a read of closure owners that covers this session, if one was made.
-        """
-
-        session_id = session.id
-        for owner in (
-            await self._closure_lineage_owners(cur, (session_id,))
-            if owners is None
-            else _closure_owners_of(owners, (session_id,))
-        ):
-            _check_closure_lineage_owner(owner, (session_id,), closure_receipt)
-        await cur.execute(
-            "SELECT 1 FROM cayu_session_closure_progress AS p "
-            "JOIN cayu_sessions AS child ON child.id = p.root_session_id "
-            "WHERE child.parent_session_id = %s LIMIT 1",
-            (session_id,),
+        failure = (await self._deletion_admission_failures(cur, ((session, closure_receipt),))).get(
+            session.id
         )
-        if await cur.fetchone() is not None:
-            raise ValueError("Session lineage is owned by an unfinished recursive closure.")
-        if closure_receipt is not None and closure_receipt.get("operation") == "recursive":
-            expected_parent = closure_receipt.get("original_parent_session_id")
-            if type(expected_parent) is not str or session.parent_session_id != expected_parent:
-                raise ValueError("Recursive closure child parent identity conflict.")
-        if session.status in DELETE_BLOCKED_SESSION_STATUSES:
-            raise ValueError(
-                f"Cannot delete a session while it is {session.status}; "
-                f"interrupt it first: {session_id}"
-            )
+        if failure is not None:
+            raise failure
+
+    async def _deletion_admission_failures(
+        self,
+        cur: Any,
+        items: Sequence[tuple[Session, dict[str, Any] | None]],
+    ) -> dict[str, Exception]:
+        """What refuses deleting each session, before child edges, read for the set."""
+
+        ids = [session.id for session, _receipt in items]
+        owners = await self._closure_lineage_owners(cur, ids)
+        await cur.execute(
+            "SELECT DISTINCT child.parent_session_id FROM cayu_session_closure_progress AS p "
+            "JOIN cayu_sessions AS child ON child.id = p.root_session_id "
+            "WHERE child.parent_session_id = ANY(%s::text[])",
+            (ids,),
+        )
+        owned_below = {row[0] for row in await cur.fetchall()}
+        pinned: set[str | None] = set()
         if self.context_view_version is not None:
             await cur.execute(
-                "SELECT 1 FROM cayu_context_view_selections s "
+                "SELECT DISTINCT v.source_session_id FROM cayu_context_view_selections s "
                 "LEFT JOIN cayu_context_views v ON v.view_id = s.view_id "
-                "WHERE (v.source_session_id = %s OR v.view_id IS NULL) "
+                "WHERE (v.source_session_id = ANY(%s::text[]) OR v.view_id IS NULL) "
                 "AND s.state IN ('selected', 'adopted', 'transferred') "
-                "AND (s.state <> 'selected' OR s.expires_at_ms > %s) LIMIT 1",
-                (session_id, int(self._clock().timestamp() * 1000)),
+                "AND (s.state <> 'selected' OR s.expires_at_ms > %s)",
+                (ids, int(self._clock().timestamp() * 1000)),
             )
-            if await cur.fetchone() is not None:
-                raise ValueError("Session has an active context-view retention pin.")
+            pinned = {row[0] for row in await cur.fetchall()}
+        failures: dict[str, Exception] = {}
+        for session, closure_receipt in items:
+            session_id = session.id
+            try:
+                for owner in _closure_owners_of(owners, (session_id,)):
+                    _check_closure_lineage_owner(owner, (session_id,), closure_receipt)
+                if session_id in owned_below:
+                    raise ValueError("Session lineage is owned by an unfinished recursive closure.")
+                if closure_receipt is not None and closure_receipt.get("operation") == "recursive":
+                    expected_parent = closure_receipt.get("original_parent_session_id")
+                    if (
+                        type(expected_parent) is not str
+                        or session.parent_session_id != expected_parent
+                    ):
+                        raise ValueError("Recursive closure child parent identity conflict.")
+                if session.status in DELETE_BLOCKED_SESSION_STATUSES:
+                    raise ValueError(
+                        f"Cannot delete a session while it is {session.status}; "
+                        f"interrupt it first: {session_id}"
+                    )
+                # A selection whose view is gone pins every session, as one read finds it.
+                if session_id in pinned or None in pinned:
+                    raise ValueError("Session has an active context-view retention pin.")
+            except Exception as exc:
+                failures[session_id] = exc
+        return failures
 
     async def _delete_session_in_transaction(
         self,
@@ -2755,35 +2894,73 @@ class PostgresSessionStore(
         closure_receipt: dict[str, Any] | None,
         check_child_edges: bool,
         deleting: Sequence[str] = (),
-        owners: tuple[dict[str, Any], ...] | None = None,
     ) -> None:
         """Every guard on deleting ``session``; children in ``deleting`` go with it."""
 
-        session_id = session.id
+        failure = (
+            await self._session_deletion_failures(
+                cur,
+                ((session, closure_receipt),),
+                check_child_edges=check_child_edges,
+                deleting=deleting,
+            )
+        ).get(session.id)
+        if failure is not None:
+            raise failure
+
+    async def _session_deletion_failures(
+        self,
+        cur: Any,
+        items: Sequence[tuple[Session, dict[str, Any] | None]],
+        *,
+        check_child_edges: bool,
+        deleting: Sequence[str] = (),
+    ) -> dict[str, Exception]:
+        """What refuses deleting each session, read for the set in a few statements.
+
+        Children in ``deleting`` go with their parents, so they aren't remaining edges.
+        """
+
+        ids = [session.id for session, _receipt in items]
         deleting = list(deleting)
-        await self._require_session_deletion_admission(
-            cur, session, closure_receipt=closure_receipt, owners=owners
-        )
+        failures = await self._deletion_admission_failures(cur, items)
         await cur.execute(
-            "SELECT id FROM cayu_sessions "
-            "WHERE parent_session_id = %s "
+            "SELECT parent_session_id, id FROM cayu_sessions "
+            "WHERE parent_session_id = ANY(%s::text[]) "
             "AND metadata #>> '{subagent,mode}' = %s "
             "AND NOT id = ANY(%s::text[]) "
-            'ORDER BY id COLLATE "C" LIMIT 1',
-            (session_id, "durable", deleting),
+            'ORDER BY parent_session_id, id COLLATE "C"',
+            (ids, "durable", deleting),
         )
-        durable_child = await cur.fetchone()
+        durable_children: dict[str, str] = {}
+        for parent_id, child_id in await cur.fetchall():
+            durable_children.setdefault(parent_id, child_id)
+        with_edges: set[str] = set()
         if check_child_edges:
             await cur.execute(
-                "SELECT 1 FROM cayu_sessions WHERE parent_session_id = %s "
-                "AND NOT id = ANY(%s::text[]) LIMIT 1",
-                (session_id, deleting),
+                "SELECT DISTINCT parent_session_id FROM cayu_sessions "
+                "WHERE parent_session_id = ANY(%s::text[]) AND NOT id = ANY(%s::text[])",
+                (ids, deleting),
             )
-            if await cur.fetchone() is not None:
-                raise ValueError("Closure deletion requires no remaining child edges.")
-        if durable_child is not None:
-            raise ValueError(_durable_subagent_parent_delete_block_reason(durable_child[0]))
-        await self._require_session_erasure_quiescence(cur, session)
+            with_edges = {row[0] for row in await cur.fetchall()}
+        quiescence = await self._erasure_quiescence_failures(
+            cur, [session for session, _receipt in items if session.id not in failures]
+        )
+        for session, _receipt in items:
+            session_id = session.id
+            if session_id in failures:
+                continue
+            if session_id in with_edges:
+                failures[session_id] = ValueError(
+                    "Closure deletion requires no remaining child edges."
+                )
+            elif session_id in durable_children:
+                failures[session_id] = ValueError(
+                    _durable_subagent_parent_delete_block_reason(durable_children[session_id])
+                )
+            elif session_id in quiescence:
+                failures[session_id] = quiescence[session_id]
+        return failures
 
     async def _erase_sessions(
         self, cur: Any, items: Sequence[tuple[Session, dict[str, Any] | None]]
@@ -2850,26 +3027,33 @@ class PostgresSessionStore(
                 async with conn.cursor() as cur:
                     await self._lock_closure_lineage(cur)
                     # One order for every set, so two set deletions can't deadlock.
-                    for session_id in sorted(session_ids):
-                        await cur.execute(
-                            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                            (f"context-view-session:{session_id}",),
-                        )
-                    owners = await self._closure_lineage_owners(cur, session_ids)
-                    admitted = []
-                    for session_id, closure_receipt in items:
-                        session = await self._load_for_update(cur, session_id)
-                        if session is None:
-                            raise ValueError("Closure target disappeared before deletion.")
-                        await self._require_session_deletable(
-                            cur,
-                            session,
-                            closure_receipt=closure_receipt,
-                            check_child_edges=True,
-                            deleting=session_ids,
-                            owners=owners,
-                        )
-                        admitted.append((session, closure_receipt))
+                    await cur.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended("
+                        "'context-view-session:' || target.id, 0)) FROM "
+                        "(SELECT id FROM unnest(%s::text[]) AS id ORDER BY id) AS target",
+                        (session_ids,),
+                    )
+                    await cur.execute(
+                        "SELECT id FROM cayu_sessions WHERE id = ANY(%s::text[]) "
+                        "ORDER BY id FOR UPDATE",
+                        (session_ids,),
+                    )
+                    sessions = await page_read_ops.load_sessions(cur, session_ids)
+                    if len(sessions) != len(session_ids):
+                        raise ValueError("Closure target disappeared before deletion.")
+                    admitted = [
+                        (sessions[session_id], closure_receipt)
+                        for session_id, closure_receipt in items
+                    ]
+                    failures = await self._session_deletion_failures(
+                        cur,
+                        admitted,
+                        check_child_edges=True,
+                        deleting=session_ids,
+                    )
+                    for session_id in session_ids:
+                        if session_id in failures:
+                            raise failures[session_id]
                     if check_only:
                         await conn.rollback()
                         return

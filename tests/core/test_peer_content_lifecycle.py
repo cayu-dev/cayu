@@ -410,13 +410,14 @@ async def test_postgres_peer_append_and_deletion_have_consistent_lock_order(
         allow_append = asyncio.Event()
         append_at_session_lock = asyncio.Event()
         allow_deletion = asyncio.Event()
-        original_quiescence = deletion._require_session_erasure_quiescence
+        original_quiescence = deletion._erasure_quiescence_failures
         original_execute = AsyncCursor.execute
 
-        async def held_deletion(cursor, session):
-            await original_quiescence(cursor, session)
+        async def held_deletion(cursor, sessions):
+            failures = await original_quiescence(cursor, sessions)
             deletion_locked.set()
             await allow_deletion.wait()
+            return failures
 
         async def execute(cursor, statement, parameters=None, **kwargs):
             text = str(statement)
@@ -437,7 +438,7 @@ async def test_postgres_peer_append_and_deletion_have_consistent_lock_order(
                 append_at_session_lock.set()
             return await original_execute(cursor, statement, parameters, **kwargs)
 
-        monkeypatch.setattr(deletion, "_require_session_erasure_quiescence", held_deletion)
+        monkeypatch.setattr(deletion, "_erasure_quiescence_failures", held_deletion)
         monkeypatch.setattr(AsyncCursor, "execute", execute)
 
         async def reached(event, task):
