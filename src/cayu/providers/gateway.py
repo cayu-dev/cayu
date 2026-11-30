@@ -20,7 +20,11 @@ from cayu.providers._credential_boundary import (
     detach_provider_call_traceback,
     detach_provider_stream_traceback,
 )
-from cayu.providers._http import sanitize_provider_cancellation, validate_url
+from cayu.providers._http import (
+    provider_request_timeout,
+    sanitize_provider_cancellation,
+    validate_url,
+)
 from cayu.providers.base import (
     ModelProviderError,
     ModelRequest,
@@ -28,6 +32,7 @@ from cayu.providers.base import (
     ModelStreamEventType,
 )
 from cayu.providers.chat_completions import (
+    DEFAULT_CHAT_COMPLETIONS_TIMEOUT_SECONDS,
     ChatCompletionsProvider,
     ChatCompletionsTransport,
     HttpxChatCompletionsTransport,
@@ -86,7 +91,7 @@ class HttpxGatewayTransport(HttpxChatCompletionsTransport):
                 "GET",
                 url,
                 headers={**headers, "Accept-Encoding": "identity"},
-                timeout=timeout_s,
+                timeout=provider_request_timeout(timeout_s, read=timeout_s),
                 follow_redirects=False,
             ) as response:
                 if response.status_code != 200:
@@ -128,7 +133,7 @@ class GatewayProvider(ChatCompletionsProvider):
         *,
         base_url: str,
         api_key: str | None = None,
-        timeout_s: float = 60.0,
+        timeout_s: float = DEFAULT_CHAT_COMPLETIONS_TIMEOUT_SECONDS,
         stream_deadlines: ProviderStreamDeadlines | None = None,
         transport: GatewayTransport | None = None,
         prompt_cache_key: bool = False,

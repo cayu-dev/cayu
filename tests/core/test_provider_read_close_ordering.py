@@ -236,6 +236,7 @@ def test_completed_read_is_not_misclassified_as_failed_cancellation(source_deadl
     from cayu.providers.deadlines import (
         ProviderDeadlineKind,
         ProviderStreamDeadlineExceeded,
+        ProviderStreamDeadlines,
         current_provider_deadline_controller,
     )
 
@@ -243,6 +244,11 @@ def test_completed_read_is_not_misclassified_as_failed_cancellation(source_deadl
         settled = False
 
         class Provider(ScriptedModelProvider):
+            @property
+            def stream_deadlines(self):
+                # The absolute clock is unset by default; this test moves it.
+                return ProviderStreamDeadlines(absolute_stream_timeout_s=600)
+
             async def stream(self, request):
                 nonlocal settled
                 controller = current_provider_deadline_controller()

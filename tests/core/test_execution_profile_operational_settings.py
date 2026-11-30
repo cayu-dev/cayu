@@ -120,7 +120,10 @@ def test_provider_operational_settings_leave_the_adapter_identity_alone(name: st
 @pytest.mark.parametrize("field", [f.name for f in dataclasses.fields(ProviderStreamDeadlines)])
 def test_every_stream_deadline_is_operational(field: str) -> None:
     deadlines = ProviderStreamDeadlines()
-    changed = dataclasses.replace(deadlines, **{field: _changed(getattr(deadlines, field))})
+    value = getattr(deadlines, field)
+    # The stream capacity is unset by default and takes a whole number when set.
+    new_value = 30 if field == "max_concurrent_streams" and value is None else _changed(value)
+    changed = dataclasses.replace(deadlines, **{field: new_value})
     assert _adapter(OpenAIProvider(api_key="test-key", stream_deadlines=changed)) == _adapter(
         OpenAIProvider(api_key="test-key", stream_deadlines=deadlines)
     )

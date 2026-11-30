@@ -97,6 +97,7 @@ from cayu.providers.base import (
     privacy_safe_provider_option_projection,
 )
 from cayu.providers.deadlines import (
+    PROVIDER_SDK_DEFAULT_TIMEOUT_SECONDS,
     ProviderProgressKind,
     ProviderStreamDeadlines,
     _resolve_provider_stream_deadlines,
@@ -111,7 +112,9 @@ if TYPE_CHECKING:
 # the endpoint appends only "/chat/completions". So OpenAI is ".../v1", Gemini is
 # ".../v1beta/openai", Together is ".../v1", Azure is ".../deployments/<dep>".
 DEFAULT_CHAT_COMPLETIONS_BASE_URL = "https://api.openai.com/v1"
-DEFAULT_CHAT_COMPLETIONS_TIMEOUT_SECONDS = 60.0
+# The OpenAI Python SDK's own default request timeout; Chat Completions endpoints
+# are reached with that SDK more than any other client.
+DEFAULT_CHAT_COMPLETIONS_TIMEOUT_SECONDS = PROVIDER_SDK_DEFAULT_TIMEOUT_SECONDS
 _CHAT_STREAM_POLICY = StreamPolicy(
     max_terminal_repeats=1,
     max_usage_tails=1,
@@ -358,10 +361,10 @@ class ChatCompletionsTransport(Protocol):
         headers: Mapping[str, str],
         payload: Mapping[str, Any],
         timeout_s: float,
-        transport_idle_timeout_s: float,
-        protocol_idle_timeout_s: float,
-        semantic_progress_timeout_s: float,
-        absolute_stream_timeout_s: float,
+        transport_idle_timeout_s: float | None,
+        protocol_idle_timeout_s: float | None,
+        semantic_progress_timeout_s: float | None,
+        absolute_stream_timeout_s: float | None,
     ) -> AsyncIterator[Mapping[str, Any]]:
         """POST a streaming Chat Completions payload and yield decoded SSE data objects."""
 
@@ -390,10 +393,10 @@ class HttpxChatCompletionsTransport:
         headers: Mapping[str, str],
         payload: Mapping[str, Any],
         timeout_s: float,
-        transport_idle_timeout_s: float,
-        protocol_idle_timeout_s: float,
-        semantic_progress_timeout_s: float,
-        absolute_stream_timeout_s: float,
+        transport_idle_timeout_s: float | None,
+        protocol_idle_timeout_s: float | None,
+        semantic_progress_timeout_s: float | None,
+        absolute_stream_timeout_s: float | None,
     ) -> AsyncIterator[Mapping[str, Any]]:
         timeout_s = _validate_timeout_s(timeout_s)
         url = _validate_url(url, "url", allow_http=self.allow_http)

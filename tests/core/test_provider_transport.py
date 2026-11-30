@@ -13,6 +13,7 @@ import asyncio
 import gzip
 import json
 import ssl
+import sys
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -71,7 +72,6 @@ from cayu.providers._sse import (
 )
 from cayu.providers.base import ModelStreamDeadlineError
 from cayu.providers.deadlines import (
-    DEFAULT_MAX_CONCURRENT_PROVIDER_STREAMS,
     ProviderDeadlineKind,
     ProviderStreamDeadlineController,
     ProviderStreamDeadlineExceeded,
@@ -1077,7 +1077,7 @@ async def test_model_provider_transports_pool_for_tool_rounds_and_admitted_strea
         assert MODEL_PROVIDER_KEEPALIVE_EXPIRY_S >= 30
         # The pool never queues a stream that provider stream admission let through.
         max_connections = client._transport._pool._max_connections  # type: ignore[attr-defined]
-        assert max_connections >= DEFAULT_MAX_CONCURRENT_PROVIDER_STREAMS
+        assert max_connections == sys.maxsize  # httpcore stores no cap as maxsize
     finally:
         await transport.aclose()
 

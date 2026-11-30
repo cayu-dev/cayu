@@ -128,10 +128,10 @@ class FixtureOpenAITransport:
         headers: Mapping[str, str],
         payload: Mapping[str, Any],
         timeout_s: float,
-        transport_idle_timeout_s: float,
-        protocol_idle_timeout_s: float,
-        semantic_progress_timeout_s: float,
-        absolute_stream_timeout_s: float,
+        transport_idle_timeout_s: float | None,
+        protocol_idle_timeout_s: float | None,
+        semantic_progress_timeout_s: float | None,
+        absolute_stream_timeout_s: float | None,
     ) -> AsyncIterator[Mapping[str, Any]]:
         del (
             url,

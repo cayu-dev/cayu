@@ -30,10 +30,6 @@ EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "ChatCompletionsProvider": ("cayu.providers.chat_completions", "ChatCompletionsProvider"),
     "ChatCompletionsTransport": ("cayu.providers.chat_completions", "ChatCompletionsTransport"),
-    "DEFAULT_MAX_CONCURRENT_PROVIDER_STREAMS": (
-        "cayu.providers.deadlines",
-        "DEFAULT_MAX_CONCURRENT_PROVIDER_STREAMS",
-    ),
     "DEFAULT_OPENAI_SUBSCRIPTION_BASE_URL": (
         "cayu.providers.openai_subscription",
         "DEFAULT_OPENAI_SUBSCRIPTION_BASE_URL",
@@ -233,7 +229,6 @@ PUBLIC_NAMES = [
     "ChatCompletionsProtocolError",
     "ChatCompletionsProvider",
     "ChatCompletionsTransport",
-    "DEFAULT_MAX_CONCURRENT_PROVIDER_STREAMS",
     "DEFAULT_OPENAI_SUBSCRIPTION_BASE_URL",
     "DEMO_MODEL",
     "DEMO_PROVIDER_NAME",

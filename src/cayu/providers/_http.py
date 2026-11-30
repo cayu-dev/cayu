@@ -62,6 +62,7 @@ from cayu.providers.base import (
     ModelStreamEventType,
 )
 from cayu.providers.deadlines import (
+    PROVIDER_SDK_CONNECT_TIMEOUT_SECONDS,
     ProviderDeadlineKind,
     ProviderStreamDeadlineController,
     ProviderStreamDeadlineExceeded,
@@ -111,10 +112,10 @@ _POST_TERMINAL_DRAIN_SECONDS = 0.05
 # connection lost mid-request fails as a retryable transport error.
 MODEL_PROVIDER_KEEPALIVE_EXPIRY_S = 60.0
 # A model provider client opens as many connections as it has requests in flight.
-# Concurrency is bounded before the request reaches the client, by the process-wide
-# provider stream admission (``ProviderStreamDeadlines.max_concurrent_streams``),
-# which fails fast with a message naming its limit. A smaller connection cap here
-# would queue admitted streams and fail them later on a pool timeout instead.
+# A provider that sets ``ProviderStreamDeadlines.max_concurrent_streams`` bounds
+# concurrency before the request reaches the client, failing fast with a message
+# naming its limit. A connection cap here would queue streams and fail them later
+# on a pool timeout instead.
 MODEL_PROVIDER_MAX_CONNECTIONS: int | None = None
 # httpx's default, restated because a custom keep-alive needs a full Limits.
 _HTTPX_MAX_KEEPALIVE_CONNECTIONS = 20
@@ -530,6 +531,16 @@ async def aclose_transport(transport: object) -> None:
         await aclose()
 
 
+def provider_request_timeout(timeout_s: float, *, read: float | None) -> httpx.Timeout:
+    """``timeout_s`` for each phase, with connecting bounded as the providers' SDKs do."""
+
+    return httpx.Timeout(
+        timeout_s,
+        connect=min(timeout_s, PROVIDER_SDK_CONNECT_TIMEOUT_SECONDS),
+        read=read,
+    )
+
+
 async def post_json(
     *,
     client: httpx.AsyncClient,
@@ -595,7 +606,7 @@ async def request_json(
     try:
         request_kwargs: dict[str, Any] = {
             "headers": dict(headers),
-            "timeout": timeout_s,
+            "timeout": provider_request_timeout(timeout_s, read=timeout_s),
         }
         if payload is not None:
             request_kwargs["json"] = dict(payload)
@@ -668,7 +679,11 @@ async def _read_owned_json_response(
     """
     close_trace = _HttpResponseCloseTrace()
     request_kwargs = {**request_kwargs, "extensions": {"trace": close_trace}}
-    if request_kwargs["timeout"] >= controller.deadlines.absolute_stream_timeout_s:
+    absolute_stream_timeout_s = controller.deadlines.absolute_stream_timeout_s
+    if (
+        absolute_stream_timeout_s is not None
+        and request_kwargs["timeout"].read >= absolute_stream_timeout_s
+    ):
         # The controller's absolute deadline started before this request, so an
         # HTTPX timer at least that long can never expire first. Running both
         # only adds a race: when HTTPX's timer ends a read, httpcore starts its
@@ -704,10 +719,10 @@ async def stream_sse_json_events(
     headers: Mapping[str, str],
     payload: Mapping[str, Any],
     timeout_s: float,
-    transport_idle_timeout_s: float,
-    protocol_idle_timeout_s: float,
-    semantic_progress_timeout_s: float,
-    absolute_stream_timeout_s: float,
+    transport_idle_timeout_s: float | None,
+    protocol_idle_timeout_s: float | None,
+    semantic_progress_timeout_s: float | None,
+    absolute_stream_timeout_s: float | None,
     request_label: str,
     response_label: str,
     api_error: Callable[..., Exception],
@@ -741,14 +756,18 @@ async def stream_sse_json_events(
         deadline_controller = ProviderStreamDeadlineController(deadlines)
     elif deadline_controller.deadlines != deadlines:
         raise ValueError("Provider transport deadline policy changed after dispatch admission.")
-    error_body_idle_timeout_s = deadline_controller.deadlines.transport_idle_timeout_s
     request_timeout_s = float(timeout_s)
+    # An error body is an ordinary HTTP read; without a transport clock the
+    # request's own timeout bounds it.
+    error_body_idle_timeout_s = (
+        deadline_controller.deadlines.transport_idle_timeout_s or request_timeout_s
+    )
     error_body_max_duration_s = (
         min(request_timeout_s, error_body_idle_timeout_s * 2)
         if math.isfinite(request_timeout_s) and request_timeout_s > 0
         else error_body_idle_timeout_s * 2
     )
-    timeout = httpx.Timeout(timeout_s, read=None)
+    timeout = provider_request_timeout(timeout_s, read=None)
     successful_response_established = False
     response: httpx.Response | None = None
     try:

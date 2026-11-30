@@ -151,6 +151,7 @@ from cayu.providers.base import (
     targeted_tool_native_cache_anchor_name,
 )
 from cayu.providers.deadlines import (
+    PROVIDER_SDK_DEFAULT_TIMEOUT_SECONDS,
     ProviderDeadlineKind,
     ProviderProgressKind,
     ProviderStreamDeadlineController,
@@ -190,7 +191,8 @@ if TYPE_CHECKING:
 # f"{base_url}/v1/...". A base that already ends in "/v1", as OPENAI_BASE_URL
 # does for the OpenAI SDK, is accepted and the suffix is dropped.
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com"
-DEFAULT_OPENAI_TIMEOUT_SECONDS = 60.0
+# The OpenAI Python SDK's own default request timeout.
+DEFAULT_OPENAI_TIMEOUT_SECONDS = PROVIDER_SDK_DEFAULT_TIMEOUT_SECONDS
 OPENAI_CONTEXT_PRESSURE_TOOL_SCHEMA_CHARS_PER_TOKEN = 6
 _CAYU_SEARCH_TOOLS_NAME = "search_tools"
 _CAYU_CALL_TOOL_NAME = "call_tool"
@@ -564,10 +566,10 @@ class OpenAITransport(Protocol):
         headers: Mapping[str, str],
         payload: Mapping[str, Any],
         timeout_s: float,
-        transport_idle_timeout_s: float,
-        protocol_idle_timeout_s: float,
-        semantic_progress_timeout_s: float,
-        absolute_stream_timeout_s: float,
+        transport_idle_timeout_s: float | None,
+        protocol_idle_timeout_s: float | None,
+        semantic_progress_timeout_s: float | None,
+        absolute_stream_timeout_s: float | None,
     ) -> AsyncIterator[Mapping[str, Any]]:
         """POST a streaming Responses API payload and yield decoded SSE data objects."""
 
@@ -591,10 +593,10 @@ class OpenAIBackgroundTransport(OpenAITransport, Protocol):
         headers: Mapping[str, str],
         starting_after: int,
         timeout_s: float,
-        transport_idle_timeout_s: float,
-        protocol_idle_timeout_s: float,
-        semantic_progress_timeout_s: float,
-        absolute_stream_timeout_s: float,
+        transport_idle_timeout_s: float | None,
+        protocol_idle_timeout_s: float | None,
+        semantic_progress_timeout_s: float | None,
+        absolute_stream_timeout_s: float | None,
     ) -> AsyncIterator[Mapping[str, Any]]:
         """Resume one stored background response after an accepted sequence."""
 
@@ -656,10 +658,10 @@ class HttpxOpenAITransport:
         headers: Mapping[str, str],
         payload: Mapping[str, Any],
         timeout_s: float,
-        transport_idle_timeout_s: float,
-        protocol_idle_timeout_s: float,
-        semantic_progress_timeout_s: float,
-        absolute_stream_timeout_s: float,
+        transport_idle_timeout_s: float | None,
+        protocol_idle_timeout_s: float | None,
+        semantic_progress_timeout_s: float | None,
+        absolute_stream_timeout_s: float | None,
     ) -> AsyncIterator[Mapping[str, Any]]:
         url = _validate_url(url, "url", allow_http=self.allow_http)
         events = stream_sse_json_events(
@@ -706,10 +708,10 @@ class HttpxOpenAITransport:
         headers: Mapping[str, str],
         starting_after: int,
         timeout_s: float,
-        transport_idle_timeout_s: float,
-        protocol_idle_timeout_s: float,
-        semantic_progress_timeout_s: float,
-        absolute_stream_timeout_s: float,
+        transport_idle_timeout_s: float | None,
+        protocol_idle_timeout_s: float | None,
+        semantic_progress_timeout_s: float | None,
+        absolute_stream_timeout_s: float | None,
     ) -> AsyncIterator[Mapping[str, Any]]:
         reconnect_url = f"{url}?{urlencode({'stream': 'true', 'starting_after': starting_after})}"
         events = stream_sse_json_events(
@@ -1473,25 +1475,15 @@ class OpenAIProvider(ModelProvider, TextEmbeddingProvider):
             stream_deadlines=stream_deadlines,
         )
         if not streaming and stream_deadlines is None:
-            # Final JSON cannot expose intermediate progress. Default to the
-            # existing absolute bound instead of expiring an otherwise active
-            # response at the streaming idle limit. Explicit policies remain
-            # authoritative, including deliberately shorter semantic limits.
-            absolute = self._stream_deadlines.absolute_stream_timeout_s
+            # Final JSON cannot expose intermediate progress, so no stream clock
+            # applies by default: the request's HTTP timeout bounds each read, as
+            # the OpenAI SDK's does. Explicit policies remain authoritative.
             self._stream_deadlines = replace(
                 self._stream_deadlines,
-                transport_idle_timeout_s=absolute,
-                protocol_idle_timeout_s=absolute,
-                semantic_progress_timeout_s=absolute,
+                transport_idle_timeout_s=None,
             )
         self.timeout_s = positive_finite_seconds(
-            (
-                DEFAULT_OPENAI_TIMEOUT_SECONDS
-                if streaming
-                else self._stream_deadlines.absolute_stream_timeout_s
-            )
-            if timeout_s is None
-            else timeout_s,
+            DEFAULT_OPENAI_TIMEOUT_SECONDS if timeout_s is None else timeout_s,
             "timeout_s",
         )
         # A caller-supplied transport manages its own scheme policy; the default

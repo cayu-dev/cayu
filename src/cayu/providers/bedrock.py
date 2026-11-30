@@ -1512,9 +1512,9 @@ def _run_in_stream_thread(function: Callable[[], Any]) -> asyncio.Future[Any]:
     default executor (``asyncio.to_thread``) that would cap concurrent streams at
     the executor's size, a few dozen, and further streams, their closes and every
     other ``to_thread`` call in the process would wait for a free thread without
-    any error. Provider stream admission
-    (``ProviderStreamDeadlines.max_concurrent_streams``) already bounds how many
-    streams are open, so each one gets its own daemon thread.
+    any error. Open streams are bounded by the runs the process admits, and by
+    ``ProviderStreamDeadlines.max_concurrent_streams`` when it is set, so each one
+    gets its own daemon thread.
 
     A call that outlives its event loop still settles the Future and runs its done
     callbacks, so the admission it holds is released when the thread finishes.

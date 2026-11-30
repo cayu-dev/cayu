@@ -1851,7 +1851,9 @@ async def test_bedrock_held_output_reports_the_progress_it_reported_when_yielded
 
 @pytest.mark.anyio
 async def test_bedrock_held_whitespace_text_is_recorded_without_progress() -> None:
-    controller = ProviderStreamDeadlineController(ProviderStreamDeadlines())
+    controller = ProviderStreamDeadlineController(
+        ProviderStreamDeadlines(semantic_progress_timeout_s=300)
+    )
     token = bind_provider_deadline_controller(controller)
     whitespace_evidence: list[bool] = []
 
@@ -2200,7 +2202,9 @@ async def test_bedrock_message_stop_rejects_unfinished_assembly_before_tail(
         tail_read = True
         raise AssertionError("optional Bedrock tail must not be read")
 
-    controller = ProviderStreamDeadlineController(ProviderStreamDeadlines())
+    controller = ProviderStreamDeadlineController(
+        ProviderStreamDeadlines(semantic_progress_timeout_s=300)
+    )
     token = bind_provider_deadline_controller(controller)
     events = bedrock_module.bedrock_converse_stream_events(raw_events())
     try:
@@ -2232,7 +2236,9 @@ async def test_bedrock_stream_rejects_repeated_metadata_without_refreshing_progr
         yield {"metadata": {"usage": {"inputTokens": 1, "outputTokens": 2}}}
         yield {"metadata": {}}
 
-    controller = ProviderStreamDeadlineController(ProviderStreamDeadlines())
+    controller = ProviderStreamDeadlineController(
+        ProviderStreamDeadlines(semantic_progress_timeout_s=300)
+    )
     token = bind_provider_deadline_controller(controller)
     events = bedrock_module.bedrock_converse_stream_events(raw_events())
     try:

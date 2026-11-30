@@ -4,13 +4,18 @@ import asyncio
 import gc
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import suppress
+from typing import Any
 
 import httpx
 import pytest
 
 import cayu.providers.deadlines as provider_deadlines_module
 from cayu.messages import Message
-from cayu.providers._http import post_json
+from cayu.providers._credential_boundary import (
+    release_provider_stream_cleanup,
+    reserve_provider_stream_cleanup,
+)
+from cayu.providers._http import post_json, stream_sse_json_events
 from cayu.providers.anthropic import AnthropicProvider
 from cayu.providers.base import (
     OPENAI_HOSTED_TOOL_SEARCH_PROTOCOL,
@@ -29,14 +34,18 @@ from cayu.providers.chat_completions import (
     chat_completions_stream_events,
 )
 from cayu.providers.deadlines import (
+    PROVIDER_SDK_CONNECT_TIMEOUT_SECONDS,
+    PROVIDER_SDK_DEFAULT_TIMEOUT_SECONDS,
     ProviderDeadlineKind,
     ProviderProgressKind,
+    ProviderStreamCapacityExhausted,
     ProviderStreamDeadlineController,
     ProviderStreamDeadlineExceeded,
     ProviderStreamDeadlines,
     bind_provider_deadline_controller,
     reset_provider_deadline_controller,
 )
+from cayu.providers.gateway import GatewayProvider
 from cayu.providers.openai import (
     OpenAIProtocolError,
     OpenAIProvider,
@@ -72,6 +81,10 @@ class _DeadlineProvider(ModelProvider):
             yield event
 
 
+# Progress evidence is read from the semantic clock, which is unset by default.
+_SEMANTIC_DEADLINES = ProviderStreamDeadlines(semantic_progress_timeout_s=300)
+
+
 def _request() -> ModelRequest:
     return ModelRequest(model="test-model", messages=[Message.text("user", "hello")])
 
@@ -97,10 +110,12 @@ def test_bundled_provider_deadline_defaults_and_explicit_overrides(
     factory: Callable[..., ModelProvider],
 ) -> None:
     defaults = factory().stream_deadlines
-    assert defaults.transport_idle_timeout_s == 300
-    assert defaults.protocol_idle_timeout_s == 300
-    assert defaults.semantic_progress_timeout_s == 300
-    assert defaults.absolute_stream_timeout_s == 600
+    # Only a silent socket is bounded by default, by the providers' SDK read timeout.
+    assert defaults.transport_idle_timeout_s == PROVIDER_SDK_DEFAULT_TIMEOUT_SECONDS == 600
+    assert defaults.protocol_idle_timeout_s is None
+    assert defaults.semantic_progress_timeout_s is None
+    assert defaults.absolute_stream_timeout_s is None
+    assert defaults.max_concurrent_streams is None
     custom = ProviderStreamDeadlines(
         transport_idle_timeout_s=7,
         protocol_idle_timeout_s=11,
@@ -110,9 +125,130 @@ def test_bundled_provider_deadline_defaults_and_explicit_overrides(
     assert factory(stream_deadlines=custom).stream_deadlines is custom
 
 
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda **kw: AnthropicProvider(api_key="test-key", **kw),
+        lambda **kw: ChatCompletionsProvider(api_key="test-key", **kw),
+        lambda **kw: GatewayProvider(base_url="https://gateway.example/v1", api_key="k", **kw),
+        lambda **kw: OpenAIProvider(api_key="test-key", **kw),
+        lambda **kw: OpenAIProvider(api_key="test-key", streaming=False, **kw),
+        lambda **kw: OpenAISubscriptionProvider(**kw),
+        lambda **kw: VertexProvider(project_id="test-project", credentials=object(), **kw),
+    ],
+    ids=["anthropic", "chat", "gateway", "openai", "openai-final-json", "subscription", "vertex"],
+)
+def test_http_provider_timeout_defaults_to_the_sdk_timeout(
+    factory: Callable[..., ModelProvider],
+) -> None:
+    # The official Anthropic and OpenAI SDKs wait 600 seconds for a request.
+    assert factory().timeout_s == PROVIDER_SDK_DEFAULT_TIMEOUT_SECONDS == 600
+    assert factory(timeout_s=7).timeout_s == 7
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["json", "sse"])
+def test_provider_requests_bound_connecting_as_the_sdks_do(streaming: bool) -> None:
+    seen: list[dict[str, float | None]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request.extensions["timeout"])
+        if streaming:
+
+            class Body(httpx.AsyncByteStream):
+                async def __aiter__(self) -> AsyncIterator[bytes]:
+                    yield b"data: {}\n\n"
+
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Body())
+        return httpx.Response(200, json={"ok": True})
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            common: dict[str, Any] = {
+                "client": client,
+                "url": "https://provider.invalid",
+                "headers": {},
+                "payload": {},
+                "timeout_s": PROVIDER_SDK_DEFAULT_TIMEOUT_SECONDS,
+                "request_label": "Custom API",
+                "response_label": "Custom",
+                "api_error": lambda message, **kwargs: RuntimeError(message),
+                "protocol_error": RuntimeError,
+                "error_response_text": lambda response: "",
+            }
+            if streaming:
+                deadlines = ProviderStreamDeadlines()
+                events = stream_sse_json_events(
+                    **common,
+                    transport_idle_timeout_s=deadlines.transport_idle_timeout_s,
+                    protocol_idle_timeout_s=deadlines.protocol_idle_timeout_s,
+                    semantic_progress_timeout_s=deadlines.semantic_progress_timeout_s,
+                    absolute_stream_timeout_s=deadlines.absolute_stream_timeout_s,
+                )
+                assert [event async for event in events] == [{}]
+            else:
+                assert await post_json(**common) == {"ok": True}
+
+    asyncio.run(run())
+
+    # The SDKs' DEFAULT_TIMEOUT is httpx.Timeout(600, connect=5.0); stream reads
+    # are left to the transport clock.
+    assert seen == [
+        {
+            "connect": PROVIDER_SDK_CONNECT_TIMEOUT_SECONDS,
+            "read": None if streaming else 600,
+            "write": 600,
+            "pool": 600,
+        }
+    ]
+    assert PROVIDER_SDK_CONNECT_TIMEOUT_SECONDS == 5
+
+
+def test_final_json_openai_leaves_reads_to_its_http_timeout() -> None:
+    provider = OpenAIProvider(api_key="test-key", streaming=False)
+    assert provider.stream_deadlines.transport_idle_timeout_s is None
+    explicit = ProviderStreamDeadlines(transport_idle_timeout_s=9)
+    assert (
+        OpenAIProvider(api_key="k", streaming=False, stream_deadlines=explicit).stream_deadlines
+        is explicit
+    )
+
+
 @pytest.mark.anyio
-@pytest.mark.parametrize("kind", list(ProviderDeadlineKind))
-async def test_default_clock_survives_old_idle_bound_and_expires_at_new_bound(
+async def test_default_transport_clock_expires_at_the_sdk_read_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    now = float(int(loop.time()))
+    started = now
+    monkeypatch.setattr(loop, "time", lambda: now)
+    controller = ProviderStreamDeadlineController(ProviderStreamDeadlines())
+    kind = ProviderDeadlineKind.TRANSPORT_IDLE
+
+    async def ready() -> str:
+        return "alive"
+
+    try:
+        now = started + PROVIDER_SDK_DEFAULT_TIMEOUT_SECONDS - 1
+        assert await controller.wait_for(ready(), kinds=(kind,)) == "alive"
+        now = started + PROVIDER_SDK_DEFAULT_TIMEOUT_SECONDS
+        with pytest.raises(ProviderStreamDeadlineExceeded) as captured:
+            await controller.wait_for(asyncio.Event().wait(), kinds=(kind,))
+        assert captured.value.evidence.deadline_kind is kind
+        assert captured.value.evidence.configured_timeout_s == 600
+    finally:
+        controller.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "kind",
+    [
+        ProviderDeadlineKind.PROTOCOL_IDLE,
+        ProviderDeadlineKind.SEMANTIC_IDLE,
+        ProviderDeadlineKind.ABSOLUTE,
+    ],
+)
+async def test_default_unset_clocks_never_expire(
     monkeypatch: pytest.MonkeyPatch, kind: ProviderDeadlineKind
 ) -> None:
     loop = asyncio.get_running_loop()
@@ -120,23 +256,51 @@ async def test_default_clock_survives_old_idle_bound_and_expires_at_new_bound(
     started = now
     monkeypatch.setattr(loop, "time", lambda: now)
     controller = ProviderStreamDeadlineController(ProviderStreamDeadlines())
-    timeout = 600 if kind is ProviderDeadlineKind.ABSOLUTE else 300
 
     async def ready() -> str:
         return "alive"
 
     try:
-        for elapsed in (121, timeout - 1):
-            now = started + elapsed
-            assert await controller.wait_for(ready(), kinds=(kind,)) == "alive"
-        now = started + timeout
-        with pytest.raises(ProviderStreamDeadlineExceeded) as captured:
-            await controller.wait_for(asyncio.Event().wait(), kinds=(kind,))
-        assert captured.value.evidence.deadline_kind is kind
-        assert captured.value.evidence.configured_timeout_s == timeout
-        assert captured.value.evidence.elapsed_s == timeout
+        # A day without a byte, event or output: no unset clock ends the wait.
+        now = started + 86_400
+        assert await controller.wait_for(ready(), kinds=(kind,)) == "alive"
+        # Only the read itself ends a wait on unset clocks.
+        read = asyncio.ensure_future(controller.wait_for(asyncio.Event().wait(), kinds=(kind,)))
+        # The loop clock is frozen, so yield turns rather than sleep.
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert not read.done()
+        read.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await read
     finally:
         controller.close()
+
+
+@pytest.mark.anyio
+async def test_default_stream_survives_long_silence_between_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    monkeypatch.setattr(loop, "time", lambda: now)
+
+    async def events() -> AsyncIterator[ModelStreamEvent]:
+        nonlocal now
+        # A model may think for a long time before answering; no clock that is
+        # set by default observes the gap between outputs.
+        now += 1_200
+        yield ModelStreamEvent.text_delta("answer")
+        now += 1_200
+        yield ModelStreamEvent.completed({"finish_reason": "stop"})
+
+    provider = _DeadlineProvider(events(), ProviderStreamDeadlines())
+    received = [event async for event in provider.runtime_stream(_request())]
+
+    assert [event.type for event in received] == [
+        ModelStreamEventType.TEXT_DELTA,
+        ModelStreamEventType.COMPLETED,
+    ]
 
 
 def test_owned_provider_stream_active_read_completion_survives_cancellation():
@@ -368,7 +532,7 @@ async def test_openai_accepted_output_item_start_records_semantic_progress(
             "item": item,
         }
 
-    controller = ProviderStreamDeadlineController(ProviderStreamDeadlines())
+    controller = ProviderStreamDeadlineController(_SEMANTIC_DEADLINES)
     token = bind_provider_deadline_controller(controller)
     try:
         with pytest.raises(OpenAIProtocolError, match="ended before response.completed"):
@@ -521,7 +685,7 @@ async def test_openai_repeated_function_start_is_rejected_without_progress_refre
         await release_duplicate.wait()
         yield event
 
-    controller = ProviderStreamDeadlineController(ProviderStreamDeadlines())
+    controller = ProviderStreamDeadlineController(_SEMANTIC_DEADLINES)
     token = bind_provider_deadline_controller(controller)
     stream = openai_stream_events(raw_events())
     task = asyncio.create_task(anext(stream))
@@ -583,7 +747,7 @@ async def test_openai_reasoning_lifecycle_records_only_new_semantic_progress() -
         await release_duplicate.wait()
         yield done_event
 
-    controller = ProviderStreamDeadlineController(ProviderStreamDeadlines())
+    controller = ProviderStreamDeadlineController(_SEMANTIC_DEADLINES)
     token = bind_provider_deadline_controller(controller)
     stream = openai_stream_events(raw_events())
     task = asyncio.create_task(anext(stream))
@@ -669,7 +833,7 @@ async def test_openai_background_rejects_malformed_reasoning_without_progress(
             "recovery_metadata": {"cursor": 0, "opaque": {"sequence_number": 0}},
         }
     )
-    controller = ProviderStreamDeadlineController(ProviderStreamDeadlines())
+    controller = ProviderStreamDeadlineController(_SEMANTIC_DEADLINES)
     token = bind_provider_deadline_controller(controller)
     try:
         with pytest.raises(OpenAIProtocolError, match=match):
@@ -691,7 +855,7 @@ async def test_openai_background_rejects_malformed_reasoning_without_progress(
 
 @pytest.mark.anyio
 async def test_openai_background_reasoning_progress_is_exact_across_reconnect() -> None:
-    controller = ProviderStreamDeadlineController(ProviderStreamDeadlines())
+    controller = ProviderStreamDeadlineController(_SEMANTIC_DEADLINES)
     added_item = {
         "type": "reasoning",
         "id": "rs_1",
@@ -1081,16 +1245,34 @@ async def test_nonsettling_deadline_read_exhausts_capacity_before_provider_entry
     assert admitted.entered == 1
 
 
-def test_default_stream_capacity_admits_more_than_legacy_sixty_four() -> None:
+def test_default_stream_capacity_is_unset() -> None:
+    # An unset capacity admits any number of streams; this checks well over a thousand.
     admissions = [
         provider_deadlines_module.ProviderStreamDeadlineAdmission(ProviderStreamDeadlines())
-        for _ in range(65)
+        for _ in range(1_001)
     ]
     try:
-        assert len(admissions) == 65
+        assert {admission.max_concurrent_streams for admission in admissions} == {None}
     finally:
         for admission in admissions:
             admission.close()
+
+
+@pytest.mark.anyio
+async def test_unset_capacity_never_refuses_live_cleanup_ownership() -> None:
+    owners = [reserve_provider_stream_cleanup(None) for _ in range(1_001)]
+    for owner in owners:
+        release_provider_stream_cleanup(owner)
+
+
+@pytest.mark.anyio
+async def test_configured_capacity_still_refuses_live_cleanup_ownership() -> None:
+    first = reserve_provider_stream_cleanup(1)
+    try:
+        with pytest.raises(ProviderStreamCapacityExhausted, match="1 provider streams"):
+            reserve_provider_stream_cleanup(1)
+    finally:
+        release_provider_stream_cleanup(first)
 
 
 def test_deadline_admission_rejects_capacity_drift() -> None:
@@ -1115,6 +1297,23 @@ def test_deadline_admission_rejects_capacity_drift() -> None:
 def test_stream_capacity_validation(value: int, error: type[Exception], message: str) -> None:
     with pytest.raises(error, match=message):
         ProviderStreamDeadlines(max_concurrent_streams=value)
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "transport_idle_timeout_s",
+        "protocol_idle_timeout_s",
+        "semantic_progress_timeout_s",
+        "absolute_stream_timeout_s",
+        "max_concurrent_streams",
+    ],
+)
+def test_each_limit_can_be_left_unset_or_configured(field_name: str) -> None:
+    assert getattr(ProviderStreamDeadlines(**{field_name: None}), field_name) is None
+    assert getattr(ProviderStreamDeadlines(**{field_name: 7}), field_name) == 7
+    with pytest.raises(ValueError, match="greater than zero|>= 1"):
+        ProviderStreamDeadlines(**{field_name: 0})
 
 
 @pytest.mark.anyio
@@ -1623,7 +1822,7 @@ async def test_chat_lifecycle_only_refreshes_declared_metadata_progress(
     async def raw_events() -> AsyncIterator[dict[str, object]]:
         yield raw_event
 
-    controller = ProviderStreamDeadlineController(ProviderStreamDeadlines())
+    controller = ProviderStreamDeadlineController(_SEMANTIC_DEADLINES)
     token = bind_provider_deadline_controller(controller)
     try:
         with pytest.raises(ChatCompletionsProtocolError, match="finish_reason"):
@@ -1662,7 +1861,7 @@ async def test_chat_reasoning_details_refresh_only_accepted_nonempty_state(
             ]
         }
 
-    controller = ProviderStreamDeadlineController(ProviderStreamDeadlines())
+    controller = ProviderStreamDeadlineController(_SEMANTIC_DEADLINES)
     token = bind_provider_deadline_controller(controller)
     try:
         with pytest.raises(ChatCompletionsProtocolError, match="finish_reason"):
@@ -1976,7 +2175,7 @@ async def test_meaningful_stream_outlives_absolute_fake_clock_bound(
 
 @pytest.mark.anyio
 async def test_whitespace_diagnostic_clears_on_accepted_progress() -> None:
-    controller = ProviderStreamDeadlineController(ProviderStreamDeadlines())
+    controller = ProviderStreamDeadlineController(_SEMANTIC_DEADLINES)
     try:
         controller.observe_text(" \n")
         controller.observe_protocol()
@@ -1993,7 +2192,7 @@ async def test_whitespace_diagnostic_clears_on_accepted_progress() -> None:
 @pytest.mark.anyio
 @pytest.mark.parametrize("invalid", [None, 1, "true", [], {}])
 async def test_whitespace_evidence_rejects_non_boolean_payload(invalid: object) -> None:
-    controller = ProviderStreamDeadlineController(ProviderStreamDeadlines())
+    controller = ProviderStreamDeadlineController(_SEMANTIC_DEADLINES)
     try:
         error = ModelStreamDeadlineError(
             provider="test", evidence=controller.evidence((ProviderDeadlineKind.SEMANTIC_IDLE,))
@@ -2011,7 +2210,7 @@ async def test_whitespace_evidence_rejects_non_boolean_payload(invalid: object) 
 @pytest.mark.anyio
 @pytest.mark.parametrize("observed,validated", [(True, True), (False, True), (True, False)])
 async def test_caller_cancel_settles_only_preaccepted_bundled_terminal(observed, validated) -> None:
-    controller = ProviderStreamDeadlineController(ProviderStreamDeadlines())
+    controller = ProviderStreamDeadlineController(_SEMANTIC_DEADLINES)
     started = asyncio.Event()
     closed = asyncio.Event()
     terminal = ModelStreamEvent.completed({"finish_reason": "stop"})

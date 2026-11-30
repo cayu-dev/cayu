@@ -384,7 +384,7 @@ async def test_final_response_wait_keeps_runtime_deadlines_and_joins_cancellatio
 
 
 @pytest.mark.anyio
-async def test_final_response_default_wait_allows_silence_until_absolute_deadline(monkeypatch):
+async def test_final_response_default_wait_is_the_sdk_http_timeout(monkeypatch):
     loop = asyncio.get_running_loop()
     now = loop.time()
     monkeypatch.setattr(loop, "time", lambda: now)
@@ -406,10 +406,12 @@ async def test_final_response_default_wait_allows_silence_until_absolute_deadlin
         events = [event async for event in provider.runtime_stream(request)]
     assert events[-1].type.value == "completed"
     assert len(requests) == 1
-    # The 600 s absolute deadline is the only timer on this request. An HTTPX
-    # timer of the same length could never expire first and would only race it.
-    assert requests[0].extensions["timeout"]["read"] is None
-    assert provider.timeout_s == provider.stream_deadlines.absolute_stream_timeout_s == 600
+    # No stream clock applies to final JSON by default; the HTTP timeout, the
+    # OpenAI SDK's 600 s, is the only timer on this request.
+    assert requests[0].extensions["timeout"]["read"] == 600
+    assert provider.timeout_s == 600
+    assert provider.stream_deadlines.transport_idle_timeout_s is None
+    assert provider.stream_deadlines.absolute_stream_timeout_s is None
 
 
 def test_final_response_explicit_timeout_and_deadlines_remain_authoritative():

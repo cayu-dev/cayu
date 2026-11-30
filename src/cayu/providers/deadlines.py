@@ -21,11 +21,16 @@ from weakref import finalize
 
 from cayu.providers._stream_cleanup import _local_http_cleanup_observer
 
-DEFAULT_TRANSPORT_IDLE_TIMEOUT_SECONDS = 300.0
-DEFAULT_PROTOCOL_IDLE_TIMEOUT_SECONDS = 300.0
-DEFAULT_SEMANTIC_PROGRESS_TIMEOUT_SECONDS = 300.0
-DEFAULT_ABSOLUTE_STREAM_TIMEOUT_SECONDS = 600.0
-DEFAULT_MAX_CONCURRENT_PROVIDER_STREAMS = 1000
+# The official Anthropic and OpenAI Python SDKs time a request out after 600
+# seconds by default (``DEFAULT_TIMEOUT = httpx.Timeout(600, connect=5.0)`` in
+# ``anthropic._constants`` and ``openai._constants``), and that read timeout also
+# ends a stream whose socket stays silent that long. Neither SDK is a dependency,
+# so the value is written here rather than imported.
+PROVIDER_SDK_DEFAULT_TIMEOUT_SECONDS = 600.0
+# The same SDK constants bound connecting (TCP and TLS setup) separately.
+PROVIDER_SDK_CONNECT_TIMEOUT_SECONDS = 5.0
+# A silent socket is the one stall the providers' own SDKs bound; match them.
+DEFAULT_TRANSPORT_IDLE_TIMEOUT_SECONDS = PROVIDER_SDK_DEFAULT_TIMEOUT_SECONDS
 
 
 def _positive_finite_seconds(value: object, field_name: str) -> float:
@@ -40,7 +45,13 @@ def _positive_finite_seconds(value: object, field_name: str) -> float:
     return normalized
 
 
-def _positive_stream_capacity(value: object, field_name: str) -> int:
+def _optional_positive_finite_seconds(value: object, field_name: str) -> float | None:
+    return None if value is None else _positive_finite_seconds(value, field_name)
+
+
+def _positive_stream_capacity(value: object, field_name: str) -> int | None:
+    if value is None:
+        return None
     if type(value) is not int:
         raise TypeError(f"{field_name} must be an int.")
     if value < 1:
@@ -59,16 +70,21 @@ class ProviderStreamDeadlines:
     included; a stream that keeps producing output is not cut off by it.
     ``max_concurrent_streams`` bounds open provider streams in the process;
     a dispatch over it fails at once instead of waiting.
+
+    ``None`` leaves a clock or the capacity unset. Only the transport clock is
+    set by default, to the read timeout of the providers' own SDKs. Nothing
+    documents how long a provider may stay silent between decoded events or
+    between pieces of output, so those clocks are opt-in: the transport clock,
+    the per-event SSE size limits, the run's execution deadline and
+    interruption still bound such a stream. Open streams are not capped by
+    default; the number of runs the process admits bounds them.
     """
 
-    transport_idle_timeout_s: float = DEFAULT_TRANSPORT_IDLE_TIMEOUT_SECONDS
-    protocol_idle_timeout_s: float = DEFAULT_PROTOCOL_IDLE_TIMEOUT_SECONDS
-    semantic_progress_timeout_s: float = DEFAULT_SEMANTIC_PROGRESS_TIMEOUT_SECONDS
-    absolute_stream_timeout_s: float = DEFAULT_ABSOLUTE_STREAM_TIMEOUT_SECONDS
-    max_concurrent_streams: int = field(
-        default=DEFAULT_MAX_CONCURRENT_PROVIDER_STREAMS,
-        compare=False,
-    )
+    transport_idle_timeout_s: float | None = DEFAULT_TRANSPORT_IDLE_TIMEOUT_SECONDS
+    protocol_idle_timeout_s: float | None = None
+    semantic_progress_timeout_s: float | None = None
+    absolute_stream_timeout_s: float | None = None
+    max_concurrent_streams: int | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -80,7 +96,7 @@ class ProviderStreamDeadlines:
             object.__setattr__(
                 self,
                 field_name,
-                _positive_finite_seconds(getattr(self, field_name), field_name),
+                _optional_positive_finite_seconds(getattr(self, field_name), field_name),
             )
         object.__setattr__(
             self,
@@ -281,12 +297,15 @@ class _ProviderDeadlineAwaitOwnership:
 
 
 def _reserve_provider_deadline_await_ownership(
-    max_concurrent_streams: int,
+    max_concurrent_streams: int | None,
 ) -> _ProviderDeadlineAwaitOwnership:
-    """Reserve fixed-capacity ownership before any provider stream code runs."""
+    """Reserve ownership, within the capacity when one is set, before stream code runs."""
 
     with _PROVIDER_DEADLINE_AWAIT_OWNERS_LOCK:
-        if len(_PROVIDER_DEADLINE_AWAIT_OWNERS) >= max_concurrent_streams:
+        if (
+            max_concurrent_streams is not None
+            and len(_PROVIDER_DEADLINE_AWAIT_OWNERS) >= max_concurrent_streams
+        ):
             raise ProviderStreamCapacityExhausted(
                 "Provider stream deadline-read capacity is exhausted: "
                 f"{max_concurrent_streams} provider streams are already open in this "
@@ -325,7 +344,7 @@ class ProviderStreamDeadlineAdmission:
         return self._deadlines
 
     @property
-    def max_concurrent_streams(self) -> int:
+    def max_concurrent_streams(self) -> int | None:
         return self._max_concurrent_streams
 
     def claim(self, deadlines: ProviderStreamDeadlines) -> _ProviderDeadlineAwaitOwnership:
@@ -471,14 +490,16 @@ class ProviderStreamDeadlineController:
                 if self._last_progress_observed_at is None
                 else self._last_progress_observed_at
             )
-            return last_output_at + self.deadlines.absolute_stream_timeout_s
+            return _clock_deadline(last_output_at, self.deadlines.absolute_stream_timeout_s)
         if kind is ProviderDeadlineKind.SEMANTIC_IDLE:
-            return self._last_semantic_at + self.deadlines.semantic_progress_timeout_s
+            return _clock_deadline(
+                self._last_semantic_at, self.deadlines.semantic_progress_timeout_s
+            )
         if kind is ProviderDeadlineKind.PROTOCOL_IDLE:
-            return self._last_protocol_at + self.deadlines.protocol_idle_timeout_s
-        return self._last_transport_at + self.deadlines.transport_idle_timeout_s
+            return _clock_deadline(self._last_protocol_at, self.deadlines.protocol_idle_timeout_s)
+        return _clock_deadline(self._last_transport_at, self.deadlines.transport_idle_timeout_s)
 
-    def _configured_timeout(self, kind: ProviderDeadlineKind) -> float:
+    def _configured_timeout(self, kind: ProviderDeadlineKind) -> float | None:
         if kind is ProviderDeadlineKind.ABSOLUTE:
             return self.deadlines.absolute_stream_timeout_s
         if kind is ProviderDeadlineKind.SEMANTIC_IDLE:
@@ -510,12 +531,15 @@ class ProviderStreamDeadlineController:
             if self._last_progress_observed_at is None
             else max(0.0, self._last_progress_observed_at - self._started_at)
         )
+        configured_timeout_s = self._configured_timeout(selected)
+        if configured_timeout_s is None:
+            raise ValueError("Deadline evidence requires a deadline kind that is set.")
         return ProviderStreamDeadlineEvidence(
             whitespace_since_progress=self._whitespace_since_progress,
             semantic_idle_elapsed_s=max(0.0, observed_at - self._last_semantic_at),
             excluded_semantic_pause_s=self._excluded_semantic_pause_s,
             deadline_kind=selected,
-            configured_timeout_s=self._configured_timeout(selected),
+            configured_timeout_s=configured_timeout_s,
             elapsed_s=elapsed,
             last_progress_kind=self._last_progress_kind,
             last_progress_elapsed_s=last_progress_elapsed,
@@ -661,10 +685,12 @@ class ProviderStreamDeadlineController:
                     )
 
                 wakeup: asyncio.Future[None] = self._loop.create_future()
-                wakeup_handle = self._loop.call_later(
-                    remaining,
-                    _wake_deadline_waiter,
-                    wakeup,
+                # With every selected clock unset nothing wakes the wait but the
+                # read itself, or an observation that re-arms it.
+                wakeup_handle = (
+                    None
+                    if math.isinf(remaining)
+                    else self._loop.call_later(remaining, _wake_deadline_waiter, wakeup)
                 )
                 try:
                     await asyncio.wait(
@@ -672,7 +698,8 @@ class ProviderStreamDeadlineController:
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                 finally:
-                    wakeup_handle.cancel()
+                    if wakeup_handle is not None:
+                        wakeup_handle.cancel()
                     wakeup.cancel()
 
                 now = self._loop.time()
@@ -755,6 +782,10 @@ class ProviderStreamDeadlineController:
             raise
 
 
+def _clock_deadline(started_at: float, timeout_s: float | None) -> float:
+    return math.inf if timeout_s is None else started_at + timeout_s
+
+
 def _accepted_cancelled_result(
     operation: asyncio.Future[_T],
     accept_result: Callable[[_T], bool] | None,
@@ -833,11 +864,9 @@ def observe_provider_semantic_progress(kind: ProviderProgressKind) -> None:
 
 
 __all__ = [
-    "DEFAULT_ABSOLUTE_STREAM_TIMEOUT_SECONDS",
-    "DEFAULT_MAX_CONCURRENT_PROVIDER_STREAMS",
-    "DEFAULT_PROTOCOL_IDLE_TIMEOUT_SECONDS",
-    "DEFAULT_SEMANTIC_PROGRESS_TIMEOUT_SECONDS",
     "DEFAULT_TRANSPORT_IDLE_TIMEOUT_SECONDS",
+    "PROVIDER_SDK_CONNECT_TIMEOUT_SECONDS",
+    "PROVIDER_SDK_DEFAULT_TIMEOUT_SECONDS",
     "ProviderDeadlineKind",
     "ProviderProgressKind",
     "ProviderStreamDeadlineAdmission",

@@ -72,6 +72,7 @@ from cayu.providers.base import (
 )
 from cayu.providers.cache import CachePolicy, RequestCacheProjection, resolve_cache_policy
 from cayu.providers.deadlines import (
+    PROVIDER_SDK_DEFAULT_TIMEOUT_SECONDS,
     ProviderStreamDeadlines,
     _resolve_provider_stream_deadlines,
 )
@@ -82,7 +83,9 @@ DEFAULT_VERTEX_ANTHROPIC_VERSION = "vertex-2023-10-16"
 # The cap sent for a model the bundled catalog does not know, when neither the request
 # nor the provider names one. Catalogued models get their own output ceiling.
 DEFAULT_VERTEX_MAX_TOKENS = 32_000
-DEFAULT_VERTEX_TIMEOUT_SECONDS = 60.0
+# The Anthropic Python SDK's own default request timeout, which its Vertex client
+# also uses.
+DEFAULT_VERTEX_TIMEOUT_SECONDS = PROVIDER_SDK_DEFAULT_TIMEOUT_SECONDS
 VERTEX_OAUTH_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 
 
@@ -176,10 +179,10 @@ class VertexTransport(Protocol):
         headers: Mapping[str, str],
         payload: Mapping[str, Any],
         timeout_s: float,
-        transport_idle_timeout_s: float,
-        protocol_idle_timeout_s: float,
-        semantic_progress_timeout_s: float,
-        absolute_stream_timeout_s: float,
+        transport_idle_timeout_s: float | None,
+        protocol_idle_timeout_s: float | None,
+        semantic_progress_timeout_s: float | None,
+        absolute_stream_timeout_s: float | None,
     ) -> AsyncIterator[Mapping[str, Any]]:
         """POST a streamRawPredict payload and yield decoded SSE data objects."""
 
@@ -235,10 +238,10 @@ class HttpxVertexTransport:
         headers: Mapping[str, str],
         payload: Mapping[str, Any],
         timeout_s: float,
-        transport_idle_timeout_s: float,
-        protocol_idle_timeout_s: float,
-        semantic_progress_timeout_s: float,
-        absolute_stream_timeout_s: float,
+        transport_idle_timeout_s: float | None,
+        protocol_idle_timeout_s: float | None,
+        semantic_progress_timeout_s: float | None,
+        absolute_stream_timeout_s: float | None,
     ) -> AsyncIterator[Mapping[str, Any]]:
         url = _validate_url(url, "url")
         events = stream_sse_json_events(

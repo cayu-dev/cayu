@@ -78,9 +78,6 @@ from cayu.providers.chat_completions import (
 from cayu.providers.chat_completions import (
     chat_completions_stream_events as chat_completions_stream_events,
 )
-from cayu.providers.deadlines import (
-    DEFAULT_MAX_CONCURRENT_PROVIDER_STREAMS as DEFAULT_MAX_CONCURRENT_PROVIDER_STREAMS,
-)
 from cayu.providers.deadlines import ProviderDeadlineKind as ProviderDeadlineKind
 from cayu.providers.deadlines import ProviderProgressKind as ProviderProgressKind
 from cayu.providers.deadlines import (

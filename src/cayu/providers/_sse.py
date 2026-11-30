@@ -159,18 +159,21 @@ async def aiter_sse_json_events(
         raise ValueError("max_event_bytes must be a positive integer.")
     if type(max_event_lines) is not int or max_event_lines <= 0:
         raise ValueError("max_event_lines must be a positive integer.")
-    if max_event_duration_s is None:
-        max_event_duration_s = (
-            deadline_controller.deadlines.protocol_idle_timeout_s
-            * DEFAULT_SSE_EVENT_DURATION_MULTIPLIER
-        )
-    if type(max_event_duration_s) not in {int, float}:
-        raise ValueError("max_event_duration_s must be greater than zero.")
-    max_event_duration_s = require_finite(float(max_event_duration_s), "max_event_duration_s")
-    if max_event_duration_s <= 0:
-        raise ValueError("max_event_duration_s must be greater than zero.")
+    protocol_idle_timeout_s = deadline_controller.deadlines.protocol_idle_timeout_s
+    if max_event_duration_s is None and protocol_idle_timeout_s is not None:
+        max_event_duration_s = protocol_idle_timeout_s * DEFAULT_SSE_EVENT_DURATION_MULTIPLIER
+    # Without a protocol clock or an explicit ceiling, an incomplete event is
+    # bounded by max_event_bytes and max_event_lines rather than by time.
+    if max_event_duration_s is not None:
+        if type(max_event_duration_s) not in {int, float}:
+            raise ValueError("max_event_duration_s must be greater than zero.")
+        max_event_duration_s = require_finite(float(max_event_duration_s), "max_event_duration_s")
+        if max_event_duration_s <= 0:
+            raise ValueError("max_event_duration_s must be greater than zero.")
     event_timeout_message = (
-        f"{provider_label} streaming response did not finish one SSE event "
+        ""
+        if max_event_duration_s is None
+        else f"{provider_label} streaming response did not finish one SSE event "
         f"within {max_event_duration_s:g} seconds."
     )
     event_bytes_message = f"{provider_label} SSE event exceeded the {max_event_bytes}-byte limit."
@@ -200,7 +203,7 @@ async def aiter_sse_json_events(
             event_started_at if event_started_at is not None else pending_line_started_at
         )
         event_remaining: float | None = None
-        if duration_started_at is not None:
+        if duration_started_at is not None and max_event_duration_s is not None:
             event_remaining = max_event_duration_s - (now - duration_started_at)
             if event_remaining <= 0:
                 raise SseEventTimeoutError(event_timeout_message)

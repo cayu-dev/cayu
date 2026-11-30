@@ -31,9 +31,9 @@ from cayu.providers._cleanup_diagnostics import (
 )
 from cayu.providers.base import ModelProviderError, ModelStreamDeadlineError
 from cayu.providers.deadlines import (
-    DEFAULT_MAX_CONCURRENT_PROVIDER_STREAMS,
     ProviderStreamCapacityExhausted,
     ProviderStreamDeadlineExceeded,
+    _positive_stream_capacity,
 )
 
 _P = ParamSpec("_P")
@@ -169,18 +169,19 @@ class _ProviderStreamCleanupOwnership:
 def reserve_provider_stream_cleanup(
     max_concurrent_streams: int | None = None,
 ) -> _ProviderStreamCleanupOwnership:
-    """Reserve bounded cleanup ownership for one live model dispatch."""
+    """Reserve cleanup ownership for one live model dispatch.
 
-    if max_concurrent_streams is None:
-        max_concurrent_streams = DEFAULT_MAX_CONCURRENT_PROVIDER_STREAMS
-    if type(max_concurrent_streams) is not int:
-        raise TypeError("max_concurrent_streams must be an int.")
-    if max_concurrent_streams < 1:
-        raise ValueError("max_concurrent_streams must be >= 1.")
+    ``max_concurrent_streams`` is the provider's stream capacity; ``None``
+    leaves it unset, so the reservation never fails for capacity.
+    """
+
+    max_concurrent_streams = _positive_stream_capacity(
+        max_concurrent_streams, "max_concurrent_streams"
+    )
     loop = asyncio.get_running_loop()
     with _PROVIDER_STREAM_CLEANUP_REGISTRIES_LOCK:
         owners = _PROVIDER_STREAM_CLEANUP_REGISTRIES.setdefault(loop, set())
-        if len(owners) >= max_concurrent_streams:
+        if max_concurrent_streams is not None and len(owners) >= max_concurrent_streams:
             raise ProviderStreamCapacityExhausted(
                 "Provider stream cleanup capacity is exhausted: "
                 f"{max_concurrent_streams} provider streams are already open in this "

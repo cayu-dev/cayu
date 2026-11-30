@@ -3150,7 +3150,6 @@
       },
       "identities": {},
       "present": [
-        "DEFAULT_MAX_CONCURRENT_PROVIDER_STREAMS",
         "DEFAULT_OPENAI_SUBSCRIPTION_BASE_URL",
         "DEMO_MODEL",
         "DEMO_PROVIDER_NAME",

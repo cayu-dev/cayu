@@ -204,7 +204,7 @@ async def _owned_model_provider_events(
     source_factory: Callable[[], AsyncIterator[ModelStreamEvent]],
     *,
     cancellation_baseline: int,
-    max_concurrent_streams: int,
+    max_concurrent_streams: int | None,
     cleanup_ownership: _ProviderStreamCleanupOwnership | None = None,
 ) -> AsyncGenerator[ModelStreamEvent, None]:
     """Authenticate cancellation at the live model-stream boundary."""

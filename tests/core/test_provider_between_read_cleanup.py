@@ -212,7 +212,11 @@ def test_runtime_deadline_between_normalized_reads_keeps_close_owned(monkeypatch
         class Provider(ScriptedModelProvider):
             @property
             def stream_deadlines(self):
-                return ds.ProviderStreamDeadlines(max_concurrent_streams=len(owners_before) + 1)
+                # The test expires the semantic clock, which is unset by default.
+                return ds.ProviderStreamDeadlines(
+                    semantic_progress_timeout_s=300,
+                    max_concurrent_streams=len(owners_before) + 1,
+                )
 
             def stream(self, request):
                 return Stream()

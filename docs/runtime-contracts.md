@@ -12939,7 +12939,7 @@ budget at or above the cap raises the cap to the budget plus a bounded headroom.
 
 `AnthropicProvider` adapts the Anthropic Messages API to Cayu's provider-neutral transcript. It keeps Cayu `system` messages as Anthropic's top-level `system` field, maps assistant tool calls to Anthropic `tool_use` blocks, and maps Cayu tool-result messages back to Anthropic user `tool_result` blocks. Callers can override Anthropic request options through `ModelRequest.options["anthropic"]` except for fields owned by the provider contract.
 
-`BedrockProvider` adapts Amazon Bedrock `ConverseStream` to the same transcript without requiring an Anthropic API key. Install `cayu[aws]`, configure the standard AWS credential chain and region (or pass `profile_name=` for a named Boto3 profile), and pass an explicit Bedrock model ID or inference-profile ARN through the agent's `model`; Cayu never guesses a provider from the model name. The caller needs `bedrock:CountTokens` and `bedrock:InvokeModel` for `CountTokens`, plus `bedrock:InvokeModelWithResponseStream` for streaming. System messages, reasoning text and its required signature/redacted round-trip state, tools/tool results, images/PDFs, tool-strategy structured output, stop reasons, `CountTokens`, cache-aware usage (including cache-write TTL details), effective service tier, and typed AWS errors are normalized behind the provider interface. `CountTokens` availability remains model-specific: some Claude models offered only through cross-Region inference require the separate Bedrock Mantle endpoint, which this adapter does not call. `ModelRequest.options["bedrock"]` accepts copied Converse options, including `serviceTier`, but the adapter owns `modelId`, `messages`, `system`, and `toolConfig`. AWS credentials are resolved by Boto3 and are never copied into events or request metadata. Native structured output is not claimed; use Cayu's provider-neutral tool strategy. Bedrock cost and reservation accounting use one durable identity containing the exact invoked resource, actual Boto client source region, requested tier (omission is Standard/`default`), and provider-reported effective tier. Unknown combinations are unpriced; opaque application-profile ARNs require an explicit price or mapping. `ModelCatalog` is never consulted for this billing decision. Each open Bedrock stream reads on a thread of its own rather than on the event loop's default executor, so concurrent Bedrock streams are bounded by `ProviderStreamDeadlines.max_concurrent_streams`, not by that executor's size.
+`BedrockProvider` adapts Amazon Bedrock `ConverseStream` to the same transcript without requiring an Anthropic API key. Install `cayu[aws]`, configure the standard AWS credential chain and region (or pass `profile_name=` for a named Boto3 profile), and pass an explicit Bedrock model ID or inference-profile ARN through the agent's `model`; Cayu never guesses a provider from the model name. The caller needs `bedrock:CountTokens` and `bedrock:InvokeModel` for `CountTokens`, plus `bedrock:InvokeModelWithResponseStream` for streaming. System messages, reasoning text and its required signature/redacted round-trip state, tools/tool results, images/PDFs, tool-strategy structured output, stop reasons, `CountTokens`, cache-aware usage (including cache-write TTL details), effective service tier, and typed AWS errors are normalized behind the provider interface. `CountTokens` availability remains model-specific: some Claude models offered only through cross-Region inference require the separate Bedrock Mantle endpoint, which this adapter does not call. `ModelRequest.options["bedrock"]` accepts copied Converse options, including `serviceTier`, but the adapter owns `modelId`, `messages`, `system`, and `toolConfig`. AWS credentials are resolved by Boto3 and are never copied into events or request metadata. Native structured output is not claimed; use Cayu's provider-neutral tool strategy. Bedrock cost and reservation accounting use one durable identity containing the exact invoked resource, actual Boto client source region, requested tier (omission is Standard/`default`), and provider-reported effective tier. Unknown combinations are unpriced; opaque application-profile ARNs require an explicit price or mapping. `ModelCatalog` is never consulted for this billing decision. Each open Bedrock stream reads on a thread of its own rather than on the event loop's default executor, so concurrent Bedrock streams are bounded by the runs the process admits (and by `ProviderStreamDeadlines.max_concurrent_streams` when it is set), not by that executor's size.
 
 `OpenAIProvider` adapts the OpenAI Responses API to the same Cayu transcript. It keeps Cayu `system` messages as OpenAI `instructions`, maps assistant tool calls to Responses `function_call` items, maps Cayu tool-result messages to `function_call_output` items, and sets `store: false` by default so Cayu remains the durable session source of truth. It uses OpenAI Responses server-sent-event streaming by default, normalizes typed text/function-call/completed events into Cayu provider stream events, and enforces separate transport, decoded-protocol, semantic-progress, and absolute stream deadlines so wire activity cannot disguise a semantically stalled model step. Callers can override OpenAI request options through `ModelRequest.options["openai"]` except for fields owned by the provider contract.
 
@@ -13074,16 +13074,24 @@ hosted multi-user authentication mechanism. See
 [`docs/openai-subscription.md`](openai-subscription.md).
 
 Configure OpenAI stream deadlines on the provider. `timeout_s` controls
-ordinary HTTP transport operations. The four stream clocks have independent,
-finite positive values: `transport_idle_timeout_s` observes raw response bytes,
+ordinary HTTP transport operations; it defaults to 600 seconds on the bundled
+HTTP providers and the Gateway provider, the default of the official Anthropic
+and OpenAI Python SDKs. The four stream clocks are independent, and each is a
+finite positive value or `None` (unset): `transport_idle_timeout_s` observes raw response bytes,
 `protocol_idle_timeout_s` observes complete valid decoded events,
 `semantic_progress_timeout_s` observes only accepted response identity,
 reasoning, content, tool calls, hosted-tool activity, citations, usage, or
 terminal progress, and `absolute_stream_timeout_s` bounds how long the active
 streaming dispatch may go without producing any of that progress, measured on
 the wall clock from dispatch or the last accepted progress until an
-authoritative terminal response is accepted. Their defaults are 300, 300, 300,
-and 600 seconds respectively. Unlike the semantic clock, the absolute clock
+authoritative terminal response is accepted. Only the transport clock is set by
+default, to 600 seconds: the same SDKs' read timeout, which ends a stream whose
+socket stays silent that long. No provider documents how long it may go between
+decoded events or pieces of output, so the other three are opt-in; without
+them a stream is bounded by the transport clock, the per-event SSE size limits,
+the run's execution deadline and interruption. A non-streaming `OpenAIProvider`
+also leaves the transport clock unset by default, since `timeout_s` already
+bounds each read of its final JSON. Unlike the semantic clock, the absolute clock
 never excludes downstream consumer pauses, so it still ends a stream whose idle
 clocks keep being extended; a stream that keeps producing output is not cut off
 by it. Bound the total length of a run with `execution_deadline` or
@@ -13256,9 +13264,10 @@ Normal JSON decoding, content encoding, and HTTP error classification remain
 unchanged; local cleanup evidence does not authorize retrying an unknown remote
 operation.
 
-Provider stream configuration also declares `max_concurrent_streams`, defaulting
-to 1,000 so the normal N9 evaluation capacity does not encounter a lower hidden
-ceiling. A dispatch over the limit fails before provider entry with
+Provider stream configuration also declares `max_concurrent_streams`, unset
+(`None`) by default: nothing measures how many streams a process can carry, so
+open streams are bounded by how many runs the process admits. When it is set, a
+dispatch over the limit fails before provider entry with
 `ProviderStreamCapacityExhausted`, whose message names the limit; it does not
 wait for a slot. The built-in providers' HTTP clients add no lower connection cap
 of their own, so an admitted stream is not queued for a pooled connection. A
@@ -13266,10 +13275,9 @@ transport whose client has a connection cap and runs out reports a `PoolTimeout`
 error that says the request was never sent. The session's `session.failed` event then carries
 `failure_code: "provider_stream_capacity_exhausted"`, and so does
 `RunOutcome.failure_code`. Runtime reserves both deadline-read and live cleanup ownership before
-provider entry against that process-wide limit. Operators choosing a larger
-evaluation capacity must set the provider capacity from measured downstream and
-cleanup capacity; the value is validated as a positive integer and is included
-in execution-profile identity.
+provider entry against that process-wide limit. Operators who set it should
+derive it from measured downstream and cleanup capacity; the value is validated
+as a positive integer or `None`.
 
 On caller cancellation or execution-deadline expiry, Runtime cancels the pending
 provider read and gives cooperative finalization a scheduling boundary before

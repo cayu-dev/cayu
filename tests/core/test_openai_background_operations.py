@@ -1047,11 +1047,11 @@ async def test_openai_background_reconnect_starts_after_last_accepted_sequence()
                 "authorization": "Bearer test-key",
             },
             "starting_after": 1,
-            "timeout_s": 60.0,
-            "transport_idle_timeout_s": 300.0,
-            "protocol_idle_timeout_s": 300.0,
-            "semantic_progress_timeout_s": 300.0,
-            "absolute_stream_timeout_s": 600.0,
+            "timeout_s": 600.0,
+            "transport_idle_timeout_s": 600.0,
+            "protocol_idle_timeout_s": None,
+            "semantic_progress_timeout_s": None,
+            "absolute_stream_timeout_s": None,
         }
     ]
     assert len(events) == 1

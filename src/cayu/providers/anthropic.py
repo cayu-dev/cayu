@@ -108,6 +108,7 @@ from cayu.providers.cache import (
     resolve_cache_policy,
 )
 from cayu.providers.deadlines import (
+    PROVIDER_SDK_DEFAULT_TIMEOUT_SECONDS,
     ProviderProgressKind,
     ProviderStreamDeadlines,
     _resolve_provider_stream_deadlines,
@@ -127,7 +128,8 @@ DEFAULT_ANTHROPIC_VERSION = "2023-06-01"
 DEFAULT_ANTHROPIC_MAX_TOKENS = 32_000
 # Response room left above a legacy thinking budget that meets or exceeds the cap.
 _THINKING_RESPONSE_HEADROOM_TOKENS = 4096
-DEFAULT_ANTHROPIC_TIMEOUT_SECONDS = 60.0
+# The Anthropic Python SDK's own default request timeout.
+DEFAULT_ANTHROPIC_TIMEOUT_SECONDS = PROVIDER_SDK_DEFAULT_TIMEOUT_SECONDS
 _MESSAGES_STREAM_POLICY = StreamPolicy(require_start=True)
 ANTHROPIC_CONTEXT_PRESSURE_IMAGE_MIN_TOKENS = 100
 ANTHROPIC_CONTEXT_PRESSURE_DOCUMENT_MIN_TOKENS = 1800
@@ -246,10 +248,10 @@ class AnthropicTransport(Protocol):
         headers: Mapping[str, str],
         payload: Mapping[str, Any],
         timeout_s: float,
-        transport_idle_timeout_s: float,
-        protocol_idle_timeout_s: float,
-        semantic_progress_timeout_s: float,
-        absolute_stream_timeout_s: float,
+        transport_idle_timeout_s: float | None,
+        protocol_idle_timeout_s: float | None,
+        semantic_progress_timeout_s: float | None,
+        absolute_stream_timeout_s: float | None,
     ) -> AsyncIterator[Mapping[str, Any]]:
         """POST a streaming Messages API payload and yield decoded SSE data objects."""
 
@@ -308,10 +310,10 @@ class HttpxAnthropicTransport:
         headers: Mapping[str, str],
         payload: Mapping[str, Any],
         timeout_s: float,
-        transport_idle_timeout_s: float,
-        protocol_idle_timeout_s: float,
-        semantic_progress_timeout_s: float,
-        absolute_stream_timeout_s: float,
+        transport_idle_timeout_s: float | None,
+        protocol_idle_timeout_s: float | None,
+        semantic_progress_timeout_s: float | None,
+        absolute_stream_timeout_s: float | None,
     ) -> AsyncIterator[Mapping[str, Any]]:
         url = _validate_url(url, "url", allow_http=self.allow_http)
         events = stream_sse_json_events(
