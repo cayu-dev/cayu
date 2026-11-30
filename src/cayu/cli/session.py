@@ -552,11 +552,15 @@ def add_session_parser(subparsers: Any) -> None:
             "Start a successor of a completed session from its context summary: a fork "
             "that keeps only the system prompt and starts from the session's compaction "
             "summary followed by the messages after it. The agent must use "
-            "CheckpointCompactionContextPolicy and the session must hold a summary "
-            "(compact it first). A session waiting on an approval, an answer, a tool "
-            "round or a sleep, or holding peer content, is refused. The source is left as it was; continue the "
-            "successor instead. It opens the project's application in this process, as "
-            "`cayu session close` does."
+            "AdaptiveCompactionContextPolicy or CheckpointCompactionContextPolicy and the "
+            "session must hold a summary (compact it first). The successor's first request "
+            "must fit below the policy's compaction trigger (for the adaptive policy, the "
+            "one it works out from the model's context window); when it doesn't, the "
+            "session is compacted first, and when it still doesn't, the rollover is "
+            "refused naming the bound. A session waiting on an approval, an answer, a tool "
+            "round or a sleep, or holding peer content, is refused. Apart from that "
+            "compaction the source is left as it was; continue the successor instead. It "
+            "opens the project's application in this process, as `cayu session close` does."
         ),
     )
     rollover_parser.add_argument("session_id")
@@ -796,6 +800,14 @@ def _roll_over_session(args: argparse.Namespace) -> int:
             f"Rolled session {terminal_safe(rollover.source_session_id)} over into "
             f"{terminal_safe(rollover.successor_session_id)}; its summary is "
             f"{rollover.summary_chars} characters."
+            + (" The session was compacted first." if rollover.compacted_source else "")
+            + (
+                " Its policy sets no size bound."
+                if rollover.context_bound_tokens is None
+                else f" Its first request starts at {rollover.context_tokens} input tokens of "
+                f"a {rollover.context_bound_tokens}-token bound "
+                f"({terminal_safe(str(rollover.context_bound_source))})."
+            )
         )
     return 0
 

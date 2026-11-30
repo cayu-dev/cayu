@@ -516,6 +516,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
         "StoreTimeSessionOperationTransform",
     ),
     "StructuredOutputResult": ("cayu.sessions.outcomes", "StructuredOutputResult"),
+    "SuccessorContextTooLarge": ("cayu.sessions.rollover", "SuccessorContextTooLarge"),
     "TERMINAL_SESSION_EVIDENCE_DEFAULT_MAX_EVENTS": (
         "cayu.sessions.terminal_evidence",
         "TERMINAL_SESSION_EVIDENCE_DEFAULT_MAX_EVENTS",
@@ -1016,6 +1017,7 @@ PUBLIC_NAMES = [
     "StoreTimeCheckpointTransform",
     "StoreTimeSessionOperationTransform",
     "StructuredOutputResult",
+    "SuccessorContextTooLarge",
     "TERMINAL_SESSION_EVIDENCE_DEFAULT_MAX_EVENTS",
     "TERMINAL_SESSION_EVIDENCE_DEFAULT_MAX_RECORD_BYTES",
     "TERMINAL_SESSION_EVIDENCE_DEFAULT_MAX_TOTAL_BYTES",

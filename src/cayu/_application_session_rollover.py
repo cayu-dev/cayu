@@ -10,20 +10,31 @@ from cayu._validation import (
     copy_durable_record,
     require_clean_nonblank,
 )
-from cayu.context._rollover_seed import successor_context_seed
-from cayu.context.base import _COMPACTION_CHECKPOINT_KEY
+from cayu.context._rollover_seed import (
+    SuccessorContextFit,
+    SuccessorContextSeed,
+    successor_context_fit,
+    successor_context_seed,
+)
+from cayu.context.base import _COMPACTION_CHECKPOINT_KEY, ContextBuildError
 from cayu.events import Event, EventType
+from cayu.messages import Message
+from cayu.providers.base import ModelRequest
 from cayu.runtime._checkpoint_store import load_runtime_session_checkpoint_snapshot
+from cayu.runtime._context_request import agent_request_options, runtime_context_request
+from cayu.runtime._model_execution_selection import _session_agent_spec
 from cayu.runtime.application_lifecycle import _admitted_entrance
 from cayu.sessions._checkpoint_secret_validation import require_secret_free_durable_object
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.records import Session, SessionStatus
-from cayu.sessions.requests import ForkSessionRequest
+from cayu.sessions.requests import CompactSessionRequest, ForkSessionRequest
 from cayu.sessions.rollover import (
     SESSION_ROLLOVER_CHECKPOINT_REASON,
     SESSION_ROLLOVER_METADATA_KEY,
     SessionRollover,
+    SuccessorContextTooLarge,
 )
+from cayu.sessions.transcript_queries import TranscriptSnapshot
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
@@ -42,39 +53,80 @@ class SessionRolloverEntrances:
         The source must be ``completed`` and must not be waiting on anything: an
         approval, a person's answer, a tool round or a sleep. Its agent must use
         ``CheckpointCompactionContextPolicy`` or ``AdaptiveCompactionContextPolicy``
-        and its checkpoint must hold a compaction summary (``compact_session`` makes one). The successor is an
-        ordinary fork with the source's agent, execution profile, labels, task and
-        budget lineage that keeps only the source's system prefix (and, under
-        size-based compaction, its original user task). Its ``context_compaction``
-        checkpoint starts from the source's summary followed by the source messages
-        after that summary, so the model sees the same history in far fewer
-        messages.
+        and its checkpoint must hold a compaction summary (``compact_session`` makes
+        one). The successor is an ordinary fork with the source's agent, execution
+        profile, labels, task and budget lineage that keeps only the source's system
+        prefix (and, under size-based compaction, its original user task). Its
+        ``context_compaction`` checkpoint starts from the source's summary followed by
+        the source messages after that summary, so the model sees the same history in
+        far fewer messages.
 
-        The source is left as it was. A successor belongs to the source's exact
-        position (run epoch, transcript length and summary): calling again from the
-        same position returns the same successor, while a rollover after the source
-        moved on starts a new one. Reusing a ``successor_session_id`` from another
-        position is refused as a fork conflict.
+        The seed must fit what the successor's first request may hold before its
+        policy would compact it (``successor_context_fit``): under
+        ``AdaptiveCompactionContextPolicy`` the trigger worked out from the model's
+        context window and reply reserve, under size-based
+        ``CheckpointCompactionContextPolicy`` its fixed trigger. When it doesn't, the
+        source is compacted first (``compact_session``) and the seed built again from
+        the new summary; when it still doesn't, ``SuccessorContextTooLarge`` names the
+        bound and where it comes from. Turn-based selection sets no bound, and the
+        result's ``context_bound_tokens`` is then ``None``.
+
+        Apart from that compaction the source is left as it was. A successor belongs
+        to the source's exact position (run epoch, transcript length and summary):
+        calling again from the same position returns the same successor, while a
+        rollover after the source moved on starts a new one. Reusing a
+        ``successor_session_id`` from another position is refused as a fork conflict.
         """
 
         public_source_id = require_clean_nonblank(session_id, "session_id")
         source_id = await self._resolve_public_session_id(public_source_id)
-        source, checkpoint = await load_runtime_session_checkpoint_snapshot(
-            self._runtime_session_store, source_id
-        )
-        if source.status is not SessionStatus.COMPLETED:
-            raise ValueError(
-                "Only a completed session can be rolled over; this one is "
-                f"{source.status.value}. Resume or settle it first."
-            )
-        await self._session_fork.preflight_source(source_id)
-        await self._session_fork.preflight_fork_source_checkpoint_state(source, checkpoint)
-        transcript = await self.session_store.load_transcript_snapshot(source_id)
-        seed = successor_context_seed(
-            self._get_registered_agent(source.agent_name).context_policy,
-            [record.message for record in transcript.records],
-            checkpoint,
-        )
+        source, transcript, seed, fit = await self._rollover_seed(source_id)
+        compacted = False
+        if fit is not None and not fit.fits:
+            # The successor would start past what its policy lets a request hold, and
+            # its seed alone can't be compacted there. Compact the source the way the
+            # policy compacts, then build the seed again from the new summary.
+            compaction_error: ContextBuildError | None = None
+            before = seed.checkpoint
+            try:
+                async for _event in self.compact_session(
+                    CompactSessionRequest(
+                        session_id=public_source_id,
+                        idempotency_key=await self._rollover_compaction_key(
+                            source_id, source, transcript.cursor
+                        ),
+                        expected_run_epoch=source.run_epoch,
+                        expected_transcript_cursor=transcript.cursor,
+                    )
+                ):
+                    pass
+            except ContextBuildError as error:
+                # Compaction refuses a result it can't fit either; what it kept is
+                # durable, so check the seed again either way.
+                compaction_error = error
+            compacted = True
+            source, transcript, seed, fit = await self._rollover_seed(source_id)
+            if fit is not None and not fit.fits:
+                if compaction_error is not None:
+                    outcome = "Compacting the session first failed (see the cause)."
+                elif seed.checkpoint == before:
+                    outcome = (
+                        "Compacting the session first changed nothing: the policy found "
+                        "nothing more it could compact."
+                    )
+                else:
+                    outcome = (
+                        "Compacting the session first did not bring it under: its summary "
+                        "and the messages the policy keeps verbatim are too long for that "
+                        "bound."
+                    )
+                raise SuccessorContextTooLarge(
+                    f"The successor would start at {fit.input_tokens} input tokens "
+                    f"(read as {fit.reading}), at or over its bound of {fit.bound_tokens}: "
+                    f"{fit.basis}. {outcome} Use a compactor with a smaller summary bound, "
+                    "keep less recent context verbatim, or run the agent on a model with a "
+                    "larger context window."
+                ) from compaction_error
         require_secret_free_durable_object(
             seed.checkpoint,
             redactor=self._secret_redactor,
@@ -129,7 +181,89 @@ class SessionRolloverEntrances:
             summarized_through=seed.summarized_through,
             carried_message_count=seed.carried_message_count,
             summary_chars=seed.summary_chars,
+            compacted_source=compacted,
+            context_tokens=None if fit is None else fit.input_tokens,
+            context_bound_tokens=None if fit is None else fit.bound_tokens,
+            context_bound_source=None if fit is None else fit.bound_source,
         ).with_session_ids(self.project_session_id_for_exposure)
+
+    async def _rollover_compaction_key(
+        self: CayuApp, source_id: str, source: Session, transcript_cursor: int
+    ) -> str:
+        """The idempotency key for a rollover's compaction of the source.
+
+        A call that repeats one still running from the same source position reuses
+        its key and joins it. A rollover only compacts when the seed doesn't fit, so
+        a finished compaction at this position either failed or left the seed too
+        large; a retry gets a new key and compacts again instead of replaying that
+        outcome. One that helped is never repeated: the seed then fits.
+        """
+
+        base = f"{SESSION_ROLLOVER_CHECKPOINT_REASON}:{source.run_epoch}:{transcript_cursor}"
+        attempt = 1
+        while True:
+            key = base if attempt == 1 else f"{base}:{attempt}"
+            record = await self.session_store.load_session_operation(source_id, key)
+            if not isinstance(record, dict) or record.get("status") == "running":
+                return key
+            attempt += 1
+
+    async def _rollover_seed(
+        self: CayuApp, source_id: str
+    ) -> tuple[Session, TranscriptSnapshot, SuccessorContextSeed, SuccessorContextFit | None]:
+        """Load a completed source, build its successor's seed and check it fits."""
+
+        source, checkpoint = await load_runtime_session_checkpoint_snapshot(
+            self._runtime_session_store, source_id
+        )
+        if source.status is not SessionStatus.COMPLETED:
+            raise ValueError(
+                "Only a completed session can be rolled over; this one is "
+                f"{source.status.value}. Resume or settle it first."
+            )
+        await self._session_fork.preflight_source(source_id)
+        await self._session_fork.preflight_fork_source_checkpoint_state(source, checkpoint)
+        transcript = await self.session_store.load_transcript_snapshot(source_id)
+        messages = [record.message for record in transcript.records]
+        registered_agent = self._get_registered_agent(source.agent_name)
+        seed = successor_context_seed(registered_agent.context_policy, messages, checkpoint)
+        try:
+            provider = self._get_registered_provider(source.provider_name).provider
+        except KeyError:
+            provider = None
+        # The session fixes the model and provider; everything else the adapter's
+        # output cap reads (provider options and thinking) is the registered agent's,
+        # as for the session's own requests and explicit compaction.
+        agent = _session_agent_spec(registered_agent=registered_agent, session=source)
+        request_options = agent_request_options(registered_agent.spec)
+
+        async def count_input_tokens(context_messages: list[Message]) -> int | None:
+            # Tools are left out, so this counts no more than the successor's request.
+            if provider is None:
+                return None
+            counted = await provider.count_input_tokens(
+                ModelRequest(
+                    model=agent.model,
+                    messages=context_messages,
+                    options=dict(request_options),
+                )
+            )
+            return None if counted is None else counted.input_tokens
+
+        fit = await successor_context_fit(
+            registered_agent.context_policy,
+            runtime_context_request(
+                provider=provider,
+                request_options=request_options,
+                agent=agent,
+                session=source,
+                messages=messages[: seed.transcript_cursor],
+                step=1,
+                count_input_tokens=count_input_tokens,
+            ),
+            seed,
+        )
+        return source, transcript, seed, fit
 
     async def _seed_successor(
         self: CayuApp,

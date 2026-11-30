@@ -45,9 +45,14 @@ def test_rollover_in_the_project_application(tmp_path: Path, monkeypatch, capsys
     assert payload["source_session_id"] == "daily-check"
     assert payload["successor_session_id"] == "daily-check-2"
     assert payload["transcript_cursor"] == 1
+    # Turn-based selection sets no size bound, and the result says so.
+    assert payload["context_bound_tokens"] is None
+    assert payload["compacted_source"] is False
 
     assert main([*argv, "--successor-id", "daily-check-2", "--table"]) == 0
-    assert "over into daily-check-2" in capsys.readouterr().out
+    table = capsys.readouterr().out
+    assert "over into daily-check-2" in table
+    assert "Its policy sets no size bound." in table
 
     missing = ["session", "rollover", "no-such-session", "--target", f"{__name__}:build_app"]
     assert main([*missing, "--json"]) == 1

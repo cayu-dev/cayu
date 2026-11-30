@@ -11,15 +11,15 @@ from cayu.context.base import (
     _COMPACTION_CHECKPOINT_KEY,
     _COMPACTION_CHECKPOINT_VERSION,
     CheckpointCompactionContextPolicy,
-    ContextUsageState,
-    ObservedDeltaContextEstimator,
+    ContextRequest,
     _compaction_checkpoint,
+    _estimate_model_facing_context_pressure,
     _is_compaction_boundary,
     _messages_digest,
     _preserve_original_user_task,
     _split_system_prefix,
 )
-from cayu.messages import Message, MessageRole, PeerContentPart
+from cayu.messages import Message, PeerContentPart
 
 _SUMMARY_HEADER = "Summary of the session this one continues:\n"
 _LATEST_HEADER = "Latest messages of that session, after the summary:\n"
@@ -61,13 +61,8 @@ def successor_context_seed(
     dropped. Raises ``ValueError`` when there is no summary to carry or when the
     session holds peer content (which the policy keeps typed, not summarized).
 
-    The seed has no length cap of its own. It holds what the source would send at
-    its next turn, and the successor runs under the same policy. Under size-based
-    selection the policy's ``compact_after_estimated_context_tokens`` bounds every
-    request, and a summary alone can't be compacted further, so a seed whose
-    successor request would already pass that bound is refused here, naming it.
-    Under turn-based selection the policy sets no size bound and the provider's own
-    context window applies to the successor's first request, as to any other.
+    The seed has no length cap of its own; ``successor_context_fit`` checks it
+    against what the successor's first request may hold.
     """
 
     if not isinstance(policy, CheckpointCompactionContextPolicy | AdaptiveCompactionContextPolicy):
@@ -110,34 +105,6 @@ def successor_context_seed(
     seed = summary
     if latest:
         seed = _SUMMARY_HEADER + summary + _JOINER + _LATEST_HEADER + _messages_digest(latest)
-    # A checkpoint policy's fixed trigger bounds the successor's first request. The
-    # adaptive policy works its trigger out per request from the model, so its
-    # successor is bounded the same way as any other request it makes.
-    if (
-        isinstance(policy, CheckpointCompactionContextPolicy)
-        and policy.compact_after_estimated_context_tokens is not None
-    ):
-        trigger = policy.compact_after_estimated_context_tokens
-        # The successor's first request before any new input: what it keeps, then
-        # the summary as the policy places it. Tools and new input only add to it.
-        projected = [
-            *kept,
-            Message.text(MessageRole.USER, f"{policy.summary_prefix}\n{seed}"),
-        ]
-        estimate = ObservedDeltaContextEstimator().estimate_full_request(
-            usage=ContextUsageState(),
-            messages=projected,
-            reserved_output_tokens=policy.reserved_output_tokens,
-        )
-        if estimate.estimated_context_window_tokens >= trigger:
-            raise ValueError(
-                "The successor would start at an estimated "
-                f"{estimate.estimated_context_window_tokens} tokens, at or over the "
-                f"policy's compact_after_estimated_context_tokens={trigger}, and a summary "
-                "on its own can't be compacted further. Compact the session so its "
-                "summary and latest messages are smaller, or raise that setting to what "
-                "the model's context window allows."
-            )
     return SuccessorContextSeed(
         transcript_cursor=len(kept),
         checkpoint={
@@ -151,3 +118,91 @@ def successor_context_seed(
         summarized_through=cursor,
         carried_message_count=len(latest),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class SuccessorContextFit:
+    """How a successor's first request compares with the bound its policy sets.
+
+    ``input_tokens`` reads that request (what the successor keeps, then the seed as
+    the policy places it) the way the policy reads its own requests; ``reading``
+    names how. ``bound_tokens`` is the input the request may hold before the policy
+    would have to compact it, and a seed alone has nothing left to compact, so the
+    successor fits only below it. ``bound_source`` says where the bound comes from
+    and ``basis`` how it is made up. Tools and the input the successor is resumed
+    with only add to the reading.
+    """
+
+    input_tokens: int
+    reading: str
+    bound_tokens: int
+    bound_source: str
+    basis: str
+
+    @property
+    def fits(self) -> bool:
+        return self.input_tokens < self.bound_tokens
+
+
+async def successor_context_fit(
+    policy: object,
+    request: ContextRequest,
+    seed: SuccessorContextSeed,
+) -> SuccessorContextFit | None:
+    """Check ``seed`` against what its successor's first request may hold.
+
+    ``request`` is that request: the source's session and agent, with the messages
+    the successor keeps. Under ``AdaptiveCompactionContextPolicy`` the bound is the
+    trigger the policy works out for the model from the catalog's context window and
+    the reply reserve (``resolve_budget``), and the reading is the policy's own: an
+    upper bound on the provider's count, or the count itself when the bound reaches
+    the trigger and ``request`` can count. A model the policy can't size raises
+    ``UnknownModelCapacityError``, as its requests would. Under size-based
+    ``CheckpointCompactionContextPolicy`` the bound is the policy's fixed trigger less
+    its output reserve, read on the local estimate as the policy reads it. Under
+    turn-based selection the policy sets no size bound and knows no window, so this
+    returns ``None``.
+    """
+
+    if isinstance(policy, AdaptiveCompactionContextPolicy):
+        budget = policy.resolve_budget(request)
+        projected = await policy.checkpoint_policy(budget).projected_messages(
+            request, checkpoint=seed.checkpoint
+        )
+        check = await policy._check_messages(request, budget, projected)
+        window = f"{budget.effective_window}-token context window"
+        if budget.effective_window != budget.context_window:
+            window += f" (the policy's cap on the model's {budget.context_window})"
+        return SuccessorContextFit(
+            input_tokens=check.measured_input_tokens,
+            reading=check.source.value,
+            bound_tokens=budget.trigger_tokens,
+            bound_source=budget.window_source.value,
+            basis=(
+                "AdaptiveCompactionContextPolicy's compaction trigger for "
+                f"{budget.provider_name}/{budget.model}: its {window} from "
+                f"{budget.window_source.value}, less {budget.reply_reserve_tokens} for the "
+                f"reply ({budget.reply_reserve_source.value}), "
+                f"{budget.summary_reserve_tokens} for a summary and "
+                f"{budget.margin_tokens} estimation margin"
+            ),
+        )
+    if (
+        isinstance(policy, CheckpointCompactionContextPolicy)
+        and policy.compact_after_estimated_context_tokens is not None
+    ):
+        trigger = policy.compact_after_estimated_context_tokens
+        projected = await policy.projected_messages(request, checkpoint=seed.checkpoint)
+        estimate = _estimate_model_facing_context_pressure(request=request, messages=projected)
+        return SuccessorContextFit(
+            input_tokens=estimate.estimated_context_input_tokens,
+            reading="local_estimate",
+            # The policy compacts once input plus its output reserve reaches the trigger.
+            bound_tokens=trigger - policy.reserved_output_tokens,
+            bound_source="policy_setting",
+            basis=(
+                f"the policy's compact_after_estimated_context_tokens={trigger} less "
+                f"reserved_output_tokens={policy.reserved_output_tokens}"
+            ),
+        )
+    return None

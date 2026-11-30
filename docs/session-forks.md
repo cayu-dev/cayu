@@ -60,19 +60,39 @@ the source's direct children (`session_lineage`) list it.
 
 - The source must be `completed`, with nothing pending: an approval, a person's answer, an
   unsettled tool round or a sleep is refused, as for any fork.
-- Its agent must use `CheckpointCompactionContextPolicy`, and its checkpoint must hold a
-  summary. `compact_session` makes one on request. Under size-based compaction the
-  successor also keeps the original user task, which that mode always sends verbatim.
-- The summary has no length cap of its own: it holds what the source would send at its next
-  turn, and the successor runs under the same policy. Under size-based selection a
-  successor whose first request would already reach `compact_after_estimated_context_tokens`
-  is refused, naming the estimate and that setting, since a summary on its own can't be
-  compacted further. Under turn-based selection the provider's context window applies to
-  the successor's first request, as to any other.
+- Its agent must use `AdaptiveCompactionContextPolicy` or
+  `CheckpointCompactionContextPolicy`, and its checkpoint must hold a summary.
+  `compact_session` makes one on request. Under size-based compaction (always, for the
+  adaptive policy) the successor also keeps the original user task, which that mode always
+  sends verbatim.
+- The summary has no length cap of its own. Its successor's first request (what it keeps,
+  then the summary as the policy places it) must start below the input at which the policy
+  would compact, because a summary on its own has nothing left to compact. Under
+  `AdaptiveCompactionContextPolicy` that bound is the trigger the policy works out for the
+  session's model, from the model catalog's context window less the reply reserve, the
+  summary reserve and any margin, and the request is read as the policy reads its own: an
+  upper bound on the provider's count, or the provider's count once that bound reaches the
+  trigger. Under size-based `CheckpointCompactionContextPolicy` it is
+  `compact_after_estimated_context_tokens` less `reserved_output_tokens`, on the local
+  estimate. Tools and the input the successor is resumed with come on top.
+- When the seed doesn't fit, which happens when the source's last turn took it past its
+  trigger, the source is compacted first (`compact_session`, the policy's own compaction)
+  and the seed is built again from the new summary. When it still doesn't fit, or that
+  compaction refuses, the rollover raises `SuccessorContextTooLarge`, naming the bound, how
+  it is made up and where the window came from, before any successor exists. A retry from
+  the same position joins a compaction still running, but compacts again after one that
+  failed or didn't help, rather than replaying it. The reply reserve is the one the
+  session's own requests use: the adapter's output cap for the agent's provider options and
+  thinking budget.
+- A model the adaptive policy can't size (no catalog entry and no
+  `fallback_context_window`) is refused with `UnknownModelCapacityError`, as its own
+  requests would be. Under turn-based selection the policy sets no size bound and knows no
+  window: the successor is created, the result's `context_bound_tokens` is `None`, and the
+  provider's context window applies to the successor's first request, as to any other.
 - A session holding peer content is refused: the policy keeps that content typed under the
   source's disclosure authority, and a summary in another session can't carry it.
-- The source is left as it was. Continue the successor; resuming the source continues the
-  old line of work beside it.
+- Apart from that compaction the source is left as it was. Continue the successor; resuming
+  the source continues the old line of work beside it.
 - A successor belongs to the source's exact position: its run epoch, transcript length and
   the seed built from them, recorded in the successor's `cayu:session_rollover` metadata.
   Rolling over again from the same position returns the same successor; once the source
@@ -81,7 +101,11 @@ the source's direct children (`session_lineage`) list it.
 
 The result is a `SessionRollover` (`cayu.sessions`) with both session ids, how many source
 messages the successor kept, where the source's summary ended, how many later messages were
-written after it, and the summary's length. From the terminal, against the project's
+written after it, and the summary's length; whether the source was compacted first
+(`compacted_source`); and the successor's first-request reading (`context_tokens`), its
+bound (`context_bound_tokens`) and the bound's source (`context_bound_source`:
+`model_catalog` or `fallback` for the adaptive policy's window, `policy_setting` for a fixed
+trigger, `None` under turn-based selection). From the terminal, against the project's
 application:
 
 ```console
