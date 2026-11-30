@@ -318,6 +318,13 @@ timetable as [`[[schedules]]`](#schedules). A project with neither
 gets a worker that runs its only console script, or `python -m PACKAGE`.
 `result.worker.command` reports a worker written next to `[web]`.
 
+`capabilities` lists what the Agent's Releases declare they need from Cayu Cloud. Init
+writes `["model.generate"]`, for an Agent that calls models. An Agent that calls no model
+and needs nothing else declares an empty list, `capabilities = []`, and deploys like any
+other. The field itself is required: a `cayu-cloud.toml` without it, or with a value that
+isn't an array, is refused with `manifest_invalid`, so a file that forgot it is never read
+as declaring nothing.
+
 `--schedule NAME=EXPRESSION=COMMAND` (repeatable) writes a [`[[schedules]]`](#schedules)
 entry, and `--schedule-timezone ZONE` sets the time zone of every one given, for example:
 

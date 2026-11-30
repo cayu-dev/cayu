@@ -628,6 +628,10 @@ class CloudProjectManifest:
                 raise TypeError("web must be a table")
             if worker is not None and not isinstance(worker, dict):
                 raise TypeError("worker must be a table")
+            # Required, but may be empty: an Agent that calls no model declares nothing. A
+            # missing field is refused, so a file that forgot it isn't read as declaring none.
+            if not isinstance(payload["capabilities"], list):
+                raise TypeError("capabilities must be an array")
             if not isinstance(schedules, list) or not all(
                 isinstance(item, dict) for item in schedules
             ):
@@ -757,8 +761,7 @@ class CloudProjectManifest:
         if not self.entrypoint or len(self.entrypoint) > 512 or "\x00" in self.entrypoint:
             raise CloudApiError("manifest_invalid", "Manifest entrypoint is invalid.")
         if (
-            not self.capabilities
-            or len(self.capabilities) > 128
+            len(self.capabilities) > 128
             or len(set(self.capabilities)) != len(self.capabilities)
             or not all(
                 isinstance(capability, str) and _CAPABILITY.fullmatch(capability)
