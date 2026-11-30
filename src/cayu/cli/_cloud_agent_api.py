@@ -22,7 +22,7 @@ import math
 import re
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlsplit
@@ -407,16 +407,24 @@ class CayuApi:
             json=None if body is None else dict(body),
             headers=self._headers if headers is None else headers,
         ) as response:
-            received = bytearray()
-            for chunk in response.iter_bytes():
-                received.extend(chunk)
-                if len(received) > MAX_RESPONSE_BYTES:
-                    raise CayuApiError(
-                        "too_large",
-                        f"{self.description}'s answer for {resource} is larger than the CLI "
-                        "reads at once; narrow the request.",
-                        status_code=response.status_code,
-                    )
+            return self._read_whole(response, resource, limit=MAX_RESPONSE_BYTES)
+
+    def _read_whole(self, response: httpx.Response, resource: str, *, limit: int) -> httpx.Response:
+        """The streamed ``response`` read into memory, at most ``limit`` bytes.
+
+        Callers pass ``MAX_RESPONSE_BYTES`` as they run, so a patch of it reaches them.
+        """
+
+        received = bytearray()
+        for chunk in response.iter_bytes():
+            received.extend(chunk)
+            if len(received) > limit:
+                raise CayuApiError(
+                    "too_large",
+                    f"{self.description}'s answer for {resource} is larger than the CLI "
+                    "reads at once; narrow the request.",
+                    status_code=response.status_code,
+                )
         # `iter_bytes` already decoded any Content-Encoding, so the rebuilt answer must not
         # claim to be encoded.
         return httpx.Response(
@@ -428,6 +436,78 @@ class CayuApi:
             ],
             content=bytes(received),
         )
+
+    def post_event_stream(
+        self,
+        path: str,
+        body: Mapping[str, Any],
+        *,
+        resource: str,
+        headers: Mapping[str, str] | None = None,
+    ) -> Generator[dict[str, Any] | None]:
+        """POST once to a route that answers with Server-Sent Events, and yield each event.
+
+        Like ``mutate``: finding the API is a read (it wakes a sleeping Cloud Agent), the POST
+        is sent once and never retried, and a failure that may follow an admitted request
+        raises ``CayuApiError("outcome_unknown")``. A refusal raises as ``get`` does. Each
+        event is yielded as ``{"event": NAME, "data": JSON}`` (``NAME`` is ``message`` unless
+        the frame names one), and a heartbeat comment as ``None``, so a caller can stop on
+        its own deadline. Once an event arrived, a lost connection raises
+        ``CayuApiError("stream_lost")``. Closing the iterator closes the connection; a Cayu
+        server goes on with the work.
+        """
+
+        if self._base is None:
+            self.get("/app", resource="agent")
+        assert self._base is not None
+        self._refresh_authorization()
+        request_headers = {**self._headers, "Accept": "text/event-stream", **(headers or {})}
+        unknown = (
+            "The server did not confirm the request. It may have been admitted; inspect the "
+            "result before sending it again."
+        )
+        started = False
+        try:
+            with self._client().stream(
+                "POST",
+                self._origin + self._base + path,
+                json=dict(body),
+                headers=request_headers,
+            ) as response:
+                if response.status_code >= 500:
+                    raise CayuApiError("outcome_unknown", unknown, status_code=response.status_code)
+                if response.status_code not in _SUCCESS_STATUSES:
+                    refusal = self._read_whole(response, resource, limit=MAX_RESPONSE_BYTES)
+                    self._body(refusal, resource)
+                    raise CayuApiError(  # `_body` raises for every status but a success.
+                        "server_error",
+                        f"{self.description} answered HTTP {response.status_code} for {resource}.",
+                        status_code=response.status_code,
+                    )
+                content_type = response.headers.get("content-type", "")
+                if not content_type.startswith("text/event-stream"):
+                    raise CayuApiError(
+                        "outcome_unknown",
+                        f"{self.description} did not answer {resource} with an event stream. "
+                        "It may have been admitted; inspect the result before sending it again.",
+                        status_code=response.status_code,
+                    )
+                for frame in _sse_frames(response.iter_lines()):
+                    if frame is not None:
+                        self.ensure_safe_output(frame)
+                        started = True
+                    yield frame
+        except httpx.ConnectError as exc:
+            # Nothing was sent.
+            raise CayuApiError(
+                "unreachable", f"Could not connect to {self.description.lower()}."
+            ) from exc
+        except httpx.HTTPError as exc:
+            if started:
+                raise CayuApiError(
+                    "stream_lost", f"{self.description} stopped answering {resource}."
+                ) from exc
+            raise CayuApiError("outcome_unknown", unknown) from exc
 
     def ensure_safe_output(self, value: Any) -> None:
         """Refuse publication of the active credential, including JSON object keys."""
@@ -588,6 +668,16 @@ class DeferredCayuApi(CayuApi):
     ) -> Any:
         return self._api().mutate(path, body, resource=resource, operation_id=operation_id)
 
+    def post_event_stream(
+        self,
+        path: str,
+        body: Mapping[str, Any],
+        *,
+        resource: str,
+        headers: Mapping[str, str] | None = None,
+    ) -> Generator[dict[str, Any] | None]:
+        return self._api().post_event_stream(path, body, resource=resource, headers=headers)
+
     def ensure_safe_output(self, value: Any) -> None:
         if self._opened is not None:
             self._opened.ensure_safe_output(value)
@@ -595,6 +685,46 @@ class DeferredCayuApi(CayuApi):
     def close(self) -> None:
         if self._opened is not None:
             self._opened.close()
+
+
+#: The most bytes one Server-Sent Event's data may hold; a Cayu server's own bound is lower.
+MAX_EVENT_BYTES = 8 * 1024 * 1024
+
+
+def _sse_frames(lines: Iterator[str]) -> Iterator[dict[str, Any] | None]:
+    """Parse Server-Sent Events: each event's name and JSON data, ``None`` for a comment."""
+
+    import json
+
+    name: str | None = None
+    data: list[str] = []
+    size = 0
+    for line in lines:
+        if not line:
+            if data:
+                try:
+                    parsed = json.loads("\n".join(data))
+                except ValueError:
+                    raise CayuApiError(
+                        "not_cayu", "The server sent an event that isn't JSON."
+                    ) from None
+                yield {"event": name or "message", "data": parsed}
+            name, data, size = None, [], 0
+            continue
+        if line.startswith(":"):
+            yield None
+            continue
+        field, _, value = line.partition(":")
+        value = value.removeprefix(" ")
+        if field == "event":
+            name = value
+        elif field == "data":
+            size += len(value) + 1
+            if size > MAX_EVENT_BYTES:
+                raise CayuApiError(
+                    "too_large", "The server sent an event larger than the CLI reads."
+                )
+            data.append(value)
 
 
 class _RouteMissing(Exception):

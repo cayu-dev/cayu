@@ -10,6 +10,9 @@ session runs under ``DemoModelProvider`` with those turns, in order, as what the
 says first (a reply, an ``ask_user`` question, a call its tool policy sends for
 approval). Its provider is then ``demo``, which marks it as scripted, and
 `cayu serve --dev` or `cayu inbox` can answer and continue it with canned replies.
+
+With ``--application`` or ``--server-url`` it starts the session on that Agent instead,
+through `cayu.cli._session_remote`.
 """
 
 from __future__ import annotations
@@ -48,7 +51,7 @@ class _ScriptTurn(argparse.Action):
 def add_session_start_parser(commands: Any) -> None:
     start = commands.add_parser(
         "start",
-        help="Start a conversation as a person, optionally with scripted turns.",
+        help="Start a conversation, in this process or on a deployed Agent (--application).",
         description=(
             "Start a session with a first message, in the project's application in this "
             "process. With --subject it runs as that person through app.access(subject), "
@@ -60,7 +63,13 @@ def add_session_start_parser(commands: Any) -> None:
             "ask_user question or a call needing approval leaves the session waiting in "
             "the inbox; `cayu inbox answer`, `cayu inbox approve` or `cayu serve --dev` "
             "continue it with canned, marked replies. It prints the session id, and with "
-            "--format json the session."
+            "--format json the session. With --application NAME it starts the session on that "
+            "Cayu Cloud Agent instead (`POST /run`, signed in as `cayu cloud` is, waking a "
+            "sleeping Agent first), and with --server-url URL on that running Cayu server; it "
+            "then waits for the run to end and prints how it ended and the agent's reply. "
+            "Exits 0 when the run completed or waits for a person, 1 when it failed, and "
+            "124 when it is still running after --wait-seconds. `cayu session send` "
+            "continues it."
         ),
     )
     start.add_argument("--agent", required=True, help="The agent to start (its registered name).")
@@ -102,20 +111,32 @@ def add_session_start_parser(commands: Any) -> None:
             "The tool runs, or waits for approval, as the agent's tool policy decides."
         ),
     )
-    start.add_argument(
+    target = start.add_mutually_exclusive_group()
+    target.add_argument(
         "--target",
         metavar="MODULE:FACTORY",
         help="Override project discovery with a module:factory target.",
     )
+    from cayu.cli._session_remote import add_remote_target_options
+
+    add_remote_target_options(start, target)
     add_output_options(start, formats=("json", "table"), default="table")
 
 
 def run_session_start(args: argparse.Namespace) -> int:
     import asyncio
 
+    from cayu.cli._session_remote import (
+        is_remote,
+        refuse_remote_options_locally,
+        run_remote_session,
+    )
     from cayu.cli.project import ProjectError
 
+    if is_remote(args):
+        return run_remote_session(args)
     try:
+        refuse_remote_options_locally(args)
         payload = asyncio.run(_start(args))
     except (ProjectError, ValueError, RuntimeError, NotImplementedError, LookupError) as exc:
         _render_error(args, str(exc) or type(exc).__name__)

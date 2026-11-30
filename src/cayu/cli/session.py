@@ -96,18 +96,23 @@ def add_session_parser(subparsers: Any) -> None:
 
     session = subparsers.add_parser(
         "session",
-        help="Inspect durable sessions, start one, and resolve unavailable provider work.",
+        help="Inspect durable sessions, start or continue one, and resolve provider work.",
         description=(
             "Inspect durable Cayu sessions without mutating storage, in a local store or a "
             "Cayu Cloud Agent (--application NAME), start a conversation as a person "
-            "(`cayu session start`), or send an explicit provider-operation disposition to a "
-            "running Cayu server. Start with `cayu session list`; JSON is the default output."
+            "(`cayu session start`, here or on a deployed Agent) and continue one on a "
+            "deployed Agent (`cayu session send`), or send an explicit provider-operation "
+            "disposition to a running Cayu server. Start with `cayu session list`; JSON is "
+            "the default output."
         ),
     )
     commands = session.add_subparsers(dest="session_command", required=True)
     from cayu.cli._session_start import add_session_start_parser
 
     add_session_start_parser(commands)
+    from cayu.cli._session_remote import add_session_send_parser
+
+    add_session_send_parser(commands)
     list_parser = commands.add_parser(
         "list",
         help="List sessions by newest activity.",
@@ -681,6 +686,17 @@ def run_session(args: argparse.Namespace) -> int:
         from cayu.cli._runtime_timing import run_runtime_timing
 
         return run_runtime_timing(args)
+    if getattr(args, "application", None) is not None and args.output is not None:
+        # Before the output is opened: opening it truncates the file.
+        from cayu.cli._read_targets import cloud_login_output_conflict
+
+        conflict = cloud_login_output_conflict(args.output, getattr(args, "context", None))
+        if conflict is not None:
+            code = {"start": "SESSION_START_FAILED", "send": "SESSION_SEND_FAILED"}.get(
+                args.session_command, "SESSION_INSPECTION_FAILED"
+            )
+            _render_session_error(conflict, getattr(args, "output_format", "table"), code=code)
+            return 1
     try:
         with output_destination(args.output):
             return _run_session(args)
@@ -700,6 +716,10 @@ def _run_session(args: argparse.Namespace) -> int:
         from cayu.cli._session_start import run_session_start
 
         return run_session_start(args)
+    if args.session_command == "send":
+        from cayu.cli._session_remote import run_remote_session
+
+        return run_remote_session(args)
     if args.session_command == "close":
         try:
             return _close_session(args)

@@ -1905,6 +1905,12 @@ my-agent` reads the Agent's sessions the same way; see
 [Session inspection](session-inspection.md#sessions-of-a-cloud-agent). `cayu task wait
 TASK_ID --application my-agent` waits for one of its tasks to end.
 
+`cayu session start --application my-agent --agent assistant --message TEXT` starts a
+session on the Agent with a first message, and `cayu session send SESSION_ID --application
+my-agent --message TEXT` continues one; each waits for the run to end and prints how it
+ended and the agent's reply. See [Talking to a deployed
+Agent](session-inspection.md#talking-to-a-deployed-agent).
+
 `cayu task show` and `cayu task wait` print one field of the task with `--field PATH`, a
 dotted path into the task as `--json` shows it under `task` (a number picks a list item).
 The value is printed as JSON; add `--raw` to print a text value as plain text, such as a

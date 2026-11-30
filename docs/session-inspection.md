@@ -1054,8 +1054,58 @@ approve` and `cayu serve --dev` continue it with canned replies marked as
 demonstration replies. The session's provider `demo` and its `cayu_session_start`
 metadata mark it as scripted. It prints the session id and what the session waits on;
 `--format json` prints the session's id, status, agent, provider, model and labels,
-`waiting_on` and `failure`. Starting a Cayu Cloud Agent's session this way isn't
-supported yet.
+`waiting_on` and `failure`.
+
+### Talking to a deployed Agent
+
+With `--application NAME`, `cayu session start` starts the session on that Cayu Cloud
+Agent instead of in this process, and `cayu session send` continues one of its sessions
+with another message. `--server-url URL` does the same on a running Cayu server, such as
+`cayu serve`, with the `Authorization` header from `CAYU_API_AUTHORIZATION` (or
+`--authorization-env NAME`):
+
+```console
+cayu session start --application example-agent --agent assistant \
+  --message "What do we still need before we close Q3?"
+cayu session send SESSION_ID --application example-agent --message "And for Q4?"
+```
+
+They reach the Agent as the [session reads](#sessions-of-a-cloud-agent) do: signed in as
+`cayu cloud` is, with the Agent's Developer dashboard login, after waking a sleeping Agent
+(`--wake-timeout-seconds`, `--no-wait`). `start` sends `POST /api/run` and `send` sends
+`POST /api/resume`, so the session runs as an operator; `--subject` and the scripted turns
+apply only to a local start. Each follows the run's event stream until the run ends, then
+reads the session and prints its id, its status and the agent's last reply in that run:
+
+| Outcome | What it prints | Exit code |
+| --- | --- | --- |
+| `completed` | the reply | 0 |
+| `waiting` | the reply, what the session waits on, and the `cayu inbox list --session` command that shows it | 0 |
+| `failed` | the failure, on standard error | 1 |
+| `interrupted` | that it was interrupted | 1 |
+| `timed_out` | that it goes on, and the `cayu session show` command that reads it | 124 |
+
+A run that stops for an approval or an `ask_user` question leaves the session
+`interrupted` with a pending action, which is the `waiting` outcome; `cayu inbox approve`,
+`deny` or `answer` with the same `--application` continue it, and `send` is refused until
+then. `--wait-seconds` (default 600) bounds the wait; the server goes on with the run after
+the command stops waiting, and `--timeout-seconds` stays the bound on each request.
+The wait starts once the Agent admitted the run, and a quiet stream doesn't hold the
+command past it. `--format json` prints the session, `outcome`, `reply`, `waiting_on`,
+`failure`, `where` (`cloud` or `server`) and `next`, the command that reads on; `send` adds
+its `operation_id`. When the run ended but its reply can't be read, the outcome stands, with
+no reply and a `reply_error` (on standard error in a table) naming the `cayu session
+transcript` command that shows it.
+
+A retry is safe. `start` chooses the session id before it sends anything (`--session-id`
+names it), and an Agent refuses a second start of a session that exists, so when the answer
+is lost the error names the session, and running the command again with that
+`--session-id` can't start a second one. `send` sends a `Cayu-Mutation-ID`, which the Agent
+records on the session's `server.mutation.accepted` event: when the answer is lost the error
+prints the id, and running the command again with `--operation-id ID` first looks for that
+event and sends the message only if the session has none. Once the Agent has admitted the
+run, a failure to read the session afterwards names the session (and the operation ID) and
+says not to repeat the command, since the session or the message is already there.
 
 ### Closing a session nobody will continue
 
