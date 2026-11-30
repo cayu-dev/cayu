@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -1040,7 +1041,24 @@ class SessionClosureCoordinator:
         self._secret_redactor = secret_redactor or SecretRedactor()
         # Process-local replay hint for stores without receipts; oldest evicted first.
         self._completed_plan_ids: OrderedDict[str, None] = OrderedDict()
-        self._erase_lock = asyncio.Lock()
+        # Erases of one session in this process take turns, so a repeat finds the first
+        # one's receipt. Erases of different sessions run at once: what they share is
+        # in the stores, whose claims and fences already decide between processes.
+        self._session_locks: dict[str, tuple[asyncio.Lock, int]] = {}
+
+    @asynccontextmanager
+    async def _session_lock(self, session_id: str) -> AsyncIterator[None]:
+        lock, users = self._session_locks.get(session_id, (asyncio.Lock(), 0))
+        self._session_locks[session_id] = (lock, users + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            lock, users = self._session_locks[session_id]
+            if users == 1:
+                del self._session_locks[session_id]
+            else:
+                self._session_locks[session_id] = (lock, users - 1)
 
     def _copy_adapter_record(self, value: object) -> SessionClosureRecord:
         # Revalidate before serialization, including extension-owned instances
@@ -1607,7 +1625,7 @@ class SessionClosureCoordinator:
         expected_plan_id: str | None = None,
         finished_only: bool = False,
     ) -> SessionClosureReport:
-        async with self._erase_lock:
+        async with self._session_lock(session_id):
             return await self._erase(
                 session_id,
                 policy=policy,
@@ -1627,7 +1645,7 @@ class SessionClosureCoordinator:
         release = getattr(self._session_store, "release_session_closure_progress", None)
         if release is None:
             raise ValueError("Session store cannot release closure progress.")
-        async with self._erase_lock:
+        async with self._session_lock(session_id):
             if await self._session_store.load(session_id) is None:
                 return False
             progress = await self._load_progress(session_id, plan_id)
