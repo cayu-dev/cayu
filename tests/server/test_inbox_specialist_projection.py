@@ -86,7 +86,7 @@ def test_inbox_current_specialist_projection_preserves_exact_settlement(backend,
     with TestClient(create_server(writer, config=config)) as client:
         for index, name in enumerate(names):
             _pause(client, writer, f"private-{index}", name)
-        before = {item["session_id"]: item["id"] for item in _items(client, "priya")}
+        before = {item["session_id"]: item["id"] for item in _items(client, "signer")}
     if backend == "sqlite":
         asyncio.run(store.close())
         store = open_store()
@@ -94,22 +94,22 @@ def test_inbox_current_specialist_projection_preserves_exact_settlement(backend,
     try:
         with TestClient(create_server(reader, config=config)) as client:
             public_name = f"Reviewer-{REDACTED_SECRET}"
-            pending = client.get("/api/pending-actions", headers=_as("priya")).json()
+            pending = client.get("/api/pending-actions", headers=_as("signer")).json()
             assert {a["session"]["agent_name"] for a in pending["actions"]} == {public_name}
-            listed = _items(client, "priya")
+            listed = _items(client, "signer")
             assert {item["agent_name"] for item in listed} == {public_name}
             assert {item["session_id"]: item["id"] for item in listed} == before
             for query, expected in [(secrets[0], 0), (secrets[1], 0), (public_name, 2)]:
-                page = client.get("/api/inbox", params={"q": query}, headers=_as("priya"))
-                counts = client.get("/api/inbox/counts", params={"q": query}, headers=_as("priya"))
+                page = client.get("/api/inbox", params={"q": query}, headers=_as("signer"))
+                counts = client.get("/api/inbox/counts", params={"q": query}, headers=_as("signer"))
                 assert len(page.json()["items"]) == expected
                 assert counts.json()["total_count"] == expected
             for session, item_id in before.items():
-                state = client.get(f"/api/inbox/{item_id}", headers=_as("priya")).json()
+                state = client.get(f"/api/inbox/{item_id}", headers=_as("signer")).json()
                 assert state["agent_name"] == state["item"]["agent_name"] == public_name
                 # Current secrets also fence execution of the old checkpoint. Projection
                 # must not weaken that runtime guard or dispatch using the public name.
-                refused = _settle(client, item_id, "priya", decision="approve")
+                refused = _settle(client, item_id, "signer", decision="approve")
                 assert refused.status_code == 409, refused.text
                 assert refused.json()["detail"]["item"]["agent_name"] == public_name
                 private = _portal(client).call(store.load, session)
@@ -117,20 +117,20 @@ def test_inbox_current_specialist_projection_preserves_exact_settlement(backend,
         trusted_writer = application(store)
         with TestClient(create_server(trusted_writer, config=config)) as client:
             for session, item_id in before.items():
-                response = _settle(client, item_id, "priya", decision="approve")
+                response = _settle(client, item_id, "signer", decision="approve")
                 assert response.status_code == 200, response.text
                 _wait_for_status(client, trusted_writer, session)
         reader = application(store, SecretRedactor(secrets))
         with TestClient(create_server(reader, config=config)) as client:
             for item_id in before.values():
-                state = client.get(f"/api/inbox/{item_id}", headers=_as("priya")).json()
+                state = client.get(f"/api/inbox/{item_id}", headers=_as("signer")).json()
                 assert state["agent_name"] == public_name
                 assert state["status"] == "settled"
-                again = _settle(client, item_id, "priya", decision="approve")
+                again = _settle(client, item_id, "signer", decision="approve")
                 assert again.status_code == 200, again.text
                 assert again.json()["replayed"] is True
                 assert again.json()["item"] == state
-            assert _items(client, "priya") == []
+            assert _items(client, "signer") == []
     finally:
         if backend == "sqlite":
             asyncio.run(store.close())
@@ -164,13 +164,13 @@ def test_inbox_source_issue_uses_public_text_and_preserves_session_alias(monkeyp
     ) as client:
         _pause(client, app, "issue-session", "approver")
         monkeypatch.setattr(app.session_store, "query_pending_actions", with_issue)
-        pending = client.get("/api/pending-actions", headers=_as("priya")).json()["issues"][0]
-        response = client.get("/api/inbox", headers=_as("priya"))
+        pending = client.get("/api/pending-actions", headers=_as("signer")).json()["issues"][0]
+        response = client.get("/api/inbox", headers=_as("signer"))
         assert response.status_code == 200, response.text
         issue = response.json()["issues"][0]
         assert issue["agent_name"] == pending["agent_name"] == f"Reviewer-{REDACTED_SECRET}"
         assert issue["detail"] == pending["detail"] == f"Cannot inspect {REDACTED_SECRET}"
         assert issue["session_id"] == app.project_session_id_for_exposure(f"issue-{secret}")
         assert secret not in response.text
-        counts = client.get("/api/inbox/counts", headers=_as("priya")).json()
+        counts = client.get("/api/inbox/counts", headers=_as("signer")).json()
         assert counts["total_count"] is None and counts["unavailable_reason"] == "source_incomplete"

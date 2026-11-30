@@ -151,7 +151,7 @@ def _pages(client: TestClient, limit: int, **filters: str) -> list[list[dict]]:
         response = client.get(
             "/api/inbox",
             params={**filters, "limit": limit, **({"cursor": cursor} if cursor else {})},
-            headers=_as("priya"),
+            headers=_as("signer"),
         )
         assert response.status_code == 200, response.text
         body = response.json()
@@ -194,7 +194,7 @@ def test_each_kind_and_the_combined_view_page_every_item_once_in_a_stable_order(
             kinds = [item["kind"] for item in listed]
             assert kinds.index("knowledge") == len(kinds) - PROPOSALS
 
-        counts = client.get("/api/inbox/counts", headers=_as("priya")).json()
+        counts = client.get("/api/inbox/counts", headers=_as("signer")).json()
         assert counts["complete"] is True
         assert counts["counts"] == {
             "approval": APPROVALS,

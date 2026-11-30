@@ -102,10 +102,10 @@ def test_answering_a_session_whose_provider_this_server_lacks_is_a_409_sentence(
     other = ScriptedModelProvider(response_factory=_respond, name="other")
     app = _app(other, store)
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
-        [item] = _items(client, "priya")
-        refused = _settle(client, item["id"], "priya", decision="answer", answer="staging")
+        [item] = _items(client, "signer")
+        refused = _settle(client, item["id"], "signer", decision="answer", answer="staging")
         resumed = client.post(
-            "/api/resume", json={"session_id": "asked", "prompt": "hi"}, headers=_as("priya")
+            "/api/resume", json={"session_id": "asked", "prompt": "hi"}, headers=_as("signer")
         )
 
     sentence = "This session was started with provider `scripted`, which this server doesn't have."
@@ -125,8 +125,8 @@ def test_a_question_across_a_changed_profile_says_why_it_cant_adopt() -> None:
     # provider is a different profile, as a scripted stand-in's was.
     app = _app(ScriptedModelProvider(response_factory=_respond), store)
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
-        [item] = _items(client, "priya")
-        refused = _settle(client, item["id"], "priya", decision="answer", answer="staging")
+        [item] = _items(client, "signer")
+        refused = _settle(client, item["id"], "signer", decision="answer", answer="staging")
 
     assert refused.status_code == 409, refused.text
     detail = refused.json()["detail"]

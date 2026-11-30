@@ -172,7 +172,7 @@ def test_a_recovery_item_dismisses_where_its_environment_isnt_registered(
     # and on Cloud session ids are exposed as opaque references.
     reader = _application(store, redactor=SecretRedactor([_SECRET]) if projected else None)
     with TestClient(create_server(reader, config=ServerConfig.protected(_authenticate))) as client:
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         assert item["kind"] == "recovery"
         if projected:
             assert item["session_id"].startswith("cayu_authority_v1.")
@@ -182,18 +182,18 @@ def test_a_recovery_item_dismisses_where_its_environment_isnt_registered(
         if by == "session":
             # `cayu inbox dismiss --session` reads the session's item first.
             listed = client.get(
-                "/api/inbox", params={"session_id": item["session_id"]}, headers=_as("priya")
+                "/api/inbox", params={"session_id": item["session_id"]}, headers=_as("signer")
             )
             assert [found["id"] for found in listed.json()["items"]] == [item["id"]]
-        assert client.get(f"/api/inbox/{item['id']}", headers=_as("priya")).status_code == 200
+        assert client.get(f"/api/inbox/{item['id']}", headers=_as("signer")).status_code == 200
 
-        dismissed = _settle(client, item["id"], "priya", decision="dismiss", reason="Run ended.")
+        dismissed = _settle(client, item["id"], "signer", decision="dismiss", reason="Run ended.")
 
         assert dismissed.status_code == 200, dismissed.text
         settlement = dismissed.json()["item"]["settlement"]
         assert (settlement["decision"], settlement["reason"]) == ("dismiss", "Run ended.")
-        assert _items(client, "priya") == []
-        again = _settle(client, item["id"], "priya", decision="dismiss", reason="Run ended.")
+        assert _items(client, "signer") == []
+        again = _settle(client, item["id"], "signer", decision="dismiss", reason="Run ended.")
         assert again.status_code == 200, again.text
         assert again.json()["replayed"] is True
         _portal(client).call(_assert_abandoned, store, session_id, "Run ended.")
@@ -211,14 +211,14 @@ def test_a_recovery_item_with_a_running_task_stays_pending_without_its_environme
         _portal(client).call(
             tasks.create_task, TaskCreate(task_id="scan-job", type="scan", session_id="scan")
         )
-        [item] = _items(client, "priya")
-        refused = _settle(client, item["id"], "priya", decision="dismiss", reason="Run ended.")
+        [item] = _items(client, "signer")
+        refused = _settle(client, item["id"], "signer", decision="dismiss", reason="Run ended.")
         assert refused.status_code == 409, refused.text
         detail = refused.json()["detail"]
         assert detail["code"] == "not_settleable"
         assert "tasks are all terminal" in detail["message"]
         assert detail["item"]["status"] == "pending"
-        assert [listed["id"] for listed in _items(client, "priya")] == [item["id"]]
+        assert [listed["id"] for listed in _items(client, "signer")] == [item["id"]]
         session = _portal(client).call(store.load, "scan")
         assert session.status is SessionStatus.INTERRUPTED
 
@@ -306,7 +306,7 @@ def test_the_cli_dismisses_a_recovery_item_by_session_without_its_environment(
             "--reason",
             "Run ended.",
             "--reviewer",
-            "priya",
+            "signer",
             "--json",
         ]
     )

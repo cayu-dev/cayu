@@ -35,8 +35,8 @@ def test_an_approval_raised_in_a_task_handler_can_be_settled_after_the_handler_l
             stored_expiry.value = session.execution_deadline.expires_at
 
         _call(client, stored_expiry)
-        [item] = _items(client, "priya")
-        [action] = client.get("/api/pending-actions", headers=_as("tom")).json()["actions"]
+        [item] = _items(client, "signer")
+        [action] = client.get("/api/pending-actions", headers=_as("bystander")).json()["actions"]
         for shown in (item["execution_deadline"], action["execution_deadline"]):
             assert shown["origin"] == "run_default"
             assert shown["source"] == "task_worker"
@@ -46,7 +46,7 @@ def test_an_approval_raised_in_a_task_handler_can_be_settled_after_the_handler_l
             )
 
         skip_ahead(4 * 3600)
-        settled = _settle(client, item["id"], "priya", decision="approve")
+        settled = _settle(client, item["id"], "signer", decision="approve")
         assert settled.status_code == 200, settled.text
         _wait_for_status(client, app, "filing")
 
@@ -59,12 +59,12 @@ def test_a_settle_after_an_explicit_deadline_says_which_deadline_passed(skip_ahe
             await _run(app, "filing", "user_input", execution_deadline=ExecutionDeadline.after(60))
 
         _call(client, pause)
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         assert item["execution_deadline"]["origin"] == "explicit"
         assert item["execution_deadline"]["waiting_counts"] is True
 
         skip_ahead(120)
-        refused = _settle(client, item["id"], "priya", decision="answer", answer="staging")
+        refused = _settle(client, item["id"], "signer", decision="answer", answer="staging")
         assert refused.status_code == 409, refused.text
         detail = refused.json()["detail"]
         assert detail["code"] == "conflict"
@@ -97,23 +97,23 @@ def test_an_approval_past_its_deadline_can_only_be_denied_and_the_denial_ends_it
                 )
 
         _call(client, pause)
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         assert item["decisions"] == ["approve", "deny"]
 
         skip_ahead(181)
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         assert item["decisions"] == ["deny"]
-        refused = _settle(client, item["id"], "priya", decision="approve")
+        refused = _settle(client, item["id"], "signer", decision="approve")
         assert refused.status_code == 409, refused.text
         assert "Execution deadline expired" in refused.json()["detail"]["message"]
 
-        denied = _settle(client, item["id"], "priya", decision="deny", reason="Too late.")
+        denied = _settle(client, item["id"], "signer", decision="deny", reason="Too late.")
         assert denied.status_code == 200, denied.text
         settlement = denied.json()["item"]["settlement"]
         assert (settlement["decision"], settlement["reason"]) == ("deny", "Too late.")
-        assert settlement["decided_by"]["subject"] == "priya"
-        assert _items(client, "priya") == []
-        again = _settle(client, item["id"], "priya", decision="deny", reason="Too late.")
+        assert settlement["decided_by"]["subject"] == "signer"
+        assert _items(client, "signer") == []
+        again = _settle(client, item["id"], "signer", decision="deny", reason="Too late.")
         assert again.status_code == 200, again.text
         assert again.json()["replayed"] is True
 

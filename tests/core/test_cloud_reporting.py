@@ -84,7 +84,7 @@ __all__ = ["conformance_postgres_dsn", "session_store_case"]
 QUESTION = "Which ledger holds the question-canary accrual?"
 ARGUMENT = "journal-argument-canary"
 ANSWER = "answer-canary ledger 6200"
-REVIEWER = ResolutionActor(subject="priya", source=ResolutionActorSource.REQUEST)
+REVIEWER = ResolutionActor(subject="signer", source=ResolutionActorSource.REQUEST)
 # A model the bundled price book prices, so summaries carry a real estimate.
 PRICE = next(
     price
@@ -686,7 +686,7 @@ def test_a_page_reports_each_run_and_who_stepped_in_without_content() -> None:
         "record",
     )
     assert approved.by is not None
-    assert (approved.by.subject, approved.by.source) == ("priya", "request")
+    assert (approved.by.subject, approved.by.source) == ("signer", "request")
     assert approved.attention_id == approval.attention_id
     assert approved.requested_at is not None and approved.settled_at >= approved.requested_at
     assert touches["ask"].attention_id == question.attention_id
@@ -1181,7 +1181,7 @@ def test_steering_counts_as_stepping_in_unless_a_session_or_peer_sent_it() -> No
     assert [
         (touch.kind, touch.stepped_in, None if touch.by is None else touch.by.subject)
         for touch in page.touches
-    ] == [("steer", True, "priya"), ("steer", True, None), ("steer", False, None)]
+    ] == [("steer", True, "signer"), ("steer", True, None), ("steer", False, None)]
     assert "private steering" not in page.model_dump_json()
 
 

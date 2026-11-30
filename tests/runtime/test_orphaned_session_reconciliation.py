@@ -355,7 +355,7 @@ def test_reconciliation_leaves_a_recovery_item_where_the_environment_is_register
         assert IncompleteSessionRecoveryAction.PENDING_TOOL_EFFECT in result.actions
         assert client.portal.call(store.load, "scan").status is SessionStatus.INTERRUPTED
         # A person decides about the call the worker died inside.
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         assert (item["kind"], item["session_id"]) == ("recovery", "scan")
 
 
@@ -369,7 +369,7 @@ def _config() -> ServerConfig:
 
 def _close(client, session_id: str, reason: str = "Worker lost."):
     return client.post(
-        f"/api/sessions/{session_id}/close", json={"reason": reason}, headers=_as("priya")
+        f"/api/sessions/{session_id}/close", json={"reason": reason}, headers=_as("signer")
     )
 
 

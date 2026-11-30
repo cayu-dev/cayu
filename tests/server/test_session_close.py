@@ -36,32 +36,32 @@ def test_closing_a_waiting_session_fails_it_and_clears_its_inbox_item(agent, kin
     app = _app()
     with _client(app) as client:
         _pause(client, app, "waiting", agent)
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         assert item["kind"] == kind
         transcript_before = _portal(client).call(app.session_store.load_transcript, "waiting")
 
-        closed = _close(client, "waiting", "priya", reason="Stranded by an old release.")
+        closed = _close(client, "waiting", "signer", reason="Stranded by an old release.")
         assert closed.status_code == 200, closed.text
         body = closed.json()
         assert body["session"]["status"] == "failed"
         assert "closed" in body["actions"]
 
-        assert _items(client, "priya") == []
-        state = client.get(f"/api/inbox/{item['id']}", headers=_as("tom"))
+        assert _items(client, "signer") == []
+        state = client.get(f"/api/inbox/{item['id']}", headers=_as("bystander"))
         assert state.status_code == 200, state.text
         settlement = state.json()["settlement"]
         assert (settlement["decision"], settlement["reason"]) == (
             "dismiss",
             "Stranded by an old release.",
         )
-        assert settlement["decided_by"]["subject"] == "priya"
+        assert settlement["decided_by"]["subject"] == "signer"
 
         events = _portal(client).call(app.session_store.load_events, "waiting")
         [failed] = [event for event in events if event.type is EventType.SESSION_FAILED]
         assert failed.payload["closed"] is True
         assert failed.payload["error_type"] == "SessionAbandoned"
         assert failed.payload["metadata"]["reason"] == "Stranded by an old release."
-        assert failed.payload["metadata"]["resolved_by"]["subject"] == "priya"
+        assert failed.payload["metadata"]["resolved_by"]["subject"] == "signer"
         assert isinstance(failed.payload[field], str)
         # History stays.
         assert _portal(client).call(app.session_store.load_transcript, "waiting") == (
@@ -69,7 +69,7 @@ def test_closing_a_waiting_session_fails_it_and_clears_its_inbox_item(agent, kin
         )
 
         # Repeating the close is answered with the closed session; nothing changes.
-        again = _close(client, "waiting", "priya", reason="Stranded by an old release.")
+        again = _close(client, "waiting", "signer", reason="Stranded by an old release.")
         assert again.status_code == 200, again.text
         events_again = _portal(client).call(app.session_store.load_events, "waiting")
         assert [e.id for e in events_again] == [e.id for e in events]
@@ -89,24 +89,26 @@ def test_inbox_dismiss_closes_the_session_of_an_approval_or_question(agent, kind
     app = _app()
     with _client(app) as client:
         _pause(client, app, "dismissed", agent)
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         assert item["kind"] == kind
         assert "dismiss" not in item["decisions"]
 
-        unexplained = _settle(client, item["id"], "priya", decision="dismiss")
+        unexplained = _settle(client, item["id"], "signer", decision="dismiss")
         assert unexplained.status_code == 422, unexplained.text
-        dismissed = _settle(client, item["id"], "priya", decision="dismiss", reason="Won't resume.")
+        dismissed = _settle(
+            client, item["id"], "signer", decision="dismiss", reason="Won't resume."
+        )
         assert dismissed.status_code == 200, dismissed.text
         settlement = dismissed.json()["item"]["settlement"]
         assert (settlement["decision"], settlement["reason"]) == ("dismiss", "Won't resume.")
-        assert _items(client, "priya") == []
+        assert _items(client, "signer") == []
         session = _portal(client).call(app.session_store.load, "dismissed")
         assert session.status is SessionStatus.FAILED
 
-        again = _settle(client, item["id"], "priya", decision="dismiss", reason="Won't resume.")
+        again = _settle(client, item["id"], "signer", decision="dismiss", reason="Won't resume.")
         assert again.status_code == 200, again.text
         assert again.json()["replayed"] is True
-        other = _settle(client, item["id"], "tom", decision="dismiss", reason="Won't resume.")
+        other = _settle(client, item["id"], "bystander", decision="dismiss", reason="Won't resume.")
         assert other.status_code == 409, other.text
 
 
@@ -114,8 +116,8 @@ def test_close_refuses_a_finished_session_and_an_unknown_one() -> None:
     app = _app()
     with _client(app) as client:
         _pause(client, app, "answered", "asker")
-        [item] = _items(client, "priya")
-        answer = _settle(client, item["id"], "priya", decision="answer", answer="staging")
+        [item] = _items(client, "signer")
+        answer = _settle(client, item["id"], "signer", decision="answer", answer="staging")
         assert answer.status_code == 200, answer.text
 
         async def finished() -> None:
@@ -129,11 +131,11 @@ def test_close_refuses_a_finished_session_and_an_unknown_one() -> None:
             raise AssertionError("answered session did not complete")
 
         _portal(client).call(finished)
-        refused = _close(client, "answered", "priya", reason="Too late.")
+        refused = _close(client, "answered", "signer", reason="Too late.")
         assert refused.status_code == 409, refused.text
         assert "nothing to close" in refused.json()["detail"]
-        assert _close(client, "missing", "priya", reason="x").status_code == 404
-        assert _close(client, "answered", "priya", reason=" ").status_code == 422
+        assert _close(client, "missing", "signer", reason="x").status_code == 404
+        assert _close(client, "answered", "signer", reason=" ").status_code == 422
 
 
 def test_close_session_records_the_given_actor_in_process() -> None:
@@ -150,14 +152,14 @@ def test_close_session_records_the_given_actor_in_process() -> None:
         events = _portal(client).call(app.session_store.load_events, "local")
         failed = next(event for event in events if event.type is EventType.SESSION_FAILED)
         assert failed.payload["metadata"]["resolved_by"]["subject"] == "local:ops"
-        assert _items(client, "priya") == []
+        assert _items(client, "signer") == []
 
 
 def test_a_session_that_resumes_first_is_not_closed(monkeypatch) -> None:
     app = _app()
     with _client(app) as client:
         _pause(client, app, "racing", "asker")
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         store = app._runtime_session_store
         original = store.transition_status_and_checkpoint
 
@@ -175,7 +177,7 @@ def test_a_session_that_resumes_first_is_not_closed(monkeypatch) -> None:
             )
 
         monkeypatch.setattr(store, "transition_status_and_checkpoint", resumed_first)
-        refused = _close(client, "racing", "priya", reason="Too late.")
+        refused = _close(client, "racing", "signer", reason="Too late.")
         assert refused.status_code == 409, refused.text
         session = _portal(client).call(app.session_store.load, "racing")
         assert session.status is SessionStatus.RUNNING
@@ -381,11 +383,11 @@ def test_close_accepts_the_public_id_the_pending_action_api_shows() -> None:
     app = _app()
     with _client(app) as client:
         _pause(client, app, "public", "asker")
-        actions = client.get("/api/pending-actions", headers=_as("priya"))
+        actions = client.get("/api/pending-actions", headers=_as("signer"))
         assert actions.status_code == 200, actions.text
         [action] = [row for row in actions.json()["actions"] if row["session"]["id"] == "public"]
         assert action["input_id"].startswith("cayu_event_")
-        closed = _close(client, "public", "priya", reason="Stale.", waiting_on=action["input_id"])
+        closed = _close(client, "public", "signer", reason="Stale.", waiting_on=action["input_id"])
         assert closed.status_code == 200, closed.text
         assert closed.json()["session"]["status"] == "failed"
 
@@ -394,12 +396,12 @@ def test_repeating_a_close_with_the_public_pause_id_replays_it() -> None:
     app = _app()
     with _client(app) as client:
         _pause(client, app, "replayed", "asker")
-        actions = client.get("/api/pending-actions", headers=_as("priya"))
+        actions = client.get("/api/pending-actions", headers=_as("signer"))
         [action] = [row for row in actions.json()["actions"] if row["session"]["id"] == "replayed"]
         assert action["input_id"].startswith("cayu_event_")
         for _attempt in range(2):
             closed = _close(
-                client, "replayed", "priya", reason="Stale.", waiting_on=action["input_id"]
+                client, "replayed", "signer", reason="Stale.", waiting_on=action["input_id"]
             )
             assert closed.status_code == 200, closed.text
             assert closed.json()["session"]["status"] == "failed"

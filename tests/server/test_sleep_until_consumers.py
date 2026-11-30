@@ -24,14 +24,14 @@ def test_a_sleep_is_a_wake_for_cloud_and_never_a_question_for_a_person() -> None
         assert portal is not None
         portal.call(lambda: _run(app, "s_consumers"))
 
-        assert _items(client, "priya") == []
+        assert _items(client, "signer") == []
         # The control-plane API lists what people settle or follow; a sleep is neither.
-        listed = client.get("/api/pending-actions", headers=_as("tom"))
+        listed = client.get("/api/pending-actions", headers=_as("bystander"))
         assert listed.status_code == 200, listed.text
         assert listed.json()["actions"] == []
         assert (
             client.get(
-                "/api/pending-actions", params={"kind": "wake"}, headers=_as("tom")
+                "/api/pending-actions", params={"kind": "wake"}, headers=_as("bystander")
             ).status_code
             == 422
         )
@@ -104,11 +104,15 @@ def test_the_pending_action_total_leaves_out_every_wake_not_only_this_pages() ->
                 pass
 
         portal.call(pause)
-        page = client.get("/api/pending-actions", params={"limit": 2}, headers=_as("tom")).json()
+        page = client.get(
+            "/api/pending-actions", params={"limit": 2}, headers=_as("bystander")
+        ).json()
         # Two of the four candidates fit; the store cannot count them all, so neither can we.
         assert page["total_count"] is None
         assert all(action["kind"] == "user_input" for action in page["actions"])
-        page = client.get("/api/pending-actions", params={"limit": 50}, headers=_as("tom")).json()
+        page = client.get(
+            "/api/pending-actions", params={"limit": 50}, headers=_as("bystander")
+        ).json()
         assert [action["kind"] for action in page["actions"]] == ["user_input"]
         assert page["total_count"] == 1
 
@@ -165,7 +169,9 @@ def test_the_total_leaves_out_wakes_beyond_this_page_where_the_store_counts_them
                     pass
 
         portal.call(pause)
-        page = client.get("/api/pending-actions", params={"limit": 1}, headers=_as("tom")).json()
+        page = client.get(
+            "/api/pending-actions", params={"limit": 1}, headers=_as("bystander")
+        ).json()
         assert page["total_count"] == 1
 
 
@@ -187,9 +193,9 @@ def test_a_parent_waiting_on_a_sleeping_child_is_not_listed_for_a_person() -> No
         assert portal is not None
         portal.call(lambda: _delegate(app, "p_consumers"))
 
-        assert _items(client, "priya") == []
+        assert _items(client, "signer") == []
         for params in ({}, {"kind": "delegated_action"}):
-            listed = client.get("/api/pending-actions", params=params, headers=_as("tom"))
+            listed = client.get("/api/pending-actions", params=params, headers=_as("bystander"))
             assert listed.status_code == 200, listed.text
             assert listed.json()["actions"] == []
 
@@ -238,7 +244,7 @@ def test_a_grandparent_waiting_on_a_sleeping_grandchild_is_not_listed_and_totals
         assert portal is not None
         portal.call(delegate)
         for params in ({}, {"kind": "delegated_action"}, {"limit": 1}):
-            listed = client.get("/api/pending-actions", params=params, headers=_as("tom"))
+            listed = client.get("/api/pending-actions", params=params, headers=_as("bystander"))
             assert listed.status_code == 200, listed.text
             assert listed.json()["actions"] == []
             assert listed.json()["total_count"] is None

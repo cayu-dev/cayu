@@ -16,7 +16,15 @@ from tests.core.test_user_input import (
     _ScriptedProvider,
 )
 from tests.runtime.runtime_provider_support import VersionedFakeProvider
-from tests.server.test_server_inbox import _app, _authenticate, _items, _pause, _portal, _settle
+from tests.server.test_server_inbox import (
+    _app,
+    _as,
+    _authenticate,
+    _items,
+    _pause,
+    _portal,
+    _settle,
+)
 
 from cayu import AgentSpec, CayuApp, EventType, Message, RunRequest, SessionStatus, ToolEffect
 from cayu.approvals.user_input import UserInputResponse
@@ -88,8 +96,8 @@ def test_dismissing_a_recovery_item_abandons_its_session(
             return await original(*args, **kwargs)
 
         monkeypatch.setattr(app._session_recovery, "recover_incomplete_session", interrupted)
-        [item] = _items(client, "priya")
-        failed = _settle(client, item["id"], "priya", decision="dismiss", reason="Run ended.")
+        [item] = _items(client, "signer")
+        failed = _settle(client, item["id"], "signer", decision="dismiss", reason="Run ended.")
         assert failed.status_code == 409
         assert _portal(client).call(app.session_store.load, sid).status is SessionStatus.FAILED
         assert not any(
@@ -97,29 +105,29 @@ def test_dismissing_a_recovery_item_abandons_its_session(
             for event in _portal(client).call(app.session_store.load_events, sid)
         )
     else:
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
     assert (item["kind"], item["decisions"]) == ("recovery", ["dismiss"])
 
-    unexplained = _settle(client, item["id"], "priya", decision="dismiss")
+    unexplained = _settle(client, item["id"], "signer", decision="dismiss")
     assert unexplained.status_code == 422, unexplained.text
-    dismissed = _settle(client, item["id"], "priya", decision="dismiss", reason="Run ended.")
+    dismissed = _settle(client, item["id"], "signer", decision="dismiss", reason="Run ended.")
     assert dismissed.status_code == 200, dismissed.text
     settlement = dismissed.json()["item"]["settlement"]
     assert (settlement["decision"], settlement["reason"]) == ("dismiss", "Run ended.")
     assert settlement["decided_by"] == {
-        "subject": "priya",
+        "subject": "signer",
         "tenant": None,
         "source": "http_auth",
     }
-    assert _items(client, "priya") == []
-    state = client.get(f"/api/inbox/{item['id']}", headers={"Authorization": "Bearer tom-token"})
+    assert _items(client, "signer") == []
+    state = client.get(f"/api/inbox/{item['id']}", headers=_as("bystander"))
     assert state.status_code == 200, state.text
     assert state.json()["settlement"] == settlement
 
-    again = _settle(client, item["id"], "priya", decision="dismiss", reason="Run ended.")
+    again = _settle(client, item["id"], "signer", decision="dismiss", reason="Run ended.")
     assert again.status_code == 200, again.text
     assert again.json()["replayed"] is True
-    other = _settle(client, item["id"], "tom", decision="dismiss", reason="Run ended.")
+    other = _settle(client, item["id"], "bystander", decision="dismiss", reason="Run ended.")
     assert other.status_code == 409, other.text
     assert other.json()["detail"]["code"] == "already_settled"
 
@@ -182,23 +190,23 @@ def test_a_recovery_item_whose_session_cant_be_abandoned_stays_pending() -> None
                 pass
 
         _portal(client).call(crash_while_answered)
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         assert item["kind"] == "recovery"
-        refused = _settle(client, item["id"], "priya", decision="dismiss", reason="Stale.")
+        refused = _settle(client, item["id"], "signer", decision="dismiss", reason="Stale.")
         assert refused.status_code == 409, refused.text
         detail = refused.json()["detail"]
         assert detail["code"] == "not_settleable"
         assert "awaiting user input" in detail["message"]
         assert detail["item"]["status"] == "pending"
-        assert [listed["id"] for listed in _items(client, "priya")] == [item["id"]]
+        assert [listed["id"] for listed in _items(client, "signer")] == [item["id"]]
 
 
 def test_dismissing_an_approval_closes_its_session_without_deciding_it() -> None:
     app = _app()
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
         _pause(client, app, "booking", "approver")
-        [item] = _items(client, "priya")
-        dismissed = _settle(client, item["id"], "priya", decision="dismiss", reason="No.")
+        [item] = _items(client, "signer")
+        dismissed = _settle(client, item["id"], "signer", decision="dismiss", reason="No.")
         assert dismissed.status_code == 200, dismissed.text
         assert dismissed.json()["item"]["settlement"]["decision"] == "dismiss"
         events = _portal(client).call(app.session_store.load_events, "booking")
@@ -213,7 +221,7 @@ def test_dismissing_an_approval_closes_its_session_without_deciding_it() -> None
 
 def test_racing_dismissal_cannot_claim_another_persons_settlement(recovery_inbox, monkeypatch):
     client, app, _sid, _receipt = recovery_inbox
-    [item] = _items(client, "priya")
+    [item] = _items(client, "signer")
     original = app.abandon_session
 
     async def competing(session_id, **options):
@@ -222,17 +230,17 @@ def test_racing_dismissal_cannot_claim_another_persons_settlement(recovery_inbox
             reason="inbox_dismissed",
             metadata={
                 "reason": "Other decision",
-                "resolved_by": {"subject": "tom", "tenant": None, "source": "http_auth"},
+                "resolved_by": {"subject": "bystander", "tenant": None, "source": "http_auth"},
             },
         )
         return await original(session_id, **options)
 
     monkeypatch.setattr(app, "abandon_session", competing)
-    response = _settle(client, item["id"], "priya", decision="dismiss", reason="Run ended.")
+    response = _settle(client, item["id"], "signer", decision="dismiss", reason="Run ended.")
     assert response.status_code == 409, response.text
     assert response.json()["detail"]["code"] == "already_settled"
     settlement = response.json()["detail"]["item"]["settlement"]
-    assert settlement["decided_by"]["subject"] == "tom"
+    assert settlement["decided_by"]["subject"] == "bystander"
     assert settlement["reason"] == "Other decision"
 
 

@@ -1085,7 +1085,7 @@ function inboxItem(id, kind = "approval") {
   }
 }
 
-function settledState(id, subject = "priya") {
+function settledState(id, subject = "signer") {
   return {
     id,
     kind: "approval",

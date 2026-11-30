@@ -40,7 +40,7 @@ async def _listed_counts(client: httpx.AsyncClient) -> dict[str, int]:
     cursor = None
     for _ in range(20):
         params = {"limit": 1, **({"cursor": cursor} if cursor else {})}
-        page = (await client.get("/api/inbox", params=params, headers=_as("priya"))).json()
+        page = (await client.get("/api/inbox", params=params, headers=_as("signer"))).json()
         for item in page["items"]:
             counts[item["kind"]] += 1
         cursor = page["next_cursor"]
@@ -66,19 +66,19 @@ def test_stored_counts_match_the_list_and_answer_304_when_unchanged(session_stor
             )
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                 listed = await _listed_counts(client)
-                first = await client.get("/api/inbox/counts", headers=_as("priya"))
+                first = await client.get("/api/inbox/counts", headers=_as("signer"))
                 tag = first.headers["etag"]
                 unchanged = await client.get(
-                    "/api/inbox/counts", headers={**_as("priya"), "If-None-Match": tag}
+                    "/api/inbox/counts", headers={**_as("signer"), "If-None-Match": tag}
                 )
                 filtered = await client.get(
                     "/api/inbox/counts",
                     params={"session_id": SESSION},
-                    headers=_as("priya"),
+                    headers=_as("signer"),
                 )
                 await _pause(app, "second-approval", "approver")
                 changed = await client.get(
-                    "/api/inbox/counts", headers={**_as("priya"), "If-None-Match": tag}
+                    "/api/inbox/counts", headers={**_as("signer"), "If-None-Match": tag}
                 )
             return listed, first, unchanged, filtered, changed
         finally:

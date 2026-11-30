@@ -859,7 +859,7 @@ async def approve_across_upgrade(app: CayuApp, approval: ToolApprovalRequest, ke
     adopting = approval.model_copy(update={"profile_adoption": ExecutionProfileAdoptionIntent(
         idempotency_key=key,
         reason="Deployed the new bug-filing tool.",
-        requested_by=ResolutionActor(subject="priya", source=ResolutionActorSource.REQUEST),
+        requested_by=ResolutionActor(subject="signer", source=ResolutionActorSource.REQUEST),
     )})
     async for event in app.resolve_tool_approval(adopting):
         print(event.type)

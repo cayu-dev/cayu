@@ -65,33 +65,33 @@ def test_inbox_reason_scope_gates_durable_and_public_views(
         _pause(client, app, "reason-scope", "asker" if decision == "answer" else "approver")
         if scope == "unknown":
             _portal(client).call(retain_unknown_scope, app, "reason-scope")
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         body = {"decision": decision, "reason": CANARY}
         if decision == "answer":
             body["answer"] = "staging"
         with warnings.catch_warnings(record=True) as captured:
-            response = _settle(client, item["id"], "priya", **body)
+            response = _settle(client, item["id"], "signer", **body)
             assert response.status_code == 200, response.text
             _wait_for_status(client, app, "reason-scope")
             expected = CANARY if scope == "static" else None
             assert response.json()["item"]["settlement"]["reason"] == expected
-            state = client.get(f"/api/inbox/{item['id']}", headers=_as("priya"))
+            state = client.get(f"/api/inbox/{item['id']}", headers=_as("signer"))
             assert state.json()["settlement"]["reason"] == expected
-            replay = _settle(client, item["id"], "priya", **body)
+            replay = _settle(client, item["id"], "signer", **body)
             assert replay.status_code == 200 and replay.json()["replayed"]
             assert replay.json()["item"]["settlement"]["reason"] == expected
-            changed = _settle(client, item["id"], "priya", **{**body, "reason": "different"})
+            changed = _settle(client, item["id"], "signer", **{**body, "reason": "different"})
             assert changed.status_code == 409
             durable = _portal(client).call(app.session_store.load_events, "reason-scope")
-            events = client.get("/api/sessions/reason-scope/events", headers=_as("priya"))
+            events = client.get("/api/sessions/reason-scope/events", headers=_as("signer"))
             from cayu.server.contracts import SESSION_FOLLOW_PATH
 
             follow = client.get(
                 "/api" + SESSION_FOLLOW_PATH.replace("{session_id}", "reason-scope"),
-                headers=_as("priya"),
+                headers=_as("signer"),
             )
             assert events.status_code == follow.status_code == 200
-            supervision = _supervision(client, "priya")
+            supervision = _supervision(client, "signer")
             if scope == "static":
                 assert any(touch["reason"] == expected for touch in supervision)
             if scope != "static":
@@ -112,10 +112,10 @@ def test_direct_denial_projects_operator_metadata_without_altering_private_reque
         _pause(client, app, "direct-denial", "approver")
         if scope == "unknown":
             _portal(client).call(retain_unknown_scope, app, "direct-denial")
-        [action] = client.get("/api/pending-actions", headers=_as("priya")).json()["actions"]
+        [action] = client.get("/api/pending-actions", headers=_as("signer")).json()["actions"]
         response = client.post(
             "/api/tool-approvals/resolve",
-            headers=_as("priya"),
+            headers=_as("signer"),
             json={
                 "session_id": action["session"]["id"],
                 "approval_id": action["approval_id"],

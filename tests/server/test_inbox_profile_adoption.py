@@ -48,9 +48,9 @@ def _decided(store) -> list[dict]:
 def test_the_inbox_settles_an_approval_with_the_settling_person_as_adopter(monkeypatch) -> None:
     store, tool, _requested, client = _upgraded(monkeypatch, ServerConfig.protected(_authenticate))
     with client:
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
 
-        refused = _settle(client, item["id"], "priya", decision="approve")
+        refused = _settle(client, item["id"], "signer", decision="approve")
         assert refused.status_code == 409, refused.text
         assert refused.json()["detail"]["code"] == "profile_changed"
         assert "profile_adoption" in refused.json()["detail"]["message"]
@@ -60,16 +60,16 @@ def test_the_inbox_settles_an_approval_with_the_settling_person_as_adopter(monke
         forged = _settle(
             client,
             item["id"],
-            "priya",
+            "signer",
             decision="approve",
-            profile_adoption={"idempotency_key": "k", "reason": "r", "requested_by": "tom"},
+            profile_adoption={"idempotency_key": "k", "reason": "r", "requested_by": "bystander"},
         )
         assert forged.status_code == 400, forged.text
 
         settled = _settle(
             client,
             item["id"],
-            "priya",
+            "signer",
             decision="approve",
             profile_adoption={"idempotency_key": "adopt-0.16", "reason": "Upgraded to 0.16."},
         )
@@ -77,7 +77,7 @@ def test_the_inbox_settles_an_approval_with_the_settling_person_as_adopter(monke
         assert settled.json()["item"]["status"] == "settled"
 
     [decided] = _decided(store)
-    assert decided["actor"]["subject"] == "priya"
+    assert decided["actor"]["subject"] == "signer"
     assert decided["actor"]["source"] == "http_auth"
     assert decided["reason"] == "Upgraded to 0.16."
     assert tool.calls == [{"title": "Crash on save"}]
@@ -88,11 +88,11 @@ def test_profile_adoption_is_only_for_approvals(monkeypatch) -> None:
         monkeypatch, ServerConfig.protected(_authenticate)
     )
     with client:
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         response = _settle(
             client,
             item["id"],
-            "priya",
+            "signer",
             decision="answer",
             answer="yes",
             profile_adoption={"idempotency_key": "k", "reason": "r"},
@@ -113,7 +113,7 @@ def test_the_approval_route_carries_an_adoption_intent(monkeypatch) -> None:
         missing_actor = client.post(
             "/api/tool-approvals/resolve",
             json={**body, "profile_adoption": {"idempotency_key": "k", "reason": "r"}},
-            headers=_as("priya"),
+            headers=_as("signer"),
         )
         assert missing_actor.status_code == 400, missing_actor.text
         assert _still_pending(store)
@@ -173,11 +173,11 @@ def test_a_refused_adoption_is_a_plain_conflict(monkeypatch) -> None:
         profile_policy=_AdoptExplicitRequests(ExecutionProfilePolicyAction.REJECT),
     )
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         refused = _settle(
             client,
             item["id"],
-            "priya",
+            "signer",
             decision="approve",
             profile_adoption={"idempotency_key": "adopt-0.16", "reason": "Upgraded."},
         )
@@ -193,8 +193,8 @@ def test_a_changed_tool_catalogue_is_a_conflict_not_an_offer_to_adopt(monkeypatc
     _use_cayu(monkeypatch, "0.16.0")
     app = _app(store, tool=_RedescribedFileBug(), profile_policy=_AdoptExplicitRequests())
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
-        [item] = _items(client, "priya")
-        refused = _settle(client, item["id"], "priya", decision="approve")
+        [item] = _items(client, "signer")
+        refused = _settle(client, item["id"], "signer", decision="approve")
     assert refused.status_code == 409, refused.text
     assert refused.json()["detail"]["code"] == "conflict"
     assert "direct_tools" in refused.json()["detail"]["message"]
@@ -209,19 +209,19 @@ def test_the_inbox_settles_a_denial_the_changed_profile_wont_continue(monkeypatc
     tool.calls.clear()
     app = _app(store, tool=tool)
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
-        [item] = _items(client, "priya")
-        settled = _settle(client, item["id"], "priya", decision="deny", reason="Not a bug.")
+        [item] = _items(client, "signer")
+        settled = _settle(client, item["id"], "signer", decision="deny", reason="Not a bug.")
         assert settled.status_code == 200, settled.text
         assert settled.json()["replayed"] is False
         settlement = settled.json()["item"]["settlement"]
         assert (settlement["decision"], settlement["reason"]) == ("deny", "Not a bug.")
-        assert settlement["decided_by"]["subject"] == "priya"
-        assert _items(client, "priya") == []
+        assert settlement["decided_by"]["subject"] == "signer"
+        assert _items(client, "signer") == []
 
-        again = _settle(client, item["id"], "priya", decision="deny", reason="Not a bug.")
+        again = _settle(client, item["id"], "signer", decision="deny", reason="Not a bug.")
         assert again.status_code == 200, again.text
         assert again.json()["replayed"] is True
-        other = _settle(client, item["id"], "priya", decision="approve")
+        other = _settle(client, item["id"], "signer", decision="approve")
         assert other.status_code == 409, other.text
 
     assert tool.calls == []
@@ -244,9 +244,9 @@ def test_a_retried_denial_writes_the_events_a_crash_left_out(monkeypatch) -> Non
     )
     app = _app(store, tool=_FileBug(behavior_version="2"))
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         assert (
-            _settle(client, item["id"], "priya", decision="deny", reason="Not a bug.").status_code
+            _settle(client, item["id"], "signer", decision="deny", reason="Not a bug.").status_code
             == 409
         )
         assert not _still_pending(store)
@@ -254,11 +254,11 @@ def test_a_retried_denial_writes_the_events_a_crash_left_out(monkeypatch) -> Non
         assert EventType.TOOL_CALL_APPROVAL_DENIED not in [e.type for e in events]
 
         monkeypatch.setattr(IncompleteSessionRecovery, "_publish_stranded_approval_denial", publish)
-        again = _settle(client, item["id"], "priya", decision="deny", reason="Not a bug.")
+        again = _settle(client, item["id"], "signer", decision="deny", reason="Not a bug.")
         assert again.status_code == 200, again.text
         assert again.json()["replayed"] is True
         settlement = again.json()["item"]["settlement"]
-        assert (settlement["decision"], settlement["decided_by"]["subject"]) == ("deny", "priya")
+        assert (settlement["decision"], settlement["decided_by"]["subject"]) == ("deny", "signer")
 
     events = asyncio.run(store.load_events("bug-report"))
     assert [e.type for e in events[-2:]] == [

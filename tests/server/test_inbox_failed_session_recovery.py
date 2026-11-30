@@ -139,7 +139,7 @@ async def _with_client(app: CayuApp, body):
 
 
 async def _items(client: httpx.AsyncClient) -> list[dict]:
-    response = await client.get("/api/inbox", headers=_as("priya"))
+    response = await client.get("/api/inbox", headers=_as("signer"))
     assert response.status_code == 200, response.text
     return response.json()["items"]
 
@@ -160,17 +160,17 @@ def test_every_store_dismisses_a_recovery_item_whose_session_already_failed(
 
             async def decide(client: httpx.AsyncClient):
                 [item] = await _items(client)
-                unexplained = await _settle(client, item["id"], "priya", decision="dismiss")
+                unexplained = await _settle(client, item["id"], "signer", decision="dismiss")
                 dismissed = await _settle(
-                    client, item["id"], "priya", decision="dismiss", reason="Run ended."
+                    client, item["id"], "signer", decision="dismiss", reason="Run ended."
                 )
                 left = await _items(client)
-                state = await client.get(f"/api/inbox/{item['id']}", headers=_as("tom"))
+                state = await client.get(f"/api/inbox/{item['id']}", headers=_as("bystander"))
                 again = await _settle(
-                    client, item["id"], "priya", decision="dismiss", reason="Run ended."
+                    client, item["id"], "signer", decision="dismiss", reason="Run ended."
                 )
                 other = await _settle(
-                    client, item["id"], "tom", decision="dismiss", reason="Run ended."
+                    client, item["id"], "bystander", decision="dismiss", reason="Run ended."
                 )
                 return item, unexplained, dismissed, left, state, again, other
 
@@ -204,7 +204,7 @@ def test_every_store_dismisses_a_recovery_item_whose_session_already_failed(
     assert settled["status"] == "settled"
     settlement = settled["settlement"]
     assert (settlement["decision"], settlement["reason"]) == ("dismiss", "Run ended.")
-    assert settlement["decided_by"] == {"subject": "priya", "tenant": None, "source": "http_auth"}
+    assert settlement["decided_by"] == {"subject": "signer", "tenant": None, "source": "http_auth"}
     assert settlement["decided_at"] is not None
     assert left == []
     assert state.status_code == 200, state.text
@@ -254,7 +254,7 @@ def test_a_failed_session_whose_owner_is_live_is_refused_and_stays_pending(
             async def decide(client: httpx.AsyncClient):
                 [item] = await _items(client)
                 refused = await _settle(
-                    client, item["id"], "priya", decision="dismiss", reason="Run ended."
+                    client, item["id"], "signer", decision="dismiss", reason="Run ended."
                 )
                 return item, refused, await _items(client)
 
@@ -298,7 +298,7 @@ def test_every_started_call_of_the_round_is_recorded_as_unknown(tmp_path) -> Non
         async def decide(client: httpx.AsyncClient):
             [item] = await _items(client)
             dismissed = await _settle(
-                client, item["id"], "priya", decision="dismiss", reason="Run ended."
+                client, item["id"], "signer", decision="dismiss", reason="Run ended."
             )
             return dismissed, await _items(client)
 
@@ -325,7 +325,7 @@ def test_a_call_with_contradictory_results_is_dismissed_as_unknown(tmp_path) -> 
         async def decide(client: httpx.AsyncClient):
             [item] = await _items(client)
             dismissed = await _settle(
-                client, item["id"], "priya", decision="dismiss", reason="Run ended."
+                client, item["id"], "signer", decision="dismiss", reason="Run ended."
             )
             return item, dismissed, await _items(client)
 
@@ -383,7 +383,7 @@ def test_a_failed_session_with_an_unfinished_child_is_refused_and_stays_pending(
         async def decide(client: httpx.AsyncClient):
             [item] = [item for item in await _items(client) if item["session_id"] == SESSION]
             refused = await _settle(
-                client, item["id"], "priya", decision="dismiss", reason="Run ended."
+                client, item["id"], "signer", decision="dismiss", reason="Run ended."
             )
             return item, refused
 

@@ -70,8 +70,8 @@ from cayu.vaults.redaction import REDACTED_SECRET, SecretRedactor
 
 _QUESTION = "Which environment should I deploy to?"
 _PEOPLE = {
-    "priya-token": ("priya", None),
-    "tom-token": ("tom", None),
+    "signer-token": ("signer", None),
+    "bystander-token": ("bystander", None),
     "acme-token": ("acme-controller", "acme"),
     "globex-token": ("globex-controller", "globex"),
 }
@@ -199,7 +199,7 @@ def _settle(client: TestClient, item_id: str, person: str, **body):
     return client.post(f"/api/inbox/{item_id}/settle", json=body, headers=_as(person))
 
 
-def _supervision(client: TestClient, person: str = "tom") -> list[dict]:
+def _supervision(client: TestClient, person: str = "bystander") -> list[dict]:
     now = datetime.now(UTC)
     response = client.post(
         "/api/supervision-events/query",
@@ -267,14 +267,14 @@ def test_inbox_settles_worker_handoff_with_exact_continuation_authority(agent, b
 
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
         handoff_id = _portal(client).call(handoff)
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         # Merely seeing an item never grants or claims the worker's authority.
-        assert _settle(client, item["id"], "priya", **body).status_code == 409
+        assert _settle(client, item["id"], "signer", **body).status_code == 409
         assert (
             _settle(
                 client,
                 item["id"],
-                "priya",
+                "signer",
                 **body,
                 task_worker_id="elected-worker",
                 task_handoff_id="stale-handoff",
@@ -285,7 +285,7 @@ def test_inbox_settles_worker_handoff_with_exact_continuation_authority(agent, b
             _settle(
                 client,
                 item["id"],
-                "priya",
+                "signer",
                 **body,
                 task_worker_id="wrong-worker",
                 task_handoff_id=handoff_id,
@@ -293,13 +293,13 @@ def test_inbox_settles_worker_handoff_with_exact_continuation_authority(agent, b
             == 409
         )
         authority = {"task_worker_id": "elected-worker", "task_handoff_id": handoff_id}
-        settled = _settle(client, item["id"], "priya", **body, **authority)
+        settled = _settle(client, item["id"], "signer", **body, **authority)
         assert settled.status_code == 200, settled.text
-        assert settled.json()["item"]["settlement"]["decided_by"]["subject"] == "priya"
+        assert settled.json()["item"]["settlement"]["decided_by"]["subject"] == "signer"
         _wait_for_status(client, app, "worker-inbox")
         task = _portal(client).call(tasks.load_task, "inbox-task")
         assert task is not None and task.status is TaskStatus.COMPLETED
-        replay = _settle(client, item["id"], "priya", **body, **authority)
+        replay = _settle(client, item["id"], "signer", **body, **authority)
         assert replay.status_code == 200, replay.text
         assert replay.json()["replayed"] is True
 
@@ -318,8 +318,8 @@ def test_knowledge_previews_redact_before_truncation_in_list_and_detail() -> Non
         knowledge_store=store, knowledge_access_scope=scope, secret_redactor=SecretRedactor(secret)
     )
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
-        [item] = _items(client, "priya")
-        detail = client.get(f"/api/inbox/{item['id']}", headers=_as("priya"))
+        [item] = _items(client, "signer")
+        detail = client.get(f"/api/inbox/{item['id']}", headers=_as("signer"))
         assert detail.status_code == 200
         assert detail.json()["item"] == item
         assert item["title"] == f"Use {REDACTED_SECRET}"
@@ -333,50 +333,50 @@ def test_approval_settles_once_and_every_surface_names_the_person(store_kind, tm
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
         _pause(client, app, "close-september", "approver")
 
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         assert item["kind"] == "approval"
         assert item["decisions"] == ["approve", "deny"]
         assert item["tool_name"] == "record"
         assert item["detail"] == "Approve the September correction package."
         assert item["session_id"] == "close-september"
-        [action] = client.get("/api/pending-actions", headers=_as("tom")).json()["actions"]
+        [action] = client.get("/api/pending-actions", headers=_as("bystander")).json()["actions"]
         assert item["attention_id"] == action["attention_id"]
 
-        settled = _settle(client, item["id"], "priya", decision="approve", reason="Checked it.")
+        settled = _settle(client, item["id"], "signer", decision="approve", reason="Checked it.")
         assert settled.status_code == 200, settled.text
         body = settled.json()
         assert body["replayed"] is False
         assert body["item"]["status"] == "settled"
         assert body["item"]["settlement"]["decision"] == "approve"
         assert body["item"]["settlement"]["decided_by"] == {
-            "subject": "priya",
+            "subject": "signer",
             "tenant": None,
             "source": "http_auth",
         }
         _wait_for_status(client, app, "close-september")
 
         # Every other place shows the same settled record, naming the person.
-        state = client.get(f"/api/inbox/{item['id']}", headers=_as("tom"))
+        state = client.get(f"/api/inbox/{item['id']}", headers=_as("bystander"))
         assert state.status_code == 200
         assert state.json() == body["item"]
-        assert _items(client, "tom") == []
-        assert client.get("/api/pending-actions", headers=_as("tom")).json()["actions"] == []
+        assert _items(client, "bystander") == []
+        assert client.get("/api/pending-actions", headers=_as("bystander")).json()["actions"] == []
         [touch] = _supervision(client)
         assert touch["kind"] == "approve"
         assert touch["attention_id"] == item["attention_id"]
-        assert touch["actor"] == {"subject": "priya", "tenant": None, "source": "http_auth"}
+        assert touch["actor"] == {"subject": "signer", "tenant": None, "source": "http_auth"}
         assert touch["reason"] == "Checked it."
 
         # The same decision again is a replay; anything else is refused with who decided.
-        again = _settle(client, item["id"], "priya", decision="approve", reason="Checked it.")
+        again = _settle(client, item["id"], "signer", decision="approve", reason="Checked it.")
         assert again.status_code == 200, again.text
         assert again.json() == {"replayed": True, "item": body["item"]}
-        for person, decision in (("priya", "deny"), ("tom", "approve")):
+        for person, decision in (("signer", "deny"), ("bystander", "approve")):
             refused = _settle(client, item["id"], person, decision=decision)
             assert refused.status_code == 409, refused.text
             detail = refused.json()["detail"]
             assert detail["code"] == "already_settled"
-            assert detail["item"]["settlement"]["decided_by"]["subject"] == "priya"
+            assert detail["item"]["settlement"]["decided_by"]["subject"] == "signer"
 
 
 @pytest.mark.parametrize("store_kind", ["memory", "sqlite"])
@@ -384,28 +384,28 @@ def test_question_answer_and_approval_with_changes(store_kind, tmp_path) -> None
     app = _durable_app(store_kind, tmp_path)
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
         _pause(client, app, "anomaly-review", "asker")
-        [question] = _items(client, "priya")
+        [question] = _items(client, "signer")
         assert question["kind"] == "question"
         assert question["question"] == _QUESTION
         assert question["decisions"] == ["answer"]
 
-        refused = _settle(client, question["id"], "priya", decision="approve")
+        refused = _settle(client, question["id"], "signer", decision="approve")
         assert refused.status_code == 422
-        answered = _settle(client, question["id"], "priya", decision="answer", answer="staging")
+        answered = _settle(client, question["id"], "signer", decision="answer", answer="staging")
         assert answered.status_code == 200, answered.text
         assert answered.json()["item"]["settlement"]["decision"] == "answer"
-        assert answered.json()["item"]["settlement"]["decided_by"]["subject"] == "priya"
+        assert answered.json()["item"]["settlement"]["decided_by"]["subject"] == "signer"
         _wait_for_status(client, app, "anomaly-review")
-        replayed = _settle(client, question["id"], "priya", decision="answer", answer="staging")
+        replayed = _settle(client, question["id"], "signer", decision="answer", answer="staging")
         assert replayed.status_code == 200 and replayed.json()["replayed"] is True
-        changed = _settle(client, question["id"], "priya", decision="answer", answer="production")
+        changed = _settle(client, question["id"], "signer", decision="answer", answer="production")
         assert changed.status_code == 409
         assert changed.json()["detail"]["code"] == "already_settled"
 
         _pause(client, app, "booking", "approver")
-        [approval] = _items(client, "tom")
+        [approval] = _items(client, "bystander")
         edited = _settle(
-            client, approval["id"], "tom", decision="approve", arguments={"note": "corrected"}
+            client, approval["id"], "bystander", decision="approve", arguments={"note": "corrected"}
         )
         assert edited.status_code == 200, edited.text
         _wait_for_status(client, app, "booking")
@@ -417,9 +417,9 @@ def test_denial_and_expiry_are_settlements() -> None:
     app = _app(expires_in_seconds=0.01)
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
         _pause(client, app, "late-booking", "approver")
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         _portal(client).call(asyncio.sleep, 0.05)
-        expired = _settle(client, item["id"], "priya", decision="approve")
+        expired = _settle(client, item["id"], "signer", decision="approve")
         assert expired.status_code == 409, expired.text
         detail = expired.json()["detail"]
         assert detail["code"] == "expired"
@@ -429,8 +429,8 @@ def test_denial_and_expiry_are_settlements() -> None:
     app = _app()
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
         _pause(client, app, "denied-booking", "approver")
-        [item] = _items(client, "priya")
-        denied = _settle(client, item["id"], "priya", decision="deny", reason="Wrong vendor.")
+        [item] = _items(client, "signer")
+        denied = _settle(client, item["id"], "signer", decision="deny", reason="Wrong vendor.")
         assert denied.status_code == 200, denied.text
         assert denied.json()["item"]["settlement"]["decision"] == "deny"
         _wait_for_status(client, app, "denied-booking")
@@ -442,16 +442,16 @@ def test_refused_edit_leaves_the_approval_pending() -> None:
     app = _app()
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
         _pause(client, app, "booking", "approver")
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         assert (
-            _settle(client, item["id"], "priya", decision="deny", arguments={"note": "x"})
+            _settle(client, item["id"], "signer", decision="deny", arguments={"note": "x"})
         ).status_code == 422
-        refused = _settle(client, item["id"], "priya", decision="approve", arguments={"memo": "x"})
+        refused = _settle(client, item["id"], "signer", decision="approve", arguments={"memo": "x"})
         assert refused.status_code == 409, refused.text
         detail = refused.json()["detail"]
         assert detail["code"] == "conflict"
         assert detail["item"]["status"] == "pending"
-        approved = _settle(client, item["id"], "priya", decision="approve")
+        approved = _settle(client, item["id"], "signer", decision="approve")
         assert approved.status_code == 200, approved.text
 
 
@@ -459,8 +459,8 @@ def test_decision_in_the_developer_dashboard_shows_settled_in_the_inbox() -> Non
     app = _app()
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
         _pause(client, app, "dashboard-decided", "approver")
-        [item] = _items(client, "priya")
-        [action] = client.get("/api/pending-actions", headers=_as("tom")).json()["actions"]
+        [item] = _items(client, "signer")
+        [action] = client.get("/api/pending-actions", headers=_as("bystander")).json()["actions"]
         resolved = client.post(
             "/api/tool-approvals/resolve",
             json={
@@ -470,22 +470,22 @@ def test_decision_in_the_developer_dashboard_shows_settled_in_the_inbox() -> Non
                 "tool_call_id": action["tool_call_id"],
                 "decision": "approve",
             },
-            headers=_as("tom"),
+            headers=_as("bystander"),
         )
         assert resolved.status_code == 200, resolved.text
 
-        state = client.get(f"/api/inbox/{item['id']}", headers=_as("priya")).json()
+        state = client.get(f"/api/inbox/{item['id']}", headers=_as("signer")).json()
         assert state["status"] == "settled"
-        assert state["settlement"]["decided_by"]["subject"] == "tom"
-        refused = _settle(client, item["id"], "priya", decision="approve")
+        assert state["settlement"]["decided_by"]["subject"] == "bystander"
+        refused = _settle(client, item["id"], "signer", decision="approve")
         assert refused.status_code == 409
         assert refused.json()["detail"]["item"] == state
 
 
-async def _own_tenant_and_not_tom(person: AuthContext, item: InboxItemScope) -> bool:
-    """A rule keeping each tenant to the sessions started under it, and Tom to nothing."""
+async def _own_tenant_and_not_bystander(person: AuthContext, item: InboxItemScope) -> bool:
+    """A rule keeping each tenant to the sessions started under it, and Bystander to nothing."""
 
-    return person.subject != "tom" and (
+    return person.subject != "bystander" and (
         person.tenant is None or item.origin_tenant == person.tenant
     )
 
@@ -493,7 +493,9 @@ async def _own_tenant_and_not_tom(person: AuthContext, item: InboxItemScope) -> 
 def test_inbox_requires_auth_and_an_access_rule_hides_items() -> None:
     app = _app()
     server = create_server(
-        app, config=ServerConfig.protected(_authenticate), inbox_access=_own_tenant_and_not_tom
+        app,
+        config=ServerConfig.protected(_authenticate),
+        inbox_access=_own_tenant_and_not_bystander,
     )
     with TestClient(server) as client:
         _pause(client, app, "acme-run", "approver", tenant="acme")
@@ -501,16 +503,16 @@ def test_inbox_requires_auth_and_an_access_rule_hides_items() -> None:
 
         [item] = _items(client, "acme")
         assert _items(client, "globex") == []
-        assert _items(client, "tom") == []
-        assert [listed["id"] for listed in _items(client, "priya")] == [item["id"]]
-        for person in ("globex", "tom"):
+        assert _items(client, "bystander") == []
+        assert [listed["id"] for listed in _items(client, "signer")] == [item["id"]]
+        for person in ("globex", "bystander"):
             assert client.get(f"/api/inbox/{item['id']}", headers=_as(person)).status_code == 404
             assert _settle(client, item["id"], person, decision="deny").status_code == 404
 
         forged = item["id"][:-4] + "AAAA"
-        assert client.get(f"/api/inbox/{forged}", headers=_as("priya")).status_code == 404
-        assert client.get("/api/inbox/not-an-item", headers=_as("priya")).status_code == 422
-        assert client.get("/api/inbox?cursor=junk", headers=_as("priya")).status_code == 422
+        assert client.get(f"/api/inbox/{forged}", headers=_as("signer")).status_code == 404
+        assert client.get("/api/inbox/not-an-item", headers=_as("signer")).status_code == 422
+        assert client.get("/api/inbox?cursor=junk", headers=_as("signer")).status_code == 422
         # A well-formed envelope whose parts have the wrong JSON types is refused
         # the same way, never a server error.
         for document in (
@@ -522,13 +524,13 @@ def test_inbox_requires_auth_and_an_access_rule_hides_items() -> None:
             response = client.get(
                 "/api/inbox",
                 params={"cursor": _encode("inboxcursor_", document)},
-                headers=_as("priya"),
+                headers=_as("signer"),
             )
             assert response.status_code == 422, (document, response.text)
 
     with pytest.raises(ValueError, match="inbox access rule"):
         create_server(
-            app, config=ServerConfig.local_development(), inbox_access=_own_tenant_and_not_tom
+            app, config=ServerConfig.local_development(), inbox_access=_own_tenant_and_not_bystander
         )
 
 
@@ -549,12 +551,14 @@ def _reference_params(app: CayuApp, client: TestClient, session_id: str) -> tupl
 def test_the_access_rule_refuses_a_hidden_caller_on_every_route() -> None:
     app, _store = _knowledge_app()
     server = create_server(
-        app, config=ServerConfig.protected(_authenticate), inbox_access=_own_tenant_and_not_tom
+        app,
+        config=ServerConfig.protected(_authenticate),
+        inbox_access=_own_tenant_and_not_bystander,
     )
     with TestClient(server) as client:
         _pause(client, app, "close", "approver")
         _pause(client, app, "ask", "asker")
-        actions = client.get("/api/pending-actions", headers=_as("priya")).json()["actions"]
+        actions = client.get("/api/pending-actions", headers=_as("signer")).json()["actions"]
         approval = next(action for action in actions if action["kind"] == "tool_approval")
         question = next(action for action in actions if action["kind"] == "user_input")
         approval_ids = {
@@ -568,15 +572,15 @@ def test_the_access_rule_refuses_a_hidden_caller_on_every_route() -> None:
             "input_id": question["input_id"],
         }
         recovery = {"outcome": "completed", "message": "Checked in the mailbox."}
-        [inbox_item, *_] = _items(client, "priya")
-        [entry, *_] = client.get("/api/knowledge/pending", headers=_as("priya")).json()["entries"]
+        [inbox_item, *_] = _items(client, "signer")
+        [entry, *_] = client.get("/api/knowledge/pending", headers=_as("signer")).json()["entries"]
         attention_id, attention_params = _reference_params(app, client, "close")
 
-        tom = _as("tom")
-        assert _items(client, "tom") == []
-        assert client.get(f"/api/inbox/{inbox_item['id']}", headers=tom).status_code == 404
-        assert _settle(client, inbox_item["id"], "tom", decision="approve").status_code == 404
-        listed = client.get("/api/pending-actions", headers=tom).json()
+        bystander = _as("bystander")
+        assert _items(client, "bystander") == []
+        assert client.get(f"/api/inbox/{inbox_item['id']}", headers=bystander).status_code == 404
+        assert _settle(client, inbox_item["id"], "bystander", decision="approve").status_code == 404
+        listed = client.get("/api/pending-actions", headers=bystander).json()
         assert (listed["actions"], listed["issues"], listed["total_count"]) == ([], [], None)
         refused = {
             "/api/tool-approvals/resolve": {**approval_ids, "decision": "approve"},
@@ -596,30 +600,30 @@ def test_the_access_rule_refuses_a_hidden_caller_on_every_route() -> None:
             },
         }
         for path, body in refused.items():
-            assert client.post(path, json=body, headers=tom).status_code == 404, path
+            assert client.post(path, json=body, headers=bystander).status_code == 404, path
         attention = client.get(
-            f"/api/human-attention/{attention_id}", params=attention_params, headers=tom
+            f"/api/human-attention/{attention_id}", params=attention_params, headers=bystander
         )
         assert attention.json()["state"] == "unavailable"
-        assert client.get("/api/knowledge/pending", headers=tom).json()["entries"] == []
+        assert client.get("/api/knowledge/pending", headers=bystander).json()["entries"] == []
         for request in (
-            client.get(f"/api/knowledge/pending/{entry['entry_id']}", headers=tom),
-            client.post(f"/api/knowledge/{entry['entry_id']}/approve", headers=tom),
-            client.post(f"/api/knowledge/{entry['entry_id']}/reject", headers=tom),
+            client.get(f"/api/knowledge/pending/{entry['entry_id']}", headers=bystander),
+            client.post(f"/api/knowledge/{entry['entry_id']}/approve", headers=bystander),
+            client.post(f"/api/knowledge/{entry['entry_id']}/reject", headers=bystander),
         ):
             assert request.status_code == 404
 
-        # Nothing Tom sent settled anything; Priya, whom the rule allows, still can.
-        assert len(client.get("/api/pending-actions", headers=_as("priya")).json()["actions"]) == 2
+        # Nothing Bystander sent settled anything; Signer, whom the rule allows, still can.
+        assert len(client.get("/api/pending-actions", headers=_as("signer")).json()["actions"]) == 2
         resolved = client.post(
             "/api/tool-approvals/resolve",
             json={**approval_ids, "decision": "approve"},
-            headers=_as("priya"),
+            headers=_as("signer"),
         )
         assert resolved.status_code == 200, resolved.text
         _wait_for_status(client, app, "close")
-        assert [touch["kind"] for touch in _supervision(client, "priya")] == ["approve"]
-        assert _supervision(client, "tom") == []
+        assert [touch["kind"] for touch in _supervision(client, "signer")] == ["approve"]
+        assert _supervision(client, "bystander") == []
 
 
 def test_the_access_rule_guards_human_review() -> None:
@@ -644,16 +648,16 @@ def test_the_access_rule_guards_human_review() -> None:
 
     async def access(person, scope):
         scopes.append(scope)
-        return scope.attention_id is not None and await _own_tenant_and_not_tom(person, scope)
+        return scope.attention_id is not None and await _own_tenant_and_not_bystander(person, scope)
 
     app = _app(human_review_policy=_Review())
     server = create_server(app, config=ServerConfig.protected(_authenticate), inbox_access=access)
     with TestClient(server) as client:
         _pause(client, app, "reviewed", "approver")
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         expected = scopes[-1]
         assert expected.attention_id == item["attention_id"]
-        for person, status in (("tom", 403), ("priya", 200)):
+        for person, status in (("bystander", 403), ("signer", 200)):
             review = client.get(
                 "/api/sessions/reviewed/human-review",
                 params={"purpose": "inbox"},
@@ -672,7 +676,7 @@ def test_human_review_policy_requires_its_reference() -> None:
             return b"k" * 32
 
         def authorize(self, context, *, session_id, session_metadata, action) -> bool:
-            return context.recipient == "priya" and context.purpose == "inbox"
+            return context.recipient == "signer" and context.purpose == "inbox"
 
         def project(self, context, source) -> HumanReviewDisclosure:
             return HumanReviewDisclosure(
@@ -684,21 +688,25 @@ def test_human_review_policy_requires_its_reference() -> None:
     app = _app(human_review_policy=_Review())
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
         _pause(client, app, "reviewed", "approver")
-        [item] = _items(client, "priya")
-        assert _settle(client, item["id"], "priya", decision="approve").status_code == 403
+        [item] = _items(client, "signer")
+        assert _settle(client, item["id"], "signer", decision="approve").status_code == 403
 
         review = client.get(
-            "/api/sessions/reviewed/human-review", params={"purpose": "inbox"}, headers=_as("priya")
+            "/api/sessions/reviewed/human-review",
+            params={"purpose": "inbox"},
+            headers=_as("signer"),
         )
         assert review.status_code == 200, review.text
         reference = review.json()["reference"]
-        stolen = _settle(client, item["id"], "tom", decision="approve", review_reference=reference)
+        stolen = _settle(
+            client, item["id"], "bystander", decision="approve", review_reference=reference
+        )
         assert stolen.status_code == 403
         approved = _settle(
-            client, item["id"], "priya", decision="approve", review_reference=reference
+            client, item["id"], "signer", decision="approve", review_reference=reference
         )
         assert approved.status_code == 200, approved.text
-        assert approved.json()["item"]["settlement"]["decided_by"]["subject"] == "priya"
+        assert approved.json()["item"]["settlement"]["decided_by"]["subject"] == "signer"
 
 
 def _knowledge_app() -> tuple[CayuApp, InMemoryKnowledgeStore]:
@@ -724,31 +732,31 @@ def _knowledge_app() -> tuple[CayuApp, InMemoryKnowledgeStore]:
 def test_knowledge_proposals_are_kept_or_dropped_once() -> None:
     app, store = _knowledge_app()
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
-        items = {item["knowledge"]["entry_id"]: item for item in _items(client, "priya")}
+        items = {item["knowledge"]["entry_id"]: item for item in _items(client, "signer")}
         assert set(items) == {"vendor-codes", "freight-accruals"}
         assert all(item["decisions"] == ["keep", "drop"] for item in items.values())
 
         keep = items["vendor-codes"]["id"]
-        kept = _settle(client, keep, "priya", decision="keep")
+        kept = _settle(client, keep, "signer", decision="keep")
         assert kept.status_code == 200, kept.text
         settlement = kept.json()["item"]["settlement"]
         assert settlement["decision"] == "keep"
         assert settlement["decided_by"] == {
-            "subject": "priya",
+            "subject": "signer",
             "tenant": None,
             "source": "http_auth",
         }
-        assert _settle(client, keep, "priya", decision="keep").json()["replayed"] is True
-        other = _settle(client, keep, "tom", decision="keep")
+        assert _settle(client, keep, "signer", decision="keep").json()["replayed"] is True
+        other = _settle(client, keep, "bystander", decision="keep")
         assert other.status_code == 409
         assert other.json()["detail"]["code"] == "already_settled"
 
         drop = items["freight-accruals"]["id"]
-        dropped = _settle(client, drop, "tom", decision="drop")
+        dropped = _settle(client, drop, "bystander", decision="drop")
         assert dropped.status_code == 200, dropped.text
         assert dropped.json()["item"]["settlement"]["decision"] == "drop"
-        assert _settle(client, drop, "tom", decision="keep").status_code == 409
-        assert _items(client, "priya") == []
+        assert _settle(client, drop, "bystander", decision="keep").status_code == 409
+        assert _items(client, "signer") == []
 
     async def statuses() -> dict[str, KnowledgeStatus]:
         scope = KnowledgeAccessScope.privileged()
@@ -768,7 +776,7 @@ def test_revised_knowledge_proposal_is_a_new_item() -> None:
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
         [stale] = [
             item
-            for item in _items(client, "priya")
+            for item in _items(client, "signer")
             if item["knowledge"]["entry_id"] == "vendor-codes"
         ]
 
@@ -785,22 +793,22 @@ def test_revised_knowledge_proposal_is_a_new_item() -> None:
             )
 
         _portal(client).call(revise)
-        refused = _settle(client, stale["id"], "priya", decision="keep")
+        refused = _settle(client, stale["id"], "signer", decision="keep")
         assert refused.status_code == 409, refused.text
         assert refused.json()["detail"]["code"] == "superseded"
         [fresh] = [
             item
-            for item in _items(client, "priya")
+            for item in _items(client, "signer")
             if item["knowledge"]["entry_id"] == "vendor-codes"
         ]
         assert fresh["id"] != stale["id"]
         assert fresh["knowledge"]["revision"] == stale["knowledge"]["revision"] + 1
 
         # Dropping the revision doesn't settle the one it replaced.
-        assert _settle(client, fresh["id"], "tom", decision="drop").status_code == 200
-        state = client.get(f"/api/inbox/{stale['id']}", headers=_as("priya")).json()
+        assert _settle(client, fresh["id"], "bystander", decision="drop").status_code == 200
+        state = client.get(f"/api/inbox/{stale['id']}", headers=_as("signer")).json()
         assert state["status"] == "superseded"
-        stale_drop = _settle(client, stale["id"], "priya", decision="drop")
+        stale_drop = _settle(client, stale["id"], "signer", decision="drop")
         assert stale_drop.status_code == 409
         assert stale_drop.json()["detail"]["code"] == "superseded"
 
@@ -849,7 +857,7 @@ def test_scoped_listing_pages_past_other_peoples_items_to_the_callers_own(
     server = create_server(
         app,
         config=ServerConfig.protected(_authenticate),
-        inbox_access=_own_tenant_and_not_tom,
+        inbox_access=_own_tenant_and_not_bystander,
         inbox_cursor_key=inbox_cursor_key,
     )
     with TestClient(server) as client:
@@ -908,7 +916,9 @@ def test_a_sealed_cursor_from_before_a_restart_is_refused() -> None:
 
     app = _app()
     server = create_server(
-        app, config=ServerConfig.protected(_authenticate), inbox_access=_own_tenant_and_not_tom
+        app,
+        config=ServerConfig.protected(_authenticate),
+        inbox_access=_own_tenant_and_not_bystander,
     )
     with TestClient(server) as client:
         _pause(client, app, "acme-run", "approver", tenant="acme")
@@ -985,7 +995,7 @@ def test_more_than_a_page_of_proposals_pages_without_configuration(serve, limite
     path = "/cayu/api/inbox" if serve == "mount_cayu" else "/api/inbox"
     with TestClient(server) as client:
         # The browser client's watch reads pages of 100 items.
-        pages = _pages(client, path, "priya", limit=100)
+        pages = _pages(client, path, "signer", limit=100)
         assert [len(page["items"]) for page in pages] == [100, 100, 50]
         ids = [item["knowledge"]["entry_id"] for page in pages for item in page["items"]]
         assert sorted(ids) == [f"proposal-{index:03}" for index in range(250)]
@@ -1025,7 +1035,7 @@ def test_knowledge_proposals_page_after_the_session_items(inbox_cursor_key) -> N
             cursor = None
             while True:
                 params = {"limit": 2} if cursor is None else {"limit": 2, "cursor": cursor}
-                page = client.get("/api/inbox", params=params, headers=_as("priya")).json()
+                page = client.get("/api/inbox", params=params, headers=_as("signer")).json()
                 pages.append(
                     ([item["kind"] for item in page["items"]], [i["code"] for i in page["issues"]])
                 )
@@ -1095,7 +1105,7 @@ def test_knowledge_pages_advance_past_hidden_entries_without_exposing_them(monke
         raw = base64.urlsafe_b64decode(encrypted + "=" * (-len(encrypted) % 4))
         assert b"hidden" not in outer + raw
         assert "hidden" not in first.text
-        for person in ("globex", "priya"):
+        for person in ("globex", "signer"):
             denied = client.get("/api/inbox", params={"cursor": cursor}, headers=_as(person))
             assert denied.status_code == 422
             assert (
@@ -1251,7 +1261,7 @@ def test_assigned_sibling_recovery_keeps_scope_and_decider(store_kind, tmp_path)
 
     async def access(person, scope):
         seen.append(scope)
-        return person.subject == "priya" and scope.attention_id in assigned
+        return person.subject == "signer" and scope.attention_id in assigned
 
     with TestClient(
         create_server(app, config=ServerConfig.protected(_authenticate), inbox_access=access)
@@ -1287,7 +1297,7 @@ def test_assigned_sibling_recovery_keeps_scope_and_decider(store_kind, tmp_path)
                         input_id=awaiting.payload["input_id"],
                         answer="staging",
                         resolved_by=ResolutionActor(
-                            subject="priya", source=ResolutionActorSource.HTTP_AUTH
+                            subject="signer", source=ResolutionActorSource.HTTP_AUTH
                         ),
                     )
                 )
@@ -1319,18 +1329,20 @@ def test_assigned_sibling_recovery_keeps_scope_and_decider(store_kind, tmp_path)
 
         action, sibling_alias = _portal(client).call(crash)
         assigned.add(action.attention_id)
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         expected_scope = seen[-1]
         assert expected_scope.attention_id == item["attention_id"]
         seen.clear()
-        [public_action] = client.get("/api/pending-actions", headers=_as("priya")).json()["actions"]
+        [public_action] = client.get("/api/pending-actions", headers=_as("signer")).json()[
+            "actions"
+        ]
         assert public_action["tool_call_id"] == sibling_alias
         attention_id, attention_params = _reference_params(app, client, "crashed")
         assert (
             client.get(
                 f"/api/human-attention/{attention_id}",
                 params=attention_params,
-                headers=_as("priya"),
+                headers=_as("signer"),
             ).json()["state"]
             == "active"
         )
@@ -1342,17 +1354,17 @@ def test_assigned_sibling_recovery_keeps_scope_and_decider(store_kind, tmp_path)
             "outcome": "completed",
             "message": "Verified externally.",
         }
-        denied = client.post("/api/user-input/recover", headers=_as("tom"), json=body)
+        denied = client.post("/api/user-input/recover", headers=_as("bystander"), json=body)
         assert denied.status_code == 404, denied.text
-        recovered = client.post("/api/user-input/recover", headers=_as("priya"), json=body)
+        recovered = client.post("/api/user-input/recover", headers=_as("signer"), json=body)
         assert recovered.status_code == 200, recovered.text
         _wait_for_status(client, app, "crashed")
         assert tool.calls == 0
-        state = client.get(f"/api/inbox/{item['id']}", headers=_as("priya")).json()
+        state = client.get(f"/api/inbox/{item['id']}", headers=_as("signer")).json()
         assert state["status"] == "settled"
         assert state["settlement"]["decision"] == "recover"
         assert state["settlement"]["decided_by"] == {
-            "subject": "priya",
+            "subject": "signer",
             "tenant": None,
             "source": "http_auth",
         }
@@ -1364,17 +1376,17 @@ def test_assigned_sibling_recovery_keeps_scope_and_decider(store_kind, tmp_path)
             and event.payload.get("manual_recovery") is True
         )
         assert datetime.fromisoformat(state["settlement"]["decided_at"]) == terminal.timestamp
-        replay = client.post("/api/user-input/recover", headers=_as("priya"), json=body)
+        replay = client.post("/api/user-input/recover", headers=_as("signer"), json=body)
         assert replay.status_code == 200, replay.text
         assert (
             client.get(
                 f"/api/human-attention/{attention_id}",
                 params=attention_params,
-                headers=_as("priya"),
+                headers=_as("signer"),
             ).json()["state"]
             == "resolved"
         )
-        assert [touch["kind"] for touch in _supervision(client, "priya")] == ["recover"]
+        assert [touch["kind"] for touch in _supervision(client, "signer")] == ["recover"]
         recovery_scopes = [scope for scope in seen if scope.kind == "recovery"]
         assert recovery_scopes and all(scope == expected_scope for scope in recovery_scopes)
         assert all(scope.attention_id is not None for scope in seen)
@@ -1387,19 +1399,19 @@ def test_item_scoped_rule_agrees_across_decision_routes(agent, kind) -> None:
 
     async def access(person, scope):
         scopes.append(scope)
-        return scope.attention_id is not None and scope.kind == kind and person.subject == "priya"
+        return scope.attention_id is not None and scope.kind == kind and person.subject == "signer"
 
     with TestClient(
         create_server(app, config=ServerConfig.protected(_authenticate), inbox_access=access)
     ) as client:
         _pause(client, app, "assigned", agent)
-        [item] = _items(client, "priya")
+        [item] = _items(client, "signer")
         expected = scopes[-1]
-        [action] = client.get("/api/pending-actions", headers=_as("priya")).json()["actions"]
+        [action] = client.get("/api/pending-actions", headers=_as("signer")).json()["actions"]
         attention_id, params = _reference_params(app, client, "assigned")
         assert (
             client.get(
-                f"/api/human-attention/{attention_id}", params=params, headers=_as("priya")
+                f"/api/human-attention/{attention_id}", params=params, headers=_as("signer")
             ).json()["state"]
             == "active"
         )
@@ -1415,14 +1427,14 @@ def test_item_scoped_rule_agrees_across_decision_routes(agent, kind) -> None:
         else:
             path = "/api/user-input/resolve"
             body = {"session_id": "assigned", "input_id": action["input_id"], "answer": "staging"}
-        resolved = client.post(path, json=body, headers=_as("priya"))
+        resolved = client.post(path, json=body, headers=_as("signer"))
         assert resolved.status_code == 200, resolved.text
         _wait_for_status(client, app, "assigned")
         assert (
-            client.get(f"/api/inbox/{item['id']}", headers=_as("priya")).json()["status"]
+            client.get(f"/api/inbox/{item['id']}", headers=_as("signer")).json()["status"]
             == "settled"
         )
-        replay = client.post(path, json=body, headers=_as("priya"))
+        replay = client.post(path, json=body, headers=_as("signer"))
         assert replay.status_code == 200, replay.text
-        assert _supervision(client, "priya")
+        assert _supervision(client, "signer")
         assert scopes and all(scope == expected for scope in scopes)

@@ -183,7 +183,7 @@ def _intent(key: str = "adopt-0.16") -> ExecutionProfileAdoptionIntent:
     return ExecutionProfileAdoptionIntent(
         idempotency_key=key,
         reason="The bug filer moved to Cayu 0.16 and a new tool version.",
-        requested_by=ResolutionActor(subject="priya", source=ResolutionActorSource.REQUEST),
+        requested_by=ResolutionActor(subject="signer", source=ResolutionActorSource.REQUEST),
     )
 
 
@@ -300,7 +300,7 @@ def test_an_upgrade_that_changes_a_tool_needs_an_explicit_adoption(monkeypatch) 
     assert set(policy_request.changed_component_classes) == {"runtime", "tool_implementations"}
     [decided] = _decided(events)
     assert decided.payload["decision"] == "adopted"
-    assert decided.payload["actor"]["subject"] == "priya"
+    assert decided.payload["actor"]["subject"] == "signer"
 
 
 def test_a_policy_can_refuse_an_explicit_adoption(monkeypatch) -> None:

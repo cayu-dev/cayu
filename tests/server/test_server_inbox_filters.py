@@ -8,7 +8,7 @@ from tests.server.test_server_inbox import (
     _as,
     _authenticate,
     _durable_app,
-    _own_tenant_and_not_tom,
+    _own_tenant_and_not_bystander,
     _pause,
 )
 
@@ -36,7 +36,7 @@ def test_inbox_filters_page_exact_items(store_kind, tmp_path, filters, expected)
             response = client.get(
                 "/api/inbox",
                 params={**filters, "limit": 1, **({"cursor": cursor} if cursor else {})},
-                headers=_as("priya"),
+                headers=_as("signer"),
             )
             assert response.status_code == 200, response.text
             body = response.json()
@@ -52,7 +52,9 @@ def test_filtered_sealed_cursor_binds_filters_and_preserves_empty_page(tmp_path)
     app = _durable_app("memory", tmp_path)
     with TestClient(
         create_server(
-            app, config=ServerConfig.protected(_authenticate), inbox_access=_own_tenant_and_not_tom
+            app,
+            config=ServerConfig.protected(_authenticate),
+            inbox_access=_own_tenant_and_not_bystander,
         )
     ) as client:
         _pause(client, app, "visible-old", "approver", tenant="acme")
@@ -81,7 +83,7 @@ def test_filtered_sealed_cursor_binds_filters_and_preserves_empty_page(tmp_path)
 def test_inbox_rejects_invalid_filters(field, value, tmp_path):
     app = _durable_app("memory", tmp_path)
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
-        response = client.get("/api/inbox", params={field: value}, headers=_as("priya"))
+        response = client.get("/api/inbox", params={field: value}, headers=_as("signer"))
         assert response.status_code == 422
 
 
@@ -92,9 +94,9 @@ def test_counts_cover_both_sources_and_filters_independent_of_page_size():
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
         _pause(client, app, "approval-session", "approver")
         _pause(client, app, "question-session", "asker")
-        first = client.get("/api/inbox", params={"limit": 1}, headers=_as("priya")).json()
+        first = client.get("/api/inbox", params={"limit": 1}, headers=_as("signer")).json()
         assert len(first["items"]) == 1
-        response = client.get("/api/inbox/counts", headers=_as("priya"))
+        response = client.get("/api/inbox/counts", headers=_as("signer"))
         assert response.status_code == 200, response.text
         assert response.json() == {
             "counts": {
@@ -109,7 +111,7 @@ def test_counts_cover_both_sources_and_filters_independent_of_page_size():
             "unavailable_reason": None,
         }
         for filters in ({"session_id": "approval-session"}, {"agent_name": "approver"}):
-            filtered = client.get("/api/inbox/counts", params=filters, headers=_as("priya"))
+            filtered = client.get("/api/inbox/counts", params=filters, headers=_as("signer"))
             assert filtered.json()["counts"] == {
                 "approval": 1,
                 "question": 0,
@@ -117,18 +119,18 @@ def test_counts_cover_both_sources_and_filters_independent_of_page_size():
                 "knowledge": 0,
                 "notice": 0,
             }
-            listed = client.get("/api/inbox", params=filters, headers=_as("priya")).json()
+            listed = client.get("/api/inbox", params=filters, headers=_as("signer")).json()
             assert len(listed["items"]) == 1
         approvals = client.get(
-            "/api/inbox", params={"kind": "approval"}, headers=_as("priya")
+            "/api/inbox", params={"kind": "approval"}, headers=_as("signer")
         ).json()
         assert (
-            _settle(client, approvals["items"][0]["id"], "priya", decision="deny").status_code
+            _settle(client, approvals["items"][0]["id"], "signer", decision="deny").status_code
             == 200
         )
-        assert client.get("/api/inbox/counts", headers=_as("tom")).json()["total_count"] == 3
+        assert client.get("/api/inbox/counts", headers=_as("bystander")).json()["total_count"] == 3
         proposals = client.get(
-            "/api/inbox", params={"kind": "knowledge"}, headers=_as("priya")
+            "/api/inbox", params={"kind": "knowledge"}, headers=_as("signer")
         ).json()
         assert len(proposals["items"]) == 2
         assert all(item["kind"] == "knowledge" for item in proposals["items"])
@@ -138,7 +140,9 @@ def test_limited_counts_are_unavailable_without_hidden_total(tmp_path):
     app = _durable_app("memory", tmp_path)
     with TestClient(
         create_server(
-            app, config=ServerConfig.protected(_authenticate), inbox_access=_own_tenant_and_not_tom
+            app,
+            config=ServerConfig.protected(_authenticate),
+            inbox_access=_own_tenant_and_not_bystander,
         )
     ) as client:
         _pause(client, app, "secret-session", "approver", tenant="globex")
@@ -169,10 +173,10 @@ def test_approval_argument_display_explicitly_withheld_in_list_and_detail(tmp_pa
     )
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
         _pause(client, app, "approval", "approver")
-        [item] = client.get("/api/inbox", headers=_as("priya")).json()["items"]
+        [item] = client.get("/api/inbox", headers=_as("signer")).json()["items"]
         assert item["arguments"] is None
         assert item["arguments_unavailable_reason"] == reason
-        detail = client.get(f"/api/inbox/{item['id']}", headers=_as("tom")).json()["item"]
+        detail = client.get(f"/api/inbox/{item['id']}", headers=_as("bystander")).json()["item"]
         assert detail == item
         assert "proposed" not in str(item)
 
@@ -235,7 +239,7 @@ def test_counts_follow_more_than_ten_bounded_pages_without_capped_totals(monkeyp
         for index in range(12):
             _pause(client, app, f"approval-{index}", "approver")
         monkeypatch.setattr(routes, "_PENDING_SCAN_LIMIT", 1)
-        response = client.get("/api/inbox/counts", headers=_as("priya"))
+        response = client.get("/api/inbox/counts", headers=_as("signer"))
         assert response.status_code == 200, response.text
         assert response.json()["total_count"] == 12
         assert response.json()["counts"]["approval"] == 12
@@ -270,7 +274,7 @@ def test_count_request_cancellation_propagates_without_partial_publication(monke
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=server), base_url="http://test"
             ) as http:
-                task = asyncio.create_task(http.get("/api/inbox/counts", headers=_as("priya")))
+                task = asyncio.create_task(http.get("/api/inbox/counts", headers=_as("signer")))
                 await asyncio.wait_for(entered.wait(), 2)
                 task.cancel()
                 assert task.cancelling() == 1
@@ -324,7 +328,7 @@ def test_counts_reconcile_overlap_and_incomplete_sources(monkeypatch, tmp_path, 
             return first
 
         monkeypatch.setattr(store, "query_pending_actions", overlapping)
-        response = client.get("/api/inbox/counts", headers=_as("priya"))
+        response = client.get("/api/inbox/counts", headers=_as("signer"))
         if mode == "stalled":
             assert response.status_code == 409
         else:
@@ -378,7 +382,7 @@ def test_count_incomplete_source_without_cursor_never_publishes_subtotal(
             )
 
         monkeypatch.setattr(store, "query_pending_actions", incomplete)
-        response = client.get("/api/inbox/counts", headers=_as("priya"))
+        response = client.get("/api/inbox/counts", headers=_as("signer"))
         assert response.status_code == 200, response.text
         assert response.json() == {
             "counts": None,
