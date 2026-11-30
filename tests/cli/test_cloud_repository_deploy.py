@@ -22,7 +22,7 @@ from cayu.cli._cloud_api import CloudApiClient
 
 # The repository's name differs from the Agent its manifest names.
 _REPOSITORY = "acme/desk-repo"
-_AGENT = "support-desk"
+_AGENT = "my-agent"
 _APP = f"/v1/applications/{_AGENT}"
 _BUILD = f"{_APP}/deployments/repository"
 _PREVIEW = ("POST", "/v1/repositories/manifest")
@@ -93,7 +93,7 @@ def _preview(
             "application": application,
             "connection": connection,
             "manifest_path": "cayu-cloud.toml",
-            "name": "Support Desk",
+            "name": "My Agent",
             "ref": ref,
             "repository": _REPOSITORY,
             "revision": _SHA,
@@ -130,9 +130,7 @@ def _release(
 
 
 def _agents(*ids: str) -> httpx.Response:
-    return httpx.Response(
-        200, json={"items": [{"id": item, "name": "Support Desk"} for item in ids]}
-    )
+    return httpx.Response(200, json={"items": [{"id": item, "name": "My Agent"} for item in ids]})
 
 
 def _refusal(status: int, code: str, message: str, **extra: object) -> httpx.Response:
@@ -161,7 +159,7 @@ def test_a_new_agent_is_the_one_the_manifest_names_and_builds_the_previewed_comm
         {
             _PREVIEW: [_preview()],
             _LIST: [_agents()],
-            ("PUT", _APP): [httpx.Response(200, json={"id": _AGENT, "name": "Support Desk"})],
+            ("PUT", _APP): [httpx.Response(200, json={"id": _AGENT, "name": "My Agent"})],
             ("POST", _BUILD): [httpx.Response(201, json=_release())],
         }
     )
@@ -182,7 +180,7 @@ def test_a_new_agent_is_the_one_the_manifest_names_and_builds_the_previewed_comm
         "manifest_path": "cayu-cloud.toml",
     }
     # Created as `deploy .` creates it, with the manifest's name.
-    assert _sent(fake.sent("PUT", _APP)[0]) == {"name": "Support Desk"}
+    assert _sent(fake.sent("PUT", _APP)[0]) == {"name": "My Agent"}
     (build,) = fake.sent("POST", _BUILD)
     # Exactly the commit and connection the preview read.
     assert _sent(build) == {
@@ -367,9 +365,7 @@ def test_the_build_and_the_rollout_are_followed_as_for_a_local_deploy(
                 httpx.Response(
                     200,
                     json={
-                        "items": [
-                            {"id": _AGENT, "name": "Support Desk", "current_deployment_id": None}
-                        ]
+                        "items": [{"id": _AGENT, "name": "My Agent", "current_deployment_id": None}]
                     },
                 )
             ],
@@ -634,7 +630,7 @@ def test_an_older_cloud_deploys_an_exact_commit_as_before(
         [
             "schema_version = 1",
             f'application = "{_AGENT}"',
-            'name = "Support Desk"',
+            'name = "My Agent"',
             'version = "1.0.0"',
             'entrypoint = "python app.py"',
             'capabilities = ["network"]',
@@ -657,7 +653,7 @@ def test_an_older_cloud_deploys_an_exact_commit_as_before(
         {
             _PREVIEW: [_BARE_404],
             _LIST: [_agents()],
-            ("PUT", _APP): [httpx.Response(200, json={"id": _AGENT, "name": "Support Desk"})],
+            ("PUT", _APP): [httpx.Response(200, json={"id": _AGENT, "name": "My Agent"})],
             ("POST", f"{_APP}/deployments"): [
                 httpx.Response(
                     201,
@@ -680,7 +676,7 @@ def test_an_older_cloud_deploys_an_exact_commit_as_before(
     assert read == [(f"https://github.com/{_REPOSITORY}", _SHA, "cayu-cloud.toml")]
     assert "with your GitHub login" in captured.err
     # The Agent is the manifest's, as before.
-    assert _sent(fake.sent("PUT", _APP)[0]) == {"name": "Support Desk"}
+    assert _sent(fake.sent("PUT", _APP)[0]) == {"name": "My Agent"}
     (created,) = fake.sent("POST", f"{_APP}/deployments")
     assert _sent(created)["manifest"]["source"] == {
         "repository": f"https://github.com/{_REPOSITORY}",

@@ -17,7 +17,7 @@ cloud = _cloud
 _KEYS = "/v1/gateway/keys"
 _ME = "/v1/me"
 _APPS = "/v1/applications?lifecycle=all"
-_AGENTS = {"items": [{"id": "support-desk", "name": "Support desk"}]}
+_AGENTS = {"items": [{"id": "my-agent", "name": "My agent"}]}
 _READ = "/v1/gateway/policies/read"
 _EDIT = "/v1/gateway/policies/edit"
 _ALERTS_READ = "/v1/gateway/alerts/configurations/read"
@@ -121,7 +121,7 @@ def _configuration(*rows: dict[str, Any] | None, schedule: object = _SCHEDULE) -
     keys = [
         [row["principal"]["scope"], row["principal"]["scope_id"]]
         if row is not None
-        else ["agent", "support-desk"]
+        else ["agent", "my-agent"]
         for row in rows
     ]
     return {
@@ -152,7 +152,7 @@ def test_create_prints_the_token_once_and_sends_the_key_shape(
         {
             ("GET", _APPS): httpx.Response(200, json=_AGENTS),
             ("POST", _KEYS): httpx.Response(
-                201, json={"key": _key(agent_id="support-desk"), "secret": _TOKEN}
+                201, json={"key": _key(agent_id="my-agent"), "secret": _TOKEN}
             ),
         }
     )
@@ -172,7 +172,7 @@ def test_create_prints_the_token_once_and_sends_the_key_shape(
             "--expires",
             "2027-01-31T00:00:00Z",
             "--application",
-            "Support desk",
+            "My agent",
             "--scope",
             "inference",
             "--scope",
@@ -186,7 +186,7 @@ def test_create_prints_the_token_once_and_sends_the_key_shape(
     assert _body(create) == {
         "name": "ci-evals",
         "owner_kind": "service",
-        "agent_id": "support-desk",
+        "agent_id": "my-agent",
         "expires_at": "2027-01-31T00:00:00+00:00",
         "allowed_models": ["claude-sonnet", "claude-haiku"],
         "scopes": ["inference", "receipts"],
@@ -435,7 +435,7 @@ def test_create_explains_a_scope_the_gateway_has_not_enrolled(
             "--expires",
             "1d",
             "--application",
-            "support-desk",
+            "my-agent",
         ],
         capsys,
     )
@@ -544,23 +544,21 @@ def test_create_with_caps_sets_the_new_keys_own_policy(
 def test_list_shows_a_table_or_the_page_and_reads_an_agents_keys(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    page = {"items": [_key(agent_id="support-desk")], "next_cursor": "key1"}
+    page = {"items": [_key(agent_id="my-agent")], "next_cursor": "key1"}
     fake = cloud(
         {
             ("GET", _APPS): httpx.Response(200, json=_AGENTS),
-            ("GET", f"{_KEYS}?limit=1&after=key0&agent=support-desk"): httpx.Response(
-                200, json=page
-            ),
+            ("GET", f"{_KEYS}?limit=1&after=key0&agent=my-agent"): httpx.Response(200, json=page),
             ("GET", _ME): httpx.Response(200, json={**_IDENTITY, _PERSONAL: True}),
             ("GET", f"{_KEYS}/mine"): httpx.Response(200, json={"items": [], "next_cursor": None}),
         }
     )
 
-    arguments = ["keys", "list", "--application", "support-desk", "--limit", "1"]
+    arguments = ["keys", "list", "--application", "my-agent", "--limit", "1"]
     assert main(["cloud", "gateway", *arguments, "--cursor", "key0"]) == 0
     table = capsys.readouterr().out.splitlines()
     assert table[0].split() == ["KEY", "NAME", "OWNER", "AGENT", "MODELS", "EXPIRES", "REVOKED"]
-    assert table[1].split()[:4] == ["key1", "ci-evals", "service", "support-desk"]
+    assert table[1].split()[:4] == ["key1", "ci-evals", "service", "my-agent"]
     assert table[-1] == "More: --cursor key1"
 
     code, output = _run(["keys", "list", "--mine", "--json"], capsys)
@@ -891,7 +889,7 @@ def test_a_refusal_with_its_own_code_keeps_the_gateways_message(
 def test_models_show_gives_the_models_an_agent_may_use(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    agent = _policy("agent", "support-desk", "a1", models=["claude-haiku"], default="claude-haiku")
+    agent = _policy("agent", "my-agent", "a1", models=["claude-haiku"], default="claude-haiku")
     cloud(
         {
             ("GET", _APPS): httpx.Response(200, json=_AGENTS),
@@ -899,20 +897,20 @@ def test_models_show_gives_the_models_an_agent_may_use(
             ("POST", _READ): httpx.Response(
                 200,
                 json=_configuration(
-                    _row("agent", "support-desk", agent),
+                    _row("agent", "my-agent", agent),
                     _row("organization", "org_1", _ORG_POLICY),
                 ),
             ),
         }
     )
 
-    code, output = _run(["models", "show", "--application", "support-desk", "--json"], capsys)
+    code, output = _run(["models", "show", "--application", "my-agent", "--json"], capsys)
     assert code == 0
     assert output["result"]["allowed_models"] == ["claude-haiku"]
     assert output["result"]["default_model"] == "claude-haiku"
     assert output["result"]["locked_to"] is None
 
-    assert main(["cloud", "gateway", "models", "show", "--application", "support-desk"]) == 0
+    assert main(["cloud", "gateway", "models", "show", "--application", "my-agent"]) == 0
     text = capsys.readouterr().out
     assert "Models it may use: claude-haiku" in text
     assert "Default model: claude-haiku" in text
@@ -995,7 +993,7 @@ def test_models_set_on_an_agent_the_gateway_has_not_enrolled_says_why(
     )
 
     code, output = _run(
-        ["models", "set", "--application", "support-desk", "--default", "claude-haiku"], capsys
+        ["models", "set", "--application", "my-agent", "--default", "claude-haiku"], capsys
     )
 
     assert code == 2
@@ -1103,9 +1101,9 @@ def test_models_show_reads_the_catalog_an_organization_follows(
 def test_models_show_keeps_an_agent_s_list_within_the_catalog_it_follows(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    agent = _policy("agent", "support-desk", "a1", models=["claude-haiku", "retired-model"])
+    agent = _policy("agent", "my-agent", "a1", models=["claude-haiku", "retired-model"])
     configuration = _configuration(
-        _row("agent", "support-desk", agent), _row("organization", "org_1", _following())
+        _row("agent", "my-agent", agent), _row("organization", "org_1", _following())
     )
     cloud(
         {
@@ -1116,7 +1114,7 @@ def test_models_show_keeps_an_agent_s_list_within_the_catalog_it_follows(
         }
     )
 
-    code, output = _run(["models", "show", "--application", "support-desk", "--json"], capsys)
+    code, output = _run(["models", "show", "--application", "my-agent", "--json"], capsys)
 
     assert code == 0
     result = output["result"]
@@ -1209,9 +1207,7 @@ def test_models_set_follow_catalog_is_the_organization_s_alone(
         }
     )
 
-    code, output = _run(
-        ["models", "set", "--application", "support-desk", "--follow-catalog"], capsys
-    )
+    code, output = _run(["models", "set", "--application", "my-agent", "--follow-catalog"], capsys)
     assert code == 2
     assert "Only the Organization's policy follows the catalog" in output["error"]["message"]
 
@@ -1256,7 +1252,7 @@ def test_models_set_on_an_agent_inherits_the_catalog_its_organization_follows(
             ("POST", _READ): httpx.Response(
                 200,
                 json=_configuration(
-                    _row("agent", "support-desk"), _row("organization", "org_1", _following())
+                    _row("agent", "my-agent"), _row("organization", "org_1", _following())
                 ),
             ),
             ("GET", _CATALOG): httpx.Response(200, json=_SERVED),
@@ -1265,7 +1261,7 @@ def test_models_set_on_an_agent_inherits_the_catalog_its_organization_follows(
     )
 
     code, output = _run(
-        ["models", "set", "--application", "support-desk", "--default", "claude-haiku"], capsys
+        ["models", "set", "--application", "my-agent", "--default", "claude-haiku"], capsys
     )
 
     assert code == 0, output
@@ -1288,14 +1284,14 @@ def test_limits_set_keeps_other_periods_and_creates_an_agent_policy(
             ("POST", _READ): httpx.Response(
                 200,
                 json=_configuration(
-                    _row("agent", "support-desk"), _row("organization", "org_1", _ORG_POLICY)
+                    _row("agent", "my-agent"), _row("organization", "org_1", _ORG_POLICY)
                 ),
             ),
             ("POST", _EDIT): httpx.Response(200, json={"schema_version": 1}),
         }
     )
 
-    code, _ = _run(["limits", "set", "--application", "support-desk", "--cap", "weekly=10"], capsys)
+    code, _ = _run(["limits", "set", "--application", "my-agent", "--cap", "weekly=10"], capsys)
 
     assert code == 0
     (change,) = _body(fake.requests[-1])["changes"]
@@ -1491,7 +1487,7 @@ def test_remove_budget_keeps_the_other_budgets(cloud, capsys: pytest.CaptureFixt
 def _usage_page(items: list[dict[str, Any]], cursor: str | None) -> dict[str, Any]:
     return {
         "organization_id": "org_1",
-        "agent_id": "support-desk",
+        "agent_id": "my-agent",
         "items": items,
         "next_cursor": cursor,
         "complete": cursor is None,
@@ -1525,7 +1521,7 @@ def _usage(request_id: str, at: str) -> dict[str, Any]:
 def test_usage_agent_reads_every_page_and_totals_a_window(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    path = "/v1/gateway/agents/support-desk/usage"
+    path = "/v1/gateway/agents/my-agent/usage"
     cursor = "a" * 64
     fake = cloud(
         {
@@ -1539,9 +1535,7 @@ def test_usage_agent_reads_every_page_and_totals_a_window(
         }
     )
 
-    code, output = _run(
-        ["usage", "agent", "--application", "support-desk", "--all", "--json"], capsys
-    )
+    code, output = _run(["usage", "agent", "--application", "my-agent", "--all", "--json"], capsys)
     assert code == 0
     result = output["result"]
     assert [item["request_id"] for item in result["items"]] == ["r1", "r2"]
@@ -1556,7 +1550,7 @@ def test_usage_agent_reads_every_page_and_totals_a_window(
             "usage",
             "agent",
             "--application",
-            "support-desk",
+            "my-agent",
             "--since",
             "2026-11-10T00:00:00Z",
             "--json",
@@ -1579,7 +1573,7 @@ def test_usage_agent_reads_every_page_and_totals_a_window(
             "usage",
             "agent",
             "--application",
-            "support-desk",
+            "my-agent",
             "--until",
             "2026-11-10T00:00:00Z",
             "--json",
@@ -1594,13 +1588,13 @@ def test_usage_agent_prints_one_page_as_text(cloud, capsys: pytest.CaptureFixtur
     cloud(
         {
             ("GET", _APPS): httpx.Response(200, json=_AGENTS),
-            ("GET", "/v1/gateway/agents/support-desk/usage"): httpx.Response(
+            ("GET", "/v1/gateway/agents/my-agent/usage"): httpx.Response(
                 200, json=_usage_page([_usage("r1", "2026-11-01T00:00:00Z")], "b" * 64)
             ),
         }
     )
 
-    assert main(["cloud", "gateway", "usage", "agent", "--application", "support-desk"]) == 0
+    assert main(["cloud", "gateway", "usage", "agent", "--application", "my-agent"]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert lines[0].split() == ["REQUESTED", "REQUEST", "MODEL", "STATUS", "COST"]
     assert "Total so far: 1 settled requests, $0.000000003" in lines
@@ -1614,7 +1608,7 @@ def test_usage_request_and_model_status_read_their_routes(
         {
             ("GET", _APPS): httpx.Response(200, json=_AGENTS),
             ("GET", "/v1/gateway/requests/req_1/evidence"): httpx.Response(200, json={"a": 1}),
-            ("GET", "/v1/gateway/agents/support-desk/replicas?limit=5"): httpx.Response(
+            ("GET", "/v1/gateway/agents/my-agent/replicas?limit=5"): httpx.Response(
                 200, json={"items": []}
             ),
         }
@@ -1622,9 +1616,7 @@ def test_usage_request_and_model_status_read_their_routes(
 
     code, output = _run(["usage", "request", "req_1", "--evidence"], capsys)
     assert (code, output["result"]) == (0, {"a": 1})
-    code, output = _run(
-        ["models", "status", "--application", "support-desk", "--limit", "5"], capsys
-    )
+    code, output = _run(["models", "status", "--application", "my-agent", "--limit", "5"], capsys)
     assert (code, output["operation"]) == (0, "gateway.models.status")
     assert len(fake.requests) == 3
 
@@ -1711,7 +1703,7 @@ def test_usage_totals_say_they_are_partial_when_pages_remain(
     from cayu.cli import _cloud_gateway
 
     monkeypatch.setattr(_cloud_gateway, "MAX_USAGE_PAGES", 1)
-    path = "/v1/gateway/agents/support-desk/usage"
+    path = "/v1/gateway/agents/my-agent/usage"
     cloud(
         {
             ("GET", _APPS): httpx.Response(200, json=_AGENTS),
@@ -1720,7 +1712,7 @@ def test_usage_totals_say_they_are_partial_when_pages_remain(
         }
     )
 
-    arguments = ["cloud", "gateway", "usage", "agent", "--application", "support-desk"]
+    arguments = ["cloud", "gateway", "usage", "agent", "--application", "my-agent"]
     assert main([*arguments, "--since", "2026-11-01T00:00:00Z"]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert "Total so far: 0 settled requests, $0.00" in lines

@@ -15,13 +15,13 @@ from cayu.cli import _cloud_deployment_lifecycle, main
 cloud = _cloud
 
 _APPS = "/v1/applications?lifecycle=all"
-_AGENTS = {"items": [{"id": "support-desk", "name": "Support desk"}]}
-_RELEASE = "/v1/applications/support-desk/deployments/dep_1"
+_AGENTS = {"items": [{"id": "my-agent", "name": "My agent"}]}
+_RELEASE = "/v1/applications/my-agent/deployments/dep_1"
 
 
 def _workflow(**changes: object) -> dict[str, Any]:
     return {
-        "application_id": "support-desk",
+        "application_id": "my-agent",
         "deployment_id": "dep_1",
         "attempt_count": 1,
         "completed_phases": ["image_built"],
@@ -85,7 +85,7 @@ def test_each_action_posts_to_its_route_and_prints_the_workflow(
         }
     )
 
-    code, output = _run([action, "dep_1", "--application", "Support desk"], capsys)
+    code, output = _run([action, "dep_1", "--application", "My agent"], capsys)
 
     assert code == 0, output
     assert output["operation"] == f"deployment.{action}"
@@ -117,7 +117,7 @@ def test_cancel_waits_until_the_release_is_cancelled(
             "cancel",
             "dep_1",
             "--application",
-            "support-desk",
+            "my-agent",
             "--wait",
             "--poll-seconds",
             "1",
@@ -145,7 +145,7 @@ def test_cancel_wait_stops_when_the_release_ends_otherwise(
         }
     )
 
-    code, output = _run(["cancel", "dep_1", "--application", "support-desk", "--wait"], capsys)
+    code, output = _run(["cancel", "dep_1", "--application", "my-agent", "--wait"], capsys)
 
     assert code == 2
     assert output["error"]["category"] == "deployment_not_cancelled"
@@ -170,7 +170,7 @@ def test_destroy_wait_times_out_with_the_last_status(
             "destroy",
             "dep_1",
             "--application",
-            "support-desk",
+            "my-agent",
             "--wait",
             "--poll-seconds",
             "1",
@@ -202,7 +202,7 @@ def test_a_wait_as_long_as_one_poll_reads_again_at_its_deadline(
             "destroy",
             "dep_1",
             "--application",
-            "support-desk",
+            "my-agent",
             "--wait",
             "--poll-seconds",
             "5",
@@ -233,7 +233,7 @@ def test_cancel_wait_keeps_waiting_while_a_candidate_still_reads_smoke_tested(
         }
     )
 
-    code, output = _run(["cancel", "dep_1", "--application", "support-desk", "--wait"], capsys)
+    code, output = _run(["cancel", "dep_1", "--application", "my-agent", "--wait"], capsys)
 
     assert code == 0, output
     assert output["release"]["status"] == "cancelled"
@@ -254,7 +254,7 @@ def test_destroy_wait_rides_out_a_brief_outage(cloud, capsys: pytest.CaptureFixt
         }
     )
 
-    code, output = _run(["destroy", "dep_1", "--application", "support-desk", "--wait"], capsys)
+    code, output = _run(["destroy", "dep_1", "--application", "my-agent", "--wait"], capsys)
 
     assert code == 0, output
     assert output["release"]["status"] == "destroyed"
@@ -270,7 +270,7 @@ def test_an_invalid_wait_is_refused_before_anything_is_sent(
             "destroy",
             "dep_1",
             "--application",
-            "support-desk",
+            "my-agent",
             "--wait",
             "--poll-seconds",
             "10",
@@ -295,7 +295,7 @@ def test_clouds_refusal_carries_its_reason(cloud, capsys: pytest.CaptureFixture[
         }
     )
 
-    code, output = _run(["destroy", "dep_1", "--application", "support-desk"], capsys)
+    code, output = _run(["destroy", "dep_1", "--application", "my-agent"], capsys)
 
     assert code == 2
     assert output["error"]["category"] == "api_request_rejected"
@@ -306,11 +306,11 @@ def test_promote_sends_the_session_choice(cloud, capsys: pytest.CaptureFixture[s
     fake = cloud(
         {
             ("GET", _APPS): httpx.Response(200, json=_AGENTS),
-            ("GET", "/v1/applications/support-desk"): httpx.Response(
-                200, json={"id": "support-desk", "revision": 7}
+            ("GET", "/v1/applications/my-agent"): httpx.Response(
+                200, json={"id": "my-agent", "revision": 7}
             ),
             ("POST", f"{_RELEASE}/promote"): httpx.Response(
-                200, json={"id": "support-desk", "revision": 8}
+                200, json={"id": "my-agent", "revision": 8}
             ),
         }
     )
@@ -320,7 +320,7 @@ def test_promote_sends_the_session_choice(cloud, capsys: pytest.CaptureFixture[s
             "promote",
             "dep_1",
             "--application",
-            "support-desk",
+            "my-agent",
             "--acknowledge-session",
             "ses_1",
         ],
@@ -342,7 +342,7 @@ def test_promote_refuses_an_invalid_session_choice_before_signing_in(
     fake = cloud({})
 
     code, output = _run(
-        ["promote", "dep_1", "--application", "support-desk", "--session-policy", "proceed"],
+        ["promote", "dep_1", "--application", "my-agent", "--session-policy", "proceed"],
         capsys,
     )
 

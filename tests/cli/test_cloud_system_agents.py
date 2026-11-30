@@ -240,7 +240,7 @@ def test_the_restart_it_names_keeps_the_selected_cloud(monkeypatch, capsys, tmp_
 
 def test_the_warning_names_an_agent_no_longer_listed() -> None:
     warning = system_change_warning(
-        {"system": False, "recorded_system": True}, application="support-desk"
+        {"system": False, "recorded_system": True}, application="my-agent"
     )
 
     assert warning is not None

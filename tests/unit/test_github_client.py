@@ -885,7 +885,7 @@ def test_a_slot_failure_is_worded_by_what_happened_to_the_call() -> None:
 
 _APP_SLOT = {
     "slot": "github",
-    "connection": "triage-app",
+    "connection": "my-github-app",
     "connector": "github-app",
     "status": "ready",
     "scopes": ["issues:write", "metadata:read"],

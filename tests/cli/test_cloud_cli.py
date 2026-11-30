@@ -4422,9 +4422,9 @@ class _ArchiveClient:
     def request(self, method: str, path: str, **kwargs: object) -> dict[str, object]:
         self.requests.append((method, path, kwargs))
         if path == "/v1/applications":
-            return {"items": [{"id": "support-desk", "name": "Support desk"}]}
-        if path == "/v1/applications/support-desk":
-            return {"id": "support-desk", "lifecycle": "archiving", "revision": 4}
+            return {"items": [{"id": "my-agent", "name": "My agent"}]}
+        if path == "/v1/applications/my-agent":
+            return {"id": "my-agent", "lifecycle": "archiving", "revision": 4}
         if not path.endswith("/archive"):
             raise AssertionError(f"unexpected Cloud request: {method} {path}")
         if not self.archived:
@@ -4441,7 +4441,7 @@ class _ArchiveClient:
 
 def _archive_arguments(**overrides: object) -> SimpleNamespace:
     values: dict[str, object] = {
-        "application": "support-desk",
+        "application": "my-agent",
         "application_command": "archive",
         "expected_revision": 3,
         "idempotency_key": None,
@@ -4474,10 +4474,10 @@ def test_applications_archive_replays_one_decision_and_waits_for_retirement() ->
     }
     assert client.requests[0] == (
         "POST",
-        "/v1/applications/support-desk/archive",
+        "/v1/applications/my-agent/archive",
         {
             "payload": {"expected_application_revision": 3},
-            "idempotency_key": "archive:support-desk:3",
+            "idempotency_key": "archive:my-agent:3",
         },
     )
     assert [request[0] for request in client.requests[1:]] == ["GET", "GET"]
@@ -4497,10 +4497,10 @@ def test_applications_archive_timeout_reports_the_cloud_owned_operation(
 
     assert cloud_cli._cloud_failure(raised.value) == 2
     assert json.loads(capsys.readouterr().out)["error"] == {
-        "application": "support-desk",
+        "application": "my-agent",
         "blockers": [{"code": "services_stopping", "message": "Stopping."}],
         "category": "archive_still_running",
-        "commands": {"status": "cayu cloud applications archive-status support-desk"},
+        "commands": {"status": "cayu cloud applications archive-status my-agent"},
         "message": "Cayu Cloud is still archiving this Agent; it continues without the CLI.",
         "status": "in_progress",
     }
@@ -4508,14 +4508,14 @@ def test_applications_archive_timeout_reports_the_cloud_owned_operation(
 
 def test_applications_archive_status_reports_an_unarchived_agent() -> None:
     result = cloud_cli._applications(
-        SimpleNamespace(application="support-desk", application_command="archive-status"),
+        SimpleNamespace(application="my-agent", application_command="archive-status"),
         client=_ArchiveClient(archived=False),
     )
 
     assert result == {
         "operation": "applications.archive-status",
         "result": {
-            "application": {"id": "support-desk", "lifecycle": "archiving", "revision": 4},
+            "application": {"id": "my-agent", "lifecycle": "archiving", "revision": 4},
             "archive": None,
         },
     }
@@ -4530,9 +4530,9 @@ def test_application_lists_filter_lifecycle_and_resolution_includes_archived() -
     cloud_cli._applications(
         SimpleNamespace(application_command="list", lifecycle="active"), client=client
     )
-    resolved = cloud_cli._application_id(client, "support-desk")
+    resolved = cloud_cli._application_id(client, "my-agent")
 
-    assert resolved == "support-desk"
+    assert resolved == "my-agent"
     assert [request[2] for request in client.requests] == [
         {"query": {"lifecycle": "archived"}},
         {"query": None},
@@ -4544,9 +4544,9 @@ class _ActiveArchiveClient(_ArchiveClient):
     """An Agent that is still active at revision 7 when the CLI reads it."""
 
     def request(self, method: str, path: str, **kwargs: object) -> dict[str, object]:
-        if path == "/v1/applications/support-desk":
+        if path == "/v1/applications/my-agent":
             self.requests.append((method, path, kwargs))
-            return {"id": "support-desk", "lifecycle": "active", "revision": 7}
+            return {"id": "my-agent", "lifecycle": "active", "revision": 7}
         return super().request(method, path, **kwargs)
 
 
@@ -4573,23 +4573,23 @@ def _archive_asking(answer: str, *, tty: bool = True, monkeypatch: pytest.Monkey
 def test_applications_archive_asks_for_the_slug_and_archives_the_revision_it_showed(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    client, archive = _archive_asking("support-desk\n", monkeypatch=monkeypatch)
+    client, archive = _archive_asking("my-agent\n", monkeypatch=monkeypatch)
 
     result = archive()
 
     assert result["result"]["status"] == "completed"
     assert client.requests[1] == (
         "POST",
-        "/v1/applications/support-desk/archive",
+        "/v1/applications/my-agent/archive",
         {
             "payload": {"expected_application_revision": 7},
-            "idempotency_key": "archive:support-desk:7",
+            "idempotency_key": "archive:my-agent:7",
         },
     )
     shown = capsys.readouterr()
     assert shown.out == ""
-    assert "Archive Agent support-desk (revision 7)?" in shown.err
-    assert "cayu cloud applications export support-desk" in shown.err
+    assert "Archive Agent my-agent (revision 7)?" in shown.err
+    assert "cayu cloud applications export my-agent" in shown.err
 
 
 @pytest.mark.parametrize(
@@ -4597,7 +4597,7 @@ def test_applications_archive_asks_for_the_slug_and_archives_the_revision_it_sho
     [
         ("yes\n", True, "confirmation_refused"),
         ("", True, "confirmation_refused"),
-        ("support-desk\n", False, "confirmation_required"),
+        ("my-agent\n", False, "confirmation_required"),
     ],
 )
 def test_applications_archive_without_a_revision_archives_nothing_unconfirmed(
@@ -4619,16 +4619,16 @@ def test_applications_archive_without_a_revision_refuses_an_archiving_agent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = _ArchiveClient()
-    monkeypatch.setattr(sys, "stdin", _Terminal("support-desk\n"))
+    monkeypatch.setattr(sys, "stdin", _Terminal("my-agent\n"))
 
-    with pytest.raises(cloud_cli.CloudCommandError, match="archive-status support-desk"):
+    with pytest.raises(cloud_cli.CloudCommandError, match="archive-status my-agent"):
         cloud_cli._applications(_archive_arguments(expected_revision=None), client=client)
 
     assert [request[0] for request in client.requests] == ["GET"]
 
 
 def test_applications_archive_parses_without_a_revision() -> None:
-    parsed = cloud_cli._build_parser().parse_args(["applications", "archive", "support-desk"])
+    parsed = cloud_cli._build_parser().parse_args(["applications", "archive", "my-agent"])
 
     assert parsed.expected_revision is None
 
@@ -4637,7 +4637,7 @@ def test_applications_archive_requires_an_exact_slug() -> None:
     # A display name is not an Agent identity: archive never resolves one.
     with pytest.raises(cloud_cli.CloudCommandError):
         cloud_cli._build_parser().parse_args(
-            ["applications", "archive", "Support desk", "--expected-revision", "3"]
+            ["applications", "archive", "My agent", "--expected-revision", "3"]
         )
 
 
@@ -4683,7 +4683,7 @@ def test_archived_service_is_readable_and_never_waited_on() -> None:
     with pytest.raises(CloudApiError) as raised:
         cloud_cli._wait_for_service(
             _ArchiveClient(),
-            application_id="support-desk",
+            application_id="my-agent",
             initial=archived,
             poll_seconds=0.01,
             wait_seconds=600,
@@ -4793,16 +4793,16 @@ def test_an_exact_slug_resolves_its_agent_before_display_name_matches() -> None:
         def request(self, method: str, path: str, **kwargs: object) -> dict[str, object]:
             return {
                 "items": [
-                    {"id": "support-desk", "name": "Support Desk 2", "lifecycle": "active"},
+                    {"id": "my-agent", "name": "My Agent 2", "lifecycle": "active"},
                     # Archived Agents keep their names; this one slugifies to the new slug.
-                    {"id": "support-desk-v1", "name": "Support Desk", "lifecycle": "archived"},
+                    {"id": "my-agent-v1", "name": "My Agent", "lifecycle": "archived"},
                     {"id": "support-bot", "name": "Helper", "lifecycle": "active"},
                     {"id": "helper-two", "name": "Helper", "lifecycle": "archived"},
                 ]
             }
 
-    assert cloud_cli._application_id(Client(), "support-desk") == "support-desk"
-    assert cloud_cli._application_id(Client(), "support-desk-v1") == "support-desk-v1"
+    assert cloud_cli._application_id(Client(), "my-agent") == "my-agent"
+    assert cloud_cli._application_id(Client(), "my-agent-v1") == "my-agent-v1"
     with pytest.raises(CloudApiError) as ambiguous:
         cloud_cli._application_id(Client(), "Helper")
     assert ambiguous.value.category == "application_ambiguous"
@@ -4839,12 +4839,12 @@ def test_deploy_to_an_archived_slug_reports_the_archived_code() -> None:
 
     client = Client()
     with pytest.raises(CloudApiError) as raised:
-        cloud_cli._resolve_application(client, reference="support-desk", name="Support desk")
+        cloud_cli._resolve_application(client, reference="my-agent", name="My agent")
 
     assert raised.value.code == "application_archived"
     assert client.requests == [
         ("GET", "/v1/applications"),
-        ("PUT", "/v1/applications/support-desk"),
+        ("PUT", "/v1/applications/my-agent"),
     ]
 
 
@@ -4852,7 +4852,7 @@ def test_a_deploy_wait_ends_at_once_when_archive_retires_the_service() -> None:
     with pytest.raises(CloudApiError) as raised:
         cloud_cli._wait_for_service(
             _ArchiveClient(),
-            application_id="support-desk",
+            application_id="my-agent",
             initial={"deployment_id": "dep-old", "status": "archived", "issues": []},
             expected_deployment_id="dep-new",
             poll_seconds=0.01,

@@ -406,9 +406,9 @@ field and its private key from the `.pem` GitHub generated, and binds it to the 
 `github` slot with the scopes and repositories the slot may use:
 
 ```console
-cayu cloud connections add github-app --name triage-app \
+cayu cloud connections add github-app --name my-github-app \
   --credential app_id=123456 --credential private_key=@app.pem
-cayu cloud connections bind github triage-app --application support-desk \
+cayu cloud connections bind github my-github-app --application my-agent \
   --scope issues:write --scope pull_requests:write --scope contents:read \
   --repository acme/widgets --repository 'acme-labs/*'
 ```

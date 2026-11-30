@@ -69,7 +69,7 @@ def run(arguments, client: TransferClient, *, clock: list[float] | None = None) 
 def test_export_asks_cloud_and_waits_until_the_archive_is_stored() -> None:
     client = TransferClient(pending=2)
 
-    result = run(parse("export", "support-desk"), client)
+    result = run(parse("export", "my-agent"), client)
 
     assert result == {
         "operation": "applications.export",
@@ -77,11 +77,11 @@ def test_export_asks_cloud_and_waits_until_the_archive_is_stored() -> None:
     }
     assert client.requests[0] == (
         "POST",
-        "/v1/applications/support-desk/data-exports",
+        "/v1/applications/my-agent/data-exports",
         {"payload": None},
     )
     assert [request[:2] for request in client.requests[1:]] == [
-        ("GET", f"/v1/applications/support-desk/data-exports/{EXPORT_ID}")
+        ("GET", f"/v1/applications/my-agent/data-exports/{EXPORT_ID}")
     ] * 3
 
 
@@ -122,7 +122,7 @@ def test_a_platform_admin_names_the_organization_and_no_wait_returns_once_queued
 def test_listing_and_reading_one_transfer() -> None:
     client = TransferClient(pending=0)
 
-    listed = run(parse("exports", "support-desk"), client)
+    listed = run(parse("exports", "my-agent"), client)
     shown = run(
         parse("import-status", "support-copy", IMPORT_ID, "--organization", "org_a"), client
     )
@@ -135,7 +135,7 @@ def test_listing_and_reading_one_transfer() -> None:
     }
     assert shown["result"]["id"] == IMPORT_ID
     assert [request[:2] for request in client.requests] == [
-        ("GET", "/v1/applications/support-desk/data-exports"),
+        ("GET", "/v1/applications/my-agent/data-exports"),
         (
             "GET",
             f"/v1/admin/organizations/org_a/applications/support-copy/data-imports/{IMPORT_ID}",
@@ -166,7 +166,7 @@ def test_a_wait_that_runs_out_names_the_command_that_reads_it(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     client = TransferClient(pending=10)
-    arguments = parse("export", "support-desk", "--wait-seconds", "2", "--poll-seconds", "1")
+    arguments = parse("export", "my-agent", "--wait-seconds", "2", "--poll-seconds", "1")
 
     with pytest.raises(CloudApiError) as raised:
         run(arguments, client, clock=[0.0, 1.0, 3.0])
@@ -175,7 +175,7 @@ def test_a_wait_that_runs_out_names_the_command_that_reads_it(
     error = json.loads(capsys.readouterr().out)["error"]
     assert error == {
         "category": "agent_data_transfer_still_running",
-        "commands": {"status": f"cayu cloud applications export-status support-desk {EXPORT_ID}"},
+        "commands": {"status": f"cayu cloud applications export-status my-agent {EXPORT_ID}"},
         "id": EXPORT_ID,
         "message": "Cayu Cloud is still running this export; it continues without the CLI.",
         "status": "running",
@@ -189,7 +189,7 @@ def test_brief_outages_while_waiting_are_retried() -> None:
         CloudApiError("api_request_rejected", "HTTP 503.", status_code=503),
     ]
 
-    result = run(parse("export", "support-desk"), client)
+    result = run(parse("export", "my-agent"), client)
 
     assert result["result"]["status"] == "succeeded"
 
@@ -211,7 +211,7 @@ def test_an_empty_organization_is_refused_rather_than_meaning_the_selected_one()
 
 def test_an_export_needs_an_exact_slug_and_an_import_its_export() -> None:
     with pytest.raises(cloud_cli.CloudCommandError):
-        parse("export", "Support Desk")
+        parse("export", "My Agent")
     with pytest.raises(cloud_cli.CloudCommandError, match="--from"):
         parse("import", "support-copy")
 

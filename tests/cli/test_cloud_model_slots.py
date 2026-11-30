@@ -13,8 +13,8 @@ from cayu.cli import main
 cloud = _cloud
 
 _APPS = "/v1/applications"
-_AGENTS = {"items": [{"id": "support-desk", "name": "Support desk"}]}
-_MODELS = f"{_APPS}/support-desk/models"
+_AGENTS = {"items": [{"id": "my-agent", "name": "My agent"}]}
+_MODELS = f"{_APPS}/my-agent/models"
 _LISTING = {
     "release_id": "rel_1",
     "approved_models": ["bedrock/claude-opus-4-1", "bedrock/claude-sonnet-4-5"],
@@ -53,7 +53,7 @@ def test_models_list_prints_a_table_or_the_json_envelope(
         }
     )
 
-    assert main(["cloud", "models", "list", "--application", "Support desk"]) == 0
+    assert main(["cloud", "models", "list", "--application", "My agent"]) == 0
     table = capsys.readouterr().out.splitlines()
     assert table[0].split() == ["SLOT", "MODEL", "SOURCE", "APPROVED", "DECLARED"]
     assert table[1].split() == ["primary", "bedrock/claude-opus-4-1", "bound", "yes", "yes"]
@@ -62,7 +62,7 @@ def test_models_list_prints_a_table_or_the_json_envelope(
     # A Cayu Cloud from before model bounds answers no `models`.
     assert table[-1] == "Model bounds: not shown (needs a Cayu Cloud that serves model bounds)"
 
-    assert main(["cloud", "models", "list", "--application", "support-desk", "--json"]) == 0
+    assert main(["cloud", "models", "list", "--application", "my-agent", "--json"]) == 0
     output = json.loads(capsys.readouterr().out)
     assert output["operation"] == "models.list"
     assert output["result"] == _LISTING
@@ -76,7 +76,7 @@ def _listed_table(cloud, capsys: pytest.CaptureFixture[str], listing: dict) -> l
             ("GET", _MODELS): httpx.Response(200, json=listing),
         }
     )
-    assert main(["cloud", "models", "list", "--application", "support-desk"]) == 0
+    assert main(["cloud", "models", "list", "--application", "my-agent"]) == 0
     return capsys.readouterr().out.splitlines()
 
 
@@ -104,7 +104,7 @@ def test_models_list_says_an_own_provider_agent_is_not_gated(
         "Approved models: not checked (the Agent calls its own model provider, not the Gateway)"
     )
 
-    assert main(["cloud", "models", "list", "--application", "support-desk", "--json"]) == 0
+    assert main(["cloud", "models", "list", "--application", "my-agent", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["result"] == listing
 
 
@@ -172,7 +172,7 @@ def test_models_list_shows_what_the_gateway_serves_each_model_with(
     ]
     assert len(table) == start + 5
 
-    assert main(["cloud", "models", "list", "--application", "support-desk", "--json"]) == 0
+    assert main(["cloud", "models", "list", "--application", "my-agent", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["result"]["models"] == _LIMITS
 
 
@@ -209,7 +209,7 @@ def test_bind_and_unbind_a_model_slot(cloud, capsys: pytest.CaptureFixture[str])
         }
     )
 
-    arguments = ["connections", "bind", "--application", "support-desk", "primary"]
+    arguments = ["connections", "bind", "--application", "my-agent", "primary"]
     assert main(["cloud", *arguments, "--model", "bedrock/claude-opus-4-1"]) == 0
     output = json.loads(capsys.readouterr().out)
     assert output["operation"] == "models.bind"
@@ -225,7 +225,7 @@ def test_bind_and_unbind_a_model_slot(cloud, capsys: pytest.CaptureFixture[str])
                 "unbind",
                 "primary",
                 "--application",
-                "support-desk",
+                "my-agent",
                 "--model",
             ]
         )
@@ -234,7 +234,7 @@ def test_bind_and_unbind_a_model_slot(cloud, capsys: pytest.CaptureFixture[str])
     output = json.loads(capsys.readouterr().out)
     assert output["operation"] == "models.unbind"
     assert output["result"] == {
-        "application_id": "support-desk",
+        "application_id": "my-agent",
         "slot": "primary",
         "unbound": True,
     }
@@ -257,7 +257,7 @@ def test_a_refused_binding_reports_clouds_reason(cloud, capsys: pytest.CaptureFi
     )
 
     code = main(
-        ["cloud", "connections", "bind", "primary", "--application", "support-desk", "--model", "x"]
+        ["cloud", "connections", "bind", "primary", "--application", "my-agent", "--model", "x"]
     )
     output = json.loads(capsys.readouterr().out)
     assert code != 0
@@ -286,7 +286,7 @@ def test_model_route_refusals_surface_their_code(
             ),
         }
     )
-    assert main(["cloud", "models", "list", "--application", "support-desk", "--json"]) != 0
+    assert main(["cloud", "models", "list", "--application", "my-agent", "--json"]) != 0
     assert json.loads(capsys.readouterr().out)["error"]["code"] == code
 
 
@@ -299,7 +299,7 @@ def test_a_model_binding_takes_no_connection_and_a_connection_binding_needs_one(
         ["primary", "--scope", "read", "--model", "m"],
         ["primary"],
     ):
-        code = main(["cloud", "connections", "bind", *arguments, "--application", "support-desk"])
+        code = main(["cloud", "connections", "bind", *arguments, "--application", "my-agent"])
         assert code == 2
         assert json.loads(capsys.readouterr().out)["error"]["category"] == "invalid_input"
     assert all(request.method == "GET" for request in fake.requests)

@@ -28,7 +28,7 @@ cloud = _cloud
 
 _APPS = "/v1/applications"
 _CONNECTION = {"name": "team-anthropic", "connector": "anthropic", "status": "ready"}
-_AGENTS = {"items": [{"id": "support-desk", "name": "Support desk"}]}
+_AGENTS = {"items": [{"id": "my-agent", "name": "My agent"}]}
 
 
 def _field(
@@ -120,7 +120,7 @@ def test_add_reads_the_key_from_a_file_and_never_prints_it(
             "--key-file",
             str(key_file),
             "--agent",
-            "Support desk",
+            "My agent",
         ],
         capsys,
     )
@@ -131,7 +131,7 @@ def test_add_reads_the_key_from_a_file_and_never_prints_it(
         "connector": "anthropic",
         "name": "team-anthropic",
         "credential": {"api_key": "sk-ant-secret"},
-        "agents": ["support-desk"],
+        "agents": ["my-agent"],
     }
     assert output["operation"] == "connections.add"
     assert "sk-ant-secret" not in json.dumps(output)
@@ -349,7 +349,7 @@ def test_many_agents_are_resolved_from_one_list(
     key_file.write_text("sk-ant-secret\n")
     agents = {
         "items": [
-            {"id": "support-desk", "name": "Support desk"},
+            {"id": "my-agent", "name": "My agent"},
             {"id": "triage", "name": "Triage"},
         ]
     }
@@ -370,7 +370,7 @@ def test_many_agents_are_resolved_from_one_list(
             "--key-file",
             str(key_file),
             "--agent",
-            "Support desk",
+            "My agent",
             "--agent",
             "Triage",
         ],
@@ -381,7 +381,7 @@ def test_many_agents_are_resolved_from_one_list(
     lists = [request for request in fake.requests if request.url.path == _APPS]
     assert len(lists) == 1
     (post,) = (request for request in fake.requests if request.method == "POST")
-    assert json.loads(post.content)["agents"] == ["support-desk", "triage"]
+    assert json.loads(post.content)["agents"] == ["my-agent", "triage"]
 
 
 def test_agents_all_makes_it_available_to_every_agent(
@@ -398,7 +398,7 @@ def test_agents_all_makes_it_available_to_every_agent(
 
 
 def test_bind_and_unbind_an_agents_slot(cloud, capsys: pytest.CaptureFixture[str]) -> None:
-    slot = f"{_APPS}/support-desk/connections/primary"
+    slot = f"{_APPS}/my-agent/connections/primary"
     fake = cloud(
         {
             ("GET", f"{_APPS}?lifecycle=all"): httpx.Response(200, json=_AGENTS),
@@ -414,7 +414,7 @@ def test_bind_and_unbind_an_agents_slot(cloud, capsys: pytest.CaptureFixture[str
             "primary",
             "team-anthropic",
             "--application",
-            "Support desk",
+            "My agent",
             "--scope",
             "read",
         ],
@@ -427,12 +427,10 @@ def test_bind_and_unbind_an_agents_slot(cloud, capsys: pytest.CaptureFixture[str
         "scopes": ["read"],
     }
 
-    code, output = _run(
-        ["connections", "unbind", "primary", "--application", "support-desk"], capsys
-    )
+    code, output = _run(["connections", "unbind", "primary", "--application", "my-agent"], capsys)
     assert code == 0
     assert output["result"] == {
-        "application_id": "support-desk",
+        "application_id": "my-agent",
         "slot": "primary",
         "unbound": True,
     }
@@ -441,7 +439,7 @@ def test_bind_and_unbind_an_agents_slot(cloud, capsys: pytest.CaptureFixture[str
 def test_a_github_app_binding_names_its_repositories(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    slot = f"{_APPS}/support-desk/connections/github"
+    slot = f"{_APPS}/my-agent/connections/github"
     fake = cloud(
         {
             ("GET", f"{_APPS}?lifecycle=all"): httpx.Response(200, json=_AGENTS),
@@ -454,9 +452,9 @@ def test_a_github_app_binding_names_its_repositories(
             "connections",
             "bind",
             "github",
-            "triage-app",
+            "my-github-app",
             "--application",
-            "support-desk",
+            "my-agent",
             "--scope",
             "issues:write",
             "--repository",
@@ -470,7 +468,7 @@ def test_a_github_app_binding_names_its_repositories(
     assert code == 0
     (put,) = (request for request in fake.requests if request.method == "PUT")
     assert json.loads(put.content) == {
-        "connection": "triage-app",
+        "connection": "my-github-app",
         "scopes": ["issues:write"],
         "repositories": ["acme/widgets", "acme-labs/*"],
     }
@@ -489,7 +487,7 @@ def test_a_model_slot_takes_no_repositories(cloud, capsys: pytest.CaptureFixture
             "--repository",
             "acme/widgets",
             "--application",
-            "support-desk",
+            "my-agent",
         ],
         capsys,
     )
@@ -517,7 +515,7 @@ def test_a_github_app_takes_its_id_plain_and_its_key_from_a_file(
             "add",
             "github-app",
             "--name",
-            "triage-app",
+            "my-github-app",
             "--credential",
             "app_id=123456",
             "--credential",
@@ -542,7 +540,7 @@ def test_a_refused_removal_reports_clouds_reason(cloud, capsys: pytest.CaptureFi
                 json={
                     "detail": {
                         "code": "connection_bound",
-                        "message": "Agents support-desk are bound to this connection.",
+                        "message": "Agents my-agent are bound to this connection.",
                     }
                 },
             )
@@ -553,7 +551,7 @@ def test_a_refused_removal_reports_clouds_reason(cloud, capsys: pytest.CaptureFi
 
     assert code != 0
     assert output["error"]["code"] == "connection_bound"
-    assert "support-desk" in output["error"]["message"]
+    assert "my-agent" in output["error"]["message"]
 
 
 _SIGN_IN = {
@@ -2435,7 +2433,7 @@ def test_a_check_that_couldnt_finish_succeeds_with_a_warning(
 
 
 _ROLE = {
-    "name": "team-bedrock",
+    "name": "my-bedrock",
     "connector": "bedrock-role",
     "status": "error",
     "error": "not_checked",
@@ -2450,12 +2448,12 @@ _ROLE_NOTE = (
     ("command", "route"),
     [
         (
-            ["add", "bedrock-role", "--name", "team-bedrock", "--credential", "role_arn=ROLE"],
+            ["add", "bedrock-role", "--name", "my-bedrock", "--credential", "role_arn=ROLE"],
             ("POST", "/v1/connections"),
         ),
         (
-            ["rotate", "team-bedrock", "--credential", "role_arn=ROLE"],
-            ("PUT", "/v1/connections/team-bedrock/credential"),
+            ["rotate", "my-bedrock", "--credential", "role_arn=ROLE"],
+            ("PUT", "/v1/connections/my-bedrock/credential"),
         ),
     ],
 )
@@ -2466,7 +2464,7 @@ def test_a_role_the_gateway_hasnt_checked_yet_succeeds_with_a_note(
     cloud(
         {
             _LIST_CONNECTORS: httpx.Response(200, json={"items": [role_connector]}),
-            ("GET", "/v1/connections/team-bedrock"): httpx.Response(200, json=_ROLE),
+            ("GET", "/v1/connections/my-bedrock"): httpx.Response(200, json=_ROLE),
             route: httpx.Response(201 if route[0] == "POST" else 200, json=_ROLE),
         }
     )
@@ -2484,9 +2482,9 @@ def test_a_role_check_cloud_leaves_to_the_gateway_is_clouds_refusal(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
     refusal = {"detail": {"code": "checked_by_gateway", "message": "The Gateway checks it."}}
-    cloud({("POST", "/v1/connections/team-bedrock/check"): httpx.Response(409, json=refusal)})
+    cloud({("POST", "/v1/connections/my-bedrock/check"): httpx.Response(409, json=refusal)})
 
-    code, output = _run(["connections", "check", "team-bedrock", "--json"], capsys)
+    code, output = _run(["connections", "check", "my-bedrock", "--json"], capsys)
 
     assert code == 2
     assert output["error"]["code"] == "checked_by_gateway"
@@ -2512,7 +2510,7 @@ def test_an_error_that_isnt_waiting_for_a_check_still_fails(
             "add",
             "bedrock-role",
             "--name",
-            "team-bedrock",
+            "my-bedrock",
             "--credential",
             "role_arn=ROLE",
         ],
@@ -2566,20 +2564,20 @@ def test_a_check_that_couldnt_finish_on_a_connection_in_error_names_both_reasons
         (
             "role_not_assumable: AWS refused to assume the role.",
             "role_not_assumable",
-            "team-bedrock is in error (role_not_assumable): AWS refused to assume the role. "
-            "See it with `cayu cloud connections show team-bedrock`.",
+            "my-bedrock is in error (role_not_assumable): AWS refused to assume the role. "
+            "See it with `cayu cloud connections show my-bedrock`.",
         ),
         (
             "role_not_assumable",
             "role_not_assumable",
-            "team-bedrock is in error (role_not_assumable). "
-            "See it with `cayu cloud connections show team-bedrock`.",
+            "my-bedrock is in error (role_not_assumable). "
+            "See it with `cayu cloud connections show my-bedrock`.",
         ),
         (
             "AWS refused: no such role",
             None,
-            "team-bedrock is in error: AWS refused: no such role. "
-            "See it with `cayu cloud connections show team-bedrock`.",
+            "my-bedrock is in error: AWS refused: no such role. "
+            "See it with `cayu cloud connections show my-bedrock`.",
         ),
     ],
 )
@@ -2600,7 +2598,7 @@ def test_a_stored_error_gives_its_code_and_its_words_apart(
             "add",
             "bedrock-role",
             "--name",
-            "team-bedrock",
+            "my-bedrock",
             "--credential",
             "role_arn=ROLE",
         ],
@@ -2707,12 +2705,12 @@ def test_connections_turned_off_are_named_in_words(
     ("arguments", "route"),
     [
         (
-            ["connections", "bound", "--application", "support-desk"],
-            ("GET", f"{_APPS}/support-desk/connections"),
+            ["connections", "bound", "--application", "my-agent"],
+            ("GET", f"{_APPS}/my-agent/connections"),
         ),
         (
-            ["models", "list", "--application", "support-desk"],
-            ("GET", f"{_APPS}/support-desk/models"),
+            ["models", "list", "--application", "my-agent"],
+            ("GET", f"{_APPS}/my-agent/models"),
         ),
     ],
 )
@@ -2981,7 +2979,7 @@ def test_activity_refuses_a_malformed_since_or_limit_before_asking_cloud(
     assert fake.requests == []
 
 
-_REPOSITORIES = ("GET", "/v1/connections/triage-app/repositories")
+_REPOSITORIES = ("GET", "/v1/connections/my-github-app/repositories")
 _LISTED = {
     "items": [
         {"name": "acme/widgets", "private": False},
@@ -3002,7 +3000,7 @@ def test_repositories_prints_what_the_app_reaches(
 ) -> None:
     cloud({_REPOSITORIES: httpx.Response(200, json=_LISTED)})
 
-    assert main(["cloud", "connections", "repositories", "triage-app"]) == 0
+    assert main(["cloud", "connections", "repositories", "my-github-app"]) == 0
 
     assert capsys.readouterr().out.splitlines() == [
         "NAME              PRIVATE",
@@ -3016,7 +3014,7 @@ def test_repositories_says_when_the_app_reaches_more(
 ) -> None:
     cloud({_REPOSITORIES: httpx.Response(200, json={**_LISTED, "complete": False})})
 
-    assert main(["cloud", "connections", "repositories", "triage-app"]) == 0
+    assert main(["cloud", "connections", "repositories", "my-github-app"]) == 0
 
     assert capsys.readouterr().out.splitlines()[-1] == ("Lists the first 2; the App reaches more.")
 
@@ -3026,12 +3024,12 @@ def test_repositories_with_json_prints_the_envelope(
 ) -> None:
     cloud({_REPOSITORIES: httpx.Response(200, json={"items": [], "complete": True})})
 
-    code, output = _run(["connections", "repositories", "triage-app", "--json"], capsys)
+    code, output = _run(["connections", "repositories", "my-github-app", "--json"], capsys)
     assert code == 0
     assert output["operation"] == "connections.repositories"
     assert output["result"] == {"items": [], "complete": True}
 
-    assert main(["cloud", "connections", "repositories", "triage-app"]) == 0
+    assert main(["cloud", "connections", "repositories", "my-github-app"]) == 0
     assert capsys.readouterr().out.strip() == (
         "The App reaches no repositories: install it on some in GitHub."
     )
@@ -3065,9 +3063,9 @@ def test_repositories_with_json_prints_the_envelope(
             "can't list the repositories warehouse reaches.",
         ),
         (
-            _refusal(409, "connection_not_ready", "triage-app is pending, not ready."),
+            _refusal(409, "connection_not_ready", "my-github-app is pending, not ready."),
             "connection_not_ready",
-            "triage-app is pending, not ready.",
+            "my-github-app is pending, not ready.",
         ),
         (
             _refusal(
@@ -3078,7 +3076,7 @@ def test_repositories_with_json_prints_the_envelope(
             ),
             "credential_invalid",
             "the App deleted. An admin replaces its key with `cayu cloud connections rotate "
-            "triage-app --credential app_id=APP_ID --credential private_key=@PATH`.",
+            "my-github-app --credential app_id=APP_ID --credential private_key=@PATH`.",
         ),
     ],
 )
@@ -3087,7 +3085,7 @@ def test_repositories_reports_why_cloud_couldnt_list_them(
 ) -> None:
     fake = cloud({_REPOSITORIES: answer})
 
-    exit_code, output = _run(["connections", "repositories", "triage-app"], capsys)
+    exit_code, output = _run(["connections", "repositories", "my-github-app"], capsys)
 
     assert exit_code != 0
     assert output["error"]["code"] == code
@@ -3105,7 +3103,7 @@ def test_repositories_on_a_cloud_that_predates_them_says_so(
         }
     )
 
-    code, output = _run(["connections", "repositories", "triage-app"], capsys)
+    code, output = _run(["connections", "repositories", "my-github-app"], capsys)
 
     assert code != 0
     assert output["error"]["category"] == "repository_listing_unavailable"
@@ -3119,20 +3117,20 @@ def test_repositories_with_connections_off_says_they_are_off(
 ) -> None:
     cloud({_REPOSITORIES: _MISSING, _STATUS: _OFF})
 
-    code, output = _run(["connections", "repositories", "triage-app"], capsys)
+    code, output = _run(["connections", "repositories", "my-github-app"], capsys)
 
     assert code != 0
     assert output["error"]["category"] == "connections_disabled"
 
 
-_GITHUB_SLOT = ("PUT", f"{_APPS}/support-desk/connections/github")
+_GITHUB_SLOT = ("PUT", f"{_APPS}/my-agent/connections/github")
 _BIND_GITHUB = [
     "connections",
     "bind",
     "github",
-    "triage-app",
+    "my-github-app",
     "--application",
-    "support-desk",
+    "my-agent",
     "--repository",
     "acme/widgets",
     "--repository",
@@ -3144,7 +3142,7 @@ def test_a_binding_github_couldnt_check_prints_the_warning_beside_its_json(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
     warning = "Bound, but the repositories weren't checked: GitHub couldn't be reached."
-    bound = {"slot": "github", "connection": "triage-app", "repositories_warning": warning}
+    bound = {"slot": "github", "connection": "my-github-app", "repositories_warning": warning}
     cloud(
         {
             ("GET", f"{_APPS}?lifecycle=all"): httpx.Response(200, json=_AGENTS),
@@ -3183,7 +3181,7 @@ def test_a_binding_to_repositories_the_app_isnt_on_says_how_to_see_those_it_is(
             _GITHUB_SLOT: _refusal(
                 422,
                 "repositories_not_installed",
-                "triage-app can't reach acme/widgets: it isn't installed on it. Install it "
+                "my-github-app can't reach acme/widgets: it isn't installed on it. Install it "
                 "there, or leave it out.",
             ),
         }
@@ -3194,9 +3192,9 @@ def test_a_binding_to_repositories_the_app_isnt_on_says_how_to_see_those_it_is(
     assert code != 0
     assert output["error"]["code"] == "repositories_not_installed"
     assert output["error"]["message"] == (
-        "Cayu Cloud API returned HTTP 422: triage-app can't reach acme/widgets: it isn't "
+        "Cayu Cloud API returned HTTP 422: my-github-app can't reach acme/widgets: it isn't "
         "installed on it. Install it there, or leave it out. See the repositories it reaches "
-        "with `cayu cloud connections repositories triage-app`."
+        "with `cayu cloud connections repositories my-github-app`."
     )
 
 
@@ -3220,18 +3218,18 @@ def test_a_refused_bindings_repositories_report_clouds_reason(
     assert output["error"]["message"].endswith("Name each repository as owner/name.")
 
 
-_BOUND_ROUTE = ("GET", f"{_APPS}/support-desk/connections")
+_BOUND_ROUTE = ("GET", f"{_APPS}/my-agent/connections")
 _BOUND = {
     "items": [
         {
-            "application_id": "support-desk",
+            "application_id": "my-agent",
             "slot": "github",
-            "connection": "triage-app",
+            "connection": "my-github-app",
             "scopes": ["issues:write", "contents:read"],
             "repositories": ["acme/widgets", "acme-labs/*"],
         },
         {
-            "application_id": "support-desk",
+            "application_id": "my-agent",
             "slot": "primary",
             "connection": "team-anthropic",
             "scopes": [],
@@ -3272,11 +3270,11 @@ def test_bound_prints_the_bound_slots_then_the_declared_ones_nobody_bound(
 ) -> None:
     _bound(cloud, _BOUND)
 
-    assert main(["cloud", "connections", "bound", "--application", "support-desk"]) == 0
+    assert main(["cloud", "connections", "bound", "--application", "my-agent"]) == 0
 
     assert capsys.readouterr().out.splitlines() == [
         "SLOT     CONNECTION      SCOPES                       REPOSITORIES",
-        "github   triage-app      issues:write, contents:read  acme/widgets, acme-labs/*",
+        "github   my-github-app   issues:write, contents:read  acme/widgets, acme-labs/*",
         "primary  team-anthropic  -                            -",
         "",
         "Declared by release dep_8k2m but not bound:",
@@ -3291,7 +3289,7 @@ def test_bound_on_a_cloud_without_declared_slots_prints_the_bound_ones(
 ) -> None:
     _bound(cloud, {"items": _BOUND["items"][1:]})
 
-    assert main(["cloud", "connections", "bound", "--application", "support-desk"]) == 0
+    assert main(["cloud", "connections", "bound", "--application", "my-agent"]) == 0
 
     assert capsys.readouterr().out.splitlines() == [
         "SLOT     CONNECTION      SCOPES  REPOSITORIES",
@@ -3304,7 +3302,7 @@ def test_bound_without_a_known_release_says_its_slots_arent_shown(
 ) -> None:
     _bound(cloud, {"items": [], "declared": [], "release_id": None})
 
-    assert main(["cloud", "connections", "bound", "--application", "support-desk"]) == 0
+    assert main(["cloud", "connections", "bound", "--application", "my-agent"]) == 0
 
     assert capsys.readouterr().out.splitlines() == [
         "No slots bound.",
@@ -3317,7 +3315,7 @@ def test_bound_without_a_known_release_says_its_slots_arent_shown(
 def test_bound_with_json_prints_clouds_answer(cloud, capsys: pytest.CaptureFixture[str]) -> None:
     _bound(cloud, _BOUND)
 
-    code, output = _run(["connections", "bound", "--application", "support-desk", "--json"], capsys)
+    code, output = _run(["connections", "bound", "--application", "my-agent", "--json"], capsys)
 
     assert code == 0
     assert output["operation"] == "connections.bound"
@@ -3343,7 +3341,7 @@ def test_bound_shortens_long_lists_and_descriptions_and_json_keeps_them(
         "items": [
             {
                 "slot": "github",
-                "connection": "triage-app",
+                "connection": "my-github-app",
                 "scopes": scopes,
                 "repositories": repositories,
             }
@@ -3361,12 +3359,12 @@ def test_bound_shortens_long_lists_and_descriptions_and_json_keeps_them(
     }
     _bound(cloud, answer)
 
-    assert main(["cloud", "connections", "bound", "--application", "support-desk"]) == 0
+    assert main(["cloud", "connections", "bound", "--application", "my-agent"]) == 0
 
     lines = capsys.readouterr().out.splitlines()
     assert all(len(line) <= 200 for line in lines)
     assert lines[1] == (
-        "github  triage-app  issues:write, pull_requests:write, ... (+7 more)  "
+        "github  my-github-app  issues:write, pull_requests:write, ... (+7 more)  "
         "acme/widgets-0, acme/widgets-1, ... (+38 more)"
     )
     assert lines[5] == (
@@ -3375,7 +3373,7 @@ def test_bound_shortens_long_lists_and_descriptions_and_json_keeps_them(
         + "..."
     )
 
-    code, output = _run(["connections", "bound", "--application", "support-desk", "--json"], capsys)
+    code, output = _run(["connections", "bound", "--application", "my-agent", "--json"], capsys)
     assert code == 0
     assert output["result"] == answer
 
@@ -3409,7 +3407,7 @@ def test_a_refusal_naming_many_repositories_names_the_first_and_counts_the_rest(
             _GITHUB_SLOT: _refusal(
                 422,
                 "repositories_not_installed",
-                f"triage-app can't reach {missing}: it isn't installed on them. Install it "
+                f"my-github-app can't reach {missing}: it isn't installed on them. Install it "
                 "there, or leave them out.",
             ),
         }
@@ -3420,8 +3418,8 @@ def test_a_refusal_naming_many_repositories_names_the_first_and_counts_the_rest(
     assert code != 0
     assert output["error"]["code"] == "repositories_not_installed"
     assert output["error"]["message"] == (
-        "Cayu Cloud API returned HTTP 422: triage-app can't reach acme/widgets-0, "
+        "Cayu Cloud API returned HTTP 422: my-github-app can't reach acme/widgets-0, "
         "acme/widgets-1, acme/widgets-2, acme/widgets-3, acme/widgets-4, ... (+45 more): it "
         "isn't installed on them. Install it there, or leave them out. See the repositories it "
-        "reaches with `cayu cloud connections repositories triage-app`."
+        "reaches with `cayu cloud connections repositories my-github-app`."
     )

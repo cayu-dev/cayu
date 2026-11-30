@@ -752,9 +752,9 @@ of the Organization's GitHub App connections (see [Connections](#connections)), 
 of it is read on this machine and a private repository needs no local GitHub login:
 
 ```console
-cayu cloud deploy acme/support-desk
-cayu cloud deploy acme/support-desk --ref release-2026-11
-cayu cloud deploy acme/support-desk --revision 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
+cayu cloud deploy acme/my-agent
+cayu cloud deploy acme/my-agent --ref release-2026-11
+cayu cloud deploy acme/my-agent --revision 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
 cayu cloud deploy acme/agents --manifest-path desk/cayu-cloud.toml --connection acme-builds
 ```
 
@@ -3091,12 +3091,12 @@ install can connect to.
 
 ```console
 cayu cloud connections add anthropic --name team-anthropic --key-file ~/.config/cayu/anthropic-key
-cayu cloud connections add snowflake --name warehouse --agent support-desk \
+cayu cloud connections add snowflake --name warehouse --agent my-agent \
   --credential account=acme --credential user=cayu --credential private_key=@~/.keys/sf.p8
 cayu cloud connections list
-cayu cloud connections bind primary team-anthropic --application support-desk
-cayu cloud connections bound --application support-desk
-cayu cloud connections unbind primary --application support-desk
+cayu cloud connections bind primary team-anthropic --application my-agent
+cayu cloud connections bound --application my-agent
+cayu cloud connections unbind primary --application my-agent
 cayu cloud connections agents warehouse --all
 cayu cloud connections rotate team-anthropic --key-file ~/.config/cayu/anthropic-key-2
 cayu cloud connections remove warehouse
@@ -3165,13 +3165,13 @@ on; it needs at least one, and no other connector takes them. `check` reads the 
 kept key again.
 
 ```console
-cayu cloud connections add github-app --name triage-app \
-  --credential app_id=123456 --credential private_key=@~/.keys/triage-app.pem
+cayu cloud connections add github-app --name my-github-app \
+  --credential app_id=123456 --credential private_key=@~/.keys/my-github-app.pem
 cayu cloud connections repositories example-app
-cayu cloud connections bind github triage-app --application support-desk \
+cayu cloud connections bind github my-github-app --application my-agent \
   --scope issues:write --scope pull_requests:write --scope contents:read \
   --repository acme/widgets --repository 'acme-labs/*'
-cayu cloud connections check triage-app
+cayu cloud connections check my-github-app
 ```
 
 `connections repositories NAME` (developers and admins) lists the repositories the App is
@@ -3417,9 +3417,9 @@ app.register_agent(support_spec, model_slot="primary")
 ```
 
 ```console
-cayu cloud models list --application support-desk
-cayu cloud connections bind primary --model bedrock/claude-opus-4-1 --application support-desk
-cayu cloud connections unbind primary --model --application support-desk
+cayu cloud models list --application my-agent
+cayu cloud connections bind primary --model bedrock/claude-opus-4-1 --application my-agent
+cayu cloud connections unbind primary --model --application my-agent
 ```
 
 `models list` prints each slot's model, whether it is `bound`, uses its `default` or is
