@@ -218,7 +218,9 @@ from cayu.runtime._manual_recovery_publication import (
 )
 from cayu.runtime._paused_tool_round import ApprovalRoundPause, PausedToolRound, UserInputRoundPause
 from cayu.runtime._pending_profile_adoption import (
+    CLOSED_APPROVAL_REPLAY_DEFERRED_CLASSES,
     PendingProfileAdoption,
+    approval_deferred_component_classes,
     decide_pending_profile_adoption,
     require_paused_round_exposure,
     revalidate_paused_tool_calls,
@@ -1214,13 +1216,23 @@ class RecoveryCoordinator:
         secret_resolution_scope: invocation_secrets.SecretResolutionScope,
         approval: ToolApprovalRequest | None = None,
         paused_tool_exposure: ResolvedToolExposureAuthority | None = None,
-    ) -> tuple[ActiveInvocationExecutionProfile, InvocationContext, PendingProfileAdoption | None]:
+        approved_round: PendingToolApproval | None = None,
+    ) -> tuple[
+        ActiveInvocationExecutionProfile,
+        InvocationContext,
+        PendingProfileAdoption | None,
+        Callable[[str], Awaitable[None]] | None,
+    ]:
         """Authenticate frozen runtime collaborators before a typed gate claim.
 
         Keep the validated checkpoint profile separate from the context's rebound
         profile. Callers retain their exact claim, receipt and resolution checks.
         For an ``approval``, a changed profile that the execution-profile policy
         adopts replaces the checkpoint profile; the claim then commits the adoption.
+
+        Otherwise an ``approved_round`` runs its recorded calls under the checkpoint
+        profile when only classes those calls never read changed, and the returned
+        check compares the whole profile again before the model continues.
         """
         await self._ensure_session_environment(session)
         registered_agent = self._resolve_registered_agent(session.agent_name)
@@ -1242,36 +1254,57 @@ class RecoveryCoordinator:
             "invocation_semantics_available": True,
         }
         adoptable = approval is not None and self._profile_classifier is not None
+        deferred_classes = (
+            frozenset()
+            if approved_round is None
+            else approval_deferred_component_classes(approved_round, registered_agent)
+        )
         adoption = None
+        model_continuation_check: Callable[[str], Awaitable[None]] | None = None
         try:
             execution_profile_snapshot = await self._execution_profile_continuation.validate(
-                **continuation_arguments, record_rejection=not adoptable
+                **continuation_arguments, record_rejection=not (adoptable or deferred_classes)
             )
         except ExecutionProfileMismatchError:
-            if approval is None or self._profile_classifier is None:
+            if not (adoptable or deferred_classes):
                 raise
-            if approval.profile_adoption is not None:
-                require_paused_round_exposure(paused_tool_exposure, registered_agent)
-            adoption = await decide_pending_profile_adoption(
-                session=session,
-                plan=await self._execution_profile_continuation.inspect_plan(
-                    **continuation_arguments
-                ),
-                classifier=self._profile_classifier,
-                intent=approval.profile_adoption,
-                adoption_request_fingerprint=tool_approval_adoption_request_fingerprint(
-                    approval, redactor=self._secret_redactor
-                ),
-                session_store=self._session_store,
-                event_writer=self._event_writer,
-                registered_provider=registered_provider,
-            )
-            execution_profile_snapshot = (
-                adoption.target
-                if adoption is not None
-                # Not adoptable: record the ordinary continuation rejection and raise.
-                else await self._execution_profile_continuation.validate(**continuation_arguments)
-            )
+            if approval is not None and self._profile_classifier is not None:
+                if approval.profile_adoption is not None:
+                    require_paused_round_exposure(paused_tool_exposure, registered_agent)
+                adoption = await decide_pending_profile_adoption(
+                    session=session,
+                    plan=await self._execution_profile_continuation.inspect_plan(
+                        **continuation_arguments
+                    ),
+                    classifier=self._profile_classifier,
+                    intent=approval.profile_adoption,
+                    adoption_request_fingerprint=tool_approval_adoption_request_fingerprint(
+                        approval, redactor=self._secret_redactor
+                    ),
+                    session_store=self._session_store,
+                    event_writer=self._event_writer,
+                    registered_provider=registered_provider,
+                )
+            if adoption is not None:
+                execution_profile_snapshot = adoption.target
+            else:
+                # Not adoptable: record the ordinary continuation rejection and raise,
+                # unless only classes the approved calls never read changed.
+                execution_profile_snapshot = await self._execution_profile_continuation.validate(
+                    **continuation_arguments, deferred_component_classes=deferred_classes
+                )
+                if deferred_classes:
+
+                    async def model_continuation_check(session_id: str) -> None:
+                        # The approved calls ran under the checkpoint profile; the model
+                        # continues only if the whole profile still matches it.
+                        current: dict[str, Any] = {
+                            **continuation_arguments,
+                            "session": await self._recovery_ownership.require_session(session_id),
+                            "checkpoint": await self._session_store.load_checkpoint(session_id),
+                        }
+                        await self._execution_profile_continuation.validate(**current)
+
         _require_native_structured_output_support(
             structured_output, registered_provider=registered_provider
         )
@@ -1290,7 +1323,7 @@ class RecoveryCoordinator:
             budget_policy=budget_policy_snapshot,
             request_loop_policies=request_loop_policies,
         )
-        return execution_profile_snapshot, invocation_context, adoption
+        return execution_profile_snapshot, invocation_context, adoption, model_continuation_check
 
     async def resolve_user_input(
         self,
@@ -1498,7 +1531,7 @@ class RecoveryCoordinator:
             field_name="UserInputResponse.structured_output",
         )
 
-        execution_profile_snapshot, invocation_context, _ = await self._prepare_gate_invocation(
+        execution_profile_snapshot, invocation_context, _, _ = await self._prepare_gate_invocation(
             session=loaded_session,
             checkpoint=checkpoint,
             semantics=invocation_semantics,
@@ -1832,7 +1865,7 @@ class RecoveryCoordinator:
                     model_attempt_id=pending.model_attempt_id,
                 ),
             )
-        execution_profile_snapshot, invocation_context, _ = await self._prepare_gate_invocation(
+        execution_profile_snapshot, invocation_context, _, _ = await self._prepare_gate_invocation(
             session=loaded_session,
             checkpoint=checkpoint,
             semantics=invocation_semantics,
@@ -2180,6 +2213,9 @@ class RecoveryCoordinator:
                     budget_policy=budget_policy_snapshot,
                     require_open_interaction=False,
                     record_rejection=False,
+                    # An approval may have closed under deferred classes that no
+                    # longer match; finishing its failure reads none of them.
+                    deferred_component_classes=CLOSED_APPROVAL_REPLAY_DEFERRED_CLASSES,
                 )
                 invocation_context = reconstruct_invocation_context(
                     runtime_hooks=self._runtime_hooks,
@@ -2296,6 +2332,7 @@ class RecoveryCoordinator:
             execution_profile_snapshot,
             invocation_context,
             profile_adoption,
+            model_continuation_check,
         ) = await self._prepare_gate_invocation(
             session=loaded_session,
             checkpoint=checkpoint,
@@ -2305,10 +2342,17 @@ class RecoveryCoordinator:
             secret_resolution_scope=candidate_approval.secret_resolution_scope,
             approval=request if foreground_gate is None else None,
             paused_tool_exposure=candidate_round.tool_exposure,
+            # A denial keeps the whole comparison: it ends the session when refused.
+            approved_round=(
+                candidate_approval
+                if foreground_gate is None and candidate_decision is ToolApprovalDecision.APPROVE
+                else None
+            ),
         )
-        if profile_adoption is not None:
+        if profile_adoption is not None or model_continuation_check is not None:
             # Effect intents keep their original profile. Moving the round's
-            # authority would make its unresolved calls impossible to reconcile.
+            # authority would make its unresolved calls impossible to reconcile,
+            # and under a changed profile only the version that prepared them can.
             effect_owner = ToolEffectStateOwner(self._session_store)
             for call in candidate_round.tool_calls:
                 effect = await effect_owner.resolve_call(
@@ -2320,7 +2364,7 @@ class RecoveryCoordinator:
                     raise ToolApprovalProfileAdoptionRefused(
                         "The paused round has an unresolved external tool effect bound to "
                         "the previous execution profile. Settle it with the application "
-                        "version that prepared it before adopting a new profile."
+                        "version that prepared it before continuing under a new profile."
                     )
         registered_agent = invocation_context.registered_agent
         registered_provider = invocation_context.registered_provider
@@ -2542,6 +2586,7 @@ class RecoveryCoordinator:
             claimed_resolution_intent=claimed_intent,
             invocation_context=invocation_context,
             foreground_gate=foreground_gate,
+            model_continuation_check=model_continuation_check,
         )
         ledger = self._recovery_admission.ledger(invocation_context)
         authoritative_failure: BaseException | None = None
@@ -2888,7 +2933,7 @@ class RecoveryCoordinator:
             approval=candidate_approval,
             tool_call_id=request.tool_call_id,
         )
-        execution_profile_snapshot, invocation_context, _ = await self._prepare_gate_invocation(
+        execution_profile_snapshot, invocation_context, _, _ = await self._prepare_gate_invocation(
             session=loaded_session,
             checkpoint=checkpoint,
             semantics=invocation_semantics,
@@ -4718,6 +4763,7 @@ class RecoveryCoordinator:
         invocation_context: InvocationContext | None = None,
         foreground_gate: GateReplay | None = None,
         participant_context: CollaborationAccessContext | None = None,
+        model_continuation_check: Callable[[str], Awaitable[None]] | None = None,
     ) -> AsyncGenerator[Event, None]:
         # Even closure-only approval recovery reconnects its environment before
         # publishing the round, so it must not borrow historical participant authority.
@@ -5631,6 +5677,10 @@ class RecoveryCoordinator:
             yield clear_event
             if close_cancellation is not None:
                 raise close_cancellation
+            if model_continuation_check is not None:
+                # Refused here, the closed round fails the session like any later
+                # failure; a resume then decides on the changed profile.
+                await model_continuation_check(session.id)
 
             forwarded_stream = self._continue_closed_tool_round(
                 session=session,

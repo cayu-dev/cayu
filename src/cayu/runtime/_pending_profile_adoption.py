@@ -15,6 +15,8 @@ a pending tool approval adopt the current profile after an application upgrade
   call and arguments it was requested for.
 - ``prepare_adopting_continuation_command`` turns the claim into one typed
   admission that commits the adoption decision with the continued interaction.
+- ``approval_deferred_component_classes`` names the classes an approved round's
+  calls never read, so approving it compares them only before the model continues.
 """
 
 from __future__ import annotations
@@ -94,6 +96,30 @@ from cayu.vaults.redaction import SecretRedactor
 # Adoption moves the paused invocation to the current profile. A model target is
 # changed only by an explicit ``ModelTarget`` resume at a clean boundary.
 _NOT_ADOPTABLE_WHILE_PENDING = frozenset({ExecutionProfileComponentClass.PROVIDER_TARGET})
+
+# What only the model request after the tool results reads: the system
+# projection and the context. Loop policies and structured output are set by the
+# approval request itself, so they stay compared while it can still be retried.
+_MODEL_CONTEXT_CLASSES = frozenset(
+    {
+        ExecutionProfileComponentClass.DURABLE_SYSTEM_PROJECTION,
+        ExecutionProfileComponentClass.CONTEXT_SELECTION,
+        ExecutionProfileComponentClass.AUTOMATIC_RECALL,
+        ExecutionProfileComponentClass.CONTEXT_COMPACTION,
+        ExecutionProfileComponentClass.LIVE_STATE_PROJECTION,
+    }
+)
+# The provider also serves a tool's auxiliary inference.
+_MODEL_REQUEST_CLASSES = frozenset(
+    {
+        ExecutionProfileComponentClass.PROVIDER_TARGET,
+        ExecutionProfileComponentClass.PROVIDER_ADAPTER,
+        ExecutionProfileComponentClass.PROVIDER_REQUEST_POLICY,
+    }
+)
+# Replaying a closed approval's settled failure runs no tool and no model request,
+# so it defers every class an approval can defer when it is admitted.
+CLOSED_APPROVAL_REPLAY_DEFERRED_CLASSES = _MODEL_CONTEXT_CLASSES | _MODEL_REQUEST_CLASSES
 
 
 @dataclass(frozen=True)
@@ -254,6 +280,33 @@ async def decide_pending_profile_adoption(
         decision=decision,
         adopted_runtime_identity=adopted_runtime_identity,
     )
+
+
+def approval_deferred_component_classes(
+    approval: PendingToolApproval,
+    registered_agent: runtime_records.RegisteredAgentState,
+) -> frozenset[ExecutionProfileComponentClass]:
+    """Profile classes that running an approved round's recorded calls never reads.
+
+    Everything else (tools, policies, hooks, authorities, environment, budgets,
+    limits, the runtime, and what the approval request sets) stays compared
+    before the calls run. A call to a runtime-owned tool, or one that runs a
+    child session, defers nothing: those can read the agent's context
+    configuration. A tool with auxiliary inference
+    sends its own model requests, so the provider classes stay compared too.
+    """
+
+    deferred = _MODEL_CONTEXT_CLASSES | _MODEL_REQUEST_CLASSES
+    for call in approval.tool_calls:
+        policy = approval_support.policy_result_from_pending_tool_call(call)
+        if policy is not None and policy.decision is ToolPolicyDecision.DENY:
+            continue
+        registered_tool = registered_agent.tools.get(call.tool_name)
+        if registered_tool is None or registered_tool.child_session_recovery is not None:
+            return frozenset()
+        if registered_tool.auxiliary_inference is not None:
+            deferred = _MODEL_CONTEXT_CLASSES
+    return deferred
 
 
 def require_paused_round_exposure(
@@ -459,7 +512,9 @@ def prepare_adopting_continuation_command(
 
 
 __all__ = [
+    "CLOSED_APPROVAL_REPLAY_DEFERRED_CLASSES",
     "PendingProfileAdoption",
+    "approval_deferred_component_classes",
     "decide_pending_profile_adoption",
     "prepare_adopting_continuation_command",
     "require_paused_round_exposure",

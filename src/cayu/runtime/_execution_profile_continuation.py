@@ -453,8 +453,13 @@ class ExecutionProfileContinuation:
         additional_profile_fingerprints: tuple[str, ...] = (),
         record_rejection: bool = True,
         tool_completion: ToolCompletionPolicy | None = None,
+        deferred_component_classes: frozenset[ExecutionProfileComponentClass] = frozenset(),
     ) -> ActiveInvocationExecutionProfile:
-        """Validate without exporting process-local candidate collaborators."""
+        """Validate without exporting process-local candidate collaborators.
+
+        A change confined to ``deferred_component_classes`` keeps the recorded
+        profile; the caller compares those classes again before they are used.
+        """
 
         resolved = await self.resolve(
             session=session,
@@ -475,6 +480,7 @@ class ExecutionProfileContinuation:
             require_open_interaction=require_open_interaction,
             additional_profile_fingerprints=additional_profile_fingerprints,
             record_rejection=record_rejection,
+            deferred_component_classes=deferred_component_classes,
         )
         return resolved.snapshot
 
@@ -500,6 +506,7 @@ class ExecutionProfileContinuation:
         additional_profile_fingerprints: tuple[str, ...] = (),
         record_rejection: bool = True,
         tool_completion: ToolCompletionPolicy | None = None,
+        deferred_component_classes: frozenset[ExecutionProfileComponentClass] = frozenset(),
     ) -> execution_profile_admission.ExecutionProfileContinuationPlan:
         """Resolve a recovery continuation against its durable invocation profile."""
 
@@ -529,6 +536,7 @@ class ExecutionProfileContinuation:
             frozen_candidate_profile=frozen_candidate_profile,
             require_open_interaction=require_open_interaction,
             record_rejection=record_rejection,
+            deferred_component_classes=deferred_component_classes,
         )
 
     async def inspect_plan(
@@ -738,13 +746,17 @@ class ExecutionProfileContinuation:
         frozen_candidate_profile: ExecutionProfileIdentity | None,
         require_open_interaction: bool,
         record_rejection: bool,
+        deferred_component_classes: frozenset[ExecutionProfileComponentClass] = frozenset(),
     ) -> execution_profile_admission.ExecutionProfileContinuationPlan:
         snapshot = plan.snapshot
         if snapshot.profile.model_failover is not None or plan.model_failover is not None:
             self._session_store._require_model_failover_stage_protocol()
         candidate = plan.candidate_profile
         changed = plan.changed_component_classes
-        if not changed:
+        deferred = frozen_candidate_profile is None and deferred_component_classes.issuperset(
+            changed
+        )
+        if not changed or deferred:
             if require_open_interaction:
                 latest_interactions = await self._session_store.query_events(
                     EventQuery(
@@ -775,7 +787,7 @@ class ExecutionProfileContinuation:
             return execution_profile_admission.ExecutionProfileContinuationPlan(
                 snapshot=snapshot,
                 candidate_profile=candidate,
-                changed_component_classes=(),
+                changed_component_classes=changed,
                 model_failover=plan.model_failover,
                 tool_completion=plan.tool_completion,
             )

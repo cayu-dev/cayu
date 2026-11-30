@@ -33,7 +33,6 @@ from cayu.providers.base import (
 )
 from cayu.providers.deadlines import ProviderStreamDeadlines
 from cayu.providers.retry_policy import RetryPolicy
-from cayu.runtime import ExecutionProfileMismatchError
 from cayu.runtime._session_outcome_publication import SessionOutcomePublication
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.sessions import (
@@ -438,21 +437,30 @@ def test_public_approval_continuation_retains_backup_selection(monkeypatch, tmp_
         prior_backup = len(backup.requests)
         before = await store.load_checkpoint("approval-fallback")
         if backend == "sqlite_drift":
-            with pytest.raises(ExecutionProfileMismatchError):
-                _ = [
-                    event
-                    async for event in app.resolve_tool_approval(
-                        ToolApprovalRequest(
-                            session_id="approval-fallback",
-                            approval_id=pending["approval_id"],
-                            tool_round_id=pending["tool_round_id"],
-                            tool_call_id=pending["tool_call_id"],
-                            decision=ToolApprovalDecision.APPROVE,
-                        )
+            # The backup's drift is in the provider request policy, which the echo
+            # call never reads: the call runs, and the model continuation refuses.
+            refused = [
+                event
+                async for event in app.resolve_tool_approval(
+                    ToolApprovalRequest(
+                        session_id="approval-fallback",
+                        approval_id=pending["approval_id"],
+                        tool_round_id=pending["tool_round_id"],
+                        tool_call_id=pending["tool_call_id"],
+                        decision=ToolApprovalDecision.APPROVE,
                     )
-                ]
-            assert tool.calls == 0 and not primary.requests and not backup.requests
-            assert await store.load_checkpoint("approval-fallback") == before
+                )
+            ]
+            assert refused[-1].type is EventType.SESSION_FAILED
+            assert tool.calls == 1 and not primary.requests and not backup.requests
+            [rejected] = [
+                event
+                for event in await store.load_events("approval-fallback")
+                if event.type is EventType.SESSION_EXECUTION_PROFILE_REJECTED
+            ]
+            assert rejected.payload["changed_component_classes"] == ["provider_request_policy"]
+            after = await store.load_checkpoint("approval-fallback")
+            assert after["model_failover"] == before["model_failover"]
             return
         completed = [
             event
