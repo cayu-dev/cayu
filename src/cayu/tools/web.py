@@ -405,12 +405,16 @@ class WebFetchTool(Tool):
     def _execution_profile_wrapper_material(self) -> dict[str, Any]:
         """Return the Cayu-owned limits around any configured fetch adapter."""
 
-        return {
+        material: dict[str, Any] = {
             "max_response_bytes": self.max_response_bytes,
             "max_content_bytes": self.max_content_bytes,
-            "timeout_seconds": self.timeout_seconds,
             "max_redirects": self.max_redirects,
         }
+        # A timeout that's hit changes the result, so a set one is pinned; the
+        # default is left out so a Cayu release can change it without a new identity.
+        if self.timeout_seconds != DEFAULT_WEB_FETCH_TIMEOUT_SECONDS:
+            material["timeout_seconds"] = self.timeout_seconds
+        return material
 
     def __init__(
         self,

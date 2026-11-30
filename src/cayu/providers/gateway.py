@@ -38,6 +38,8 @@ _MAX_LOOKUP_BYTES = 1_048_576
 # The Gateway's request-body extension (``cayu``): cost restrictions and the model slot.
 _EXTENSION = "cayu"
 _EXTENSION_SCHEMA_VERSION = 1
+# The logical target Gateway continuation state is bound to, in place of its URL.
+_GATEWAY_STATE_TARGET = "cayu-gateway"
 _IDEMPOTENCY_KEY_DOMAIN = b"cayu.gateway-idempotency-key.v1\x00"
 _IDEMPOTENCY_KEY_PREFIX = "cayu-"
 # Gateway error codes that prove the request was not admitted or ran nothing, so a
@@ -202,6 +204,13 @@ class GatewayProvider(ChatCompletionsProvider):
     def request_fingerprint_options(self, request: ModelRequest) -> dict[str, Any]:
         return super().request_fingerprint_options(self._gateway_request(request))
 
+    def _state_target_endpoint(self, endpoint: str) -> str:
+        # The Gateway is one service reached at a deployment-specific URL, so
+        # continuation state follows the provider and model, not the URL; this
+        # matches its execution-profile identity, which leaves the URL out.
+        del endpoint
+        return _GATEWAY_STATE_TARGET
+
     @detach_provider_stream_traceback
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
         keyed = request.step_key is not None
@@ -310,7 +319,9 @@ def _execution_profile_material(provider: GatewayProvider) -> dict[str, Any] | N
 
     The Chat Completions configuration plus what this subclass adds: request
     shaping for native structured output and the model slot. The API key itself is
-    never part of the material. ``stream_errors_retryable`` is a frozen label of this
+    never part of the material, and neither is the Gateway's URL: it says where this
+    deployment reaches the Gateway, while the model target says what answers.
+    ``stream_errors_retryable`` is a frozen label of this
     material's first version: which errors stay retryable is code, not configuration,
     and changing the material would stop stored Gateway sessions from resuming.
     """

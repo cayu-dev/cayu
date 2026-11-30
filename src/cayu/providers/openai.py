@@ -156,7 +156,6 @@ from cayu.providers.deadlines import (
     ProviderStreamDeadlineController,
     ProviderStreamDeadlineExceeded,
     ProviderStreamDeadlines,
-    _provider_deadline_material,
     _resolve_provider_stream_deadlines,
     bind_provider_deadline_controller,
     observe_provider_semantic_progress,
@@ -7879,6 +7878,8 @@ def _execution_profile_material(provider: OpenAIProvider) -> dict[str, Any] | No
     transport = _transport_profile_material(provider.transport)
     if transport is None or provider.extra_headers:
         return None
+    # Timeouts and stream deadlines only bound how long a call runs, so they
+    # stay out; the endpoint names the service that answers, so it stays in.
     material = {
         "base_url": provider.base_url,
         "default_route": provider.base_url == DEFAULT_OPENAI_BASE_URL,
@@ -7887,8 +7888,6 @@ def _execution_profile_material(provider: OpenAIProvider) -> dict[str, Any] | No
         "additional_tools_models": sorted(provider.additional_tools_models),
         "client_tool_search_models": sorted(provider.client_tool_search_models),
         "hosted_tool_search_models": sorted(provider.hosted_tool_search_models),
-        "timeout_s": provider.timeout_s,
-        "stream_deadlines": _provider_deadline_material(provider.stream_deadlines),
     }
     if not provider.streaming:
         material["streaming"] = False

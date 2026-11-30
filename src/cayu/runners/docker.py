@@ -2254,6 +2254,8 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
         # durable public hash oracle.
         if self.secret_env or self.env_overlay or self.docker_cli_env_allowlist:
             return None
+        # Where the docker CLI lives on this host and how long a cancel waits
+        # before killing are operational, so neither is part of the identity.
         if self._runtime_evidence is not None:
             evidence = self._runtime_evidence
             return {
@@ -2266,7 +2268,6 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                 "seccomp_profile_sha256": evidence.seccomp_profile_sha256,
                 "credential_mode": self.credential_mode.value,
                 "allow_raw_secret_env": self._allow_raw_secret_env,
-                "cancel_timeout_s": self.cancel_timeout_s,
                 "cancellation_cleanup": self.cancellation_cleanup,
                 "timeout_cleanup": self.timeout_cleanup,
                 "required_executables": list(evidence.required_executables),
@@ -2286,10 +2287,8 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
             "image": self.image,
             "default_cwd": self.default_cwd,
             "close_action": self.close_action,
-            "docker_path": self.docker_path,
             "credential_mode": self.credential_mode.value,
             "allow_raw_secret_env": self._allow_raw_secret_env,
-            "cancel_timeout_s": self.cancel_timeout_s,
             "cancellation_cleanup": self.cancellation_cleanup,
             "timeout_cleanup": self.timeout_cleanup,
         }

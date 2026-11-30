@@ -273,7 +273,11 @@ class ExecCommandTool(Tool):
     def _execution_profile_material(self) -> dict[str, object]:
         """Return Cayu-owned behavior inputs; command policy is profiled separately."""
 
-        material: dict[str, object] = {"default_timeout_seconds": self._default_timeout_seconds}
+        material: dict[str, object] = {}
+        # A timeout that's hit changes the result, so a set one is pinned; the
+        # default is left out so a Cayu release can change it without a new identity.
+        if self._default_timeout_seconds != DEFAULT_TIMEOUT_SECONDS:
+            material["default_timeout_seconds"] = self._default_timeout_seconds
         # Added only when raised, so existing execution profiles keep their identity.
         if self._max_timeout_seconds != DEFAULT_MAX_TIMEOUT_SECONDS:
             material["max_timeout_seconds"] = self._max_timeout_seconds

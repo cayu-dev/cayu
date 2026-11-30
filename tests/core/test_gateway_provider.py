@@ -6,7 +6,7 @@ import json
 import httpx
 import pytest
 
-from cayu import AgentSpec, CayuApp, EventType, Message, RunRequest
+from cayu import AgentSpec, CayuApp, EventType, Message, ResumeRequest, RunRequest
 from cayu.context.structured_output import StructuredOutputSpec
 from cayu.providers import GatewayProvider, HttpxGatewayTransport
 from cayu.providers.base import ModelProviderError, ModelRequest, ModelStreamEventType
@@ -585,3 +585,61 @@ async def test_gateway_sends_prompt_cache_key_only_when_enabled(enabled):
         await provider.aclose()
     assert bodies[0].get("prompt_cache_key") == ("cayu-lineage" if enabled else None)
     assert ("prompt_cache_key" in material["chat_completions"]) is enabled
+
+
+@pytest.mark.anyio
+async def test_gateway_continuation_state_survives_a_new_gateway_url(tmp_path):
+    details = [{"type": "reasoning.encrypted", "data": "opaque-state", "format": "example-v1"}]
+    sent = []
+    usage = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+
+    def gateway(base_url, handle):
+        transport = HttpxGatewayTransport()
+        transport._client._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        return GatewayProvider(base_url=base_url, api_key="k", transport=transport)
+
+    def first(request):
+        return response(
+            wire(
+                chunk({"reasoning_details": details, "content": "first"}),
+                chunk(finish="stop"),
+                chunk(choices=[], usage=usage),
+            ),
+            content_type="text/event-stream",
+        )
+
+    def second(request):
+        sent.append(json.loads(request.content))
+        return response(
+            wire(
+                chunk({"content": "second"}), chunk(finish="stop"), chunk(choices=[], usage=usage)
+            ),
+            content_type="text/event-stream",
+        )
+
+    store = SQLiteSessionStore(tmp_path / "session.sqlite3")
+    try:
+        for base_url, handle, request in (
+            ("https://gateway-a.example/v1", first, RunRequest),
+            ("https://gateway-b.example/v1", second, ResumeRequest),
+        ):
+            provider = gateway(base_url, handle)
+            app = CayuApp(session_store=store)
+            app.register_provider(provider, default=True)
+            app.register_agent(AgentSpec(name="assistant", model="example/model"))
+            arguments = {"session_id": "moved", "messages": [Message.text("user", "go")]}
+            if request is RunRequest:
+                arguments["agent_name"] = "assistant"
+            events = (
+                [e async for e in app.run(request(**arguments))]
+                if request is RunRequest
+                else [e async for e in app.resume(request(**arguments))]
+            )
+            await provider.aclose()
+            assert events[-1].type is EventType.SESSION_COMPLETED
+    finally:
+        await store.close()
+
+    # The Gateway's URL is operational, so the state recorded through the old one still replays.
+    assistant = next(m for m in sent[0]["messages"] if m["role"] == "assistant")
+    assert assistant["reasoning_details"] == details

@@ -32,7 +32,6 @@ from cayu.execution_profiles import (
     execution_profile_with_component,
     execution_profile_with_model_failover,
 )
-from cayu.providers.deadlines import _provider_deadline_material
 from cayu.providers.operations import ProviderOperationMode
 from cayu.providers.retry_policy import RetryPolicy
 from cayu.runtime import _runtime_records as runtime_records
@@ -73,8 +72,8 @@ from cayu.tools.targeted_projection import (
 from cayu.vaults.redaction import SecretRedactor
 
 _MODEL_FINALIZATION_MATERIAL_KIND = "cayu:model-finalization:v2"
-_MODEL_COMPACTOR_MATERIAL_VERSION = 2
-_PROMPT_CACHE_COMPACTOR_MATERIAL_VERSION = 2
+_MODEL_COMPACTOR_MATERIAL_VERSION = 3
+_PROMPT_CACHE_COMPACTOR_MATERIAL_VERSION = 3
 _EGRESS_AUTHORITY_SCHEMA_KEYS = frozenset(
     {
         "allowed_destinations",
@@ -1960,7 +1959,11 @@ def _cayu_compactor_material(
     behavior_identities: Mapping[int, ExecutionProfileBehaviorIdentity | None],
     process_identity: str,
 ) -> dict[str, Any] | None:
-    """Identify transparent built-in compactors without retaining prompt content."""
+    """Identify transparent built-in compactors without retaining prompt content.
+
+    The retry policy and the provider's timeouts decide how often and how long a
+    summary call runs, not what it summarizes, so they stay out.
+    """
 
     from cayu.context.base import (
         ModelCompactor,
@@ -1995,7 +1998,6 @@ def _cayu_compactor_material(
             "model": compactor.model,
             "max_input_chars": compactor.max_input_chars,
             "max_hierarchy_calls": compactor.max_hierarchy_calls,
-            "retry_policy": compactor.retry_policy.model_dump(mode="json"),
         }
         if compactor.retry_empty_summaries:
             material["retry_empty_summaries"] = True
@@ -2053,7 +2055,6 @@ def _cayu_compactor_material(
             "pricing_provider_name": compactor._provider_snapshot.pricing_provider_name,
             "usage_dialect": compactor._provider_snapshot.usage_dialect.value,
             "fallback": fallback,
-            "retry_policy": compactor.retry_policy.model_dump(mode="json"),
         }
         if (
             compactor.options
@@ -2106,9 +2107,6 @@ def _provider_adapter_material(
             slot=f"model-provider:{registered_provider.name}",
             cayu_owned_material=safe_provider_material,
         )
-    entry["stream_deadlines"] = _provider_deadline_material(
-        registered_provider.provider.stream_deadlines
-    )
     return entry, process_local, registered_provider.execution_profile_identity is not None
 
 
@@ -2388,9 +2386,6 @@ def _nested_provider_material(
                 slot=slot,
             )
         )
-    deadlines = getattr(provider, "stream_deadlines", None)
-    if deadlines is not None:
-        material["stream_deadlines"] = _provider_deadline_material(deadlines)
     return material
 
 
@@ -2418,13 +2413,13 @@ def _cayu_provider_material_extractors() -> dict[
 
     return {
         ScriptedModelProvider: ("scripted-model-provider", 1, extract_0),
-        OpenAIProvider: ("openai-responses", 6, extract_1),
-        ChatCompletionsProvider: ("chat-completions", 3, extract_2),
-        AnthropicProvider: ("anthropic-messages", 2, extract_3),
-        BedrockProvider: ("bedrock-converse-stream", 2, extract_4),
+        OpenAIProvider: ("openai-responses", 7, extract_1),
+        ChatCompletionsProvider: ("chat-completions", 4, extract_2),
+        AnthropicProvider: ("anthropic-messages", 3, extract_3),
+        BedrockProvider: ("bedrock-converse-stream", 3, extract_4),
         ToolCallProposalProvider: ("tool-call-proposal", 1, extract_5),
         DemoModelProvider: ("demo", 1, extract_6),
-        GatewayProvider: ("cayu-gateway-chat-completions", 1, extract_7),
+        GatewayProvider: ("cayu-gateway-chat-completions", 2, extract_7),
     }
 
 
@@ -2589,6 +2584,8 @@ def _environment_identity_material(
         application_versioned |= (
             registered_environment.factory_execution_profile_identity is not None
         )
+    lifecycle_policy = registered_environment.spec.lifecycle_policy
+    lifecycle = None if lifecycle_policy is None else lifecycle_policy.configuration_material()
     return (
         {
             "environment": {
@@ -2631,20 +2628,11 @@ def _environment_identity_material(
                     {}
                     if registered_environment.spec.workspace_checkpoint_policy is None
                     else {
-                        "workspace_checkpoint_policy": registered_environment.spec.workspace_checkpoint_policy.model_dump(
-                            mode="json"
-                        )
+                        "workspace_checkpoint_policy": registered_environment.spec.workspace_checkpoint_policy.configuration_material()
                     }
                 ),
-                **(
-                    {}
-                    if registered_environment.spec.lifecycle_policy is None
-                    else {
-                        "lifecycle_policy": (
-                            registered_environment.spec.lifecycle_policy.model_dump(mode="json")
-                        )
-                    }
-                ),
+                # Present only once a lifecycle setting changes behaviour.
+                **({"lifecycle_policy": lifecycle} if lifecycle else {}),
             },
             "execution_requirements": execution_requirements,
         },

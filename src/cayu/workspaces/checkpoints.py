@@ -40,6 +40,16 @@ class WorkspaceCheckpointError(RuntimeError):
     """No subsequent execution is safe until this checkpoint failure is resolved."""
 
 
+# The execution profile pins what changes behaviour, so its identity lists the
+# fields explicitly. The timeout and size caps only bound a checkpoint: a workspace
+# that fits is captured exactly, and one that doesn't fails closed on capture and
+# on restore. A new field joins one set or the other.
+_CHECKPOINT_IDENTITY_FIELDS = frozenset({"allocation_replacement"})
+_CHECKPOINT_OPERATIONAL_FIELDS = frozenset(
+    {"timeout_seconds", "max_paths", "max_file_bytes", "max_total_bytes", "max_manifest_bytes"}
+)
+
+
 class WorkspaceCheckpointPolicy(BaseModel):
     """Enable durable revisions for an exclusively owned workspace.
 
@@ -69,6 +79,11 @@ class WorkspaceCheckpointPolicy(BaseModel):
         if self.allocation_replacement == "never":
             data.pop("allocation_replacement", None)
         return data
+
+    def configuration_material(self) -> dict[str, object]:
+        """Return the execution-profile identity: the settings that change behaviour."""
+
+        return {name: getattr(self, name) for name in sorted(_CHECKPOINT_IDENTITY_FIELDS)}
 
 
 class WorkspaceCheckpointFile(BaseModel):

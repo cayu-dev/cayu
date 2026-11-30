@@ -112,8 +112,9 @@ class LocalRunner(Runner, RunnerBinaryStreamCapability):
         # inputs whose behavior Cayu cannot reproduce across processes.
         if self.inherit_env or self.secret_env:
             return None
+        # The root's absolute path says where this host keeps the files, not
+        # what a command does; the files themselves are never part of the identity.
         return {
-            "root": str(self.root),
             "inherit_env": False,
             "credential_mode": self.credential_mode.value,
             "allow_raw_secret_env": self._allow_raw_secret_env,

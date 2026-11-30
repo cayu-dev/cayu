@@ -580,7 +580,6 @@ class ScreenshotPageTool(Tool):
                 "shell": self._worker_command.shell,
             },
             "max_response_bytes": self.max_response_bytes,
-            "timeout_seconds": self.timeout_seconds,
             "max_redirects": self.max_redirects,
             "max_requests": self.max_requests,
             "max_screenshot_bytes": self.max_screenshot_bytes,
@@ -602,6 +601,10 @@ class ScreenshotPageTool(Tool):
             )
         if self.expected_artifact_store_id is not None:
             material["expected_artifact_store_id"] = self.expected_artifact_store_id
+        # A timeout that's hit changes the result, so a set one is pinned; the
+        # default is left out so a Cayu release can change it without a new identity.
+        if self.timeout_seconds != DEFAULT_SCREENSHOT_TIMEOUT_SECONDS:
+            material["timeout_seconds"] = self.timeout_seconds
         return material
 
     async def run(self, ctx: ToolContext, args: dict[str, object]) -> ToolResult:

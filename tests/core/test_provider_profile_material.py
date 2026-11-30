@@ -39,32 +39,27 @@ def cases():
     }
 
 
-# Fixed fingerprints include 300-second idle defaults, text progress v2,
-# semantic cleanup policy v1, and HTTP cleanup observation policy v1.
-# Captured against current main before checking the concept migration.
-# The Anthropic entries changed deliberately when prompt caching became the
-# default (AnthropicProvider().cache_policy is now CachePolicy()).
-# Every streaming provider changed deliberately when the absolute stream deadline
-# began counting from the last output (absolute output-idle policy v1).
-# The default Anthropic and Bedrock entries changed deliberately when an unset
-# max_tokens began meaning each model's catalogued output ceiling.
+# Pinned digests of each built-in provider's material, so a change to what a
+# provider's identity covers is made on purpose. The material leaves out what
+# only bounds how long a call runs (timeouts and stream deadlines); update a
+# digest here when a behaviour setting or a default it covers changes.
 _BASE_MATERIAL_SHA256 = {
-    "anthropic": "30749df9e06404042fa13b0e37c6f34f27e8df222f07cda6b4f6b86bd0a825ef",
-    "anthropic-tokens": "f0ab2706bce94d182651a849de81c9dd8628bb4df87281a7e2ace761a81d1d68",
-    "bedrock": "c351a6ab889352ad420cf66b58c0eb5ab2500da0a0ec8a0a93c77103dec86c85",
-    "bedrock-route": "018d199f0005fcaaf44746a6ad3d1737c33e0608d04e1a99602c75d1aef2d3ff",
-    "chat": "3a152f2176015ef97e16dca84cf78da7a7b08dbc710bd73b7557464c2c74ad09",
-    "openai": "6c2a30c9eefa61c650f0b986e28f85390e4ff432775b7844f6c132d450a05956",
-    "openai-background": "49c21fb2d544ac9dc29466e452c40816fbbc194541dd3fb4689f7344a7c16634",
-    "openai-search": "ec5ed69c8dff9d6d75086fe7ebef3996b3be17b2535a3b31dd26ce4a1893edaa",
-    "openrouter": "0b651ea447a9f186c9ec420bbf92f139dc2053ab7ad86d67720fabeab221afff",
+    "anthropic": "5a91273512b35c8848133543ea663fb44f1dbd69931c7cc7fdbfd50a7a1d72f6",
+    "anthropic-tokens": "c3e76435222dec8d4dddc5b46126fed19925b1566fc167ac873506a7348fa89d",
+    "bedrock": "41f4e5e8403bbccb5f4e41f6708dbc1f170bcc04f49e675c4159b9046735ce0c",
+    "bedrock-route": "bb85137812552fb3674301505c283ba489889bb7c21933519ae5d209acbc7474",
+    "chat": "08626c29c16103466023fc1eafeff7abbfa9a71b3712783d696934923f8de1bc",
+    "openai": "d15f13f4b324d4598c300ac0a8746fd5776f78aee1ceea967e7867683b9590c7",
+    "openai-background": "c20582b0821fc4c9d967dc78a39cc7e616831d7c06d3093fda5336c952f872c7",
+    "openai-search": "dbc813aabf7bbdf14f0c47003251309d246b69c814ccd1c95b7b91e659f110c0",
+    "openrouter": "1aecec416eacefaeacf8dddaf222a7e012657fa6c3f2da3e6e16da2b0dea04a1",
     "scripted": "06548d202a0bac8275f5b0440ef995d442f547383da12717e99a84d23d30e803",
     "scripted-background": "019d2934ee5f333b455cd092d2adb2ca99d8c7d399253444befad745921ada5a",
 }
 
 
 @pytest.mark.parametrize("name", tuple(_BASE_MATERIAL_SHA256))
-def test_builtin_provider_material_preserves_existing_fingerprint_input(name):
+def test_builtin_provider_material_matches_its_pinned_digest(name):
     material = _cayu_provider_material(cases()[name])
     digest = hashlib.sha256(
         json.dumps(material, sort_keys=True, separators=(",", ":")).encode()

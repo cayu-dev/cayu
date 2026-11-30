@@ -99,7 +99,6 @@ from cayu.providers.base import (
 from cayu.providers.deadlines import (
     ProviderProgressKind,
     ProviderStreamDeadlines,
-    _provider_deadline_material,
     _resolve_provider_stream_deadlines,
     observe_provider_semantic_progress,
 )
@@ -656,7 +655,7 @@ class ChatCompletionsProvider(ModelProvider):
             endpoint = self._endpoint()
             provider_state_target_sha256 = _chat_completions_state_target_sha256(
                 provider_name=self.name,
-                endpoint_url=endpoint,
+                endpoint_url=self._state_target_endpoint(endpoint),
                 model=request.model,
             )
             payload = build_chat_completions_payload(
@@ -764,6 +763,10 @@ class ChatCompletionsProvider(ModelProvider):
             raise post_completion_failure from None
         if error_event is not None:
             yield error_event
+
+    def _state_target_endpoint(self, endpoint: str) -> str:
+        """The endpoint that opaque continuation state is bound to."""
+        return endpoint
 
     def _endpoint(self) -> str:
         # OpenAI-SDK convention: base_url already carries the version path, so
@@ -2526,36 +2529,29 @@ def _execution_profile_material(provider: ChatCompletionsProvider) -> dict[str, 
     """Bounded configuration material for runtime exact-type identity selection."""
     if type(provider.transport) is not HttpxChatCompletionsTransport:
         return None
-    return _configuration_material(provider)
+    material = _configuration_material(provider)
+    if material is None:
+        return None
+    # The endpoint names the service that answers for the model, so a direct
+    # provider pins it.
+    return {"base_url": provider.base_url, "endpoint_url": provider.endpoint_url, **material}
 
 
 def _configuration_material(provider: ChatCompletionsProvider) -> dict[str, Any] | None:
-    """Secret-free adapter configuration; the caller vouches for the transport."""
+    """Secret-free adapter configuration; the caller vouches for the transport.
+
+    Leaves out the endpoint, which a caller pins when it names the service, and
+    what only decides how a call runs: the timeout, stream deadlines and the
+    variable the key is read from.
+    """
     if provider.extra_headers:
         return None
     return {
-        "base_url": provider.base_url,
-        "endpoint_url": provider.endpoint_url,
-        "api_key_env": provider.api_key_env,
         "auth_header": provider.auth_header,
         "auth_value_prefix": provider.auth_value_prefix,
         "allow_http": provider.allow_http,
         "stream_include_usage": provider.stream_include_usage,
-        "timeout_s": provider.timeout_s,
-        "stream_deadlines": _provider_deadline_material(provider.stream_deadlines),
         "api_version": provider.api_version,
-        "default_route": bool(
-            provider.base_url == DEFAULT_CHAT_COMPLETIONS_BASE_URL
-            and provider.endpoint_url is None
-            and (provider.api_key_env == DEFAULT_CHAT_COMPLETIONS_API_KEY_ENV)
-            and (provider.auth_header == DEFAULT_CHAT_COMPLETIONS_AUTH_HEADER)
-            and (provider.auth_value_prefix == DEFAULT_CHAT_COMPLETIONS_AUTH_VALUE_PREFIX)
-            and (not provider.allow_http)
-            and (provider.api_version is None)
-            and (provider.openrouter_http_referer is None)
-            and (provider.openrouter_app_title is None)
-            and (not provider.openrouter_router_metadata)
-        ),
         "clean_schemas": provider.clean_schemas,
         "strip_additional_properties": provider.strip_additional_properties,
         "document_encoding": provider.document_encoding,

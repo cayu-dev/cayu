@@ -2016,21 +2016,8 @@ def test_public_auxiliary_dispatch_rechecks_admitted_provider_profile(monkeypatc
         bounds = InferenceLimits(max_input_tokens=10, max_output_tokens=10, timeout_seconds=5)
         observed = []
 
-        class Provider(ScriptedModelProvider):
-            deadlines = ProviderStreamDeadlines()
-            nested_calls = 0
-
-            @property
-            def stream_deadlines(self):
-                return self.deadlines
-
-            async def stream(self, request):
-                if request.messages == [Message.text("user", "nested")]:
-                    self.nested_calls += 1
-                async for event in super().stream(request):
-                    yield event
-
-        provider = Provider(
+        # Exactly the built-in type, so its configuration is the adapter's identity.
+        provider = ScriptedModelProvider(
             [
                 [
                     ModelStreamEvent.tool_call(name="summarize", arguments={}, id="parent"),
@@ -2052,10 +2039,9 @@ def test_public_auxiliary_dispatch_rechecks_admitted_provider_profile(monkeypatc
             ],
             name="fake",
         )
-        admitted_deadlines = provider.deadlines
 
-        def change_deadlines():
-            provider.deadlines = ProviderStreamDeadlines(semantic_progress_timeout_s=30)
+        def change_profile():
+            provider.supports_native_structured_output = True
 
         class Summarize(Tool):
             spec = ToolSpec(
@@ -2069,7 +2055,7 @@ def test_public_auxiliary_dispatch_rechecks_admitted_provider_profile(monkeypatc
 
             async def run(self, ctx, args):
                 if mutation_phase == "tool":
-                    change_deadlines()
+                    change_profile()
                 try:
                     response = await ctx.inference.invoke(
                         ModelRequest(model="fake-model", messages=[Message.text("user", "nested")]),
@@ -2080,7 +2066,7 @@ def test_public_auxiliary_dispatch_rechecks_admitted_provider_profile(monkeypatc
                 except Exception as exc:
                     observed.append(exc)
                 finally:
-                    provider.deadlines = admitted_deadlines
+                    provider.supports_native_structured_output = False
                 return ToolResult(content="Handled nested request")
 
         app = CayuApp(enable_logging=False)
@@ -2091,7 +2077,7 @@ def test_public_auxiliary_dispatch_rechecks_admitted_provider_profile(monkeypatc
         async def mark_then_change(*args, **kwargs):
             receipt = await original(*args, **kwargs)
             if mutation_phase == "dispatch" and kwargs["stage"].purpose == "auxiliary-inference":
-                change_deadlines()
+                change_profile()
             return receipt
 
         monkeypatch.setattr(
@@ -2107,7 +2093,9 @@ def test_public_auxiliary_dispatch_rechecks_admitted_provider_profile(monkeypatc
                 )
             )
         ]
-        assert provider.nested_calls == (1 if mutation_phase == "unchanged" else 0)
+        nested = [Message.text("user", "nested")]
+        nested_calls = sum(request.messages == nested for request in provider.requests)
+        assert nested_calls == (1 if mutation_phase == "unchanged" else 0)
         if mutation_phase == "unchanged":
             assert not observed
             assert any(event.type is EventType.MODEL_AUXILIARY_ATTEMPT_SETTLED for event in events)

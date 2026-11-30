@@ -217,33 +217,17 @@ def test_openai_background_mode_is_part_of_the_builtin_provider_profile() -> Non
     assert synchronous != background
 
 
-def test_builtin_provider_deadlines_are_exact_execution_profile_material() -> None:
+def test_builtin_provider_deadlines_are_not_execution_profile_material() -> None:
     material = execution_profile_admission._cayu_provider_material(
         OpenAIProvider(
             api_key="test-key",
-            stream_deadlines=ProviderStreamDeadlines(
-                max_concurrent_streams=128,
-                semantic_progress_timeout_s=13,
-                protocol_idle_timeout_s=12,
-                transport_idle_timeout_s=11,
-                absolute_stream_timeout_s=14,
-            ),
+            stream_deadlines=ProviderStreamDeadlines(transport_idle_timeout_s=11),
         )
     )
 
     assert material is not None
-    assert material["version"] == 6
-    assert material["stream_deadlines"] == {
-        "text_progress_policy_version": 2,
-        "semantic_cleanup_policy_version": 1,
-        "http_cleanup_observation_policy_version": 1,
-        "absolute_output_idle_policy_version": 1,
-        "transport_idle_timeout_s": 11.0,
-        "protocol_idle_timeout_s": 12.0,
-        "semantic_progress_timeout_s": 13.0,
-        "absolute_stream_timeout_s": 14.0,
-        "max_concurrent_streams": 128,
-    }
+    assert material["version"] == 7
+    assert "stream_deadlines" not in material and "timeout_s" not in material
 
 
 def test_openai_additional_tools_allowlist_is_part_of_the_builtin_provider_profile() -> None:
@@ -322,7 +306,7 @@ def test_unknown_provider_retry_contract_is_an_explicit_finalization_migration()
         ),
     ],
 )
-def test_builtin_retrying_compactors_version_the_unknown_provider_allowance(
+def test_builtin_retrying_compactors_leave_the_retry_policy_out(
     compactor: ModelCompactor | PromptCacheCompactor,
 ) -> None:
     material = execution_profile_admission._cayu_compactor_material(
@@ -332,8 +316,8 @@ def test_builtin_retrying_compactors_version_the_unknown_provider_allowance(
     )
 
     assert material is not None
-    assert material["version"] == 2
-    assert material["retry_policy"]["max_unknown_attempts"] == 2
+    assert material["version"] == 3
+    assert "retry_policy" not in material
 
 
 def test_openrouter_attribution_values_are_not_execution_profile_evidence() -> None:
@@ -1635,7 +1619,7 @@ def _test_behavior_identity(
     )
 
 
-def test_application_versioned_provider_still_binds_exact_stream_deadlines() -> None:
+def test_application_versioned_provider_identity_ignores_stream_deadlines() -> None:
     identity = _test_behavior_identity("deadline-provider")
 
     class DeadlineProvider(IdentityConfiguredProvider):
@@ -1679,10 +1663,9 @@ def test_application_versioned_provider_still_binds_exact_stream_deadlines() -> 
         baseline.component(component_class).strength
         is ExecutionProfileIdentityStrength.APPLICATION_VERSIONED
     )
-    assert baseline.component(component_class) != changed.component(component_class)
-    assert baseline != changed
-    assert baseline.component(component_class) != changed_capacity.component(component_class)
-    assert baseline != changed_capacity
+    # Deadlines and stream capacity bound how long a call runs, not what the model sees.
+    assert baseline == changed
+    assert baseline == changed_capacity
 
 
 def test_profile_strengths_report_identity_provenance() -> None:
@@ -4098,11 +4081,8 @@ def test_egress_authority_copy_rejects_mutated_values_without_diagnostics(
 def test_redactor_known_builtin_material_is_process_local(
     material_kind: str,
     component_class: ExecutionProfileComponentClass,
-    tmp_path: Path,
 ) -> None:
     secret = "execution-profile-material-secret-canary"
-    runner_root = tmp_path / secret
-    runner_root.mkdir()
 
     def configured_app() -> CayuApp:
         app = CayuApp(
@@ -4128,7 +4108,11 @@ def test_redactor_known_builtin_material_is_process_local(
                         name="sandbox",
                         execution_profile_identity=_test_behavior_identity("sandbox"),
                     ),
-                    runner=LocalRunner(runner_root),
+                    runner=DockerRunner(
+                        name="sandbox",
+                        image=f"registry.example.com/{secret}:1",
+                        docker_path="/test/docker",
+                    ),
                 ),
                 default=True,
             )
@@ -5104,7 +5088,9 @@ def test_cayu_runner_configuration_is_portable_and_detects_drift(
         changed_root.mkdir()
         environment_identity = _test_behavior_identity("local-environment")
 
-        def configured_app(root: Path) -> tuple[CayuApp, ScriptedModelProvider]:
+        def configured_app(
+            root: Path, *, allow_raw_secret_env: bool = True
+        ) -> tuple[CayuApp, ScriptedModelProvider]:
             provider = _completed_provider()
             app = CayuApp(session_store=store, enable_logging=False)
             app.register_provider(provider, default=True)
@@ -5114,7 +5100,7 @@ def test_cayu_runner_configuration_is_portable_and_detects_drift(
                         name="local",
                         execution_profile_identity=environment_identity,
                     ),
-                    runner=LocalRunner(root),
+                    runner=LocalRunner(root, allow_raw_secret_env=allow_raw_secret_env),
                 ),
                 default=True,
             )
@@ -5132,7 +5118,8 @@ def test_cayu_runner_configuration_is_portable_and_detects_drift(
             )
         )
 
-        restarted_app, _restarted_provider = configured_app(original_root)
+        # The root's host path is operational: another directory resumes.
+        restarted_app, _restarted_provider = configured_app(changed_root)
         restarted = await _collect(
             restarted_app.resume(
                 ResumeRequest(
@@ -5143,13 +5130,13 @@ def test_cayu_runner_configuration_is_portable_and_detects_drift(
         )
         assert restarted[0].type is EventType.INTERACTION_STARTED
 
-        changed_app, changed_provider = configured_app(changed_root)
+        changed_app, changed_provider = configured_app(original_root, allow_raw_secret_env=False)
         with pytest.raises(ExecutionProfileMismatchError) as caught:
             await _collect(
                 changed_app.resume(
                     ResumeRequest(
                         session_id=session_id,
-                        messages=[Message.text("user", "changed runner root")],
+                        messages=[Message.text("user", "changed runner credentials")],
                     )
                 )
             )

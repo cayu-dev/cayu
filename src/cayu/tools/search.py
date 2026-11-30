@@ -225,18 +225,22 @@ class SearchTextTool(Tool):
     def _execution_profile_material(self) -> dict[str, Any]:
         """Return the bounded configuration that governs search behavior."""
 
-        return {
+        material: dict[str, Any] = {
             "batch_pattern_policy_version": 1,
             "default_limit": self.default_limit,
             "max_limit": self.max_limit,
             "max_preview_bytes": self.max_preview_bytes,
             "max_result_bytes": self.max_result_bytes,
-            "timeout_s": self.timeout_s,
             "capture_limit_bytes": self.capture_limit_bytes,
             "max_file_size_bytes": self.max_file_size_bytes,
             "exclude_directories": list(self.exclude_directories),
             "protected_entry_names": list(self.protected_entry_names),
         }
+        # A timeout that's hit changes the result, so a set one is pinned; the
+        # default is left out so a Cayu release can change it without a new identity.
+        if self.timeout_s != DEFAULT_SEARCH_TIMEOUT_SECONDS:
+            material["timeout_s"] = self.timeout_s
+        return material
 
     def __init__(
         self,

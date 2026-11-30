@@ -308,6 +308,20 @@ _TERMINAL_PROGRESS_STATUSES = frozenset(
 )
 
 
+# The execution profile pins what changes behaviour, so its identity lists the
+# fields explicitly. Deadlines and progress throttles only decide how long a
+# lifecycle may take and how often it reports. A new field joins one set or the other.
+_LIFECYCLE_IDENTITY_FIELDS: frozenset[str] = frozenset()
+_LIFECYCLE_OPERATIONAL_FIELDS = frozenset(
+    {
+        "lifecycle_timeout_seconds",
+        "phase_timeout_seconds",
+        "progress_min_interval_seconds",
+        "max_progress_events",
+    }
+)
+
+
 def _default_phase_timeouts() -> dict[EnvironmentLifecyclePhase, float]:
     return {phase: DEFAULT_ENVIRONMENT_PHASE_TIMEOUT_SECONDS for phase in EnvironmentLifecyclePhase}
 
@@ -376,6 +390,11 @@ class EnvironmentLifecyclePolicy(BaseModel):
         if set(self.phase_timeout_seconds) != set(EnvironmentLifecyclePhase):
             raise ValueError("phase_timeout_seconds must define every lifecycle phase.")
         return self
+
+    def configuration_material(self) -> dict[str, object]:
+        """Return the execution-profile identity: the settings that change behaviour."""
+
+        return self.model_dump(mode="json", include=set(_LIFECYCLE_IDENTITY_FIELDS))
 
     def timeout_for(self, phase: EnvironmentLifecyclePhase) -> float:
         if not isinstance(phase, EnvironmentLifecyclePhase):

@@ -104,7 +104,6 @@ from cayu.providers.deadlines import (
     ProviderStreamDeadlineController,
     ProviderStreamDeadlineExceeded,
     ProviderStreamDeadlines,
-    _provider_deadline_material,
     _resolve_provider_stream_deadlines,
     current_provider_deadline_controller,
     observe_provider_semantic_progress,
@@ -2088,13 +2087,12 @@ def _execution_profile_material(provider: BedrockProvider) -> dict[str, Any] | N
     """Bounded configuration material for runtime exact-type identity selection."""
     if any((not provider._owns_client, provider.region_name is None)):
         return None
+    # Timeouts, stream deadlines and the credentials profile decide how a call
+    # runs and who pays for it; the region and endpoint name the service.
     material: dict[str, Any] = {
         "region_name": provider.region_name,
-        "profile_name": provider.profile_name,
         "endpoint_url": provider.endpoint_url,
         "max_tokens": provider.max_tokens,
-        "stream_deadlines": _provider_deadline_material(provider.stream_deadlines),
-        "stream_close_timeout_s": provider.stream_close_timeout_s,
     }
     # The model-gated default is captured by the profile's cache-policy
     # component; only an explicit policy is adapter configuration.

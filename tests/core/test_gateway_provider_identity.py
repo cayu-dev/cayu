@@ -158,7 +158,12 @@ def test_gateway_provider_identity_follows_its_configuration() -> None:
     other_timeout = _adapter(
         GatewayProvider(base_url=_BASE_URL, api_key="k", timeout_s=5.0), "process-a"
     )
-    assert base != other_url and base != other_timeout
+    # Where the Gateway is reached and how long a call may take are operational.
+    assert base == other_url and base == other_timeout
+    cache_key = _adapter(
+        GatewayProvider(base_url=_BASE_URL, api_key="k", prompt_cache_key=True), "process-a"
+    )
+    assert base != cache_key
     # The Gateway adds behaviour of its own, so it never shares the plain adapter's identity.
     plain = _adapter(
         ChatCompletionsProvider(name="cayu_gateway", base_url=_BASE_URL, api_key="k"), "process-a"

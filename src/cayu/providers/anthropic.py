@@ -110,7 +110,6 @@ from cayu.providers.cache import (
 from cayu.providers.deadlines import (
     ProviderProgressKind,
     ProviderStreamDeadlines,
-    _provider_deadline_material,
     _resolve_provider_stream_deadlines,
     observe_provider_semantic_progress,
 )
@@ -2197,14 +2196,14 @@ def _execution_profile_material(provider: AnthropicProvider) -> dict[str, Any] |
         or provider.credential_proxy is not None
     ):
         return None
+    # Timeouts and stream deadlines only bound how long a call runs, so they
+    # stay out; the endpoint names the service that answers, so it stays in.
     material = {
         "base_url": provider.base_url,
         "default_route": provider.base_url == DEFAULT_ANTHROPIC_BASE_URL,
         "credential_mode": "brokered" if provider.api_key_ref is not None else "direct",
         "anthropic_version": provider.anthropic_version,
         "max_tokens": provider.max_tokens,
-        "timeout_s": provider.timeout_s,
-        "stream_deadlines": _provider_deadline_material(provider.stream_deadlines),
         "cache_policy": None
         if provider.cache_policy is None
         else provider.cache_policy.model_dump(mode="json"),

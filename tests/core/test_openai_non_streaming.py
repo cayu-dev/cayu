@@ -489,17 +489,7 @@ def test_response_transport_mode_has_distinct_request_identity():
     final_material = _execution_profile_material(final)
     assert current_material is not None and final_material is not None
     assert "streaming" not in current_material
-    assert final_material == {
-        **current_material,
-        "streaming": False,
-        "timeout_s": 600.0,
-        "stream_deadlines": {
-            **current_material["stream_deadlines"],
-            "transport_idle_timeout_s": 600.0,
-            "protocol_idle_timeout_s": 600.0,
-            "semantic_progress_timeout_s": 600.0,
-        },
-    }
+    assert final_material == {**current_material, "streaming": False}
 
 
 @pytest.mark.parametrize("invalid", [None, 0, 1, "false"])
