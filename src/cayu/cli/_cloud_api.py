@@ -328,6 +328,11 @@ _REPORTED_API_REFUSALS = frozenset(
         (409, "agent_start_failed"),
         (422, "invalid_filter"),
         (503, "not_sent"),
+        # `cayu cloud admin gateway policy`: why Cloud didn't read or change an Organization's
+        # Gateway models (with `not_enrolled`, `conflict` and `unavailable` above and below).
+        (400, "invalid_request"),
+        (400, "refused"),
+        (503, "outcome_unknown"),
         # `cayu cloud admin runtime-record`: why Cloud refused to read or change the record.
         (404, "runtime_record_not_found"),
         (409, "database_migration_running"),

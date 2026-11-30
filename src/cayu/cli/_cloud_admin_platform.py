@@ -13,7 +13,11 @@ key included, gets `platform_admin_required`:
 - `connections move-model-credentials`: move model connections' credentials an earlier version
   kept with the app's into the model credential store;
 - `gateway usage`: one month's Gateway requests, tokens and cost for every Organization (or one),
-  per model.
+  per model;
+- `gateway policy show|follow-catalog|set-models|add-models ORG`: an Organization's Gateway
+  models, which follow the install's catalog until they are narrowed to a list. Each change
+  takes `--reason`, recorded with it; a refusal keeps Cloud's code and message (`not_enrolled`,
+  `refused`, `conflict`, `outcome_unknown`).
 
 Commands that name another Organization's Agent take its exact id and `--organization`, the
 Organization that owns it, as `admin runtime-record` does. Each prints one JSON document.
@@ -319,8 +323,11 @@ def _add_connections(actions: argparse._SubParsersAction[argparse.ArgumentParser
 def _add_gateway(actions: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     group = actions.add_parser(
         "gateway",
-        help="The whole install's monthly Gateway usage.",
-        description="Read the Gateway's usage across the install's Organizations.",
+        help="The whole install's monthly Gateway usage, and an Organization's models.",
+        description=(
+            "Read the Gateway's usage across the install's Organizations, and read or change "
+            "an Organization's Gateway models."
+        ),
     )
     commands = group.add_subparsers(dest="gateway_command", required=True)
     usage = commands.add_parser(
@@ -339,6 +346,29 @@ def _add_gateway(actions: argparse._SubParsersAction[argparse.ArgumentParser]) -
         help="The UTC month as YYYY-MM, such as 2026-11 (default: the current UTC month).",
     )
     usage.add_argument("--organization", help="Only this Organization's usage (its id).")
+    policy = commands.add_parser(
+        "policy",
+        help="Show an Organization's Gateway models, narrow them or let them follow the catalog.",
+        description=(
+            "An Organization's Gateway models follow the install's catalog, so a model the "
+            "catalog adds is allowed with no step, until they are narrowed to a list."
+        ),
+    )
+    policy_commands = policy.add_subparsers(dest="gateway_policy_command", required=True)
+    for action, text in (
+        ("show", "Show its policy, the models it admits now, and the catalog."),
+        ("follow-catalog", "Let its models follow the install's catalog again."),
+        ("set-models", "Narrow it to exactly these models, a list the catalog no longer changes."),
+        ("add-models", "Add models to its list; nothing to do while it follows the catalog."),
+    ):
+        command = policy_commands.add_parser(action, help=text, description=text)
+        command.add_argument("organization", help="The Organization's id.")
+        if action in ("set-models", "add-models"):
+            command.add_argument(
+                "--model", dest="models", action="append", required=True, help="Repeat for more."
+            )
+        if action != "show":
+            command.add_argument("--reason", required=True, help="Why; recorded with the change.")
 
 
 def _page_limit(value: str) -> int:
@@ -402,6 +432,8 @@ def platform_admin_command(
             route_is_fixed=True,
         )
         return {"operation": "admin.connections.move-model-credentials", "result": result}
+    if group == "gateway" and arguments.gateway_command == "policy":
+        return _gateway_policy(arguments, client)
     if group == "gateway":
         query = {"month": arguments.month or datetime.now(UTC).strftime("%Y-%m")}
         if arguments.organization is not None:
@@ -598,6 +630,33 @@ def _owned(arguments: argparse.Namespace, client: CloudApiClient) -> dict[str, A
             what="Confirming that what blocks an archive ended",
         )
     return {"operation": f"admin.{group}.{action}", "result": result}
+
+
+def _gateway_policy(arguments: argparse.Namespace, client: CloudApiClient) -> dict[str, Any]:
+    action = arguments.gateway_policy_command
+    path = f"/v1/admin/organizations/{_segment(arguments.organization, 'ORGANIZATION')}"
+    path += "/gateway-policy"
+    payload: dict[str, object] | None = None
+    if action != "show":
+        payload = {"reason": nonempty_value(arguments.reason, "--reason")}
+        if action != "follow-catalog":
+            payload["models"] = list(dict.fromkeys(arguments.models))
+        path += f"/{action}"
+    result = admin_request(
+        client,
+        "GET" if payload is None else "POST",
+        path,
+        payload=payload,
+        what=(
+            "Reading an Organization's Gateway models"
+            if payload is None
+            else "Changing an Organization's Gateway models"
+        ),
+        # Every refusal of these routes carries Cloud's code (an unknown Organization's too),
+        # so a 404 without one means the route is missing.
+        route_is_fixed=True,
+    )
+    return {"operation": f"admin.gateway.policy.{action}", "result": result}
 
 
 def admin_request(

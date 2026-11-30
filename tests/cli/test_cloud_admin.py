@@ -618,3 +618,119 @@ def test_gateway_usage_refuses_a_malformed_month_before_anything_is_sent(
     assert code == 2
     assert output["error"]["category"] == "invalid_input"
     assert fake.requests == []
+
+
+_POLICY = "/v1/admin/organizations/org_2/gateway-policy"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "method", "path", "body"),
+    [
+        (["show", "org_2"], "GET", _POLICY, None),
+        (
+            ["follow-catalog", "org_2", "--reason", "Back to the catalog."],
+            "POST",
+            f"{_POLICY}/follow-catalog",
+            {"reason": "Back to the catalog."},
+        ),
+        (
+            [
+                "set-models",
+                "org_2",
+                "--model",
+                "m-a",
+                "--model",
+                "m-b",
+                "--model",
+                "m-a",
+                "--reason",
+                "Narrow it.",
+            ],
+            "POST",
+            f"{_POLICY}/set-models",
+            {"models": ["m-a", "m-b"], "reason": "Narrow it."},
+        ),
+        (
+            ["add-models", "org_2", "--model", "m-c", "--reason", "Narrow it."],
+            "POST",
+            f"{_POLICY}/add-models",
+            {"models": ["m-c"], "reason": "Narrow it."},
+        ),
+    ],
+)
+def test_gateway_policy_sends_cloud_s_request(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+    method: str,
+    path: str,
+    body: object,
+) -> None:
+    shown = {"policy": {"follows_catalog": True, "allowed_models": []}, "admitted_models": ["m-a"]}
+    fake = cloud({(method, path): httpx.Response(200, json=shown)})
+
+    code, output = _run(["gateway", "policy", *arguments], capsys)
+
+    assert code == 0, output
+    assert _sent(fake) == [(method, path, body)]
+    assert output["operation"] == f"admin.gateway.policy.{arguments[0]}"
+    assert output["result"] == shown
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (400, "refused"),
+        (400, "invalid_request"),
+        (404, "not_enrolled"),
+        (409, "conflict"),
+        (503, "outcome_unknown"),
+        (503, "unavailable"),
+    ],
+)
+def test_gateway_policy_refusals_keep_cloud_s_code_and_message(
+    cloud, capsys: pytest.CaptureFixture[str], status: int, code: str
+) -> None:
+    message = "The Organization's default model must stay allowed."
+    cloud(
+        {
+            ("POST", f"{_POLICY}/set-models"): httpx.Response(
+                status, json={"detail": {"code": code, "message": message}}
+            )
+        }
+    )
+
+    exit_code, output = _run(
+        ["gateway", "policy", "set-models", "org_2", "--model", "m-a", "--reason", "Narrow it."],
+        capsys,
+    )
+
+    assert exit_code == 2
+    assert output["error"]["code"] == code
+    assert message in output["error"]["message"]
+
+
+@pytest.mark.parametrize("status", [404, 405])
+def test_gateway_policy_on_a_cloud_without_the_routes_says_so(
+    cloud, capsys: pytest.CaptureFixture[str], status: int
+) -> None:
+    cloud({("GET", _POLICY): httpx.Response(status, json={"detail": "Not Found"})})
+
+    code, output = _run(["gateway", "policy", "show", "org_2"], capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == "admin_command_unsupported"
+    assert "gateway models" in output["error"]["message"]
+
+
+def test_gateway_policy_refuses_an_empty_reason_before_anything_is_sent(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({})
+
+    code, output = _run(["gateway", "policy", "follow-catalog", "org_2", "--reason", " "], capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == "invalid_input"
+    assert "--reason must not be empty" in output["error"]["message"]
+    assert fake.requests == []

@@ -2910,6 +2910,7 @@ cayu cloud gateway models show
 cayu cloud gateway models show --application my-agent
 cayu cloud gateway models set --model claude-sonnet --model claude-haiku --default claude-sonnet
 cayu cloud gateway models set --application my-agent --default claude-haiku
+cayu cloud gateway models set --follow-catalog
 cayu cloud gateway models status --application my-agent
 ```
 
@@ -2917,9 +2918,17 @@ cayu cloud gateway models status --application my-agent
 at Organization scope, or for an Agent (`--application`) or key (`--key KEY_ID`) beside the
 Organization's: each policy's models and default, the models the scope may use (those every
 policy allows), its default and whether the Organization locks every Agent to its default.
-`set` changes the Organization's policy, or an Agent's with `--application`: `--model` (repeat
-it) replaces the models it allows, `--default MODEL` or `--no-default` its default, and
-`--lock`/`--unlock` the Organization's lock. What isn't given is kept. A scope with no policy
+An Organization's policy may follow the install's catalog instead of listing models: it then
+allows whatever the catalog serves, so a model the catalog adds needs no change. `show` reports
+that as `follows_catalog`, with `allowed_models` the models the policies list and
+`admitted_models` the models the scope may use now, which it reads from the catalog while a
+policy follows it. `set` changes the Organization's policy, or an Agent's with
+`--application`: `--model` (repeat it) replaces the models it allows with a fixed list the
+catalog no longer changes, `--follow-catalog` lets the Organization's follow the catalog again,
+`--default MODEL` or `--no-default` its default, and `--lock`/`--unlock` the Organization's
+lock. What isn't given is kept. While the Organization follows the catalog, Cloud decides
+which defaults it takes. A Cloud that refuses following the catalog answers
+`unsupported_request`, and nothing changes. A scope with no policy
 gets one; an Agent's new policy allows the Organization's models unless `--model` names fewer.
 When a scope has several policies, `--policy POLICY_ID` names the one to change. A key's models
 are its own (`keys restrict`). `status` shows which model each of the Agent's Runtime replicas
@@ -3595,6 +3604,10 @@ cayu cloud admin archive confirm-exit my-agent --organization org_123 --kind age
   --subject TASK --reason "The task's container is gone."
 cayu cloud admin connections move-model-credentials
 cayu cloud admin gateway usage 2026-10 [--organization org_123]
+cayu cloud admin gateway policy show org_123
+cayu cloud admin gateway policy set-models org_123 --model claude-haiku --reason "Asked for it."
+cayu cloud admin gateway policy add-models org_123 --model claude-sonnet --reason "Asked for it."
+cayu cloud admin gateway policy follow-catalog org_123 --reason "Back to the catalog."
 ```
 
 - `platform-admin list` names each platform administrator with who granted the access and
@@ -3640,6 +3653,15 @@ cayu cloud admin gateway usage 2026-10 [--organization org_123]
   Organization on the install, or only the one `--organization` names. It is measured usage at
   admitted prices (`reconciliation: not_verified`), not a reconciled bill. A Cloud from before
   this report answers `admin_command_unsupported`.
+- `gateway policy show` reads an Organization's Gateway models: its policy, whether it follows
+  the install's catalog (`follows_catalog`), the models it admits now (`admitted_models`) and
+  the catalog. `set-models` narrows it to exactly the models given, `add-models` adds to its
+  list (nothing to do while it follows the catalog) and `follow-catalog` lets it follow the
+  catalog again; each records `--reason` with the change and you as its actor. A refusal keeps
+  Cloud's code and message: `not_enrolled` (the Gateway hasn't enrolled the Organization),
+  `refused` (the policy doesn't allow the change) and `conflict` (it changed meanwhile: read it
+  and try again) change nothing; after `outcome_unknown` the change may have applied, so read it
+  before running the same change again. A Cloud without these routes answers `admin_command_unsupported`.
 
 The commands that name another Organization's Agent take its exact slug and `--organization`,
 the Organization that owns it.

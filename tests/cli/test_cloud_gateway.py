@@ -1057,6 +1057,224 @@ def test_models_show_for_a_key_keeps_to_the_keys_own_models(
     assert output["result"]["allowed_models"] == ["claude-haiku"]
 
 
+_CATALOG = "/v1/gateway/catalog"
+_SERVED = {
+    "schema_version": 1,
+    "object": "list",
+    "data": [{"id": "claude-haiku"}, {"id": "claude-opus"}, {"id": "claude-sonnet"}],
+}
+
+
+def _following(default: str | None = "claude-sonnet") -> dict[str, Any]:
+    """The Organization's policy that follows the catalog, as Cloud sends it."""
+
+    policy = _policy("organization", "org_1", "org-default", models=[], default=default)
+    policy["rules"]["follows_catalog"] = True
+    return policy
+
+
+def test_models_show_reads_the_catalog_an_organization_follows(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configuration = _configuration(_row("organization", "org_1", _following()))
+    cloud(
+        {
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(200, json=configuration),
+            ("GET", _CATALOG): httpx.Response(200, json=_SERVED),
+        }
+    )
+
+    code, output = _run(["models", "show", "--json"], capsys)
+
+    assert code == 0
+    result = output["result"]
+    assert (result["follows_catalog"], result["allowed_models"]) == (True, [])
+    assert result["admitted_models"] == ["claude-haiku", "claude-opus", "claude-sonnet"]
+    assert result["default_model"] == "claude-sonnet"
+
+    assert main(["cloud", "gateway", "models", "show"]) == 0
+    text = capsys.readouterr().out
+    assert "Models it may use: claude-haiku, claude-opus, claude-sonnet" in text
+    assert "The Organization follows the catalog" in text
+    assert "(the catalog)" in text
+
+
+def test_models_show_keeps_an_agent_s_list_within_the_catalog_it_follows(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    agent = _policy("agent", "support-desk", "a1", models=["claude-haiku", "retired-model"])
+    configuration = _configuration(
+        _row("agent", "support-desk", agent), _row("organization", "org_1", _following())
+    )
+    cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(200, json=configuration),
+            ("GET", _CATALOG): httpx.Response(200, json=_SERVED),
+        }
+    )
+
+    code, output = _run(["models", "show", "--application", "support-desk", "--json"], capsys)
+
+    assert code == 0
+    result = output["result"]
+    assert result["follows_catalog"] is True
+    assert result["allowed_models"] == ["claude-haiku", "retired-model"]
+    assert result["admitted_models"] == ["claude-haiku"]
+
+
+def test_models_show_of_a_listed_policy_does_not_read_the_catalog(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud(
+        {
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(
+                200, json=_configuration(_row("organization", "org_1", _ORG_POLICY))
+            ),
+        }
+    )
+
+    code, output = _run(["models", "show", "--json"], capsys)
+
+    assert code == 0
+    result = output["result"]
+    assert result["follows_catalog"] is False
+    assert (
+        result["allowed_models"] == result["admitted_models"] == ["claude-sonnet", "claude-haiku"]
+    )
+    assert all(request.url.path != _CATALOG for request in fake.requests)
+
+
+def test_models_set_follow_catalog_drops_the_organization_s_list(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud(
+        {
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(
+                200, json=_configuration(_row("organization", "org_1", _ORG_POLICY))
+            ),
+            ("POST", _EDIT): httpx.Response(200, json={"schema_version": 1}),
+        }
+    )
+
+    code, output = _run(["models", "set", "--follow-catalog"], capsys)
+
+    assert code == 0, output
+    (change,) = _body(fake.requests[-1])["changes"]
+    assert change["rules"] == {
+        **_ORG_POLICY["rules"],
+        "allowed_models": [],
+        "follows_catalog": True,
+    }
+
+
+def test_models_set_narrows_and_sets_defaults_on_an_organization_following_the_catalog(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    following = _following()
+    fake = cloud(
+        {
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(
+                200, json=_configuration(_row("organization", "org_1", following))
+            ),
+            ("POST", _EDIT): httpx.Response(200, json={"schema_version": 1}),
+        }
+    )
+
+    # A default outside any list: Cloud decides, so it is asked.
+    code, output = _run(["models", "set", "--default", "claude-opus"], capsys)
+    assert code == 0, output
+    (change,) = _body(fake.requests[-1])["changes"]
+    assert change["rules"] == {**following["rules"], "default_model": "claude-opus"}
+
+    code, output = _run(["models", "set", "--model", "claude-sonnet"], capsys)
+    assert code == 0, output
+    (change,) = _body(fake.requests[-1])["changes"]
+    assert "follows_catalog" not in change["rules"]
+    assert change["rules"]["allowed_models"] == ["claude-sonnet"]
+
+
+def test_models_set_follow_catalog_is_the_organization_s_alone(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+        }
+    )
+
+    code, output = _run(
+        ["models", "set", "--application", "support-desk", "--follow-catalog"], capsys
+    )
+    assert code == 2
+    assert "Only the Organization's policy follows the catalog" in output["error"]["message"]
+
+    code, output = _run(["models", "set", "--follow-catalog", "--model", "claude-haiku"], capsys)
+    assert code == 2
+    assert output["error"]["category"] == "invalid_input"
+    assert all(request.url.path not in {_READ, _EDIT} for request in fake.requests)
+
+
+def test_models_set_follow_catalog_refused_by_cloud_keeps_its_code(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud(
+        {
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(
+                200, json=_configuration(_row("organization", "org_1", _ORG_POLICY))
+            ),
+            ("POST", _EDIT): _refusal(
+                400, "unsupported_request", "The request is not supported by this route."
+            ),
+        }
+    )
+
+    code, output = _run(["models", "set", "--follow-catalog"], capsys)
+
+    assert code == 2
+    assert output["error"]["code"] == "unsupported_request"
+    message = output["error"]["message"]
+    assert "not supported by this route" in message
+    assert "follow the catalog" in message
+    assert "nothing was changed" in message
+
+
+def test_models_set_on_an_agent_inherits_the_catalog_its_organization_follows(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(
+                200,
+                json=_configuration(
+                    _row("agent", "support-desk"), _row("organization", "org_1", _following())
+                ),
+            ),
+            ("GET", _CATALOG): httpx.Response(200, json=_SERVED),
+            ("POST", _EDIT): httpx.Response(200, json={"schema_version": 1}),
+        }
+    )
+
+    code, output = _run(
+        ["models", "set", "--application", "support-desk", "--default", "claude-haiku"], capsys
+    )
+
+    assert code == 0, output
+    (change,) = _body(fake.requests[-1])["changes"]
+    assert change["scope"] == "agent"
+    assert change["rules"]["allowed_models"] == ["claude-haiku", "claude-opus", "claude-sonnet"]
+    assert change["rules"]["default_model"] == "claude-haiku"
+
+
 # Limits
 
 
