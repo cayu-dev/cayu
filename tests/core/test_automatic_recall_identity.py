@@ -341,15 +341,34 @@ def test_sessions_under_the_earlier_recall_identity_carry_on(
 
         # A real recall change still needs an explicit adoption.
         refused = _FileBug()
-        with pytest.raises(ExecutionProfileMismatchError) as mismatch:
-            await _collect(
-                _app(store, refused, declared, knowledge_candidate_limit=5).resolve_tool_approval(
-                    _approve("changed", changed)
+        if cayu_upgraded:
+            # The runtime changed as well, and approving compares it before the call runs.
+            with pytest.raises(ExecutionProfileMismatchError) as mismatch:
+                await _collect(
+                    _app(
+                        store, refused, declared, knowledge_candidate_limit=5
+                    ).resolve_tool_approval(_approve("changed", changed))
                 )
+            assert ExecutionProfileComponentClass.AUTOMATIC_RECALL in (
+                mismatch.value.changed_component_classes
             )
-        assert ExecutionProfileComponentClass.AUTOMATIC_RECALL in (
-            mismatch.value.changed_component_classes
+            assert refused.calls == []
+            return
+        # Only recall changed. The approved call never reads it, so it runs under the recorded
+        # profile, and the model continuation after it refuses the change.
+        events = await _collect(
+            _app(store, refused, declared, knowledge_candidate_limit=5).resolve_tool_approval(
+                _approve("changed", changed)
+            )
         )
-        assert refused.calls == []
+        assert refused.calls == [{"title": "Crash on save"}]
+        assert events[-1].type == EventType.SESSION_FAILED
+        assert EventType.MODEL_STARTED not in [e.type for e in events]
+        [rejected] = [
+            e
+            for e in await store.load_events("changed")
+            if e.type == EventType.SESSION_EXECUTION_PROFILE_REJECTED
+        ]
+        assert rejected.payload["changed_component_classes"] == ["automatic_recall"]
 
     asyncio.run(exercise())
