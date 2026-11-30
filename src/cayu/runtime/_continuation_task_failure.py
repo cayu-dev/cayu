@@ -709,6 +709,28 @@ def approval_task_terminalization_request(
     )
 
 
+def approval_task_recovery_terminalization_request(
+    *,
+    task_id: str,
+    task_worker_id: str,
+    claim_generation: int,
+    session_id: str,
+    identity: ApprovalTaskFailureIdentity,
+) -> TaskTerminalizationRequest:
+    """The same failure, written by recovery for the expired claim ``claim_generation``.
+
+    The generation fences the write, so no handoff is presented.
+    """
+
+    return approval_task_terminalization_request(
+        task_id=task_id,
+        task_worker_id=task_worker_id,
+        task_handoff_id=None,
+        session_id=session_id,
+        identity=identity,
+    ).model_copy(update={"claim_generation": claim_generation})
+
+
 def approval_task_failure_receipt_matches(
     *,
     receipt: TaskTerminalizationReceipt | None,
@@ -731,6 +753,21 @@ def approval_task_failure_receipt_matches(
             identity=identity,
         )
     )
+    if (
+        receipt is not None
+        and receipt.request_sha256 != request_sha256
+        and receipt.task.claim_generation is not None
+    ):
+        # Recovery failed the task for the expired claim the receipt's task records.
+        _, request_sha256 = prepare_task_terminalization(
+            approval_task_recovery_terminalization_request(
+                task_id=task_id,
+                task_worker_id=task_worker_id,
+                claim_generation=receipt.task.claim_generation,
+                session_id=session_id,
+                identity=identity,
+            )
+        )
     return bool(
         receipt is not None
         and task is not None

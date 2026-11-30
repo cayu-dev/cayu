@@ -35,6 +35,10 @@ from cayu.messages import Message
 from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import SessionStatus
+from cayu.sessions.recovery import (
+    IncompleteSessionRecoveryAction,
+    IncompleteSessionRecoveryRequest,
+)
 from cayu.sessions.requests import ResumeRequest, RunRequest
 from cayu.tasks import InMemoryTaskStore, TaskCreate, TaskStatus
 from cayu.tools.policy import ToolPolicyDecision
@@ -286,3 +290,307 @@ def test_a_task_owned_approval_replays_its_settled_failure(
     }
     assert set(counts.values()) == {1}
     assert (EventType.SESSION_FAILED in [e.type for e in retried]) is crash_before_session_failure
+
+
+def _validate_crashing_at_model_continuation(original, *, after_rejection: bool):
+    # The post-close check is the only call that defers nothing and records.
+    async def validate(self, **kwargs):
+        if "deferred_component_classes" in kwargs or "record_rejection" in kwargs:
+            return await original(self, **kwargs)
+        if not after_rejection:
+            raise _Crash()
+        try:
+            return await original(self, **kwargs)
+        except ExecutionProfileMismatchError:
+            raise _Crash() from None
+
+    return validate
+
+
+def _crash_after_close(monkeypatch, store, tasks, crash_point: str, *, task: bool):
+    """Approve under a changed context and stop the process at ``crash_point``."""
+
+    import cayu.runtime._execution_profile_continuation as continuation
+
+    before, after = _CONTEXT_CHANGES["context_selection"]
+    tool = _FileBug()
+
+    async def scenario() -> None:
+        if task:
+            await tasks.create_task(TaskCreate(task_id="file-bug", type="file"))
+        paused = await _collect(
+            _app(store, context_policy=before, task_store=tasks).run(
+                RunRequest(
+                    agent_name="reporter",
+                    session_id="bug-report",
+                    task_id="file-bug" if task else None,
+                    messages=[Message.text("user", "Save crashes the editor.")],
+                )
+            )
+        )
+        requested = next(
+            e for e in paused if e.type == EventType.TOOL_CALL_APPROVAL_REQUESTED
+        ).payload
+        with monkeypatch.context() as patch:
+            if crash_point in {"before_rejection", "after_rejection"}:
+                patch.setattr(
+                    continuation.ExecutionProfileContinuation,
+                    "validate",
+                    _validate_crashing_at_model_continuation(
+                        continuation.ExecutionProfileContinuation.validate,
+                        after_rejection=crash_point == "after_rejection",
+                    ),
+                )
+            elif crash_point == "after_task_failure":
+                fail_task = tasks.fail_task
+
+                async def crash_after_task_failure(*args, **kwargs):
+                    await fail_task(*args, **kwargs)
+                    raise _Crash()
+
+                patch.setattr(tasks, "fail_task", crash_after_task_failure)
+            else:
+                update_status = store.update_status
+                committed = crash_point == "after_session_status"
+
+                async def crash_on_failure(session_id, status, *args, **kwargs):
+                    if status is SessionStatus.FAILED and not committed:
+                        raise _Crash()
+                    result = await update_status(session_id, status, *args, **kwargs)
+                    if status is SessionStatus.FAILED:
+                        raise _Crash()
+                    return result
+
+                patch.setattr(store, "update_status", crash_on_failure)
+            with pytest.raises(_Crash):
+                await _collect(
+                    _app(
+                        store, context_policy=after, tool=tool, task_store=tasks
+                    ).resolve_tool_approval(_approve(requested))
+                )
+
+    asyncio.run(scenario())
+    return tool
+
+
+def _counts(store) -> dict:
+    durable = asyncio.run(store.load_events("bug-report"))
+    return {
+        kind: sum(e.type is kind for e in durable)
+        for kind in (
+            EventType.TOOL_CALL_STARTED,
+            EventType.MODEL_STARTED,
+            EventType.SESSION_EXECUTION_PROFILE_REJECTED,
+            EventType.TASK_FAILED,
+            EventType.SESSION_FAILED,
+        )
+    }
+
+
+@pytest.mark.parametrize(
+    ("crash_point", "task"),
+    [
+        ("before_rejection", False),
+        ("before_rejection", True),
+        ("after_rejection", False),
+        ("after_rejection", True),
+        ("after_task_failure", True),
+        ("before_session_failure", False),
+        ("before_session_failure", True),
+        ("after_session_status", False),
+        ("after_session_status", True),
+    ],
+)
+def test_recovery_fails_a_closed_approval_whose_model_continuation_is_refused(
+    monkeypatch, crash_point: str, task: bool
+) -> None:
+    store, tasks = InMemorySessionStore(), InMemoryTaskStore()
+    tool = _crash_after_close(monkeypatch, store, tasks, crash_point, task=task)
+    assert tool.calls == [{"title": "Crash on save"}]
+    if crash_point != "after_session_status":
+        assert asyncio.run(store.load("bug-report")).status is SessionStatus.RUNNING
+
+    recovering = _app(
+        store, context_policy=_CONTEXT_CHANGES["context_selection"][1], tool=tool, task_store=tasks
+    )
+    request = IncompleteSessionRecoveryRequest(session_id="bug-report")
+    recovered = asyncio.run(recovering.recover_incomplete_session(request))
+    again = asyncio.run(recovering.recover_incomplete_session(request))
+
+    assert recovered.status is SessionStatus.FAILED
+    assert again.actions == (IncompleteSessionRecoveryAction.SKIPPED_TERMINAL,)
+    assert asyncio.run(store.load("bug-report")).status is SessionStatus.FAILED
+    assert tool.calls == [{"title": "Crash on save"}]
+    assert _counts(store) == {
+        EventType.TOOL_CALL_STARTED: 1,
+        EventType.MODEL_STARTED: 1,
+        EventType.SESSION_EXECUTION_PROFILE_REJECTED: 1,
+        EventType.TASK_FAILED: int(task),
+        EventType.SESSION_FAILED: 1,
+    }
+    if task:
+        assert asyncio.run(tasks.load_task("file-bug")).status is TaskStatus.FAILED
+
+
+def test_a_recovery_that_crashes_does_not_record_the_refusal_twice(monkeypatch) -> None:
+    store, tasks = InMemorySessionStore(), InMemoryTaskStore()
+    tool = _crash_after_close(monkeypatch, store, tasks, "before_rejection", task=True)
+    recovering = _app(
+        store, context_policy=_CONTEXT_CHANGES["context_selection"][1], tool=tool, task_store=tasks
+    )
+    request = IncompleteSessionRecoveryRequest(session_id="bug-report")
+    fail_task = tasks.fail_task
+
+    async def crash_after_task_failure(*args, **kwargs):
+        await fail_task(*args, **kwargs)
+        raise _Crash()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tasks, "fail_task", crash_after_task_failure)
+        with pytest.raises(_Crash):
+            asyncio.run(recovering.recover_incomplete_session(request))
+
+    # The first recovery fenced a new run epoch before it stopped.
+    recovered = asyncio.run(recovering.recover_incomplete_session(request))
+
+    assert recovered.actions == (IncompleteSessionRecoveryAction.FAILED,)
+    assert _counts(store) == {
+        EventType.TOOL_CALL_STARTED: 1,
+        EventType.MODEL_STARTED: 1,
+        EventType.SESSION_EXECUTION_PROFILE_REJECTED: 1,
+        EventType.TASK_FAILED: 1,
+        EventType.SESSION_FAILED: 1,
+    }
+
+
+def test_recovery_still_refuses_when_the_failure_path_reads_a_changed_class(
+    monkeypatch,
+) -> None:
+    store, tasks = InMemorySessionStore(), InMemoryTaskStore()
+    _crash_after_close(monkeypatch, store, tasks, "before_rejection", task=False)
+    tool = _FileBug(behavior_version="2")
+    recovering = _app(
+        store, context_policy=_CONTEXT_CHANGES["context_selection"][1], tool=tool, task_store=tasks
+    )
+
+    with pytest.raises(ExecutionProfileMismatchError) as refused:
+        asyncio.run(
+            recovering.recover_incomplete_session(
+                IncompleteSessionRecoveryRequest(session_id="bug-report")
+            )
+        )
+
+    assert "tool_implementations" in {c.value for c in refused.value.changed_component_classes}
+    assert tool.calls == []
+    assert asyncio.run(store.load("bug-report")).status is SessionStatus.RUNNING
+    assert _counts(store)[EventType.SESSION_FAILED] == 0
+
+
+def test_recovery_leaves_a_closed_approval_to_its_live_owner(monkeypatch) -> None:
+    import cayu.runtime._execution_profile_continuation as continuation
+
+    before, after = _CONTEXT_CHANGES["context_selection"]
+    store, tool = InMemorySessionStore(), _FileBug()
+    original = continuation.ExecutionProfileContinuation.validate
+
+    async def scenario():
+        requested = await _pause(_app(store, context_policy=before))
+        closed, release = asyncio.Event(), asyncio.Event()
+
+        async def validate(self, **kwargs):
+            if "deferred_component_classes" not in kwargs and "record_rejection" not in kwargs:
+                closed.set()
+                await release.wait()
+            return await original(self, **kwargs)
+
+        monkeypatch.setattr(continuation.ExecutionProfileContinuation, "validate", validate)
+        owner = asyncio.create_task(
+            _collect(
+                _app(store, context_policy=after, tool=tool).resolve_tool_approval(
+                    _approve(requested)
+                )
+            )
+        )
+        await closed.wait()
+        # A worker's sweep recovers only sessions whose owner went quiet.
+        recovered = await _app(store, context_policy=after, tool=tool).recover_incomplete_session(
+            IncompleteSessionRecoveryRequest(session_id="bug-report", inactive_for_seconds=60)
+        )
+        release.set()
+        return recovered, await owner
+
+    recovered, owned = asyncio.run(scenario())
+
+    assert recovered.actions == (IncompleteSessionRecoveryAction.SKIPPED_EXECUTION_OWNER,)
+    assert owned[-1].type is EventType.SESSION_FAILED
+    assert tool.calls == [{"title": "Crash on save"}]
+    assert _counts(store) == {
+        EventType.TOOL_CALL_STARTED: 1,
+        EventType.MODEL_STARTED: 1,
+        EventType.SESSION_EXECUTION_PROFILE_REJECTED: 1,
+        EventType.TASK_FAILED: 0,
+        EventType.SESSION_FAILED: 1,
+    }
+
+
+def test_an_approval_retry_replays_the_task_failure_recovery_wrote() -> None:
+    from tests.core.task_terminalization_conformance import task_backed_session_invocation
+
+    from cayu.runtime._continuation_task_failure import (
+        ApprovalTaskFailureIdentity,
+        approval_task_failure_receipt_matches,
+        approval_task_recovery_terminalization_request,
+        approval_task_terminalization_idempotency_key,
+    )
+
+    identity = ApprovalTaskFailureIdentity(
+        approval_id="approval-1",
+        tool_round_id="round-1",
+        tool_call_id="call-1",
+        resolution_request_digest="digest-1",
+    )
+
+    async def scenario() -> bool:
+        tasks = InMemoryTaskStore()
+        await tasks.create_task(TaskCreate(task_id="file-bug", type="file"))
+        claimed = await tasks.claim_task("worker-1", lease_seconds=1)
+        attached = await tasks.attach_task(
+            claimed.id,
+            session_id="bug-report",
+            session_invocation=await task_backed_session_invocation(
+                tasks, claimed.id, "bug-report"
+            ),
+            worker_id=claimed.worker_id,
+            claim_generation=claimed.claim_generation,
+        )
+        await asyncio.sleep(1.05)
+        # Recovery fails the task for the worker's expired claim.
+        await tasks.recover_attached_task_failure(
+            approval_task_recovery_terminalization_request(
+                task_id="file-bug",
+                task_worker_id="worker-1",
+                claim_generation=claimed.claim_generation,
+                session_id="bug-report",
+                identity=identity,
+            ),
+            session_id="bug-report",
+            session_instance_id=attached.session_instance_id,
+        )
+        # The worker's own retry of the approval then proves the same failure.
+        return approval_task_failure_receipt_matches(
+            receipt=await tasks.load_task_terminalization_receipt(
+                "file-bug",
+                approval_task_terminalization_idempotency_key(
+                    task_id="file-bug", session_id="bug-report", identity=identity
+                ),
+            ),
+            task=await tasks.load_task("file-bug"),
+            task_id="file-bug",
+            task_worker_id="worker-1",
+            task_handoff_id=attached.interrupted_handoff_id,
+            session_id="bug-report",
+            session_instance_id=attached.session_instance_id,
+            identity=identity,
+        )
+
+    assert asyncio.run(scenario())

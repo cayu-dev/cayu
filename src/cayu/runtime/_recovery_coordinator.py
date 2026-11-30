@@ -387,6 +387,7 @@ from cayu.sessions.recovery import (
 )
 from cayu.sessions.store import SessionStore
 from cayu.tasks._terminalization import _terminalize_claimed_task
+from cayu.tasks.records import Task
 from cayu.tasks.store import TaskStore
 from cayu.tools import _argument_publication as tool_argument_publication
 from cayu.tools.base import (
@@ -531,6 +532,15 @@ def _checkpoint_with_legacy_approval_round(
         )
     )
     return copied
+
+
+def _approval_failure_identity(request: ToolApprovalRequest) -> ApprovalTaskFailureIdentity:
+    return ApprovalTaskFailureIdentity(
+        approval_id=request.approval_id,
+        tool_round_id=request.tool_round_id,
+        tool_call_id=request.tool_call_id,
+        resolution_request_digest=approval_support.approval_resolution_request_digest(request),
+    )
 
 
 def _require_native_structured_output_support(
@@ -683,6 +693,8 @@ class RecoveryCoordinator:
         self._recovery_admission = recovery_admission
         self._provider_disposition = provider_disposition
         self._incomplete_recovery = incomplete_recovery
+        # Recovery settles a closed approval the profile refuses through the same path.
+        incomplete_recovery.bind_closed_approval_failure(self._finish_closed_approval_failure)
         self._session_store = session_store
         self._require_participant_execution = require_participant_execution
         self._foreground_gate_policy_owner = foreground_gate_policy_owner
@@ -2161,14 +2173,7 @@ class RecoveryCoordinator:
             if before_mutation is not None:
                 await before_mutation()
             closure_event = closure_records[0].event
-            identity = ApprovalTaskFailureIdentity(
-                approval_id=request.approval_id,
-                tool_round_id=request.tool_round_id,
-                tool_call_id=request.tool_call_id,
-                resolution_request_digest=(
-                    approval_support.approval_resolution_request_digest(request)
-                ),
-            )
+            identity = _approval_failure_identity(request)
             current_session = await self._recovery_ownership.require_session(loaded_session.id)
             task_failure_durable = bool(
                 task_id is not None
@@ -2228,8 +2233,13 @@ class RecoveryCoordinator:
                     budget_policy=budget_policy_snapshot,
                 )
                 async for event in self._finish_closed_approval_failure(
-                    request=request,
-                    task_id=task_id,
+                    identity=identity,
+                    fail_task=self._closed_approval_task_failure(
+                        request=request,
+                        identity=identity,
+                        task_id=task_id,
+                        session=current_session,
+                    ),
                     session=current_session,
                     closure_event=closure_event,
                     registered_agent=registered_agent,
@@ -5806,9 +5816,15 @@ class RecoveryCoordinator:
                 raise RuntimeError(
                     "Closed approval failure lost its deterministic closure event."
                 ) from exc
+            identity = _approval_failure_identity(request)
             async for event in self._finish_closed_approval_failure(
-                request=request,
-                task_id=pending_approval.task_id,
+                identity=identity,
+                fail_task=self._closed_approval_task_failure(
+                    request=request,
+                    identity=identity,
+                    task_id=pending_approval.task_id,
+                    session=session,
+                ),
                 session=session,
                 closure_event=clear_event,
                 registered_agent=registered_agent,
@@ -5994,11 +6010,62 @@ class RecoveryCoordinator:
             )
         return copy_event(event)
 
-    async def _finish_closed_approval_failure(
+    def _closed_approval_task_failure(
         self,
         *,
         request: ToolApprovalRequest,
+        identity: ApprovalTaskFailureIdentity,
         task_id: str | None,
+        session: Session,
+    ) -> Callable[[], Awaitable[Task]] | None:
+        """Fail the approval's task as the resolving owner, or replay that failure."""
+
+        if task_id is None:
+            return None
+
+        async def fail_task() -> Task:
+            task_store = self._task_store
+            if task_store is None:
+                raise RuntimeError("Attached approval failure requires a task store.")
+            if request.task_worker_id is not None:
+                return await _terminalize_claimed_task(
+                    task_store,
+                    approval_task_terminalization_request(
+                        task_id=task_id,
+                        task_worker_id=request.task_worker_id,
+                        task_handoff_id=request.task_handoff_id,
+                        session_id=session.id,
+                        identity=identity,
+                    ),
+                )
+            failure_payload = approval_task_failure_payload(
+                session_id=session.id, identity=identity
+            )
+            task = await load_direct_task_failure_replay(
+                task_store,
+                task_id=task_id,
+                session_id=session.id,
+                session_instance_id=session.instance_id,
+                expected_error=failure_payload,
+                claimed_terminalization_idempotency_key=(
+                    approval_task_terminalization_idempotency_key(
+                        task_id=task_id,
+                        session_id=session.id,
+                        identity=identity,
+                    )
+                ),
+            )
+            if task is not None:
+                return task
+            return await task_store.fail_task(task_id, failure_payload, worker_id=None)
+
+        return fail_task
+
+    async def _finish_closed_approval_failure(
+        self,
+        *,
+        identity: ApprovalTaskFailureIdentity,
+        fail_task: Callable[[], Awaitable[Task]] | None,
         session: Session,
         closure_event: Event,
         registered_agent: runtime_records.RegisteredAgentState,
@@ -6006,16 +6073,12 @@ class RecoveryCoordinator:
         execution_profile: ExecutionProfileIdentity,
         invocation_context: InvocationContext | None,
     ) -> AsyncGenerator[Event, None]:
-        """Finish one post-close approval failure through exact durable evidence."""
+        """Finish one post-close approval failure through exact durable evidence.
 
-        identity = ApprovalTaskFailureIdentity(
-            approval_id=request.approval_id,
-            tool_round_id=request.tool_round_id,
-            tool_call_id=request.tool_call_id,
-            resolution_request_digest=(
-                approval_support.approval_resolution_request_digest(request)
-            ),
-        )
+        ``fail_task`` makes the approval's task failure durable, or replays it,
+        before the session fails; ``None`` when the approval has no task.
+        """
+
         durable_terminal_event = await self._approval_failure_effect_is_durable(
             session=session,
             identity=identity,
@@ -6040,41 +6103,8 @@ class RecoveryCoordinator:
             session_id=session.id,
             identity=identity,
         )
-        if task_id is not None:
-            if self._task_store is None:
-                raise RuntimeError("Attached approval failure requires a task store.")
-            if request.task_worker_id is None:
-                task = await load_direct_task_failure_replay(
-                    self._task_store,
-                    task_id=task_id,
-                    session_id=session.id,
-                    session_instance_id=session.instance_id,
-                    expected_error=failure_payload,
-                    claimed_terminalization_idempotency_key=(
-                        approval_task_terminalization_idempotency_key(
-                            task_id=task_id,
-                            session_id=session.id,
-                            identity=identity,
-                        )
-                    ),
-                )
-                if task is None:
-                    task = await self._task_store.fail_task(
-                        task_id,
-                        failure_payload,
-                        worker_id=None,
-                    )
-            else:
-                task = await _terminalize_claimed_task(
-                    self._task_store,
-                    approval_task_terminalization_request(
-                        task_id=task_id,
-                        task_worker_id=request.task_worker_id,
-                        task_handoff_id=request.task_handoff_id,
-                        session_id=session.id,
-                        identity=identity,
-                    ),
-                )
+        if fail_task is not None:
+            task = await fail_task()
             task_failed_template = _recovery_task_event(
                 RecoveryTaskEventRequest(
                     event_type=EventType.TASK_FAILED,
