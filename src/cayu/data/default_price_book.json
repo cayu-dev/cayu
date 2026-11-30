@@ -1,7 +1,7 @@
 {
   "contextual_pricing_requirements": [],
-  "generated_at": "2026-11-26",
-  "price_book_version": "2026-11-26",
+  "generated_at": "2026-11-30",
+  "price_book_version": "2026-11-30",
   "prices": [
     {
       "aliases": [],
@@ -585,7 +585,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-10-29",
+            "as_of": "2026-11-30",
             "source": "official",
             "url": "https://prices.azure.com/api/retail/prices"
           }
@@ -660,7 +660,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-10-29",
+            "as_of": "2026-11-30",
             "source": "official",
             "url": "https://prices.azure.com/api/retail/prices"
           }
@@ -818,7 +818,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-10-29",
+            "as_of": "2026-11-30",
             "source": "official",
             "url": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json"
           }
@@ -942,9 +942,9 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-10-27",
+            "as_of": "2026-11-30",
             "source": "official",
-            "url": "https://ai.google.dev/gemini-api/docs/pricing"
+            "url": "https://aistudio.google.com/docs/pricing.md"
           }
         }
       ]
@@ -984,9 +984,9 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-10-27",
+            "as_of": "2026-11-30",
             "source": "official",
-            "url": "https://ai.google.dev/gemini-api/docs/pricing"
+            "url": "https://aistudio.google.com/docs/pricing.md"
           }
         }
       ]
@@ -1002,7 +1002,7 @@
       "schedules": [
         {
           "effective_from": null,
-          "effective_through": null,
+          "effective_through": "2026-11-29",
           "pricing": {
             "batch": {
               "cache_read_input_per_million": "0.02",
@@ -1026,6 +1026,34 @@
             "as_of": "2026-10-27",
             "source": "official",
             "url": "https://ai.google.dev/gemini-api/docs/pricing"
+          }
+        },
+        {
+          "effective_from": "2026-11-30",
+          "effective_through": null,
+          "pricing": {
+            "batch": {
+              "cache_read_input_per_million": "0.015",
+              "input_per_million": "0.15",
+              "max_input_tokens": null,
+              "output_per_million": "1.25"
+            },
+            "cache_write_1h_per_million": null,
+            "cache_write_5m_per_million": null,
+            "currency": "USD",
+            "standard": [
+              {
+                "cache_read_input_per_million": "0.03",
+                "input_per_million": "0.30",
+                "max_input_tokens": null,
+                "output_per_million": "2.50"
+              }
+            ]
+          },
+          "provenance": {
+            "as_of": "2026-11-30",
+            "source": "official",
+            "url": "https://aistudio.google.com/docs/pricing.md"
           }
         }
       ]
@@ -1062,9 +1090,9 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-10-27",
+            "as_of": "2026-11-30",
             "source": "official",
-            "url": "https://ai.google.dev/gemini-api/docs/pricing"
+            "url": "https://aistudio.google.com/docs/pricing.md"
           }
         },
         {
@@ -1129,9 +1157,9 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-10-29",
+            "as_of": "2026-11-30",
             "source": "official",
-            "url": "https://ai.google.dev/gemini-api/docs/pricing"
+            "url": "https://aistudio.google.com/docs/pricing.md"
           }
         },
         {
@@ -1157,9 +1185,48 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-10-29",
+            "as_of": "2026-11-30",
             "source": "official",
-            "url": "https://ai.google.dev/gemini-api/docs/pricing"
+            "url": "https://aistudio.google.com/docs/pricing.md"
+          }
+        }
+      ]
+    },
+    {
+      "aliases": [],
+      "cache_write_ttls": [],
+      "match": "exact",
+      "match_prefixes": [],
+      "model": "gemini-4-neon",
+      "pricing_context": null,
+      "provider_name": "google",
+      "schedules": [
+        {
+          "effective_from": "2026-11-30",
+          "effective_through": null,
+          "pricing": {
+            "batch": {
+              "cache_read_input_per_million": "0.075",
+              "input_per_million": "1.5",
+              "max_input_tokens": null,
+              "output_per_million": "7.5"
+            },
+            "cache_write_1h_per_million": null,
+            "cache_write_5m_per_million": null,
+            "currency": "USD",
+            "standard": [
+              {
+                "cache_read_input_per_million": "0.15",
+                "input_per_million": "3",
+                "max_input_tokens": null,
+                "output_per_million": "15"
+              }
+            ]
+          },
+          "provenance": {
+            "as_of": "2026-11-30",
+            "source": "official",
+            "url": "https://aistudio.google.com/docs/pricing.md"
           }
         }
       ]
@@ -1784,7 +1851,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-12",
+            "as_of": "2026-11-30",
             "source": "official",
             "url": "https://cloud.google.com/model-garden/partner-models/pricing"
           }
@@ -1826,9 +1893,9 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-10-27",
+            "as_of": "2026-11-30",
             "source": "official",
-            "url": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"
+            "url": "https://cloud.google.com/model-garden/partner-models/pricing"
           }
         }
       ]
@@ -1896,7 +1963,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-12",
+            "as_of": "2026-11-30",
             "source": "official",
             "url": "https://cloud.google.com/model-garden/partner-models/pricing"
           }
@@ -1963,7 +2030,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-12",
+            "as_of": "2026-11-30",
             "source": "official",
             "url": "https://cloud.google.com/model-garden/partner-models/pricing"
           }
@@ -2033,7 +2100,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-12",
+            "as_of": "2026-11-30",
             "source": "official",
             "url": "https://cloud.google.com/model-garden/partner-models/pricing"
           }
@@ -2075,7 +2142,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-12",
+            "as_of": "2026-11-30",
             "source": "official",
             "url": "https://cloud.google.com/model-garden/partner-models/pricing"
           }
@@ -2142,9 +2209,9 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-10-27",
+            "as_of": "2026-11-30",
             "source": "official",
-            "url": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"
+            "url": "https://cloud.google.com/model-garden/partner-models/pricing"
           }
         }
       ]

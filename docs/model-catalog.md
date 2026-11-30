@@ -97,6 +97,12 @@ starts on the verification date, October 29; earlier usage remains unpriced. The
 65,536-token default synchronous output limit. The optional million-token long-decode
 mode and explicit cache writes are not represented by this record.
 
+`gemini-4-neon` follows the same rules: implicit cache reads, Standard and Batch
+rates from the same pricing table, an initial schedule starting on its verification
+date, and the default synchronous output limit from its
+[model page](https://aistudio.google.com/docs/models/gemini-4-neon.md). Flex and
+Priority rates are not represented.
+
 Azure verification uses exact-model filters on the
 [Retail Prices API](https://prices.azure.com/api/retail/prices), for example
 `serviceName eq 'Foundry Models' and contains(meterName, '5.6 sol')`. Inspect all

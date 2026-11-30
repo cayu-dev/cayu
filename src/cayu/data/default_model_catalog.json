@@ -1,6 +1,6 @@
 {
-  "catalog_version": "2026-11-26",
-  "generated_at": "2026-11-26",
+  "catalog_version": "2026-11-30",
+  "generated_at": "2026-11-30",
   "models": [
     {
       "aliases": [],
@@ -415,7 +415,7 @@
       "model": "gpt-5.6-luna",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-10-29",
+        "as_of": "2026-11-30",
         "source": "official",
         "url": "https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure"
       },
@@ -448,7 +448,7 @@
       "model": "gpt-5.6-sol",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-10-29",
+        "as_of": "2026-11-30",
         "source": "official",
         "url": "https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure"
       },
@@ -512,7 +512,7 @@
       "model": "global.anthropic.claude-opus-5",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-10-29",
+        "as_of": "2026-11-30",
         "source": "official",
         "url": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-opus-5.html"
       },
@@ -580,9 +580,9 @@
       "model": "gemini-3.1-flash-lite",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-10-27",
+        "as_of": "2026-11-30",
         "source": "official",
-        "url": "https://ai.google.dev/gemini-api/docs/models/gemini-3.1-flash-lite"
+        "url": "https://aistudio.google.com/docs/models/gemini-3.1-flash-lite.md"
       },
       "provider_name": "google",
       "reasoning": true,
@@ -616,9 +616,9 @@
       "model": "gemini-3.1-pro-preview",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-10-27",
+        "as_of": "2026-11-30",
         "source": "official",
-        "url": "https://ai.google.dev/gemini-api/docs/models/gemini-3.1-pro-preview"
+        "url": "https://aistudio.google.com/docs/models/gemini-3.1-pro-preview.md"
       },
       "provider_name": "google",
       "reasoning": true,
@@ -650,9 +650,9 @@
       "model": "gemini-3.5-flash-lite",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-10-27",
+        "as_of": "2026-11-30",
         "source": "official",
-        "url": "https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite"
+        "url": "https://aistudio.google.com/docs/models/gemini-3.5-flash-lite.md"
       },
       "provider_name": "google",
       "reasoning": true,
@@ -684,9 +684,9 @@
       "model": "gemini-3.8-flash",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-10-27",
+        "as_of": "2026-11-30",
         "source": "official",
-        "url": "https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash"
+        "url": "https://aistudio.google.com/docs/models/gemini-3.8-flash.md"
       },
       "provider_name": "google",
       "reasoning": true,
@@ -718,9 +718,43 @@
       "model": "gemini-4-argon",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-10-29",
+        "as_of": "2026-11-30",
         "source": "official",
-        "url": "https://ai.google.dev/gemini-api/docs/models/gemini-4-argon"
+        "url": "https://aistudio.google.com/docs/models/gemini-4-argon.md"
+      },
+      "provider_name": "google",
+      "reasoning": true,
+      "release_date": null,
+      "retirement_date": null,
+      "structured_output": true,
+      "tool_calling": true
+    },
+    {
+      "aliases": [],
+      "context_window": 1048576,
+      "deprecated": false,
+      "family": "gemini-neon",
+      "hosted_web_search": false,
+      "knowledge_cutoff": null,
+      "match": "exact",
+      "match_prefixes": [],
+      "max_output_tokens": 65536,
+      "modalities_in": [
+        "text",
+        "image",
+        "audio",
+        "video",
+        "pdf"
+      ],
+      "modalities_out": [
+        "text"
+      ],
+      "model": "gemini-4-neon",
+      "prompt_caching": true,
+      "provenance": {
+        "as_of": "2026-11-30",
+        "source": "official",
+        "url": "https://aistudio.google.com/docs/models/gemini-4-neon.md"
       },
       "provider_name": "google",
       "reasoning": true,
@@ -1065,7 +1099,7 @@
       "model": "claude-fable-5",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-10-29",
+        "as_of": "2026-11-30",
         "source": "official",
         "url": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/fable-5"
       },
@@ -1097,7 +1131,7 @@
       "model": "claude-haiku-5-5",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-10-27",
+        "as_of": "2026-11-30",
         "source": "official",
         "url": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/haiku-5-5"
       },
@@ -1132,7 +1166,7 @@
       "model": "claude-opus-4-8",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-10-29",
+        "as_of": "2026-11-30",
         "source": "official",
         "url": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/opus-4-8"
       },
@@ -1164,7 +1198,7 @@
       "model": "claude-opus-5",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-10-29",
+        "as_of": "2026-11-30",
         "source": "official",
         "url": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/opus-5"
       },
@@ -1199,7 +1233,7 @@
       "model": "claude-sonnet-4-6",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-10-29",
+        "as_of": "2026-11-30",
         "source": "official",
         "url": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/sonnet-4-6"
       },
@@ -1234,7 +1268,7 @@
       "model": "claude-sonnet-5",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-10-29",
+        "as_of": "2026-11-30",
         "source": "official",
         "url": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/sonnet-5"
       },
@@ -1266,7 +1300,7 @@
       "model": "claude-sonnet-5-5",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-10-27",
+        "as_of": "2026-11-30",
         "source": "official",
         "url": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/sonnet-5-5"
       },

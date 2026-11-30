@@ -618,3 +618,30 @@ def test_argon_catalog_and_batch_schedule_scope():
         ) == tuple(map(Decimal, rates))
         assert schedule.pricing.cache_write_5m_per_million is None
         assert schedule.pricing.cache_write_1h_per_million is None
+
+
+def test_neon_catalog_record_and_first_schedule():
+    catalog = default_model_catalog()
+    model = catalog.resolve(provider_name="google", model="gemini-4-neon")
+    assert model is not None
+    assert model.context_window == 1_048_576
+    assert model.max_output_tokens == 65_536  # Default synchronous limit, not long decode.
+    assert model.prompt_caching and model.tool_calling and model.structured_output
+    assert not model.hosted_web_search
+    price = next(p for p in default_price_book().prices if p.model == "gemini-4-neon")
+    assert price.schedule_on(date(2026, 11, 29)) is None
+    schedule = price.schedule_on(date(2026, 11, 30))
+    assert schedule is not None and schedule.pricing.batch is not None
+    (standard,) = schedule.pricing.standard
+    assert (
+        standard.input_per_million,
+        standard.output_per_million,
+        standard.cache_read_input_per_million,
+    ) == (Decimal("3"), Decimal("15"), Decimal("0.15"))
+    batch = schedule.pricing.batch
+    assert (
+        batch.input_per_million,
+        batch.output_per_million,
+        batch.cache_read_input_per_million,
+    ) == (Decimal("1.5"), Decimal("7.5"), Decimal("0.075"))
+    assert schedule.pricing.cache_write_5m_per_million is None
