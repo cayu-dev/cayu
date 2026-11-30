@@ -213,6 +213,30 @@ def test_release_policy_rejects_non_official_provider_host() -> None:
         validate_catalog(candidate, today=date.fromisoformat(catalog.generated_at))
 
 
+def test_release_policy_accepts_google_docs_on_their_current_host() -> None:
+    # Google's Gemini API docs moved from ai.google.dev to aistudio.google.com.
+    catalog = default_model_catalog()
+    index, model = next(
+        (index, model)
+        for index, model in enumerate(catalog.models)
+        if model.provider_name == "google"
+    )
+    moved = model.model_copy(
+        update={
+            "provenance": model.provenance.model_copy(
+                update={"url": "https://aistudio.google.com/docs/pricing"}
+            )
+        }
+    )
+    models = list(catalog.models)
+    models[index] = moved
+
+    validate_catalog(
+        catalog.model_copy(update={"models": tuple(models)}),
+        today=date.fromisoformat(catalog.generated_at),
+    )
+
+
 def test_release_policy_rejects_provider_owned_but_unapproved_subdomain() -> None:
     catalog = default_model_catalog()
     index, model = next(

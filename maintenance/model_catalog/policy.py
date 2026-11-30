@@ -38,7 +38,7 @@ OFFICIAL_HOSTS = {
     "bedrock": frozenset(
         {"aws.amazon.com", "docs.aws.amazon.com", "pricing.us-east-1.amazonaws.com"}
     ),
-    "google": frozenset({"ai.google.dev"}),
+    "google": frozenset({"ai.google.dev", "aistudio.google.com"}),
     "openai": frozenset({"developers.openai.com", "openai.com", "platform.openai.com"}),
     "vertex": frozenset({"cloud.google.com", "docs.cloud.google.com"}),
 }
