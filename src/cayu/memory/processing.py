@@ -146,7 +146,8 @@ class AgentRecallProcessorConfig(_AgentRecallModel):
     candidate_limit: int = 20
     source_max_bytes: int = 64_000
     max_record_bytes: int = 8_000
-    semantic_timeout_seconds: float = 1.0
+    # No deadline by default; see RecallEngineConfig.source_timeout_seconds.
+    semantic_timeout_seconds: float | None = None
     lineage_limit: int = 0
     lineage_candidate_limit: int = 10
     lineage_max_bytes: int = 8_192
@@ -210,7 +211,9 @@ class AgentRecallProcessorConfig(_AgentRecallModel):
 
     @field_validator("semantic_timeout_seconds", mode="before")
     @classmethod
-    def validate_semantic_timeout(cls, value: object) -> float:
+    def validate_semantic_timeout(cls, value: object) -> float | None:
+        if value is None:
+            return None
         if isinstance(value, bool) or not isinstance(value, int | float):
             raise ValueError("`semantic_timeout_seconds` must be a number.")
         result = float(value)

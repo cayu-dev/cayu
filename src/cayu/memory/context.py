@@ -171,6 +171,42 @@ _AUTOMATIC_RECALL_POLICY_ACTIVE: ContextVar[bool] = ContextVar(
 _MEMORY_MANIFEST_TOKEN_ESTIMATOR = ObservedDeltaContextEstimator()
 
 
+# The execution profile pins what shapes recalled content, so the identity lists
+# its fields explicitly. Deadlines and scheduling only decide whether, or how
+# fast, a lookup runs. A new field joins one set or the other, never both.
+_SOURCE_IDENTITY_FIELDS = frozenset(
+    {
+        "include_knowledge",
+        "include_transcript",
+        "knowledge_required",
+        "transcript_required",
+        "knowledge_namespace",
+        "knowledge_candidate_limit",
+        "transcript_candidate_limit",
+        "knowledge_max_bytes",
+        "knowledge_max_record_bytes",
+        "transcript_max_bytes",
+        "transcript_max_records_scanned",
+        "recent_conversation_items",
+        "recent_conversation_bytes",
+    }
+)
+_SOURCE_OPERATIONAL_FIELDS = frozenset({"semantic_timeout_seconds"})
+_ENGINE_IDENTITY_FIELDS = frozenset(
+    {"max_source_result_bytes", "max_result_bytes", "engine_version"}
+)
+_ENGINE_OPERATIONAL_FIELDS = frozenset(
+    {"source_timeout_seconds", "overall_timeout_seconds", "max_parallel_sources"}
+)
+# Earlier releases kept every setting in the identity, with these deadlines
+# where an unset one now means none.
+_LEGACY_DEFAULT_TIMEOUTS = {
+    "semantic_timeout_seconds": 1.0,
+    "source_timeout_seconds": 2.0,
+    "overall_timeout_seconds": 5.0,
+}
+
+
 class AutomaticRecallSourceConfig(BaseModel):
     """Immutable source membership and work bounds for automatic recall."""
 
@@ -192,7 +228,8 @@ class AutomaticRecallSourceConfig(BaseModel):
     knowledge_max_record_bytes: int = 8_000
     transcript_max_bytes: int = 64_000
     transcript_max_records_scanned: int = 10_000
-    semantic_timeout_seconds: float = 1.0
+    # No deadline by default; see RecallEngineConfig.source_timeout_seconds.
+    semantic_timeout_seconds: float | None = None
     recent_conversation_items: int = 8
     recent_conversation_bytes: int = 16_000
 
@@ -238,7 +275,9 @@ class AutomaticRecallSourceConfig(BaseModel):
 
     @field_validator("semantic_timeout_seconds", mode="before")
     @classmethod
-    def validate_semantic_timeout(cls, value: Any) -> float:
+    def validate_semantic_timeout(cls, value: Any) -> float | None:
+        if value is None:
+            return None
         if isinstance(value, bool) or not isinstance(value, int | float):
             raise ValueError("`semantic_timeout_seconds` must be a number.")
         result = require_finite(float(value), "semantic_timeout_seconds")
@@ -482,8 +521,29 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
         }
 
     def configuration_material(self) -> dict[str, Any]:
-        """Return the complete behavior identity for automatic recall."""
+        """Return the automatic-recall identity: every setting that shapes recalled content."""
 
+        return self._configuration_material(
+            sources=self.sources.model_dump(mode="json", include=set(_SOURCE_IDENTITY_FIELDS)),
+            engine_config=self.engine_config.model_dump(
+                mode="json", include=set(_ENGINE_IDENTITY_FIELDS)
+            ),
+        )
+
+    def legacy_configuration_material(self) -> dict[str, Any]:
+        """Return the identity earlier releases computed for this configuration."""
+
+        sources = self.sources.model_dump(mode="json")
+        engine_config = self.engine_config.model_dump(mode="json")
+        for settings in (sources, engine_config):
+            for name, legacy_default in _LEGACY_DEFAULT_TIMEOUTS.items():
+                if name in settings and settings[name] is None:
+                    settings[name] = legacy_default
+        return self._configuration_material(sources=sources, engine_config=engine_config)
+
+    def _configuration_material(
+        self, *, sources: dict[str, Any], engine_config: dict[str, Any]
+    ) -> dict[str, Any]:
         return {
             "kind": "automatic_recall",
             "query_resolution_version": QUERY_RESOLUTION_VERSION,
@@ -491,9 +551,9 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
             "version": 1,
             "admission_policy": self.admission_policy.model_dump(mode="json"),
             "fusion_config": self.fusion_config.model_dump(mode="json"),
-            "sources": self.sources.model_dump(mode="json"),
+            "sources": sources,
             **self._custom_source_configuration(),
-            "engine_config": self.engine_config.model_dump(mode="json"),
+            "engine_config": engine_config,
             "delta_policy": (
                 None if self.delta_policy is None else self.delta_policy.model_dump(mode="json")
             ),

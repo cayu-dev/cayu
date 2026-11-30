@@ -737,8 +737,12 @@ class RecallSource(ABC):
 class RecallEngineConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
-    source_timeout_seconds: float = 2.0
-    overall_timeout_seconds: float = 5.0
+    # No deadline by default (opt in with a number). Neither value can be derived
+    # from the lookup it bounds: a fixed one measures event-loop load, not the
+    # lookup. A run's execution_deadline, or a task's time limit, bounds the
+    # context build that runs recall; without one, nothing else does.
+    source_timeout_seconds: float | None = None
+    overall_timeout_seconds: float | None = None
     max_parallel_sources: int = 4
     max_source_result_bytes: int = 256_000
     max_result_bytes: int = 128_000
@@ -746,7 +750,9 @@ class RecallEngineConfig(BaseModel):
 
     @field_validator("source_timeout_seconds", "overall_timeout_seconds", mode="before")
     @classmethod
-    def validate_timeout(cls, value, info) -> float:
+    def validate_timeout(cls, value, info) -> float | None:
+        if value is None:
+            return None
         if isinstance(value, bool) or not isinstance(value, int | float):
             raise ValueError(f"`{info.field_name}` must be a number.")
         value = require_finite(float(value), info.field_name)
@@ -1167,13 +1173,26 @@ class RecallEngine:
             except Exception:
                 return _SourceExecution(registration=registration, failure_code="failed")
 
+        tasks = [
+            asyncio.create_task(run_source(registration), name="cayu-recall-source")
+            for registration in self._sources
+        ]
         try:
-            async with asyncio.timeout(self._config.overall_timeout_seconds):
-                executions = await asyncio.gather(
-                    *(run_source(registration) for registration in self._sources)
-                )
-        except TimeoutError as exc:
-            raise RecallSourceUnavailable("recall_engine", "overall_timeout") from exc
+            await asyncio.wait(tasks, timeout=self._config.overall_timeout_seconds)
+        finally:
+            # Past the overall deadline (or on cancellation), unfinished sources
+            # stop; finished ones keep their results.
+            unfinished = [task for task in tasks if not task.done()]
+            for task in unfinished:
+                task.cancel()
+            if unfinished:
+                await asyncio.gather(*unfinished, return_exceptions=True)
+        executions = [
+            _SourceExecution(registration=registration, failure_code="timeout")
+            if task in unfinished
+            else task.result()
+            for registration, task in zip(self._sources, tasks, strict=True)
+        ]
         required_failure = next(
             (
                 execution
@@ -1525,7 +1544,7 @@ class KnowledgeRecallSource(RecallSource):
         candidate_limit: int = 20,
         max_bytes: int = 64_000,
         max_record_bytes: int = 8_000,
-        semantic_timeout_seconds: float = 1.0,
+        semantic_timeout_seconds: float | None = None,
         lineage_limit: int = 0,
         lineage_candidate_limit: int = 10,
         lineage_max_bytes: int = MAX_KNOWLEDGE_RELATION_BYTES,
@@ -1537,16 +1556,19 @@ class KnowledgeRecallSource(RecallSource):
             raise ValueError("max_bytes must be a positive integer.")
         if type(max_record_bytes) is not int or not 1 <= max_record_bytes <= max_bytes:
             raise ValueError("max_record_bytes must be positive and cannot exceed max_bytes.")
-        if isinstance(semantic_timeout_seconds, bool) or not isinstance(
-            semantic_timeout_seconds, int | float
-        ):
-            raise ValueError("semantic_timeout_seconds must be a number.")
-        semantic_timeout_seconds = require_finite(
-            float(semantic_timeout_seconds),
-            "semantic_timeout_seconds",
-        )
-        if not 0 < semantic_timeout_seconds <= 60:
-            raise ValueError("semantic_timeout_seconds must be greater than 0 and at most 60.")
+        # None (the default) sets no deadline on the semantic lane; see
+        # RecallEngineConfig.source_timeout_seconds for why.
+        if semantic_timeout_seconds is not None:
+            if isinstance(semantic_timeout_seconds, bool) or not isinstance(
+                semantic_timeout_seconds, int | float
+            ):
+                raise ValueError("semantic_timeout_seconds must be a number or None.")
+            semantic_timeout_seconds = require_finite(
+                float(semantic_timeout_seconds),
+                "semantic_timeout_seconds",
+            )
+            if not 0 < semantic_timeout_seconds <= 60:
+                raise ValueError("semantic_timeout_seconds must be greater than 0 and at most 60.")
         if (
             type(lineage_limit) is not int
             or not 0 <= lineage_limit <= RECALL_MAX_LINEAGE_LINKS_PER_RECORD
@@ -1863,7 +1885,7 @@ class KnowledgeFrontierRecallSource(KnowledgeRecallSource):
         candidate_limit: int = 20,
         max_bytes: int = 64_000,
         max_record_bytes: int = 8_000,
-        semantic_timeout_seconds: float = 1.0,
+        semantic_timeout_seconds: float | None = None,
         lineage_limit: int = 0,
         lineage_candidate_limit: int = 10,
         lineage_max_bytes: int = MAX_KNOWLEDGE_RELATION_BYTES,
@@ -1930,7 +1952,7 @@ class KnowledgeRevisionRecallSource(KnowledgeRecallSource):
         candidate_limit: int = 20,
         max_bytes: int = 64_000,
         max_record_bytes: int = 8_000,
-        semantic_timeout_seconds: float = 1.0,
+        semantic_timeout_seconds: float | None = None,
         lineage_limit: int = 0,
         lineage_candidate_limit: int = 10,
         lineage_max_bytes: int = MAX_KNOWLEDGE_RELATION_BYTES,

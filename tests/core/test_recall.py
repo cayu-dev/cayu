@@ -330,39 +330,95 @@ def test_recall_engine_reports_optional_failure_and_fails_closed_when_required()
     assert caught.value.code == "failed"
 
 
-def test_recall_engine_cancels_outstanding_source_work_at_global_timeout() -> None:
-    class BlockingSource(RecallSource):
-        name = "blocking"
-        channel_names = ("blocking.lexical",)
+class _BlockingRecallSource(RecallSource):
+    name = "blocking"
+    channel_names = ("blocking.lexical",)
 
-        def __init__(self) -> None:
-            super().__init__(required=False, candidate_limit=1)
-            self.started = asyncio.Event()
-            self.cancelled = asyncio.Event()
+    def __init__(self, *, required: bool = False) -> None:
+        super().__init__(required=required, candidate_limit=1)
+        self.started = asyncio.Event()
+        self.cancelled = asyncio.Event()
 
-        async def retrieve(self, situation: RecallSituation) -> RecallSourceResult:
-            del situation
-            self.started.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                self.cancelled.set()
+    async def retrieve(self, situation: RecallSituation) -> RecallSourceResult:
+        del situation
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.cancelled.set()
+        raise AssertionError("unreachable")
 
+
+def test_recall_engine_sets_no_deadline_by_default() -> None:
+    config = RecallEngineConfig()
+    assert config.source_timeout_seconds is None
+    assert config.overall_timeout_seconds is None
+    store = InMemoryKnowledgeStore()
+    assert KnowledgeRecallSource(store)._semantic_timeout_seconds is None
+
+
+def test_recall_engine_overall_timeout_keeps_finished_sources() -> None:
     async def run() -> None:
-        source = BlockingSource()
+        blocking = _BlockingRecallSource()
         engine = RecallEngine(
-            (source,),
-            fusion_config=_fusion_config("blocking.lexical"),
-            config=RecallEngineConfig(
-                source_timeout_seconds=1,
-                overall_timeout_seconds=0.01,
+            (
+                blocking,
+                _StaticRecallSource(
+                    name="finished", channel="finished.lexical", record_id="f", required=False
+                ),
             ),
+            fusion_config=_fusion_config("blocking.lexical", "finished.lexical"),
+            config=RecallEngineConfig(overall_timeout_seconds=0.05),
+        )
+        result = await engine.recall(_situation())
+        assert blocking.started.is_set()
+        assert blocking.cancelled.is_set()
+        assert [candidate.record.identity.record_id for candidate in result.candidates] == ["f"]
+        statuses = {
+            source.source: (source.status, source.failure_code) for source in result.sources
+        }
+        assert statuses == {
+            "blocking": (RecallSourceStatus.UNAVAILABLE, "timeout"),
+            "finished": (RecallSourceStatus.COMPLETE, None),
+        }
+        assert result.truncated is True
+
+    asyncio.run(run())
+
+
+def test_recall_engine_overall_timeout_fails_closed_on_unfinished_required_source() -> None:
+    async def run() -> None:
+        blocking = _BlockingRecallSource(required=True)
+        engine = RecallEngine(
+            (
+                blocking,
+                _StaticRecallSource(
+                    name="finished", channel="finished.lexical", record_id="f", required=False
+                ),
+            ),
+            fusion_config=_fusion_config("blocking.lexical", "finished.lexical"),
+            config=RecallEngineConfig(overall_timeout_seconds=0.05),
         )
         with pytest.raises(RecallSourceUnavailable) as caught:
             await engine.recall(_situation())
-        assert caught.value.code == "overall_timeout"
-        assert source.started.is_set()
-        assert source.cancelled.is_set()
+        assert (caught.value.source, caught.value.code) == ("blocking", "timeout")
+        assert blocking.cancelled.is_set()
+
+    asyncio.run(run())
+
+
+def test_recall_engine_source_timeout_applies_without_an_overall_deadline() -> None:
+    async def run() -> None:
+        blocking = _BlockingRecallSource()
+        engine = RecallEngine(
+            (blocking,),
+            fusion_config=_fusion_config("blocking.lexical"),
+            config=RecallEngineConfig(source_timeout_seconds=0.05, overall_timeout_seconds=None),
+        )
+        result = await engine.recall(_situation())
+        assert blocking.cancelled.is_set()
+        assert result.sources[0].status is RecallSourceStatus.UNAVAILABLE
+        assert result.sources[0].failure_code == "timeout"
 
     asyncio.run(run())
 
