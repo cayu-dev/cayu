@@ -129,6 +129,16 @@ def test_azure_gpt_5_4_prices_include_published_batch_rates(
 _VERIFICATION_DATE = date(2026, 7, 13)
 
 
+def _price_on_verification_date() -> ModelPrice:
+    # A refresh can drop or reorder entries, and a newer model's schedule may start after
+    # the verification date, so pick the first price that has one in effect then.
+    return next(
+        price
+        for price in default_price_book().prices
+        if price.schedule_on(_VERIFICATION_DATE) is not None
+    )
+
+
 def _pricing(price: ModelPrice):
     schedule = price.schedule_on(_VERIFICATION_DATE)
     assert schedule is not None
@@ -297,7 +307,8 @@ def test_price_policy_freshness_applies_only_to_the_active_schedule() -> None:
 
 def test_release_policy_rejects_zero_and_implausibly_large_prices() -> None:
     price_book = default_price_book()
-    original_price = price_book.prices[0]
+    original_price = _price_on_verification_date()
+    original_index = price_book.prices.index(original_price)
     for price, message in (("0", "greater than zero"), ("1001", "exceeds 1000")):
         original_pricing = _pricing(original_price)
         tier = original_pricing.base().model_copy(update={"input_per_million": Decimal(price)})
@@ -305,7 +316,9 @@ def test_release_policy_rejects_zero_and_implausibly_large_prices() -> None:
             original_price,
             original_pricing.model_copy(update={"standard": (tier,)}),
         )
-        candidate = price_book.model_copy(update={"prices": (changed, *price_book.prices[1:])})
+        prices = list(price_book.prices)
+        prices[original_index] = changed
+        candidate = price_book.model_copy(update={"prices": tuple(prices)})
         with pytest.raises(ValueError, match=message):
             validate_price_book(
                 candidate,
@@ -315,7 +328,7 @@ def test_release_policy_rejects_zero_and_implausibly_large_prices() -> None:
 
 def test_automated_price_changes_flag_large_deltas() -> None:
     model = default_model_catalog().models[0]
-    price = default_price_book().prices[0]
+    price = _price_on_verification_date()
     pricing = _pricing(price)
     tier = pricing.base().model_copy(
         update={"input_per_million": pricing.base().input_per_million * 5}
@@ -327,7 +340,8 @@ def test_automated_price_changes_flag_large_deltas() -> None:
 
     warnings = suspicious_price_changes(model, model, price, changed_price)
 
-    assert any("schedule[0].standard[0].input changed" in warning for warning in warnings)
+    index = price.schedules.index(price.schedule_on(_VERIFICATION_DATE))
+    assert any(f"schedule[{index}].standard[0].input changed" in warning for warning in warnings)
 
 
 def test_catalog_policy_bounds_context_window_updates() -> None:
