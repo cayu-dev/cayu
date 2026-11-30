@@ -36,6 +36,7 @@ from cayu.egress.grants import VirtualCredentialGrant
 from cayu.egress.kubernetes_sandbox_adapter import DEFAULT_PREFLIGHT_TIMEOUT_SECONDS
 from cayu.egress.proxy_server import (
     DEFAULT_EGRESS_PROXY_MAX_CONNECTIONS,
+    MAX_EGRESS_PROXY_MAX_CONNECTIONS,
     SessionCertificateAuthority,
     validate_egress_proxy_max_connections,
 )
@@ -112,6 +113,14 @@ class CloudAgentBrokerEgressAdapter(SandboxEgressAdapter):
     closes or the sandbox is lost. Every other execution capability follows
     the record's guarantees, as for any brokered sandbox.
 
+    The listener serves the proxy's usual default number of connections at once,
+    raised to Cloud's tunnel limit for the sandbox (``egress.tunnel_limit`` in the
+    ready record) when that is higher, since each of the sandbox's tunnels reaches
+    it as one connection and Cloud enforces the limit itself. It is never lowered
+    below the default: a connection's slot here frees only after Cloud has freed
+    its tunnel. A Cayu Cloud that doesn't publish the limit keeps the default.
+    ``max_connections`` replaces all of this with a fixed cap.
+
     Creation isn't recoverable by another process, and there is no reconnect:
     the sandbox trusts only this process's session CA. A sandbox whose creating
     process stops reaches nothing from then on, is never renewed, and Cloud
@@ -130,7 +139,7 @@ class CloudAgentBrokerEgressAdapter(SandboxEgressAdapter):
         lease_seconds: int = DEFAULT_LEASE_SECONDS,
         ready_timeout_s: float = DEFAULT_READY_TIMEOUT_SECONDS,
         preflight_timeout_s: int = DEFAULT_PREFLIGHT_TIMEOUT_SECONDS,
-        max_connections: int = DEFAULT_EGRESS_PROXY_MAX_CONNECTIONS,
+        max_connections: int | None = None,
         loop: asyncio.AbstractEventLoop | None = None,
         proxy_server_factory: ProxyServerFactory = DEFAULT_PROXY_SERVER_FACTORY,
     ) -> None:
@@ -147,8 +156,10 @@ class CloudAgentBrokerEgressAdapter(SandboxEgressAdapter):
         self.lease_seconds = validate_lease_seconds(lease_seconds)
         self.ready_timeout_s = float(ready_timeout_s)
         self.preflight_timeout_s = preflight_timeout_s
-        self.max_connections = validate_egress_proxy_max_connections(
-            max_connections, "max_connections"
+        self.max_connections = (
+            None
+            if max_connections is None
+            else validate_egress_proxy_max_connections(max_connections, "max_connections")
         )
         self.loop = loop
         self.proxy_server_factory = proxy_server_factory
@@ -238,7 +249,9 @@ class CloudAgentBrokerEgressAdapter(SandboxEgressAdapter):
                     loop=loop,
                     host=host,
                     port=port,
-                    max_workers=self.max_connections,
+                    # Room to follow Cloud's tunnel limit up to the proxy's ceiling;
+                    # its worker threads start only as connections need them.
+                    max_workers=self.max_connections or MAX_EGRESS_PROXY_MAX_CONNECTIONS,
                     transport_auth_token=token.encode("ascii"),
                     agent_broker_listener=True,
                     authority=authority,
@@ -252,6 +265,9 @@ class CloudAgentBrokerEgressAdapter(SandboxEgressAdapter):
                         continue
                     raise
                 server.adopt_authority_ownership(authority)
+                if self.max_connections is None:
+                    # No one has the port before the create names it to Cloud.
+                    server.limit_connections(DEFAULT_EGRESS_PROXY_MAX_CONNECTIONS)
                 return server
             raise UnsupportedEgressError(
                 "Cayu Cloud agent broker egress found every port from "
@@ -293,6 +309,18 @@ class CloudAgentBrokerEgressAdapter(SandboxEgressAdapter):
         try:
             record = await self.client.wait_until_ready(record.id, timeout_s=self.ready_timeout_s)
             _verify_record(record, listener, certificate)
+            tunnel_limit = record.egress.tunnel_limit
+            if self.max_connections is None and tunnel_limit is not None:
+                # Never below the default: a handler frees its slot only once it
+                # returns, after Cloud has freed the tunnel, so a cap at a small
+                # limit would refuse tunnels Cloud accepted, and Cloud enforces its
+                # limit itself.
+                listener.server.limit_connections(
+                    max(
+                        DEFAULT_EGRESS_PROXY_MAX_CONNECTIONS,
+                        min(tunnel_limit, MAX_EGRESS_PROXY_MAX_CONNECTIONS),
+                    )
+                )
             if listener.server.authenticated_transports < 1:
                 raise UnsupportedEgressError(
                     "Cayu Cloud never authenticated to the agent broker listener."

@@ -1564,9 +1564,17 @@ the session's upstream entry, which must be a non-public IPv4 address. Until bot
 pass the listener reads nothing more and answers nothing: a handshake or preamble
 over the proxy's usual time and size limits for a TLS handshake and a request
 head, a wrong token, a missing or malformed upstream or a repeated header closes
-the connection. So does a connection over the listener's connection limit
-(`max_connections`, the proxy's usual default), which covers connections before
-and after authentication, as on the other listeners. Each such close is logged as
+the connection. So does a connection over the listener's connection limit, which
+covers connections before and after authentication, as on the other listeners.
+The limit is the proxy's usual default. Once the sandbox is ready it is raised to
+the sandbox's tunnel limit as Cloud reports it (`egress.tunnel_limit`,
+`SandboxEgress.tunnel_limit`) when that is higher, up to the proxy's ceiling of
+512, since each of the sandbox's tunnels reaches the listener as one connection
+and Cloud enforces the limit itself. It is never lowered below the default: a
+connection's slot on the listener frees only once its handler returns, after
+Cloud has freed the tunnel. A Cayu Cloud that doesn't report the limit keeps the
+default; `CloudAgentBrokerEgressAdapter(max_connections=...)` sets a fixed limit
+instead. Each such close is logged as
 a warning from `cayu.egress.proxy_server` that names the limit or check, so a
 legitimate connection that was refused can be told apart; nothing the peer sent is
 logged. The token is compared in constant time, and each sandbox's listener has
@@ -1585,9 +1593,11 @@ Cloud in the clear is never what Cloud proves itself with. The transport reads n
 proxy settings from the environment, never retries or connects directly, and
 follows no redirect; a request that didn't come in on such a connection fails,
 the entry's 403 is a `destination_denied` refusal and any other answer a 502
-`upstream_entry_refused`, each with the entry's status and reason phrase in its
-reason (Cloud names its own reason, such as `upstream_tunnel_limit`, in the
-sandbox's `sandbox_egress_refused` log lines). The exchange has no bound of its
+`upstream_entry_refused`, each with the entry's status and reason code (its
+`Cayu-Refusal-Reason` header, also on `AgentBrokerEntryRefusedError.code`) in its
+reason, or its reason phrase when it names none: a connection over the tunnel
+limit, or a Cayu Cloud that predates the codes, whose reason is then only in the
+sandbox's `sandbox_egress_refused` log lines. The exchange has no bound of its
 own beyond the upstream's total deadline and HTTPX's per-step timeouts. Routes to private origins (`HttpxUpstream(routes=...)`)
 can't work through the entry, which reaches only public addresses. A factory whose
 upstream is anything else is refused before a listener starts, since that

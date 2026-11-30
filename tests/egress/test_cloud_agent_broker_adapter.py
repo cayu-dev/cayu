@@ -593,3 +593,48 @@ def test_a_full_port_range_is_refused_after_trying_every_port(tmp_path: Path) ->
 
     asyncio.run(run())
     assert sorted(attempts) == list(range(32768, 61000))
+
+
+@pytest.mark.parametrize(
+    ("tunnel_limit", "max_connections", "expected"),
+    [
+        (100, None, 100),
+        # A limit under the default keeps the default: Cloud enforces it itself.
+        (7, None, 64),
+        # A limit past the proxy's thread ceiling is served up to the ceiling.
+        (100_000, None, 512),
+        # A Cayu Cloud that doesn't report the limit keeps the proxy's usual default.
+        (None, None, 64),
+        # A fixed cap is kept as given.
+        (7, 5, 5),
+    ],
+    ids=["published", "under-default", "past-ceiling", "unpublished", "fixed"],
+)
+def test_the_listener_serves_as_many_connections_as_clouds_tunnel_limit(
+    tmp_path: Path, tunnel_limit: int | None, max_connections: int | None, expected: int
+) -> None:
+    async def run() -> tuple[int, int, int | None]:
+        async with (
+            FakeOrigin() as origin,
+            FakeUpstreamEntry("127.0.0.1", "", origin) as entry,
+        ):
+            cloud = _cloud(tmp_path, entry)
+            cloud.tunnel_limit = tunnel_limit
+            adapter = _adapter(cloud, max_connections=max_connections)
+            binding = await adapter.prepare(
+                session_id="sess_1", grants=(), broker=_broker(_upstream(origin))
+            )
+            server = adapter._listeners[binding.certificate_authority]().server
+            before_ready = server.connection_limit
+            runner = await adapter.create_runner(_request(adapter, binding))
+            admitted = server.connection_limit
+            reported = runner.sandbox.egress.tunnel_limit
+            await binding.close()
+            await runner.close()
+            return before_ready, admitted, reported
+
+    before_ready, admitted, reported = asyncio.run(run())
+
+    assert before_ready == (max_connections or 64)
+    assert admitted == expected
+    assert reported == tunnel_limit

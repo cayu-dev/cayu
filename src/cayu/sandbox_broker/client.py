@@ -353,6 +353,9 @@ class SandboxEgress(BaseModel):
     listener_port: int | None = None
     ca_certificate_sha256: str | None = None
     ca_path: str | None = None
+    #: How many tunnels the sandbox may hold open at once through the broker serving it,
+    #: once it is ready; ``None`` before then and from a broker that doesn't publish it.
+    tunnel_limit: int | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -370,6 +373,9 @@ class SandboxEgress(BaseModel):
         for name in ("ca_certificate_sha256", "ca_path"):
             if type(owned.get(name)) is not str:
                 owned.pop(name, None)
+        limit = owned.get("tunnel_limit")
+        if type(limit) is not int or limit < 1:
+            owned.pop("tunnel_limit", None)
         return owned
 
     @field_validator("hosts", mode="before")

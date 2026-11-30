@@ -16,6 +16,7 @@ import time
 from collections.abc import Sequence
 from typing import Any
 
+import httpcore
 import pytest
 from tests.egress.agent_broker_cloud import (
     ORIGIN_HOST,
@@ -40,7 +41,11 @@ from cayu.egress import (
     TransparentEgressBroker,
     VirtualCredentialRegistry,
 )
-from cayu.egress.agent_broker import AgentBrokerRoute, agent_broker_upstream_authorization
+from cayu.egress.agent_broker import (
+    AgentBrokerEntryRefusedError,
+    AgentBrokerRoute,
+    agent_broker_upstream_authorization,
+)
 from cayu.egress.proxy_server import TransparentEgressProxyServer
 
 TOKEN = "ab" * 32
@@ -429,14 +434,19 @@ def test_every_wait_on_the_listener_is_bounded(
         assert f"before authentication: {expected}" in caplog.text
 
 
+@pytest.mark.parametrize("lowered", [False, True], ids=["max-workers", "limited-after-start"])
 def test_connections_over_the_limit_are_closed_unanswered(
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, lowered: bool
 ) -> None:
     caplog.set_level(logging.WARNING, logger="cayu.egress.proxy_server")
 
     async def run() -> tuple[bytes, bool]:
         async with FakeOrigin() as origin:
-            server = await _listener(_broker(origin), max_workers=1)
+            server = await _listener(_broker(origin), max_workers=4 if lowered else 1)
+            if lowered:
+                with pytest.raises(ValueError, match="at most"):
+                    server.limit_connections(5)
+                server.limit_connections(1)
             try:
                 held = socket.create_connection(("127.0.0.1", server.port), timeout=5)
                 try:
@@ -673,3 +683,61 @@ def test_public_web_accepts_only_the_tunnel_itself_with_public_roots() -> None:
     ):
         with pytest.raises(ValueError, match="cannot override upstream"):
             broker(transport)
+
+
+@pytest.mark.parametrize("refuse", [403, 502])
+def test_the_entrys_refusal_code_reaches_the_sandbox(refuse: int) -> None:
+    async def run() -> bytes:
+        async with (
+            FakeOrigin() as origin,
+            FakeUpstreamEntry(
+                "127.0.0.1",
+                upstream_credential(TOKEN),
+                origin,
+                refuse=refuse,
+                refuse_code="agent_broker_unavailable",
+            ) as entry,
+        ):
+            server = await _listener(_broker(origin))
+            try:
+                _connected, answer = await sandbox_request(
+                    "127.0.0.1",
+                    server.port,
+                    ca_pem=_ca(server),
+                    token=TOKEN,
+                    upstream=entry.url,
+                    request=REQUEST,
+                )
+                return answer
+            finally:
+                await server.close()
+
+    answer = asyncio.run(run())
+
+    assert f"({refuse} agent_broker_unavailable)".encode() in answer
+    # With the code named, nothing points at Cloud's logs for it.
+    assert b"sandbox_egress_refused" not in answer
+
+
+def test_a_refusal_code_names_the_error_only_when_it_is_one() -> None:
+    def refused(*headers: tuple[bytes, bytes]) -> AgentBrokerEntryRefusedError:
+        response = httpcore.Response(
+            503, headers=list(headers), extensions={"reason_phrase": b"Service Unavailable"}
+        )
+        code = agent_broker_module._refusal_code(response)
+        return AgentBrokerEntryRefusedError(
+            agent_broker_module._entry_answer(response, code), code=code
+        )
+
+    named = refused((b"Cayu-Refusal-Reason", b"agent_broker_refused"))
+    assert named.code == "agent_broker_refused"
+    assert "(503 agent_broker_refused)" in named.reason
+    for headers in (
+        (),
+        ((b"Cayu-Refusal-Reason", b"not a code\x07"),),
+        ((b"Cayu-Refusal-Reason", b"a"), (b"Cayu-Refusal-Reason", b"b")),
+    ):
+        bare = refused(*headers)
+        assert bare.code is None
+        assert "(503 Service Unavailable)" in bare.reason
+        assert "sandbox_egress_refused" in bare.reason

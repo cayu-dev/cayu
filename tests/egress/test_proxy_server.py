@@ -1314,8 +1314,8 @@ def test_proxy_connection_slots_default_to_64_and_are_configurable() -> None:
         broker, _registry = _broker(_CapturingUpstream())
         default = TransparentEgressProxyServer(broker, loop=loop)
         widest = TransparentEgressProxyServer(broker, loop=loop, max_workers=512)
-        assert default._connection_slots._value == 64
-        assert widest._connection_slots._value == 512
+        assert default.connection_limit == 64
+        assert widest.connection_limit == 512
         default._executor.shutdown()
         widest._executor.shutdown()
     finally:
@@ -1933,11 +1933,9 @@ def test_proxy_shutdown_settles_accepted_handler_queued_before_dispatch() -> Non
 
             with server._connections_lock:
                 connections_released = not server._connections
-            first_permit = server._connection_slots.acquire(blocking=False)
-            second_permit = server._connection_slots.acquire(blocking=False)
-            if first_permit:
-                server._connection_slots.release()
-            return tracked_before_close, connections_released, first_permit and not second_permit
+            with server._slots_lock:
+                slot_released = server._open_connections == 0
+            return tracked_before_close, connections_released, slot_released
         finally:
             client.close()
             if server._sockets:

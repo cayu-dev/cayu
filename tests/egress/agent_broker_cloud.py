@@ -209,6 +209,8 @@ class FakeUpstreamEntry:
     credential: str
     origin: FakeOrigin
     refuse: int | None = None
+    #: The reason code a refusal names, as Cloud does after authentication.
+    refuse_code: str | None = None
     connects: list[str] = field(default_factory=list)
     authorizations: list[str] = field(default_factory=list)
     closed_unanswered: int = 0
@@ -247,9 +249,13 @@ class FakeUpstreamEntry:
                 return
             self.connects.append(match.group(1))
             if self.refuse is not None:
-                writer.write(
-                    f"HTTP/1.1 {self.refuse} Refused\r\nContent-Length: 0\r\n\r\n".encode()
+                named = (
+                    f"{self.refuse} Refused\r\n"
+                    if self.refuse_code is None
+                    else f"{self.refuse} {self.refuse_code}\r\n"
+                    f"Cayu-Refusal-Reason: {self.refuse_code}\r\n"
                 )
+                writer.write(f"HTTP/1.1 {named}Content-Length: 0\r\n\r\n".encode())
                 await writer.drain()
                 return
             origin_reader, origin_writer = await asyncio.open_connection(
@@ -279,6 +285,8 @@ class AgentBrokerCloud(FakeBroker):
     its token, the CA's digest and ``CA_PATH``. Before a sandbox is ready Cloud probes
     the listener (``probe_listener=False`` skips it); one that doesn't answer fails
     with ``egress_unavailable``. ``record_egress`` overrides what the record reports.
+    ``tunnel_limit`` is the sandbox's tunnel limit, which the record reports from
+    the probe that readies the sandbox on, as Cloud does once it is ready.
     """
 
     def __init__(self, base: Path, *, upstream: str) -> None:
@@ -288,6 +296,7 @@ class AgentBrokerCloud(FakeBroker):
         self.record_egress: dict[str, Any] | None = None
         self.listeners: dict[str, dict[str, Any]] = {}
         self.probes: list[bool] = []
+        self.tunnel_limit: int | None = None
 
     def _create(self, body: dict[str, Any], application: str) -> httpx.Response:
         egress = body.get("egress")
@@ -354,4 +363,9 @@ class AgentBrokerCloud(FakeBroker):
             if not answered:
                 sandbox.status = "failed"
                 sandbox.failure = {"code": "egress_unavailable", "message": ""}
+            elif self.tunnel_limit is not None:
+                sandbox.body = {
+                    **sandbox.body,
+                    "egress": {**sandbox.body["egress"], "tunnel_limit": self.tunnel_limit},
+                }
         return await super().handle(request)

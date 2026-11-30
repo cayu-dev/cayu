@@ -365,7 +365,11 @@ class TransparentEgressProxyServer:
         self._transport_auth_token = transport_auth_token
         self._sockets: list[socket.socket] = []
         self._executor = ThreadPoolExecutor(max_workers=max_workers)
-        self._connection_slots = threading.BoundedSemaphore(max_workers)
+        self._max_workers = max_workers
+        # Open connections and how many may be open at once; a new connection over the
+        # limit is refused. Guarded by ``_slots_lock``.
+        self._slots_lock = threading.Lock()
+        self._open_connections = 0
         self._connection_limit = max_workers
         self._accept_threads: list[threading.Thread] = []
         self._stop = threading.Event()
@@ -392,6 +396,39 @@ class TransparentEgressProxyServer:
     @property
     def authority(self) -> SessionCertificateAuthority:
         return self._authority
+
+    @property
+    def connection_limit(self) -> int:
+        """How many connections this proxy serves at once; one more is refused."""
+
+        with self._slots_lock:
+            return self._connection_limit
+
+    def limit_connections(self, limit: int) -> None:
+        """Serve at most ``limit`` connections at once from now on, up to ``max_workers``.
+
+        Connections already open stay open; while more are open than the new limit,
+        each new one is refused as over the limit.
+        """
+
+        limit = validate_egress_proxy_max_connections(limit, "limit")
+        if limit > self._max_workers:
+            raise ValueError(
+                f"limit must be at most this proxy's max_workers ({self._max_workers})."
+            )
+        with self._slots_lock:
+            self._connection_limit = limit
+
+    def _take_connection_slot(self) -> bool:
+        with self._slots_lock:
+            if self._open_connections >= self._connection_limit:
+                return False
+            self._open_connections += 1
+            return True
+
+    def _release_connection_slot(self) -> None:
+        with self._slots_lock:
+            self._open_connections -= 1
 
     @property
     def port(self) -> int:
@@ -566,11 +603,11 @@ class TransparentEgressProxyServer:
                 with contextlib.suppress(OSError):
                     conn.close()
                 continue
-            if not self._connection_slots.acquire(blocking=False):
+            if not self._take_connection_slot():
                 # An agent broker listener answers nothing before TLS and the token
                 # check, so its operator is told instead.
                 if self._agent_broker_listener:
-                    _log_agent_broker_refusal("connection_limit", limit=self._connection_limit)
+                    _log_agent_broker_refusal("connection_limit", limit=self.connection_limit)
                 with contextlib.suppress(Exception):
                     if not self._agent_broker_listener:
                         _send_all(
@@ -596,7 +633,7 @@ class TransparentEgressProxyServer:
             if should_close or foreign:
                 with contextlib.suppress(OSError):
                     conn.close()
-                self._connection_slots.release()
+                self._release_connection_slot()
                 if should_close:
                     break
                 continue
@@ -607,7 +644,7 @@ class TransparentEgressProxyServer:
                     self._connections.discard(conn)
                 with contextlib.suppress(OSError):
                     conn.close()
-                self._connection_slots.release()
+                self._release_connection_slot()
                 if self._stop.is_set():
                     break
                 raise
@@ -630,7 +667,7 @@ class TransparentEgressProxyServer:
                 self._connections.discard(conn)
             with contextlib.suppress(OSError):
                 conn.close()
-            self._connection_slots.release()
+            self._release_connection_slot()
 
     def _replace_tracked_connection(
         self,

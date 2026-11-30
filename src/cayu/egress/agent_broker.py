@@ -21,6 +21,7 @@ import base64
 import contextlib
 import hashlib
 import hmac
+import re
 import ssl
 from collections.abc import AsyncIterator, Iterator
 from contextvars import ContextVar
@@ -43,6 +44,9 @@ from cayu.egress.proxy_exposure import HttpProxyEndpoint
 AGENT_BROKER_LISTENER_NAME = "cayu-agent-broker.invalid"
 #: The preamble header naming the session's upstream entry, ``http://<IPv4>:<port>``.
 AGENT_BROKER_UPSTREAM_HEADER = "Cayu-Upstream-Proxy"
+#: The header the upstream entry names a refusal's reason code in, as in its reason phrase.
+AGENT_BROKER_REFUSAL_REASON_HEADER = "Cayu-Refusal-Reason"
+_REFUSAL_CODE = re.compile(r"[a-z][a-z0-9_]*")
 #: The ports a listener may take: the kernel's ephemeral range.
 AGENT_BROKER_LISTENER_PORTS = range(32768, 61000)
 _UPSTREAM_CREDENTIAL_CONTEXT = b"cayu-agent-broker-upstream"
@@ -284,12 +288,13 @@ class _TunnelBackend(httpcore.AsyncNetworkBackend):
         if response.status == 200:
             return response.extensions["network_stream"]
         await connection.aclose()
-        answer = _entry_answer(response)
+        code = _refusal_code(response)
+        answer = _entry_answer(response, code)
         if response.status == 403:
             raise EgressDestinationDeniedError(
                 f"Cayu Cloud's upstream entry refused the destination ({answer})."
             )
-        raise AgentBrokerEntryRefusedError(answer)
+        raise AgentBrokerEntryRefusedError(answer, code=code)
 
     async def connect_unix_socket(self, *args: Any, **kwargs: Any) -> httpcore.AsyncNetworkStream:
         del args, kwargs
@@ -302,21 +307,43 @@ class _TunnelBackend(httpcore.AsyncNetworkBackend):
 class AgentBrokerEntryRefusedError(EgressError):
     """Cayu Cloud's upstream entry answered a CONNECT with something other than 200 or 403.
 
-    ``reason`` carries the entry's status and reason phrase, as untrusted text made
-    printable and bounded like a denial reason; the broker answers it as a 502
-    ``upstream_entry_refused`` and records it. The entry names its own reason (such
-    as ``upstream_tunnel_limit``) only in Cloud's broker log lines for the sandbox.
+    ``reason`` carries the entry's status and its reason code (its
+    ``Cayu-Refusal-Reason`` header, such as ``agent_broker_unavailable``), or its
+    reason phrase when it names none, as untrusted text made printable and bounded
+    like a denial reason; the broker answers it as a 502 ``upstream_entry_refused``
+    and records it. ``code`` is that reason code, or ``None``. The entry names no
+    code for a connection over the session's tunnel limit, nor before Cayu Cloud
+    sent codes; Cloud's ``sandbox_egress_refused`` log lines for the sandbox then
+    name why.
     """
 
-    def __init__(self, answer: str) -> None:
+    def __init__(self, answer: str, *, code: str | None = None) -> None:
+        self.code = code
+        where = (
+            ""
+            if code is not None
+            else "; the sandbox's sandbox_egress_refused log lines in Cayu Cloud name why"
+        )
         self.reason = _bounded_denial_reason(
-            f"Cayu Cloud's upstream entry didn't connect the destination ({answer}); "
-            "the sandbox's sandbox_egress_refused log lines in Cayu Cloud name why."
+            f"Cayu Cloud's upstream entry didn't connect the destination ({answer}){where}."
         )
         super().__init__(self.reason)
 
 
-def _entry_answer(response: httpcore.Response) -> str:
+def _refusal_code(response: httpcore.Response) -> str | None:
+    """The entry's one ``Cayu-Refusal-Reason``, when it is a reason code."""
+
+    name = AGENT_BROKER_REFUSAL_REASON_HEADER.lower().encode("ascii")
+    values = [value for key, value in response.headers if key.lower() == name]
+    if len(values) != 1:
+        return None
+    code = values[0].decode("latin-1").strip()
+    return code if _REFUSAL_CODE.fullmatch(code) else None
+
+
+def _entry_answer(response: httpcore.Response, code: str | None) -> str:
+    if code is not None:
+        return f"{response.status} {code}"
     phrase = response.extensions.get("reason_phrase", b"")
     text = phrase.decode("latin-1") if isinstance(phrase, bytes) else ""
     return f"{response.status} {text}".strip()
@@ -343,6 +370,7 @@ class _ClosingStream(httpx.AsyncByteStream):
 __all__ = [
     "AGENT_BROKER_LISTENER_NAME",
     "AGENT_BROKER_LISTENER_PORTS",
+    "AGENT_BROKER_REFUSAL_REASON_HEADER",
     "AGENT_BROKER_UPSTREAM_HEADER",
     "AgentBrokerEntryRefusedError",
     "AgentBrokerRoute",
