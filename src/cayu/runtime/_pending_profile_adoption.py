@@ -216,7 +216,6 @@ async def decide_pending_profile_adoption(
                 registered_provider=registered_provider,
             )
         ),
-        automatic_recall_legacy_identity=plan.automatic_recall_legacy_identity,
     )
     if decision.kind is not ExecutionProfileDecisionKind.ADOPTED:
         # Compatible reuse can't move a paused invocation; the strict check decides.

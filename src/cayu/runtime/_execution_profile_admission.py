@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hmac
 from collections.abc import Callable, Iterable, Mapping
-from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from hashlib import sha256
@@ -15,7 +14,7 @@ from weakref import ReferenceType, ref
 
 from cayu._validation import canonical_durable_json_bytes, revalidate_model_input
 from cayu.approvals.user_input import user_input_lifecycle_authority_from_checkpoint
-from cayu.artifacts._store_identity import local_artifact_store_identity
+from cayu.artifacts._store_identity import local_artifact_store_profile_identity
 from cayu.artifacts.local import LocalArtifactStore
 from cayu.budgets.run_limits import RunLimits
 from cayu.egress.authority import EgressAuthorityIdentity, _copy_egress_authority_identity
@@ -140,7 +139,6 @@ class ExecutionProfileContinuationPlan:
     changed_component_classes: tuple[ExecutionProfileComponentClass, ...]
     model_failover: ModelFailoverProfileResolution | None = None
     tool_completion: ToolCompletionPolicy | None = None
-    automatic_recall_legacy_identity: bool = False
 
 
 def model_finalization_material(
@@ -968,71 +966,7 @@ def prepare_execution_profile_continuation(
             candidate,
         ),
         model_failover=model_failover,
-        automatic_recall_legacy_identity=automatic_recall_matches_legacy_identity(
-            expected_profile=snapshot.profile,
-            candidate_profile=candidate,
-            registered_agent=registered_agent,
-            runtime_version=runtime_version,
-            process_identity=process_identity,
-            redactor=redactor,
-        ),
     )
-
-
-_LEGACY_AUTOMATIC_RECALL_MATERIAL: ContextVar[bool] = ContextVar(
-    "cayu_legacy_automatic_recall_material", default=False
-)
-
-
-def automatic_recall_matches_legacy_identity(
-    *,
-    expected_profile: ExecutionProfileIdentity,
-    candidate_profile: ExecutionProfileIdentity,
-    registered_agent: runtime_records.RegisteredAgentState,
-    runtime_version: str | None,
-    process_identity: str,
-    redactor: SecretRedactor,
-) -> bool:
-    """Whether a stored automatic-recall identity is the one an earlier Cayu build
-    computed for the agent's current recall configuration.
-
-    Earlier builds kept recall deadlines and scheduling in the identity. A match
-    proves the configuration is unchanged, so the difference is Cayu's own.
-    """
-
-    from cayu.execution_profiles import _available_component
-    from cayu.runtime.execution_profiles import _aggregate_identity_strength
-
-    component_class = ExecutionProfileComponentClass.AUTOMATIC_RECALL
-    try:
-        expected = expected_profile.component(component_class)
-        candidate = candidate_profile.component(component_class)
-    except KeyError:
-        return False
-    # Process-local identity never matches across processes. Structural and
-    # application-versioned (a declared base or overflow policy) identities are
-    # compared as a whole, so any application identity change still differs.
-    if expected == candidate or expected.strength is ExecutionProfileIdentityStrength.PROCESS_LOCAL:
-        return False
-    token = _LEGACY_AUTOMATIC_RECALL_MATERIAL.set(True)
-    try:
-        legacy = _context_component_materials(
-            registered_agent=registered_agent,
-            runtime_version=runtime_version,
-            process_identity=process_identity,
-            redactor=redactor,
-        )
-    finally:
-        _LEGACY_AUTOMATIC_RECALL_MATERIAL.reset(token)
-    legacy_component = _available_component(
-        component_class,
-        _aggregate_identity_strength(
-            process_local=legacy.recall_process_local,
-            application_versioned=legacy.recall_application_versioned,
-        ),
-        legacy.recall,
-    )
-    return legacy_component == expected
 
 
 def tool_execution_behavior_material(
@@ -1676,14 +1610,7 @@ def _cayu_context_policy_material(
             return None
         return _ContextComponentMaterials(
             selection=base.selection,
-            recall={
-                "base": base.recall,
-                "automatic": (
-                    policy.legacy_configuration_material()
-                    if _LEGACY_AUTOMATIC_RECALL_MATERIAL.get()
-                    else policy.configuration_material()
-                ),
-            },
+            recall={"base": base.recall, "automatic": policy.configuration_material()},
             compaction=base.compaction,
             selection_process_local=base.selection_process_local,
             recall_process_local=base.recall_process_local,
@@ -2592,7 +2519,7 @@ def _environment_identity_material(
                 "name": registered_environment.spec.name,
                 **(
                     {
-                        "local_artifact_store": local_artifact_store_identity(
+                        "local_artifact_store": local_artifact_store_profile_identity(
                             environment.artifact_store
                         )
                     }

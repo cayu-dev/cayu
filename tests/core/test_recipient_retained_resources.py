@@ -220,11 +220,17 @@ async def test_fork_retains_source_attachment_with_exact_transfer(
             resource_owner=wrong_owner,
         )
     assert await sessions.lookup_context_view_publication(publication.publication_key) is None
-    # Reconfiguration must not authenticate a substituted store merely because
-    # its public ID and application-declared behavior version are unchanged.
+    # Reconfiguration must not authenticate another store merely because the
+    # application-declared behavior version is unchanged. The profile pins the
+    # declared store id, not the directory, so the same id in another container
+    # is the same store.
     replacement = app(collaboration, registered, session_store=sessions)
     replacement.register_environment(
-        Environment(environment_spec, artifact_store=wrong_artifacts), default=True
+        Environment(
+            environment_spec,
+            artifact_store=LocalArtifactStore(wrong_artifacts.root, store_id="another-store"),
+        ),
+        default=True,
     )
     replacement.register_agent(AgentSpec(name="reviewer", model="model", system_prompt="system"))
     await replacement.initialize_collaboration()

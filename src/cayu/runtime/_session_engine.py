@@ -4755,16 +4755,6 @@ class SessionEngine(BeforeStopPolicies):
                             registered_provider=registered_provider,
                         )
                     ),
-                    automatic_recall_legacy_identity=(
-                        execution_profile_admission.automatic_recall_matches_legacy_identity(
-                            expected_profile=expected_execution_profile,
-                            candidate_profile=candidate_execution_profile,
-                            registered_agent=registered_agent,
-                            runtime_version=candidate_runtime_identity.runtime_version,
-                            process_identity=self._execution_profile_process_identity,
-                            redactor=self._secret_redactor,
-                        )
-                    ),
                     decision_clock=(
                         None
                         if continuation_handoff is None

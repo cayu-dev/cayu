@@ -149,7 +149,6 @@ class ExecutionProfileClassifier:
         tool_capability_ceiling_narrowed: bool = False,
         fork_controller_overlay: bool = False,
         provider_identity_supersedes_process_local: bool = False,
-        automatic_recall_legacy_identity: bool = False,
         decision_clock: Callable[[], datetime] | None = None,
     ) -> ExecutionProfileDecision:
         event_session = session if decision_session is None else decision_session
@@ -206,19 +205,11 @@ class ExecutionProfileClassifier:
         # policies and environment are identical. Without an application policy, adopt
         # the new runtime between invocations so an upgrade doesn't strand every
         # session; a configured policy decides instead, and can reject it.
-        # A stored recall identity that an earlier Cayu build computed for the
-        # same recall configuration (see automatic_recall_matches_legacy_identity)
-        # differs only because Cayu changed what the identity covers.
-        runtime_owned_changes = frozenset({ExecutionProfileComponentClass.RUNTIME}) | (
-            frozenset({ExecutionProfileComponentClass.AUTOMATIC_RECALL})
-            if automatic_recall_legacy_identity
-            else frozenset()
-        )
         built_in_runtime_upgrade = (
             self._execution_profile_policy is None
             and not force_authority_review
             and not target_changed
-            and changed_component_set <= runtime_owned_changes
+            and changed_component_set == frozenset({ExecutionProfileComponentClass.RUNTIME})
         )
         # Cayu changed, and the provider adapter changed only because this build
         # gives the registered built-in provider the portable identity an earlier

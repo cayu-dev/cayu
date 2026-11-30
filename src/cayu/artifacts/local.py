@@ -178,6 +178,7 @@ class LocalArtifactStore(ArtifactStore):
         else:
             clean_store_id = require_clean_nonblank(store_id, "store_id")
             self.id = require_unicode_scalar_text(clean_store_id, "store_id")
+        self._declared_store_id = store_id is not None
         self.root = root_path
         self._root_identity = _stat_identity(root_stat)
         self._write_registry = _ArtifactWriteRegistry()

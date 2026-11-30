@@ -737,6 +737,9 @@ The same holds when the only other change is `provider_adapter` going from
 opaque to structural for a built-in provider that an earlier Cayu build could
 identify only per process, such as `GatewayProvider`.
 
+The environment identity pins a `LocalArtifactStore`'s `store_id`, not its
+directory, so every container that runs the same application agrees on it.
+
 Other components. Custom environments, runners, environment factories and
 context policies declare `execution_profile_identity` the same way. Structural
 settings such as budget limits, structured output, `max_steps`, run limits and

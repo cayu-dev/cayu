@@ -198,13 +198,6 @@ _ENGINE_IDENTITY_FIELDS = frozenset(
 _ENGINE_OPERATIONAL_FIELDS = frozenset(
     {"source_timeout_seconds", "overall_timeout_seconds", "max_parallel_sources"}
 )
-# Earlier releases kept every setting in the identity, with these deadlines
-# where an unset one now means none.
-_LEGACY_DEFAULT_TIMEOUTS = {
-    "semantic_timeout_seconds": 1.0,
-    "source_timeout_seconds": 2.0,
-    "overall_timeout_seconds": 5.0,
-}
 
 
 class AutomaticRecallSourceConfig(BaseModel):
@@ -523,27 +516,6 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
     def configuration_material(self) -> dict[str, Any]:
         """Return the automatic-recall identity: every setting that shapes recalled content."""
 
-        return self._configuration_material(
-            sources=self.sources.model_dump(mode="json", include=set(_SOURCE_IDENTITY_FIELDS)),
-            engine_config=self.engine_config.model_dump(
-                mode="json", include=set(_ENGINE_IDENTITY_FIELDS)
-            ),
-        )
-
-    def legacy_configuration_material(self) -> dict[str, Any]:
-        """Return the identity earlier releases computed for this configuration."""
-
-        sources = self.sources.model_dump(mode="json")
-        engine_config = self.engine_config.model_dump(mode="json")
-        for settings in (sources, engine_config):
-            for name, legacy_default in _LEGACY_DEFAULT_TIMEOUTS.items():
-                if name in settings and settings[name] is None:
-                    settings[name] = legacy_default
-        return self._configuration_material(sources=sources, engine_config=engine_config)
-
-    def _configuration_material(
-        self, *, sources: dict[str, Any], engine_config: dict[str, Any]
-    ) -> dict[str, Any]:
         return {
             "kind": "automatic_recall",
             "query_resolution_version": QUERY_RESOLUTION_VERSION,
@@ -551,9 +523,11 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
             "version": 1,
             "admission_policy": self.admission_policy.model_dump(mode="json"),
             "fusion_config": self.fusion_config.model_dump(mode="json"),
-            "sources": sources,
+            "sources": self.sources.model_dump(mode="json", include=set(_SOURCE_IDENTITY_FIELDS)),
             **self._custom_source_configuration(),
-            "engine_config": engine_config,
+            "engine_config": self.engine_config.model_dump(
+                mode="json", include=set(_ENGINE_IDENTITY_FIELDS)
+            ),
             "delta_policy": (
                 None if self.delta_policy is None else self.delta_policy.model_dump(mode="json")
             ),

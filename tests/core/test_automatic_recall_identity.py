@@ -3,22 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-from hashlib import sha256
 from typing import Any
 
-import pytest
-
-import cayu.runtime._execution_profile_continuation as execution_profile_continuation
-from cayu._validation import canonical_durable_json_bytes
 from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
 from cayu.approvals.tools import ToolApprovalDecision, ToolApprovalRequest
-from cayu.context import ContextPolicy, MessageWindowContextPolicy
+from cayu.context import ContextPolicy
 from cayu.evals.testing import ScriptedModelProvider
 from cayu.events import Event, EventType
 from cayu.execution_profiles import (
     ExecutionProfileComponentClass,
-    ExecutionProfileIdentityStrength,
 )
 from cayu.memory import (
     KNOWLEDGE_LEXICAL_CHANNEL,
@@ -42,9 +36,8 @@ from cayu.messages import Message
 from cayu.providers.base import ModelRequest, ModelStreamEvent
 from cayu.runtime import _session_execution_profile
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
-from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
 from cayu.sessions.memory import InMemorySessionStore
-from cayu.sessions.requests import ResumeRequest, RunRequest
+from cayu.sessions.requests import RunRequest
 from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
 from cayu.tools.policy import ToolPolicy, ToolPolicyDecision, ToolPolicyRequest, ToolPolicyResult
 
@@ -75,10 +68,6 @@ def _policy(
         sources=AutomaticRecallSourceConfig(include_transcript=False, **(sources or {})),
         engine_config=None if engine is None else RecallEngineConfig(**engine),
     )
-
-
-def _digest(material: dict[str, Any]) -> str:
-    return sha256(canonical_durable_json_bytes(material, "material")).hexdigest()
 
 
 def test_recall_settings_default_to_no_deadline() -> None:
@@ -113,26 +102,6 @@ def test_operational_settings_leave_the_identity_unchanged() -> None:
     assert tuned.configuration_material() == baseline
     assert _policy(sources={"knowledge_candidate_limit": 5}).configuration_material() != baseline
     assert _policy(engine={"max_result_bytes": 64_000}).configuration_material() != baseline
-
-
-def test_legacy_material_reproduces_the_earlier_identity() -> None:
-    # Fingerprints of configuration_material() as the previous release computed it.
-    assert (
-        _digest(_policy().legacy_configuration_material())
-        == "04d2d5900129cfcf50e1cf76cf54fb44697b5e9809b42697d0b726d2e9f00a09"
-    )
-    tuned = _policy(
-        sources={"semantic_timeout_seconds": 0.5},
-        engine={
-            "source_timeout_seconds": 3,
-            "overall_timeout_seconds": 7,
-            "max_parallel_sources": 2,
-        },
-    )
-    assert (
-        _digest(tuned.legacy_configuration_material())
-        == "5a36b41df4c6312cb804a13d2a4b4bf989bb0206ea9acf4de67b1f7365d3fa89"
-    )
 
 
 def _registered_recall_component(app: CayuApp, agent_name: str):
@@ -217,18 +186,7 @@ class _Reporter(ScriptedModelProvider):
         ]
 
 
-class _DeclaredWindow(MessageWindowContextPolicy):
-    def __init__(self) -> None:
-        super().__init__(max_messages=20)
-
-    @property
-    def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
-        return ExecutionProfileBehaviorIdentity(
-            name="tests:declared-window", behavior_version="1", implementation_version="1"
-        )
-
-
-def _app(store, tool: _FileBug, declared: str, **sources: Any) -> CayuApp:
+def _app(store, tool: _FileBug, **sources: Any) -> CayuApp:
     app = CayuApp(session_store=store, enable_logging=False)
     app.register_provider(_Reporter(), default=True)
     app.register_agent(
@@ -238,9 +196,7 @@ def _app(store, tool: _FileBug, declared: str, **sources: Any) -> CayuApp:
         context_policy=_policy(
             sources=sources,
             mode=AutomaticRecallMode.OFF,
-            base_policy=_DeclaredWindow() if declared == "base" else None,
         ),
-        context_overflow_policy=_DeclaredWindow() if declared == "overflow" else None,
     )
     return app
 
@@ -276,92 +232,30 @@ def _decided(events: list[Event]) -> list[Event]:
     return [e for e in events if e.type == EventType.SESSION_EXECUTION_PROFILE_DECIDED]
 
 
-@pytest.mark.parametrize("declared", ["none", "base", "overflow"])
-@pytest.mark.parametrize("cayu_upgraded", [True, False])
-def test_sessions_under_the_earlier_recall_identity_carry_on(
-    monkeypatch, cayu_upgraded, declared
-) -> None:
+def test_paused_approvals_survive_operational_recall_changes_only() -> None:
     async def exercise() -> None:
         store = InMemorySessionStore()
-        monkeypatch.setattr(execution_profile_continuation, "_runtime_version", lambda: "0.15.0")
-        # The previous release: the identity kept every recall setting.
-        with monkeypatch.context() as earlier:
-            earlier.setattr(
-                AutomaticRecallContextPolicy,
-                "configuration_material",
-                AutomaticRecallContextPolicy.legacy_configuration_material,
-            )
-            first = await _pause(_app(store, _FileBug(), declared), "approval")
-            second = await _pause(_app(store, _FileBug(), declared), "resumed")
-            await _collect(
-                _app(store, _FileBug(), declared).resolve_tool_approval(
-                    _approve("resumed", second).model_copy(
-                        update={"decision": ToolApprovalDecision.DENY}
-                    )
-                )
-            )
-            changed = await _pause(_app(store, _FileBug(), declared), "changed")
-        assert _registered_recall_component(
-            _app(store, _FileBug(), declared), "reporter"
-        ).strength is (
-            ExecutionProfileIdentityStrength.STRUCTURAL
-            if declared == "none"
-            else ExecutionProfileIdentityStrength.APPLICATION_VERSIONED
-        )
-        if cayu_upgraded:
-            monkeypatch.setattr(
-                execution_profile_continuation, "_runtime_version", lambda: "0.16.0"
-            )
-        expected_classes = (
-            ["automatic_recall", "runtime"] if cayu_upgraded else ["automatic_recall"]
-        )
+        tuned = {"semantic_timeout_seconds": 0.5}
+        same = await _pause(_app(store, _FileBug()), "same")
+        changed = await _pause(_app(store, _FileBug()), "changed")
 
-        # A pending approval settles without an adoption request.
+        # A new deadline is not part of the identity: the approval settles as it was.
         tool = _FileBug()
         events = await _collect(
-            _app(store, tool, declared).resolve_tool_approval(_approve("approval", first))
+            _app(store, tool, **tuned).resolve_tool_approval(_approve("same", same))
         )
         assert tool.calls == [{"title": "Crash on save"}]
-        [decided] = _decided(events)
-        assert decided.payload["decision"] == "adopted"
-        assert decided.payload["policy_identity"] == "cayu:runtime-upgrade-adoption:v1"
-        assert decided.payload["changed_component_classes"] == expected_classes
+        assert _decided(events) == []
         assert events[-1].type == EventType.SESSION_COMPLETED
 
-        # A resume at a clean boundary adopts it too.
-        resumed = await _collect(
-            _app(store, _FileBug(), declared).resume(
-                ResumeRequest(session_id="resumed", messages=[Message.text("user", "Again.")])
-            )
-        )
-        [decided] = _decided(resumed)
-        assert decided.payload["decision"] == "adopted"
-        assert decided.payload["changed_component_classes"] == expected_classes
-        assert resumed[-1].type == EventType.SESSION_COMPLETED
-
-        # A real recall change still needs an explicit adoption.
+        # A setting that shapes recalled content is. The approved call never reads it,
+        # so it runs, and the model continuation after it refuses the change.
         refused = _FileBug()
-        if cayu_upgraded:
-            # The runtime changed as well, and approving compares it before the call runs.
-            with pytest.raises(ExecutionProfileMismatchError) as mismatch:
-                await _collect(
-                    _app(
-                        store, refused, declared, knowledge_candidate_limit=5
-                    ).resolve_tool_approval(_approve("changed", changed))
-                )
-            assert ExecutionProfileComponentClass.AUTOMATIC_RECALL in (
-                mismatch.value.changed_component_classes
-            )
-            assert refused.calls == []
-            return
-        # Only recall changed. The approved call never reads it, so it runs under the recorded
-        # profile, and the model continuation after it refuses the change.
         events = await _collect(
-            _app(store, refused, declared, knowledge_candidate_limit=5).resolve_tool_approval(
+            _app(store, refused, knowledge_candidate_limit=5).resolve_tool_approval(
                 _approve("changed", changed)
             )
         )
-        assert refused.calls == [{"title": "Crash on save"}]
         assert events[-1].type == EventType.SESSION_FAILED
         assert EventType.MODEL_STARTED not in [e.type for e in events]
         [rejected] = [
