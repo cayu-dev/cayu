@@ -62,7 +62,7 @@ class MembershipAccessPolicy(ResourceAccessPolicy):
     labelled with one of their organizations (``organization`` can't be changed), and nothing
     else. Pair it with a knowledge scope whose ``session_label_keys`` names ``organization``,
     so inside a conversation, or any session labelled with an organization, only that
-    organization's knowledge is used. Off by default, which denies all knowledge, as before.
+    organization's knowledge is used. Off by default, which denies all knowledge.
 
     Work admitted before ``knowledge=True`` keeps the grant it was admitted with, which has no
     knowledge. ``knowledge_grants`` is where an operator's decision to grant it is recorded

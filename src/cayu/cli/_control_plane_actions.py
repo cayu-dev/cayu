@@ -189,21 +189,18 @@ def knowledge_addition_body(args: argparse.Namespace) -> dict[str, Any]:
         else:
             with args.file.open("rb") as handle:
                 raw = handle.read(KNOWLEDGE_ADD_TEXT_MAX_BYTES + 1)
-        if len(raw) > KNOWLEDGE_ADD_TEXT_MAX_BYTES:
-            raise ValueError(
-                f"The text is longer than one entry holds ({KNOWLEDGE_ADD_TEXT_MAX_BYTES} bytes)."
-            )
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            raise ValueError("--file must hold UTF-8 text.") from None
     else:
         # argparse requires the text or --file.
-        text = args.text
-    if len(text.encode("utf-8")) > KNOWLEDGE_ADD_TEXT_MAX_BYTES:
+        raw = args.text.encode("utf-8")
+    if len(raw) > KNOWLEDGE_ADD_TEXT_MAX_BYTES:
         raise ValueError(
             f"The text is longer than one entry holds ({KNOWLEDGE_ADD_TEXT_MAX_BYTES} bytes)."
         )
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        # Only a file's bytes can fail: the text came from a string.
+        raise ValueError("--file must hold UTF-8 text.") from None
     text = require_durable_nonblank(text, "text")
     body: dict[str, Any] = {
         "text": text,

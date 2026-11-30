@@ -186,3 +186,41 @@ def test_add_needs_text_or_a_file(capsys):
     with pytest.raises(SystemExit):
         main(["knowledge", "add"])
     assert "required" in capsys.readouterr().err
+
+
+def _addition_body(*args: str) -> dict:
+    from cayu.cli import _build_parser
+    from cayu.cli._control_plane_actions import knowledge_addition_body
+
+    return knowledge_addition_body(_build_parser().parse_args(["knowledge", "add", *args]))
+
+
+@pytest.mark.parametrize("over", [0, 1])
+def test_text_and_file_share_one_size_bound(over, tmp_path):
+    from cayu.cli._control_plane_actions import KNOWLEDGE_ADD_TEXT_MAX_BYTES
+
+    # A three-byte character ends the text, so the bound counts UTF-8 bytes, not characters.
+    text = "a" * (KNOWLEDGE_ADD_TEXT_MAX_BYTES - 3 + over) + "規"
+    path = tmp_path / "entry.md"
+    path.write_text(text, encoding="utf-8")
+    sources = ([text], ["--file", str(path)])
+    fields = ["--label", "organization=acme", "--kind", "policy"]
+    if over:
+        for source in sources:
+            with pytest.raises(ValueError) as refused:
+                _addition_body(*source, *fields)
+            assert str(refused.value) == (
+                f"The text is longer than one entry holds ({KNOWLEDGE_ADD_TEXT_MAX_BYTES} bytes)."
+            )
+    else:
+        from_text, from_file = (_addition_body(*source, *fields) for source in sources)
+        assert from_text == from_file
+        assert from_text["text"] == text
+        assert from_text["labels"] == {"organization": "acme"}
+
+
+def test_file_that_is_not_utf8_is_refused(tmp_path):
+    path = tmp_path / "entry.md"
+    path.write_bytes(b"caf\xe9")
+    with pytest.raises(ValueError, match=r"^--file must hold UTF-8 text\.$"):
+        _addition_body("--file", str(path))
