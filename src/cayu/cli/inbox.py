@@ -572,7 +572,6 @@ async def _inbox(
             if deciding:
                 # A decision runs the agent here, so start what a server starts first;
                 # closing the app stops it.
-                await app.start_model_policy()
                 await app.start_model_slots()
                 # A demonstration session continues here as under `cayu serve --dev`.
                 from cayu.cli.serve import register_demo_provider

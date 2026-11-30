@@ -50,7 +50,6 @@ from cayu.storage import KnowledgeStore
 from cayu.providers import ModelProvider
 from cayu.sessions import SessionStore
 from cayu.tasks import TaskStore
-from cayu.model_policy import configured_model_policy
 
 from agents.registration import register_agents
 from configuration.providers import (
@@ -108,11 +107,6 @@ def build_app(
             request_footprint=runtime.request_footprint,
             enable_logging=runtime.enable_logging,
             tool_result_projection_policy=build_tool_result_projection_policy(),
-            model_policy=configured_model_policy(
-                None
-                if stores.configured is None
-                else stores.configured.model_policy_store
-            ),
             # The app closes the stores built here, and whatever the caller
             # handed over, once aclose() settles; other injected stores stay
             # with their caller.
@@ -508,7 +502,6 @@ from cayu.sessions import SessionStore
 from cayu.tasks import TaskStore
 
 from configuration.settings import configured_public_authority_alias_codec
-from cayu.model_policy import model_policy_enabled
 
 if TYPE_CHECKING:
     from cayu.server import ProductOperationStore
@@ -555,7 +548,6 @@ def build_stores(
         and not build_tasks
         and not build_knowledge
         and not build_product
-        and not model_policy_enabled()
     ):
         return ProjectStores(
             session_store,
@@ -570,7 +562,6 @@ def build_stores(
         tasks=build_tasks,
         knowledge_scope=knowledge_scope if build_knowledge else None,
         product_operations=build_product,
-        model_policy=model_policy_enabled(),
         public_authority_alias_codec=configured_public_authority_alias_codec(),
     )
     return ProjectStores(

@@ -162,7 +162,6 @@ async def _start(args: argparse.Namespace) -> dict[str, Any]:
         )
         try:
             # The run happens here, so start what a server starts first.
-            await app.start_model_policy()
             await app.start_model_slots()
             request, demo = _request(args, script, app)
             run = app.run if args.subject is None else (await _access(app, args.subject)).run

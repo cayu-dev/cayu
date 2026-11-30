@@ -643,7 +643,7 @@ verifiers, or workers then raise `ApplicationAdmissionsSealed`: `run`, `resume`,
 `execute_participant_session`, `execute_participant_session_to_wait`,
 `execute_producer_output`, `service_clarification`,
 `service_producer_disposition`, `resume_pending_interruption_cascades`,
-`run_event_watchers`, `refresh_mcp_toolset`, `start_model_policy`,
+`run_event_watchers`, `refresh_mcp_toolset`, `start_managed_settings`, `start_model_slots`,
 `verify_completion_proposal`, `resolve_completion_result`, and
 `reconcile_tool_effect`, along with the private entrances other Cayu components
 (workers, dispatch, memory execution, session continuation, and evaluation) use
@@ -652,8 +652,8 @@ collaboration writes, cleanup, terminal persistence, cancellation, and
 interruption) stays available, but a call still running is waited for exactly
 like admitted work, so stores are never closed under it. Only `aclose()`, the
 drains, `close_idle_environment_resources()`, `flush_runtime_timing()`,
-`close_runtime_timing()`, and
-`stop_model_policy()` are not counted. Each operation counts once: a call it
+`close_runtime_timing()`, `stop_managed_settings()`, and
+`stop_model_slots()` are not counted. Each operation counts once: a call it
 makes in its own task is part of it. Work an
 admitted operation starts while it is still running, including in a background
 task it spawned (for example a background subagent run), is not refused, and it
@@ -673,7 +673,7 @@ deadline, so close it, for example with `contextlib.aclosing`.
 | Step | What it waits for |
 | --- | --- |
 | `open_operations` | Admitted and allowed operations finish, including a served run's acceptance bookkeeping that is still writing after the run itself ended, and a task dispatcher's terminal-receipt reconciliation sweep whose worker was cancelled. They are waited for, never interrupted. |
-| `model_policy` | Model policy workers stop, so they make no further provider calls; runs even after the deadline is used up. |
+| `cloud_workers` | The Cayu Cloud managed-settings and model-slot pollers stop; runs even after the deadline is used up. |
 | `browser_control` | Browser-control issuance stops, guest channels close, bootstrap deliveries and retirements settle, and then publication is sealed. A Cayu server drains browser control itself, before the application; this step waits for that drain and reports whether it settled, and a later attempt drains browser control again. Usable alone as `app.drain_browser_control()`. |
 | `provider_reconciliations` | Provider-operation reconciliations still running after the model step that started them. A provider start found late needs a cancellation owner, so this runs before provider cancellation is sealed, using at most half of the remaining deadline (its reported budget is the whole remaining deadline) so a hung start cannot starve the steps after it; one that finishes after the seal is reported as `unowned_cancellations`. A reconciliation that fails, including a failed cancellation of the late-started operation, is reported the same way as other retained work below. |
 | `background_interruptions` | Interruption cascades and foreground child delivery, sealed only now, and any cascade claim renewal write that outlived its claim. A cascade, worker or deferred cascade cancelled when this drain times out stays retained, even if the drain itself is cancelled during that cleanup, so a later attempt waits for the store writes it is still finishing. |
@@ -686,7 +686,7 @@ deadline, so close it, for example with `contextlib.aclosing`.
 | `runtime_timing` | Timing delivery stops. |
 | `owned_resources` | Only when every earlier step settled. |
 
-A step gets whatever remains of the deadline. The model policy, interruption,
+A step gets whatever remains of the deadline. The Cloud poller, interruption,
 provider cancellation, MCP toolset, and timing steps, and each owned resource's `close()`,
 still run briefly after the deadline is used up, because nothing after them would
 stop that work or release those resources, so a shutdown can overrun its
@@ -778,8 +778,8 @@ owned by its host.
 The Cayu server closes the app under one deadline equal to its interruption and
 knowledge publication grace periods combined, and `cayu worker`, `cayu recovery`,
 and generated `run.py` entrypoints call `aclose()` for you. The server and `run.py`
-start model policy workers and leave stopping them to `aclose()`, so a stalled
-policy stop is bounded by that deadline and reported like any other step.
+start the Cayu Cloud pollers and leave stopping them to `aclose()`, so a stalled
+stop is bounded by that deadline and reported like any other step.
 
 `cayu.testing.RestartHarness` uses this lifecycle to test restarts. Each restart
 calls `aclose()` on the current app and stops with an error unless the outcome

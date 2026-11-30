@@ -508,7 +508,7 @@ def build_service(*, mode):
         async def fail_startup(self):
             raise ValueError("primary startup failed")
 
-        monkeypatch.setattr(CayuApp, "start_model_policy", fail_startup)
+        monkeypatch.setattr(CayuApp, "start_model_slots", fail_startup)
     import logging
 
     monkeypatch.setattr(logging.getLogger("uvicorn"), "handlers", [])

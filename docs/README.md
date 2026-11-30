@@ -62,7 +62,6 @@ authoritative only where a maintained guide points to the implementation or the
 - [Private tool-argument continuity](private-argument-continuity.md)
 - [Model catalog](model-catalog.md)
 - [Managed settings](managed-settings.md)
-- [Model policy](model-policy.md)
 - [Operation outcomes](operation-outcomes.md)
 - [Participant identity administration](participant-identity.md)
 - [Recipient sessions](recipient-sessions.md)

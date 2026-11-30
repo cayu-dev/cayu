@@ -2272,8 +2272,8 @@ def organizations_project_files(*, files: dict[str, str], plan: ApplicationPlan)
             "\nfrom policies.access import build_access_policy\n\n\ndef build_app(",
         ),
         (
-            "from cayu.model_policy import configured_model_policy\n",
-            "from cayu.model_policy import configured_model_policy\n"
+            "from cayu.tasks import TaskStore\n",
+            "from cayu.tasks import TaskStore\n"
             "from cayu.resource_access import ResourceAccessPolicy\n",
         ),
         (

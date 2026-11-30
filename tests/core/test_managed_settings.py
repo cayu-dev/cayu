@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import json
 from decimal import Decimal
-from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
@@ -298,16 +297,6 @@ def test_assembly_refuses_a_schema_over_the_limits_instead_of_truncating():
         )
     with pytest.raises(ManagedSettingsLimitExceeded, match="bytes"):
         _app().declare_settings(big)
-
-
-def test_an_agent_whose_model_the_gateway_policy_manages_leaves_model_out():
-    app = _app()
-    app.register_agent(AgentSpec(name="reviewer", model="m"), settings=[model_setting()])
-    app.register_agent(AgentSpec(name="writer", model="m"), settings=[model_setting()])
-    app.model_policy = SimpleNamespace(controllers=(SimpleNamespace(agent_name="reviewer"),))
-    keys = set(_by_key(app))
-    assert "agent.reviewer.model" not in keys
-    assert "agent.writer.model" in keys
 
 
 def test_manifest_carries_the_schema_and_fingerprints_it():

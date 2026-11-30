@@ -27,7 +27,6 @@ from cayu.storage.migrations import SchemaMode
         ("evals_postgres", "PostgresEvalStore"),
         ("collaboration_postgres", "PostgresCollaborationStore"),
         ("product_operations_postgres", "PostgresProductOperationStore"),
-        ("model_policy_postgres", "PostgresModelPolicyStore"),
     ],
 )
 def test_postgres_subclass_import_does_not_load_monolithic_stores(module_name, class_name):

@@ -869,9 +869,7 @@ stops as soon as archive retires it. The CLI reports a Cloud rejection `code` on
 these documented codes; other rejections carry just `category` and `message`.
 
 A Cayu app hosted elsewhere that still uses the archived Agent's Gateway key gets `403
-forbidden` from Gateway inference, and its model-policy channel is refused new snapshots
-with a non-retryable `forbidden`. Receipts stay readable. The app sees these as ordinary
-provider and policy errors.
+forbidden` from Gateway inference. The app sees this as an ordinary provider error.
 
 `service status` reports `degraded` when a required Agent process repeatedly fails to
 start. Its `result.issues` array preserves Cloud's safe structured diagnostics, including

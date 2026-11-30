@@ -66,7 +66,6 @@ GATED_ENTRANCES = frozenset(
         "service_clarification",
         "service_producer_disposition",
         "start_managed_settings",
-        "start_model_policy",
         "start_model_slots",
         "verify_completion_proposal",
     }
@@ -108,7 +107,6 @@ SHUTDOWN_PARTS = frozenset(
         "drain_verified_completions",
         "flush_runtime_timing",
         "stop_managed_settings",
-        "stop_model_policy",
         "stop_model_slots",
     }
 )
@@ -187,7 +185,7 @@ def test_idle_app_settles_and_the_context_manager_is_aclose() -> None:
         assert app.lifecycle_state == "closed"
         assert [step.subsystem for step in outcome.steps] == [
             "open_operations",
-            "model_policy",
+            "cloud_workers",
             "browser_control",
             "provider_reconciliations",
             "background_interruptions",
@@ -648,15 +646,15 @@ def test_storage_retention_holds_owned_store_until_settled(sqlite_resources, can
     asyncio.run(scenario())
 
 
-def test_aclose_stops_model_policy_workers(monkeypatch) -> None:
+def test_aclose_stops_the_cloud_pollers(monkeypatch) -> None:
     async def scenario() -> None:
         app = _app()
         stops: list[str] = []
 
-        async def stop_model_policy() -> None:
+        async def stop_model_slots() -> None:
             stops.append("stopped")
 
-        monkeypatch.setattr(app, "stop_model_policy", stop_model_policy)
+        monkeypatch.setattr(app, "stop_model_slots", stop_model_slots)
         outcome = await app.aclose(timeout_s=5)
         assert outcome.settled and stops == ["stopped"]
 
@@ -740,21 +738,21 @@ def test_admission_stays_open_until_work_settles_then_closes_even_if_release_fai
     asyncio.run(scenario())
 
 
-def test_model_policy_stops_even_when_in_flight_work_uses_up_the_deadline(monkeypatch) -> None:
+def test_cloud_pollers_stop_even_when_in_flight_work_uses_up_the_deadline(monkeypatch) -> None:
     async def scenario() -> None:
         app = _app()
         stops: list[str] = []
         release = asyncio.Event()
 
-        async def stop_model_policy() -> None:
+        async def stop_model_slots() -> None:
             stops.append("stop")
 
-        monkeypatch.setattr(app, "stop_model_policy", stop_model_policy)
+        monkeypatch.setattr(app, "stop_model_slots", stop_model_slots)
         holder = asyncio.create_task(app._run_worker_step(release.wait))
         await asyncio.sleep(0)
         outcome = await app.aclose(timeout_s=0.2)
         assert outcome.status == "incomplete" and outcome.open_operations == 1
-        step = outcome.step("model_policy")
+        step = outcome.step("cloud_workers")
         assert step is not None and step.status == "settled"
         assert stops == ["stop"]
         release.set()

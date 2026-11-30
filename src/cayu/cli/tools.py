@@ -195,7 +195,6 @@ async def _propose_in(app, args, arguments, origin) -> int:
     # allow what the preview didn't, so consent hangs on the tool's effect, not the preview.
     if preview is not None and preview.effect == "external" and not _confirmed(args, preview):
         return 1
-    await app.start_model_policy()
     await app.start_model_slots()
     outcome = await app.propose_tool_call(
         args.agent,

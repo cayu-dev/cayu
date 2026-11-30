@@ -7,7 +7,6 @@ import json
 import logging
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -427,18 +426,6 @@ def test_cloud_unreachable_at_build_leaves_the_code_defaults_and_unreported(capl
     assert app._config_sources["run.max_steps"] == "application"
     assert app.managed_settings_controller.state() == "unreported"
     assert "could not be read" in caplog.text and TOKEN not in caplog.text
-
-
-def test_an_agent_whose_model_the_gateway_policy_manages_ignores_the_managed_model():
-    cloud = FakeCloud()
-    cloud.values = {"agent.assistant.model": "model-b"}
-    app, _ = _app(cloud)
-    request = RunRequest(agent_name="assistant", messages=[])
-    assert app.resolve_run_model_target(request).model == "model-b"
-    app.model_policy = SimpleNamespace(
-        controllers=(SimpleNamespace(agent_name="assistant"),), selection=lambda name: None
-    )
-    assert app.resolve_run_model_target(request).model == "model-a"
 
 
 def test_the_channel_refuses_another_agents_values_and_never_follows_redirects():

@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import json
-import re
 from contextlib import suppress
 from typing import Any
 
 MAX_POLICY_BYTES = 65_536
-MAX_EVIDENCE_BYTES = 65_536
 MAX_NODES = 4096
 MAX_DEPTH = 12
 MAX_INTEGER = 2**53 - 1
@@ -21,10 +19,6 @@ class PolicyContractError(ValueError):
 def require(condition: bool) -> None:
     if not condition:
         raise PolicyContractError("Model policy contract validation failed.")
-
-
-def identifier(value: object) -> None:
-    require(type(value) is str and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,128}", value) is not None)
 
 
 def canonical(value: Any, *, max_bytes: int = MAX_POLICY_BYTES) -> bytes:

@@ -516,7 +516,7 @@ def test_entrypoint_closes_the_app_after_the_run(capsys) -> None:
     assert closed == ["closed"]
 
 
-def test_entrypoint_shutdown_owns_the_model_policy_stop(capsys) -> None:
+def test_entrypoint_shutdown_owns_the_model_slots_stop(capsys) -> None:
     release = threading.Event()
     observed: list[str] = []
     apps: list[CayuApp] = []
@@ -526,12 +526,12 @@ def test_entrypoint_shutdown_owns_the_model_policy_stop(capsys) -> None:
         app.register_provider(_completed_provider("Answered."), default=True)
         app.register_agent(AgentSpec(name="assistant", model="fake-model"))
 
-        async def blocked_stop_model_policy() -> None:
+        async def blocked_stop_model_slots() -> None:
             # Unblocked only once shutdown is seen running, so the stop happens
             # inside aclose() rather than before it.
             await asyncio.to_thread(release.wait, 10)
 
-        app.stop_model_policy = blocked_stop_model_policy  # ty: ignore[invalid-assignment]
+        app.stop_model_slots = blocked_stop_model_slots  # ty: ignore[invalid-assignment]
         apps.append(app)
         return app
 

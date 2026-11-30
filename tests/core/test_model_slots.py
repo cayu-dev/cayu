@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import importlib
 import json
 import logging
 import warnings
@@ -24,7 +25,6 @@ from tests.core.test_durable_subagents import (
 from tests.core.test_gateway_provider import chunk, provider_for, response, wire
 from tests.core.test_managed_settings_controller import RELEASE, FakeCloud, _controller
 from tests.core.test_model_failover_recovery import _RecoveryProvider
-from tests.core.test_model_policy_runtime import VECTORS
 
 from cayu import AgentSpec, CayuApp, EventType, Message, ResumeRequest, RunRequest
 from cayu.approvals.tools import ResolutionActor, ResolutionActorSource
@@ -57,6 +57,7 @@ from cayu.sessions import (
 from cayu.sessions.outcomes import run_to_completion
 from cayu.sessions.records import SessionIdentity
 from cayu.sessions.requests import bind_runtime_model_slot
+from cayu.storage import open_application_stores
 from cayu.tasks import InMemoryTaskStore
 from cayu.tools.subagents import SubagentExecutionMode, SubagentSpec, SubagentTool
 
@@ -587,28 +588,17 @@ def test_an_agent_on_a_slot_has_no_deprecation_diagnostic():
     assert "MODEL_SETTING_DEPRECATED" not in codes
 
 
-def test_the_gateway_model_policy_is_deprecated(monkeypatch, tmp_path):
-    from cayu.model_policy import (
-        InMemoryModelPolicyStore,
-        ModelPolicy,
-        ModelPolicyController,
-        configured_model_policy,
-    )
-
-    with pytest.warns(DeprecationWarning, match="ModelPolicyController is deprecated"):
-        controller = ModelPolicyController(
-            store=InMemoryModelPolicyStore(),
-            agent_name="assistant",
-            provider_name="scripted",
-            scope={**VECTORS["effective"]["scope"], "instance_id": "instance"},
-            incarnation=("incarnation", 1),
+def test_the_gateway_model_policy_reader_is_gone(tmp_path):
+    # Model slots replace it: Cayu Cloud binds each agent's slot.
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("cayu.model_policy")
+    with pytest.raises(TypeError, match="model_policy"):
+        CayuApp(enable_logging=False, model_policy=None)  # ty: ignore[unknown-argument]
+    with pytest.raises(TypeError, match="model_policy"):
+        open_application_stores(  # ty: ignore[unknown-argument]
+            None, sqlite_path=tmp_path / "cayu.db", model_policy=True
         )
-    with pytest.warns(DeprecationWarning, match="model_policy=...") as caught:
-        CayuApp(enable_logging=False, model_policy=ModelPolicy([controller]))
-    assert caught[0].filename == __file__
-    monkeypatch.setenv("CAYU_MODEL_POLICY_CONFIG", str(tmp_path / "missing.json"))
-    with pytest.warns(DeprecationWarning, match="CAYU_MODEL_POLICY_CONFIG"), pytest.raises(OSError):
-        configured_model_policy(InMemoryModelPolicyStore())
+    assert not hasattr(CayuApp, "start_model_policy")
 
 
 def test_a_model_request_slot_is_a_slot_name():

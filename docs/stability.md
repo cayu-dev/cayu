@@ -112,7 +112,6 @@ Rules for stable surfaces within 0.x:
 | Deprecated | Replacement | Removal |
 | --- | --- | --- |
 | `cayu.managed_settings.model_setting()` (the Agent settings `model` field) | `CayuApp.require_model(slot, default=...)` and `register_agent(..., model_slot=...)` | After the standard window. Until then an agent registered with it uses a model slot named after it. |
-| `ModelPolicyController`, `CayuApp(model_policy=...)`, `CAYU_MODEL_POLICY_CONFIG` (the Gateway model policy reader) | Model slots bound in Cayu Cloud | The next release. |
 
 How breaking changes are announced:
 

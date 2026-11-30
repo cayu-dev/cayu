@@ -542,8 +542,7 @@ def model_setting(
     bound to that slot in Cloud wins over the setting's value.
 
     New sessions use the value set in Cloud; running and resumed sessions keep
-    the model they started with. The default is the agent's own model. Agents
-    whose model the Gateway's model policy manages leave it out of the schema.
+    the model they started with. The default is the agent's own model.
     """
 
     warnings.warn(

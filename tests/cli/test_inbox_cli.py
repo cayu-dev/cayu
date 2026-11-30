@@ -748,7 +748,7 @@ def test_an_unknown_user_must_name_a_reviewer(monkeypatch, tmp_path, capsys) -> 
     assert main(["inbox", "list", "--reviewer", "ops", "--json"]) == 0
 
 
-def test_a_local_decision_starts_the_model_policy_and_waits_for_continued_work(
+def test_a_local_decision_starts_the_model_slots_and_waits_for_continued_work(
     monkeypatch, tmp_path, capsys
 ) -> None:
     opened = _local(monkeypatch, tmp_path, policy=None)
@@ -757,12 +757,12 @@ def test_a_local_decision_starts_the_model_policy_and_waits_for_continued_work(
     closed: list[float | None] = []
     close = inbox_cli.close_project_app
 
-    async def start_model_policy() -> None:
+    async def start_model_slots() -> None:
         started.append(True)
 
     def build(target, **_kwargs):
         app = build_before(target)
-        app.start_model_policy = start_model_policy
+        app.start_model_slots = start_model_slots
         return app
 
     async def recording_close(app, *, timeout_s=None):

@@ -140,15 +140,15 @@ def test_mount_cayu_closes_the_app_under_one_shutdown_deadline() -> None:
 
 
 @pytest.mark.parametrize("host", ["mount_cayu", "create_server"])
-def test_a_stalled_model_policy_stop_is_bounded_by_the_shutdown_deadline(host, caplog) -> None:
+def test_a_stalled_cloud_poller_stop_is_bounded_by_the_shutdown_deadline(host, caplog) -> None:
     cayu_app = CayuApp()
     stops: list[str] = []
 
-    async def stalled_stop_model_policy():
+    async def stalled_stop_model_slots():
         stops.append("stop")
         await asyncio.sleep(15)
 
-    cayu_app.stop_model_policy = stalled_stop_model_policy  # ty: ignore[invalid-assignment]
+    cayu_app.stop_model_slots = stalled_stop_model_slots  # ty: ignore[invalid-assignment]
     lifecycle = ServerLifecycleConfig(
         interruption_shutdown_grace_seconds=0.2,
         knowledge_publication_shutdown_grace_seconds=0.2,
@@ -180,19 +180,19 @@ def test_a_stalled_model_policy_stop_is_bounded_by_the_shutdown_deadline(host, c
     assert stops == ["stop"]
     outcome = cayu_app.shutdown_outcome
     assert outcome is not None and outcome.status == "incomplete"
-    step = outcome.step("model_policy")
+    step = outcome.step("cloud_workers")
     assert step is not None and step.reason == "overran_budget"
-    assert any("Model policy workers did not settle" in message for message in caplog.messages)
+    assert any("Cayu Cloud pollers did not settle" in message for message in caplog.messages)
 
 
-def test_mounted_shutdown_stops_model_policy_when_work_outlasts_the_deadline() -> None:
+def test_mounted_shutdown_stops_the_cloud_pollers_when_work_outlasts_the_deadline() -> None:
     cayu_app = CayuApp()
     stops: list[str] = []
 
-    async def stop_model_policy():
+    async def stop_model_slots():
         stops.append("stop")
 
-    cayu_app.stop_model_policy = stop_model_policy  # ty: ignore[invalid-assignment]
+    cayu_app.stop_model_slots = stop_model_slots  # ty: ignore[invalid-assignment]
 
     @asynccontextmanager
     async def host_lifespan(_server):
@@ -222,37 +222,9 @@ def test_mounted_shutdown_stops_model_policy_when_work_outlasts_the_deadline() -
     outcome = cayu_app.shutdown_outcome
     assert outcome is not None and outcome.status == "incomplete"
     assert outcome.open_operations == 1
-    step = outcome.step("model_policy")
+    step = outcome.step("cloud_workers")
     assert step is not None and step.status == "settled"
     assert stops == ["stop"]
-
-
-@pytest.mark.parametrize("host", ["mount_cayu", "create_server"])
-def test_server_shutdown_stops_a_real_model_policy(host) -> None:
-    from tests.core.test_model_policy_runtime import Channel, make_app
-
-    from cayu.model_policy import InMemoryModelPolicyStore
-
-    cayu_app, controller, _provider = make_app(InMemoryModelPolicyStore(), Channel())
-    if host == "mount_cayu":
-        server = FastAPI()
-        mount_cayu(server, cayu_app, path="/cayu", dashboard=False, access=OpenAccess())
-    else:
-        server = create_server(
-            cayu_app,
-            config=ServerConfig.local_development(dashboard=DashboardConfig(enabled=False)),
-        )
-
-    with TestClient(server):
-        assert controller.status == "ready"
-
-    # The host started the workers and aclose() stopped them.
-    assert controller.status == "stopped"
-    assert cayu_app.model_policy is not None and not cayu_app.model_policy._tasks
-    outcome = cayu_app.shutdown_outcome
-    assert outcome is not None and outcome.settled
-    step = outcome.step("model_policy")
-    assert step is not None and step.status == "settled"
 
 
 def test_every_shutdown_step_has_a_server_log_subject() -> None:

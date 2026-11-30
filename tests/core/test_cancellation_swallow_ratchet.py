@@ -162,12 +162,6 @@ ALLOWED: dict[str, dict[str, int]] = {
         # kept) afterwards.
         "SessionCompaction.run._run_provider_dispatch": 1,
     },
-    "runtime/_model_policy.py": {
-        # Waits out repeated cancellation inside the handler of the cancellation it
-        # already holds, until owned work settles; that cancellation is raised (or
-        # kept) afterwards.
-        "ModelPolicy.close": 1,
-    },
     "runtime/evidence_spool.py": {
         # Waits out repeated cancellation inside the handler of the cancellation it
         # already holds, until owned work settles; that cancellation is raised (or

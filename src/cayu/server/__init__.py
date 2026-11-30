@@ -445,7 +445,6 @@ def create_server(
         grant_reconciliation_task: asyncio.Task[Any] | None = None
         try:
             # aclose() owns stopping them, within the shutdown deadline.
-            await app.start_model_policy()
             await app.start_managed_settings(role="web")
             await app.start_model_slots()
             if browser_recordings is not None:
@@ -1160,7 +1159,7 @@ def _validate_positive_seconds(value: float, field_name: str) -> float:
 
 _SHUTDOWN_STEP_LOG_SUBJECTS = {
     "open_operations": "Runs and other admitted operations",
-    "model_policy": "Model policy workers",
+    "cloud_workers": "Cayu Cloud pollers",
     "browser_control": "Browser control",
     "provider_reconciliations": "Provider-operation reconciliations",
     "background_interruptions": "Background interruption cascades",
@@ -1626,7 +1625,6 @@ def _compose_interruption_drain_lifespan(
             event_watcher_task: asyncio.Task[None] | None = None
             try:
                 # aclose() owns stopping them, within the shutdown deadline.
-                await app.start_model_policy()
                 await app.start_managed_settings(role="web")
                 await app.start_model_slots()
                 await _recover_persisted_event_side_effects_during_startup(

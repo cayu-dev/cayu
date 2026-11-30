@@ -195,9 +195,7 @@ default:
   `DeprecationWarning`, and `cayu check` reports `MODEL_SETTING_DEPRECATED`.
   Until the setting is removed, an agent registered with it uses a model slot
   named after it (`_` as `-`) whose default is the agent's own model: a model
-  bound to that slot wins, otherwise the setting's value applies. An agent whose
-  model the Gateway's model policy manages (`CayuApp(model_policy=...)`, also
-  deprecated) leaves `model` out of its schema.
+  bound to that slot wins, otherwise the setting's value applies.
 - `thinking.effort` (`thinking_effort_setting()`): an enum of thinking efforts.
 - `provider_options.<name>` (`provider_option_setting(name, ...)`): one scalar
   provider option.
@@ -318,8 +316,7 @@ the Agent's id is the `application` slug in its `cayu-cloud.toml`, and
   and retries, and their provenance becomes `"managed"`. An agent's `model` is
   chosen in session preparation.
 - The order is: an explicit `RunRequest` value, then the value from Cloud, then
-  the code's default. The run ceiling then caps whichever applies. An agent with
-  a Gateway model-policy binding keeps the policy's model.
+  the code's default. The run ceiling then caps whichever applies.
 - Running sessions, and sessions that resume, keep the values they started
   with: a session records its model, and a resume inherits the run controls the
   session was admitted with, so its execution profile still matches. A new run

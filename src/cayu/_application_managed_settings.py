@@ -767,14 +767,7 @@ class ManagedSettingsEntrances:
             ),
             None,
         )
-        if (
-            setting is None
-            or self._managed_settings_controller is None
-            or (
-                self.model_policy is not None
-                and any(item.agent_name == agent_name for item in self.model_policy.controllers)
-            )
-        ):
+        if setting is None or self._managed_settings_controller is None:
             return False, None
         value = self._managed_value(setting)
         if value is None or self._managed_refusal(setting, value) is not None:
@@ -835,22 +828,9 @@ class ManagedSettingsEntrances:
         self._add_managed_settings(namespaced_settings(settings, prefix="app", owner="app"))
 
     def managed_settings(self: CayuApp) -> tuple[ManagedSetting, ...]:
-        """Every setting this application declares, sorted by key.
+        """Every setting this application declares, sorted by key."""
 
-        An agent whose model the Gateway's model policy manages leaves its
-        ``model`` setting out: the policy owns it.
-        """
-
-        policy_model_keys = (
-            set()
-            if self.model_policy is None
-            else {f"agent.{item.agent_name}.model" for item in self.model_policy.controllers}
-        )
-        declared = tuple(
-            setting
-            for setting in self._managed_setting_declarations
-            if setting.key not in policy_model_keys
-        )
+        declared = self._managed_setting_declarations
         # A budget limit's name comes from its key, which may be a secret value.
         budgets = tuple(
             setting

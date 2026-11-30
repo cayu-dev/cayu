@@ -50,7 +50,6 @@ from cayu.runtime._environment_lifecycle import (
     render_initial_system_prompt_with_contributions,
 )
 from cayu.runtime._execution_profile_continuation import ExecutionProfileContinuation
-from cayu.runtime._model_policy import PolicySelection
 from cayu.runtime._model_step_executor import (
     _model_request_messages,
     _model_request_tools,
@@ -129,6 +128,15 @@ def _require_native_structured_output_support(
         provider_name=registered_provider.name,
         provider=registered_provider.provider,
     )
+
+
+@dataclass(frozen=True)
+class PolicySelection:
+    """A model a retained session already recorded, kept instead of reselecting."""
+
+    target: ModelTarget
+    # None retains a target Cayu Cloud's managed settings chose, without policy evidence.
+    evidence: bytes | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,7 +233,6 @@ class SessionPreparation:
         ],
         effective_retry_policy: Callable[[RetryPolicy | None], RetryPolicy],
         execution_profile_process_identity: str,
-        policy_selection: Callable[[str], PolicySelection | None] | None = None,
         managed_model: Callable[[str], tuple[bool, str | None]] | None = None,
         managed_evidence: Callable[[str, dict[str, Any]], dict[str, Any] | None] | None = None,
         model_slot: Callable[[str], ModelSlotResolution | None] | None = None,
@@ -262,7 +269,6 @@ class SessionPreparation:
         self._execution_profile_process_identity = require_clean_nonblank(
             execution_profile_process_identity, "execution_profile_process_identity"
         )
-        self._policy_selection = policy_selection
         self._managed_model = managed_model
         self._managed_evidence = managed_evidence
         self._model_slot = model_slot
@@ -337,18 +343,6 @@ class SessionPreparation:
                 self._get_registered_provider(request.target.provider_name),
                 request.target.model,
                 None,
-                None,
-            )
-        selection = (
-            None
-            if self._policy_selection is None or prepared is not None or not select_current_policy
-            else self._policy_selection(request.agent_name)
-        )
-        if selection is not None:
-            return (
-                self._get_registered_provider(selection.target.provider_name),
-                selection.target.model,
-                selection.evidence,
                 None,
             )
         # Then the agent's model slot (its binding, else its default), then Cayu Cloud's

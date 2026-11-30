@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 import mimetypes
-import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import replace
@@ -450,7 +449,6 @@ from cayu.runtime._isolated_tool_process import (
 from cayu.runtime._local_execution_attempt_owner import retained_local_execution_tasks
 from cayu.runtime._manual_model_completion_recovery import ManualModelCompletionRecovery
 from cayu.runtime._model_completion_recovery import ModelCompletionRecovery
-from cayu.runtime._model_policy import ModelPolicy
 from cayu.runtime._model_step_executor import (
     ModelStepExecutor,
 )
@@ -1008,22 +1006,11 @@ class CayuApp(
         session_closure_stores: Iterable[SessionClosureStore] | None = None,
         clock: Callable[[], datetime] | None = None,
         session_execution: SessionExecutionConfig | None = None,
-        model_policy: ModelPolicy | None = None,
         release_identity: ReleaseIdentity | None = None,
         owned_resources: Iterable[SupportsAsyncClose | SupportsAsyncAclose] = (),
         managed_settings: ManagedSettings | None = None,
         model_slots: ModelSlots | None = None,
     ) -> None:
-        if model_policy is not None and type(model_policy) is not ModelPolicy:
-            raise TypeError("model_policy must be ModelPolicy.")
-        if model_policy is not None:
-            warnings.warn(
-                "CayuApp(model_policy=...) is deprecated and will be removed in the next "
-                "release; declare model slots with CayuApp.require_model() instead.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-        self.model_policy = model_policy
         self._admission = ApplicationAdmission()
         # Caller-supplied stores and providers are never closed by the app. A
         # caller may hand ownership over explicitly; those are closed, in reverse
@@ -1752,7 +1739,6 @@ class CayuApp(
             get_registered_environment_for_session=self._get_registered_environment_for_session,
             effective_retry_policy=self._effective_retry_policy,
             execution_profile_process_identity=self._execution_profile_process_identity,
-            policy_selection=None if model_policy is None else model_policy.selection,
             managed_model=self._managed_agent_model,
             managed_evidence=self._managed_session_evidence,
             model_slot=self._session_model_slot,
@@ -5442,12 +5428,10 @@ class CayuApp(
         async def runtime_timing(_budget: float) -> None:
             await self.close_runtime_timing()
 
-        async def model_policy(_budget: float) -> None:
-            # Policy workers call providers in the background; stop them first. The
-            # managed-settings poller is the other Cloud worker; it holds no work.
+        async def cloud_workers(_budget: float) -> None:
+            # The Cayu Cloud pollers hold no work; stop them before anything drains.
             await self.stop_managed_settings()
             await self.stop_model_slots()
-            await self.stop_model_policy()
 
         async def provider_reconciliations(budget: float) -> bool:
             # A hung provider start must not starve the independent cleanup
@@ -5488,9 +5472,9 @@ class CayuApp(
             return await self.drain_browser_control(timeout_s=budget)
 
         return (
-            # Floor-protected: hosts leave stopping policy workers to aclose(),
+            # Floor-protected: hosts leave stopping the Cloud pollers to aclose(),
             # so it must run even when in-flight work used up the deadline.
-            (ShutdownStepSpec("model_policy", model_policy, floor_protected=True),),
+            (ShutdownStepSpec("cloud_workers", cloud_workers, floor_protected=True),),
             # Like a server, which drains browser control before the application.
             (ShutdownStepSpec("browser_control", browser_control),),
             # A late provider start found here needs a cancellation owner, so
@@ -6190,48 +6174,6 @@ class CayuApp(
         """Resolve initial provider/model routing without preparing runtime state."""
 
         return self._session_preparation.resolve_initial_model_target(request)
-
-    @_admitted_entrance
-    async def start_model_policy(self) -> None:
-        """Start explicitly configured policy workers before admitting defaulted runs."""
-        if self.model_policy is not None:
-            for controller in self.model_policy.controllers:
-                self._get_registered_agent(controller.agent_name)
-            await self.model_policy.start(lambda name: self._get_registered_provider(name).provider)
-
-    async def stop_model_policy(self) -> None:
-        """Stop policy workers; application-owned channels and stores remain open."""
-        if self.model_policy is not None:
-            await self.model_policy.close()
-
-    @asynccontextmanager
-    async def model_policy_lifespan(self):
-        """Own policy workers without replacing an application's primary failure."""
-        await self.start_model_policy()
-        try:
-            yield
-        except BaseException as primary:
-            try:
-                await self.stop_model_policy()
-            except BaseException as cleanup:
-                if isinstance(primary, asyncio.CancelledError):
-                    evidence = [cleanup]
-                    if primary.__cause__ is not None:
-                        evidence.insert(0, primary.__cause__)
-                    raise primary from BaseExceptionGroup("Model policy cleanup failed.", evidence)
-                if isinstance(cleanup, asyncio.CancelledError):
-                    evidence = [primary]
-                    if cleanup.__cause__ is not None:
-                        evidence.append(cleanup.__cause__)
-                    raise cleanup from BaseExceptionGroup(
-                        "Application and model policy cleanup failed.", evidence
-                    )
-                raise BaseExceptionGroup(
-                    "Application and model policy cleanup failed.", [primary, cleanup]
-                ) from None
-            raise
-        else:
-            await self.stop_model_policy()
 
     @_tracked_entrance
     async def inspect_run_execution_profile(self, request: RunRequest) -> str:

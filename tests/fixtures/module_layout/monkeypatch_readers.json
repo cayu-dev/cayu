@@ -2575,15 +2575,6 @@
     "_Builder.mark_committed",
     "_Builder.observe_event"
   ],
-  "cayu.runtime._policy_installation:time": [
-    "PolicyInstallationOwner._execute",
-    "PolicyInstallationOwner._state",
-    "PolicyInstallationOwner.install"
-  ],
-  "cayu.runtime._policy_journal:RETAINED_REPORTS": [
-    "append_decision",
-    "load_journal"
-  ],
   "cayu.runtime._process_workers:_PROC_SELF": [
     "_cgroup_cpu_limit"
   ],
@@ -3284,7 +3275,6 @@
     "cayu.storage.evals_sqlite:SQLiteEvalStore.__init__",
     "cayu.storage.event_watchers:SQLiteEventWatcherStore.__init__",
     "cayu.storage.knowledge_sqlite:SQLiteKnowledgeStore.__init__",
-    "cayu.storage.model_policy_sqlite:SQLiteModelPolicyStore.__init__",
     "cayu.storage.product_operations_sqlite:SQLiteProductOperationStore.__init__",
     "cayu.storage.sqlite:SQLiteSessionStore._connect",
     "cayu.storage.sqlite:SQLiteSessionStore._connect_read_only",

@@ -220,9 +220,9 @@ app.register_agent(triage_spec, model_slot="fast")
   `cayu check` reports `MODEL_SETTING_DEPRECATED`. Declaring a slot with `require_model` that is
   such an agent's slot name is refused. When that name is already a model slot or a connection
   slot (its own tools', earlier agents' or a `require_connection`), the agent gets no slot and
-  keeps its setting's value. `ModelPolicyController`,
-  `CayuApp(model_policy=...)` and `CAYU_MODEL_POLICY_CONFIG` are deprecated and removed in the
-  next release. `CAYU_MODEL` keeps working until the scaffolds no longer need it; `cayu new`
+  keeps its setting's value. The Gateway model policy reader (`ModelPolicyController`,
+  `CayuApp(model_policy=...)` and `CAYU_MODEL_POLICY_CONFIG`) is removed; model slots replace
+  it. `CAYU_MODEL` keeps working until the scaffolds no longer need it; `cayu new`
   declares a `primary` slot whose default is the agent's model.
 - Without a broker (outside Cloud) a slot uses its declared default, recorded as `default`.
 

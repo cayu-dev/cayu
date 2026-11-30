@@ -26,7 +26,6 @@ if TYPE_CHECKING:
     from cayu.knowledge.base import KnowledgeStore
     from cayu.knowledge.scopes import KnowledgeAccessScope
     from cayu.observability.watchers import EventWatcherStore
-    from cayu.runtime._policy_storage import ModelPolicyStore
     from cayu.runtime.public_authority import PublicAuthorityAliasCodec
     from cayu.server import ProductOperationStore
     from cayu.sessions.store import SessionStore
@@ -58,7 +57,6 @@ class ApplicationStores:
         "_closing",
         "_event_watcher_store",
         "_knowledge_store",
-        "_model_policy_store",
         "_pool",
         "_pool_max_size",
         "_product_store",
@@ -76,7 +74,6 @@ class ApplicationStores:
         task_store: TaskStore | None,
         knowledge_store: KnowledgeStore | None,
         product_store: ProductOperationStore | None = None,
-        model_policy_store: ModelPolicyStore | None = None,
         agent_snapshot_store: AgentSnapshotStore | None = None,
         tool_authorization_grant_store: ToolAuthorizationGrantStore | None = None,
         budget_ledger: BudgetLedger | None = None,
@@ -100,7 +97,6 @@ class ApplicationStores:
         self._task_store = task_store
         self._knowledge_store = knowledge_store
         self._product_store = product_store
-        self._model_policy_store = model_policy_store
         self._agent_snapshot_store = agent_snapshot_store
         self._tool_authorization_grant_store = tool_authorization_grant_store
         self._budget_ledger = budget_ledger
@@ -148,10 +144,6 @@ class ApplicationStores:
         """The maintained service's product operation store, when requested."""
 
         return self._product_store
-
-    @property
-    def model_policy_store(self) -> ModelPolicyStore | None:
-        return self._model_policy_store
 
     @property
     def agent_snapshot_store(self) -> AgentSnapshotStore | None:
@@ -217,7 +209,6 @@ class ApplicationStores:
         for part in (
             self._task_store,
             self._product_store,
-            self._model_policy_store,
             self._agent_snapshot_store,
             self._tool_authorization_grant_store,
             self._budget_ledger,
@@ -256,7 +247,6 @@ def open_application_stores(
     tasks: bool = True,
     knowledge_scope: KnowledgeAccessScope | None = None,
     product_operations: bool = False,
-    model_policy: bool = False,
     agent_snapshots: bool = False,
     tool_authorization_grants: bool = False,
     budget_ledger: bool = True,
@@ -314,8 +304,6 @@ def open_application_stores(
 
     if type(tasks) is not bool:
         raise TypeError("tasks must be a bool.")
-    if type(model_policy) is not bool:
-        raise TypeError("model_policy must be a bool.")
     if type(product_operations) is not bool:
         raise TypeError("product_operations must be a bool.")
     if type(agent_snapshots) is not bool:
@@ -334,7 +322,6 @@ def open_application_stores(
             tasks=tasks,
             knowledge_scope=knowledge_scope,
             product_operations=product_operations,
-            model_policy=model_policy,
             agent_snapshots=agent_snapshots,
             tool_authorization_grants=tool_authorization_grants,
             budget_ledger=budget_ledger,
@@ -363,7 +350,6 @@ def open_application_stores(
         tasks=tasks,
         knowledge_scope=knowledge_scope,
         product_operations=product_operations,
-        model_policy=model_policy,
         agent_snapshots=agent_snapshots,
         tool_authorization_grants=tool_authorization_grants,
         budget_ledger=budget_ledger,
@@ -378,7 +364,6 @@ def _open_sqlite_stores(
     tasks: bool,
     knowledge_scope: KnowledgeAccessScope | None,
     product_operations: bool,
-    model_policy: bool,
     agent_snapshots: bool,
     tool_authorization_grants: bool,
     budget_ledger: bool,
@@ -406,11 +391,6 @@ def _open_sqlite_stores(
         from cayu.storage.product_operations_sqlite import SQLiteProductOperationStore
 
         product_store = SQLiteProductOperationStore(path)
-    policy_store = None
-    if model_policy:
-        from cayu.storage.model_policy_sqlite import SQLiteModelPolicyStore
-
-        policy_store = SQLiteModelPolicyStore(path)
     snapshot_store = None
     if agent_snapshots:
         from cayu.snapshots.base import SQLiteAgentSnapshotStore
@@ -439,7 +419,6 @@ def _open_sqlite_stores(
         task_store=task_store,
         knowledge_store=knowledge_store,
         product_store=product_store,
-        model_policy_store=policy_store,
         agent_snapshot_store=snapshot_store,
         tool_authorization_grant_store=grant_store,
         budget_ledger=ledger,
@@ -455,7 +434,6 @@ def _open_postgres_stores(
     tasks: bool,
     knowledge_scope: KnowledgeAccessScope | None,
     product_operations: bool,
-    model_policy: bool,
     agent_snapshots: bool,
     tool_authorization_grants: bool,
     budget_ledger: bool,
@@ -479,7 +457,6 @@ def _open_postgres_stores(
         ) from exc
 
     product_store_type: Any = None
-    policy_store_type: Any = None
     snapshot_store_type: Any = None
     if agent_snapshots:
         from cayu.storage.agent_snapshots_postgres import PostgresAgentSnapshotStore
@@ -490,10 +467,6 @@ def _open_postgres_stores(
         from cayu.storage.authorization_grants_postgres import PostgresToolAuthorizationGrantStore
 
         grant_store_type = PostgresToolAuthorizationGrantStore
-    if model_policy:
-        from cayu.storage.model_policy_postgres import PostgresModelPolicyStore
-
-        policy_store_type = PostgresModelPolicyStore
     if product_operations:
         from cayu.storage.product_operations_postgres import PostgresProductOperationStore
 
@@ -521,9 +494,6 @@ def _open_postgres_stores(
                 product_store_type(dsn, max_size=pool_max_size)
                 if product_store_type is not None
                 else None
-            ),
-            model_policy_store=(
-                policy_store_type(dsn, max_size=pool_max_size) if policy_store_type else None
             ),
             agent_snapshot_store=(
                 snapshot_store_type(dsn, max_size=pool_max_size) if snapshot_store_type else None
@@ -577,11 +547,6 @@ def _open_postgres_stores(
         task_store=task_store,
         knowledge_store=knowledge_store,
         product_store=product_store,
-        model_policy_store=(
-            policy_store_type(pool=pool, schema_mode=SchemaMode.VALIDATE)
-            if policy_store_type
-            else None
-        ),
         agent_snapshot_store=(
             snapshot_store_type(pool=pool, schema_mode=SchemaMode.VALIDATE)
             if snapshot_store_type

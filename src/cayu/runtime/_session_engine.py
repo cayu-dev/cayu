@@ -104,7 +104,6 @@ from cayu.runtime._model_completion_contracts import (
     ModelCompletionManualRecoveryRequired,
 )
 from cayu.runtime._model_completion_recovery import ModelCompletionRecovery
-from cayu.runtime._model_policy import PolicySelection
 from cayu.runtime._outcome_decision_settlement import completed_outcome
 from cayu.runtime._pending_tool_round_recovery import PendingToolRoundRecovery
 from cayu.runtime._policy_wire import decode as decode_policy_evidence
@@ -143,6 +142,7 @@ from cayu.runtime._session_outcome_publication import (
     SessionOutcomeState,
 )
 from cayu.runtime._session_preparation import (
+    PolicySelection,
     SessionPreparation,
     _require_native_structured_output_support,
 )

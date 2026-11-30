@@ -7078,7 +7078,6 @@ def _coding_app_source(source: str, *, app_build: str = _APP_BUILD) -> str:
         "from cayu.runtime import SupportsAsyncAclose, SupportsAsyncClose, close_on_failure\n",
         "from cayu.artifacts import ArtifactStore\n",
         "from cayu.storage import KnowledgeStore\n",
-        "from cayu.model_policy import configured_model_policy\n",
         "from configuration.storage import build_stores\n",
         "from configuration.runtime import build_runtime_options\n",
         "from environments.local import build_local_environment\n",
