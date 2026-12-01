@@ -34,6 +34,20 @@ def _hold_journal(root, ready, finish):
             raise TimeoutError("journal test barrier expired")
 
 
+def _await_ready(ready, process):
+    """Wait until the spawned holder owns the journal, or report that it died.
+
+    A spawned interpreter's start-up time depends on the runner's load, so the
+    wait lasts as long as the holder is alive instead of a fixed number of
+    seconds; a holder that exits before owning the lock fails the test at once.
+    """
+
+    while not ready.wait(0.05):
+        if not process.is_alive():
+            return False
+    return True
+
+
 def _reader_for_store(reader, store):
     return MandateResourcePreparationReader(
         owner=reader._owner,
@@ -403,7 +417,7 @@ def test_public_journal_contention_keeps_loop_live_and_cleanup_owned(
                 target=_hold_journal, args=(str(target._journal.root), ready, finish)
             )
             process.start()
-            assert await asyncio.to_thread(ready.wait, 5)
+            assert await asyncio.to_thread(_await_ready, ready, process), process.exitcode
             monkeypatch.setattr(resources, "RESOURCE_FOREGROUND_TIMEOUT_S", 0.15)
             heartbeat_task = asyncio.create_task(heartbeat())
             started = time.monotonic()
