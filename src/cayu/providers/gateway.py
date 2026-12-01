@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator, Mapping
+from functools import partial
 from hashlib import sha256
 from typing import Any, Protocol
 from urllib.parse import urlencode, urlsplit
@@ -161,6 +162,8 @@ class GatewayProvider(ChatCompletionsProvider):
             raise ValueError(
                 "Gateway base_url must not contain credentials, a query, or a fragment."
             )
+        # The price-book lookup in flight for each Gateway URL and credential.
+        self._price_lookups: dict[tuple[str, str], asyncio.Future[PriceBook]] = {}
 
     def preflight_native_structured_output_schema(self, json_schema: dict[str, Any]) -> None:
         from cayu.providers.openai import preflight_openai_native_structured_output_schema
@@ -287,13 +290,34 @@ class GatewayProvider(ChatCompletionsProvider):
         """Fetch an optional local-budget snapshot, not financial authority.
 
         Unsupported prices are omitted. An empty usable catalog raises ValueError.
-        Each call performs one catalog lookup; existing policies are never mutated.
+        Calls made while a lookup for the same URL and key is in flight share it, and
+        one caller's cancellation leaves it running for the others. A finished lookup
+        is never reused, because the Gateway serves its catalog with
+        ``Cache-Control: no-store``; a failure reaches every current caller and the
+        next call looks up again. Existing policies are never mutated.
         """
+        key = (self.base_url, self.api_key)
+        lookup = self._price_lookups.get(key)
+        # A done lookup awaits its removal callback; it is finished, so it is not joined.
+        if lookup is None or lookup.done() or lookup.get_loop() is not asyncio.get_running_loop():
+            lookup = asyncio.ensure_future(self._lookup_price_book())
+            self._price_lookups[key] = lookup
+            lookup.add_done_callback(partial(self._end_price_lookup, key))
+        return await asyncio.shield(lookup)
+
+    async def _lookup_price_book(self) -> PriceBook:
         from cayu.providers._gateway_pricing import catalog_price_book
 
         return catalog_price_book(
             await self.get_models(), url=f"{self.base_url.rstrip('/')}/models"
         )
+
+    def _end_price_lookup(self, key: tuple[str, str], lookup: asyncio.Future[PriceBook]) -> None:
+        if self._price_lookups.get(key) is lookup:
+            del self._price_lookups[key]
+        if not lookup.cancelled():
+            # Retrieved here so a failure every caller abandoned is not logged as unhandled.
+            lookup.exception()
 
 
 def _gateway_error_event(

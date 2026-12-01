@@ -50,12 +50,14 @@ def model(identity="example/model", *, extra=()):
     }
 
 
-def provider_for(handler):
+def mock_transport(handler):
     transport = HttpxGatewayTransport()
     transport._client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    return GatewayProvider(
-        base_url="https://gateway.example/v1", api_key="test-key", transport=transport
-    )
+    return transport
+
+
+def provider_for(handler, *, base_url="https://gateway.example/v1", api_key="test-key"):
+    return GatewayProvider(base_url=base_url, api_key=api_key, transport=mock_transport(handler))
 
 
 async def book_for(rows):
@@ -575,3 +577,99 @@ async def test_catalog_failure_never_returns_free_book_or_retries(status, capsys
         )
     finally:
         await provider.aclose()
+
+
+async def until(condition):
+    async with asyncio.timeout(5):
+        while not condition():
+            await asyncio.sleep(0)
+
+
+def gated_catalog(calls, release, responses):
+    async def handle(request):
+        calls.append(request)
+        await release.wait()
+        return responses.pop(0) if responses else catalog_response([model()])
+
+    return handle
+
+
+@pytest.mark.anyio
+async def test_concurrent_price_book_calls_share_one_lookup_and_never_reuse_it():
+    calls, release = [], asyncio.Event()
+    provider = provider_for(gated_catalog(calls, release, []))
+    try:
+        waiters = [asyncio.ensure_future(provider.price_book()) for _ in range(8)]
+        await until(lambda: calls)
+        release.set()
+        books = await asyncio.gather(*waiters)
+        assert len(calls) == 1
+        assert all(book == books[0] for book in books)
+        await provider.price_book()
+        assert len(calls) == 2
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.anyio
+async def test_shared_price_book_failure_reaches_every_waiter_and_next_call_retries():
+    from cayu.providers.base import ModelProviderError
+
+    calls, release = [], asyncio.Event()
+    provider = provider_for(gated_catalog(calls, release, [httpx.Response(503)]))
+    try:
+        waiters = [asyncio.ensure_future(provider.price_book()) for _ in range(4)]
+        await until(lambda: calls)
+        release.set()
+        results = await asyncio.gather(*waiters, return_exceptions=True)
+        assert len(calls) == 1
+        assert all(isinstance(result, ModelProviderError) for result in results)
+        assert (await provider.price_book()).prices
+        assert len(calls) == 2
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.anyio
+async def test_cancelling_one_price_book_waiter_leaves_the_shared_lookup_running():
+    calls, release = [], asyncio.Event()
+    provider = provider_for(gated_catalog(calls, release, []))
+    try:
+        waiters = [asyncio.ensure_future(provider.price_book()) for _ in range(3)]
+        await until(lambda: calls)
+        waiters[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiters[0]
+        release.set()
+        books = await asyncio.gather(*waiters[1:])
+        assert len(calls) == 1
+        assert books[0] == books[1]
+        assert books[0].prices
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.anyio
+async def test_price_book_lookups_are_shared_only_within_one_gateway_url_and_key():
+    calls, release = [], asyncio.Event()
+    handle = gated_catalog(calls, release, [])
+    providers = [
+        provider_for(handle),
+        provider_for(handle, api_key="other-key"),
+        provider_for(handle, base_url="https://other-gateway.example/v1"),
+    ]
+    try:
+        waiters = [
+            asyncio.ensure_future(provider.price_book()) for provider in providers for _ in range(2)
+        ]
+        await until(lambda: len(calls) >= 3)
+        release.set()
+        await asyncio.gather(*waiters)
+        assert sorted((str(call.url), call.headers["authorization"]) for call in calls) == [
+            ("https://gateway.example/v1/models", "Bearer other-key"),
+            ("https://gateway.example/v1/models", "Bearer test-key"),
+            ("https://other-gateway.example/v1/models", "Bearer test-key"),
+        ]
+    finally:
+        for provider in providers:
+            await provider.aclose()

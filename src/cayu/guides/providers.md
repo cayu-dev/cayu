@@ -510,6 +510,8 @@ substitute for handling a failed price lookup.
 To refresh, explicitly call `await provider.price_book()` again, then install a
 complete replacement `BudgetPolicy` as above (preserving your other limits).
 Fetching does not mutate the old book, existing reservations, or application policy.
+Calls made while a lookup is in flight share it instead of each sending their own; a
+finished lookup is never reused, so the next call fetches the catalog again.
 If fetching/validation fails, no replacement occurs; decide whether to retain the
 previous estimate or suspend new admissions. Existing sessions retain their recorded
 execution profile; changing their pricing follows normal explicit profile-adoption
