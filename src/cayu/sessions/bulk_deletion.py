@@ -261,9 +261,14 @@ async def _prepare_root(
         return False, None
     # The recursive closure erases descendants whatever their state, so an unfinished
     # one needs the same close a matching session does. They are found as the closure
-    # finds them; when it can't, its own deletion refuses.
+    # finds them. When it can't list them all (past its bounds, or because another
+    # deletion changed the tree mid-walk), nothing proves none is unfinished.
     descendants = await app.session_descendant_ids(session_id)
-    unfinished = await _unfinished(app, descendants or ())
+    if descendants is None:
+        if await app.session_store.load(session_id) is None:
+            return False, None
+        return False, "The sessions below it could not all be listed; delete it again."
+    unfinished = await _unfinished(app, descendants)
     if close_reason is None and (current.status not in _FINISHED or unfinished):
         which = (
             f"The session is {current.status.value}"
@@ -277,7 +282,7 @@ async def _prepare_root(
         if refusal is not None:
             return False, refusal
     # Any still open below it, deepest first.
-    for descendant_id, _status in reversed(await _unfinished(app, descendants or ())):
+    for descendant_id, _status in reversed(await _unfinished(app, descendants)):
         refusal = await _close(app, descendant_id, close_reason, closed_by, closed)
         if refusal is not None:
             return False, refusal

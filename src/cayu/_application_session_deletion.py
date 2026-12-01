@@ -55,6 +55,25 @@ async def delete_app_session(
         if child_policy is SessionClosureChildPolicy.REJECT
         else SessionClosurePolicy(child_policy=child_policy)
     )
+    try:
+        return await _erase_app_session(self, session_id, policy, finished_only=finished_only)
+    except (KeyError, ValueError) as exc:
+        # Another closure (a set erase, say) can take the tree while this one reads
+        # it. Gone is what this deletion wanted; anything else is its refusal.
+        if await self.session_store.load(session_id) is None:
+            return None
+        if isinstance(exc, KeyError):
+            raise ValueError("Session closure lineage changed during deletion.") from exc
+        raise
+
+
+async def _erase_app_session(
+    self: CayuApp,
+    session_id: str,
+    policy: SessionClosurePolicy | None,
+    *,
+    finished_only: bool,
+) -> SessionClosureReport:
     inspection = await self.validate_session_closure(session_id, policy=policy)
     if not inspection.complete:
         raise ValueError(

@@ -1150,13 +1150,18 @@ class SessionClosureCoordinator:
             parent_id = pending.pop(0)
             cursor = None
             while True:
-                page = await query_lineage(
-                    SessionLineageQuery(
-                        parent_session_id=parent_id,
-                        cursor=cursor,
-                        limit=min(100, policy.max_descendants + 1),
+                try:
+                    page = await query_lineage(
+                        SessionLineageQuery(
+                            parent_session_id=parent_id,
+                            cursor=cursor,
+                            limit=min(100, policy.max_descendants + 1),
+                        )
                     )
-                )
+                except KeyError:
+                    # The session went while its tree was walked: another closure
+                    # took it, so this walk can't prove the tree.
+                    return None
                 for child in page.children:
                     descendants.append((child.id, parent_id))
                     descendant_bytes += len(
