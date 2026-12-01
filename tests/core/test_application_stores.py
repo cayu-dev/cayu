@@ -791,6 +791,154 @@ def test_one_process_stays_within_the_pool_and_listener_budget(
     asyncio.run(scenario())
 
 
+_SCOPE_A = KnowledgeAccessScope.for_namespace("project:a")
+_SCOPE_B = KnowledgeAccessScope.for_namespace("project:b")
+
+
+async def _assert_scoped_knowledge_stores_keep_apart(stores: ApplicationStores):
+    from cayu.storage import KnowledgeAccessDenied, KnowledgeEntry
+
+    first = stores.knowledge_store_for(_SCOPE_A)
+    second = stores.knowledge_store_for(_SCOPE_B)
+    assert stores.knowledge_store is not None
+    assert type(first) is type(second) is type(stores.knowledge_store)
+    assert first.bound_access_scope() == _SCOPE_A
+    assert second.bound_access_scope() == _SCOPE_B
+    prefix = uuid4().hex
+    await first.create_entry(KnowledgeEntry(id=f"{prefix}-a", namespace="project:a", text="alpha"))
+    await second.create_entry(KnowledgeEntry(id=f"{prefix}-b", namespace="project:b", text="beta"))
+    for store, own, foreign, foreign_scope in (
+        (first, "a", "b", _SCOPE_B),
+        (second, "b", "a", _SCOPE_A),
+    ):
+        with pytest.raises(KnowledgeAccessDenied, match="access_scope_override"):
+            await store.search(KnowledgeQuery(text="alpha beta"), access_scope=foreign_scope)
+        with pytest.raises(KnowledgeAccessDenied):
+            await store.create_entry(
+                KnowledgeEntry(id=f"{prefix}-x{own}", namespace=f"project:{foreign}", text="no")
+            )
+        assert await store.get_entry(f"{prefix}-{own}") is not None
+        assert await store.get_entry(f"{prefix}-{foreign}") is None
+    # The application's own store keeps its scope and sees neither namespace.
+    assert stores.knowledge_store.bound_access_scope() == _SCOPE
+    with pytest.raises(KnowledgeAccessDenied, match="access_scope_override"):
+        await stores.knowledge_store.search(KnowledgeQuery(text="alpha"), access_scope=_SCOPE_A)
+    for suffix in ("a", "b"):
+        assert await stores.knowledge_store.get_entry(f"{prefix}-{suffix}") is None
+    return first, second
+
+
+def test_sqlite_scoped_knowledge_stores_enforce_their_own_scopes(tmp_path: Path) -> None:
+    import sqlite3
+
+    database = tmp_path / "cayu.db"
+
+    async def scenario() -> None:
+        stores = open_application_stores(None, sqlite_path=database, knowledge_scope=_SCOPE)
+        with pytest.raises(TypeError, match="KnowledgeAccessScope"):
+            stores.knowledge_store_for(None)  # ty: ignore[invalid-argument-type]
+        first, second = await _assert_scoped_knowledge_stores_keep_apart(stores)
+        assert first.path == second.path == database  # ty: ignore[unresolved-attribute]
+        assert stores.connection_budget == 0
+        await stores.close()
+        for store in (first, second):
+            with pytest.raises(sqlite3.ProgrammingError):
+                await store.get_entry("any")
+        with pytest.raises(RuntimeError, match="closed"):
+            stores.knowledge_store_for(_SCOPE_A)
+
+    asyncio.run(scenario())
+
+
+def test_postgres_scoped_knowledge_stores_borrow_the_shared_pool(tmp_path: Path) -> None:
+    from cayu.storage import PostgresKnowledgeStore
+    from cayu.storage.migrations import SchemaMode
+
+    stores = open_application_stores(
+        "postgresql://app@127.0.0.1:1/unreachable",
+        sqlite_path=tmp_path / "cayu.db",
+        pool_max_size=3,
+    )
+    assert stores.knowledge_store is None
+    scoped = [stores.knowledge_store_for(scope) for scope in (_SCOPE_A, _SCOPE_B)]
+    for store in scoped:
+        assert isinstance(store, PostgresKnowledgeStore)
+        assert store._pool is stores.session_store._pool
+        assert store._owns_pool is False
+        assert store._schema_mode is SchemaMode.VALIDATE
+    assert stores.connection_budget == 4
+    assert not (tmp_path / "cayu.db").exists()
+    asyncio.run(stores.close())
+
+
+def test_diagnostic_inspection_builds_read_only_scoped_knowledge_stores(tmp_path: Path) -> None:
+    from cayu.storage._diagnostic_inspection import diagnostic_store_inspection
+
+    with diagnostic_store_inspection():
+        stores = open_application_stores(
+            "postgresql://app@127.0.0.1:1/unreachable",
+            sqlite_path=tmp_path / "cayu.db",
+        )
+    store = stores.knowledge_store_for(_SCOPE_A)
+    assert store._read_only is True  # ty: ignore[unresolved-attribute]
+    assert store.bound_access_scope() == _SCOPE_A
+    asyncio.run(stores.close())
+
+
+def test_postgres_scoped_knowledge_stores_stay_within_the_connection_budget(
+    migrated_postgres_url: str,
+    tmp_path: Path,
+) -> None:
+    application_name = f"cayu-scoped-{uuid4().hex[:8]}"
+    url = _named(migrated_postgres_url, application_name)
+
+    async def scenario() -> None:
+        stores = open_application_stores(
+            url,
+            sqlite_path=tmp_path / "unused.db",
+            tasks=False,
+            knowledge_scope=_SCOPE,
+            pool_max_size=2,
+        )
+        assert stores.connection_budget == 2
+        try:
+            first, second = await _assert_scoped_knowledge_stores_keep_apart(stores)
+            observed: list[int] = []
+            stop = asyncio.Event()
+
+            async def sample() -> None:
+                while not stop.is_set():
+                    counts = await _connections_by_application(
+                        migrated_postgres_url, application_name
+                    )
+                    observed.append(counts[application_name])
+                    await asyncio.sleep(0.01)
+
+            sampler = asyncio.create_task(sample())
+            try:
+                await asyncio.gather(
+                    *(
+                        store.search(KnowledgeQuery(text="alpha"))
+                        for store in (first, second, stores.knowledge_store)
+                        if store is not None
+                        for _ in range(12)
+                    )
+                )
+            finally:
+                stop.set()
+                await sampler
+            assert observed
+            assert max(observed) <= stores.connection_budget
+        finally:
+            await stores.close()
+        counts = await _connections_by_application(migrated_postgres_url, application_name)
+        assert counts[application_name] == 0
+        with pytest.raises(RuntimeError, match="closed"):
+            stores.knowledge_store_for(_SCOPE_A)
+
+    asyncio.run(scenario())
+
+
 def test_a_failed_close_is_retried_for_only_the_parts_that_did_not_close() -> None:
     closes: list[str] = []
 

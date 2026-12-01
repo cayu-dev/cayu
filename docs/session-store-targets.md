@@ -89,6 +89,18 @@ restarted `cayu serve` or worker does not deliver old events again. Pass
 `open_application_stores(..., event_watchers=False)` to build none and keep the
 in-memory default.
 
+`ApplicationStores.knowledge_store_for(scope)` builds another knowledge store
+bound to `scope` in the same database, for an application that keeps several
+knowledge namespaces with their own access scopes: a `SQLiteKnowledgeStore` in
+the SQLite file, or a `PostgresKnowledgeStore` on the shared pool, so it adds no
+connections and `connection_budget` is unchanged. Cayu enforces each store's
+scope the way it enforces the application's own knowledge store: every operation
+runs under it, and passing any other `access_scope` raises
+`KnowledgeAccessDenied`. Any scope the application could bind to a store it built
+itself is accepted; it need not lie within `knowledge_scope`. Each call builds a
+new store, so build one per scope at startup. `ApplicationStores.close()` closes
+them with the other stores.
+
 A PostgreSQL-backed application process therefore opens at most
 `CAYU_DATABASE_POOL_MAX` pooled connections, one dedicated listener connection,
 and, when `cayu serve` or `cayu check` assembles the project, the Evals store's

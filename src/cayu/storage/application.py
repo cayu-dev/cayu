@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -45,6 +46,9 @@ class ApplicationStores:
     ``budget_ledger`` and ``event_watcher_store`` are recorded beside
     ``session_store``: a ``CayuApp`` built on that session store without its own
     ``budget_ledger`` or ``event_watcher_store`` uses them.
+
+    :meth:`knowledge_store_for` builds further knowledge stores, each bound to its
+    own scope, in the same database; it owns and closes those as well.
     """
 
     __slots__ = (
@@ -57,9 +61,11 @@ class ApplicationStores:
         "_closing",
         "_event_watcher_store",
         "_knowledge_store",
+        "_knowledge_store_factory",
         "_pool",
         "_pool_max_size",
         "_product_store",
+        "_scoped_knowledge_stores",
         "_session_store",
         "_task_admission_listener",
         "_task_store",
@@ -108,6 +114,11 @@ class ApplicationStores:
         self._closed = False
         self._closing: asyncio.Future[None] | None = None
         self._closed_parts: set[int] = set()
+        # Set by open_application_stores; stores built another way have none.
+        self._knowledge_store_factory: Callable[[KnowledgeAccessScope], KnowledgeStore] | None = (
+            None
+        )
+        self._scoped_knowledge_stores: list[KnowledgeStore] = []
 
     def __repr__(self) -> str:
         return (
@@ -138,6 +149,38 @@ class ApplicationStores:
     @property
     def knowledge_store(self) -> KnowledgeStore | None:
         return self._knowledge_store
+
+    def knowledge_store_for(self, scope: KnowledgeAccessScope) -> KnowledgeStore:
+        """Build a knowledge store bound to ``scope`` in the application's database.
+
+        The store is the same class as ``knowledge_store`` would be (SQLite in the
+        same file, or PostgreSQL on the shared pool) and enforces ``scope`` the same
+        way: every operation runs under it, and a call that passes any other
+        ``access_scope`` raises ``KnowledgeAccessDenied``. Any ``scope`` the
+        application could bind to a store it built itself is accepted; it need not
+        be ``knowledge_scope`` or lie within it. Build one store per scope, for
+        example one per knowledge namespace at startup: each call builds a new store.
+
+        A PostgreSQL store borrows the shared pool, so ``connection_budget`` is
+        unchanged. These stores belong to this object: ``close()`` closes them with
+        the others, and building one after ``close()`` was called raises
+        ``RuntimeError``.
+        """
+
+        from cayu.knowledge.scopes import KnowledgeAccessScope
+
+        if type(scope) is not KnowledgeAccessScope:
+            raise TypeError("scope must be a KnowledgeAccessScope.")
+        with self._close_lock:
+            if self._closed or self._closing is not None:
+                raise RuntimeError("These application stores are closed.")
+            if self._knowledge_store_factory is None:
+                raise RuntimeError(
+                    "knowledge_store_for needs application stores built by open_application_stores."
+                )
+            store = self._knowledge_store_factory(scope)
+            self._scoped_knowledge_stores.append(store)
+        return store
 
     @property
     def product_store(self) -> ProductOperationStore | None:
@@ -177,7 +220,10 @@ class ApplicationStores:
 
     @property
     def connection_budget(self) -> int:
-        """Most PostgreSQL connections these stores open (pool plus listener)."""
+        """Most PostgreSQL connections these stores open (pool plus listener).
+
+        Stores from :meth:`knowledge_store_for` borrow the pool and add none.
+        """
 
         if self._backend is SessionStoreBackend.SQLITE:
             return 0
@@ -214,6 +260,7 @@ class ApplicationStores:
             self._budget_ledger,
             self._event_watcher_store,
             self._knowledge_store,
+            *self._scoped_knowledge_stores,
             self._session_store,
             self._pool,
         ):
@@ -413,7 +460,7 @@ def _open_sqlite_stores(
             from cayu.storage.event_watchers import SQLiteEventWatcherStore
 
             watcher_store = SQLiteEventWatcherStore(path)
-    return ApplicationStores(
+    stores = ApplicationStores(
         backend=SessionStoreBackend.SQLITE,
         session_store=session_store,
         task_store=task_store,
@@ -424,6 +471,8 @@ def _open_sqlite_stores(
         budget_ledger=ledger,
         event_watcher_store=watcher_store,
     )
+    stores._knowledge_store_factory = lambda scope: SQLiteKnowledgeStore(path, access_scope=scope)
+    return stores
 
 
 def _open_postgres_stores(
@@ -485,7 +534,7 @@ def _open_postgres_stores(
             if knowledge_scope is not None
             else None
         )
-        return ApplicationStores(
+        stores = ApplicationStores(
             backend=SessionStoreBackend.POSTGRES,
             session_store=session_store,
             task_store=task_store,
@@ -502,6 +551,10 @@ def _open_postgres_stores(
                 grant_store_type(dsn, max_size=pool_max_size) if grant_store_type else None
             ),
         )
+        stores._knowledge_store_factory = lambda scope: PostgresKnowledgeStore(
+            dsn, max_size=pool_max_size, read_only=True, access_scope=scope
+        )
+        return stores
 
     pool = AsyncConnectionPool(
         dsn,
@@ -541,7 +594,7 @@ def _open_postgres_stores(
         if product_store_type is not None
         else None
     )
-    return ApplicationStores(
+    stores = ApplicationStores(
         backend=SessionStoreBackend.POSTGRES,
         session_store=session_store,
         task_store=task_store,
@@ -571,6 +624,10 @@ def _open_postgres_stores(
         pool_max_size=pool_max_size,
         task_admission_listener=task_store is not None,
     )
+    stores._knowledge_store_factory = lambda scope: PostgresKnowledgeStore(
+        pool=pool, schema_mode=SchemaMode.VALIDATE, access_scope=scope
+    )
+    return stores
 
 
 def open_agent_snapshot_store(

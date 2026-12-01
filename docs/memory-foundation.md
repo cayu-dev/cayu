@@ -613,6 +613,11 @@ result = await store.search(
 )
 ```
 
+An application that keeps several namespaces with their own scopes binds one store
+to each. `ApplicationStores.knowledge_store_for(scope)` builds such a store in the
+database `open_application_stores` selected, sharing its PostgreSQL pool (see
+[Application stores](session-store-targets.md#application-stores)).
+
 Runtime environments and `CayuApp` defensively copy the application scope and
 carry it to model tools and automatic knowledge context. Administrative review
 routes require the app's explicit scope as well.
