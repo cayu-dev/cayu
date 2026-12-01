@@ -1,5 +1,50 @@
 # Release notes
 
+## v0.24.3
+
+Upgrade: No migration or configuration change is needed; scripts that pass
+`--allow-model-runs` or `--fork-budget-usd` to `cayu cloud compass enroll`
+must drop them (see Breaking changes). v0.24.2 and v0.24.1 were tagged but not
+published; v0.24.3 carries everything listed under them below, so read both
+when moving from v0.24.0. Storage stays at revision 163 with compatibility
+floor 161, server contract stays 94 and app manifest schema stays 19. No CLI
+JSON `schema_version` changed.
+
+### Breaking changes
+
+- `cayu cloud compass enroll` no longer takes `--allow-model-runs` or
+  `--fork-budget-usd`: Cayu Cloud no longer lets an enrollment allow model
+  runs, so a script that still passes either now exits 2 with
+  `invalid_input` before sending anything. Drop the two options; a person
+  starts a Compass fork that runs models. `compass show` keeps printing what
+  Cloud answers.
+
+### Added
+
+- `cayu cloud organizations limits show` lists the install's limits and use,
+  the Agents that count and the Organization's ceilings with who set them;
+  `cayu cloud organizations limits set --compass-mission-budget-usd USD` (or
+  `--remove-compass-mission-budget`) sets the ceiling on a Compass
+  enrollment's mission budget. A Cayu Cloud without these routes gets a clear
+  message.
+- An Agent forwards the signed-in person's verified `X-Cayu-Identity` to Cayu
+  Cloud's connection broker, unchanged, while that person's own request is
+  served, so Cloud can bind a slot to the asking person's own connection. A
+  session's tool run forwards it only for the person who started the session;
+  workers, schedules, queued tasks and recovery never forward it, and it is
+  never logged. Cloud's refusals for asker-bound calls are exported as
+  `ASKER_REFUSALS` and reach the tool with Cloud's message.
+- `cayu cloud connections` manages a person's own connections:
+  `connect CONNECTOR --own`, `--own` on `list`, `authorize`, `activity` and
+  `remove`, `bind SLOT --asker --connector CONNECTOR`, and
+  `cayu cloud connectors personal CONNECTOR --on|--off`.
+
+### Fixed
+
+- A resource-journal contention test waited a fixed five seconds for a
+  spawned process to take the journal lock, which a busy runner could exceed;
+  it now waits while that process lives.
+
 ## v0.24.2
 
 Upgrade: v0.24.1 was tagged but not published; v0.24.2 carries its changes,
