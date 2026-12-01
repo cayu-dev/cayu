@@ -26,6 +26,8 @@ if TYPE_CHECKING:
 PURPOSES = ("verifier", "ci", "release", "developer")
 SCOPES = ("read", "report", "deploy", "operate", "developer")
 _PATH = "/v1/organization/api-keys"
+#: How every Organization API key begins; a login's token never does.
+API_KEY_PREFIX = "cayu_"
 
 
 class ApiKeyFileError(ValueError):
@@ -109,7 +111,7 @@ def _create(arguments: argparse.Namespace, *, client: CloudApiClient) -> dict[st
     if arguments.retry:
         token = _read_key_file(key_file)
     else:
-        token = "cayu_" + secrets.token_urlsafe(32)
+        token = API_KEY_PREFIX + secrets.token_urlsafe(32)
         # Written first, so Cloud never keeps a key whose only copy was lost.
         _write_new_private_file(key_file, token)
     payload: dict[str, object] = {
@@ -153,7 +155,7 @@ def _read_key_file(path: Path) -> str:
         token = path.read_text().strip()
     except OSError as exc:
         raise ApiKeyFileError(f"Could not read the key file {path}: {exc.strerror}.") from None
-    if not token.startswith("cayu_") or any(character.isspace() for character in token):
+    if not token.startswith(API_KEY_PREFIX) or any(character.isspace() for character in token):
         raise ApiKeyFileError(f"The key file {path} holds no Cayu Cloud API key.")
     return token
 

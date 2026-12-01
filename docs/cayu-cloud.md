@@ -1411,7 +1411,8 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `api-keys create|revoke`, `team invite|revoke|set-role|remove|set-agent-people`, `reach end`,
 `gateway keys create|rotate|restrict|revoke`,
 `gateway models set`, `gateway limits set|alerts`, `organizations limits set` and
-`connections add|connect|authorize|agents|rotate|remove|bind|unbind` and `connectors personal`. Commands that
+`connections add|connect|authorize|agents|binding|rotate|remove|bind|unbind|approve|decline` and
+`connectors personal`. Commands that
 only read say nothing.
 
 Each Agent also remembers where it deploys. The first successful `cayu cloud deploy` of an Agent
@@ -3556,6 +3557,62 @@ cayu cloud connectors personal snowflake --on
 Off, nobody adds or reconnects one, and calls through those there are get
 `connector_personal_off`; each person can still remove theirs.
 
+### Who may bind a connection
+
+The admin who adds a connection chooses who may bind it to an Agent's slot. With `approval`,
+Cayu Cloud's default, each developer's binding waits for an admin's approval; with `free`,
+developers bind it directly, and only an admin chooses that (`binding_free_admin_only`). An
+admin's own binding takes effect at once, and an Organization API key's binding always waits.
+A connection added before this rule existed binds freely, as before.
+
+```console
+cayu cloud connections add github-app --name my-github-app --binding approval \
+  --credential app_id=123456 --credential private_key=@~/.keys/my-github-app.pem
+cayu cloud connections binding my-github-app free
+cayu cloud connectors personal snowflake --asker-binding approval
+```
+
+`connections binding NAME free|approval` (admins) changes it later; bindings already waiting
+keep waiting. `connectors personal CONNECTOR --asker-binding free|approval` sets the same rule
+for slots bound to people's own connections (`bind --asker`), alone or with `--on` or `--off`.
+A model connection has no rule (`binding_not_applicable`).
+
+A binding that waits binds nothing yet. Cloud answers it 202 with the request, and `bind`
+prints that the slot isn't bound, the request id and how an admin decides it, then exits 3,
+so a script never takes it for a binding. With `--json` the envelope's `result` is the request,
+with `"status": "pending_approval"` and `"bound": false`. A binding bound at once exits 0 and
+prints its envelope as before.
+
+```console
+$ cayu cloud connections bind github my-github-app --application my-agent --scope issues:write \
+    --repository acme/widgets
+Not bound yet: the binding of github to my-github-app waits for an admin's approval (request breq_...).
+...
+$ cayu cloud connections requests
+$ cayu cloud connections approve breq_...
+$ cayu cloud connections decline breq_...
+```
+
+`connections requests` lists the Organization's bindings that wait, newest first: each one's
+request id, Agent, slot, connection (or `each person's own CONNECTOR`), the scopes and
+repositories it would grant (only a GitHub App's binding names repositories; `-` for any
+other), who asked (`an API key` for a key's;
+members don't see who), when, and the earlier request it replaced. `--application AGENT` lists
+one Agent's, `--state approved|declined|withdrawn|all` other states, and `--json` the envelope.
+
+`approve REQUEST_ID` reads the request, shows its exact grant and asks; on yes it sends that
+grant, and Cayu Cloud binds only it, checking the binding again (a GitHub App's repositories
+with GitHub too). `--yes` approves without asking, still sending the grant it read; without a
+terminal and without `--yes` the command approves nothing (`confirmation_required`). A request
+that changed answers `binding_request_changed`, and one already decided, withdrawn or replaced
+by a newer request answers `binding_request_decided`; the command fails with exit status 2 in
+both cases and nothing is bound. `decline REQUEST_ID` leaves the slot as it was. Only an admin
+signed in as a person decides: the command refuses an Organization API key with
+`person_required` before it reads or shows anything, as Cloud does, and Cloud refuses a
+developer with `admin_required`. A Cayu Cloud from before binding approvals answers
+these commands with a bare 404, which the command reports as `binding_approvals_unavailable`,
+and refuses `--binding` and `--asker-binding` (`binding_rules_unavailable`).
+
 ### Connection slots
 
 An Agent declares the connection slots it calls through, so the people binding its slots pick
@@ -3669,10 +3726,12 @@ another model. `session.started` records the slot and where its model came from 
 
 This is what `connections bound` prints. `connections bound --application AGENT` prints a
 table of the Agent's bound slots (the connection, scopes and, for a GitHub App, repositories of
-each), then the connection slots its serving Release declares that nobody bound yet, with the
-connectors each expects and the scopes it needs. A long list in a cell shows its first items
+each), the bindings that wait for an admin's approval, as "Waiting for an admin's approval
+(not bound yet)" with each one's request, then the connection slots its serving Release
+declares that nobody bound or asked to bind yet, with the connectors each expects and the
+scopes it needs. A long list in a cell shows its first items
 and how many more (`... (+7 more)`), and a long description is cut at about 60 characters.
-`--json` prints the JSON envelope with Cloud's whole answer: `items`, `declared` (`slot`,
+`--json` prints the JSON envelope with Cloud's whole answer: `items`, `pending`, `declared` (`slot`,
 `description`, `connectors`, `scopes`, `bound`) and `release_id`. Until this release the
 command printed that envelope by default; scripts that read it pass `--json`. A Cayu Cloud
 from before declared slots answers only `items`, and the command prints only the bound slots.

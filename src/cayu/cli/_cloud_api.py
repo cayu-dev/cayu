@@ -246,6 +246,13 @@ _REPORTED_API_REFUSALS = frozenset(
         (422, "scope_not_allowed"),
         (422, "scope_required"),
         (422, "too_many_agents"),
+        # `connections add --binding`, `binding`, `requests`, `approve` and `decline`: why Cloud
+        # refused who may bind a connection, or a decision on a binding that waits.
+        (403, "binding_free_admin_only"),
+        (404, "binding_request_not_found"),
+        (409, "binding_request_changed"),
+        (409, "binding_request_decided"),
+        (422, "binding_not_applicable"),
         # `connections repositories` and a GitHub App's `bind --repository`: why Cloud couldn't
         # list or bind the App's repositories (or a pending connection's); each message names
         # them or the wait.

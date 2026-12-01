@@ -43,6 +43,16 @@ CONNECTOR` binds an Agent's slot to the asking person's own connection, which `b
 "each person's own CONNECTOR"; an admin turns own connections to a connector off or on with
 `cayu cloud connectors personal CONNECTOR --off` or `--on`.
 
+Who may bind a connection is its admin's choice: `add --binding approval` (Cloud's default) makes
+each developer's binding wait for an admin's approval, `--binding free` lets developers bind it
+directly, and `connections binding NAME RULE` changes it; `connectors personal CONNECTOR
+--asker-binding RULE` does the same for slots bound to people's own connections. An API key's
+binding always waits. Cloud answers a binding that waits with 202 and the request, which `bind`
+prints as not bound yet and exits `EXIT_BINDING_PENDING`. `connections requests` lists what
+waits, and an admin signed in as a person decides one with `approve REQUEST_ID`, which sends
+the grant it read and showed (`--yes` skips asking), or `decline REQUEST_ID`. `bound` shows an
+Agent's slots that wait.
+
 `cayu cloud models list` shows an Agent's model slots; `connections bind SLOT --model MODEL` binds
 one to an approved model and `connections unbind SLOT --model` unbinds it, so new sessions use
 the slot's default.
@@ -63,6 +73,7 @@ from typing import Any
 from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
+from cayu.cli._cloud_api_keys import API_KEY_PREFIX
 from cayu.cli._cloud_connector_tools import (
     add_connector_tools_parser,
     add_run_tool_parser,
@@ -86,6 +97,19 @@ from cayu.cli._cloud_sign_in import (
 )
 
 _CONNECTIONS = "/v1/connections"
+#: The Organization's binding requests: the bindings that wait for an admin's approval.
+_BINDING_REQUESTS = "/v1/connection-binding-requests"
+#: A bind answer's `status` while the binding waits for an admin (Cloud answers it 202).
+PENDING_APPROVAL = "pending_approval"
+#: `connections bind`'s exit status when Cloud keeps the binding waiting for an admin: nothing
+#: is bound yet, so a script must not read it as done.
+EXIT_BINDING_PENDING = 3
+#: Who may bind a connection: developers directly (`free`), or each after an admin's approval.
+BINDING_RULES = ("approval", "free")
+#: The states `connections requests --state` lists; `all` lists every one.
+REQUEST_STATES = ("pending", "approved", "declined", "withdrawn", "all")
+#: The `connections` actions on binding approvals, which a Cayu Cloud from before them lacks.
+APPROVAL_ACTIONS = frozenset({"requests", "approve", "decline", "binding"})
 #: The caller's own connections, one per connector.
 _OWN_CONNECTIONS = "/v1/me/connections"
 _OWN_HELP = (
@@ -136,6 +160,14 @@ REPOSITORY_LISTING_UNAVAILABLE = (
 OWN_UNAVAILABLE = (
     "This Cayu Cloud doesn't serve people's own connections: it predates them, or connections "
     "are turned off there. `cayu cloud platform` shows which revision it runs."
+)
+APPROVALS_UNAVAILABLE = (
+    "This Cayu Cloud doesn't serve binding approvals: it predates them, and binds every "
+    "connection at once. `cayu cloud platform` shows which revision it runs."
+)
+BINDING_RULE_UNAVAILABLE = (
+    "This Cayu Cloud doesn't take who may bind a connection: it predates binding approvals, and "
+    "binds every connection at once. Leave out {flag}."
 )
 ACTIVITY_PAGING_UNAVAILABLE = (
     "This Cayu Cloud doesn't page a connection's activity, so --cursor can't go on: list it "
@@ -219,15 +251,24 @@ def add_connections_parsers(
         "personal",
         help="Let people connect their own account to a connector, or stop them (admins).",
         description=(
-            "Turn people's own connections to CONNECTOR on or off for the Organization. Off, "
-            "nobody adds or reconnects one, and Cayu Cloud refuses the Agents' calls through "
-            "those there are (connector_personal_off); each person can still remove theirs."
+            "Turn people's own connections to CONNECTOR on or off for the Organization, and set "
+            "who may bind an Agent's slot to them; either or both. Off, nobody adds or "
+            "reconnects one, and Cayu Cloud refuses the Agents' calls through those there are "
+            "(connector_personal_off); each person can still remove theirs."
         ),
     )
     personal.add_argument("connector", help="A connector that takes a person's own account.")
-    turned = personal.add_mutually_exclusive_group(required=True)
+    turned = personal.add_mutually_exclusive_group()
     turned.add_argument("--on", action="store_true", help="Let people connect their own.")
     turned.add_argument("--off", action="store_true", help="Stop people's own connections.")
+    personal.add_argument(
+        "--asker-binding",
+        choices=BINDING_RULES,
+        help=(
+            "Who may bind a slot to people's own connections to it: `approval` (the default), "
+            "each developer's binding waits for an admin, or `free`, developers bind directly."
+        ),
+    )
     personal.add_argument(
         "--json", action="store_true", help="Print the JSON envelope instead of a sentence."
     )
@@ -278,6 +319,15 @@ def add_connections_parsers(
         "--scope", action="append", help="A scope it may hold; repeat. None: all it can hold."
     )
     add.add_argument("--agent", action="append", help="An Agent that may use it; repeat for each.")
+    add.add_argument(
+        "--binding",
+        choices=BINDING_RULES,
+        help=(
+            "Who may bind it to an Agent's slot: `approval` (Cayu Cloud's default), each "
+            "developer's binding waits for an admin, or `free`, developers bind it directly "
+            "(admins choose it). An API key's binding always waits."
+        ),
+    )
     _add_sign_in_output(add, seconds)
 
     connect = actions.add_parser(
@@ -330,6 +380,74 @@ def add_connections_parsers(
     which = agents.add_mutually_exclusive_group(required=True)
     which.add_argument("--agent", action="append", help="An Agent that may use it; repeat.")
     which.add_argument("--all", action="store_true", help="Every Agent of the Organization.")
+
+    binding = actions.add_parser(
+        "binding",
+        help="Choose who may bind a connection (admins).",
+        description=(
+            "Set who may bind the connection to an Agent's slot from now on: `approval`, each "
+            "developer's binding waits for an admin, or `free`, developers bind it directly. "
+            "Bindings already waiting keep waiting for an admin; an API key's always wait."
+        ),
+    )
+    binding.add_argument("name")
+    binding.add_argument("rule", choices=BINDING_RULES)
+
+    requests = actions.add_parser(
+        "requests",
+        help="List the bindings that wait for an admin's approval.",
+        description=(
+            "List the Organization's binding requests, newest first: the Agent, slot and "
+            "connection of each, the scopes and repositories it would grant, who asked and "
+            "when, and whether it replaced an earlier request. Pending ones unless --state "
+            "names another. An admin decides one with `cayu cloud connections approve` or "
+            "`decline`."
+        ),
+    )
+    requests.add_argument("--application", help=f"Only this Agent's. {APPLICATION_HELP}")
+    requests.add_argument(
+        "--state", choices=REQUEST_STATES, help="Only requests in this state (default: pending)."
+    )
+    requests.add_argument(
+        "--json", action="store_true", help="Print the JSON envelope instead of a table."
+    )
+    requests.set_defaults(_cloud_render=render_requests)
+
+    approve = actions.add_parser(
+        "approve",
+        help="Approve a binding that waits, binding its slot (admins).",
+        description=(
+            "Read the binding request, show the exact grant it asks for (connection, scopes, "
+            "repositories) and, once you confirm, approve that grant: Cayu Cloud binds the "
+            "slot only to it, and refuses with binding_request_changed if it isn't the "
+            "request's. Only an admin signed in as a person decides; an API key is refused "
+            "person_required."
+        ),
+    )
+    approve.add_argument("request_id", metavar="REQUEST_ID")
+    approve.add_argument(
+        "--yes",
+        action="store_true",
+        help="Approve without asking; the grant sent is still the one read from Cayu Cloud.",
+    )
+    approve.add_argument(
+        "--json", action="store_true", help="Print the JSON envelope instead of a sentence."
+    )
+    approve.set_defaults(_cloud_render=render_decided)
+
+    decline = actions.add_parser(
+        "decline",
+        help="Decline a binding that waits; its slot stays as it was (admins).",
+        description=(
+            "Decline the binding request: its slot stays as it was. Only an admin signed in as "
+            "a person decides; an API key is refused person_required."
+        ),
+    )
+    decline.add_argument("request_id", metavar="REQUEST_ID")
+    decline.add_argument(
+        "--json", action="store_true", help="Print the JSON envelope instead of a sentence."
+    )
+    decline.set_defaults(_cloud_render=render_decided)
 
     rotate = actions.add_parser(
         "rotate",
@@ -425,9 +543,9 @@ def add_connections_parsers(
         "bound",
         help="List an Agent's bound slots and the slots it declares.",
         description=(
-            "List the Agent's slots and the connection bound to each, then the slots its "
-            "serving Release declares that nobody bound yet. Bind one with "
-            "`cayu cloud connections bind`."
+            "List the Agent's slots and the connection bound to each, the bindings that wait "
+            "for an admin's approval, then the slots its serving Release declares that nobody "
+            "bound yet. Bind one with `cayu cloud connections bind`."
         ),
     )
     bound.add_argument("--application", required=True, help=APPLICATION_HELP)
@@ -443,7 +561,9 @@ def add_connections_parsers(
             "GitHub App to the repositories it may call; with --asker --connector CONNECTOR, "
             "to the asking person's own connection to CONNECTOR, which each call uses for "
             "whoever is asking and refuses when nobody is; or, with --model, bind its model "
-            "slot SLOT to an approved model, which new sessions use."
+            "slot SLOT to an approved model, which new sessions use. A binding that waits for "
+            f"an admin's approval binds nothing yet: the command says so and exits "
+            f"{EXIT_BINDING_PENDING}."
         ),
     )
     bind.add_argument("slot")
@@ -470,6 +590,10 @@ def add_connections_parsers(
     bind.add_argument(
         "--model", help="Bind the model slot SLOT to this approved model instead of a connection."
     )
+    bind.add_argument(
+        "--json", action="store_true", help="Print the JSON envelope, also for one that waits."
+    )
+    bind.set_defaults(_cloud_render=render_bind)
     unbind = actions.add_parser(
         "unbind",
         help="Unbind one of an Agent's slots.",
@@ -885,6 +1009,25 @@ def render_bound(outcome: Mapping[str, Any]) -> str:
         if items
         else ["No slots bound."]
     )
+    pending = result.get("pending") or []
+    if pending:
+        lines.extend(["", "Waiting for an admin's approval (not bound yet):"])
+        lines.extend(
+            _table(
+                ("SLOT", "CONNECTION", "SCOPES", "REPOSITORIES", "REQUEST"),
+                [
+                    (
+                        str(item.get("slot")),
+                        _requested_connection(item),
+                        _listed(item.get("scopes")),
+                        _listed(item.get("repositories")),
+                        str(item.get("id")),
+                    )
+                    for item in pending
+                ],
+            )
+        )
+        lines.append("An admin approves one with `cayu cloud connections approve REQUEST`.")
     if "declared" not in result:
         return "\n".join(lines)
     release = result.get("release_id")
@@ -897,7 +1040,12 @@ def render_bound(outcome: Mapping[str, Any]) -> str:
             ]
         )
         return "\n".join(lines)
-    unbound = [slot for slot in result.get("declared") or [] if not slot.get("bound")]
+    waiting = {item.get("slot") for item in pending}
+    unbound = [
+        slot
+        for slot in result.get("declared") or []
+        if not slot.get("bound") and slot.get("slot") not in waiting
+    ]
     if unbound:
         lines.extend(["", f"Declared by release {release} but not bound:"])
         lines.extend(
@@ -929,16 +1077,133 @@ def _bound_connection(item: Mapping[str, Any]) -> str:
 
 
 def render_personal(outcome: Mapping[str, Any]) -> str:
-    """Whether people may now connect their own account to the connector."""
+    """Whether people may now connect their own account to the connector, and who may bind a
+    slot to those connections where Cloud says."""
 
     result = outcome["result"]
     connector = result.get("connector")
     if result.get("personal_allowed"):
-        return f"People in the Organization may connect their own {connector} account."
-    return (
-        f"People's own {connector} connections are off: nobody adds or reconnects one, and "
-        "Agents' calls through existing ones are refused."
+        said = f"People in the Organization may connect their own {connector} account."
+    else:
+        said = (
+            f"People's own {connector} connections are off: nobody adds or reconnects one, and "
+            "Agents' calls through existing ones are refused."
+        )
+    rule = result.get("asker_binding")
+    if rule == "free":
+        return f"{said}\nDevelopers bind an Agent's slot to them directly."
+    if rule == "approval":
+        return f"{said}\nEach developer's binding of a slot to them waits for an admin's approval."
+    return said
+
+
+def render_bind(outcome: Mapping[str, Any]) -> str | None:
+    """A binding that waits for an admin, in words: nothing is bound yet. A slot bound at once
+    has no text form, so it prints the JSON envelope as it always has."""
+
+    result = outcome["result"]
+    if result.get("status") != PENDING_APPROVAL:
+        return None
+    request = result.get("id")
+    return "\n".join(
+        (
+            f"Not bound yet: the binding of {result.get('slot')} to "
+            f"{_requested_connection(result)} waits for an admin's approval (request {request}).",
+            f"An admin approves it with `cayu cloud connections approve {request}` or declines it "
+            f"with `cayu cloud connections decline {request}`; `cayu cloud connections requests` "
+            "lists what waits.",
+        )
     )
+
+
+def render_requests(outcome: Mapping[str, Any]) -> str:
+    """Binding requests as a table, newest first, with the grant each asks for."""
+
+    items = outcome["result"].get("items") or []
+    if not items:
+        return "No binding requests."
+    with_state = any(item.get("state") != "pending" for item in items)
+    lines = _table(
+        (
+            "REQUEST",
+            "AGENT",
+            "SLOT",
+            "CONNECTION",
+            "SCOPES",
+            "REPOSITORIES",
+            "ASKED BY",
+            "ASKED AT",
+            "REPLACES",
+            *(("STATE",) if with_state else ()),
+        ),
+        [
+            (
+                str(item.get("id")),
+                str(item.get("application_id")),
+                str(item.get("slot")),
+                _requested_connection(item),
+                _listed(item.get("scopes")),
+                _listed(item.get("repositories")),
+                _asked_by(item),
+                str(item.get("requested_at")),
+                str(item.get("replaces") or "-"),
+                *((_request_state(item),) if with_state else ()),
+            )
+            for item in items
+        ],
+    )
+    count = len(items)
+    lines.extend(["", f"{count} binding {'request' if count == 1 else 'requests'}."])
+    if any(item.get("state") == "pending" for item in items):
+        lines.append(
+            "An admin approves one with `cayu cloud connections approve REQUEST` or declines it "
+            "with `cayu cloud connections decline REQUEST`."
+        )
+    return "\n".join(lines)
+
+
+def render_decided(outcome: Mapping[str, Any]) -> str:
+    """An approved or declined binding request, in words."""
+
+    result = outcome["result"]
+    slot = f"{result.get('slot')} of {result.get('application_id')}"
+    if outcome["operation"] == "connections.approve":
+        return (
+            f"Approved {result.get('id')}: {slot} is bound to {_requested_connection(result)}, "
+            f"{_grant(result)}."
+        )
+    return f"Declined {result.get('id')}: {slot} stays as it was."
+
+
+def _requested_connection(item: Mapping[str, Any]) -> str:
+    """What a binding request binds its slot to: a connection, people's own, or one removed."""
+
+    if item.get("owner") == "asker":
+        return f"each person's own {item.get('connector')}"
+    return str(item.get("connection") or "a removed connection")
+
+
+def _asked_by(item: Mapping[str, Any]) -> str:
+    """Who asked: a person, an API key, or `-` where Cloud doesn't say (a member's view)."""
+
+    if "requested_by" not in item:
+        return "-"
+    return str(item["requested_by"] or "an API key")
+
+
+def _request_state(item: Mapping[str, Any]) -> str:
+    reason = item.get("reason")
+    return f"{item.get('state')} ({reason})" if reason else str(item.get("state"))
+
+
+def _grant(request: Mapping[str, Any]) -> str:
+    """The scopes and repositories a request grants, in words, every one named. Only a
+    connector whose bindings name repositories (a GitHub App, which needs at least one) has
+    any, so a request without them grants scopes alone."""
+
+    scopes = ", ".join(str(scope) for scope in request.get("scopes") or ()) or "no scopes"
+    repositories = ", ".join(str(name) for name in request.get("repositories") or ())
+    return f"scopes: {scopes}" + (f"; repositories: {repositories}" if repositories else "")
 
 
 def _listed(value: object) -> str:
@@ -1008,14 +1273,8 @@ def connectors_command(arguments: argparse.Namespace, client: CloudApiClient) ->
     if arguments.connectors_command == "tools":
         return _connections_served(client, lambda: connector_tools_command(arguments, client))
     if arguments.connectors_command == "personal":
-        path = f"/v1/organization/connectors/{quote(arguments.connector, safe='')}"
         return _connections_served(
-            client,
-            lambda: {
-                "operation": "connectors.personal",
-                "result": client.request("PUT", path, payload={"personal": arguments.on}),
-            },
-            own=True,
+            client, lambda: _personal(arguments, client), predates=_OWN_PREDATES
         )
     return _connections_served(
         client,
@@ -1033,17 +1292,30 @@ def connections_command(
     """Run one `connections` action. The caller resolves the Agents it names: the Agent actions'
     --application as ``application_id``, and `add` and `agents`' --agent values as ``agents``."""
 
+    action = arguments.connections_command
+    predates = None
+    if getattr(arguments, "own", False) or action == "connect":
+        predates = _OWN_PREDATES
+    elif action in APPROVAL_ACTIONS:
+        predates = _APPROVALS_PREDATE
     return _connections_served(
         client,
         lambda: _connections_action(
             arguments, client=client, application_id=application_id, agents=agents
         ),
-        own=getattr(arguments, "own", False) or arguments.connections_command == "connect",
+        predates=predates,
     )
 
 
+_OWN_PREDATES = ("own_connections_unavailable", OWN_UNAVAILABLE)
+_APPROVALS_PREDATE = ("binding_approvals_unavailable", APPROVALS_UNAVAILABLE)
+
+
 def _connections_served(
-    client: CloudApiClient, request: Callable[[], dict[str, Any]], *, own: bool = False
+    client: CloudApiClient,
+    request: Callable[[], dict[str, Any]],
+    *,
+    predates: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """Answer ``request``, saying in words when this Cayu Cloud serves no connections.
 
@@ -1052,8 +1324,8 @@ def _connections_served(
     ``GET /v1/connections-status`` then says whether connections are off; a Cloud without
     it is older, and either off or from before connections. A refusal with one of Cloud's
     own codes, such as ``connection_not_found`` for a name it doesn't have, is passed on.
-    ``own``: the request is to a route for people's own connections, which a Cloud from before
-    them answers with a bare 404 too.
+    ``predates``: the category and message for a route a Cloud from before it answers with a
+    bare 404 too (people's own connections, binding approvals).
     """
 
     try:
@@ -1062,8 +1334,8 @@ def _connections_served(
         if not _route_missing(exc):
             raise
         enabled = _connections_enabled(client)
-        if own and enabled is not False:
-            raise _command_error("own_connections_unavailable", OWN_UNAVAILABLE) from None
+        if predates is not None and enabled is not False:
+            raise _command_error(*predates) from None
         if enabled is None:
             raise _command_error("connections_unavailable", CONNECTIONS_UNAVAILABLE) from None
         if not enabled:
@@ -1115,9 +1387,31 @@ def _connections_action(
         fields: dict[str, object] = {"name": arguments.name}
         if agents is not None:
             fields["agents"] = agents
-        return _connect(arguments, client, _CONNECTIONS, fields)
+        if arguments.binding is None:
+            return _connect(arguments, client, _CONNECTIONS, fields)
+        try:
+            return _connect(
+                arguments, client, _CONNECTIONS, {**fields, "binding": arguments.binding}
+            )
+        except CloudApiError as exc:
+            if not _field_refused(exc, "binding"):
+                raise
+            raise _command_error(
+                "binding_rules_unavailable", BINDING_RULE_UNAVAILABLE.format(flag="--binding")
+            ) from None
+    elif action == "requests":
+        result = _binding_requests(arguments, client, application_id)
+    elif action in {"approve", "decline"}:
+        return _decide(arguments, client)
     elif action in AGENT_ACTIONS:
         result = _agent_action(arguments, client, application_id)
+        if action == "bind" and result.get("status") == PENDING_APPROVAL:
+            # Nothing is bound until an admin approves it, so the command doesn't exit 0.
+            return {
+                "operation": "connections.bind",
+                "result": result,
+                "_exit_status": EXIT_BINDING_PENDING,
+            }
     elif getattr(arguments, "own", False):
         return _own_action(arguments, client)
     else:
@@ -1149,6 +1443,8 @@ def _connections_action(
             result = client.request(
                 "PUT", f"{path}/agents", payload={"agents": None if arguments.all else agents}
             )
+        elif action == "binding":
+            result = client.request("PUT", f"{path}/binding", payload={"binding": arguments.rule})
         elif action == "rotate":
             credential = _credential(
                 arguments,
@@ -1161,6 +1457,151 @@ def _connections_action(
             result = {"name": arguments.name, "removed": True}
     kind = "models" if action in {"bind", "unbind"} and arguments.model else "connections"
     return {"operation": f"{kind}.{action}", "result": result}
+
+
+def _personal(arguments: argparse.Namespace, client: CloudApiClient) -> dict[str, Any]:
+    """Set a connector's settings for people's own connections: on or off, and who may bind a
+    slot to them; at least one."""
+
+    payload: dict[str, object] = {}
+    if arguments.on or arguments.off:
+        payload["personal"] = arguments.on
+    if arguments.asker_binding is not None:
+        payload["asker_binding"] = arguments.asker_binding
+    if not payload:
+        raise ValueError("Give --on or --off, --asker-binding RULE, or both.")
+    path = f"/v1/organization/connectors/{quote(arguments.connector, safe='')}"
+    try:
+        result = client.request("PUT", path, payload=payload)
+    except CloudApiError as exc:
+        if not _field_refused(exc, "asker_binding"):
+            raise
+        raise _command_error(
+            "binding_rules_unavailable", BINDING_RULE_UNAVAILABLE.format(flag="--asker-binding")
+        ) from None
+    return {"operation": "connectors.personal", "result": result}
+
+
+def _field_refused(exc: CloudApiError, field: str) -> bool:
+    """Whether Cloud refused the request for naming ``field``, as one from before it does."""
+
+    if exc.status_code != 422:
+        return False
+    errors = exc.body.get("errors") if exc.body else None
+    named = {path for path, _ in exc.rejected_fields}
+    named.update(
+        ".".join(str(part) for part in item.get("loc") or ())
+        for item in errors or ()
+        if isinstance(item, dict) and isinstance(item.get("loc"), list)
+    )
+    return field in named or f"body.{field}" in named
+
+
+def _binding_requests(
+    arguments: argparse.Namespace, client: CloudApiClient, application_id: str | None
+) -> dict[str, Any]:
+    """The Organization's binding requests, of one Agent or in one state where given."""
+
+    query = {
+        key: value
+        for key, value in (("state", arguments.state), ("application_id", application_id))
+        if value is not None
+    }
+    return client.request("GET", _BINDING_REQUESTS, query=query or None)
+
+
+def _decide(arguments: argparse.Namespace, client: CloudApiClient) -> dict[str, Any]:
+    """Approve or decline a binding request. An approval reads the request first and sends the
+    exact grant it read, after showing it and asking unless --yes, as the portal does: Cloud
+    binds only that grant, so nothing is bound that wasn't shown."""
+
+    action = arguments.connections_command
+    if client.api_key.startswith(API_KEY_PREFIX):
+        # Cloud refuses a key whatever it holds; refusing first shows it no grant to confirm.
+        raise CloudApiError("person_required", _KEY_DECIDING, code="person_required")
+    path = f"{_BINDING_REQUESTS}/{quote(arguments.request_id, safe='')}"
+    payload: dict[str, object] | None = None
+    if action == "approve":
+        request = client.request("GET", path)
+        if request.get("state") != "pending":
+            raise CloudApiError(
+                "binding_request_decided",
+                _no_longer_pending(request),
+                code="binding_request_decided",
+            )
+        payload = {"scopes": list(request["scopes"]), "repositories": list(request["repositories"])}
+        if not arguments.yes and not _confirmed(request):
+            raise _command_error("not_confirmed", "Nothing was approved.")
+    try:
+        result = client.request("POST", f"{path}/{action}", payload=payload)
+    except CloudApiError as exc:
+        hint = _DECISION_HINTS.get(exc.code or "")
+        if hint is None:
+            raise
+        raise _hinted(exc, hint) from None
+    bound = result.get("binding")
+    warning = bound.get("repositories_warning") if isinstance(bound, Mapping) else None
+    if warning:
+        said = safe_text(warning, _MESSAGE_LIMIT)
+        print(
+            f"Warning: {said or 'Bound, but the repositories were not checked.'}", file=sys.stderr
+        )
+    return {"operation": f"connections.{action}", "result": result}
+
+
+_KEY_DECIDING = (
+    "An Organization API key never approves or declines a binding: sign in as an admin with "
+    "`cayu cloud login` and run it again. Nothing was decided."
+)
+#: What to do after Cloud refused a decision with these codes.
+_DECISION_HINTS = {
+    "person_required": (
+        "Sign in as an admin with `cayu cloud login` and decide it again; an Organization API "
+        "key never decides a binding."
+    ),
+    "binding_request_changed": (
+        "Nothing was bound. Read it again with `cayu cloud connections requests` before deciding."
+    ),
+    "binding_request_decided": (
+        "Nothing was changed. `cayu cloud connections requests --state all` shows how it ended."
+    ),
+}
+
+
+def _no_longer_pending(request: Mapping[str, Any]) -> str:
+    """Why a binding request read for approval can't be approved: how it ended."""
+
+    if request.get("reason") == "replaced":
+        return (
+            f"Binding request {request.get('id')} was replaced by a newer request for "
+            f"{request.get('slot')}, which may ask for other scopes or repositories; review it "
+            "with `cayu cloud connections requests`. Nothing was approved."
+        )
+    by = request.get("decided_by")
+    ended = _request_state(request) + (f" by {by}" if by else "")
+    return f"Binding request {request.get('id')} is {ended} already. Nothing was approved."
+
+
+def _confirmed(request: Mapping[str, Any]) -> bool:
+    """Show the grant an approval sends and ask, on standard error; refuse to guess when nobody
+    is at a terminal to answer."""
+
+    if not sys.stdin.isatty():
+        raise _command_error(
+            "confirmation_required",
+            "Approving a binding needs a yes: run it at a terminal, or pass --yes. Nothing was "
+            "approved.",
+        )
+    asked = _asked_by(request)
+    print(
+        f"Binding request {request.get('id')} binds {request.get('slot')} of "
+        f"{request.get('application_id')} to {_requested_connection(request)}, "
+        f"{_grant(request)}.\nAsked by {asked} at {request.get('requested_at')}"
+        + (", replacing an earlier request." if request.get("replaces") else "."),
+        file=sys.stderr,
+    )
+    print("Approve it? [y/N] ", end="", file=sys.stderr, flush=True)
+    return sys.stdin.readline().strip().lower() in {"y", "yes"}
 
 
 def _activity(arguments: argparse.Namespace, client: CloudApiClient, path: str) -> dict[str, Any]:

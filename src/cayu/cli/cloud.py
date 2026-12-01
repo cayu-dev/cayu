@@ -60,7 +60,6 @@ from cayu.cli._cloud_compass_grants import WRITES as COMPASS_GRANT_WRITES
 from cayu.cli._cloud_compound import MISSION_WRITES as COMPOUND_MISSION_WRITES
 from cayu.cli._cloud_compound import add_compound_parser, compound_command
 from cayu.cli._cloud_connections import (
-    AGENT_ACTIONS,
     ConnectionCheckFailedError,
     add_connections_parsers,
     add_models_parser,
@@ -271,7 +270,17 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
     ("gateway", "limits", "alerts"): "agent",
     **{
         ("connections", action): "organization"
-        for action in ("add", "agents", "authorize", "connect", "rotate", "remove")
+        for action in (
+            "add",
+            "agents",
+            "authorize",
+            "connect",
+            "rotate",
+            "remove",
+            "binding",
+            "approve",
+            "decline",
+        )
     },
     ("connectors", "personal"): "organization",
     ("connections", "bind"): "agent",
@@ -2996,7 +3005,7 @@ def _client_command(
             client=client,
             application_id=(
                 _application_id(client, arguments.application)
-                if arguments.connections_command in AGENT_ACTIONS
+                if getattr(arguments, "application", None) is not None
                 else None
             ),
             agents=(

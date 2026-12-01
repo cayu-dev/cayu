@@ -469,13 +469,13 @@ def test_connectors_personal_reports_a_connector_that_takes_no_own_account(
     assert output["error"]["code"] == "connector_not_personal"
 
 
-def test_connectors_personal_needs_on_or_off(cloud, capsys: pytest.CaptureFixture[str]) -> None:
+def test_connectors_personal_needs_a_setting(cloud, capsys: pytest.CaptureFixture[str]) -> None:
     fake = cloud({})
 
     code, output = _run(["connectors", "personal", "snowflake"], capsys)
 
     assert code == 2
-    assert "--on --off" in output["error"]["message"]
+    assert output["error"]["message"] == "Give --on or --off, --asker-binding RULE, or both."
     assert fake.requests == []
 
 
