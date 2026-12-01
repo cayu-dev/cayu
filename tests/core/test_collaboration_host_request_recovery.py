@@ -314,6 +314,83 @@ async def test_expiry_lost_ack_reconciles_without_hiding_failure(
         await application.drain_collaboration_requests()
 
 
+async def test_a_due_page_read_before_expiry_settled_cannot_restart_it(stores, monkeypatch):
+    application, resolver, values = await public_setup(stores())
+    accepted = await application.accept_collaboration_request(values[4], context=resolver.context)
+    store, _ = application._participant_coordinator._ready()
+    transaction = store._transaction
+    deadline = accepted.expected.intent.selection.expires_at_ms
+
+    @asynccontextmanager
+    async def at_deadline(scope, *, write):
+        async with transaction(scope, write=write) as tx:
+
+            async def now_ms():
+                return deadline
+
+            tx.now_ms = now_ms
+            yield tx
+
+    monkeypatch.setattr(store, "_transaction", at_deadline)
+    coordinator = application._request_coordinator
+    control, due = coordinator.control, coordinator.due
+    dispatching, stale_read, settled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    dispatches = 0
+
+    async def control_after_stale_read(command, **kwargs):
+        nonlocal dispatches
+        dispatches += 1
+        dispatching.set()
+        # Commit only once a discovery read has seen the request still open.
+        await stale_read.wait()
+        return await control(command, **kwargs)
+
+    async def hold_stale_page(**kwargs):
+        page = await due(**kwargs)
+        if dispatching.is_set() and page.items and not stale_read.is_set():
+            stale_read.set()
+            # Deliver this pre-commit page only after the expiry has settled.
+            await settled.wait()
+        return page
+
+    monkeypatch.setattr(coordinator, "control", control_after_stale_read)
+    monkeypatch.setattr(coordinator, "due", hold_stale_page)
+    host = CollaborationHost(
+        application,
+        _HostRegistration(
+            limits=HostOwnershipLimits(1, 1, 2, 262144),
+            producer_sources=(),
+            producer_rules=(),
+            request_maintenance_sources=(_RequestMaintenanceSource(resolver.context),),
+            observation_timeout_s=30,
+            shutdown_timeout_s=30,
+        ),
+    )
+    try:
+        async with asyncio.timeout(30):
+            while not stale_read.is_set() or host.inspect().uncertain or dispatches == 0:
+                await host.service_once()
+                await asyncio.sleep(0)
+        assert host.inspect().discovery_pending == 1
+        settled.set()
+        async with asyncio.timeout(30):
+            while host.inspect().discovery_pending:
+                await host.service_once()
+                await asyncio.sleep(0)
+        await host.service_once()
+        assert host.inspect().uncertain == host.inspect().active == 0
+        assert dispatches == 1
+        current = await application.inspect_collaboration_request(
+            accepted.expected, context=resolver.context
+        )
+        assert current.state == "expired"
+    finally:
+        stale_read.set()
+        settled.set()
+        await host.aclose()
+        await application.drain_collaboration_requests()
+
+
 async def test_expiry_recovers_after_initial_readback_failure(stores, monkeypatch):
     await test_expiry_lost_ack_reconciles_without_hiding_failure(
         stores, monkeypatch, cancel_observer=False, delayed_readback=True

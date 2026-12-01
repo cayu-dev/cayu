@@ -40,6 +40,16 @@ class HostReads:
     def pending(self):
         return len(self._tasks)
 
+    @property
+    def oldest_start(self):
+        """Loop time the longest-retained read started, or None when none is retained."""
+        return min((entry[3] for entry in self._tasks.values()), default=None)
+
+    def started_at(self, key):
+        """Loop time the retained read for ``key`` started, or None when none is retained."""
+        entry = self._tasks.get(key)
+        return None if entry is None else entry[3]
+
     async def observe(self, key, *, expectation, reserved_bytes, read):
         if type(key) is not str or not key or len(key.encode("utf-8")) > 256:
             raise ValueError("Host read key must be bounded.")
@@ -49,7 +59,7 @@ class HostReads:
             raise ValueError("Host read reservation exceeds its bound.")
         existing = self._tasks.get(key)
         if existing is not None:
-            wanted, size, task = existing
+            wanted, size, task, _started = existing
             if wanted != expectation or size != reserved_bytes:
                 raise ValueError("Pending host read conflicts with its exact query.")
         else:
@@ -72,7 +82,8 @@ class HostReads:
             except BaseException:
                 coroutine.close()
                 raise
-            self._tasks[key] = (expectation, reserved_bytes, task)
+            started = asyncio.get_running_loop().time()
+            self._tasks[key] = (expectation, reserved_bytes, task, started)
         # Give ready local reads a small observation window; neither its expiry
         # nor caller cancellation cancels, replaces, or detaches the read task.
         await asyncio.wait((task,), timeout=0.001)
@@ -92,7 +103,7 @@ class HostReads:
         if self._tasks and timeout > 0:
             await asyncio.wait(tuple(entry[2] for entry in self._tasks.values()), timeout=timeout)
         errors = []
-        for key, (_expected, _size, task) in tuple(self._tasks.items()):
+        for key, (_expected, _size, task, _started) in tuple(self._tasks.items()):
             if not task.done():
                 continue
             result = _completed_result(task)

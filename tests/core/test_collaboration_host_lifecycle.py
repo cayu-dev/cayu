@@ -1,6 +1,7 @@
 """Local host observation semantics; business owners are qualified separately."""
 
 import asyncio
+import time
 
 import pytest
 
@@ -152,33 +153,27 @@ def test_continuous_loop_closes_without_starting_another_pass():
     asyncio.run(scenario())
 
 
-def test_caller_cancellation_during_delivered_idle_timeout_is_not_duplicated(monkeypatch):
+def test_caller_cancellation_at_the_idle_deadline_is_not_duplicated():
     async def scenario():
         async def step(deadline, stop):
             return HostPassOutcome(0, False)
 
         host = HostLifecycle(step, observation_timeout_s=1, poll_interval_s=0.01)
-        runner = None
-        counts = []
-        original = asyncio.Timeout._on_timeout
-
-        def deliver_timeout_then_cancel(timeout):
-            # Let the actual idle deadline deliver its control signal first.
-            original(timeout)
-            if timeout._task is runner and not counts:
-                counts.append(runner.cancelling())
-                runner.cancel()
-                counts.append(runner.cancelling())
-
-        monkeypatch.setattr(asyncio.Timeout, "_on_timeout", deliver_timeout_then_cancel)
         runner = asyncio.create_task(host.run())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        # Block past the idle deadline, then yield twice so the loop runs that
+        # deadline's timer before this task cancels: the idle wait must not
+        # have added a cancellation of its own.
+        time.sleep(0.02)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        runner.cancel()
+        assert runner.cancelling() == 1
         async with asyncio.timeout(2):
             with pytest.raises(asyncio.CancelledError):
                 await runner
-        assert counts == [1, 2]
-        assert runner.cancelled()
-        # The timeout removes only its own signal; the caller signal survives.
-        assert runner.cancelling() == 1
+        assert runner.cancelled() and runner.cancelling() == 1
         assert not (await host.aclose(timeout_s=1)).pending
 
     asyncio.run(scenario())

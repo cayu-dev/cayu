@@ -3,7 +3,7 @@
 import asyncio
 from dataclasses import dataclass
 from hashlib import sha256
-from math import isfinite
+from math import inf, isfinite
 
 from cayu.collaboration._contracts import ExactMatch, ExactNotFound
 from cayu.collaboration._host_discovery import observe_host_source
@@ -40,19 +40,39 @@ class HostRequestMaintenanceSweep:
         self._cursors = [None] * len(sources)
         self._next = 0
         self.errors = {}
+        # Expiries this sweep saw settle, with the loop time they settled. A page
+        # read before that time can still list the request as due, so it must not
+        # start the settled expiry again. Entries go once no such read remains.
+        self._settled = {}
+
+    def acknowledge(self, ownership, outcome):
+        acknowledged = acknowledge_request_maintenance(ownership, outcome)
+        if acknowledged:
+            self._settled[outcome.identity.key] = asyncio.get_running_loop().time()
+        return acknowledged
 
     async def step(self, ownership, deadline, stop, *, batch_size, page_bytes):
         loop = asyncio.get_running_loop()
+        oldest = self._reads.oldest_start
+        for key, settled_at in tuple(self._settled.items()):
+            if oldest is None or settled_at < oldest:
+                del self._settled[key]
         for _ in range(min(batch_size, len(self._sources))):
             if stop.is_set() or loop.time() >= deadline:
                 break
             index = self._next
             self._next = (index + 1) % len(self._sources)
             source = self._sources[index]
+            key = "request-source:" + str(index)
+            # The page below comes from the read retained for this key, or else
+            # from one this call starts now.
+            read_started = self._reads.started_at(key)
+            if read_started is None:
+                read_started = loop.time()
             try:
                 observed = await observe_host_source(
                     self._reads,
-                    "request-source:" + str(index),
+                    key,
                     self._app,
                     "requests",
                     context=source.context,
@@ -84,6 +104,8 @@ class HostRequestMaintenanceSweep:
                         item,
                         context=source.context,
                         observation_deadline=deadline,
+                        settled=self._settled,
+                        read_started=read_started,
                     )
             except HostCapacityExceeded:
                 break
@@ -98,7 +120,9 @@ class HostRequestMaintenanceResult:
     superseded_revision: int | None = None
 
 
-def start_request_expiry(app, ownership, snapshot, *, context, observation_deadline):
+def start_request_expiry(
+    app, ownership, snapshot, *, context, observation_deadline, settled=None, read_started=None
+):
     redactor = app._secret_redactor
     snapshot = prepare_contract(RequestSnapshot, snapshot, redactor=redactor)
     context = prepare_contract(MandateAccessContext, context, redactor=redactor)
@@ -124,6 +148,10 @@ def start_request_expiry(app, ownership, snapshot, *, context, observation_deadl
     identity = HostOperationIdentity(
         "request-expiry:" + sha256(identity_material).hexdigest(), sha256(material).hexdigest()
     )
+
+    if settled is not None and settled.get(identity.key, -inf) >= read_started:
+        # The snapshot was read before this expiry settled; it is not new work.
+        return identity
 
     async def action(stop):
         if stop.is_set() or asyncio.get_running_loop().time() >= observation_deadline:

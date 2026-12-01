@@ -74,3 +74,30 @@ def test_ci_progress_is_silent_outside_controller(monkeypatch, capsys):
         "test_example.py::test_ok", ("test_example.py", 1, "test_ok")
     )
     assert not capsys.readouterr().err
+
+
+def test_ci_progress_bounds_a_long_node_id(monkeypatch, capsys):
+    monkeypatch.setattr(reporting, "_CI_FAILURE_LOGGING", True)
+    limit = reporting._CI_LOG_TEXT_CHARS
+    nodeid = f"test_example.py::test_long[{'x' * limit * 4}]"
+    location = ("test_example.py", 1, "test_long")
+    reporting.pytest_runtest_logstart(nodeid, location)
+    reporting.pytest_runtest_logfinish(nodeid, location)
+    reporting.pytest_runtest_logreport(
+        SimpleNamespace(nodeid=nodeid, when="call", failed=True, longreprtext="boom")
+    )
+    lines = [line for line in capsys.readouterr().err.splitlines() if line]
+    assert [line.split(":", 1)[0] for line in lines] == [
+        "CI test started",
+        "CI test finished",
+        "CI failure",
+        "boom",
+    ]
+    for line in lines[:3]:
+        assert nodeid[:limit] in line
+        assert nodeid not in line
+        assert len(line) < 2 * limit
+    # Distinct long ids with the same start stay distinguishable.
+    other = nodeid[:-1] + "y]"
+    assert reporting._ci_node_label(other) != reporting._ci_node_label(nodeid)
+    assert reporting._ci_node_label("test_example.py::test_ok") == "test_example.py::test_ok"

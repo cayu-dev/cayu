@@ -15,6 +15,8 @@ runs:
     - name: Allow bounded waits for background package updates
       shell: bash
       run: |
+        # The install step below shares this action's step limit with this wait.
+        date +%s > "$RUNNER_TEMP/cayu-system-packages-started"
         # Fresh runners can still be running unattended-upgrades. Persist this
         # setting so later apt users, including Playwright, also wait for dpkg.
         echo 'DPkg::Lock::Timeout "120";' | sudo tee /etc/apt/apt.conf.d/99-cayu-lock-timeout >/dev/null
@@ -51,10 +53,35 @@ runs:
         PACKAGES: ${{ inputs.packages }}
         COMMANDS: ${{ inputs.commands }}
       run: |
+        missing=false
         for command in $COMMANDS; do
-          if ! command -v "$command" >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install --yes --no-install-recommends $PACKAGES
-            exit 0
-          fi
+          command -v "$command" >/dev/null || missing=true
         done
+        $missing || exit 0
+        # Every caller bounds this action at 5 minutes (300 s). Stop starting
+        # downloads 30 s before that, so the last attempt can still report.
+        deadline=$(( $(cat "$RUNNER_TEMP/cayu-system-packages-started") + 270 ))
+        # Skip translation indexes: nothing here reads package descriptions,
+        # and each is one more request that can stall.
+        options=(-o Acquire::Languages=none)
+        # Try the image's package lists first: when they are current, this
+        # skips fetching every index. Later attempts refresh them. Only the
+        # download is bounded; stopping it leaves partial files to resume.
+        refresh=true
+        while :; do
+          left=$(( deadline - $(date +%s) ))
+          if [ "$left" -le 0 ]; then
+            echo "::error::Could not download $PACKAGES before the step limit."
+            exit 1
+          fi
+          # Half of what is left, so a stalled attempt leaves time for another,
+          # until half is shorter than apt's 30 s wait on a silent connection.
+          budget=$(( left / 2 >= 30 ? left / 2 : left ))
+          if sudo timeout --kill-after=5 "$budget" sh -c \
+            "$refresh && apt-get ${options[*]} install --yes --no-install-recommends --download-only $PACKAGES"
+          then
+            break
+          fi
+          refresh="apt-get ${options[*]} update"
+        done
+        sudo apt-get "${options[@]}" install --yes --no-install-recommends $PACKAGES

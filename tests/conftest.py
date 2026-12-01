@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
@@ -106,6 +107,11 @@ _IMAGE_PULL_ATTEMPTS = 3
 _TRUTHY_ENV_VALUES = {"1", "true", "yes", "on"}
 _MAX_UNKNOWN_DURATION_FRACTION = 0.05
 _CI_FAILURE_LOGGING = False
+# Bounds each piece of text the CI progress and failure lines print. It is the cap the
+# failure text has always had: CI logs keep lines of about 10 KB intact, but a step's
+# saved GitHub Actions log ends at a 64 KiB line, hiding every later test. Some
+# parametrized node ids are far longer than that.
+_CI_LOG_TEXT_CHARS = 16384
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -129,14 +135,22 @@ def pytest_configure(config: pytest.Config) -> None:
     _CI_FAILURE_LOGGING = owner == str(os.getpid())
 
 
+def _ci_node_label(nodeid: str) -> str:
+    if len(nodeid) <= _CI_LOG_TEXT_CHARS:
+        return nodeid
+    # The digest tells apart long ids that share their printed start.
+    digest = hashlib.sha256(nodeid.encode()).hexdigest()
+    return f"{nodeid[:_CI_LOG_TEXT_CHARS]}... ({len(nodeid)} characters, sha256 {digest})"
+
+
 def pytest_runtest_logstart(nodeid: str, location: tuple[str, int | None, str]) -> None:
     if _CI_FAILURE_LOGGING:
-        print(f"\nCI test started: {nodeid}", file=sys.stderr, flush=True)
+        print(f"\nCI test started: {_ci_node_label(nodeid)}", file=sys.stderr, flush=True)
 
 
 def pytest_runtest_logfinish(nodeid: str, location: tuple[str, int | None, str]) -> None:
     if _CI_FAILURE_LOGGING:
-        print(f"\nCI test finished: {nodeid}", file=sys.stderr, flush=True)
+        print(f"\nCI test finished: {_ci_node_label(nodeid)}", file=sys.stderr, flush=True)
 
 
 def pytest_runtest_logreport(report: pytest.TestReport) -> None:
@@ -144,7 +158,8 @@ def pytest_runtest_logreport(report: pytest.TestReport) -> None:
         # Preserve failure evidence if a deadline prevents pytest's final summary.
         # Only the controller emits it; no separate diagnostic archive is needed.
         print(
-            f"\nCI failure: {report.nodeid} [{report.when}]\n{report.longreprtext[:16384]}",
+            f"\nCI failure: {_ci_node_label(report.nodeid)} [{report.when}]\n"
+            f"{report.longreprtext[:_CI_LOG_TEXT_CHARS]}",
             file=sys.stderr,
             flush=True,
         )

@@ -762,14 +762,17 @@ def test_a_woken_task_owned_session_can_sleep_again_under_its_task() -> None:
         return [ModelStreamEvent.text_delta("done"), ModelStreamEvent.completed()]
 
     async def scenario() -> None:
-        sessions, tasks = InMemorySessionStore(), InMemoryTaskStore()
-        app = CayuApp(session_store=sessions, task_store=tasks, enable_logging=False)
+        # The application's clock, so the second sleep is not due until this test says
+        # so: on the wall clock a slow first run could outlast it and continue it too.
+        clock = _Clock(datetime.now(UTC))
+        sessions, tasks = InMemorySessionStore(), InMemoryTaskStore(clock=clock)
+        app = CayuApp(session_store=sessions, task_store=tasks, enable_logging=False, clock=clock)
         app.register_provider(_StableScriptedProvider(response_factory=respond), default=True)
         app.register_agent(
             AgentSpec(name="sleeper", model="scripted-model"), tools=[SleepUntilTool()]
         )
         job, first_wake = await _parked_job(app, "job-twice")
-        await _wake_due(app, first_wake)
+        await _wake_due(app, first_wake, clock=clock)
         await run_task_worker_until_idle(
             app, tasks, _run_job, worker_id="w", recovered_interrupted_task_handler=_never_continued
         )
@@ -779,7 +782,7 @@ def test_a_woken_task_owned_session_can_sleep_again_under_its_task() -> None:
         )
         second_wake = receipt.request.parked.wait_id
         assert second_wake != first_wake and parked.status is TaskStatus.RUNNING
-        await _wake_due(app, second_wake)
+        await _wake_due(app, second_wake, clock=clock)
         await run_task_worker_until_idle(
             app, tasks, _run_job, worker_id="w", recovered_interrupted_task_handler=_never_continued
         )

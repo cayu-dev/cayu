@@ -14,6 +14,28 @@ from cayu.collaboration._host_ownership import _seconds
 from cayu.runtime._durable_worker_loop import DurableWorkerStep, run_durable_worker_loop
 
 
+async def _wait_or_stop(seconds: float, stop: asyncio.Event | None) -> bool:
+    """Idle like the shared worker wait, without a timeout scope.
+
+    A timeout scope cancels the waiting task when it expires, so a caller that
+    cancels the host in the same loop iteration would see one more pending
+    cancellation than it requested. Waiting on a child keeps the host task's
+    count exactly its callers'. One host polls at its own interval, so the
+    child task costs little; the shared worker wait keeps its cheaper form.
+    """
+    if stop is None:
+        await asyncio.sleep(seconds)
+        return False
+    if stop.is_set():
+        return True
+    stopped = asyncio.ensure_future(stop.wait())
+    try:
+        await asyncio.wait((stopped,), timeout=seconds)
+    finally:
+        stopped.cancel()
+    return stop.is_set()
+
+
 @dataclass(frozen=True, slots=True)
 class HostPassOutcome:
     progressed: int
@@ -127,7 +149,7 @@ class HostLifecycle:
                 )
 
             await run_durable_worker_loop(
-                step, poll_interval_s=self._poll_interval, stop=self._stop
+                step, poll_interval_s=self._poll_interval, stop=self._stop, wait=_wait_or_stop
             )
         finally:
             self._observer = None

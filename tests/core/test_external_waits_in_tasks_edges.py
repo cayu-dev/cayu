@@ -233,6 +233,10 @@ _DYING_LEASE_SECONDS = 3
 
 
 async def _die(app, handler):
+    # The dying worker only runs its own task. Recovering expired handoffs is left to
+    # the later workers the tests start: otherwise, on PostgreSQL, where an earlier
+    # dead worker's lease runs out on the database's clock, a slow runner can let
+    # this worker's startup recovery take that earlier task over first.
     with pytest.raises(_WorkerDied):
         await run_task_worker_until_idle(
             app,
@@ -241,6 +245,7 @@ async def _die(app, handler):
             worker_id="worker-1",
             lease_seconds=_DYING_LEASE_SECONDS,
             recovered_interrupted_task_handler=_never,
+            recover_interrupted_handoffs=False,
         )
 
 

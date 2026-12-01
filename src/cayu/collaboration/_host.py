@@ -108,7 +108,6 @@ from cayu.collaboration._host_registration import (
 from cayu.collaboration._host_requests import (
     HostRequestMaintenanceResult,
     HostRequestMaintenanceSweep,
-    acknowledge_request_maintenance,
 )
 from cayu.collaboration._host_waits import HostWaitOwner, HostWaitResult
 from cayu.collaboration._preparation import contract_bytes
@@ -275,7 +274,7 @@ class CollaborationHost:
             HostClarificationResult: acknowledge_clarification,
             HostClarificationMaintenanceResult: acknowledge_clarification_maintenance,
             HostPlannedProducerResult: acknowledge_planned_producer,
-            HostRequestMaintenanceResult: acknowledge_request_maintenance,
+            HostRequestMaintenanceResult: self._request_maintenance.acknowledge,
         }
         for outcome in self._owned.inspect().completed:
             if outcome.error is not None and not outcome.reconciled:

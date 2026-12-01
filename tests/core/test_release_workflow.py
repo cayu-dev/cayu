@@ -203,6 +203,22 @@ def test_every_apt_install_uses_the_bounded_shared_mirror_step() -> None:
         assert "apt-get" not in path.read_text(), path.name
 
 
+def test_shared_apt_step_stops_downloading_before_every_callers_step_limit() -> None:
+    action = _SYSTEM_PACKAGES.read_text()
+    [stop_after] = re.findall(r'cayu-system-packages-started"\) \+ (\d+) \)\)', action)
+    limits = set()
+    for path in (_REPOSITORY_ROOT / ".github/workflows").glob("*.yml"):
+        for step in path.read_text().split("      - ")[1:]:
+            if "uses: ./.github/actions/install-system-packages" in step:
+                limits.update(re.findall(r"timeout-minutes: (\d+)", step))
+    # Each attempt is bounded and stopped before the caller's own limit, so a
+    # stalled mirror ends in a retry or a reported error, not a step timeout.
+    assert limits == {"5"}
+    assert int(stop_after) < 5 * 60
+    assert 'timeout --kill-after=5 "$budget"' in action
+    assert "--download-only" in action
+
+
 def test_shared_apt_step_rewrites_cloud_mirrors_in_all_ubuntu_source_formats() -> None:
     action = _SYSTEM_PACKAGES.read_text()
     [loop] = re.findall(r"for source in \\\n(.*?); do", action, flags=re.DOTALL)

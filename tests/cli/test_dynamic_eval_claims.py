@@ -262,7 +262,7 @@ class Workflow(WorkflowBase):
             elif {failure!r} == 'plain':
                 await fail()
             elif {failure!r} == 'timeout':
-                await asyncio.sleep(60)
+                await asyncio.Event().wait()  # Only the case deadline ends it.
         yield await ctx.completed({{'answer':'done'}})
 
 def build_eval():
@@ -283,6 +283,12 @@ def build_eval():
         for i in range(8)]))
 """,
     )
+    # Only the timeout variant needs a case deadline; the others fail on their own, so
+    # their passing cases have no deadline to miss on a loaded runner. The deadline must
+    # outlast a passing case: the slowest measured was 0.75 s with every CPU of a
+    # workstation busy, and CI runners are smaller, so it allows several times that.
+    case_timeout = 5 if failure == "timeout" else None
+    deadline_args = () if case_timeout is None else ("--case-timeout-seconds", str(case_timeout))
     process = _start(
         tmp_path,
         "eval",
@@ -291,21 +297,24 @@ def build_eval():
         "2",
         "--max-concurrency",
         str(concurrency),
-        "--case-timeout-seconds",
-        "1",
+        *deadline_args,
         "--process-directory",
         "workers",
         "--output",
         "result.json",
     )
-    stdout, stderr = _finished(process, 60)
+    # The blocked cases hold their slots for a whole deadline, in waves of `concurrency`.
+    blocked_seconds = 0 if case_timeout is None else -(-4 // concurrency) * case_timeout
+    stdout, stderr = _finished(process, 60 + blocked_seconds)
     logs = [(p.name, p.read_text()) for p in (tmp_path / "workers").glob("*.log")]
     assert process.returncode == (0 if failure == "none" else 2), (stdout, stderr, logs)
     assert (tmp_path / "result.json").exists(), (stdout, stderr, logs)
     result = json.loads((tmp_path / "result.json").read_text())
     assert [case["case_id"] for case in result["cases"]] == [f"case-{i}" for i in range(8)]
     for i, case in enumerate(result["cases"]):
-        assert case["status"] == ("error" if i < 4 and failure != "none" else "passed")
+        assert case["status"] == ("error" if i < 4 and failure != "none" else "passed"), case
+        if i < 4 and failure == "timeout":
+            assert "timed out" in case["trials"][0]["error"], case
         if i < 4 and failure in {"task_group", "plain"}:
             evidence = case["trials"][0]["failure_evidence"]
             assert "ValueError" in evidence["exception_types"]

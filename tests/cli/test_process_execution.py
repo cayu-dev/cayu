@@ -147,6 +147,15 @@ def _descendant_running(pid):
         return sys.platform != "linux"
 
 
+def _proc_text(pid, name):
+    try:
+        return (
+            Path(f"/proc/{pid}/{name}").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        )
+    except OSError as error:
+        return repr(error)
+
+
 @pytest.mark.parametrize("error_type", [ProcessLookupError, FileNotFoundError])
 def test_descendant_probe_accepts_process_exit_during_proc_read(monkeypatch, error_type):
     monkeypatch.setattr(sys, "platform", "linux")
@@ -915,7 +924,8 @@ def test_shutdown_stops_descendants_after_worker_leader_exits(tmp_path, leader_c
     descendant = """import os, signal, time
 from pathlib import Path
 IGNORE_TERM
-Path('descendant').write_text(str(os.getpid()))
+Path('descendant.tmp').write_text(f'{os.getpid()} {os.getpgid(0)}')
+os.replace('descendant.tmp', 'descendant')
 while True:
     time.sleep(.01)
 """.replace(
@@ -963,18 +973,25 @@ while True:
             _assert_dead(outcome.pids)
             if not leader_crashes:
                 assert outcome.forced_shutdown
-            pid = int((tmp_path / "descendant").read_text())
+            pid, group = map(int, (tmp_path / "descendant").read_text().split())
+            # The supervisor signals the leader's process group, so the
+            # descendant must have been in it.
+            assert group == children[0].pid
             deadline = time.monotonic() + 5
             while _descendant_running(pid) and time.monotonic() < deadline:
                 await asyncio.sleep(0.02)
-            assert not _descendant_running(pid), "descendant survived supervisor cleanup"
+            assert not _descendant_running(pid), (
+                "descendant survived supervisor cleanup",
+                _proc_text(pid, "stat"),
+                _proc_text(pid, "cmdline"),
+            )
         finally:
             for child in children:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(child.pid, signal.SIGKILL)
             marker = tmp_path / "descendant"
             if marker.exists():
-                pid = int(marker.read_text())
+                pid = int(marker.read_text().split()[0])
                 if _descendant_running(pid):
                     with contextlib.suppress(ProcessLookupError):
                         os.kill(pid, signal.SIGKILL)
