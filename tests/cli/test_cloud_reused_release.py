@@ -65,26 +65,55 @@ class ReusingCloud:
         current: str | None = "dep_existing",
         service: dict[str, Any] | None = None,
         starting_reads: int = 1,
+        publication_error: dict[str, Any] | None = None,
     ) -> None:
         self.replay_status = replay_status
         self.current = current
         self.service = service
         self.starting_reads = starting_reads
+        self.publication_error = publication_error
+        # What Cloud records of the session choice the Release publishes under.
+        self.session_fields: dict[str, Any] = {}
         self.requests: list[tuple[str, str]] = []
+        self.payloads: dict[str, Any] = {}
+
+    def _agent(self) -> dict[str, Any]:
+        return {
+            "current_deployment_id": self.current,
+            "id": "smoke-agent",
+            "name": "Smoke Agent",
+            "revision": 7,
+        }
 
     def request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         self.requests.append((method, path))
+        if "payload" in kwargs:
+            self.payloads[f"{method} {path}"] = kwargs["payload"]
         if path == "/v1/applications":
-            return {
-                "items": [
-                    {
-                        "current_deployment_id": self.current,
-                        "id": "smoke-agent",
-                        "name": "Smoke Agent",
-                        "revision": 7,
-                    }
-                ]
-            }
+            return {"items": [self._agent()]}
+        if method == "GET" and path == "/v1/applications/smoke-agent":
+            return self._agent()
+        if method == "POST" and path.endswith("/dep_existing/rollback"):
+            self.current = "dep_existing"
+            payload = kwargs.get("payload") or {}
+            if "session_policy" in payload:
+                self.session_fields = {
+                    "session_policy": {
+                        "acknowledge_sessions": [],
+                        "mode": payload["session_policy"],
+                        "source": "explicit",
+                        "wait_seconds": 900,
+                    },
+                    "session_preflight": {"state": "clear"},
+                }
+            return {**self._agent(), "revision": 8}
+        if method == "POST" and path.endswith("/dep_existing/retry"):
+            # Cloud publishes the Release again and selects it once its checks pass.
+            self.publication_error = None
+            self.replay_status = "promoted"
+            self.current = "dep_existing"
+            self.service = {"deployment_id": "dep_existing", "issues": [], "status": "deploying"}
+            return {"id": "dep_existing", "publication_error": None, "status": "promoted"}
         if method == "POST" and path.endswith("/deployments"):
             return {"id": "dep_existing", "status": self.replay_status}
         if method == "POST" and path.endswith("/dep_existing/promote"):
@@ -92,7 +121,12 @@ class ReusingCloud:
             self.current = "dep_existing"
             return {"current_deployment_id": "dep_existing", "id": "smoke-agent", "revision": 8}
         if method == "GET" and path.endswith("/deployments/dep_existing"):
-            return {"id": "dep_existing", "publication_error": None, "status": self.replay_status}
+            return {
+                "id": "dep_existing",
+                "publication_error": self.publication_error,
+                "status": self.replay_status,
+                **self.session_fields,
+            }
         if method == "PUT" and path.endswith("/service"):
             # Cloud queues publication of the selected Release.
             self.service = {"deployment_id": self.current, "issues": [], "status": "deploying"}
@@ -217,17 +251,10 @@ def test_reused_selected_sleeping_release_succeeds_without_waking(
     assert sleeps == ([5.0] if transient_read and not no_wait else [])
 
 
-@pytest.mark.parametrize("fresh", [False, True])
-def test_sleeping_service_does_not_finish_a_fresh_or_different_release(
-    tmp_path: Path, fresh: bool
-) -> None:
+def test_sleeping_service_does_not_finish_a_fresh_release(tmp_path: Path) -> None:
     client = ReusingCloud(
-        replay_status="smoke_tested" if fresh else "promoted",
-        service={
-            "deployment_id": "dep_existing" if fresh else "dep_old",
-            "issues": [],
-            "status": "sleeping",
-        },
+        replay_status="smoke_tested",
+        service={"deployment_id": "dep_existing", "issues": [], "status": "sleeping"},
     )
     sleeps: list[float] = []
     with pytest.raises(cloud_cli._CloudServiceStillRunningError):
@@ -236,18 +263,71 @@ def test_sleeping_service_does_not_finish_a_fresh_or_different_release(
     assert client.count("PUT", "/service") == 0
 
 
+@pytest.mark.parametrize("reread", [False, True])
+@pytest.mark.parametrize("status", ["running", "sleeping"])
+def test_selected_release_another_release_still_serves_is_published(
+    tmp_path: Path, reread: bool, status: str
+) -> None:
+    # A deploy selected the Release and stopped before Cloud queued its publication, so the
+    # service still runs the Release before it.
+    client = ReusingCloud(
+        current="dep_old" if reread else "dep_existing",
+        service={"deployment_id": "dep_old", "issues": [], "status": status},
+    )
+    # Cloud checked the sessions and nothing holds the publication.
+    client.session_fields = {"session_preflight": {"state": "clear"}}
+    original = client.request
+
+    def request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        if method == "GET" and path == "/v1/applications/smoke-agent":
+            # Selected after this deploy read the Agent.
+            client.current = "dep_existing"
+        return original(method, path, **kwargs)
+
+    client.request = request  # type: ignore[method-assign]
+
+    result = _deploy(client, tmp_path)["result"]
+
+    assert client.count("PUT", "/service") == 1
+    assert client.count("POST", "/rollback") == 0
+    assert client.count("POST", "/retry") == 0
+    assert result["service_publication_requested"] is True
+    assert result["service"] == {"deployment_id": "dep_existing", "issues": [], "status": "running"}
+    assert "selected_existing_release" not in result
+
+
 @pytest.mark.parametrize(
-    ("current", "expected"),
+    "preflight",
     [
-        ("dep_newer", "the Agent's selected Release is dep_newer"),
-        (None, "the Agent has no selected Release"),
+        # Cloud holds the publication for the serving release's unfinished sessions.
+        {"message": "Waiting for 1 unfinished session.", "state": "waiting"},
+        # Cloud hasn't checked the sessions yet: its own publication is still to come.
+        None,
     ],
 )
-def test_reused_release_that_is_not_selected_fails_promptly(
+def test_selected_release_cloud_is_still_publishing_is_not_published_again(
+    tmp_path: Path, preflight: dict[str, Any] | None
+) -> None:
+    client = ReusingCloud(
+        current="dep_existing",
+        service={"deployment_id": "dep_old", "issues": [], "status": "running"},
+    )
+    client.session_fields = {} if preflight is None else {"session_preflight": preflight}
+
+    result = _deploy(client, tmp_path, no_wait=True)["result"]
+
+    assert client.count("PUT", "/service") == 0
+    assert result["service_publication_requested"] is False
+    assert result["service_publication_pending"] is True
+
+
+@pytest.mark.parametrize("no_wait", [False, True])
+@pytest.mark.parametrize("current", ["dep_newer", None])
+def test_reused_release_that_is_not_selected_is_selected_and_published(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     current: str | None,
-    expected: str,
+    no_wait: bool,
 ) -> None:
     client = ReusingCloud(
         current=current,
@@ -255,24 +335,351 @@ def test_reused_release_that_is_not_selected_fails_promptly(
         if current is None
         else {"deployment_id": current, "issues": [], "status": "running"},
     )
-    sleeps: list[float] = []
+
+    result = _deploy(client, tmp_path, no_wait=no_wait)["result"]
+
+    # Selected at the revision read afresh, as `rollback` selects it, then published.
+    assert client.payloads[
+        "POST /v1/applications/smoke-agent/deployments/dep_existing/rollback"
+    ] == {"expected_application_revision": 7}
+    rollback = client.requests.index(
+        ("POST", "/v1/applications/smoke-agent/deployments/dep_existing/rollback")
+    )
+    assert client.requests.index(("PUT", "/v1/applications/smoke-agent/service")) > rollback
+    assert client.count("PUT", "/service") == 1
+    assert client.count("POST", "/retry") == 0
+    assert result["selected_existing_release"] == {
+        "deployment_id": "dep_existing",
+        "previous_deployment_id": current,
+    }
+    assert result["application"]["current_deployment_id"] == "dep_existing"
+    assert result["service_publication_requested"] is True
+    assert result["service"]["deployment_id"] == "dep_existing"
+    assert result["service"]["status"] == ("deploying" if no_wait else "running")
+    assert result["service_publication_pending"] is False
+    assert (
+        "cayu cloud: This source is already Release dep_existing; Cayu Cloud selected it "
+        "again and is publishing it."
+    ) in capsys.readouterr().err
+
+
+def test_reused_release_superseded_while_it_waited_is_selected_again(tmp_path: Path) -> None:
+    # Another Release was selected while this one's publication waited for sessions.
+    client = ReusingCloud(
+        current="dep_newer",
+        service={"deployment_id": "dep_newer", "issues": [], "status": "running"},
+    )
+    client.session_fields = {
+        "session_preflight": {
+            "message": "Another release was selected.",
+            "state": "superseded",
+        }
+    }
+
+    result = _deploy(client, tmp_path)["result"]
+
+    assert client.count("POST", "/dep_existing/rollback") == 1
+    assert client.count("PUT", "/service") == 1
+    assert result["selected_existing_release"] == {
+        "deployment_id": "dep_existing",
+        "previous_deployment_id": "dep_newer",
+    }
+    assert result["service"] == {"deployment_id": "dep_existing", "issues": [], "status": "running"}
+
+
+def test_reused_release_the_agent_selected_since_is_left_as_it_is(tmp_path: Path) -> None:
+    client = ReusingCloud(
+        current="dep_newer",
+        service={"deployment_id": "dep_existing", "issues": [], "status": "running"},
+    )
+    original = client.request
+
+    def request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        if method == "GET" and path == "/v1/applications/smoke-agent":
+            # Another deploy selected it after this one read the Agent.
+            client.current = "dep_existing"
+        return original(method, path, **kwargs)
+
+    client.request = request  # type: ignore[method-assign]
+
+    result = _deploy(client, tmp_path)["result"]
+
+    assert client.count("POST", "/rollback") == 0
+    assert client.count("POST", "/retry") == 0
+    assert client.count("PUT", "/service") == 0
+    assert "selected_existing_release" not in result
+    assert result["service_publication_requested"] is False
+    assert result["service"]["status"] == "running"
+
+
+_REFUSED_PUBLICATION = {
+    "code": "unfinished_sessions",
+    "hint": "Answer or finish the sessions and retry.",
+    "message": "Sessions on the serving release are mid-step.",
+}
+
+
+def test_reused_release_whose_publication_was_refused_is_retried(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = ReusingCloud(
+        current="dep_newer",
+        service={"deployment_id": "dep_newer", "issues": [], "status": "running"},
+        publication_error=_REFUSED_PUBLICATION,
+    )
+
+    result = _deploy(client, tmp_path)["result"]
+
+    assert client.count("POST", "/dep_existing/retry") == 1
+    assert client.count("POST", "/rollback") == 0
+    # Cloud publishes a retried Release itself.
+    assert client.count("PUT", "/service") == 0
+    assert result["retry"] == {
+        "deployment_id": "dep_existing",
+        "failure_code": "unfinished_sessions",
+        "previous_deployment_id": "dep_existing",
+        "reason": "Sessions on the serving release are mid-step.",
+    }
+    assert "selected_existing_release" not in result
+    assert result["service"] == {"deployment_id": "dep_existing", "issues": [], "status": "running"}
+    assert "is publishing it again and selects it once its checks pass" in (capsys.readouterr().err)
+
+
+@pytest.mark.parametrize(
+    ("publication_error", "flag"),
+    [
+        (
+            {
+                "acknowledge_sessions": ["*"],
+                "code": "unfinished_sessions",
+                "hint": "Answer or finish the sessions and retry.",
+                "message": "Sessions on the serving release are mid-step.",
+            },
+            "--acknowledge-session '*'",
+        ),
+        (
+            {
+                "acknowledge_breaking": [115],
+                "code": "storage_breaking_acknowledgement_required",
+                "hint": "Acknowledge breaking storage revision 115 and retry.",
+                "message": "This release needs a breaking storage migration.",
+            },
+            "--acknowledge-breaking 115",
+        ),
+    ],
+)
+def test_reused_release_whose_publication_needs_an_acknowledgement_is_not_retried(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    publication_error: dict[str, Any],
+    flag: str,
+) -> None:
+    client = ReusingCloud(
+        current="dep_newer",
+        service={"deployment_id": "dep_newer", "issues": [], "status": "running"},
+        publication_error=publication_error,
+    )
 
     with pytest.raises(CloudApiError) as raised:
-        _deploy(client, tmp_path, sleeps=sleeps)
+        _deploy(client, tmp_path)
 
-    assert sleeps == []
+    # Without the acknowledgement Cloud would refuse the retry again.
+    assert client.count("POST", "/retry") == 0
+    assert client.count("POST", "/rollback") == 0
+    assert client.count("PUT", "/service") == 0
+    assert cloud_cli._cloud_failure(raised.value) == 2
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert error["category"] == "service_publication_failed"
+    assert error["message"].startswith(publication_error["message"])
+    assert f"`cayu cloud deploy` again with `{flag}`" in error["message"] or (
+        f"with `cayu cloud deploy {flag}` retries it." in error["message"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "current", "publication_error"),
+    [
+        # Refused before Cloud selected it, for unfinished sessions.
+        ("smoke_tested", "dep_old", _REFUSED_PUBLICATION),
+        # Selected, then its publication failed.
+        (
+            "promoted",
+            "dep_existing",
+            {
+                "code": "database_migration_failed",
+                "hint": "Read the migration output in the release logs.",
+                "message": "The database migration failed.",
+            },
+        ),
+    ],
+)
+def test_redeploying_a_release_whose_publication_was_refused_retries_it(
+    tmp_path: Path, status: str, current: str, publication_error: dict[str, Any]
+) -> None:
+    client = ReusingCloud(
+        replay_status=status,
+        current=current,
+        service={"deployment_id": "dep_old", "issues": [], "status": "running"},
+        publication_error=publication_error,
+    )
+    original = client.request
+
+    def request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        if method == "POST" and path.endswith("/deployments"):
+            client.requests.append((method, path))
+            # Cloud answers unchanged source with the Release it refused to publish.
+            return {"id": "dep_existing", "publication_error": publication_error, "status": status}
+        return original(method, path, **kwargs)
+
+    client.request = request  # type: ignore[method-assign]
+
+    result = _deploy(client, tmp_path)["result"]
+
+    assert client.count("POST", "/dep_existing/retry") == 1
+    assert client.count("POST", "/promote") == 0
+    assert client.count("POST", "/rollback") == 0
+    assert client.count("PUT", "/service") == 0
+    assert result["retry"]["failure_code"] == publication_error["code"]
+    assert result["service"] == {"deployment_id": "dep_existing", "issues": [], "status": "running"}
+
+
+def test_selecting_a_reused_release_carries_and_checks_the_session_choice(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = ReusingCloud(
+        current="dep_newer",
+        service={"deployment_id": "dep_newer", "issues": [], "status": "running"},
+    )
+    clock = iter(range(0, 10_000, 5))
+
+    result = cloud_cli._deploy(
+        SimpleNamespace(
+            application=None,
+            no_promote=False,
+            no_wait=False,
+            poll_seconds=5.0,
+            session_policy="block",
+            wait_seconds=600.0,
+        ),
+        client=client,  # type: ignore[arg-type]
+        recorder=EvidenceRecorder(tmp_path / "evidence"),
+        project=_project(tmp_path),
+        sleep=lambda _: None,
+        monotonic=lambda: float(next(clock)),
+    )["result"]
+
+    assert client.payloads[
+        "POST /v1/applications/smoke-agent/deployments/dep_existing/rollback"
+    ] == {
+        "expected_application_revision": 7,
+        "session_policy": "block",
+    }
+    # Cloud applied the choice, so nothing says it didn't.
+    assert "not_applied" not in result
+    assert result["deployment"]["session_policy"]["mode"] == "block"
+    assert "did not apply" not in capsys.readouterr().err
+
+
+def test_reused_release_whose_publication_cannot_be_retried_stops_with_clouds_message(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = ReusingCloud(
+        current="dep_newer",
+        service={"deployment_id": "dep_newer", "issues": [], "status": "running"},
+        publication_error={
+            "code": "candidate_expired",
+            "hint": "Change `version` in cayu-cloud.toml and deploy again.",
+            "message": "This Release's runtime is no longer kept.",
+            "retryable": False,
+        },
+    )
+
+    with pytest.raises(CloudApiError) as raised:
+        _deploy(client, tmp_path)
+
+    assert client.count("POST", "/retry") == 0
+    assert client.count("POST", "/rollback") == 0
+    assert client.count("PUT", "/service") == 0
+    assert cloud_cli._cloud_failure(raised.value) == 2
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert error["category"] == "service_publication_failed"
+    assert error["message"] == (
+        "This Release's runtime is no longer kept. Change `version` in cayu-cloud.toml and "
+        "deploy again."
+    )
+    assert "retry" not in error["commands"]
+
+
+def test_reused_release_cloud_refuses_to_select_says_why(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = ReusingCloud(
+        current="dep_newer",
+        service={"deployment_id": "dep_newer", "issues": [], "status": "running"},
+    )
+    original = client.request
+
+    def request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        if method == "POST" and path.endswith("/rollback"):
+            client.requests.append((method, path))
+            raise CloudApiError(
+                "api_request_rejected",
+                "Cayu Cloud API returned HTTP 409.",
+                status_code=409,
+                detail="The release's runtime artifact is no longer retained.",
+            )
+        return original(method, path, **kwargs)
+
+    client.request = request  # type: ignore[method-assign]
+
+    with pytest.raises(CloudApiError) as raised:
+        _deploy(client, tmp_path)
+
     assert client.count("PUT", "/service") == 0
     assert cloud_cli._cloud_failure(raised.value) == 2
     error = json.loads(capsys.readouterr().out)["error"]
     assert error["category"] == "release_not_selected"
-    assert error["deployment_id"] == "dep_existing"
-    assert error["current_deployment_id"] == current
-    assert expected in error["message"]
-    assert "dep_existing" in error["message"]
+    assert error["current_deployment_id"] == "dep_newer"
+    assert error["message"] == (
+        "This source is already Release dep_existing, but the Agent's selected Release is "
+        "dep_newer and Cayu Cloud can't select the reused one: The release's runtime "
+        "artifact is no longer retained. To build a new Release, change the source or "
+        "`version` in cayu-cloud.toml."
+    )
+    assert "rollback" not in error["message"]
     assert error["commands"] == {
-        "rollback": "cayu cloud rollback dep_existing --application smoke-agent --wait",
         "status": "cayu cloud service status --application smoke-agent",
     }
+
+
+def test_new_source_builds_a_new_release_while_another_is_selected(tmp_path: Path) -> None:
+    client = ReusingCloud(
+        replay_status="accepted",
+        current="dep_newer",
+        service={"deployment_id": "dep_newer", "issues": [], "status": "running"},
+    )
+    original = client.request
+
+    def request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        if (
+            method == "GET"
+            and path.endswith("/deployments/dep_existing")
+            and client.replay_status == "accepted"
+        ):
+            client.replay_status = "smoke_tested"
+        if method == "POST" and path.endswith("/dep_existing/promote"):
+            client.service = {"deployment_id": "dep_existing", "issues": [], "status": "running"}
+        return original(method, path, **kwargs)
+
+    client.request = request  # type: ignore[method-assign]
+
+    result = _deploy(client, tmp_path)["result"]
+
+    assert client.count("POST", "/dep_existing/promote") == 1
+    assert client.count("POST", "/rollback") == 0
+    assert client.count("POST", "/retry") == 0
+    assert "selected_existing_release" not in result
+    assert result["service"]["deployment_id"] == "dep_existing"
 
 
 def test_freshly_promoted_release_leaves_publication_to_cloud(tmp_path: Path) -> None:

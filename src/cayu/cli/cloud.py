@@ -551,6 +551,29 @@ class _CloudServicePublicationError(CloudApiError):
             )
         elif "hint" in publication_error:
             parts.append(publication_error["hint"])
+        required = _required_breaking(publication_error)
+        if (
+            publication_error.get("retryable") is not False
+            and not revisions
+            and (sessions or not publication_error.get("acknowledge_sessions"))
+        ):
+            # `deploy` of the same source finds this Release and retries its publication,
+            # given the acknowledgements Cloud asks for. A breaking refusal says so above.
+            deploy_command = shlex.join(
+                [
+                    "cayu",
+                    "cloud",
+                    *recovery_arguments,
+                    "deploy",
+                    *(
+                        item
+                        for revision in required
+                        for item in ("--acknowledge-breaking", str(revision))
+                    ),
+                    *(item for session in sessions for item in ("--acknowledge-session", session)),
+                ]
+            )
+            parts.append(f"Deploying the same source again with `{deploy_command}` retries it.")
         super().__init__(
             "service_publication_failed",
             " ".join(parts),
@@ -686,8 +709,8 @@ class _CloudDeploymentStillRunningError(CloudApiError):
 class _CloudReleaseNotSelectedError(CloudApiError):
     """A promoted Release the Agent no longer selects, so its service won't run it.
 
-    `deploy` finds one when unchanged source resolves to it (``reused``), and `deployment
-    wait --live` when it is asked to wait for one.
+    `deploy` finds one when unchanged source resolves to it and Cloud refuses to select it
+    (``reason``, Cloud's), and `deployment wait --live` when it is asked to wait for one.
     """
 
     def __init__(
@@ -697,7 +720,7 @@ class _CloudReleaseNotSelectedError(CloudApiError):
         deployment_id: str,
         current_deployment_id: object,
         recovery_arguments: Sequence[str] = (),
-        reused: bool = True,
+        reason: str | None = None,
     ) -> None:
         app = _cloud_application_id(application_id)
         deployment = _cloud_deployment_id(deployment_id)
@@ -712,11 +735,10 @@ class _CloudReleaseNotSelectedError(CloudApiError):
             else "the Agent has no selected Release"
         )
         message = (
-            f"This source is already Release {deployment or 'in Cayu Cloud'}, so Cayu Cloud "
-            f"reused it instead of building a new one, but {selected}. Select the reused "
-            "Release with `cayu cloud rollback`, or change `version` in cayu-cloud.toml to "
-            "build a new Release."
-            if reused
+            f"This source is already Release {deployment or 'in Cayu Cloud'}, but {selected} "
+            f"and Cayu Cloud can't select the reused one: {reason.rstrip('.')}. To build a "
+            "new Release, change the source or `version` in cayu-cloud.toml."
+            if reason is not None
             else f"{'The Release' if deployment is None else f'Release {deployment}'} was "
             f"promoted, but {selected}, so the Agent's service won't run it. Select it again "
             "with `cayu cloud rollback`."
@@ -730,11 +752,12 @@ class _CloudReleaseNotSelectedError(CloudApiError):
         if app is not None and deployment is not None:
             command = ["cayu", "cloud", *recovery_arguments]
             self.details["commands"] = {
-                "rollback": shlex.join(
-                    [*command, "rollback", deployment, "--application", app, "--wait"]
-                ),
                 "status": shlex.join([*command, "service", "status", "--application", app]),
             }
+            if reason is None:
+                self.details["commands"]["rollback"] = shlex.join(
+                    [*command, "rollback", deployment, "--application", app, "--wait"]
+                )
 
 
 class _CloudReleaseSupersededError(CloudApiError):
@@ -2541,6 +2564,17 @@ def _acknowledgement_payload(revisions: Sequence[int]) -> dict[str, Any] | None:
     return {"acknowledge_breaking": list(revisions)} if revisions else None
 
 
+def _required_breaking(publication_error: dict[str, Any]) -> tuple[int, ...]:
+    """The breaking revisions a retry of a refused publication must acknowledge."""
+
+    listed = publication_error.get("acknowledge_breaking")
+    if listed:
+        return tuple(listed)
+    if publication_error.get("code") == _STORAGE_ACKNOWLEDGEMENT_REQUIRED:
+        return _requested_storage_acknowledgement(publication_error)
+    return ()
+
+
 def _requested_storage_acknowledgement(publication_error: dict[str, Any]) -> tuple[int, ...]:
     """The breaking revisions Cloud's refusal asks the owner to acknowledge."""
 
@@ -4188,6 +4222,26 @@ def _deploy(
             session_payload=session_payload,
             source_key=source_key,
         )
+    refused = _deployment_publication_error(deployment)
+    if (
+        found_existing
+        and retry is None
+        and not staging
+        and refused is not None
+        and _deployment_status(deployment) in _DEPLOYMENT_READY
+    ):
+        # Cloud refused this Release's publication when it was deployed before; deploying
+        # its source again retries it, as the refusal says.
+        deployment, retry = _retry_refused_publication(
+            client,
+            application_id=str(application["id"]),
+            release=deployment,
+            publication_error=refused,
+            acknowledged=acknowledged,
+            session_choice=session_choice,
+            session_payload=session_payload,
+            recovery_arguments=_cloud_recovery_arguments(arguments),
+        )
     if _deployment_status(deployment) in _DEPLOYMENT_FAILURES:
         old_id = str(deployment["id"])
         old_status = str(deployment["status"])
@@ -4304,7 +4358,13 @@ def _deploy(
         if staging:
             # A candidate is followed until it is staged; a person publishes it.
             deployment = follow(until_built=True)
-        else:
+        elif not (
+            previously_promoted
+            and "current_deployment_id" in application
+            and application["current_deployment_id"] != deployment.get("id")
+        ):
+            # A promoted Release the Agent doesn't select is built already, and following it
+            # would stop at its superseded hold; it is selected below, carrying the choice.
             if _session_choice_pending(deployment, session_choice):
                 # The Release was still building, or a retry returned an attempt already
                 # running, so Cloud checks its publication under its earlier choice. Once it
@@ -4360,6 +4420,7 @@ def _deploy(
     service = None
     service_publication_requested = False
     allow_sleeping = False
+    selected_existing: dict[str, Any] | None = None
     # A candidate's service is published by its promotion, never by this command; its
     # release is reported as it stands.
     if not staging and has_processes and deployment.get("status") == "promoted":
@@ -4367,35 +4428,64 @@ def _deploy(
         # selected another Release since, and its service may have been destroyed;
         # either way no finalizer is going to publish this Release now.
         reused = previously_promoted
-        allow_sleeping = reused and application.get("current_deployment_id") == deployment.get("id")
         # The Agent was read when this deploy resolved it; a reused Release was promoted
-        # before that, so its selection then is the one to report. Without the field
-        # the selection is unknown, and the service wait below still applies.
+        # before that. Without the field the selection is unknown, and the service wait
+        # below still applies. One it didn't select then is run as a deploy runs a new one.
         if (
             reused
             and "current_deployment_id" in application
             and application["current_deployment_id"] != deployment.get("id")
         ):
-            raise _CloudReleaseNotSelectedError(
+            choice_pending = _session_choice_pending(deployment, session_choice)
+            application, deployment, retried, selected_existing = _run_built_release(
+                client,
                 application_id=str(application["id"]),
-                deployment_id=str(deployment["id"]),
-                current_deployment_id=application.get("current_deployment_id"),
+                deployment=deployment,
+                acknowledged=acknowledged,
+                session_choice=session_choice,
+                session_payload=session_payload,
                 recovery_arguments=_cloud_recovery_arguments(arguments),
             )
-        # Promotion's finalizer owns publication. A second PUT registers and
-        # restarts the same processes; observe the exact release instead.
+            if retried is not None:
+                # Cloud publishes the retried Release itself, as after any retry.
+                retry = retried
+            if selected_existing is not None:
+                # The selection carried the choice, as a promote does, and this command
+                # selected it: its session check is compared below as a promotion's is.
+                promoted_with_choice = choice_pending
+                already_selected = False
+            # A Release run here is being published, not reused as it serves.
+            reused = retried is None and selected_existing is None
+        allow_sleeping = reused and application.get("current_deployment_id") == deployment.get("id")
         service_absent = False
-        try:
-            service = _read_or_none(client, f"/v1/applications/{application['id']}/service")
-        except CloudApiError as exc:
-            if not _transient_api_error(exc):
-                raise
-            service = None
+        if selected_existing is not None:
+            # Publish the selection as `rollback` does.
+            service = client.request("PUT", f"/v1/applications/{application['id']}/service")
+            service_publication_requested = True
         else:
-            service_absent = service is None
+            # Promotion's finalizer owns publication. A second PUT registers and
+            # restarts the same processes; observe the exact release instead.
+            try:
+                service = _read_or_none(client, f"/v1/applications/{application['id']}/service")
+            except CloudApiError as exc:
+                if not _transient_api_error(exc):
+                    raise
+                service = None
+            else:
+                service_absent = service is None
         # Only a confirmed 404 means nothing runs; an unavailable read is left to the
         # service wait, which tolerates brief outages.
-        if service_absent and reused:
+        if reused and (
+            service_absent
+            or (
+                service is not None
+                and application.get("current_deployment_id") == deployment.get("id")
+                and service.get("deployment_id") != deployment.get("id")
+                and _publication_not_queued(
+                    client, application_id=str(application["id"]), deployment=deployment
+                )
+            )
+        ):
             # Nothing runs the selected Release, and its promotion finished long ago.
             # Publish it as `rollback` does; Cloud leaves a running service unchanged.
             service = client.request("PUT", f"/v1/applications/{application['id']}/service")
@@ -4436,6 +4526,8 @@ def _deploy(
         result["message"] = "The Agent is asleep and wakes on its next request."
     if retry is not None:
         result["retry"] = retry
+    if selected_existing is not None:
+        result["selected_existing_release"] = selected_existing
     if unchanged_source is not None:
         result["unchanged_source"] = unchanged_source
     if paused is not None:
@@ -5654,6 +5746,174 @@ def _retry_follow(
     return {"commands": commands, "message": message}
 
 
+def _publication_not_queued(
+    client: CloudApiClient, *, application_id: str, deployment: dict[str, Any]
+) -> bool:
+    """Whether a selected Release the service doesn't run has no publication under way.
+
+    A deploy that selected it may have stopped before Cloud queued its publication. Cloud
+    also selects a Release before its own publication finishes, and holds one for the
+    serving release's unfinished sessions; a second `PUT /service` there would restart
+    the processes and publish outside that hold. So only a Release read afresh that has
+    passed its session check and isn't held counts.
+    """
+
+    release = client.request(
+        "GET", f"/v1/applications/{application_id}/deployments/{deployment['id']}"
+    )
+    return (
+        _deployment_publication_error(release) is None
+        and _waiting_session_preflight(release) is None
+        and _passed_session_check(release)
+    )
+
+
+def _select_release(
+    client: CloudApiClient,
+    *,
+    application_id: str,
+    deployment_id: str,
+    revision: object,
+    session_payload: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Select a promoted Release again at the Agent's ``revision``; Cloud's answer, the Agent.
+
+    Cloud refuses it with HTTP 409 when the Agent changed since it was read, or when it no
+    longer keeps the Release's runtime. The caller publishes the selection (`PUT /service`).
+    """
+
+    return client.request(
+        "POST",
+        f"/v1/applications/{application_id}/deployments/{deployment_id}/rollback",
+        payload={
+            "expected_application_revision": revision,
+            # Cloud checks the serving release's sessions before it publishes this one.
+            **(session_payload or {}),
+        },
+    )
+
+
+def _run_built_release(
+    client: CloudApiClient,
+    *,
+    application_id: str,
+    deployment: dict[str, Any],
+    acknowledged: Sequence[int],
+    session_choice: dict[str, Any] | None,
+    session_payload: dict[str, Any] | None,
+    recovery_arguments: Sequence[str],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    """Run a promoted Release, built before from the deployed source, that isn't selected.
+
+    The Agent and the Release are read afresh, since a selection made since the deploy
+    began is the one this changes. Returns the Agent, the Release to follow, the retry
+    submitted (a publication Cloud refused before and can retry) and the selection made
+    (one it didn't), as `rollback` makes it; neither when the Agent selects it already.
+    """
+
+    application = client.request("GET", f"/v1/applications/{application_id}")
+    deployment_id = str(deployment["id"])
+    previous = application.get("current_deployment_id")
+    if previous == deployment_id:
+        return application, deployment, None, None
+    path = f"/v1/applications/{application_id}/deployments/{deployment_id}"
+    release = client.request("GET", path)
+    publication_error = _deployment_publication_error(release)
+    if publication_error is not None:
+        retried, retry = _retry_refused_publication(
+            client,
+            application_id=application_id,
+            release=release,
+            publication_error=publication_error,
+            acknowledged=acknowledged,
+            session_choice=session_choice,
+            session_payload=session_payload,
+            recovery_arguments=recovery_arguments,
+        )
+        return application, retried, retry, None
+    try:
+        application = _select_release(
+            client,
+            application_id=application_id,
+            deployment_id=deployment_id,
+            revision=application["revision"],
+            session_payload=session_payload,
+        )
+    except CloudApiError as exc:
+        if exc.status_code != 409:
+            raise
+        raise _CloudReleaseNotSelectedError(
+            application_id=application_id,
+            deployment_id=deployment_id,
+            current_deployment_id=previous,
+            recovery_arguments=recovery_arguments,
+            reason=exc.detail or str(exc),
+        ) from exc
+    print(
+        f"cayu cloud: This source is already Release {deployment_id}; Cayu Cloud selected it "
+        "again and is publishing it.",
+        file=sys.stderr,
+    )
+    selection = {"deployment_id": deployment_id, "previous_deployment_id": previous}
+    # The Release as Cloud records it now, with the session choice the selection carried.
+    return application, client.request("GET", path), None, selection
+
+
+def _retry_refused_publication(
+    client: CloudApiClient,
+    *,
+    application_id: str,
+    release: dict[str, Any],
+    publication_error: dict[str, Any],
+    acknowledged: Sequence[int],
+    session_choice: dict[str, Any] | None,
+    session_payload: dict[str, Any] | None,
+    recovery_arguments: Sequence[str],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Retry a publication Cloud refused, built before from the deployed source.
+
+    As `deployment retry` does: Cloud publishes it again and selects it once its checks
+    pass. Stops with Cloud's refusal when no retry can pass, or when one needs an
+    acknowledgement this command didn't give; the refusal names the flags that give it.
+    Returns the Release to follow and the retry, as `deploy` reports it.
+    """
+
+    deployment_id = str(release["id"])
+    if (
+        publication_error.get("retryable") is False
+        or not set(_required_breaking(publication_error)) <= set(acknowledged)
+        or (publication_error.get("acknowledge_sessions") and session_choice is None)
+    ):
+        raise _CloudServicePublicationError(
+            publication_error,
+            application_id=application_id,
+            deployment_id=deployment_id,
+            recovery_arguments=recovery_arguments,
+            release=release,
+        )
+    payload = {**(_acknowledgement_payload(acknowledged) or {}), **(session_payload or {})}
+    retried = client.request(
+        "POST",
+        f"/v1/applications/{application_id}/deployments/{deployment_id}/retry",
+        # Each deploy is a new retry; Cloud refuses one the Release isn't awaiting.
+        idempotency_key=_correlation_id("deploy-retry"),
+        # Omitted when empty, as `deployment retry` omits it.
+        **({"payload": payload} if payload else {}),
+    )
+    print(
+        f"cayu cloud: This source is already Release {deployment_id}, whose publication "
+        "Cayu Cloud refused before; it is publishing it again and selects it once its "
+        "checks pass.",
+        file=sys.stderr,
+    )
+    return retried, {
+        "deployment_id": str(retried["id"]),
+        "failure_code": publication_error["code"],
+        "previous_deployment_id": deployment_id,
+        "reason": publication_error["message"],
+    }
+
+
 def _rollback(
     arguments: argparse.Namespace,
     *,
@@ -5663,14 +5923,12 @@ def _rollback(
 ) -> dict[str, Any]:
     application_id = _application_id(client, arguments.application)
     application = client.request("GET", f"/v1/applications/{application_id}")
-    selected = client.request(
-        "POST",
-        (f"/v1/applications/{application_id}/deployments/{arguments.deployment_id}/rollback"),
-        payload={
-            "expected_application_revision": application["revision"],
-            # Cloud checks the serving release's sessions before it publishes this one.
-            **(_session_choice_payload(arguments) or {}),
-        },
+    selected = _select_release(
+        client,
+        application_id=application_id,
+        deployment_id=arguments.deployment_id,
+        revision=application["revision"],
+        session_payload=_session_choice_payload(arguments),
     )
     service = client.request(
         "PUT",
@@ -7002,6 +7260,14 @@ def _deployment_publication_error(deployment: dict[str, Any]) -> dict[str, Any] 
     sessions = _publication_session_acknowledgements(candidate.get("acknowledge_sessions"))
     if sessions:
         error["acknowledge_sessions"] = sessions
+    breaking = candidate.get("acknowledge_breaking")
+    if (
+        isinstance(breaking, list)
+        and 0 < len(breaking) <= _MAX_STORAGE_ACKNOWLEDGEMENTS
+        and all(type(item) is int and 0 < item <= _MAX_STORAGE_REVISION for item in breaking)
+    ):
+        # The breaking revisions a retry must acknowledge.
+        error["acknowledge_breaking"] = sorted(set(breaking))
     if candidate.get("retryable") is False:
         error["retryable"] = False
     return error
@@ -7234,7 +7500,6 @@ def _wait_until_serving(
                 deployment_id=deployment_id,
                 current_deployment_id=application["current_deployment_id"],
                 recovery_arguments=recovery_arguments,
-                reused=False,
             )
     return _wait_for_service(
         client,

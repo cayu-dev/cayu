@@ -4261,7 +4261,8 @@ def test_cloud_wait_reports_a_publication_failure_instead_of_timing_out(
     assert error["category"] == "service_publication_failed"
     assert error["message"] == (
         "The database migration failed. `cayu storage migrate` exited with code 1. "
-        "Read the migration output in the release logs."
+        "Read the migration output in the release logs. Deploying the same source again "
+        "with `cayu cloud deploy` retries it."
     )
     assert error["publication_error"]["code"] == "database_migration_failed"
 
@@ -5045,6 +5046,10 @@ def _publication_failure_envelope(
     return json.loads(capsys.readouterr().out)["error"]
 
 
+# A refused publication says that a deploy of the same source retries it.
+_REDEPLOY_RETRIES = " Deploying the same source again with `cayu cloud deploy` retries it."
+
+
 @pytest.mark.parametrize("code", sorted(_STORAGE_PUBLICATION_ERRORS))
 def test_cloud_deploy_wait_renders_breaking_storage_publication_failures(
     code: str, capsys: pytest.CaptureFixture[str]
@@ -5086,7 +5091,11 @@ def test_cloud_deploy_wait_renders_breaking_storage_publication_failures(
         assert f"run `{retry}`" in message
         assert "run `cayu cloud deploy` again with `--acknowledge-breaking 115`" in message
     else:
-        assert message.endswith(publication_error["hint"])
+        # The deploy step keeps the command's context, as the other steps do.
+        assert message.endswith(
+            f"{publication_error['hint']} Deploying the same source again with "
+            "`cayu cloud --context /private/cloud.json deploy` retries it."
+        )
         assert "acknowledge_breaking" not in error
         if code == "storage_newer_than_release":
             assert "retry" not in commands
@@ -5115,7 +5124,7 @@ def test_cloud_acknowledgement_refusal_without_parseable_revisions_keeps_cloud_h
 
     error = _publication_failure_envelope(raised, capsys)
     assert error["code"] == "storage_breaking_acknowledgement_required"
-    assert str(error["message"]).endswith(publication_error["hint"])
+    assert str(error["message"]).endswith(f"{publication_error['hint']}{_REDEPLOY_RETRIES}")
     assert "retry" not in error["commands"]
 
 

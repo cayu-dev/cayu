@@ -1067,13 +1067,30 @@ a new Release instead, change the source or `version` in `cayu-cloud.toml`.
 When unchanged source resolves to a Release that Cloud promoted earlier, no promotion
 publishes it again, so the deploy checks the Agent itself. If the Agent's service already
 runs that Release, the deploy returns at once, also while its web process sleeps. If that
-Release is still the Agent's selected Release but no service is running it, for example
-after `service destroy`, the deploy asks Cloud to start the service, as `rollback` does, and
-reports `service_publication_requested: true`. If the Agent has selected a different
-Release, or none, the deploy exits `2` at once with category `release_not_selected`, the
-`current_deployment_id`, and ready-to-run `rollback` and `service status` commands. Select
-the reused Release with `rollback`, or change `version` in `cayu-cloud.toml` to build a new
-one.
+Release is still the Agent's selected Release but no service runs it, or the service still
+runs an earlier Release although the Release passed its session check and nothing holds its
+publication (a deploy that selected it stopped before Cloud queued its publication), the
+deploy asks Cloud to publish it, as `rollback` does, and reports
+`service_publication_requested: true`. While Cloud still publishes it, or holds it for
+unfinished sessions, the deploy only waits for it.
+
+A Release whose publication Cloud refused before, selected or not (for example for
+unfinished sessions or a failed database migration), is retried, as `deployment retry`
+does, and reported as `result.retry`; Cloud selects it once its checks pass. So deploying
+the same source again retries a refused publication, and the refusal says so. When the
+refusal asks for an acknowledgement, the deploy retries only when given it
+(`--acknowledge-breaking`, or a session choice such as `--acknowledge-session`); without
+it, or when Cloud says no retry can publish the Release, the deploy exits `2` with
+category `service_publication_failed`, Cloud's message and the flags to pass.
+
+If the Agent has selected a different Release, or none, the deploy reads the Agent again.
+Unless it now selects the reused Release, the deploy selects it as `rollback` does, with
+the Agent's revision and any session choice, asks Cloud to publish it, says so on standard
+error, and reports `result.selected_existing_release` (its `deployment_id` and the
+`previous_deployment_id`) and `service_publication_requested: true`. If Cloud refuses the
+selection (the Agent changed meanwhile, or Cloud no longer keeps the Release's runtime),
+the deploy exits `2` with category `release_not_selected` and Cloud's reason. To build a
+new Release instead, change the source or `version` in `cayu-cloud.toml`.
 
 `--retry-failed` explicitly enables this default; `--no-retry-failed` reports the retained
 attempt without retrying it. Non-retryable source failures include the retained failure and
