@@ -7408,8 +7408,9 @@ class IncompleteSessionRecovery:
         """Read exact child obligations without repairing submissions or consuming a gate.
 
         With ``include_child_actions``, an interrupted foreground child that still
-        owns an approval, a user-input pause or a delegated wait also counts: the
-        parent's unknown outcome is then that child's wait, not a lost result.
+        owns an approval, a user-input pause, a scheduled wake or a delegated
+        wait also counts: the parent's unknown outcome is then that child's wait,
+        not a lost result.
         """
         children = await self._pending_tool_round_recovery.subagent_children_by_idempotency_key(
             session.id
@@ -7473,7 +7474,7 @@ class IncompleteSessionRecovery:
         return tuple(selected)
 
     async def _foreground_child_owns_pending_action(self, child: Session) -> bool:
-        """Whether an interrupted child still waits for a human decision.
+        """Whether an interrupted child still owns a pending action.
 
         A resolved gate stays in the checkpoint while its calls run. Once one of
         those calls holds an unknown outcome, the child waits for no decision.
@@ -7508,6 +7509,8 @@ class IncompleteSessionRecovery:
             await owned_delegated_wait(self._session_store, child=child, checkpoint=checkpoint)
             is not None
         ):
+            return True
+        if pending_session_wake_from_checkpoint(checkpoint) is not None:
             return True
         gate: PendingToolApproval | PendingUserInput | None = (
             pending_approval_reader.pending_approval_from_checkpoint(checkpoint)
