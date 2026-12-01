@@ -180,7 +180,8 @@ def run_data_move(
     `max_items` stops after that many items, at a page boundary, so `resume_after` is
     always a cursor `read` gave. Conflicts, failures and skips are listed in `items`, at most
     `max_reported_items` of them; the counts are always complete. `verify` runs only when
-    every page was read.
+    every page was read; if it raises, the report is left without the last page, so continuing
+    it moves that page again and reruns the check.
 
     `continuing` goes on with an earlier, incomplete report from its `resume_after`, adding
     to its counts; `dry_run` and `after` are then taken from it. `on_page` is called with the
@@ -203,7 +204,7 @@ def run_data_move(
     seen = 0
     while True:
         limit = page_size if max_items is None else min(page_size, max_items - seen)
-        page = move.read(cursor, limit)
+        page_start, page = cursor, move.read(cursor, limit)
         report.pages += 1
         # What the report held before this page, for a stop that leaves it to be moved again.
         counts_before, items_before = dict(report.counts), len(report.items)
@@ -222,12 +223,9 @@ def run_data_move(
             if result.outcome is StepOutcome.FAILED and stop_on_failure:
                 # Resume at this page: earlier items are idempotent and answer UNCHANGED.
                 # The page isn't counted, so a resume that moves it cleanly ends clean.
-                report.counts = counts_before
-                del report.items[items_before:]
-                report.pages -= 1
+                _undo_page(report, counts_before, items_before, page_start)
                 detail = None if result.detail is None else result.detail[:_MAX_DETAIL]
                 report.stopped_by = ItemReport(key, result.outcome, detail)
-                report.resume_after = cursor
                 return report
         cursor = page.next_cursor
         report.resume_after = cursor
@@ -239,7 +237,26 @@ def run_data_move(
             on_page(report)
         if max_items is not None and seen >= max_items:
             return report
-    report.complete = True
     if move.verify is not None:
-        report.verify_problems = list(move.verify(dry_run=dry_run))
+        try:
+            report.verify_problems = list(move.verify(dry_run=dry_run))
+        except BaseException:
+            # Left as at the last checkpoint, so continuing repeats only this page and the check.
+            _undo_page(report, counts_before, items_before, page_start)
+            raise
+    report.complete = True
     return report
+
+
+def _undo_page(
+    report: DataMoveReport,
+    counts_before: dict[StepOutcome, int],
+    items_before: int,
+    page_start: str | None,
+) -> None:
+    """Take the last page back out of `report`, so continuing it moves that page again."""
+
+    report.counts = counts_before
+    del report.items[items_before:]
+    report.pages -= 1
+    report.resume_after = page_start

@@ -9,7 +9,14 @@ from pathlib import Path
 import pytest
 
 from cayu.cli import main
-from cayu.data_moves import DataMove, SourcePage, StepOutcome, StepResult, run_data_move
+from cayu.data_moves import (
+    DataMove,
+    DataMoveReport,
+    SourcePage,
+    StepOutcome,
+    StepResult,
+    run_data_move,
+)
 
 
 class Store:
@@ -125,6 +132,51 @@ def test_max_items_stops_at_a_page_boundary_with_a_cursor_to_go_on_from() -> Non
     assert not part.complete and part.resume_after == "6"
     assert part.counts[StepOutcome.CREATED] == 6
     assert rest.clean and rest.counts[StepOutcome.CREATED] == 4
+
+
+def _verify_failing_once(store: Store) -> DataMove[dict]:
+    failures = ["the database went away"]
+
+    def verify(*, dry_run: bool) -> list[str]:
+        if failures:
+            raise ConnectionError(failures.pop())
+        return store.verify(dry_run=dry_run)
+
+    return DataMove("records", store.read, lambda item: item["id"], store.apply, verify)
+
+
+def test_a_continued_report_whose_check_raised_can_be_continued_again() -> None:
+    store = Store()
+    move = _verify_failing_once(store)
+    part = run_data_move(move, page_size=4, max_items=4)
+
+    with pytest.raises(ConnectionError):
+        run_data_move(move, page_size=4, continuing=part)
+    # The last page is taken back out, so going on repeats only it and the check.
+    assert not part.complete and part.resume_after == "8" and part.pages == 2
+    assert part.counts[StepOutcome.CREATED] == 8
+    done = run_data_move(move, page_size=4, continuing=part)
+
+    assert done is part and done.complete and done.clean and done.pages == 3
+    assert done.counts[StepOutcome.CREATED] == 8
+    assert done.counts[StepOutcome.UNCHANGED] == 2  # the repeated last page
+    assert len(store.target) == 10
+
+
+def test_a_fresh_run_whose_check_raised_leaves_a_report_to_continue() -> None:
+    store = Store()
+    move = _verify_failing_once(store)
+    pages: list[DataMoveReport] = []
+
+    with pytest.raises(ConnectionError):
+        run_data_move(move, page_size=4, on_page=pages.append)
+    report = pages[-1]
+    assert not report.complete and report.resume_after == "8"
+    done = run_data_move(move, page_size=4, continuing=report)
+
+    assert done.complete and done.clean and done.verify_problems == []
+    assert done.counts[StepOutcome.CREATED] == 8
+    assert done.counts[StepOutcome.UNCHANGED] == 2
 
 
 def test_invalid_sizes_are_refused() -> None:
