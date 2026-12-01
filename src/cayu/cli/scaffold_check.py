@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, cast
 
-from cayu._import_migration import import_replacement, replacement_import
+from cayu._import_migration import import_replacement, removed_module, replacement_import
 from cayu.cli._durable_authoring_checks import durable_authoring_diagnostics
 from cayu.cli._import_helper_calls import (
     MAX_HELPER_DEPTH,
@@ -1096,6 +1096,9 @@ def _removed_import_diagnostics(
 ) -> tuple[ProjectDiagnostic, ...]:
     findings: list[ProjectDiagnostic] = []
     for node in ast.walk(tree):
+        if finding := _removed_module_diagnostic(root, path, node):
+            findings.append(finding)
+            continue
         if not (
             isinstance(node, ast.ImportFrom)
             and node.level == 0
@@ -1130,6 +1133,37 @@ def _removed_import_diagnostics(
                 )
             )
     return tuple(findings)
+
+
+def _removed_module_diagnostic(root: Path, path: Path, node: ast.AST) -> ProjectDiagnostic | None:
+    """Report an import of a module a release removed, with the step to take."""
+
+    if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+        names = (node.module, *(f"{node.module}.{alias.name}" for alias in node.names))
+    elif isinstance(node, ast.Import):
+        names = tuple(alias.name for alias in node.names)
+    else:
+        return None
+    for name in names:
+        if (removed := removed_module(name)) is None:
+            continue
+        local, _ = _project_local_import_module_path(
+            root, importing_path=path, module=name.partition(".")[0], level=0
+        )
+        if local:
+            return None
+        module, step = removed
+        return _diagnostic(
+            code="SCAFFOLD_IMPORT_REMOVED",
+            path=f"{path.relative_to(root).as_posix()}:{node.lineno}",
+            message=f"Module `{module}` was removed.",
+            hint=step,
+            parameters={"removed": module},
+            severity=DiagnosticSeverity.ERROR,
+            tags=_IMPORT_SAFETY_TAGS,
+            documentation_anchor="cayu guide diagnostics#scaffold-import-removed",
+        )
+    return None
 
 
 _EFFECT_MODULES = frozenset(

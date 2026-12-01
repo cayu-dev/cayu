@@ -32,6 +32,11 @@ make, not an error. The notice is skipped when stderr is not a terminal, when `C
 is set, for JSON output (`--json`, `--jsonl`, `--format json`), and with
 `CAYU_NO_VERSION_CHECK=1`.
 
+After moving a generated project to a newer Cayu, run `uv run --no-sync cayu
+check` before starting it. Generated code belongs to the project, so an upgrade
+never rewrites it; `SCAFFOLD_IMPORT_REMOVED` names each import a release removed
+and what to change (`cayu guide diagnostics#scaffold-import-removed`).
+
 ## Convention
 
 Normal agent, service, coding, and long-running presets share these ownership boundaries:

@@ -67,7 +67,7 @@ release with a release-note entry.
 | Everything else in the public packages, including `cayu.collaboration`, `cayu.memory`, `cayu.evals`, `cayu.snapshots`, `cayu.environments`, `cayu.runners`, `cayu.workspaces`, `cayu.delivery`, `cayu.egress`, `cayu.proxies`, `cayu.vaults`, `cayu.verification`, `cayu.workflows`, `cayu.mcp`, `cayu.observability`, `cayu.artifacts`, `cayu.context` and most of `cayu.runtime` | Large and still changing. Promoting a capability to stable is a deliberate, named decision recorded on this page, not a side effect of being exported. |
 | `CayuApp` methods outside the core list | Same reason. |
 | Implementing your own `SessionStore` or `TaskStore` | The contracts have many abstract methods, new storage revisions often add obligations, and the conformance suites live in the repository tests rather than in `cayu.testing`. |
-| Generated project layout from `cayu new` | Generated code belongs to the application. `cayu check` reports outdated imports (`SCAFFOLD_IMPORT_REMOVED`), so changes have a migration path, but the layout is still evolving. |
+| Generated project layout from `cayu new` | Generated code belongs to the application. `cayu check` reports outdated imports and imports of removed modules (`SCAFFOLD_IMPORT_REMOVED`), so changes have a migration path, but the layout is still evolving. |
 | `cayu.testing` helpers | Still being shaped. |
 | Provider options, bundled model catalog and price book | Provider APIs change outside Cayu's control; catalog and price refreshes ship in patches. |
 | Cayu Cloud CLI commands (`cayu cloud ...`) | Tied to a hosted service that is still changing. |

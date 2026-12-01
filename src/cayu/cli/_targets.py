@@ -24,6 +24,7 @@ def load_target(
     try:
         module = importlib.import_module(module_name)
     except ModuleNotFoundError as exc:
+        _raise_for_removed_module(exc)
         # Normalize a missing target, but preserve failures from the target's own imports.
         missing_requested_module = exc.name == module_name or module_name.startswith(f"{exc.name}.")
         if not normalize_errors or not missing_requested_module:
@@ -42,3 +43,18 @@ def load_target(
                 f"{label} attribute was not found: {module_name}:{attr_path}."
             ) from exc
     return value
+
+
+def _raise_for_removed_module(exc: ModuleNotFoundError) -> None:
+    """Name the step to take when the target imports a module a release removed."""
+    if not (exc.name or "").startswith("cayu."):
+        return
+    from cayu._import_migration import removed_module
+
+    if (removed := removed_module(exc.name)) is not None:
+        module, step = removed
+        raise ModuleNotFoundError(
+            f"No module named {module!r}. {step} See "
+            "`cayu guide diagnostics#scaffold-import-removed`.",
+            name=exc.name,
+        ) from exc
