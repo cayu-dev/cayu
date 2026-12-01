@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 from cayu._validation import (
     canonical_durable_json_bytes,
 )
+from cayu.connections._asker import session_run
 from cayu.environments.deferred import materialization_trigger
 from cayu.events import (
     Event,
@@ -233,11 +234,15 @@ class ToolInvocationDispatch:
             await require_dispatch()
 
         # A deferred environment attributes its materialization to this call.
-        with materialization_trigger(
-            tool_call_id=effective_tool_call.id,
-            tool_name=effective_tool_call.name,
-            # Yielded with the call's runner evidence before its terminal.
-            event_sink=self._runner_events.append,
+        with (
+            materialization_trigger(
+                tool_call_id=effective_tool_call.id,
+                tool_name=effective_tool_call.name,
+                # Yielded with the call's runner evidence before its terminal.
+                event_sink=self._runner_events.append,
+            ),
+            # Who is asking reaches Cayu Cloud's broker only for the session's own person.
+            session_run(session.invocation.origin),
         ):
             execution_outcome = await tool_execution.run_tool(
                 tool=registered_tool.tool,

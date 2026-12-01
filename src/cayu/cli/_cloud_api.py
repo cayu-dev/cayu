@@ -269,6 +269,19 @@ _REPORTED_API_REFUSALS = frozenset(
         (409, "state_reused"),
         (422, "invalid_request"),
         (422, "return_port_invalid"),
+        # `connections connect|list|authorize|activity|remove --own`, `bind --asker` and
+        # `connectors personal`: why Cloud refused a person's own connection, or a slot bound to
+        # the asking person's own (also `run-tool` on one, asked by the person running it).
+        (403, "asker_expired"),
+        (403, "asker_invalid"),
+        (403, "asker_not_member"),
+        (403, "asker_required"),
+        (403, "connector_personal_off"),
+        (403, "own_connection_missing"),
+        (403, "person_required"),
+        (404, "own_connection_missing"),
+        (409, "own_connection_exists"),
+        (422, "connector_not_personal"),
         # `cayu cloud models` and `connections bind --model`: why Cloud refused a model slot.
         (409, "model_not_approved"),
         (409, "models_unavailable"),

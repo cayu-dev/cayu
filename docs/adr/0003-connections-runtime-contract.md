@@ -121,7 +121,10 @@ has it today).
   `connection_not_ready`, `connector_not_brokered`, `credential_invalid`,
   `credential_unavailable` (the call's credential couldn't be had), `scope_not_allowed`,
   `path_not_allowed`, `path_invalid`, `method_not_allowed`, `headers_invalid`, `body_too_large`,
-  `request_too_large`, `too_many_calls` (and the request and connector checks
+  `request_too_large`, `too_many_calls`, the refusals for who is asking on a slot bound to the
+  asking person's own connection (`asker_required`, `asker_expired`, `asker_invalid`,
+  `asker_not_member`, `own_connection_missing`, `connector_personal_off`; `ASKER_REFUSALS`)
+  (and the request and connector checks
   `invalid_request`, `body_invalid`, `slot_invalid`, `body_not_allowed`, `header_not_allowed`,
   `query_not_allowed`, `host_not_allowed`, `auth_failed`, `token_url_unreachable`). Codes that
   may follow the connector's carrying it out, so `ambiguous` is true: no code (the broker
@@ -143,7 +146,12 @@ has it today).
   Agent for the broker alone, so a leaked attention token can't use the Agent's connections and
   either can be replaced by itself; the URL without the token raises. Requests go to
   `POST {url}/{slot}/request` as JSON (`method`, `path`, `query`, `headers`, `body` base64), and
-  `GET {url}` lists the Agent's slots. Bodies are limited to 5 MiB each way, each call to 25
+  `GET {url}` lists the Agent's slots (a slot bound to the asking person's own connection lists
+  `"owner": "asker"` with `connection`, `status` and `account` null). While Cayu's server serves a
+  request whose proxy identity `ProxyIdentityAuth` verified, the request call, and the Agent's
+  own connector tool run, forward that identity unchanged as `X-Cayu-Identity`, so such a slot
+  uses the asking person's own connection; no other call, worker, schedule, queued task or call
+  after the request ended forwards one. Bodies are limited to 5 MiB each way, each call to 25
   seconds at the broker, and nothing is streamed.
 - **`LocalConnections`.** For laptops and tests: each slot is a `LocalSlot(base_url, headers)`
   the application gives, so the same tool code runs locally with the developer's own

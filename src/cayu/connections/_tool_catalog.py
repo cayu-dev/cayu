@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import httpx
 
+from cayu.connections._asker import asker_headers
 from cayu.connections.client import (
     _SLOT,
     TOKEN_ENVIRONMENT,
@@ -479,21 +480,27 @@ def get(url: str, bearer: Bearer) -> dict[str, Any]:
     return broker_answer(response)
 
 
-async def post(url: str, bearer: Bearer, body: Mapping[str, Any]) -> dict[str, Any]:
+async def post(
+    url: str, bearer: Bearer, body: Mapping[str, Any], *, asker: bool = False
+) -> dict[str, Any]:
     """Cayu Cloud's JSON answer to ``body`` at ``url``; its refusal as a
-    ``ConnectionCallError``."""
+    ``ConnectionCallError``. With ``asker`` (the Agent's own run), it forwards who is asking,
+    as the broker's request route does (``cayu.connections._asker``)."""
 
     transport = _transport if isinstance(_transport, httpx.AsyncBaseTransport) else None
+    forwarded = asker_headers() if asker else {}
     try:
         async with httpx.AsyncClient(
             transport=transport, timeout=RUN_TIMEOUT_SECONDS, follow_redirects=False
         ) as client:
             token = await _credential(bearer.token)
-            response = await client.post(url, headers=_headers(token), json=body)
+            response = await client.post(url, headers={**_headers(token), **forwarded}, json=body)
             if response.status_code == 401 and bearer.renew is not None:
                 renewed = await _credential(bearer.renew, token)
                 if renewed != token:
-                    response = await client.post(url, headers=_headers(renewed), json=body)
+                    response = await client.post(
+                        url, headers={**_headers(renewed), **forwarded}, json=body
+                    )
     except httpx.HTTPError as exc:
         raise ConnectionCallError(f"Cayu Cloud is unreachable ({type(exc).__name__}).") from exc
     return broker_answer(response)

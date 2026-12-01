@@ -4,6 +4,7 @@ from cayu.connections._tool_catalog import CONNECTOR_TOOLS_API as CONNECTOR_TOOL
 from cayu.connections._tool_catalog import ConnectorToolsError as ConnectorToolsError
 from cayu.connections._tools import ConnectorPackageTool as ConnectorPackageTool
 from cayu.connections._tools import tools as tools
+from cayu.connections.client import ASKER_REFUSALS as ASKER_REFUSALS
 from cayu.connections.client import DEFAULT_TIMEOUT_SECONDS as DEFAULT_TIMEOUT_SECONDS
 from cayu.connections.client import MAX_BODY_BYTES as MAX_BODY_BYTES
 from cayu.connections.client import MAX_RETRY_AFTER_SECONDS as MAX_RETRY_AFTER_SECONDS

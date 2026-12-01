@@ -694,6 +694,7 @@ whether it was merged), whatever the table below says for its code:
 | --- | --- |
 | `connection_unbound`, `connection_not_ready`, `connection_unavailable`, `credential_invalid` | An admin must bind the slot or reconnect its connection |
 | `scope_not_allowed`, `path_not_allowed`, `method_not_allowed`, `connector_not_brokered` | Not allowed for this Agent; don't retry |
+| `asker_required`, `asker_expired`, `asker_invalid`, `asker_not_member`, `own_connection_missing`, `connector_personal_off` | The slot uses the asking person's own connection and Cloud can't serve this person: nobody signed in is asking, their identity expired or isn't valid, they left the Organization, they haven't connected their own account, or an admin turned own connections to the connector off (see [People's own connections](cayu-cloud.md#peoples-own-connections)) |
 | `too_many_calls` | Retry after `retry_after_seconds` (the broker's or the connector's `Retry-After`) |
 | `upstream_failed`, `connection_failed`, `upstream_status` (5xx), `upstream_invalid_response` | A temporary failure; retry later (a running statement is read again on its own), unless `ambiguous: true` |
 | `upstream_response_too_large` | Ask for less (with the statement handle when the statement finished) |

@@ -228,7 +228,11 @@ class ConnectorPackageTool(Tool):
             )
         url = f"{base}/{self.slot}/tools/{self.descriptor.name}"
         try:
-            answer = await _tool_catalog.post(url, origin.bearer, body)
+            # The Agent's own run says who is asking; a developer's local run is asked by the
+            # person Cayu Cloud's API authenticates.
+            answer = await _tool_catalog.post(
+                url, origin.bearer, body, asker=origin.kind == "agent"
+            )
         except CredentialUnavailable as error:
             return self._no_credential(error)
         except ConnectionCallError as error:

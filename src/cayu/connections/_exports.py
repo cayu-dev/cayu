@@ -1,6 +1,7 @@
 """Explicit public exports; implementations load on first access."""
 
 EXPORTS: dict[str, tuple[str, str]] = {
+    "ASKER_REFUSALS": ("cayu.connections.client", "ASKER_REFUSALS"),
     "CONNECTOR_TOOLS_API": ("cayu.connections._tool_catalog", "CONNECTOR_TOOLS_API"),
     "CloudConnectionBroker": ("cayu.connections.client", "CloudConnectionBroker"),
     "ConnectionSlot": ("cayu.connections.slots", "ConnectionSlot"),

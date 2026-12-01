@@ -40,6 +40,7 @@ from cayu.approvals.tools import ResolutionActor, ResolutionActorSource
 from cayu.budgets.base import BudgetLimit, copy_request_budget_limits
 from cayu.budgets.run_limits import RunLimits, copy_run_limits
 from cayu.configuration import DEFAULT_MAX_STEPS, MAX_STEPS
+from cayu.connections._asker import outside_request
 from cayu.context.structured_output import (
     StructuredOutputSpec,
     copy_structured_output_spec,
@@ -1168,11 +1169,14 @@ class TaskStoreDispatcher(Dispatcher):
         execution_settlement = TaskExecutionSettlement(self._tasks)
         primary: BaseException | None = None
         try:
-            return await self._process_next_owned(
-                runtime,
-                worker_id=worker_id,
-                execution_settlement=execution_settlement,
-            )
+            # A queued task serves no request, even when a request runs it: it never forwards
+            # a person's identity to Cayu Cloud's connection broker.
+            with outside_request():
+                return await self._process_next_owned(
+                    runtime,
+                    worker_id=worker_id,
+                    execution_settlement=execution_settlement,
+                )
         except BaseException as exc:
             primary = exc
             raise

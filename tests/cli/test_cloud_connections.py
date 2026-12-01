@@ -1657,8 +1657,8 @@ def test_polling_stops_after_its_time_and_says_how_to_go_on(
         (409, "account_changed", "add another connection"),
         (409, "state_reused", "already completed or replaced"),
         (404, "state_unknown", "doesn't know this sign-in"),
-        (404, "connection_removed", "removed meanwhile; add it again"),
-        (403, "sign_in_not_yours", "Only the admin who started a sign-in completes it"),
+        (404, "connection_removed", "removed meanwhile; connect it again"),
+        (403, "sign_in_not_yours", "Only the person who started a sign-in completes it"),
     ],
 )
 def test_a_refused_poll_stops_with_clouds_reason_and_what_to_do(

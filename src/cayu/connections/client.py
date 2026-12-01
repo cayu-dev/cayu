@@ -15,6 +15,8 @@ from urllib.parse import unquote
 
 import httpx
 
+from cayu.connections._asker import asker_headers
+
 URL_ENVIRONMENT = "CAYU_CONNECTIONS_URL"
 #: The Agent's credential for the connection broker, and for nothing else.
 TOKEN_ENVIRONMENT = "CAYU_CONNECTIONS_TOKEN"
@@ -34,6 +36,22 @@ _HOP_HEADERS = frozenset(
         "trailer",
         "transfer-encoding",
         "upgrade",
+    }
+)
+#: Cayu Cloud's refusals of a call through a slot bound to the asking person's own connection,
+#: for who is asking (403, nothing sent): nobody valid is (``asker_required`` from a schedule, a
+#: worker or a request without a signed-in person, ``asker_expired``, ``asker_invalid``), they
+#: left the Organization (``asker_not_member``), they have no own connection to the slot's
+#: connector (``own_connection_missing``), or an admin turned own connections to it off
+#: (``connector_personal_off``).
+ASKER_REFUSALS = frozenset(
+    {
+        "asker_required",
+        "asker_expired",
+        "asker_invalid",
+        "asker_not_member",
+        "own_connection_missing",
+        "connector_personal_off",
     }
 )
 #: A slot name: 1-63 lowercase letters, digits or interior hyphens.
@@ -91,6 +109,7 @@ _REFUSED_BEFORE_SENDING = frozenset(
         "too_many_calls",
         "tool_changed",
         "tool_unavailable",
+        *ASKER_REFUSALS,
     }
 )
 
@@ -139,7 +158,12 @@ class ConnectionClient(Protocol):
 
 
 class CloudConnectionBroker:
-    """Cayu Cloud's connection broker, authenticated as the Agent."""
+    """Cayu Cloud's connection broker, authenticated as the Agent.
+
+    A call made while the Agent serves a request whose proxy identity its server verified
+    forwards that identity, unchanged, as ``X-Cayu-Identity``, so a slot bound to the asking
+    person's own connection uses theirs; any other call (a worker's, a schedule's, one after the
+    request ended) forwards none, and such a slot refuses it (``ASKER_REFUSALS``)."""
 
     def __init__(
         self,
@@ -215,6 +239,7 @@ class CloudConnectionBroker:
                 "headers": checked_headers(path, headers, body),
                 "body": base64.b64encode(body).decode(),
             },
+            headers=asker_headers(),
         )
         try:
             return ConnectionResponse(

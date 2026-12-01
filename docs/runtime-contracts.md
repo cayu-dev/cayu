@@ -22136,6 +22136,20 @@ A product reads the person from the same `AuthContext`, or uses
 principal's display-only `name` and `email`), a request without the header gets 401
 (the fallback is for the control plane), and a role outside `roles` gets 403.
 
+A verified identity is also forwarded, unchanged, as `X-Cayu-Identity` on the
+Agent's calls to Cayu Cloud's connection broker (`CloudConnectionBroker.request`
+and the Agent's own connector package tool runs) made while the request it came
+with is served, so a slot bound to the asking person's own connection uses theirs.
+`create_server`, `mount_cayu` and `create_agent_service` open a scope for each HTTP
+and WebSocket request that the identity lives in, closed once the response is sent
+and when the request ends: a background task of the response, or a task the request
+spawned that outlives it, forwards nothing. A session's tool run forwards it only
+when its `sub` and `org` are the session's server-verified invocation origin
+(`SessionInvocation.origin`), so an approval, resume or retry by someone else
+forwards nothing; other application work (reconcilers, policies) never does. A
+worker, a schedule, a queued task (`process_next`) and recovery never forward one,
+nothing refreshes an identity past its lifetime, and it is never logged. The identity only narrows what Cloud serves; it never widens it.
+
 The proxy must remove any `X-Cayu-Identity` a client sent before adding its own,
 and must not forward its own session cookie. The server's checks hold whether or
 not it does: stripping is defence in depth, not the only check.

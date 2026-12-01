@@ -52,6 +52,34 @@ _ADVICE = {
     ),
     "body_too_large": "The request is too large; send less.",
     "request_too_large": "The request is too large; send less.",
+    # The slot uses each person's own connection: who is asking decides.
+    "asker_required": (
+        "The slot {slot} uses each person's own connection, so only the person who started this "
+        "session, in their own signed-in request, can use theirs: never a schedule, background "
+        "work, or someone else approving or resuming it. Don't retry it from here."
+    ),
+    "asker_expired": (
+        "The person's identity lasts about two minutes from their request, and this turn ran "
+        "longer; they ask again."
+    ),
+    "asker_invalid": (
+        "Cayu Cloud didn't accept who is asking; the person asks again through the Agent's "
+        "address. Don't retry it unchanged."
+    ),
+    "asker_not_member": (
+        "The asking person is no longer in the Organization, so the slot {slot} can't use their "
+        "connection. Don't retry."
+    ),
+    "own_connection_missing": (
+        "The asking person hasn't connected their own account for the slot {slot}: they connect "
+        "it in the Cayu Cloud portal or with `cayu cloud connections connect --own CONNECTOR`, "
+        "then ask again."
+    ),
+    "connector_personal_off": (
+        "An admin turned people's own connections to this connector off. An admin turns them "
+        "on with `cayu cloud connectors personal CONNECTOR --on`, or binds the slot {slot} to "
+        "an Organization connection. Don't retry."
+    ),
 }
 TEMPORARY = "A temporary failure; retry later."
 _RATE_LIMITED = "Too many calls; retry after {delay}."

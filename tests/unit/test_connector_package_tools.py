@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 import pytest
-from tests.connector_broker_support import context, policy_request
+from tests.connector_broker_support import context, policy_request, served
 from tests.core._execution_profile_fixtures import profiled_session_identity
 
 from cayu import AgentSpec, CayuApp
@@ -24,6 +24,7 @@ from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_auth import CloudAuthError
 from cayu.cloud_inventory import CloudToolSource, cloud_registration
 from cayu.connections import (
+    ASKER_REFUSALS,
     CONNECTOR_TOOLS_API,
     ConnectionSlot,
     ConnectorPackageTool,
@@ -981,3 +982,80 @@ def test_an_agent_cloud_cant_name_once_says_how_to_link_it(
 
     assert result.structured["error"] == code  # type: ignore[index]
     assert "cayu-cloud.toml" in result.content
+
+
+_IDENTITY = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJwZXJzb24tMSJ9.c2lnbmF0dXJlLV8"
+
+
+def _served_run(tool: Tool, **arguments: Any) -> ToolResult:
+    """The tool run while a request whose proxy identity the server verified is served."""
+
+    return asyncio.run(
+        served(_IDENTITY, lambda: tool.run(context(metadata={"tool_call_id": "call_1"}), arguments))
+    )
+
+
+def test_an_agents_run_forwards_who_is_asking_only_inside_a_served_request(
+    cloud, in_cloud, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = cloud(
+        {
+            **_agent_catalog(),
+            ("POST", "/v1/agent-connections/sample/tools/sample_list_items"): httpx.Response(
+                200, json={"result": {"content": "[]", "structured": None}}
+            ),
+        }
+    )
+    listing = _by_name(tools("sample"))["sample_list_items"]
+
+    with caplog.at_level(logging.DEBUG):
+        _served_run(listing)
+        _run(listing)
+
+    _catalog_read, served_run, plain_run = fake.requests
+    assert served_run.headers["x-cayu-identity"] == _IDENTITY
+    assert "x-cayu-identity" not in plain_run.headers
+    assert "x-cayu-identity" not in _catalog_read.headers
+    assert _IDENTITY not in caplog.text
+
+
+def test_a_developers_local_run_forwards_no_identity(cloud, signed_in) -> None:
+    Path("cayu-cloud.toml").write_text('application = "sample-agent"\n')
+    fake = cloud(
+        {
+            ("GET", "/v1/connector-tools/sample"): httpx.Response(200, json=catalog()),
+            ("POST", "/v1/applications/app-1/connections/sample/tools/sample_list_items"): (
+                httpx.Response(200, json={"result": {"content": "[]", "structured": None}})
+            ),
+        }
+    )
+
+    _served_run(_by_name(tools("sample"))["sample_list_items"])
+
+    # Cayu Cloud asks the person its own API authenticated.
+    assert all("x-cayu-identity" not in request.headers for request in fake.requests)
+
+
+@pytest.mark.parametrize("code", sorted(ASKER_REFUSALS))
+def test_each_asker_refusal_of_a_run_is_a_tool_error_with_clouds_reason(
+    cloud, in_cloud, code: str
+) -> None:
+    route = "/v1/agent-connections/sample/tools/sample_post_message"
+    cloud(
+        {
+            **_agent_catalog(),
+            ("POST", route): httpx.Response(
+                403, json={"detail": {"code": code, "message": f"Cloud's words for {code}."}}
+            ),
+        }
+    )
+    post = _by_name(tools("sample", writes=True))["sample_post_message"]
+
+    result = _served_run(post, channel="C1")
+
+    assert result.is_error
+    assert result.structured is not None
+    assert result.structured["error"] == code
+    assert result.structured["message"] == f"Cloud's words for {code}."
+    # Cloud sent nothing: a write it refused for who is asking is never ambiguous.
+    assert "ambiguous" not in result.structured

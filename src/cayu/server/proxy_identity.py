@@ -38,6 +38,7 @@ from starlette.requests import (
     HTTPConnection,  # noqa: TC002 - Auth annotations are inspected at runtime.
 )
 
+from cayu.connections._asker import remember as remember_asker
 from cayu.server._browser_client import is_browser_client_endpoint
 from cayu.server._decision_only import has_decision_overrides
 from cayu.server.auth import (
@@ -421,6 +422,13 @@ class ProxyIdentityAuth:
     ``Sec-Fetch-Site``, ``Origin`` or fallback ``Referer`` identifies another origin,
     because the proxy adds the identity to every request the person's browser sends. Pass
     ``same_origin_writes=False`` when the proxy enforces that itself.
+
+    A verified identity is also kept for the request it came with: while Cayu's server serves
+    that request, the Agent forwards it unchanged as ``X-Cayu-Identity`` on its calls to Cayu
+    Cloud's connection broker, so a slot bound to the asking person's own connection uses
+    theirs (``cayu.connections._asker``). A session's tool run forwards it only when it names
+    the person who started the session. It is never forwarded once the response is sent, nor
+    from a worker, a schedule or recovery, and never logged.
     """
 
     def __init__(
@@ -692,8 +700,9 @@ class ProxyIdentityAuth:
         if len(values) != 1:
             # A proxy sends exactly one; more means a client's header got through.
             raise _invalid_identity()
+        token = values[0].strip()
         try:
-            claims = await self.verify_token(values[0].strip())
+            claims = await self.verify_token(token)
             context = self.auth_context(claims)
         except OidcTokenError as exc:
             raise _http_error(exc) from None
@@ -701,6 +710,9 @@ class ProxyIdentityAuth:
         # Agent may see another scheme or host than the browser does.
         if self.same_origin_writes and _cross_origin_write(request, claims.get("origin")):
             raise HTTPException(status_code=403, detail="Cross-origin request refused.")
+        # Verified: forwarded unchanged to Cayu Cloud's connection broker while this request
+        # is served, so a slot bound to the asking person's own connection uses theirs.
+        remember_asker(token, subject=context.subject, tenant=context.tenant)
         return context
 
     async def _fallback_context(self, request: HTTPConnection) -> AuthContext:

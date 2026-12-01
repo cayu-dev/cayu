@@ -5,20 +5,22 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 
 from cayu import AgentSpec
 from cayu.connections import CloudConnectionBroker
+from cayu.connections._asker import ServingRequest, remember
 from cayu.connectors._common import ANSWER_BUDGET_BYTES, MAX_TERMINAL_PAYLOAD_BYTES
 from cayu.sessions.records import Session, SessionStatus
 from cayu.tools import ToolContext, ToolPolicyRequest, ToolResult
 from tests._session_provenance import fixture_session_invocation
 
 BROKER = "https://api.example.test/v1/agent-connections"
+_T = TypeVar("_T")
 
 
 @dataclass(frozen=True)
@@ -29,6 +31,8 @@ class Sent:
     query: dict[str, Any]
     headers: dict[str, str]
     body: bytes
+    #: The asking person's identity the call forwarded (``X-Cayu-Identity``), if any.
+    asker: str | None = None
 
     def json(self) -> Any:
         return json.loads(self.body)
@@ -79,6 +83,7 @@ class FakeBroker:
             query=document["query"],
             headers=document["headers"],
             body=base64.b64decode(document["body"]),
+            asker=request.headers.get("x-cayu-identity"),
         )
         self.sent.append(sent)
         answer = self.connector(sent)
@@ -97,6 +102,26 @@ class FakeBroker:
                 "body": base64.b64encode(body).decode(),
             },
         )
+
+
+async def served(
+    identity: str,
+    work: Callable[[], Awaitable[_T]],
+    *,
+    subject: str = "person-1",
+    tenant: str | None = "org-1",
+) -> _T:
+    """``work``'s answer, run as a request whose proxy identity ``identity``, naming
+    ``subject`` of ``tenant``, the server's ``ProxyIdentityAuth`` verified is served."""
+
+    answered: list[_T] = []
+
+    async def app(_scope: Any, _receive: Any, _send: Any) -> None:
+        remember(identity, subject=subject, tenant=tenant)
+        answered.append(await work())
+
+    await ServingRequest(app)({"type": "http"}, None, None)  # type: ignore[arg-type]
+    return answered[0]
 
 
 def context(**kwargs: Any) -> ToolContext:

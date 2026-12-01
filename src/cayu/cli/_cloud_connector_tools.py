@@ -25,7 +25,11 @@ from cayu.connections import _tool_catalog
 from cayu.connections._tool_catalog import Catalog, ConnectorToolsError
 
 
-def add_connector_tools_parser(connectors: argparse.ArgumentParser) -> None:
+def add_connector_tools_parser(
+    connectors: argparse.ArgumentParser,
+) -> argparse._SubParsersAction[argparse.ArgumentParser]:
+    """Add `connectors tools`; the actions, for the connectors' other ones."""
+
     actions = connectors.add_subparsers(dest="connectors_command")
     tools = actions.add_parser(
         "tools",
@@ -46,6 +50,7 @@ def add_connector_tools_parser(connectors: argparse.ArgumentParser) -> None:
         "--json", action="store_true", help="Print the JSON envelope instead of a table."
     )
     tools.set_defaults(_cloud_render=render_tools)
+    return actions
 
 
 def add_run_tool_parser(actions: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:

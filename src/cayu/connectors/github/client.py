@@ -734,6 +734,11 @@ class GitHubClient:
 def _account_login(listed: Mapping[str, Any], slot: str) -> str:
     """The login of the account Cayu Cloud lists for the slot's connection."""
 
+    if listed.get("owner") == "asker":
+        raise ValueError(
+            f"The slot {slot} uses each person's own connection, so the login it writes as "
+            "depends on who is asking, and Cayu Cloud lists none for it."
+        )
     account = listed.get("account")
     name = account.get("name") if isinstance(account, dict) else None
     if not isinstance(name, str) or not name.strip():

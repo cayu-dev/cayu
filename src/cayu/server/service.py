@@ -49,6 +49,7 @@ from cayu._validation import (
 )
 from cayu.applications import CayuApp
 from cayu.budgets.usage import is_conversational_model_completion_payload
+from cayu.connections._asker import ServingRequest
 from cayu.deadlines import ExecutionDeadline
 from cayu.events import Event, EventType
 from cayu.failure_evidence import exception_evidence
@@ -2758,6 +2759,9 @@ def create_agent_service(
         _ProductBoundaryMiddleware,
         product_operations_path=product_operations_path,
     )
+    # A signed-in person's verified identity is forwarded to Cayu Cloud's connection broker
+    # only while their request is served.
+    server.add_middleware(ServingRequest)
     runtime_session_store = _runtime_store_durability(app.session_store)
     runtime_task_store = (
         "missing" if app.task_store is None else _runtime_store_durability(app.task_store)

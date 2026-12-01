@@ -68,8 +68,10 @@ _STARTUP_EXECUTION_OWNER_RETRY_MAX_DELAY_SECONDS = 1200.0
 
 try:
     from fastapi import Request  # noqa: TC002 - FastAPI resolves endpoint annotations at runtime
+    from starlette.middleware import Middleware
     from starlette.responses import RedirectResponse
 
+    from cayu.connections._asker import ResponseSent, ServingRequest
     from cayu.runtime.service_manifest import (
         PublicServiceManifest,
         RuntimeStoreDurability,
@@ -516,8 +518,13 @@ def create_server(
         None if resolved_project_context is None else resolved_project_context.safe_summary()
     )
 
-    # Innermost, so a heavy read cancelled because its client left ends here quietly.
+    # Innermost: a route's response ends who is asking before any background task runs.
+    server.add_middleware(ResponseSent)
+    # Just outside it, so a heavy read cancelled because its client left ends here quietly.
     server.add_middleware(ClientDisconnectMiddleware)
+    # Each request's verified proxy identity is forwarded to Cayu Cloud's connection broker
+    # only while the request is served.
+    server.add_middleware(ServingRequest)
     if resolved_config.cors.allowed_origins:
         server.add_middleware(
             CORSMiddleware,
@@ -899,6 +906,10 @@ def mount_cayu(
     # All caller-controlled values and route construction are validated before
     # changing the host application. A rejected mount must leave it reusable.
     server.add_middleware(ClientDisconnectMiddleware, path_prefix=api_path)
+    server.add_middleware(ServingRequest)
+    # Innermost, inside any middleware the host registered before mounting Cayu: a route's
+    # response ends who is asking before a host middleware's background task runs.
+    server.user_middleware.append(Middleware(ResponseSent))
     _install_request_timing(
         server,
         resolved_request_timing,

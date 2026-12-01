@@ -74,8 +74,8 @@ top-level commands are:
 - `features list|show|enable|disable` for the Organization's
   [built-in features](#built-in-features), such as continuous improvement and Console;
 - `reach list|end` for [which of the Organization's Agents may reach which](#reach-between-agents);
-- `connectors` and `connections list|show|add|authorize|check|activity|repositories|agents|rotate|remove|bound|bind|unbind` for the
-  Organization's [connections](#connections);
+- `connectors` and `connections list|show|add|connect|authorize|check|activity|repositories|agents|rotate|remove|bound|bind|unbind` for the
+  Organization's [connections](#connections) and [people's own](#peoples-own-connections);
 - `models list` for an Agent's [model slots](#model-slots);
 - `agent call` to [call an Agent's own routes as you](#calling-an-agents-own-routes-as-you);
 - `admin system-agents` to list [the install's system Agents](#the-installs-system-agents),
@@ -1411,7 +1411,7 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `api-keys create|revoke`, `team invite|revoke|set-role|remove|set-agent-people`, `reach end`,
 `gateway keys create|rotate|restrict|revoke`,
 `gateway models set`, `gateway limits set|alerts`, `organizations limits set` and
-`connections add|authorize|agents|rotate|remove|bind|unbind`. Commands that
+`connections add|connect|authorize|agents|rotate|remove|bind|unbind` and `connectors personal`. Commands that
 only read say nothing.
 
 Each Agent also remembers where it deploys. The first successful `cayu cloud deploy` of an Agent
@@ -3425,7 +3425,7 @@ example-chat is connected to Example Workspace.
 Cloud's refusal stops a polled sign-in with its code and what to do next:
 `state_expired` (a sign-in lasts 10 minutes), `state_reused`, `state_unknown`,
 `connection_removed` (add it again), `access_denied`, `exchange_failed`, `account_changed`, or
-`sign_in_not_yours` (only the admin who started it completes it). When the time is up or you
+`sign_in_not_yours` (only the person who started it completes it). When the time is up or you
 press Ctrl-C, the connection stays as it was, and `cayu cloud connections authorize NAME`
 starts again.
 
@@ -3482,6 +3482,79 @@ command fails with `connections_disabled` and says "Connections are turned off i
 Cloud installation." A Cayu Cloud without that route is older; the command then fails with
 `connections_unavailable` and says connections are turned off there or it predates them.
 `cayu cloud platform` shows which revision the install runs.
+
+### People's own connections
+
+A person's own connection is their own account on a connector that takes one (`"personal":
+true` in `cayu cloud connectors`, such as Snowflake with the person's own user and key pair).
+Only they see it, and an Agent uses it only while they are the one asking. Any person of the
+Organization connects theirs, one per connector, and Cloud names it:
+
+```console
+cayu cloud connections connect snowflake --own --credential account=acme-xy12345 \
+  --credential user=ADA --credential private_key=@~/.ssh/snowflake.p8
+cayu cloud connections list --own
+cayu cloud connections activity snowflake --own --since 7d
+cayu cloud connections remove snowflake --own
+```
+
+`connect CONNECTOR --own` takes the credential as `add` does and is checked as `add` is; for a
+connector that signs in it takes none, and the command opens the link and waits as `add` does
+(`--no-wait`, `--port`, `--no-browser`, `--wait-seconds`), completing the sign-in as you. `--own`
+on `list`, `authorize`, `activity` and `remove` reads, reconnects or removes your own connection,
+named by its connector (`/v1/me/connections`). Cloud refuses a connector that takes no person's
+own account (`connector_not_personal`), one an admin turned off (`connector_personal_off`), a
+second own connection to the same connector (`own_connection_exists`), and an API key
+(`person_required`); `own_connection_missing` when you have none to read or remove. A Cayu
+Cloud from before people's own connections answers these commands with a bare 404, which the
+command reports as `own_connections_unavailable`.
+
+A developer binds an Agent's slot to the asking person's own connection instead of a named one:
+
+```console
+cayu cloud connections bind warehouse --asker --connector snowflake --application my-agent
+```
+
+`--asker --connector CONNECTOR` binds SLOT to each asking person's own connection to CONNECTOR,
+with `--scope` for fewer of its scopes; it takes no CONNECTION or `--repository`. `bound` shows
+such a slot's connection as `each person's own snowflake`, and its `--json` item has `"owner":
+"asker"` with `connection` null.
+
+A call through such a slot uses the own connection of whoever is asking, and only while they
+ask: when Cayu's server serves a request whose `X-Cayu-Identity` its `ProxyIdentityAuth`
+verified (an Agent with sign-in on), the Agent forwards that identity, unchanged, on its calls to
+Cloud's connection broker and on its connector package tool runs, and on nothing else. A
+session's tool forwards it only when it names the person who started the session: someone
+else approving, resuming or retrying it forwards nothing, so the call is refused rather than
+run on their connection. It is never forwarded once the response is sent (nor from a
+background task the response runs), nor from a worker, a schedule, a queued task or recovery,
+and never logged. Cloud's router signs an identity for about two minutes from the request, and
+nothing refreshes it: a tool call later in a longer turn, stream or WebSocket is refused with
+`asker_expired`, and the person asks again. Cloud refuses a call it can't serve for the person asking with 403
+and sends nothing, which a toolkit's tool answers as a tool error with Cloud's message and
+these codes:
+
+| Code | Why |
+| --- | --- |
+| `asker_required` | Nobody is asking: a schedule, a worker, a request without a signed-in person, or someone other than the session's person approving or resuming it |
+| `asker_expired` | The person's identity is past its two minutes from their request (a long turn or stream); they ask again |
+| `asker_invalid` | An identity Cloud didn't sign, or signed for another Agent |
+| `asker_not_member` | The person is no longer in the Organization |
+| `own_connection_missing` | The person hasn't connected their own account to the slot's connector |
+| `connector_personal_off` | An admin turned people's own connections to the connector off |
+
+`ConnectionCallError.code` carries the same codes (`cayu.connections.ASKER_REFUSALS`), and none
+of them is `ambiguous`: Cloud sent nothing.
+
+An admin turns people's own connections to a connector off, and on again:
+
+```console
+cayu cloud connectors personal snowflake --off
+cayu cloud connectors personal snowflake --on
+```
+
+Off, nobody adds or reconnects one, and calls through those there are get
+`connector_personal_off`; each person can still remove theirs.
 
 ### Connection slots
 

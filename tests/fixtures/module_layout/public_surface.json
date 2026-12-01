@@ -825,6 +825,7 @@
       },
       "identities": {},
       "present": [
+        "ASKER_REFUSALS",
         "CONNECTOR_TOOLS_API",
         "DEFAULT_TIMEOUT_SECONDS",
         "MAX_BODY_BYTES",
