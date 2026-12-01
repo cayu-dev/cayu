@@ -104,6 +104,11 @@ from cayu.cli._cloud_features import add_features_parser, features_command
 from cayu.cli._cloud_gateway import add_gateway_parser, gateway_command
 from cayu.cli._cloud_inbox import DECISIONS as INBOX_DECISIONS
 from cayu.cli._cloud_inbox import add_inbox_parser, inbox_command
+from cayu.cli._cloud_organization_limits import WRITES as ORGANIZATION_LIMIT_WRITES
+from cayu.cli._cloud_organization_limits import (
+    add_organization_limits_parser,
+    organization_limits_command,
+)
 from cayu.cli._cloud_private_state import write_private_json as _write_private_json
 from cayu.cli._cloud_project import (
     CloudSourceInputsError,
@@ -255,6 +260,7 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
     ("team", "set-agent-people"): "agent",
     **{("ai-connections", action): "organization" for action in AI_CONNECTION_WRITES},
     **{("features", action): "organization" for action in FEATURE_WRITES},
+    **{("organizations", "limits", action): "organization" for action in ORGANIZATION_LIMIT_WRITES},
     # Ending a grant removes one Agent's fork controller.
     **{("reach", action): "agent" for action in REACH_WRITES},
     # An optional --application names the Agent a Gateway change acts on.
@@ -1155,6 +1161,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     )
     use.add_argument("organization_id", metavar="ORG_ID")
     add_organization_changes_parsers(organization_commands)
+    add_organization_limits_parser(organization_commands)
     commands.add_parser(
         "logout",
         help="Delete the local login.",
@@ -2544,10 +2551,18 @@ def _requested_storage_acknowledgement(publication_error: dict[str, Any]) -> tup
 
 
 # Commands that don't act in one Organization of Cayu Cloud: `--organization` is refused there,
-# and CAYU_CLOUD_ORGANIZATION ignored.
+# and CAYU_CLOUD_ORGANIZATION ignored. `organizations limits` is the exception among
+# `organizations`: it reads and sets the acting Organization's own limits.
 _COMMANDS_OUTSIDE_AN_ORGANIZATION = frozenset(
     {"access-requests", "context", "evidence", "init", "login", "logout", "organizations"}
 )
+
+
+def _acts_outside_an_organization(arguments: argparse.Namespace) -> bool:
+    return arguments.command in _COMMANDS_OUTSIDE_AN_ORGANIZATION and not (
+        arguments.command == "organizations"
+        and getattr(arguments, "organization_command", None) == "limits"
+    )
 
 
 def _chosen_organization(arguments: argparse.Namespace) -> str | None:
@@ -2580,10 +2595,7 @@ def _execute(arguments: argparse.Namespace) -> dict[str, Any]:
     preflight: Callable[[argparse.Namespace], None] | None = arguments._cloud_preflight
     if preflight is not None:
         preflight(arguments)
-    if (
-        arguments.intended_organization is not None
-        and arguments.command in _COMMANDS_OUTSIDE_AN_ORGANIZATION
-    ):
+    if arguments.intended_organization is not None and _acts_outside_an_organization(arguments):
         raise CloudCommandError(
             "invalid_input",
             f"`--organization` names where a command acts in Cayu Cloud; `cayu cloud "
@@ -2598,9 +2610,7 @@ def _execute(arguments: argparse.Namespace) -> dict[str, Any]:
             ),
         )
     arguments._cloud_organization = (
-        None
-        if arguments.command in _COMMANDS_OUTSIDE_AN_ORGANIZATION
-        else _chosen_organization(arguments)
+        None if _acts_outside_an_organization(arguments) else _chosen_organization(arguments)
     )
     if arguments.command == "init" and arguments.check:
         return _check_manifest(arguments)
@@ -2881,6 +2891,8 @@ def _client_command(
     deploy_check: dict[str, Any] | None,
 ) -> dict[str, Any]:
     if arguments.command == "organizations":
+        if arguments.organization_command == "limits":
+            return organization_limits_command(arguments, client=client)
         if arguments.organization_command in ORGANIZATION_CHANGES:
             return organization_changes_command(arguments, client=client)
         return {"operation": "organizations", "result": _organizations(client)}

@@ -7,6 +7,12 @@ administrator. `grants` (`_cloud_compass_grants`) reads and decides the grants C
 proposes. Writes take `--idempotency-key`; without one a fresh key is chosen
 and printed, on an error too, so a write whose answer was lost can be repeated
 with it.
+
+An enrollment lets Compass read the Agent's sessions and prepare findings and missions, never
+run the model: a person starts a fork that does. `enroll` no longer takes `--allow-model-runs`
+or `--fork-budget-usd`, and refuses either one, before anything is sent, saying so. `show` and
+`agents` print what Cloud answers, so an enrollment saved before keeps showing that it allowed
+model runs until it is saved again.
 """
 
 from __future__ import annotations
@@ -32,13 +38,18 @@ _JOB_ENDED = frozenset({"succeeded", _JOB_FAILED})
 _ENROLL_FIELDS = (
     ("agents", "agents"),
     ("max_forks", "max_forks"),
-    ("fork_budget_usd", "fork_budget_usd"),
     ("min_runs", "min_runs"),
     ("lookback_days", "lookback_days"),
     ("mission_budget_usd", "mission_budget_usd"),
     ("monthly_budget_usd", "monthly_budget_usd"),
     ("release", "release_id"),
     ("api_path", "api_path"),
+)
+# `enroll` options that let Compass run the model, which Cloud no longer takes.
+_RETIRED_ENROLL_OPTIONS = ("--allow-model-runs", "--fork-budget-usd")
+_RETIRED_MODEL_RUNS = (
+    "An enrollment can't allow model runs: it lets Compass read and prepare only, and a person "
+    "starts a fork that runs the model. Enroll without {options}."
 )
 # `findings accept` options, which set the request fields of the same names.
 _ACCEPT_TEXT = ("note", "requirement", "hypothesis", "expected_effect", "risk")
@@ -108,7 +119,9 @@ def add_compass_parser(
             "Enroll an Agent, or change its enrollment. Compass judges findings by the "
             "objectives the Agent's Release declares under [tool.cayu.improvement] "
             "(`cayu guide evals-production#objectives-for-compass`). Each enroll sets the "
-            "whole enrollment: options left out take Cloud's defaults."
+            "whole enrollment: options left out take Cloud's defaults. An enrollment lets "
+            "Compass read and prepare findings and missions, never run the model: a person "
+            "starts a fork that does."
         ),
     )
     enroll.add_argument("application", type=application)
@@ -124,12 +137,13 @@ def add_compass_parser(
             "doesn't start. Name every agent to keep: one left out is no longer watched."
         ),
     )
+    # Retired: an enrollment lets Compass read and prepare only, so Cloud refuses both. They stay
+    # hidden so a script that still passes one is told why, before anything is sent.
     enroll.add_argument(
-        "--allow-model-runs",
-        action="store_true",
-        help="Let Compass run its forks, each capped at --fork-budget-usd.",
+        "--allow-model-runs", action="store_const", const=True, help=argparse.SUPPRESS
     )
-    enroll.add_argument("--fork-budget-usd", help='The cap on each fork\'s spend, such as "2.50".')
+    enroll.add_argument("--fork-budget-usd", help=argparse.SUPPRESS)
+    enroll.set_defaults(_cloud_preflight=refuse_retired_enroll_options)
     enroll.add_argument("--max-forks", type=int, help="Forks Compass may open (default 12).")
     enroll.add_argument(
         "--min-runs", type=int, help="Runs a step needs before a finding rests on it (default 5)."
@@ -138,7 +152,12 @@ def add_compass_parser(
         "--lookback-days", type=int, help="The window each pass reads (default 14)."
     )
     enroll.add_argument(
-        "--mission-budget-usd", help="What one mission Compass makes ready may spend (default 20)."
+        "--mission-budget-usd",
+        help=(
+            "What one mission Compass makes ready may spend (default 20, or the Organization's "
+            "ceiling when lower). Above the ceiling an admin sets (`cayu cloud organizations "
+            "limits show`), Cloud refuses the enrollment."
+        ),
     )
     enroll.add_argument(
         "--monthly-budget-usd", help="What a month's missions may spend together (default 100)."
@@ -286,6 +305,18 @@ def add_compass_parser(
     )
 
 
+def refuse_retired_enroll_options(arguments: argparse.Namespace) -> None:
+    """Refuse `--allow-model-runs` and `--fork-budget-usd` before anything is sent."""
+
+    given = [
+        option
+        for option in _RETIRED_ENROLL_OPTIONS
+        if getattr(arguments, option.removeprefix("--").replace("-", "_")) is not None
+    ]
+    if given:
+        raise ValueError(_RETIRED_MODEL_RUNS.format(options=" and ".join(given)))
+
+
 def _agent_path(application: str) -> str:
     return f"/v1/compass/agents/{quote(application, safe='')}"
 
@@ -323,8 +354,6 @@ def compass_command(
             for option, field in _ENROLL_FIELDS
             if getattr(arguments, option) is not None
         }
-        if arguments.allow_model_runs:
-            payload["allow_model_runs"] = True
         return _enroll(client, arguments, path, payload)
     if action in {"verify", "pass"}:
         if arguments.wait:

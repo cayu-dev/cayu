@@ -144,6 +144,13 @@ _REPORTED_API_REFUSALS = frozenset(
         (409, "idempotency_key_reused"),
         (409, "no_schedule"),
         (409, "no_selected_release"),
+        # `cayu cloud compass enroll`: an enrollment that would let Compass run the model, or
+        # a mission budget above the Organization's ceiling, whose message names the ceiling
+        # and who can raise it.
+        (422, "model_runs_need_a_person"),
+        (422, "over_organization_ceiling"),
+        # `cayu cloud organizations limits set`: an amount that isn't a ceiling.
+        (422, "invalid_ceiling"),
         # `cayu cloud compass grants`: why Compass proposes no grant, or a decision found the
         # proposal in another status (its `proposal` is the proposal as it is now).
         (409, "compass_revision_unsupported"),

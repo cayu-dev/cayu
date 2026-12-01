@@ -105,9 +105,6 @@ def test_enroll_sends_only_the_given_options_with_the_login_and_prints_the_key(
             "finder",
             "--agent",
             "filer",
-            "--allow-model-runs",
-            "--fork-budget-usd",
-            "2.50",
             "--lookback-days",
             "7",
             "--release",
@@ -129,13 +126,100 @@ def test_enroll_sends_only_the_given_options_with_the_login_and_prints_the_key(
     assert fake.bodies() == [
         {
             "agents": ["finder", "filer"],
-            "allow_model_runs": True,
             "api_path": "/cayu/api",
-            "fork_budget_usd": "2.50",
             "lookback_days": 7,
             "release_id": "dep_one",
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("options", "named"),
+    [
+        (["--allow-model-runs"], "--allow-model-runs"),
+        (["--fork-budget-usd", "2.50"], "--fork-budget-usd"),
+        (
+            ["--allow-model-runs", "--fork-budget-usd", "2.50"],
+            "--allow-model-runs and --fork-budget-usd",
+        ),
+    ],
+)
+def test_enroll_refuses_the_retired_model_run_options_before_sending_anything(
+    cloud, capsys: pytest.CaptureFixture[str], options: list[str], named: str
+) -> None:
+    fake = cloud({})
+
+    code, output = _run(["enroll", "acme-agent", "--agent", "finder", *options], capsys)
+
+    assert code == 2
+    assert output["error"] == {
+        "category": "invalid_input",
+        "message": (
+            "An enrollment can't allow model runs: it lets Compass read and prepare only, and "
+            f"a person starts a fork that runs the model. Enroll without {named}."
+        ),
+    }
+    assert fake.requests == []
+
+
+def test_enroll_help_leaves_out_the_retired_options_and_says_who_runs_the_model(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as raised:
+        main(["cloud", "compass", "enroll", "--help"])
+
+    assert raised.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "--allow-model-runs" not in help_text
+    assert "--fork-budget-usd" not in help_text
+    assert "never run the model: a person starts a fork that does." in help_text
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        (
+            "model_runs_need_a_person",
+            "Enrolling an Agent lets Compass read its sessions and prepare findings and "
+            "missions, and nothing that spends: a fork that runs the model is started by a "
+            "person.",
+        ),
+        (
+            "over_organization_ceiling",
+            "The enrollment's mission budget (mission_budget_usd), 80 USD, is above this "
+            "Organization's ceiling for an enrollment's mission budget, 50 USD. An admin of "
+            "the Organization sets that ceiling and can raise it; ask within it.",
+        ),
+    ],
+)
+def test_enroll_reports_clouds_refusal_of_spending_in_its_own_words(
+    cloud, capsys: pytest.CaptureFixture[str], code: str, message: str
+) -> None:
+    detail = {"code": code, "message": message}
+    cloud({("PUT", _AGENT): [httpx.Response(422, json={"detail": detail})]})
+
+    exit_code, output = _run(
+        ["enroll", "acme-agent", "--agent", "finder", "--mission-budget-usd", "80"], capsys
+    )
+
+    assert exit_code == 2
+    assert output["error"]["code"] == code
+    assert output["error"]["message"] == f"Cayu Cloud API returned HTTP 422: {message}"
+
+
+def test_show_prints_an_enrollment_that_still_allows_model_runs_as_cloud_answers_it(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    enrollment = {
+        "application_id": "acme-agent",
+        "enrollment": {"allow_model_runs": True, "fork_budget_usd": "2.50", "max_forks": 12},
+    }
+    cloud({("GET", _AGENT): [httpx.Response(200, json=enrollment)]})
+
+    code, output = _run(["show", "acme-agent"], capsys)
+
+    assert code == 0
+    assert output["result"] == enrollment
 
 
 # What a Cloud that predates several agents answers for `agents`: FastAPI's validation.

@@ -27,6 +27,8 @@ top-level commands are:
 - `login`, `logout`, and `whoami` for interactive identity, and `organizations` to
   [list and choose your Organizations](#organizations) and, as a Cayu platform administrator,
   `organizations create|rename|add-member` to [create and staff them](#creating-organizations);
+- `organizations limits show|set` for the Organization's
+  [limits, what its Agents use against them, and its ceilings](#limits-and-ceilings);
 - `team members|roles|invitations|invite|revoke|set-role|remove` for
   [the Organization's members and invitations](#members-and-invitations), and
   `team people|agent-people|set-agent-people` for [who works with each Agent](#an-agents-people);
@@ -1262,7 +1264,8 @@ refresh token) is kept beside the login until it is about to expire, so the next
 need no exchange; `logout` deletes it. An empty or malformed `CAYU_CLOUD_ORGANIZATION` is
 refused (`invalid_input`) rather than ignored. Commands about the login itself (`login`,
 `logout`, `organizations`, `context`) and `access-requests`, which acts in no one Organization,
-ignore the variable and refuse the flag. An Organization
+ignore the variable and refuse the flag; `organizations limits` acts in an
+Organization like any other command and takes them. An Organization
 API key can't act in another Organization: naming another one is refused with
 `organization_mismatch`. The variable applies to `cayu cloud` only; `cayu inbox`, `cayu session`
 and `cayu task` act where the login or context does.
@@ -1358,8 +1361,39 @@ at once, with no invitation email, and revokes a pending invitation of theirs
 invite` instead, and adding someone who is already a member with that role answers their
 membership. `rename` and `add-member` name the Organization they change as `ORG_ID`, and act the
 same whichever Organization the login acts in, since the administrator needn't be a member of
-it. Like the rest of `organizations`, they refuse `--organization` and ignore
+it. Like `organizations` and `organizations use`, they refuse `--organization` and ignore
 `CAYU_CLOUD_ORGANIZATION`. Anyone else is refused with `platform_admin_required`.
+
+### Limits and ceilings
+
+The Cayu Cloud install may limit what each Organization's Agents use at once, and an admin of the
+Organization may set ceilings over what its enrollments ask for:
+
+```console
+cayu cloud organizations limits show
+cayu cloud organizations limits set --compass-mission-budget-usd 50
+cayu cloud organizations limits set --remove-compass-mission-budget
+```
+
+`show` reads `GET /v1/organization/limits` in the Organization the command acts in: each limit
+the install sets (CPU in millicores, memory in MB and running Agents; `none` where it sets none),
+what the Organization's Agents use against it, each Agent that counts with its processes and
+runs, and the ceilings with who set them last and when. `--json` prints Cloud's answer in the
+JSON envelope. It needs a developer or an admin, or an API key that can read; a member is
+refused with `developer_required`. A Cloud from before ceilings answers no `ceilings`: `show`
+prints its limits and "Ceilings: not offered by this Cayu Cloud", and `result.ceilings` is
+null. A Cloud without the limits route at all gives `organization_limits_unsupported`.
+
+`set` replaces the ceilings (`PUT /v1/organization/limits/ceilings`). The one ceiling is the most
+an enrollment with Compass may set as its mission budget, in US dollars;
+`--remove-compass-mission-budget` removes it, and one of the two options is required. A ceiling
+changes no enrollment: Cloud refuses an enrollment above it with `over_organization_ceiling`,
+leaves one saved above it as it is, and holds a mission above it unstarted. Only a signed-in
+admin of the Organization sets it (`cayu cloud login`): anyone else, an Organization API key
+included, is refused with `admin_required`, and an amount that isn't a positive number of
+dollars with `invalid_ceiling`. A Cloud from before ceilings gives
+`organization_ceilings_unsupported`, and nothing changes. Like every change, `set` first says
+which Organization it acts in.
 
 ### Where an Agent deploys
 
@@ -1376,7 +1410,7 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `eval run|baseline`, `eval runs cancel`,
 `api-keys create|revoke`, `team invite|revoke|set-role|remove|set-agent-people`, `reach end`,
 `gateway keys create|rotate|restrict|revoke`,
-`gateway models set`, `gateway limits set|alerts` and
+`gateway models set`, `gateway limits set|alerts`, `organizations limits set` and
 `connections add|authorize|agents|rotate|remove|bind|unbind`. Commands that
 only read say nothing.
 
@@ -4161,12 +4195,25 @@ member is refused with `code` `developer_required`. They mirror Cloud's operator
 - **Enrolling.** `--agent` names a Cayu agent inside the Agent that Compass
   watches; the Agent must register it, or it won't start with Compass's fork
   controller. Repeat it to watch several (1 to 16). Each `enroll` sets the whole
-  enrollment: options left out take Cloud's defaults (12 forks, no model runs,
-  5 runs per finding, a 14-day window, $20 per mission and $100 a month), and an
-  agent left out is no longer watched. `--allow-model-runs` needs
-  `--fork-budget-usd`. `--release` picks the Release whose objectives judge
+  enrollment: options left out take Cloud's defaults (12 forks, 5 runs per
+  finding, a 14-day window, $20 per mission and $100 a month), and an agent
+  left out is no longer watched. `--release` picks the Release whose objectives judge
   findings (the selected one by default), and `--api-path /cayu/api` is for an
   Agent that mounts Cayu with `mount_cayu` instead of running `cayu serve`.
+- **No model runs.** An enrollment lets Compass read the Agent's sessions and
+  prepare findings and missions, never run the model: a person starts a fork
+  that runs the model. `enroll` doesn't take `--allow-model-runs` or
+  `--fork-budget-usd`; given either, it exits `2` with `invalid_input` saying
+  so, before anything is sent. Cloud refuses an enrollment that asks for model
+  runs with `model_runs_need_a_person`. An enrollment saved before may still
+  show `allow_model_runs` and its fork budget in `show` and `agents` until it is
+  saved again; the commands print what Cloud answers.
+- **The Organization's ceiling.** An admin of the Organization may set a
+  ceiling for an enrollment's mission budget
+  ([Limits and ceilings](#limits-and-ceilings)). `--mission-budget-usd` above
+  it is refused with `over_organization_ceiling`, whose message names the
+  ceiling and who can raise it; left out, the mission budget is the default or
+  the ceiling, whichever is smaller.
 - **Several agents and older Cloud releases.** `enroll` always sends the agents
   as `agents`. A Cloud release from before several agents refuses that field, so
   with one `--agent` the command sends it again as `agent` under the same
