@@ -200,6 +200,30 @@ def test_service_status_says_a_pause_waits_for_the_next_deploy(
     assert "cayu cloud service resume --application acme-desk" in error["message"]
 
 
+def test_service_status_of_a_pause_waiting_for_a_deploy_says_who_paused_and_why(
+    cloud,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    detail = {
+        "code": "service_not_deployed",
+        "message": "The Agent's service is not deployed.",
+        "paused": True,
+        "paused_at": "2026-11-25T18:00:00+00:00",
+        "paused_by": {"actor": "api-key:org_test", "authority": "api_key"},
+        "pause_reason": "Copying the old database in; tasks would read half-copied rows",
+    }
+    cloud({**_AGENTS, ("GET", f"{_APP}/service"): httpx.Response(404, json={"detail": detail})})
+
+    code = main(["cloud", "service", "status", "--application", "acme-desk"])
+
+    assert code == 2
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert error["message"].endswith(
+        " Paused by api-key:org_test as api_key: Copying the old database in; tasks would "
+        "read half-copied rows."
+    )
+
+
 def test_service_status_of_an_agent_without_a_service_or_pause_is_unchanged(
     cloud,  # noqa: F811
     capsys: pytest.CaptureFixture[str],

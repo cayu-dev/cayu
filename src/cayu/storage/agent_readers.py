@@ -69,7 +69,15 @@ _T = TypeVar("_T")
 # Inbox items one page of Cloud's inbox listing reads; a larger inbox has no cheap oldest.
 _OLDEST_PAGE = 50
 # The service record fields `service()` keeps; the rest (addresses, issues) stay in Cloud.
-_SERVICE_FIELDS = ("status", "deployment_id", "cayu_version", "paused", "last_request_at")
+_SERVICE_FIELDS = (
+    "status",
+    "deployment_id",
+    "cayu_version",
+    "paused",
+    "paused_by",
+    "pause_reason",
+    "last_request_at",
+)
 
 
 class AgentStatusReader(Protocol):
@@ -116,8 +124,8 @@ class AgentReaders:
 
     async def service(self) -> dict[str, Any] | None:
         """Cayu Cloud's record of the Agent's service: ``status``, ``deployment_id``,
-        ``paused``, ``last_request_at`` and ``cayu_version`` when Cloud reports it. ``None``
-        for a local store."""
+        ``paused``, who paused it and why (``paused_by``, ``pause_reason``), ``last_request_at``
+        and ``cayu_version`` when Cloud reports it. ``None`` for a local store."""
 
         return None if self.status is None else await self.status.service()
 

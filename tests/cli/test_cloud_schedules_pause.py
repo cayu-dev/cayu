@@ -82,6 +82,7 @@ def test_service_pause_and_resume_answer_the_service(
     assert output["operation"] == f"service.{action}"
     assert output["result"] == service
     assert fake.requests[-1].content == b""
+    assert capsys.readouterr().err == ""
 
 
 def test_service_status_shows_paused(cloud, capsys: pytest.CaptureFixture[str]) -> None:
@@ -92,6 +93,71 @@ def test_service_status_shows_paused(cloud, capsys: pytest.CaptureFixture[str]) 
 
     assert code == 0
     assert output["result"]["paused"] is True
+
+
+_PAUSED_BY = {"actor": "user:user_a", "authority": "admin"}
+
+
+def test_service_pause_sends_the_reason_and_answers_who_paused(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    service = {
+        "status": "running",
+        "paused": True,
+        "paused_at": "2026-10-26T18:00:00Z",
+        "paused_by": _PAUSED_BY,
+        "pause_reason": "Cleaning up data",
+    }
+    fake = cloud({("POST", f"{_APP}/service/pause"): httpx.Response(200, json=service)})
+
+    code, output = _run(
+        ["service", "pause", "--application", "acme-scout", "--reason", "Cleaning up data"],
+        capsys,
+    )
+
+    assert code == 0
+    assert output["result"] == service
+    assert json.loads(fake.requests[-1].content) == {"reason": "Cleaning up data"}
+    assert capsys.readouterr().err == ""
+
+
+def test_service_pause_with_a_reason_warns_when_cloud_does_not_record_it(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    service = {"status": "running", "paused": True, "paused_at": "2026-10-26T18:00:00Z"}
+    cloud({("POST", f"{_APP}/service/pause"): httpx.Response(200, json=service)})
+
+    code = main(["cloud", "service", "pause", "--application", "acme-scout", "--reason", "Cleanup"])
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert json.loads(captured.out)["result"] == service
+    assert "didn't record who paused it or the --reason" in captured.err
+
+
+def test_service_pause_passes_clouds_refusal_of_the_reason_through(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    refusal = {
+        "detail": [
+            {
+                "type": "string_too_long",
+                "loc": ["body", "reason"],
+                "msg": "String should have at most 4096 characters",
+                "input": "x",
+            }
+        ]
+    }
+    cloud({("POST", f"{_APP}/service/pause"): httpx.Response(422, json=refusal)})
+
+    code, output = _run(
+        ["service", "pause", "--application", "acme-scout", "--reason", "x" * 5000], capsys
+    )
+
+    assert code == 2
+    assert output["error"]["message"] == (
+        "Cayu Cloud refused the --reason: String should have at most 4096 characters"
+    )
 
 
 def test_service_pause_on_a_cloud_without_it_says_so(

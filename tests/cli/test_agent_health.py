@@ -314,6 +314,8 @@ def test_agent_health_sums_up_tasks_inbox_and_service(cloud: FakeCloud) -> None:
         "deployment_id": "rel_0123456789abcdef",
         "cayu_version": None,
         "paused": False,
+        "paused_by": None,
+        "pause_reason": None,
         "last_request_at": None,
     }
     assert shown["unavailable"] == []
@@ -439,6 +441,48 @@ def test_service_health_command_prints_a_summary_or_json(
     assert "model refused" in out
     assert API_KEY not in out and OPERATOR["password"] not in out
     assert not _operator_login_requested(cloud)
+
+
+_LONG_REASON = "Backfilling the invoices table; queued tasks would read half-written rows"
+
+
+@pytest.mark.parametrize(
+    ("pause", "shown"),
+    [
+        (
+            {
+                "paused": True,
+                "paused_by": {"actor": "user:user_a", "authority": "admin"},
+                "pause_reason": _LONG_REASON,
+            },
+            f"Service: running (paused by user:user_a as admin: {_LONG_REASON})\n",
+        ),
+        (
+            {
+                "paused": True,
+                "paused_by": {"actor": "cloud", "authority": "cloud"},
+                "pause_reason": "Migrating storage.",
+            },
+            "Service: running (paused by cloud: Migrating storage.)\n",
+        ),
+        (
+            {"paused": False, "paused_by": None, "pause_reason": None},
+            "Service: running\n",
+        ),
+    ],
+    ids=["person", "cloud", "not_paused"],
+)
+def test_service_health_says_who_paused_the_agent_and_why(
+    cloud: FakeCloud, capsys: pytest.CaptureFixture[str], pause: dict[str, Any], shown: str
+) -> None:
+    cloud.service = {**cloud.service, **pause}
+
+    assert main(["cloud", "service", "health", "--application", "agent-1", "--json"]) == 0
+    service = json.loads(capsys.readouterr().out)["result"]["service"]
+    assert {key: service[key] for key in pause} == pause
+
+    assert main(["cloud", "service", "health", "--application", "agent-1"]) == 0
+    assert shown in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("span", ["24", "0h", "1w", "400d"])

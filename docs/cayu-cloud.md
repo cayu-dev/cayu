@@ -637,12 +637,25 @@ paused. These need a Cayu Cloud release that supports them; an older one
 answers `service_pause_unsupported` or `schedule_run_unsupported`, and refuses a
 manifest with `input`.
 
+`service pause --reason TEXT` says why; without it no body is sent. Cayu Cloud
+records who paused the Agent with the reason, and the service (from `pause`,
+`resume`, `service status` and `applications list`) carries them as `paused_by`
+(`actor` is `user:<id>`, `api-key:<organization>` or `cloud`; `authority` is
+`admin`, `developer`, `platform_admin`, `api_key` or `cloud`) and
+`pause_reason`, both null when the Agent isn't paused or no one was recorded.
+While it is paused, the status's `issues` list a `service_paused` warning with
+how long, by whom and why, and the resume command; `service health` shows who
+paused it and why beside its status. Cloud refuses a blank reason or one longer
+than it keeps, and the command passes its message through. A Cayu Cloud that
+records neither still pauses the Agent, and the command warns on standard error
+that the reason wasn't kept.
+
 An Agent with no service, never deployed or destroyed, can be paused as well:
 `service pause` prints `status: not_deployed` with `paused: true`, and the next
 deploy starts the web process with the worker and schedules paused from their
 first start, so no worker takes a task until `service resume`. Until then
 `service status` exits `2` with category `service_not_deployed` and says the
-worker is paused; `service resume` ends the pause before any deploy.
+worker is paused, and by whom and why; `service resume` ends the pause before any deploy.
 
 `cayu cloud deploy --paused` pauses the Agent this way before it uploads
 anything, then deploys as usual and prints `result.paused` and the `service

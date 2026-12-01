@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from cayu.cli._cloud_releases import _when, add_output_argument, render_failure
 from cayu.cli._cloud_settings import _cell, _table
+from cayu.cli._output import terminal_safe
 
 if TYPE_CHECKING:
     from cayu.cli._cloud_api import CloudApiClient
@@ -84,6 +85,23 @@ def service_health(
     return {"operation": "service.health", "result": asyncio.run(read())}
 
 
+def paused_by_text(service: Mapping[str, Any]) -> str | None:
+    """Who paused the Agent and why, from Cayu Cloud's ``paused_by`` and ``pause_reason``, as
+    ``by user:<id> as admin: <reason>``; ``None`` when Cloud recorded no one (or is older)."""
+
+    by = service.get("paused_by")
+    if not isinstance(by, Mapping) or not isinstance(by.get("actor"), str):
+        return None
+    actor, authority = by["actor"], by.get("authority")
+    text = f"by {actor}"
+    # Cloud's own pause names Cloud as both.
+    if isinstance(authority, str) and authority != actor:
+        text += f" as {authority}"
+    reason = service.get("pause_reason")
+    # Whole, not cut to a table cell: the reason is what the line is for, and Cloud bounds it.
+    return terminal_safe(text + (f": {reason}" if isinstance(reason, str) and reason else ""))
+
+
 def render_service_health(result: Mapping[str, Any]) -> str:
     shown = result["result"]
     service = shown["service"]
@@ -91,7 +109,8 @@ def render_service_health(result: Mapping[str, Any]) -> str:
     if service is not None:
         status = _cell(service.get("status"))
         if service.get("paused") is True:
-            status += " (paused)"
+            by = paused_by_text(service)
+            status += " (paused" + ("" if by is None else f" {by}") + ")"
         lines.append(f"  Service: {status}")
         lines.append(f"  Deployment: {_cell(service.get('deployment_id'))}")
         if service.get("cayu_version") is not None:

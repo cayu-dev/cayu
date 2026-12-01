@@ -99,7 +99,7 @@ from cayu.cli._cloud_diagnostics import parse_build_failure, safe_text
 from cayu.cli._cloud_evals import CloudEvalError, add_eval_parser, eval_command
 from cayu.cli._cloud_evidence import EvidenceRecorder
 from cayu.cli._cloud_features import WRITES as FEATURE_WRITES
-from cayu.cli._cloud_features import add_features_parser, features_command
+from cayu.cli._cloud_features import _reworded, add_features_parser, features_command
 from cayu.cli._cloud_gateway import add_gateway_parser, gateway_command
 from cayu.cli._cloud_inbox import DECISIONS as INBOX_DECISIONS
 from cayu.cli._cloud_inbox import add_inbox_parser, inbox_command
@@ -157,7 +157,11 @@ from cayu.cli._cloud_service_check import (
     add_service_check_arguments,
     service_check,
 )
-from cayu.cli._cloud_service_health import add_service_health_arguments, service_health
+from cayu.cli._cloud_service_health import (
+    add_service_health_arguments,
+    paused_by_text,
+    service_health,
+)
 from cayu.cli._cloud_service_logs import add_service_logs_arguments, service_logs
 from cayu.cli._cloud_service_switch import ServiceStillSwitchingError, send_when_not_switching
 from cayu.cli._cloud_settings import CloudSettingsError, add_settings_parser, settings_command
@@ -1680,6 +1684,14 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
             add_service_health_arguments(operation)
         if action == "check":
             add_service_check_arguments(operation)
+        if action == "pause":
+            operation.add_argument(
+                "--reason",
+                help=(
+                    "Why the Agent is paused. Cayu Cloud records it with who paused it, and "
+                    "`service status` shows both until the Agent is resumed."
+                ),
+            )
         if action in _SWITCH_REFUSED_SERVICE_ACTIONS:
             _add_switch_wait_argument(operation)
         if action == "destroy":
@@ -5984,9 +5996,11 @@ def _service(
     application_id = _application_id(client, arguments.application)
     path = f"/v1/applications/{application_id}/service"
 
-    def change(method: str, target: str) -> dict[str, Any]:
+    def change(
+        method: str, target: str, payload: dict[str, object] | None = None
+    ) -> dict[str, Any]:
         return send_when_not_switching(
-            lambda: client.request(method, target),
+            lambda: client.request(method, target, payload=payload),
             wait=arguments.wait,
             application_id=application_id,
             poll_seconds=arguments.poll_seconds,
@@ -6034,11 +6048,26 @@ def _service(
     elif action == "redeploy":
         return _redeploy(arguments, client=client, application_id=application_id)
     elif action in {"pause", "resume"}:
-        result = _unsupported_when_missing(
-            lambda: change("POST", f"{path}/{action}"),
-            "service_pause_unsupported",
-            "This Cayu Cloud can't pause Agents yet.",
-        )
+        reason = getattr(arguments, "reason", None)
+        try:
+            result = _unsupported_when_missing(
+                # Without a reason the pause sends no body, as Clouds before reasons expect.
+                lambda: change(
+                    "POST", f"{path}/{action}", None if reason is None else {"reason": reason}
+                ),
+                "service_pause_unsupported",
+                "This Cayu Cloud can't pause Agents yet.",
+            )
+        except CloudApiError as exc:
+            if reason is not None:
+                _raise_refused_pause_reason(exc)
+            raise
+        if reason is not None and "paused_by" not in result:
+            print(
+                "cayu cloud: this Cayu Cloud paused the Agent but didn't record who paused it "
+                "or the --reason; a newer Cayu Cloud does.",
+                file=sys.stderr,
+            )
     elif action == "logs":
         return service_logs(
             arguments,
@@ -6197,6 +6226,17 @@ def _resume_command(arguments: argparse.Namespace, application_id: str) -> str:
     )
 
 
+def _raise_refused_pause_reason(exc: CloudApiError) -> None:
+    """Show Cloud's own words when its validation refused the pause's ``--reason`` (blank, or
+    longer than Cloud keeps); otherwise return, leaving ``exc`` to the caller."""
+
+    if exc.status_code != 422 or not exc.validation_messages:
+        return
+    raise _reworded(
+        exc, f"Cayu Cloud refused the --reason: {'; '.join(exc.validation_messages)}"
+    ) from None
+
+
 def _raise_paused_without_service(
     exc: CloudApiError, arguments: argparse.Namespace, application_id: str
 ) -> None:
@@ -6208,13 +6248,15 @@ def _raise_paused_without_service(
     if exc.code != "service_not_deployed" or body.get("paused") is not True:
         return
     since = body.get("paused_at")
+    by = paused_by_text(body)
     shown = isinstance(since, str) and _TIMESTAMP.fullmatch(since) is not None
     raise CloudCommandError(
         "service_not_deployed",
         "The Agent's service is not deployed. Its worker and schedules are paused"
         + (f" (since {since})" if shown else "")
         + ": the next deploy starts its web process and keeps them paused until "
-        f"`{_resume_command(arguments, application_id)}`.",
+        f"`{_resume_command(arguments, application_id)}`."
+        + ("" if by is None else f" Paused {by}."),
     ) from None
 
 
