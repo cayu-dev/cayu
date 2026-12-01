@@ -1638,6 +1638,49 @@ def test_workos_logout_does_not_follow_auth_staging_symlinks(
     assert staging.is_symlink()
 
 
+@pytest.mark.parametrize("home_variable", ["HOME", "XDG_CONFIG_HOME"])
+def test_a_test_s_logout_never_reaches_the_context_selected_in_the_home_directory(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    home_variable: str,
+) -> None:
+    """A test that names only its own login signs out of that login, never the one whoever runs
+    the tests selected in their own config directory."""
+
+    home = tmp_path / "home"
+    config_home = home / ".config" if home_variable == "HOME" else home
+    install = config_home / "cayu-cloud" / "installs" / "example"
+    install.mkdir(parents=True)
+    selected_login = install / "auth.json"
+    selected_login.write_text("the person's own login")
+    (install / "context.json").write_text(
+        json.dumps(
+            {
+                "api_url": "https://cloud.example.com",
+                "login_file": str(selected_login),
+                "schema_version": 1,
+                "status": "ready",
+            }
+        )
+    )
+    (config_home / "cayu-cloud" / "config.json").write_text(
+        json.dumps({"active_context": str(install / "context.json"), "schema_version": 1})
+    )
+    if home_variable == "HOME":
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv(home_variable, str(home))
+    before = {path: path.read_bytes() for path in home.rglob("*") if path.is_file()}
+    own_login = tmp_path / "cloud-auth.json"
+    monkeypatch.setenv("CAYU_CLOUD_AUTH", str(own_login))
+
+    assert main(["cloud", "logout"]) == 0
+
+    result = json.loads(capsys.readouterr().out)["result"]
+    assert result["login"] == str(own_login.resolve())
+    assert {path: path.read_bytes() for path in home.rglob("*") if path.is_file()} == before
+
+
 @pytest.mark.parametrize("disappearance_phase", ["inspection", "unlink"])
 def test_workos_logout_accepts_concurrently_completed_staging_cleanup(
     monkeypatch: pytest.MonkeyPatch,

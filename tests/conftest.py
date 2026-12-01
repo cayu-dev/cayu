@@ -56,6 +56,24 @@ def _no_release_check(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(release_check, "user_cache_directory", lambda: None)
 
 
+@pytest.fixture(autouse=True)
+def _cloud_config_kept_local(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Keep `cayu cloud`'s config, selected context and saved logins out of the home directory.
+
+    Without this, a test that sets only `CAYU_CLOUD_AUTH` still reads the context the person
+    running it selected, so `cayu cloud logout` deletes that context's real login, and `login`
+    writes install contexts beside it. Each test gets its own empty config directory; the login
+    defaults to `auth.json` in it. A test that needs another layout sets these itself.
+    """
+
+    config = tmp_path_factory.getbasetemp() / "cayu-cloud" / secrets.token_hex(8) / "config.json"
+    monkeypatch.setenv("CAYU_CLOUD_CONFIG", str(config))
+    monkeypatch.delenv("CAYU_CLOUD_AUTH", raising=False)
+    monkeypatch.delenv("CAYU_CLOUD_CONTEXT", raising=False)
+
+
 @pytest.fixture
 def sqlite_resources(
     tmp_path: Path, request: pytest.FixtureRequest
