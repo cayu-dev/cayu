@@ -4379,7 +4379,9 @@ member is refused with `code` `developer_required`. They mirror Cloud's operator
 A refusal exits `2` with Cloud's `code` and message, for example
 `no_objectives`, `invalid_settings`, `not_enrolled`, `fork_controller_conflict`,
 `enrollment_incomplete` (repeat the same enroll, or disable), `agents_required`,
-`agent_not_watched`, `compass_disabled` or `compass_unavailable`.
+`agent_not_watched`, `no_alias_keyring`, `compass_disabled` or `compass_unavailable`.
+Compass's own refusal of a request it couldn't take comes as `compass_refused`, with Cloud's
+message saying what to check.
 
 ### While Compass or Compound starts
 
@@ -4458,7 +4460,15 @@ again with it. Changes say which Organization they act in, and `--organization` 
 another of yours for one command ([Organizations](#organizations)). A refusal exits `2` with
 Cloud's `code` and message, for example `compound_disabled`, `no_selected_release`,
 `no_improvement_evals`, `invalid_brief`, `mission_not_sealed`, `plan_mismatch`,
-`change_stale` or `compound_unavailable`. A Compound that is asleep is waited for as
+`change_stale` or `compound_unavailable`. A start the Organization's own Compound can't take
+yet is refused with `compound_setting_up` (it is still being set up),
+`compound_gateway_required`, `compound_grants_required` or
+`compound_run_settings_unavailable` (the install's operator has something to set), and one
+the host has no room for with `too_many_open_missions`; `sealed_cohort_spent` means the
+Release's sealed eval cohort has too few submissions left, and `builtin_agent` that the Agent
+is a built-in one, which no mission changes. Compound's own refusal of a request it couldn't
+take as sent comes as `compound_refused` (or Compound's code, such as `change_too_large`)
+with Cloud's message saying what to check. A Compound that is asleep is waited for as
 [a starting Compass is](#while-compass-or-compound-starts).
 
 ## Console projects

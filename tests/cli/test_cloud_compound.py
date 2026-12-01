@@ -129,6 +129,102 @@ def test_start_resolves_the_agent_and_sends_the_brief_and_budget_under_a_key(
     )
 
 
+@pytest.mark.parametrize(
+    ("status", "code", "message"),
+    [
+        (
+            422,
+            "compound_refused",
+            "Compound could not accept this request. Check its fields before submitting it again.",
+        ),
+        (
+            422,
+            "change_too_large",
+            "This change exceeds the size Cloud can read. Reduce the change before requesting "
+            "review again.",
+        ),
+        (422, "invalid_compound_record", "A mission improves one of correctness, cost, time."),
+        (
+            409,
+            "compound_setting_up",
+            "This Organization turned on its own Compound, which Cayu Cloud is still setting "
+            "up, so missions can't start yet.",
+        ),
+        (
+            409,
+            "sealed_cohort_spent",
+            "The Release's sealed cohort has too few sealed submissions left for a mission.",
+        ),
+        (
+            409,
+            "too_many_open_missions",
+            "This Organization already has 3 open missions. Start this one once another ends.",
+        ),
+        (
+            409,
+            "builtin_agent",
+            "finder is a built-in Agent; no Compound mission changes it.",
+        ),
+        (
+            503,
+            "compound_gateway_required",
+            "The Organization's own Compound has no Gateway key yet. Try again in a few minutes.",
+        ),
+        (
+            503,
+            "compound_grants_required",
+            "The Organization's own Compound runs only missions under an evaluation grant, and "
+            "this install gives missions none.",
+        ),
+        (
+            503,
+            "compound_run_settings_unavailable",
+            "The Organization's own Compound has no run settings it can use, so no mission "
+            "starts on it.",
+        ),
+    ],
+)
+def test_a_refused_start_reports_clouds_code_and_message(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    status: int,
+    code: str,
+    message: str,
+) -> None:
+    brief = tmp_path / "brief.json"
+    brief.write_text(json.dumps({"goal": "Fewer manual accruals."}))
+    cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("POST", _MISSIONS): httpx.Response(
+                status, json={"detail": {"code": code, "message": message}}
+            ),
+        }
+    )
+
+    exit_code, output = _run(
+        [
+            "start",
+            "--application",
+            "Month-end close",
+            "--brief",
+            str(brief),
+            "--idempotency-key",
+            "start-1",
+        ],
+        capsys,
+    )
+
+    assert exit_code == 2
+    assert output["error"]["category"] == "api_request_rejected"
+    assert output["error"]["code"] == code
+    assert output["error"]["message"] == f"Cayu Cloud API returned HTTP {status}: {message}"
+    assert output["error"]["idempotency_key"] == "start-1"
+
+
 def test_a_brief_that_is_not_a_json_object_is_refused_before_anything_is_sent(
     cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:

@@ -161,6 +161,15 @@ _REPORTED_API_REFUSALS = frozenset(
         (409, "proposal_changed"),
         (409, "release_source_unreadable"),
         (409, "service_busy"),
+        # `cayu cloud compass`: Compass's own refusal, which Cloud passes on with its own
+        # message (`compass_refused` when Compass gave no code), Compass's answer Cloud can't
+        # read, an --idempotency-key Cloud doesn't take, or an Agent that sets only one of its
+        # two alias keyring values.
+        (409, "compass_refused"),
+        (409, "no_alias_keyring"),
+        (422, "compass_refused"),
+        (422, "idempotency_key_required"),
+        (502, "invalid_compass_record"),
         # `cayu cloud schedule runs`: an install whose platform can't list schedule runs.
         (501, "schedule_runs_unsupported"),
         # `cayu cloud eval run`: an evaluation service without isolated corpus runs, or an eval
@@ -333,6 +342,21 @@ _REPORTED_API_REFUSALS = frozenset(
         (409, "start_conflict"),
         (409, "start_outcome_unknown"),
         (409, "start_in_progress"),
+        # ... a start the Organization's own Compound can't take yet (still setting up, no
+        # Gateway, no evaluation grants or no run settings), a Release whose sealed eval
+        # cohort is spent, or as many open missions as the host allows.
+        (409, "compound_setting_up"),
+        (409, "sealed_cohort_spent"),
+        (409, "too_many_open_missions"),
+        (503, "compound_gateway_required"),
+        (503, "compound_grants_required"),
+        (503, "compound_run_settings_unavailable"),
+        # ... or Compound's own refusal, which Cloud passes on with its own message: a request
+        # Compound couldn't take as sent (`compound_refused` when Compound gave no code), or a
+        # change too large to read; or a mission record Cloud itself can't take.
+        (422, "change_too_large"),
+        (422, "compound_refused"),
+        (422, "invalid_compound_record"),
         (422, "budget_unbounded"),
         (422, "candidate_invalid"),
         (422, "cayu_runtime_unsealable"),

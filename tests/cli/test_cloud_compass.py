@@ -207,6 +207,49 @@ def test_enroll_reports_clouds_refusal_of_spending_in_its_own_words(
     assert output["error"]["message"] == f"Cayu Cloud API returned HTTP 422: {message}"
 
 
+@pytest.mark.parametrize(
+    ("status", "code", "message"),
+    [
+        (
+            409,
+            "compass_refused",
+            "Compass refused this request because of its current state. Check that state "
+            "before choosing another action.",
+        ),
+        (
+            422,
+            "compass_refused",
+            "Compass could not accept this request. Check its fields before submitting it again.",
+        ),
+        (
+            409,
+            "no_alias_keyring",
+            "The Agent sets one of its two alias keyring values but not the other, and the "
+            "runtime needs both.",
+        ),
+        (
+            422,
+            "idempotency_key_required",
+            "Idempotency-Key is required: 1 to 128 printable ASCII characters.",
+        ),
+        (502, "invalid_compass_record", "Compass answered without its enrollment."),
+    ],
+)
+def test_enroll_reports_clouds_code_and_message_for_compass_refusals(
+    cloud, capsys: pytest.CaptureFixture[str], status: int, code: str, message: str
+) -> None:
+    detail = {"code": code, "message": message}
+    cloud({("PUT", _AGENT): [httpx.Response(status, json={"detail": detail})]})
+
+    exit_code, output = _run(
+        ["enroll", "acme-agent", "--agent", "finder", "--idempotency-key", "enroll-1"], capsys
+    )
+
+    assert exit_code == 2
+    assert output["error"]["code"] == code
+    assert output["error"]["message"] == f"Cayu Cloud API returned HTTP {status}: {message}"
+
+
 def test_show_prints_an_enrollment_that_still_allows_model_runs_as_cloud_answers_it(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
