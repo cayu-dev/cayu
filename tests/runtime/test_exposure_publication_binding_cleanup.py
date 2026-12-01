@@ -3,15 +3,15 @@
 import asyncio
 
 import pytest
-
-from cayu import AgentSpec, CayuApp, EventType, Message, RunRequest
-from cayu.environments import Environment, EnvironmentSpec
 from tests.runtime.runtime_environment_support import (
     RecordingEnvironmentFactory,
     RecordingWorkspaceBinding,
 )
 from tests.runtime.runtime_provider_support import FakeProvider
 from tests.runtime.runtime_session_support import collect_events
+
+from cayu import AgentSpec, CayuApp, EventType, Message, RunRequest
+from cayu.environments import Environment, EnvironmentSpec
 
 
 @pytest.mark.parametrize("phase", ["admission", "exposure"])
@@ -49,7 +49,7 @@ def test_bound_environment_is_finalized_after_exposure_publication_failure(monke
                 app,
                 RunRequest(
                     agent_name="assistant",
-                    session_id="scout_bound_exposure_" + phase,
+                    session_id="exposure_publication_" + phase,
                     messages=[Message.text("user", "run")],
                 ),
             )

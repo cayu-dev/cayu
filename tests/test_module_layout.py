@@ -14,6 +14,7 @@ change::
 from __future__ import annotations
 
 import importlib
+from pathlib import Path
 
 import pytest
 
@@ -182,3 +183,36 @@ def test_route_order_check_counts_duplicated_routes() -> None:
     assert mismatch(list(routes)) is None
     assert mismatch(["GET /api/{id}", *routes]) is not None
     assert mismatch(routes + routes) is not None
+
+
+# A test lives in the directory of the area it covers (tests/core, tests/runtime, tests/cli,
+# tests/server, tests/providers and the rest), so CI scopes and lane plans find it there. The
+# tests root keeps only the checks that read the whole repository or its public surface.
+_ROOT_TESTS = {
+    "test_documentation_contracts.py": "docs and tracked files across the repository",
+    "test_documentation_discovery.py": "README, guides and examples routing",
+    "test_extension_import_boundary.py": "what an outside package may import",
+    "test_immutable_inputs.py": "immutable inputs across stores, bindings and environments",
+    "test_import_migration_diagnostics.py": "removed import paths, from source and installed",
+    "test_module_layout.py": "module layout snapshots and this check",
+    "test_overhead_budgets.py": "per-operation overhead across the Runtime",
+    "test_producer_output_public_api.py": "an example's public owners",
+    "test_provider_credential_isolation.py": "credentials across every provider adapter",
+    "test_provider_traceback_assertions.py": "the shared traceback helper beside it",
+    "test_public_api_migration.py": "public concept and dependency boundaries",
+    "test_public_api_surface.py": "the public import surface",
+    "test_session_export_public_api.py": "public session export contracts",
+}
+
+
+def test_tests_root_holds_only_repository_wide_checks() -> None:
+    root = Path(__file__).parent
+    found = {path.name for path in root.glob("test_*.py")}
+    unexpected = sorted(found - _ROOT_TESTS.keys())
+    assert not unexpected, (
+        "Put each test in the tests/ subdirectory of the area it covers (tests/core, "
+        "tests/runtime, tests/cli, tests/server, tests/providers, ...), next to the tests "
+        "of the same subject, not at the tests root: " + ", ".join(unexpected)
+    )
+    gone = ", ".join(sorted(_ROOT_TESTS.keys() - found))
+    assert not gone, f"Drop these from _ROOT_TESTS, they are no longer at the root: {gone}"

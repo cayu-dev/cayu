@@ -49,7 +49,7 @@ def _seed(path: Path) -> None:
                     id="other",
                     namespace="ops",
                     kind="denial",
-                    labels={"agent": "scout"},
+                    labels={"agent": "researcher"},
                     text="Another namespace.",
                     status=KnowledgeStatus.ACTIVE,
                 ),

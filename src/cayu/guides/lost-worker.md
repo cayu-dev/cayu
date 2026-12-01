@@ -28,7 +28,7 @@ from cayu.tasks import TaskCreate
 
 await app.create_task(
     TaskCreate(
-        type="scout_run",
+        type="report_run",
         restartable=True,
         max_restarts=2,
         input={"repository": "example"},

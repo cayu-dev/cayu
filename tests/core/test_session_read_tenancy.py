@@ -120,7 +120,7 @@ class _AdmitAll:
 def _policies(world: World) -> dict[str, SessionReadAccess]:
     return {
         "admit_all": _AdmitAll(),
-        "agents": MatchingSessionAccess(agent_names=["scout", "hunter", "filter"]),
+        "agents": MatchingSessionAccess(agent_names=["researcher", "hunter", "filter"]),
         "foreign_label": MatchingSessionAccess(labels={ORG: world.foreign_org}),
         "own_label": MatchingSessionAccess(labels={ORG: world.own_org}),
         "own_tree": OwnTreeSessionAccess(),
@@ -188,7 +188,7 @@ async def _world(store: SessionStore) -> World:
         foreign_org=f"{prefix}-{FOREIGN}",
         caller=f"{prefix}-acme-caller",
     )
-    caller = await _session(store, world.caller, org=world.own_org, agent="scout")
+    caller = await _session(store, world.caller, org=world.own_org, agent="researcher")
     for index in range(3):
         world.own.append(
             await _session(
@@ -214,7 +214,7 @@ async def _world(store: SessionStore) -> World:
     )
     # More, newer foreign sessions share agents, teams, titles and tree shape.
     foreign_root = await _session(
-        store, f"{prefix}-{FOREIGN}-root", org=world.foreign_org, agent="scout"
+        store, f"{prefix}-{FOREIGN}-root", org=world.foreign_org, agent="researcher"
     )
     world.foreign.append(foreign_root)
     # An own session whose parent belongs to the other organization.
@@ -409,7 +409,7 @@ async def _check_model_arguments_cannot_reach_another_organization(store: Sessio
             {"text": "hunt"},
             {"text": world.own[0].id},
             {"agent_name": "hunter"},
-            {"agent_name": "scout"},
+            {"agent_name": "researcher"},
         ):
             result = await list_tool.run(_ctx(world.caller), {"limit": 50, **args})
             _assert_clean(result)
@@ -484,10 +484,10 @@ async def _check_randomized_reads_never_show_another_organization(
     prefix = "r" + uuid4().hex[:10]
     orgs = {"own": f"{prefix}-acme", FOREIGN: f"{prefix}-{FOREIGN}-a", "b": f"{prefix}-{FOREIGN}-b"}
     caller = f"{prefix}-acme-caller"
-    await _session(store, caller, org=orgs["own"], agent="scout")
+    await _session(store, caller, org=orgs["own"], agent="researcher")
     words = ["alpha", "beta", "gamma", "acme", "hunt"]
     queries = [*words, FOREIGN]
-    agents = ["scout", "hunter", "filter"]
+    agents = ["researcher", "hunter", "filter"]
     teams = ["red", "blue", "green"]
     by_org: dict[str, list[Session]] = {key: [] for key in orgs}
     for index in range(30):

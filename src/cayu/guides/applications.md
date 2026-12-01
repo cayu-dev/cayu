@@ -240,7 +240,7 @@ inside a `ToolSpec`). Move either kind into a builder, lifecycle hook or tool
 `run`.
 
 A module-level call to a function your application defines, such as
-`provider_options=scout_provider_options()` or
+`provider_options=agent_provider_options()` or
 `RANKER = _helper_agent("ranker", ...)`, passes when the check can prove the
 function's body inert. It reads the body without running it, and decides by what
 the body does, not by the function's name. The function must be one undecorated

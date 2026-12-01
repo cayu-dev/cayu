@@ -46,9 +46,9 @@ def volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """`data/` holds a run; `outside/` beside it holds what no read may return."""
 
     root = tmp_path / "data"
-    (root / "scout" / "runs" / "RUN").mkdir(parents=True)
-    (root / "scout" / "runs" / "RUN" / "run.json").write_bytes(_RUN)
-    (root / "scout" / "notes.txt").write_text("notes\n")
+    (root / "reports" / "runs" / "RUN").mkdir(parents=True)
+    (root / "reports" / "runs" / "RUN" / "run.json").write_bytes(_RUN)
+    (root / "reports" / "notes.txt").write_text("notes\n")
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "secret.txt").write_text(_SECRET)
@@ -80,17 +80,21 @@ def test_a_file_its_entry_and_its_directory_are_read_and_audited(
     client: TestClient, capsys: pytest.CaptureFixture[str]
 ) -> None:
     capsys.readouterr()
-    content = _get(client, "content", path="scout/runs/RUN/run.json")
-    entry = _get(client, "entry", path="scout/runs/RUN/run.json")
-    listing = _get(client, "entries", path="scout/")
+    content = _get(client, "content", path="reports/runs/RUN/run.json")
+    entry = _get(client, "entry", path="reports/runs/RUN/run.json")
+    listing = _get(client, "entries", path="reports/")
 
     assert content.status_code == 200, content.text
     assert content.headers["cache-control"] == "private, no-store"
     body = content.json()
     assert base64.b64decode(body["content_base64"]) == _RUN
-    assert (body["path"], body["size"], body["offset"]) == ("scout/runs/RUN/run.json", len(_RUN), 0)
+    assert (body["path"], body["size"], body["offset"]) == (
+        "reports/runs/RUN/run.json",
+        len(_RUN),
+        0,
+    )
     assert entry.json() | {"modified_at": None} == {
-        "path": "scout/runs/RUN/run.json",
+        "path": "reports/runs/RUN/run.json",
         "name": "run.json",
         "type": "file",
         "size": len(_RUN),
@@ -100,13 +104,13 @@ def test_a_file_its_entry_and_its_directory_are_read_and_audited(
         ("notes.txt", "file", 6),
         ("runs", "directory", None),
     ]
-    assert listing.json()["path"] == "scout"
+    assert listing.json()["path"] == "reports"
     # One content-free line per read, naming who read what and how much.
     lines = _audit(capsys)
     assert [(line["operation"], line["outcome"], line["path"]) for line in lines] == [
-        ("content", "ok", "scout/runs/RUN/run.json"),
-        ("entry", "ok", "scout/runs/RUN/run.json"),
-        ("entries", "ok", "scout/"),
+        ("content", "ok", "reports/runs/RUN/run.json"),
+        ("entry", "ok", "reports/runs/RUN/run.json"),
+        ("entries", "ok", "reports/"),
     ]
     assert {line["event"] for line in lines} == {"cayu.data_volume.read"}
     assert {line["subject"] for line in lines} == {"operator"}
@@ -119,12 +123,12 @@ def test_a_file_its_entry_and_its_directory_are_read_and_audited(
     [
         "/etc/passwd",
         "../outside/secret.txt",
-        "scout/../../outside/secret.txt",
-        "scout/..",
-        "./scout",
-        "scout//runs",
-        "scout/./runs",
-        "scout/\x1b[2Jruns",
+        "reports/../../outside/secret.txt",
+        "reports/..",
+        "./reports",
+        "reports//runs",
+        "reports/./runs",
+        "reports/\x1b[2Jruns",
         "x" * 256,
     ],
 )
@@ -161,7 +165,7 @@ def _escapes(volume: Path) -> list[str]:
     os.symlink("../outside/secret.txt", volume / "relative")
     os.symlink(str(outside / "secret.txt"), volume / "absolute")
     os.symlink("../outside", volume / "directory")
-    os.symlink("../..", volume / "scout" / "up")
+    os.symlink("../..", volume / "reports" / "up")
     os.symlink("hop", volume / "chain")
     os.symlink("../outside/secret.txt", volume / "hop")
     os.symlink("/etc", volume / "system")
@@ -169,7 +173,7 @@ def _escapes(volume: Path) -> list[str]:
         "relative",
         "absolute",
         "directory/secret.txt",
-        "scout/up/outside/secret.txt",
+        "reports/up/outside/secret.txt",
         "chain",
         "system/passwd",
     ]
@@ -182,7 +186,7 @@ def test_symlinks_that_lead_out_of_the_volume_are_refused(client: TestClient, vo
             assert response.status_code == 422, (route, path, response.text)
             assert _refusal(response) == "path_outside_volume"
             assert _SECRET not in response.text
-    for path in ("directory", "scout/up", "system"):
+    for path in ("directory", "reports/up", "system"):
         for route in ("entries", "archive"):
             response = _get(client, route, path=path)
             assert response.status_code == 422, (route, path, response.text)
@@ -199,11 +203,11 @@ def test_an_archive_leaves_every_symlink_out(client: TestClient, volume: Path) -
     with tarfile.open(fileobj=io.BytesIO(base64.b64decode(body["content_base64"]))) as archive:
         assert archive.getnames() == [
             "data",
-            "data/scout",
-            "data/scout/notes.txt",
-            "data/scout/runs",
-            "data/scout/runs/RUN",
-            "data/scout/runs/RUN/run.json",
+            "data/reports",
+            "data/reports/notes.txt",
+            "data/reports/runs",
+            "data/reports/runs/RUN",
+            "data/reports/runs/RUN/run.json",
         ]
         contents = b""
         for member in archive.getmembers():
@@ -229,10 +233,10 @@ def test_an_archive_names_a_name_that_isnt_utf8_and_keeps_the_rest(
 
     monkeypatch.setattr(reader, "_names", with_undecodable)
 
-    archive = DataVolume(str(volume)).archive(("scout",))
+    archive = DataVolume(str(volume)).archive(("reports",))
 
     assert [item.model_dump() for item in archive.skipped] == [
-        {"member": "scout/bad-\\xff", "reason": "unreadable_name"}
+        {"member": "reports/bad-\\xff", "reason": "unreadable_name"}
     ]
     assert (archive.files, archive.directories) == (2, 3)
     json.dumps(archive.model_dump(mode="json")).encode("utf-8")
@@ -240,15 +244,17 @@ def test_an_archive_names_a_name_that_isnt_utf8_and_keeps_the_rest(
 
 def test_a_real_name_that_isnt_utf8_is_skipped(client: TestClient, volume: Path) -> None:
     try:
-        os.close(os.open(os.fsencode(volume / "scout") + b"/bad-\xff", os.O_CREAT | os.O_WRONLY))
+        os.close(os.open(os.fsencode(volume / "reports") + b"/bad-\xff", os.O_CREAT | os.O_WRONLY))
     except OSError:
         pytest.skip("This file system only takes UTF-8 names.")
 
-    archive = _get(client, "archive", path="scout")
-    listing = _get(client, "entries", path="scout")
+    archive = _get(client, "archive", path="reports")
+    listing = _get(client, "entries", path="reports")
 
     assert archive.status_code == 200, archive.text
-    assert archive.json()["skipped"] == [{"member": "scout/bad-\\xff", "reason": "unreadable_name"}]
+    assert archive.json()["skipped"] == [
+        {"member": "reports/bad-\\xff", "reason": "unreadable_name"}
+    ]
     assert listing.json()["omitted"] == 1
 
 
@@ -266,7 +272,7 @@ def test_a_platform_that_cant_confine_reads_serves_no_volume(
     spec.loader.exec_module(unconfined)
 
     with pytest.raises(unconfined.DataVolumeRefusal) as refused:
-        unconfined.DataVolume(str(volume)).entry(("scout",))
+        unconfined.DataVolume(str(volume)).entry(("reports",))
 
     assert unconfined.CONFINED_READS_SUPPORTED is False
     assert (refused.value.status_code, refused.value.code) == (409, "data_volume_unavailable")
@@ -277,7 +283,7 @@ def test_an_archive_names_a_skipped_entry_at_its_deepest_level(volume: Path) -> 
     # The longest member an archive can name: the directory, a 255-byte name at each of its
     # levels, and a link at the bottom. Built through descriptors, past any path length limit.
     top = "t" * 255
-    level = os.open(volume / "scout", os.O_RDONLY | os.O_DIRECTORY)
+    level = os.open(volume / "reports", os.O_RDONLY | os.O_DIRECTORY)
     names = [top, *["d" * 255] * MAX_ARCHIVE_DEPTH]
     try:
         for name in names:
@@ -289,7 +295,7 @@ def test_an_archive_names_a_skipped_entry_at_its_deepest_level(volume: Path) -> 
     finally:
         os.close(level)
 
-    archive = DataVolume(str(volume)).archive(("scout", top))
+    archive = DataVolume(str(volume)).archive(("reports", top))
 
     (skipped,) = archive.skipped
     assert skipped.member == "/".join([*names, "l" * 255])
@@ -297,9 +303,9 @@ def test_an_archive_names_a_skipped_entry_at_its_deepest_level(volume: Path) -> 
 
 
 def test_symlinks_within_the_volume_are_followed(client: TestClient, volume: Path) -> None:
-    os.symlink("scout/runs/RUN", volume / "latest")
-    os.symlink(str(volume / "scout" / "runs"), volume / "runs")
-    os.symlink("../RUN", volume / "scout" / "runs" / "RUN" / "self")
+    os.symlink("reports/runs/RUN", volume / "latest")
+    os.symlink(str(volume / "reports" / "runs"), volume / "runs")
+    os.symlink("../RUN", volume / "reports" / "runs" / "RUN" / "self")
 
     for path in ("latest/run.json", "runs/RUN/run.json", "latest/self/self/run.json"):
         response = _get(client, "content", path=path)
@@ -320,9 +326,9 @@ def test_a_link_loop_is_refused(client: TestClient, volume: Path) -> None:
 
 
 def test_a_name_swapped_after_it_was_examined_is_not_followed(volume: Path) -> None:
-    name = volume / "scout" / "notes.txt"
+    name = volume / "reports" / "notes.txt"
     examined = os.lstat(name)
-    root = os.open(volume / "scout", os.O_RDONLY | os.O_DIRECTORY)
+    root = os.open(volume / "reports", os.O_RDONLY | os.O_DIRECTORY)
     try:
         # The examined file stays in place under another name, so no file the swaps create
         # can take over its inode number (Linux reuses a freed one at once).
@@ -343,26 +349,26 @@ def test_a_name_swapped_after_it_was_examined_is_not_followed(volume: Path) -> N
 
 
 def test_special_files_are_described_but_never_opened(client: TestClient, volume: Path) -> None:
-    os.mkfifo(volume / "scout" / "pipe")
+    os.mkfifo(volume / "reports" / "pipe")
 
-    entry = _get(client, "entry", path="scout/pipe")
-    content = _get(client, "content", path="scout/pipe")
-    archive = _get(client, "archive", path="scout")
+    entry = _get(client, "entry", path="reports/pipe")
+    content = _get(client, "content", path="reports/pipe")
+    archive = _get(client, "archive", path="reports")
 
     assert entry.json()["type"] == "other"
     assert content.status_code == 409
     assert _refusal(content) == "not_a_file"
-    assert {"member": "scout/pipe", "reason": "special_file"} in archive.json()["skipped"]
+    assert {"member": "reports/pipe", "reason": "special_file"} in archive.json()["skipped"]
 
 
 def test_reads_name_the_wrong_kind_of_entry_and_a_missing_one(client: TestClient) -> None:
-    assert _refusal(_get(client, "content", path="scout")) == "not_a_file"
-    assert _refusal(_get(client, "entries", path="scout/notes.txt")) == "not_a_directory"
-    assert _refusal(_get(client, "archive", path="scout/notes.txt")) == "not_a_directory"
-    missing = _get(client, "entry", path="scout/missing.json")
+    assert _refusal(_get(client, "content", path="reports")) == "not_a_file"
+    assert _refusal(_get(client, "entries", path="reports/notes.txt")) == "not_a_directory"
+    assert _refusal(_get(client, "archive", path="reports/notes.txt")) == "not_a_directory"
+    missing = _get(client, "entry", path="reports/missing.json")
     assert missing.status_code == 404
     assert _refusal(missing) == "path_not_found"
-    assert _refusal(_get(client, "entry", path="scout/notes.txt/inside")) == "path_not_found"
+    assert _refusal(_get(client, "entry", path="reports/notes.txt/inside")) == "path_not_found"
 
 
 def test_a_listing_pages_in_name_order(client: TestClient, volume: Path) -> None:
@@ -430,7 +436,7 @@ def test_content_is_read_in_bounded_parts(
 
     parts = [
         base64.b64decode(
-            _get(client, "content", path="scout/runs/RUN/run.json", offset=offset).json()[
+            _get(client, "content", path="reports/runs/RUN/run.json", offset=offset).json()[
                 "content_base64"
             ]
         )
@@ -440,7 +446,7 @@ def test_content_is_read_in_bounded_parts(
     assert all(len(part) <= 10 for part in parts)
     assert b"".join(parts) == _RUN
     assert parts[-1] == b""
-    refused = _get(client, "content", path="scout/notes.txt", length=MAX_READ_BYTES + 1)
+    refused = _get(client, "content", path="reports/notes.txt", length=MAX_READ_BYTES + 1)
     assert refused.status_code == 422
 
 
@@ -461,7 +467,7 @@ def test_an_archive_past_a_bound_is_refused(
 ) -> None:
     monkeypatch.setattr(reader, bound, value)
 
-    response = _get(client, "archive", path="scout")
+    response = _get(client, "archive", path="reports")
 
     assert response.status_code == 413
     assert _refusal(response) == "archive_too_large"
@@ -471,11 +477,11 @@ def test_an_archive_past_a_bound_is_refused(
 def test_an_archive_that_compresses_past_its_bound_is_refused(
     volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (volume / "scout" / "noise.bin").write_bytes(os.urandom(64 * 1024))
+    (volume / "reports" / "noise.bin").write_bytes(os.urandom(64 * 1024))
     monkeypatch.setattr(reader, "MAX_ARCHIVE_BYTES", 16 * 1024)
 
     with pytest.raises(DataVolumeRefusal) as refused:
-        DataVolume(str(volume)).archive(("scout",))
+        DataVolume(str(volume)).archive(("reports",))
 
     assert refused.value.status_code == 413
     assert "compresses to more than" in refused.value.message
@@ -483,7 +489,7 @@ def test_an_archive_that_compresses_past_its_bound_is_refused(
 
 def test_an_archive_that_takes_too_long_is_refused(volume: Path) -> None:
     with pytest.raises(DataVolumeRefusal) as refused:
-        DataVolume(str(volume), clock=_ticking(25.0)).archive(("scout",))
+        DataVolume(str(volume), clock=_ticking(25.0)).archive(("reports",))
 
     assert refused.value.code == "archive_too_large"
     assert "took longer to read than one archive may" in refused.value.message
@@ -502,11 +508,11 @@ def test_one_archive_is_built_at_a_time(
 
     monkeypatch.setattr(DataVolume, "archive", held)
     first: list[Any] = []
-    worker = threading.Thread(target=lambda: first.append(_get(client, "archive", path="scout")))
+    worker = threading.Thread(target=lambda: first.append(_get(client, "archive", path="reports")))
     worker.start()
     try:
         assert started.wait(10)
-        busy = _get(client, "archive", path="scout")
+        busy = _get(client, "archive", path="reports")
     finally:
         release.set()
         worker.join(10)
@@ -532,7 +538,7 @@ def test_only_authenticated_full_access_callers_may_read(volume: Path) -> None:
             roles.require(request, context)
             return context
 
-    path = {"path": "scout/runs/RUN/run.json"}
+    path = {"path": "reports/runs/RUN/run.json"}
     config = ServerConfig(access=AuthenticatedAccess(dependency=Auth()))
     with TestClient(create_server(CayuApp(enable_logging=False), config=config)) as client:
         assert client.get(f"{_API}/content", params=path).status_code == 401

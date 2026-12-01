@@ -15,10 +15,10 @@ from cayu.cli import _cloud_api, _cloud_sandbox_logs, main
 from cayu.cli import cloud as cloud_cli
 from cayu.cli._cloud_api import CloudApiClient
 
-_AGENTS = httpx.Response(200, json={"items": [{"id": "acme-scout", "name": "Acme Scout"}]})
+_AGENTS = httpx.Response(200, json={"items": [{"id": "acme-agent", "name": "Acme Agent"}]})
 _SANDBOX = "sbx_0123456789abcdef0123456789abcdef"
-_ONE = f"/v1/applications/acme-scout/sandboxes/{_SANDBOX}/logs"
-_AGENT = "/v1/applications/acme-scout/sandboxes/logs"
+_ONE = f"/v1/applications/acme-agent/sandboxes/{_SANDBOX}/logs"
+_AGENT = "/v1/applications/acme-agent/sandboxes/logs"
 
 
 def _line(line_id: str, event: str, **fields: object) -> dict[str, Any]:
@@ -100,7 +100,7 @@ def sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
 
 def _logs(*options: str) -> int:
-    return main(["cloud", "sandboxes", "logs", "--application", "Acme Scout", *options])
+    return main(["cloud", "sandboxes", "logs", "--application", "Acme Agent", *options])
 
 
 def test_one_sandboxs_lines_print_with_their_event_and_fields(

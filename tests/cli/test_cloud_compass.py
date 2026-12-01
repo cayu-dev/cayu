@@ -14,7 +14,7 @@ from cayu.cli import _cloud_api, main
 from cayu.cli import cloud as cloud_cli
 from cayu.cli._cloud_api import CloudApiClient
 
-_AGENT = "/v1/compass/agents/acme-scout"
+_AGENT = "/v1/compass/agents/acme-agent"
 # Cloud's paged listings of the Organization's findings and passes.
 _PAGES = "/v1/compass"
 
@@ -94,15 +94,15 @@ def test_cloud_help_lists_compass(capsys: pytest.CaptureFixture[str]) -> None:
 def test_enroll_sends_only_the_given_options_with_the_login_and_prints_the_key(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    enrollment = {"application_id": "acme-scout", "enrollment": {"state": "enrolled"}}
+    enrollment = {"application_id": "acme-agent", "enrollment": {"state": "enrolled"}}
     fake = cloud({("PUT", _AGENT): [httpx.Response(200, json=enrollment)]})
 
     code, output = _run(
         [
             "enroll",
-            "acme-scout",
+            "acme-agent",
             "--agent",
-            "scout",
+            "finder",
             "--agent",
             "filer",
             "--allow-model-runs",
@@ -128,7 +128,7 @@ def test_enroll_sends_only_the_given_options_with_the_login_and_prints_the_key(
     assert request.headers["Idempotency-Key"] == key
     assert fake.bodies() == [
         {
-            "agents": ["scout", "filer"],
+            "agents": ["finder", "filer"],
             "allow_model_runs": True,
             "api_path": "/cayu/api",
             "fork_budget_usd": "2.50",
@@ -153,18 +153,18 @@ _SINGLE_AGENT_CLOUD_REFUSAL = httpx.Response(
 def test_enroll_falls_back_to_one_agent_on_a_cloud_without_several_agents(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    enrollment = {"application_id": "acme-scout", "enrollment": {"agent": "scout"}}
+    enrollment = {"application_id": "acme-agent", "enrollment": {"agent": "finder"}}
     fake = cloud(
         {("PUT", _AGENT): [_SINGLE_AGENT_CLOUD_REFUSAL, httpx.Response(200, json=enrollment)]}
     )
 
-    code, output = _run(["enroll", "acme-scout", "--agent", "scout", "--min-runs", "3"], capsys)
+    code, output = _run(["enroll", "acme-agent", "--agent", "finder", "--min-runs", "3"], capsys)
 
     assert code == 0
     assert output["result"] == enrollment
     assert fake.bodies() == [
-        {"agents": ["scout"], "min_runs": 3},
-        {"agent": "scout", "min_runs": 3},
+        {"agents": ["finder"], "min_runs": 3},
+        {"agent": "finder", "min_runs": 3},
     ]
     keys = {request.headers["Idempotency-Key"] for request in fake.requests}
     assert keys == {output["idempotency_key"]}
@@ -176,7 +176,7 @@ def test_enroll_of_several_agents_on_a_cloud_without_them_says_so(
     fake = cloud({("PUT", _AGENT): [_SINGLE_AGENT_CLOUD_REFUSAL]})
 
     code, output = _run(
-        ["enroll", "acme-scout", "--agent", "a1", "--agent", "a2", "--idempotency-key", "e-2"],
+        ["enroll", "acme-agent", "--agent", "a1", "--agent", "a2", "--idempotency-key", "e-2"],
         capsys,
     )
 
@@ -190,11 +190,11 @@ def test_enroll_of_several_agents_on_a_cloud_without_them_says_so(
 
 
 def test_enroll_reports_agents_required(cloud, capsys: pytest.CaptureFixture[str]) -> None:
-    message = "Agent acme-scout watches several agents; name every one to keep in agents."
+    message = "Agent acme-agent watches several agents; name every one to keep in agents."
     detail = {"code": "agents_required", "message": message}
     cloud({("PUT", _AGENT): [httpx.Response(409, json={"detail": detail})]})
 
-    code, output = _run(["enroll", "acme-scout", "--agent", "scout"], capsys)
+    code, output = _run(["enroll", "acme-agent", "--agent", "finder"], capsys)
 
     assert code == 2
     assert output["error"]["code"] == "agents_required"
@@ -218,7 +218,7 @@ def test_enroll_refusal_reports_clouds_code_message_and_the_key(
     )
 
     code, output = _run(
-        ["enroll", "acme-scout", "--agent", "scout", "--idempotency-key", "enroll-1"], capsys
+        ["enroll", "acme-agent", "--agent", "finder", "--idempotency-key", "enroll-1"], capsys
     )
 
     assert code == 2
@@ -241,7 +241,7 @@ def test_an_undocumented_refusal_keeps_its_message_private(
         }
     )
 
-    code, output = _run(["show", "acme-scout"], capsys)
+    code, output = _run(["show", "acme-agent"], capsys)
 
     assert code == 2
     assert output["error"] == {
@@ -254,7 +254,7 @@ def test_reads_call_the_compass_routes(cloud, capsys: pytest.CaptureFixture[str]
     fake = cloud(
         {
             ("GET", "/v1/compass/agents"): [httpx.Response(200, json={"items": []})],
-            ("GET", _AGENT): [httpx.Response(200, json={"application_id": "acme-scout"})],
+            ("GET", _AGENT): [httpx.Response(200, json={"application_id": "acme-agent"})],
             ("GET", f"{_AGENT}/jobs/job%2F1"): [httpx.Response(200, json={"job_id": "job/1"})],
             ("GET", f"{_AGENT}/missions?status=ready"): [
                 httpx.Response(200, json={"items": [], "start_problem": None})
@@ -270,12 +270,12 @@ def test_reads_call_the_compass_routes(cloud, capsys: pytest.CaptureFixture[str]
     operations = []
     for arguments in (
         ["agents"],
-        ["show", "acme-scout"],
-        ["job", "acme-scout", "job/1"],
-        ["missions", "acme-scout", "--status", "ready"],
-        ["findings", "list", "acme-scout", "--status", "proposed", "--agent", "filer", "--json"],
-        ["findings", "show", "acme-scout", "fnd_1"],
-        ["disable", "acme-scout"],
+        ["show", "acme-agent"],
+        ["job", "acme-agent", "job/1"],
+        ["missions", "acme-agent", "--status", "ready"],
+        ["findings", "list", "acme-agent", "--status", "proposed", "--agent", "filer", "--json"],
+        ["findings", "show", "acme-agent", "fnd_1"],
+        ["disable", "acme-agent"],
     ):
         code, output = _run(arguments, capsys)
         assert code == 0
@@ -312,14 +312,14 @@ def test_findings_accept_and_dismiss_send_the_review(
         [
             "findings",
             "accept",
-            "acme-scout",
+            "acme-agent",
             "fnd_1",
             "--note",
             "Worth trying",
             "--expected-effect",
             "Fewer retries",
             "--anatomy",
-            "prompts/scout.md",
+            "prompts/finder.md",
             "--anatomy",
             "tools/search.py",
             "--case",
@@ -330,7 +330,7 @@ def test_findings_accept_and_dismiss_send_the_review(
         capsys,
     )
     dismiss_code, dismissed = _run(
-        ["findings", "dismiss", "acme-scout", "fnd_2", "--note", "Expected behavior", "--json"],
+        ["findings", "dismiss", "acme-agent", "fnd_2", "--note", "Expected behavior", "--json"],
         capsys,
     )
 
@@ -340,7 +340,7 @@ def test_findings_accept_and_dismiss_send_the_review(
     assert dismissed["idempotency_key"].startswith("compass-findings.dismiss-")
     assert fake.bodies() == [
         {
-            "affected_anatomy": ["prompts/scout.md", "tools/search.py"],
+            "affected_anatomy": ["prompts/finder.md", "tools/search.py"],
             "development_cases": ["case-1"],
             "expected_effect": "Fewer retries",
             "note": "Worth trying",
@@ -366,7 +366,7 @@ def test_pass_waits_for_the_job_and_rides_out_a_brief_outage(
         }
     )
 
-    code, output = _run(["pass", "acme-scout", "--wait", "--poll-seconds", "1"], capsys)
+    code, output = _run(["pass", "acme-agent", "--wait", "--poll-seconds", "1"], capsys)
 
     assert code == 0
     assert output["operation"] == "compass.pass"
@@ -379,25 +379,25 @@ def test_verify_for_one_agent_waits_for_every_queued_job(
 ) -> None:
     monkeypatch.setattr("cayu.cli._cloud_compass.time.sleep", lambda _seconds: None)
     queued = [
-        {"job_id": "job_a", "agent": "scout", "status": "queued"},
+        {"job_id": "job_a", "agent": "finder", "status": "queued"},
         {"job_id": "job_b", "agent": "filer", "status": "succeeded"},
     ]
     finished = {**queued[0], "status": "succeeded"}
     fake = cloud(
         {
-            ("POST", f"{_AGENT}/verify?agent=scout"): [
+            ("POST", f"{_AGENT}/verify?agent=finder"): [
                 httpx.Response(202, json={**queued[0], "jobs": queued})
             ],
             ("GET", f"{_AGENT}/jobs/job_a"): [httpx.Response(200, json=finished)],
         }
     )
 
-    code, output = _run(["verify", "acme-scout", "--agent", "scout", "--wait"], capsys)
+    code, output = _run(["verify", "acme-agent", "--agent", "finder", "--wait"], capsys)
 
     assert code == 0
     assert output["result"] == {**finished, "jobs": [finished, queued[1]]}
     assert [request.url.raw_path.decode() for request in fake.requests] == [
-        f"{_AGENT}/verify?agent=scout",
+        f"{_AGENT}/verify?agent=finder",
         f"{_AGENT}/jobs/job_a",
     ]
 
@@ -423,7 +423,7 @@ def test_verify_wait_fails_when_a_job_it_waited_for_failed(
         }
     )
 
-    code, output = _run(["verify", "acme-scout", "--wait", "--idempotency-key", "verify-2"], capsys)
+    code, output = _run(["verify", "acme-agent", "--wait", "--idempotency-key", "verify-2"], capsys)
 
     assert code == 2
     assert output["ok"] is False
@@ -456,7 +456,7 @@ def test_pass_wait_fails_with_the_error_of_the_job_it_waited_for(
         }
     )
 
-    code, output = _run(["pass", "acme-scout", "--wait", "--poll-seconds", "1"], capsys)
+    code, output = _run(["pass", "acme-agent", "--wait", "--poll-seconds", "1"], capsys)
 
     assert code == 2
     assert output["ok"] is False
@@ -473,7 +473,7 @@ def test_pass_without_wait_prints_a_failed_job_without_failing(
     failed = {"job_id": "job_5", "status": "failed", "error": None}
     cloud({("POST", f"{_AGENT}/passes"): [httpx.Response(202, json=failed)]})
 
-    code, output = _run(["pass", "acme-scout"], capsys)
+    code, output = _run(["pass", "acme-agent"], capsys)
 
     assert (code, output["result"]) == (0, failed)
 
@@ -498,7 +498,7 @@ def test_verify_wait_times_out_with_the_job_command(
     code, output = _run(
         [
             "verify",
-            "acme-scout",
+            "acme-agent",
             "--wait",
             "--poll-seconds",
             "5",
@@ -518,7 +518,7 @@ def test_verify_wait_times_out_with_the_job_command(
         "job_ids": ["job_2"],
         "message": (
             "Job job_2 didn't finish within 25 seconds; read it later with "
-            "`cayu cloud compass job acme-scout JOB_ID`, or repeat the command with its "
+            "`cayu cloud compass job acme-agent JOB_ID`, or repeat the command with its "
             "idempotency key."
         ),
     }
@@ -537,7 +537,7 @@ def test_a_wait_that_runs_out_of_retries_keeps_the_key_of_the_queued_pass(
         }
     )
 
-    code, output = _run(["pass", "acme-scout", "--wait", "--poll-seconds", "1"], capsys)
+    code, output = _run(["pass", "acme-agent", "--wait", "--poll-seconds", "1"], capsys)
 
     assert code == 2
     assert output["error"]["message"] == "Cayu Cloud API returned HTTP 503."
@@ -568,7 +568,7 @@ def test_waiting_for_several_jobs_sleeps_once_per_round(
     )
 
     code, output = _run(
-        ["pass", "acme-scout", "--wait", "--poll-seconds", "5", "--wait-seconds", "10"], capsys
+        ["pass", "acme-agent", "--wait", "--poll-seconds", "5", "--wait-seconds", "10"], capsys
     )
 
     assert code == 0
@@ -603,7 +603,7 @@ def _finding(
         "dimension": dimension,
         "score": score,
         "status": status,
-        "agent": "scout",
+        "agent": "finder",
         "ledger_rows": [{"kind": step, "name": tool, "runs": 9, "sessions": 3}],
     }
 
@@ -638,7 +638,7 @@ def test_findings_list_sends_the_filters_and_prints_what_cloud_matched(
             "compass",
             "findings",
             "list",
-            "acme-scout",
+            "acme-agent",
             "--status",
             "proposed",
             "--rule",
@@ -673,7 +673,7 @@ def test_findings_list_sends_the_filters_and_prints_what_cloud_matched(
         "9",
         "repeated_tool",
         "search",
-        "scout",
+        "finder",
     ]
     assert out.splitlines()[-1] == "1 of 2 findings."
 
@@ -689,7 +689,7 @@ def test_findings_list_filters_itself_on_a_cloud_that_answers_every_finding(
                 httpx.Response(200, json=every)
             ],
             # A Cloud from before paging ignores `limit` there and answers no total.
-            ("GET", f"{_PAGES}/findings?agent=acme-scout&limit=3"): [
+            ("GET", f"{_PAGES}/findings?agent=acme-agent&limit=3"): [
                 httpx.Response(200, json={"findings": _FINDINGS})
             ],
             ("GET", f"{_AGENT}/findings?limit=3"): [httpx.Response(200, json=every)],
@@ -698,7 +698,7 @@ def test_findings_list_filters_itself_on_a_cloud_that_answers_every_finding(
     )
 
     def listed(*options: str) -> tuple[list[str], int]:
-        code, output = _run(["findings", "list", "acme-scout", *options, "--json"], capsys)
+        code, output = _run(["findings", "list", "acme-agent", *options, "--json"], capsys)
         assert code == 0
         result = output["result"]
         return [item["finding_id"] for item in result["items"]], result["total"]
@@ -716,7 +716,7 @@ def test_findings_summary_counts_by_rule_and_tool(
 ) -> None:
     cloud({("GET", f"{_AGENT}/findings"): [httpx.Response(200, json={"items": _FINDINGS})]})
 
-    code, output = _run(["findings", "list", "acme-scout", "--summary", "--json"], capsys)
+    code, output = _run(["findings", "list", "acme-agent", "--summary", "--json"], capsys)
 
     assert code == 0
     assert output["operation"] == "compass.findings.summary"
@@ -739,14 +739,14 @@ def test_findings_summary_counts_by_rule_and_tool(
         ("repeated_tool", "fetch"),
     ]
 
-    assert main(["cloud", "compass", "findings", "list", "acme-scout", "--summary"]) == 0
+    assert main(["cloud", "compass", "findings", "list", "acme-agent", "--summary"]) == 0
     table = capsys.readouterr().out.splitlines()
     assert table[0].split()[:3] == ["RULE", "TOOL", "DIMENSION"]
     assert table[1].split() == ["repeated_tool", "search", "time", "3", "2", "0", "1", "9"]
     assert table[-1] == "7 findings."
 
     code, output = _run(
-        ["findings", "list", "acme-scout", "--summary", "--limit", "2", "--json"], capsys
+        ["findings", "list", "acme-agent", "--summary", "--limit", "2", "--json"], capsys
     )
     assert (code, output["error"]["category"]) == (2, "invalid_input")
 
@@ -789,7 +789,7 @@ def test_bulk_dismiss_sends_a_rules_proposed_findings_in_batches_under_one_key(
         [
             "findings",
             "dismiss",
-            "acme-scout",
+            "acme-agent",
             "--rule",
             "repeated_tool",
             "--note",
@@ -839,7 +839,7 @@ def test_bulk_dismiss_prints_how_many_it_dismissed_and_repeats_as_a_no_op(
         "compass",
         "findings",
         "dismiss",
-        "acme-scout",
+        "acme-agent",
         "--rule",
         "repeated_tool",
         "--note",
@@ -899,7 +899,7 @@ def test_bulk_dismiss_falls_back_to_one_at_a_time_on_a_cloud_without_the_bulk_ro
             "compass",
             "findings",
             "dismiss",
-            "acme-scout",
+            "acme-agent",
             "--rule",
             "repeated_tool",
             "--note",
@@ -939,7 +939,7 @@ def test_bulk_dismiss_asks_first_and_dismisses_nothing_without_a_yes(
             ],
         }
     )
-    command = ["dismiss", "acme-scout", "--rule", "repeated_tool", "--note", "Noise.", "--json"]
+    command = ["dismiss", "acme-agent", "--rule", "repeated_tool", "--note", "Noise.", "--json"]
 
     class _Terminal:
         def __init__(self, answer: str, *, tty: bool = True) -> None:
@@ -959,7 +959,7 @@ def test_bulk_dismiss_asks_first_and_dismisses_nothing_without_a_yes(
     monkeypatch.setattr("sys.stdin", _Terminal("n\n"))
     code = main(["cloud", "compass", "findings", *command])
     captured = capsys.readouterr()
-    assert "1 proposed findings of Agent acme-scout to dismiss:" in captured.err
+    assert "1 proposed findings of Agent acme-agent to dismiss:" in captured.err
     assert "Dismiss these 1 findings? [y/N]" in captured.err
     assert (code, json.loads(captured.out)["error"]["category"]) == (2, "not_confirmed")
     assert all(request.method == "GET" for request in fake.requests)
@@ -991,7 +991,7 @@ def test_bulk_dismiss_that_fails_partway_says_how_many_it_dismissed(
             "compass",
             "findings",
             "dismiss",
-            "acme-scout",
+            "acme-agent",
             "--rule",
             "repeated_tool",
             "--note",
@@ -1048,7 +1048,7 @@ def test_bulk_dismiss_keeps_its_count_and_key_when_the_login_fails_to_refresh_pa
         [
             "findings",
             "dismiss",
-            "acme-scout",
+            "acme-agent",
             "--rule",
             "repeated_tool",
             "--note",
@@ -1083,7 +1083,7 @@ def test_dismiss_takes_a_finding_id_or_a_rule(
 ) -> None:
     cloud({})
     code, output = _run(
-        ["findings", "dismiss", "acme-scout", *options, "--note", "x", "--json"], capsys
+        ["findings", "dismiss", "acme-agent", *options, "--note", "x", "--json"], capsys
     )
 
     assert (code, output["error"]["category"]) == (2, "invalid_input")
@@ -1121,17 +1121,17 @@ def test_a_findings_sessions_are_listed_in_full_and_show_says_its_a_sample(
         }
     )
 
-    code, shown = _run(["findings", "show", "acme-scout", "fnd_1"], capsys)
+    code, shown = _run(["findings", "show", "acme-agent", "fnd_1"], capsys)
     assert code == 0
     assert shown["result"]["sessions_cited"].startswith("2 of 3;")
 
-    code, listed = _run(["findings", "sessions", "acme-scout", "fnd_1"], capsys)
+    code, listed = _run(["findings", "sessions", "acme-agent", "fnd_1"], capsys)
     assert code == 0
     result = listed["result"]
     assert [row["session_id"] for row in result["sessions"]] == ["s3", "s2", "s1"]
     assert (result["total"], result["complete"]) == (3, True)
 
-    code, latest = _run(["findings", "sessions", "acme-scout", "fnd_1", "--limit", "1"], capsys)
+    code, latest = _run(["findings", "sessions", "acme-agent", "fnd_1", "--limit", "1"], capsys)
     assert code == 0
     assert [row["session_id"] for row in latest["result"]["sessions"]] == ["s3"]
     assert latest["result"]["complete"] is False
@@ -1148,7 +1148,7 @@ def test_an_older_cloud_says_it_cant_list_a_findings_sessions(
         }
     )
 
-    code, output = _run(["findings", "sessions", "acme-scout", "fnd_1"], capsys)
+    code, output = _run(["findings", "sessions", "acme-agent", "fnd_1"], capsys)
     assert code != 0
     assert output["error"]["category"] == "finding_sessions_unavailable"
 
@@ -1164,7 +1164,7 @@ def test_clouds_own_404_codes_for_a_findings_sessions_are_kept(
         }
     )
 
-    code, output = _run(["findings", "sessions", "acme-scout", "fnd_1"], capsys)
+    code, output = _run(["findings", "sessions", "acme-agent", "fnd_1"], capsys)
     assert code != 0
     assert output["error"]["category"] != "finding_sessions_unavailable"
 
@@ -1178,7 +1178,7 @@ def test_findings_list_pages_by_status_and_kind_and_prints_the_next_cursor(
 ) -> None:
     """--limit keeps the N strongest findings and returns a cursor to continue after them."""
 
-    paged = f"{_PAGES}/findings?agent=acme-scout&status=proposed&kind=agent_change"
+    paged = f"{_PAGES}/findings?agent=acme-agent&status=proposed&kind=agent_change"
     first, second = _FINDINGS[:2], _FINDINGS[2:3]
     fake = cloud(
         {
@@ -1188,7 +1188,7 @@ def test_findings_list_pages_by_status_and_kind_and_prints_the_next_cursor(
     )
     options = ["--status", "proposed", "--kind", "agent_change", "--limit", "2"]
 
-    assert main(["cloud", "compass", "findings", "list", "acme-scout", *options]) == 0
+    assert main(["cloud", "compass", "findings", "list", "acme-agent", *options]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert [line.split()[0] for line in lines[1:3]] == ["f-1", "f-2"]
     # The SCORE column shows the score each paged finding carries.
@@ -1199,7 +1199,7 @@ def test_findings_list_pages_by_status_and_kind_and_prints_the_next_cursor(
     ]
 
     code, output = _run(
-        ["findings", "list", "acme-scout", *options, "--cursor", "c-2", "--json"], capsys
+        ["findings", "list", "acme-agent", *options, "--cursor", "c-2", "--json"], capsys
     )
     assert code == 0
     assert output["operation"] == "compass.findings.list"
@@ -1213,7 +1213,7 @@ def test_findings_list_reads_a_large_limit_or_a_cursor_a_page_at_a_time(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
     many = [_finding(f"f-{index:03}") for index in range(260)]
-    paged = f"{_PAGES}/findings?agent=acme-scout"
+    paged = f"{_PAGES}/findings?agent=acme-agent"
     cloud(
         {
             ("GET", f"{paged}&limit=200"): [_page(many[:200], next_cursor="c-200", total=260)],
@@ -1226,13 +1226,13 @@ def test_findings_list_reads_a_large_limit_or_a_cursor_a_page_at_a_time(
         }
     )
 
-    code, output = _run(["findings", "list", "acme-scout", "--limit", "250", "--json"], capsys)
+    code, output = _run(["findings", "list", "acme-agent", "--limit", "250", "--json"], capsys)
     assert code == 0
     result = output["result"]
     assert (len(result["items"]), result["total"], result["next_cursor"]) == (250, 260, "c-250")
 
     # A cursor without --limit lists every finding after it.
-    code, output = _run(["findings", "list", "acme-scout", "--cursor", "c-200", "--json"], capsys)
+    code, output = _run(["findings", "list", "acme-agent", "--cursor", "c-200", "--json"], capsys)
     assert code == 0
     result = output["result"]
     assert (len(result["items"]), result["next_cursor"]) == (60, None)
@@ -1250,7 +1250,7 @@ def test_findings_list_without_paging_options_reads_the_agents_findings_with_sco
     )
 
     code, output = _run(
-        ["findings", "list", "acme-scout", "--status", "proposed", "--json"], capsys
+        ["findings", "list", "acme-agent", "--status", "proposed", "--json"], capsys
     )
 
     assert code == 0
@@ -1264,7 +1264,7 @@ def test_findings_list_without_paging_options_reads_the_agents_findings_with_sco
     [
         (["--cursor", "c-1", "--rule", "repeated_tool"], "--cursor can't be combined with --rule"),
         (["--kind", "agent_change", "--tool", "search"], "--kind can't be combined with --tool"),
-        (["--cursor", "c-1", "--agent", "scout"], "Cloud pages findings by --status and --kind"),
+        (["--cursor", "c-1", "--agent", "finder"], "Cloud pages findings by --status and --kind"),
         (["--summary", "--cursor", "c-1"], "leave out --cursor"),
     ],
 )
@@ -1273,7 +1273,7 @@ def test_findings_list_refuses_a_cursor_or_kind_with_filters_cloud_cant_page(
 ) -> None:
     fake = cloud({})
 
-    code, output = _run(["findings", "list", "acme-scout", *options, "--json"], capsys)
+    code, output = _run(["findings", "list", "acme-agent", *options, "--json"], capsys)
 
     assert (code, output["error"]["category"]) == (2, "invalid_input")
     assert message in output["error"]["message"]
@@ -1285,13 +1285,13 @@ def test_findings_list_with_a_cursor_on_a_cloud_that_cant_page_says_so(
 ) -> None:
     cloud(
         {
-            ("GET", f"{_PAGES}/findings?agent=acme-scout&limit=200&cursor=c-1"): [
+            ("GET", f"{_PAGES}/findings?agent=acme-agent&limit=200&cursor=c-1"): [
                 httpx.Response(200, json={"findings": _FINDINGS})
             ]
         }
     )
 
-    code, output = _run(["findings", "list", "acme-scout", "--cursor", "c-1", "--json"], capsys)
+    code, output = _run(["findings", "list", "acme-agent", "--cursor", "c-1", "--json"], capsys)
 
     assert code == 2
     assert output["error"]["category"] == "compass_paging_unavailable"
@@ -1303,13 +1303,13 @@ def test_a_cursor_cloud_refuses_is_reported_with_its_code(
     refusal = {"detail": {"code": "invalid_cursor", "message": "Compass could not accept it."}}
     cloud(
         {
-            ("GET", f"{_PAGES}/passes?agent=acme-scout&limit=20&cursor=bad"): [
+            ("GET", f"{_PAGES}/passes?agent=acme-agent&limit=20&cursor=bad"): [
                 httpx.Response(422, json=refusal)
             ]
         }
     )
 
-    code, output = _run(["passes", "list", "acme-scout", "--cursor", "bad", "--json"], capsys)
+    code, output = _run(["passes", "list", "acme-agent", "--cursor", "bad", "--json"], capsys)
 
     assert code == 2
     assert output["error"]["code"] == "invalid_cursor"
@@ -1319,8 +1319,8 @@ def test_a_cursor_cloud_refuses_is_reported_with_its_code(
 def _passes(count: int, *, start: int = 0) -> list[dict[str, Any]]:
     return [
         {
-            "enrollment_id": "acme-scout",
-            "agent": "scout",
+            "enrollment_id": "acme-agent",
+            "agent": "finder",
             "at": f"2026-11-{30 - index % 28:02}T10:00:00Z",
             "window_start": "2026-10-20T10:00:00Z",
             "window_end": "2026-11-03T10:00:00Z",
@@ -1335,7 +1335,7 @@ def _passes(count: int, *, start: int = 0) -> list[dict[str, Any]]:
 
 
 def test_passes_list_pages_through_every_pass(cloud, capsys: pytest.CaptureFixture[str]) -> None:
-    paged = f"{_PAGES}/passes?agent=acme-scout"
+    paged = f"{_PAGES}/passes?agent=acme-agent"
     mission = {**_passes(1)[0], "mission": {"mission_id": "msn_1", "status": "started"}}
     fake = cloud(
         {
@@ -1351,21 +1351,21 @@ def test_passes_list_pages_through_every_pass(cloud, capsys: pytest.CaptureFixtu
         }
     )
 
-    assert main(["cloud", "compass", "passes", "list", "acme-scout"]) == 0
+    assert main(["cloud", "compass", "passes", "list", "acme-agent"]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert lines[0].split()[:2] == ["AT", "AGENT"]
     assert lines[1].split()[-2:] == ["msn_1", "(started)"]
-    assert lines[2].split()[1:6] == ["scout", "2026-10-20T10:00:00Z", "40", "2", "1"]
+    assert lines[2].split()[1:6] == ["finder", "2026-10-20T10:00:00Z", "40", "2", "1"]
     assert lines[-1] == "More passes follow: pass --cursor p-20, or --all."
 
     code, output = _run(
-        ["passes", "list", "acme-scout", "--cursor", "p-20", "--all", "--json"], capsys
+        ["passes", "list", "acme-agent", "--cursor", "p-20", "--all", "--json"], capsys
     )
     assert code == 0
     assert output["operation"] == "compass.passes.list"
     result = output["result"]
     assert (len(result["items"]), result["next_cursor"]) == (105, None)
-    assert result["application_id"] == "acme-scout"
+    assert result["application_id"] == "acme-agent"
     # This Cloud doesn't count passes.
     assert result["total"] is None
     assert len(fake.requests) == 3
@@ -1374,7 +1374,7 @@ def test_passes_list_pages_through_every_pass(cloud, capsys: pytest.CaptureFixtu
 def test_passes_list_prints_the_total_cloud_counts(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    paged = f"{_PAGES}/passes?agent=acme-scout"
+    paged = f"{_PAGES}/passes?agent=acme-agent"
     cloud(
         {
             ("GET", f"{paged}&limit=2"): [
@@ -1389,23 +1389,23 @@ def test_passes_list_prints_the_total_cloud_counts(
         }
     )
 
-    assert main(["cloud", "compass", "passes", "list", "acme-scout", "--limit", "2"]) == 0
+    assert main(["cloud", "compass", "passes", "list", "acme-agent", "--limit", "2"]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert lines[-3:] == ["", "2 of 3 passes.", "More passes follow: pass --cursor p-2, or --all."]
 
     assert (
-        main(["cloud", "compass", "passes", "list", "acme-scout", "--cursor", "p-2", "--all"]) == 0
+        main(["cloud", "compass", "passes", "list", "acme-agent", "--cursor", "p-2", "--all"]) == 0
     )
     lines = capsys.readouterr().out.splitlines()
     assert lines[-2:] == ["", "1 of 3 passes."]
 
     code, output = _run(
-        ["passes", "list", "acme-scout", "--cursor", "p-2", "--all", "--json"], capsys
+        ["passes", "list", "acme-agent", "--cursor", "p-2", "--all", "--json"], capsys
     )
     assert (code, output["result"]["total"]) == (0, 3)
 
     # A total no count can be is refused.
-    code, output = _run(["passes", "list", "acme-scout", "--json"], capsys)
+    code, output = _run(["passes", "list", "acme-agent", "--json"], capsys)
     assert (code, output["error"]["category"]) == (2, "api_response_invalid")
 
 
@@ -1414,17 +1414,17 @@ def test_passes_list_takes_a_limit_or_all_but_not_both(
 ) -> None:
     cloud(
         {
-            ("GET", f"{_PAGES}/passes?agent=acme-scout&limit=3"): [
+            ("GET", f"{_PAGES}/passes?agent=acme-agent&limit=3"): [
                 httpx.Response(200, json={"passes": _passes(3), "next_cursor": None})
             ]
         }
     )
 
-    code, output = _run(["passes", "list", "acme-scout", "--limit", "3", "--json"], capsys)
+    code, output = _run(["passes", "list", "acme-agent", "--limit", "3", "--json"], capsys)
     assert code == 0
     assert len(output["result"]["items"]) == 3
 
-    code, output = _run(["passes", "list", "acme-scout", "--limit", "3", "--all", "--json"], capsys)
+    code, output = _run(["passes", "list", "acme-agent", "--limit", "3", "--all", "--json"], capsys)
     assert (code, output["error"]["category"]) == (2, "invalid_input")
 
 
@@ -1433,13 +1433,13 @@ def test_passes_list_on_a_cloud_that_cant_page_them_says_so(
 ) -> None:
     cloud(
         {
-            ("GET", f"{_PAGES}/passes?agent=acme-scout&limit=20"): [
+            ("GET", f"{_PAGES}/passes?agent=acme-agent&limit=20"): [
                 httpx.Response(200, json={"passes": _passes(2)})
             ]
         }
     )
 
-    code, output = _run(["passes", "list", "acme-scout", "--json"], capsys)
+    code, output = _run(["passes", "list", "acme-agent", "--json"], capsys)
 
     assert code == 2
     assert output["error"]["category"] == "compass_paging_unavailable"
@@ -1449,8 +1449,8 @@ def test_passes_list_on_a_cloud_that_cant_page_them_says_so(
 def test_a_page_that_repeats_a_cursor_is_refused_even_at_the_limit(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    paged = f"{_PAGES}/passes?agent=acme-scout"
-    findings = f"{_PAGES}/findings?agent=acme-scout"
+    paged = f"{_PAGES}/passes?agent=acme-agent"
+    findings = f"{_PAGES}/findings?agent=acme-agent"
     cloud(
         {
             ("GET", f"{paged}&limit=100"): [
@@ -1465,11 +1465,11 @@ def test_a_page_that_repeats_a_cursor_is_refused_even_at_the_limit(
         }
     )
 
-    code, output = _run(["passes", "list", "acme-scout", "--limit", "200", "--json"], capsys)
+    code, output = _run(["passes", "list", "acme-agent", "--limit", "200", "--json"], capsys)
     assert (code, output["error"]["category"]) == (2, "api_response_invalid")
 
     # The cursor a listing resumes from counts too.
-    code, output = _run(["findings", "list", "acme-scout", "--cursor", "c-1", "--json"], capsys)
+    code, output = _run(["findings", "list", "acme-agent", "--cursor", "c-1", "--json"], capsys)
     assert (code, output["error"]["category"]) == (2, "api_response_invalid")
 
 
@@ -1493,9 +1493,9 @@ def test_grants_reads_call_the_proposal_routes(cloud, capsys: pytest.CaptureFixt
 
     operations = []
     for arguments in (
-        ["list", "acme-scout", "--status", "proposed", "--status", "live", "--agent", "filer"],
-        ["show", "acme-scout", "grant/1"],
-        ["show", "acme-scout", "--finding", "fnd_1"],
+        ["list", "acme-agent", "--status", "proposed", "--status", "live", "--agent", "filer"],
+        ["show", "acme-agent", "grant/1"],
+        ["show", "acme-agent", "--finding", "fnd_1"],
     ):
         code, output = _run(["grants", *arguments], capsys)
         assert code == 0
@@ -1512,7 +1512,7 @@ def test_grants_show_takes_a_proposal_or_a_finding(
 ) -> None:
     fake = cloud({})
 
-    code, output = _run(["grants", "show", "acme-scout", *arguments], capsys)
+    code, output = _run(["grants", "show", "acme-agent", *arguments], capsys)
 
     assert code == 2
     assert "PROPOSAL_ID or --finding" in output["error"]["message"]
@@ -1530,12 +1530,12 @@ def test_grants_propose_sends_only_the_given_options_and_prints_the_key(
         }
     )
 
-    plain_code, plain = _run(["grants", "propose", "acme-scout", "fnd_1"], capsys)
+    plain_code, plain = _run(["grants", "propose", "acme-agent", "fnd_1"], capsys)
     code, output = _run(
         [
             "grants",
             "propose",
-            "acme-scout",
+            "acme-agent",
             "fnd_1",
             "--sample-rate-bps",
             "500",
@@ -1550,7 +1550,7 @@ def test_grants_propose_sends_only_the_given_options_and_prints_the_key(
         capsys,
     )
     timed_code, _timed = _run(
-        ["grants", "propose", "acme-scout", "fnd_1", "--expires-in-seconds", "3600"], capsys
+        ["grants", "propose", "acme-agent", "fnd_1", "--expires-in-seconds", "3600"], capsys
     )
 
     assert (plain_code, code, timed_code) == (0, 0, 0)
@@ -1582,10 +1582,10 @@ def test_grants_decisions_send_the_note(cloud, capsys: pytest.CaptureFixture[str
 
     operations = []
     for arguments in (
-        ["approve", "acme-scout", "grant-1"],
-        ["reject", "acme-scout", "grant-1", "--note", "Too wide"],
-        ["revoked", "acme-scout", "grant-1", "--note", "Revoked on the Agent"],
-        ["keep", "acme-scout", "grant-1", "--note", "The corrections were a test"],
+        ["approve", "acme-agent", "grant-1"],
+        ["reject", "acme-agent", "grant-1", "--note", "Too wide"],
+        ["revoked", "acme-agent", "grant-1", "--note", "Revoked on the Agent"],
+        ["keep", "acme-agent", "grant-1", "--note", "The corrections were a test"],
     ):
         code, output = _run(["grants", *arguments], capsys)
         assert code == 0
@@ -1612,7 +1612,7 @@ def test_rejecting_or_keeping_a_grant_needs_a_reason(
 ) -> None:
     fake = cloud({})
 
-    code, output = _run(["grants", decision, "acme-scout", "grant-1"], capsys)
+    code, output = _run(["grants", decision, "acme-agent", "grant-1"], capsys)
 
     assert code == 2
     assert "--note" in output["error"]["message"]
@@ -1645,7 +1645,7 @@ def test_a_decision_on_a_changed_proposal_says_what_it_is_now(
     )
 
     code, output = _run(
-        ["grants", "reject", "acme-scout", "grant-1", "--note", "No", "--idempotency-key", "r-1"],
+        ["grants", "reject", "acme-agent", "grant-1", "--note", "No", "--idempotency-key", "r-1"],
         capsys,
     )
 
@@ -1674,7 +1674,7 @@ def test_a_refused_proposal_reports_clouds_code_and_message(
     )
 
     exit_code, output = _run(
-        ["grants", "propose", "acme-scout", "fnd_1", "--idempotency-key", "p-1"], capsys
+        ["grants", "propose", "acme-agent", "fnd_1", "--idempotency-key", "p-1"], capsys
     )
 
     assert exit_code == 2
@@ -1700,11 +1700,11 @@ def test_an_older_cloud_says_it_has_no_grant_proposals(
         }
     )
 
-    read_code, read = _run(["grants", "list", "acme-scout"], capsys)
+    read_code, read = _run(["grants", "list", "acme-agent"], capsys)
     write_code, written = _run(
-        ["grants", "approve", "acme-scout", "grant-1", "--idempotency-key", "a-1"], capsys
+        ["grants", "approve", "acme-agent", "grant-1", "--idempotency-key", "a-1"], capsys
     )
-    kept_code, kept = _run(["grants", "show", "acme-scout", "grant-2"], capsys)
+    kept_code, kept = _run(["grants", "show", "acme-agent", "grant-2"], capsys)
 
     assert (read_code, write_code, kept_code) == (2, 2, 2)
     assert read["error"]["category"] == "compass_grants_unavailable"

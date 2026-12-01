@@ -499,7 +499,7 @@ SCENARIOS = (
         (
             "tests/environments/test_docker_coding.py",
             "tests/test_immutable_inputs.py",
-            "tests/test_filesystem_lock.py",
+            "tests/core/test_filesystem_lock.py",
         ),
     ),
     Scenario(

@@ -23,7 +23,7 @@ _ERROR = {"code": "TimeoutExpired", "message": f"git fetch timed out with {_TOKE
 
 async def _fail(store, *task_ids: str) -> None:
     for task_id in task_ids:
-        await store.create_task(TaskCreate(task_id=task_id, type="scout_run"))
+        await store.create_task(TaskCreate(task_id=task_id, type="report_run"))
         await store.fail_task(task_id, dict(_ERROR))
 
 
@@ -84,8 +84,8 @@ def test_scrub_all_through_a_cloud_agent_follows_pages(served, capsys, monkeypat
     from cayu.cli import _task_failure_scrub
 
     monkeypatch.setattr(_task_failure_scrub, "MAX_TASK_FAILURE_SCRUB_PAGE", 2)
-    payload = _run(capsys, "--all", "--application", "scout")
-    assert payload["source"] == {"kind": "cayu_cloud", "application": "scout"}
+    payload = _run(capsys, "--all", "--application", "acme-agent")
+    assert payload["source"] == {"kind": "cayu_cloud", "application": "acme-agent"}
     assert payload["examined"] == 3 and payload["next_after"] is None
     assert [row["task_id"] for row in payload["tasks"]] == ["task-a", "task-b", "task-c"]
     for task_id in ("task-a", "task-b", "task-c"):

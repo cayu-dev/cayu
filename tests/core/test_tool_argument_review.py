@@ -124,11 +124,11 @@ def test_questions_in_dynamic_scope_require_explicit_attestation(tmp_path) -> No
 def test_long_arguments_are_split_and_the_rest_is_counted() -> None:
     body = "".join(f"line {n} <&> of the issue body\n" for n in range(4000))
     policy = ToolArgumentReview({"file_issue": ("title", "body")}, binding_key=KEY)
-    view = _view(policy, _source(("file_issue", {"title": "[scout] Lost job", "body": body})))
+    view = _view(policy, _source(("file_issue", {"title": "[bot] Lost job", "body": body})))
 
     assert view.status == "permitted", view
     shown = _shown(view)
-    assert shown[0] == ("title", "[scout] Lost job")
+    assert shown[0] == ("title", "[bot] Lost job")
     assert shown[1][0].startswith("body (1/")
     assert shown[-1][0] == "Not shown"
     shown_body = "".join(text for label, text in shown[1:-1])

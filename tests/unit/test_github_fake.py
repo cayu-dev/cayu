@@ -641,14 +641,14 @@ def test_a_test_adds_a_route_the_fake_lacks() -> None:
 
 def test_a_check_run_listing_reads_a_pulls_head_by_branch_and_reviews_by_author() -> None:
     fake = _fake()
-    pull = fake.add_pull(REPO, 7, head_ref="scout/fix-7")
+    pull = fake.add_pull(REPO, 7, head_ref="bot/fix-7")
     fake.add_check_run(
         REPO, pull.head_sha, "acme-reviewer", app_slug="acme-reviewer", output_title="5/5"
     )
     fake.add_review(REPO, 7, "acme-reviewer[bot]", state="APPROVED", body="5/5")
     gh = fake.client()
 
-    checks = run(gh.get(f"/repos/{REPO}/commits/scout/fix-7/check-runs"))
+    checks = run(gh.get(f"/repos/{REPO}/commits/bot/fix-7/check-runs"))
     reviews = run(gh.get(f"/repos/{REPO}/pulls/7/reviews"))
 
     assert [(c["app"]["slug"], c["output"]["title"]) for c in checks["check_runs"]] == [
@@ -756,7 +756,7 @@ def test_a_commits_combined_status_takes_each_contexts_latest() -> None:
 
 def test_the_pull_request_read_model_reads_a_pull_from_the_fake() -> None:
     fake = _fake()
-    pull = fake.add_pull(REPO, 7, behind_by=2, labels=["ready"], author="acme-scout[bot]")
+    pull = fake.add_pull(REPO, 7, behind_by=2, labels=["ready"], author="acme-agent[bot]")
     ci = fake.add_workflow_run(REPO, pull.head_sha, conclusion="failure")
     fake.add_check_run(REPO, pull.head_sha, "tests", run=ci, conclusion="failure")
     fake.add_status(REPO, pull.head_sha, "deploy", state="success")
@@ -765,7 +765,7 @@ def test_the_pull_request_read_model_reads_a_pull_from_the_fake() -> None:
 
     facts = run(github_pulls.read_pull(fake.client(read_only=True), REPO, 7))
 
-    assert (facts.state, facts.labels, facts.author) == ("open", ("ready",), "acme-scout[bot]")
+    assert (facts.state, facts.labels, facts.author) == ("open", ("ready",), "acme-agent[bot]")
     assert (facts.behind_by, facts.ahead_by, facts.gaps) == (2, 1, ())
     assert facts.checks.state == "failed"
     assert facts.checks.failed_names == ("tests",)
@@ -829,7 +829,7 @@ def test_the_pull_request_listing_reads_its_answer_from_on_graphql() -> None:
         "baseRefName": "main",
         "headRefName": "fix",
         "headRefOid": "a" * 40,
-        "author": {"__typename": "Bot", "login": "acme-scout"},
+        "author": {"__typename": "Bot", "login": "acme-agent"},
         "mergedBy": None,
         "labels": {"nodes": [{"name": "ready"}]},
         "assignees": {"nodes": []},
@@ -847,6 +847,6 @@ def test_the_pull_request_listing_reads_its_answer_from_on_graphql() -> None:
 
     assert listed.complete
     assert [(p.number, p.author, p.labels) for p in listed.pulls] == [
-        (7, "acme-scout[bot]", ("ready",))
+        (7, "acme-agent[bot]", ("ready",))
     ]
     assert not fake.unanswered

@@ -14,11 +14,11 @@ from cayu.cli import _cloud_api, main
 from cayu.cli import cloud as cloud_cli
 from cayu.cli._cloud_api import CloudApiClient
 
-_AGENT = "/v1/applications/acme-scout"
+_AGENT = "/v1/applications/acme-agent"
 _SANDBOXES = f"{_AGENT}/sandboxes"
 _LIST = ("GET", "/v1/applications?lifecycle=all")
-_AGENTS = httpx.Response(200, json={"items": [{"id": "acme-scout", "name": "Acme Scout"}]})
-_SELECTED = httpx.Response(200, json={"id": "acme-scout", "current_deployment_id": "dep_new"})
+_AGENTS = httpx.Response(200, json={"items": [{"id": "acme-agent", "name": "Acme Agent"}]})
+_SELECTED = httpx.Response(200, json={"id": "acme-agent", "current_deployment_id": "dep_new"})
 _CAPACITY = httpx.Response(
     200,
     json={
@@ -32,7 +32,7 @@ _CAPACITY = httpx.Response(
 def _sandbox(sandbox_id: str, **changes: object) -> dict[str, Any]:
     return {
         "id": sandbox_id,
-        "application_id": "acme-scout",
+        "application_id": "acme-agent",
         "image": "coding-python",
         "egress": {"mode": "none"},
         "status": "ready",
@@ -114,7 +114,7 @@ def cloud(
 
 
 def _run(arguments: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, str]:
-    code = main(["cloud", "sandboxes", *arguments, "--application", "Acme Scout"])
+    code = main(["cloud", "sandboxes", *arguments, "--application", "Acme Agent"])
     return code, capsys.readouterr().out
 
 
@@ -326,7 +326,7 @@ def test_a_refused_read_says_what_it_means(
         }
     )
 
-    code = main(["cloud", "sandboxes", "show", "sbx_x", "--application", "acme-scout", "--json"])
+    code = main(["cloud", "sandboxes", "show", "sbx_x", "--application", "acme-agent", "--json"])
 
     assert code != 0
     assert message in capsys.readouterr().out
@@ -466,7 +466,7 @@ def test_list_reports_no_totals_from_a_cloud_without_them(
 def test_list_checks_its_filters(
     capsys: pytest.CaptureFixture[str], arguments: list[str], message: str
 ) -> None:
-    code = main(["cloud", "sandboxes", "list", *arguments, "--application", "acme-scout"])
+    code = main(["cloud", "sandboxes", "list", *arguments, "--application", "acme-agent"])
 
     assert code != 0
     assert message in capsys.readouterr().out
@@ -651,7 +651,7 @@ def test_archives_says_when_none_are_kept(cloud, capsys: pytest.CaptureFixture[s
     assert code == 0
     assert out.splitlines() == [
         "Reuse: this Cayu Cloud keeps no copy-in archives.",
-        "No copy-in archives kept for acme-scout.",
+        "No copy-in archives kept for acme-agent.",
     ]
 
 

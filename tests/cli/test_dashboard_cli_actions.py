@@ -835,8 +835,8 @@ def test_archive_reaches_a_cloud_agent_through_its_api(monkeypatch, capsys):
         raising=False,
     )
     command = ["knowledge", "archive", "one", "--reason", "Stale", "--operation-id", "a"]
-    assert main([*command, "--application", "acme-scout", "--json"]) == 0
-    assert opened == ["acme-scout"]
+    assert main([*command, "--application", "acme-agent", "--json"]) == 0
+    assert opened == ["acme-agent"]
     assert calls == [
         (
             "/knowledge/one/retire",

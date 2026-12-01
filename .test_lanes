@@ -6379,6 +6379,7 @@
   "tests/runtime/test_execution_admission_dispatch.py::test_unobserved_remote_runner_fails_closed_only_for_required_dependencies[False-lambda_microvm]": null,
   "tests/runtime/test_execution_admission_dispatch.py::test_unobserved_remote_runner_fails_closed_only_for_required_dependencies[True-e2b]": null,
   "tests/runtime/test_execution_admission_dispatch.py::test_unobserved_remote_runner_fails_closed_only_for_required_dependencies[True-lambda_microvm]": null,
+  "tests/runtime/test_finalization_progress_publication.py::test_finished_binding_is_not_retried_after_progress_publication_failure": "general",
   "tests/runtime/test_finalization_progress_publication.py::test_progress_failure_preserves_completion_evidence": "general",
   "tests/runtime/test_runtime_approval_admission.py::test_cayu_app_resolving_tool_approval_restores_original_run_limits[False]": null,
   "tests/runtime/test_runtime_approval_admission.py::test_cayu_app_resolving_tool_approval_restores_original_run_limits[True]": null,
@@ -6532,7 +6533,6 @@
   "tests/server/test_usage_cost_details.py::test_postgres_cost_candidates_match_memory[rejected]": "postgres-conformance",
   "tests/server/test_usage_cost_details.py::test_postgres_cost_candidates_match_memory[tokens]": "postgres-conformance",
   "tests/server/test_usage_cost_details.py::test_unavailable_cost_ranking_is_explicit_token_fallback[memory-pricing1]": "general",
-  "tests/test_scout_finalization_progress.py::test_finished_binding_is_not_retried_after_progress_publication_failure": "general",
   "tests/workspaces/test_durable_local_workspace_branches.py::test_fresh_owner_recovers_open_branch_and_private_changes": null,
   "tests/workspaces/test_workspace_dependency_direction.py::test_workspace_package_does_not_import_runtime": null
  }

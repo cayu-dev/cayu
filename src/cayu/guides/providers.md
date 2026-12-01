@@ -251,7 +251,7 @@ from cayu.providers import RetryPolicy
 # That is longer than the default 300-second budget, so the budget is off for it.
 patient = RetryPolicy(max_attempts=10, initial_delay_s=5.0, max_delay_s=240.0)
 app = CayuApp(config=CayuConfig(run=RunDefaults(retry_policy=patient)))
-request = RunRequest(agent_name="scout", messages=[...], retry_policy=patient)
+request = RunRequest(agent_name="researcher", messages=[...], retry_policy=patient)
 ```
 
 Generated projects build their `CayuConfig` in `configuration/runtime.py`; keep

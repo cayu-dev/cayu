@@ -247,7 +247,7 @@ def test_own_tree_scope_covers_the_root_tree_and_hides_the_caller(
     backend: str, sqlite_resources
 ) -> None:
     async def scenario(store: SessionStore) -> None:
-        await _session(store, "root", agent="scout")
+        await _session(store, "root", agent="researcher")
         await _session(store, "hunter", agent="hunter", parent="root")
         await _session(store, "filter", agent="filter", parent="hunter")
         await _session(store, "elsewhere", agent="hunter")
@@ -283,21 +283,21 @@ def test_matching_scope_filters_by_agents_and_labels_and_excludes_labels(
     backend: str, sqlite_resources
 ) -> None:
     async def scenario(store: SessionStore) -> None:
-        await _session(store, "hunt-1", agent="hunter", labels={"app": "scout", "role": "hunter"})
-        await _session(store, "hunt-2", agent="hunter", labels={"app": "scout", "role": "hunter"})
-        await _session(store, "triage", agent="triager", labels={"app": "scout", "role": "triage"})
-        await _session(store, "verify", agent="verifier", labels={"app": "scout", "role": "verify"})
-        await _session(store, "verify-old", agent="verifier", labels={"app": "scout"})
+        await _session(store, "hunt-1", agent="hunter", labels={"app": "hunt", "role": "hunter"})
+        await _session(store, "hunt-2", agent="hunter", labels={"app": "hunt", "role": "hunter"})
+        await _session(store, "triage", agent="triager", labels={"app": "hunt", "role": "triage"})
+        await _session(store, "verify", agent="verifier", labels={"app": "hunt", "role": "verify"})
+        await _session(store, "verify-old", agent="verifier", labels={"app": "hunt"})
         await _session(store, "foreign", agent="hunter", labels={"app": "other"})
 
-        verifier = MatchingSessionAccess(labels={"app": "scout"}, exclude_labels={"role": "hunter"})
+        verifier = MatchingSessionAccess(labels={"app": "hunt"}, exclude_labels={"role": "hunter"})
         assert sorted(await _listed(store, verifier, "verify")) == ["triage", "verify-old"]
         assert await _listed(store, verifier, "verify", labels={"role": "hunter"}) == []
         assert await _listed(store, verifier, "verify", labels={"app": "other"}) == []
         hidden = await _read(store, verifier, "verify", session_id="hunt-1")
         assert hidden.structured == {"error": "session_not_found"}
 
-        hunters = MatchingSessionAccess(agent_names=["hunter", "triager"], labels={"app": "scout"})
+        hunters = MatchingSessionAccess(agent_names=["hunter", "triager"], labels={"app": "hunt"})
         assert sorted(await _listed(store, hunters, "hunt-1")) == ["hunt-2", "triage"]
         assert await _listed(store, hunters, "hunt-1", agent_name="triager") == ["triage"]
         assert await _listed(store, hunters, "hunt-1", agent_name="verifier") == []
@@ -334,16 +334,16 @@ def test_matching_scope_compares_labels_with_the_calling_session(
     backend: str, sqlite_resources
 ) -> None:
     async def scenario(store: SessionStore) -> None:
-        def scout(repo: str, module: str, run: str) -> dict[str, str]:
+        def hunt_labels(repo: str, module: str, run: str) -> dict[str, str]:
             return {"repo": repo, "module": module, "run": run}
 
-        await _session(store, "hunt-now", agent="hunter", labels=scout("r1", "m1", "2"))
-        await _session(store, "verify-now", agent="verifier", labels=scout("r1", "m1", "2"))
-        await _session(store, "hunt-old", agent="hunter", labels=scout("r1", "m1", "1"))
-        await _session(store, "verify-old", agent="verifier", labels=scout("r1", "m1", "1"))
-        await _session(store, "other-module", agent="hunter", labels=scout("r1", "m2", "1"))
-        await _session(store, "other-repo", agent="hunter", labels=scout("r2", "m1", "1"))
-        await _session(store, "planner", agent="planner", labels=scout("r1", "m1", "1"))
+        await _session(store, "hunt-now", agent="hunter", labels=hunt_labels("r1", "m1", "2"))
+        await _session(store, "verify-now", agent="verifier", labels=hunt_labels("r1", "m1", "2"))
+        await _session(store, "hunt-old", agent="hunter", labels=hunt_labels("r1", "m1", "1"))
+        await _session(store, "verify-old", agent="verifier", labels=hunt_labels("r1", "m1", "1"))
+        await _session(store, "other-module", agent="hunter", labels=hunt_labels("r1", "m2", "1"))
+        await _session(store, "other-repo", agent="hunter", labels=hunt_labels("r2", "m1", "1"))
+        await _session(store, "planner", agent="planner", labels=hunt_labels("r1", "m1", "1"))
         await _session(store, "no-run", agent="verifier", labels={"repo": "r1", "module": "m1"})
         await _session(store, "no-module", agent="verifier", labels={"repo": "r1", "run": "1"})
 
@@ -893,7 +893,7 @@ def test_structured_output_search_applies_the_runs_resource_access_scope(
 
 
 async def _check_tree_and_agent_queries(store: SessionStore) -> None:
-    await _session(store, "root", agent="scout")
+    await _session(store, "root", agent="researcher")
     await _session(store, "child", agent="hunter", parent="root")
     await _session(store, "grandchild", agent="filter", parent="child")
     await _session(store, "other", agent="hunter")
@@ -1109,7 +1109,7 @@ def test_session_search_cannot_probe_private_identifiers_or_exact_secret_filters
             "private-tok-12345",
             parent="root",
             agent="agent-tok-12345",
-            labels={"token": "tok-12345", "app": "scout"},
+            labels={"token": "tok-12345", "app": "hunt"},
         )
         tool = ListSessionsTool(store, unscoped=True, access=OwnTreeSessionAccess())
         ctx = _ctx("root", "tok-12345")
@@ -1127,7 +1127,7 @@ def test_session_search_cannot_probe_private_identifiers_or_exact_secret_filters
             assert result.structured is not None
             assert result.structured["sessions"] == []
             assert result.structured["next_cursor"] is None
-        for args in ({"text": "agent"}, {"labels": {"app": "scout"}}):
+        for args in ({"text": "agent"}, {"labels": {"app": "hunt"}}):
             result = await tool.run(ctx, {**args, "max_outcome_chars": 0})
             assert result.structured is not None
             [row] = result.structured["sessions"]

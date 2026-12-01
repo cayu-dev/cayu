@@ -22,7 +22,7 @@ _INDEX = "idx_cayu_sessions_root_session_created"
 
 async def _seed(store) -> None:
     await store.create(
-        RunRequest(agent_name="scout", session_id="root", messages=[]), identity=_IDENTITY
+        RunRequest(agent_name="researcher", session_id="root", messages=[]), identity=_IDENTITY
     )
     for index in range(3):
         await store.create(
@@ -160,7 +160,7 @@ def test_postgres_revision_129_backfills_sizes_fills_old_writers_and_indexes_tre
         try:
             await _seed(store)
             await store.create(
-                RunRequest(agent_name="scout", session_id=long_root, messages=[]),
+                RunRequest(agent_name="researcher", session_id=long_root, messages=[]),
                 identity=_IDENTITY,
             )
             await store.create(

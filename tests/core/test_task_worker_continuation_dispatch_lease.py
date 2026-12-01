@@ -5,13 +5,13 @@ import contextlib
 from datetime import UTC, datetime
 
 import pytest
+from tests.core.test_task_worker import _seed_receipt_backed_continuation
 
 from cayu.applications import CayuApp
 from cayu.storage.sqlite import SQLiteTaskStore
 from cayu.tasks.memory import InMemoryTaskStore
 from cayu.tasks.records import TaskClaimLost
 from cayu.tasks.worker import TaskHandlerOutcome, run_task_worker
-from tests.core.test_task_worker import _seed_receipt_backed_continuation
 
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])

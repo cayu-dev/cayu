@@ -14,9 +14,9 @@ from cayu.cli import _cloud_api, main
 from cayu.cli import cloud as cloud_cli
 from cayu.cli._cloud_api import CloudApiClient
 
-_SETTINGS = "/v1/applications/acme-scout/settings"
+_SETTINGS = "/v1/applications/acme-agent/settings"
 _LIST = ("GET", "/v1/applications?lifecycle=all")
-_AGENTS = httpx.Response(200, json={"items": [{"id": "acme-scout", "name": "Acme Scout"}]})
+_AGENTS = httpx.Response(200, json={"items": [{"id": "acme-agent", "name": "Acme Agent"}]})
 
 
 def _setting(
@@ -38,7 +38,7 @@ def _setting(
 
 def _document(revision: int = 17, **changes: object) -> dict[str, Any]:
     return {
-        "application_id": "acme-scout",
+        "application_id": "acme-agent",
         "release_id": "rel_one",
         "revision": revision,
         "agent_settings": "published",
@@ -106,12 +106,12 @@ def cloud(
 
 
 def _json(arguments: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, dict[str, Any]]:
-    code = main(["cloud", "settings", *arguments, "--application", "Acme Scout", "--json"])
+    code = main(["cloud", "settings", *arguments, "--application", "Acme Agent", "--json"])
     return code, json.loads(capsys.readouterr().out)
 
 
 def _text(arguments: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, str, str]:
-    code = main(["cloud", "settings", *arguments, "--application", "acme-scout"])
+    code = main(["cloud", "settings", *arguments, "--application", "acme-agent"])
     streams = capsys.readouterr()
     return code, streams.out, streams.err
 
@@ -135,7 +135,7 @@ def test_list_prints_each_settings_value_source_and_status(
 
     assert (code, err) == (0, "")
     lines = out.splitlines()
-    assert lines[0] == "Agent acme-scout, Release rel_one, revision 17"
+    assert lines[0] == "Agent acme-agent, Release rel_one, revision 17"
     header = next(line for line in lines if line.startswith("SETTING"))
     assert header.split() == ["SETTING", "NAMESPACE", "VALUE", "SOURCE", "STATUS"]
     rows = {line.split()[0] + "/" + line.split()[1]: line.split() for line in lines[3:8]}
@@ -241,7 +241,7 @@ def test_set_repeats_a_given_operation_id_and_prints_a_summary(
     assert code == 0
     assert fake.sent("PUT")[0]["operation_id"] == "op_again"  # type: ignore[index]
     assert out.splitlines()[:2] == ["Set platform:web.sleep.", "Operation op_again."]
-    assert "Agent acme-scout, Release rel_one, revision 18" in out
+    assert "Agent acme-agent, Release rel_one, revision 18" in out
 
 
 @pytest.mark.parametrize(
@@ -274,10 +274,10 @@ def test_set_names_the_agent_prefix_while_the_release_hasnt_published_settings(
     document = _document(agent_settings="waiting_for_release")
     cloud({("GET", _SETTINGS): httpx.Response(200, json=document)})
 
-    code, output = _json(["set", "agent.scout.model=gpt"], capsys)
+    code, output = _json(["set", "agent.assistant.model=gpt"], capsys)
 
     assert code == 2
-    assert "write agent:agent.scout.model" in output["error"]["message"]
+    assert "write agent:agent.assistant.model" in output["error"]["message"]
 
 
 @pytest.mark.parametrize("assignment", ["web.sleep", "Web.Sleep=1", "team:web.sleep=1"])

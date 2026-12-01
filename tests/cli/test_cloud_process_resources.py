@@ -243,7 +243,7 @@ def test_unknown_schedule_keys_name_the_schedule(schedules, label):
     assert str(raised.value) == f"{label} contains unsupported fields: cpu_milis."
 
 
-_WORKER = '[worker]\ncommand = "cayu worker scout"\n'
+_WORKER = '[worker]\ncommand = "cayu worker sync"\n'
 
 
 @pytest.mark.parametrize("seconds", [10, 120])
@@ -253,13 +253,13 @@ def test_worker_stop_grace_is_forwarded_in_the_runtime_payload(seconds):
     runtime = manifest.deployment_payload(
         repository="https://github.com/example/agent", revision="a" * 40
     )["manifest"]["runtime"]
-    assert runtime["worker"] == {"command": "cayu worker scout", "stop_grace_seconds": seconds}
+    assert runtime["worker"] == {"command": "cayu worker sync", "stop_grace_seconds": seconds}
 
 
 def test_an_undeclared_worker_stop_grace_is_not_sent():
     manifest = CloudProjectManifest.loads(_BASE + _WORKER)
     assert manifest.worker is not None and manifest.worker.stop_grace_seconds is None
-    assert manifest.runtime_payload()["worker"] == {"command": "cayu worker scout"}
+    assert manifest.runtime_payload()["worker"] == {"command": "cayu worker sync"}
 
 
 @pytest.mark.parametrize("value", ["9", "121", "0", "30.0", '"30"', "true"])
@@ -288,10 +288,10 @@ def test_worker_drain_is_forwarded_in_the_runtime_payload(seconds):
     runtime = manifest.deployment_payload(
         repository="https://github.com/example/agent", revision="a" * 40
     )["manifest"]["runtime"]
-    assert runtime["worker"] == {"command": "cayu worker scout", "drain_seconds": seconds}
+    assert runtime["worker"] == {"command": "cayu worker sync", "drain_seconds": seconds}
     # Undeclared, nothing is sent, so the manifest digest stays as before.
     assert CloudProjectManifest.loads(_BASE + _WORKER).runtime_payload()["worker"] == {
-        "command": "cayu worker scout"
+        "command": "cayu worker sync"
     }
 
 

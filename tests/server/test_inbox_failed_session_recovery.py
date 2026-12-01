@@ -35,9 +35,9 @@ from cayu.sessions.requests import RunRequest
 
 __all__ = ["conformance_postgres_dsn", "session_store_case"]
 
-SESSION = "scout-20261026-135200-verify-1"
+SESSION = "agent-20261026-135200-verify-1"
 CALL = "call-exec"
-ARGUMENTS = {"shell": "bash .scout/target-test tests/test_records.py"}
+ARGUMENTS = {"shell": "bash .agent/target-test tests/test_records.py"}
 ROUND = {
     "model_step_id": "mstep_" + "a" * 32,
     "model_attempt_id": "matt_" + "a" * 32,

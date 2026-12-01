@@ -31,7 +31,7 @@ def test_postgres_revision_140_installs_and_validates_the_alias_check_function(
         store = PostgresSessionStore(postgres_dsn, schema_mode=SchemaMode.CREATE)
         try:
             await store.create(
-                RunRequest(agent_name="scout", session_id="root", messages=[]),
+                RunRequest(agent_name="researcher", session_id="root", messages=[]),
                 identity=SessionIdentity(provider_name="fake", model="fake"),
             )
         finally:

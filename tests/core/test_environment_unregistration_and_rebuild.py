@@ -59,7 +59,7 @@ class CloneFactory(EnvironmentFactory):
     @property
     def rebuild_record(self) -> EnvironmentRebuildRecord:
         return EnvironmentRebuildRecord(
-            "scout.clone", {"source": "https://example.com/org/repo", "revision": self.revision}
+            "repo.clone", {"source": "https://example.com/org/repo", "revision": self.revision}
         )
 
     @property
@@ -67,7 +67,7 @@ class CloneFactory(EnvironmentFactory):
         # Sessions resumed in another process keep their profile only with a
         # stable declaration, which a rebuildable factory needs anyway.
         return ExecutionProfileBehaviorIdentity(
-            name="scout.clone", behavior_version="1", implementation_version=self.revision
+            name="repo.clone", behavior_version="1", implementation_version=self.revision
         )
 
     async def create(self, request: EnvironmentFactoryRequest) -> EnvironmentFactoryResult:
@@ -84,7 +84,7 @@ def _slot_spec(name: str = SLOT) -> EnvironmentSpec:
     return EnvironmentSpec(
         name=name,
         execution_profile_identity=ExecutionProfileBehaviorIdentity(
-            name="scout.slot", behavior_version="1", implementation_version="1"
+            name="repo.slot", behavior_version="1", implementation_version="1"
         ),
     )
 
@@ -113,7 +113,7 @@ async def _run(app: CayuApp, *, environment_name: str = SLOT) -> list[Event]:
 
 def test_task_and_knowledge_stores_are_read_only_app_properties() -> None:
     tasks = InMemoryTaskStore()
-    scope = KnowledgeAccessScope.for_namespace("scout")
+    scope = KnowledgeAccessScope.for_namespace("repo")
     knowledge = InMemoryKnowledgeStore()
     app = CayuApp(
         task_store=tasks,
@@ -335,7 +335,7 @@ def test_a_serving_process_rebuilds_a_per_job_environment_to_fork_and_resume(
 
     def serving() -> CayuApp:
         app = _app(SQLiteSessionStore(database))
-        app.register_environment_rebuilder("scout.clone", rebuild)
+        app.register_environment_rebuilder("repo.clone", rebuild)
         return app
 
     async def scenario() -> tuple[str, str, str]:
@@ -370,7 +370,7 @@ def test_a_serving_process_rebuilds_a_per_job_environment_to_fork_and_resume(
             EventQuery(session_id=fork_id, event_type=EventType.ENVIRONMENT_FACTORY_COMPLETED)
         )
         assert completed[-1].event.payload["environment_rebuild"] == {
-            "kind": "scout.clone",
+            "kind": "repo.clone",
             "payload": {"source": "https://example.com/org/repo", "revision": "abc123"},
         }
         await second.aclose()
@@ -397,7 +397,7 @@ def test_a_rebuild_must_recreate_the_same_environment() -> None:
         async def rebuild(_request: EnvironmentRebuildRequest) -> EnvironmentRebuild:
             return result
 
-        serving.register_environment_rebuilder("scout.clone", rebuild)
+        serving.register_environment_rebuilder("repo.clone", rebuild)
         with pytest.raises(ValueError):
             async for _ in serving.fork_session(ForkSessionRequest(source_session_id=source_id)):
                 pass
@@ -420,7 +420,7 @@ def _rebuilding_app(store, built: list[str]) -> CayuApp:
         )
 
     app = _app(store)
-    app.register_environment_rebuilder("scout.clone", rebuild)
+    app.register_environment_rebuilder("repo.clone", rebuild)
     return app
 
 
@@ -541,7 +541,7 @@ class DeferredCloneFactory(CloneFactory):
     def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
         # One clone implementation for every job; the record names the clone.
         return ExecutionProfileBehaviorIdentity(
-            name="scout.clone", behavior_version="1", implementation_version="1"
+            name="repo.clone", behavior_version="1", implementation_version="1"
         )
 
     @property
@@ -641,7 +641,7 @@ def test_a_crashed_session_in_a_reused_slot_settles_without_touching_the_new_job
                 rebuilt.append(factory)
                 return EnvironmentRebuild(spec=_slot_spec(), factory=factory)
 
-            worker.register_environment_rebuilder("scout.clone", rebuild)
+            worker.register_environment_rebuilder("repo.clone", rebuild)
 
         result = await worker.recover_incomplete_session(
             IncompleteSessionRecoveryRequest(session_id=job_a)
@@ -719,7 +719,7 @@ def test_recovery_planning_reports_a_rebuild_without_calling_the_rebuilder(
             calls.append(request)
             raise AssertionError("planning must not rebuild")
 
-        worker.register_environment_rebuilder("scout.clone", rebuild)
+        worker.register_environment_rebuilder("repo.clone", rebuild)
         session = await worker.session_store.load(job_a)
         assert session is not None
 
@@ -733,7 +733,7 @@ def test_recovery_planning_reports_a_rebuild_without_calling_the_rebuilder(
         del preflight
         assert calls == []
         assert [item.registration.reason_code for item in plan.items] == [
-            "environment_rebuild_required:scout.clone"
+            "environment_rebuild_required:repo.clone"
         ]
         # Nothing was created or registered, and job B's factory saw nothing.
         assert worker.list_environments() == (SLOT,)
@@ -756,7 +756,7 @@ def test_a_failing_rebuilder_falls_back_to_settling_the_session(tmp_path: Path) 
         async def rebuild(request: EnvironmentRebuildRequest) -> EnvironmentRebuild:
             raise ValueError("Unknown clone source.")
 
-        worker.register_environment_rebuilder("scout.clone", rebuild)
+        worker.register_environment_rebuilder("repo.clone", rebuild)
         result = await worker.recover_incomplete_session(
             IncompleteSessionRecoveryRequest(session_id=job_a)
         )
@@ -787,7 +787,7 @@ def test_a_recovery_rebuilt_factory_has_its_idle_resources_closed(tmp_path: Path
             rebuilt.append(factory)
             return EnvironmentRebuild(spec=_slot_spec(), factory=factory)
 
-        worker.register_environment_rebuilder("scout.clone", rebuild)
+        worker.register_environment_rebuilder("repo.clone", rebuild)
         await worker.recover_incomplete_session(IncompleteSessionRecoveryRequest(session_id=job_a))
         registry = worker._environment_registry
         assert len(registry.retired_scoped_registrations) == 1
@@ -840,7 +840,7 @@ class RevisionedClone(DeferredCloneFactory):
     @property
     def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
         return ExecutionProfileBehaviorIdentity(
-            name="scout.clone", behavior_version="1", implementation_version=self.revision
+            name="repo.clone", behavior_version="1", implementation_version=self.revision
         )
 
 
@@ -864,14 +864,14 @@ def test_planning_defers_environment_compatibility_to_the_rebuild(tmp_path: Path
             rebuilt.append(factory)
             return EnvironmentRebuild(spec=_slot_spec(), factory=factory)
 
-        worker.register_environment_rebuilder("scout.clone", rebuild)
+        worker.register_environment_rebuilder("repo.clone", rebuild)
         plan = await worker.plan_recovery(
             RecoveryPlanRequest(selection=RecoveryPlanSelection(session_ids=(job_a,)))
         )
         (item,) = plan.items
         # Job B's identity is not job A's; the rebuild, not planning, decides.
         assert item.registration.status is RecoveryRegistrationStatus.READY
-        assert item.registration.reason_code == "environment_rebuild_required:scout.clone"
+        assert item.registration.reason_code == "environment_rebuild_required:repo.clone"
         # Only the crash's own tool decision remains, as for any crashed round.
         assert RecoveryBlockerCode.REGISTRATION_INCOMPATIBLE not in {
             blocker.code for blocker in item.blockers
@@ -903,7 +903,7 @@ def test_an_unreadable_record_never_hands_the_allocation_to_the_slots_factory(
                 spec=_slot_spec(), factory=DeferredCloneFactory(request.record.payload["revision"])
             )
 
-        worker.register_environment_rebuilder("scout.clone", rebuild)
+        worker.register_environment_rebuilder("repo.clone", rebuild)
         store = worker.session_store
         query_events = store.query_events
         failures = [OSError("event store unavailable")]
@@ -944,12 +944,12 @@ def test_rebuild_records_are_validated_at_registration() -> None:
     class LeakyFactory(CloneFactory):
         @property
         def rebuild_record(self) -> EnvironmentRebuildRecord:
-            return EnvironmentRebuildRecord("scout.clone", {"token": "s3cr3t-token-value"})
+            return EnvironmentRebuildRecord("repo.clone", {"token": "s3cr3t-token-value"})
 
     class WrongTypeFactory(CloneFactory):
         @property
         def rebuild_record(self):  # type: ignore[override]
-            return {"kind": "scout.clone", "payload": {}}
+            return {"kind": "repo.clone", "payload": {}}
 
     app = CayuApp(secret_redactor=redactor, enable_logging=False)
     with pytest.raises(ValueError, match="secret"):
@@ -959,16 +959,16 @@ def test_rebuild_records_are_validated_at_registration() -> None:
     with pytest.raises(ValueError):
         EnvironmentRebuildRecord("", {})
     with pytest.raises(ValueError):
-        EnvironmentRebuildRecord("scout.clone", {"blob": "x" * (17 * 1024)})
+        EnvironmentRebuildRecord("repo.clone", {"blob": "x" * (17 * 1024)})
     with pytest.raises(ValueError):
-        EnvironmentRebuildRecord.from_payload({"kind": "scout.clone"})
+        EnvironmentRebuildRecord.from_payload({"kind": "repo.clone"})
     with pytest.raises(ValueError, match="already registered"):
 
         async def rebuild(_request):
             raise AssertionError
 
-        app.register_environment_rebuilder("scout.clone", rebuild)
-        app.register_environment_rebuilder("scout.clone", rebuild)
+        app.register_environment_rebuilder("repo.clone", rebuild)
+        app.register_environment_rebuilder("repo.clone", rebuild)
     assert app.list_environments() == ()
 
 
@@ -988,7 +988,7 @@ def test_enrollment_reports_which_agents_this_process_can_fork() -> None:
             async def rebuild(_request):
                 raise AssertionError
 
-            app.register_environment_rebuilder("scout.clone", rebuild)
+            app.register_environment_rebuilder("repo.clone", rebuild)
         app.enroll_fork_controller(
             ForkController(
                 name="compass",
@@ -1009,7 +1009,7 @@ def test_enrollment_reports_which_agents_this_process_can_fork() -> None:
     )
     assert plain.rebuildable_environment_kinds == ()
     assert rebuilding.agent_availability[2] == ForkAgentAvailability(agent="slots", forkable=True)
-    assert rebuilding.rebuildable_environment_kinds == ("scout.clone",)
+    assert rebuilding.rebuildable_environment_kinds == ("repo.clone",)
 
 
 @pytest.mark.parametrize("other_registration", [False, True])
@@ -1037,7 +1037,7 @@ def test_unrun_fork_keeps_its_record_after_source_deletion(tmp_path, other_regis
             factories.append(factory)
             return EnvironmentRebuild(spec=_slot_spec(), factory=factory)
 
-        serving.register_environment_rebuilder("scout.clone", rebuild)
+        serving.register_environment_rebuilder("repo.clone", rebuild)
         other = DeferredCloneFactory("job-b")
         if other_registration:
             serving.register_environment_factory(_slot_spec(), other)
@@ -1085,7 +1085,7 @@ def test_repeated_rebuilds_reuse_the_registered_artifact_store(tmp_path):
                 spec=_slot_spec(), factory=CloneFactory(), artifact_store=artifact_store
             )
 
-        serving.register_environment_rebuilder("scout.clone", rebuild)
+        serving.register_environment_rebuilder("repo.clone", rebuild)
         for index in range(2):
             [
                 e
@@ -1143,7 +1143,7 @@ def test_paused_continuation_checks_its_rebuild_record_before_mutation(
             rebuilt.append(factory)
             return EnvironmentRebuild(spec=_slot_spec(), factory=factory)
 
-        serving.register_environment_rebuilder("scout.clone", rebuild)
+        serving.register_environment_rebuilder("repo.clone", rebuild)
         response = UserInputResponse(
             session_id=awaiting.session_id, input_id=awaiting.payload["input_id"], answer="yes"
         )
@@ -1196,7 +1196,7 @@ def test_recovery_handles_repeated_artifact_stores_and_registration_failure(
             stores.append(store)
             return EnvironmentRebuild(spec=_slot_spec(), factory=factory, artifact_store=store)
 
-        worker.register_environment_rebuilder("scout.clone", rebuild)
+        worker.register_environment_rebuilder("repo.clone", rebuild)
         try:
             for session_id in (first, second):
                 recovered = await worker.recover_incomplete_session(
@@ -1275,7 +1275,7 @@ def test_concurrent_recoveries_never_use_another_jobs_rebuilt_factory(
                 yield
 
         monkeypatch.setattr(registry, "rebuild_lock", observed_lock)
-        serving.register_environment_rebuilder("scout.clone", rebuild)
+        serving.register_environment_rebuilder("repo.clone", rebuild)
         try:
             for revision in ("job-a", "job-b"):
                 crashed, tool = _crashing_app(SQLiteSessionStore(database))

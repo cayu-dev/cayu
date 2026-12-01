@@ -422,11 +422,11 @@ def test_proposing_an_ordinary_unexposed_tool_is_still_blocked() -> None:
     async def scenario():
         app = CayuApp(session_store=InMemorySessionStore(), enable_logging=False)
         app.register_agent(
-            AgentSpec(name="scout", model="scripted-model"),
+            AgentSpec(name="researcher", model="scripted-model"),
             tools=[LookUp()],
             tool_exposure_policy=StaticToolExposurePolicy(profile_id="none", tools=[]),
         )
-        outcome = await app.propose_tool_call("scout", "look_up", {"query": "x"})
+        outcome = await app.propose_tool_call("researcher", "look_up", {"query": "x"})
         await app.aclose()
         return outcome
 

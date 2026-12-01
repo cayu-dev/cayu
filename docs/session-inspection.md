@@ -177,7 +177,7 @@ policy:
 from cayu.tools import ListSessionsTool, MatchingSessionAccess, ReadSessionTool
 
 verifier_access = MatchingSessionAccess(
-    labels={"app": "scout"},
+    labels={"app": "hunt"},
     exclude_labels={"role": "hunter"},
 )
 tools = [
@@ -200,17 +200,17 @@ must equal the calling session's own value, and `exclude_same_labels` removes
 sessions that share the caller's value for any of its keys:
 
 ```python
-agents = ("scout-hunter", "scout-verifier")
+agents = ("bug-hunter", "bug-verifier")
 # A hunter reads earlier hunter and verifier sessions on its repository and module.
 hunter_access = MatchingSessionAccess(
     agent_names=agents,
-    same_labels=("scout_repo", "scout_module"),
+    same_labels=("hunt_repo", "hunt_module"),
 )
 # A verifier reads the same, but never a session of its own run.
 verifier_access = MatchingSessionAccess(
     agent_names=agents,
-    same_labels=("scout_repo", "scout_module"),
-    exclude_same_labels=("scout_run",),
+    same_labels=("hunt_repo", "hunt_module"),
+    exclude_same_labels=("hunt_run",),
 )
 ```
 

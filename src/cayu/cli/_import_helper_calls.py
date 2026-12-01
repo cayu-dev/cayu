@@ -2,7 +2,7 @@
 
 ``cayu check`` refuses to import an application until every statement that
 runs at import is proven side-effect free. A module-level call such as
-``provider_options=scout_provider_options()`` runs the called function's body
+``provider_options=agent_provider_options()`` runs the called function's body
 at import, so this module reads that body, without executing it, and accepts
 the call only when everything the body can do is proven inert.
 

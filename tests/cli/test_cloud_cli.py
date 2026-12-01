@@ -749,7 +749,7 @@ def test_cloud_init_generates_a_worker_next_to_web_for_a_declared_worker(
     (tmp_path / "pyproject.toml").write_text(
         """
 [project]
-name = "acme-scout"
+name = "acme-agent"
 version = "0.1.0"
 dependencies = ["cayu[server]>=0.14"]
 
@@ -760,7 +760,7 @@ factory = "app:build_app"
 auth = "cayu.server.environment_auth:OPERATOR_BASIC_AUTH"
 
 [tool.cayu.workers]
-scout = "operations.scout_runs:run_scout_worker"
+sync = "operations.sync_runs:run_sync_worker"
 """.strip()
         + "\n"
     )
@@ -770,15 +770,15 @@ scout = "operations.scout_runs:run_scout_worker"
     result = json.loads(capsys.readouterr().out)["result"]
     manifest = cloud_project.CloudProjectManifest.load(tmp_path / "cayu-cloud.toml")
     assert result["runtime"] == "web"
-    assert result["worker"] == {"command": "cayu worker scout"}
+    assert result["worker"] == {"command": "cayu worker sync"}
     assert result["notes"] == [
-        "Added [worker] with `cayu worker scout` next to [web], so the Agent runs its "
+        "Added [worker] with `cayu worker sync` next to [web], so the Agent runs its "
         "declared worker."
     ]
     assert manifest.entrypoint == "cayu serve --deployment-kind cloud --host 0.0.0.0 --port 8000"
     assert manifest.web is not None
     assert manifest.web.command == "cayu serve --deployment-kind cloud --host 0.0.0.0 --port 8000"
-    assert manifest.worker == cloud_project.CloudWorkerProcess(command="cayu worker scout")
+    assert manifest.worker == cloud_project.CloudWorkerProcess(command="cayu worker sync")
 
 
 @pytest.mark.parametrize("factory", [True, False])
@@ -789,7 +789,7 @@ def test_cloud_init_generates_the_first_of_several_workers_and_names_the_rest(
 ) -> None:
     (tmp_path / "pyproject.toml").write_text(
         "[project]\n"
-        'name = "acme-scout"\n'
+        'name = "acme-agent"\n'
         'version = "0.1.0"\n'
         'dependencies = ["cayu[server]>=0.14"]\n\n'
         "[tool.cayu]\n"
@@ -797,7 +797,7 @@ def test_cloud_init_generates_the_first_of_several_workers_and_names_the_rest(
         + "[tool.cayu.serve]\n"
         'auth = "cayu.server.environment_auth:OPERATOR_BASIC_AUTH"\n\n'
         "[tool.cayu.workers]\n"
-        'scout = "operations.scout:run"\n'
+        'sync = "operations.sync:run"\n'
         'digest = "operations.digest:run"\n'
         '"nightly report" = "operations.report:run"\n'
     )
@@ -806,9 +806,9 @@ def test_cloud_init_generates_the_first_of_several_workers_and_names_the_rest(
 
     result = json.loads(capsys.readouterr().out)["result"]
     manifest = cloud_project.CloudProjectManifest.load(tmp_path / "cayu-cloud.toml")
-    assert manifest.worker == cloud_project.CloudWorkerProcess(command="cayu worker scout")
+    assert manifest.worker == cloud_project.CloudWorkerProcess(command="cayu worker sync")
     assert result["notes"][-1] == (
-        "Cayu Cloud runs one worker process per Agent, so [worker] runs `scout`, the first "
+        "Cayu Cloud runs one worker process per Agent, so [worker] runs `sync`, the first "
         "declared worker, and leaves out `digest`, `nightly report`. Combine them into one "
         "worker entrypoint, or run the ones that work on a timetable as [[schedules]]."
     )

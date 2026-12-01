@@ -150,12 +150,14 @@ def test_a_proposal_denied_after_its_tool_changed_is_recorded_as_denied() -> Non
 
     async def scenario():
         proposer = _build(store)
-        pending = await proposer.propose_tool_call("scout", "file_issue", {"title": "Stored title"})
+        pending = await proposer.propose_tool_call(
+            "researcher", "file_issue", {"title": "Stored title"}
+        )
         await proposer.aclose()
 
         upgraded = CayuApp(session_store=store, enable_logging=False)
         upgraded.register_agent(
-            AgentSpec(name="scout", model="unconfigured-model"),
+            AgentSpec(name="researcher", model="unconfigured-model"),
             tools=[_FileIssueV2()],
             tool_policy=GuardedToolPolicy(
                 guards=[PinnedTitle()], then=AlwaysRequireApprovalToolPolicy(tools=["file_issue"])
@@ -170,7 +172,7 @@ def test_a_proposal_denied_after_its_tool_changed_is_recorded_as_denied() -> Non
             EventQuery(
                 session_id=pending.session_id,
                 event_type=EventType.TOOL_CALL_APPROVAL_DENIED,
-                agent_name="scout",
+                agent_name="researcher",
                 tool_name="file_issue",
             )
         )

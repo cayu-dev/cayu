@@ -22,11 +22,11 @@ from cayu.connectors.github.testing import Call, FakeGitHub, reply
 
 REPO = "acme/widgets"
 HERALD = "acme-herald[bot]"
-SCOUT = "acme-scout[bot]"
+BOT = "acme-agent[bot]"
 SOMEONE = "mallory"
 COMMENTS = f"/repos/{REPO}/issues/7/comments"
 ISSUES = f"/repos/{REPO}/issues"
-LABEL = "acme-scout"
+LABEL = "acme-agent"
 run = asyncio.run
 
 Fakes = Callable[..., FakeGitHub]
@@ -82,13 +82,13 @@ def _comment_once(fake: FakeGitHub, key: str = "herald/digest/1", **kwargs: Any)
     return run(github.comment_once(gh, REPO, 7, body, github.Marker(key), login=login, **kwargs))
 
 
-def _file(fake: FakeGitHub, key: str = "scout/finding/f1", **kwargs: Any) -> Any:
+def _file(fake: FakeGitHub, key: str = "bot/finding/f1", **kwargs: Any) -> Any:
     kwargs.setdefault("labels", (LABEL,))
     gh = kwargs.pop("gh", None) or fake.client(read_retries=0)
     marker = github.Marker(key, {"severity": "P1"})
     return run(
         github.file_issue_once(
-            gh, REPO, "Flaky test", "It fails one run in ten.", marker, login=SCOUT, **kwargs
+            gh, REPO, "Flaky test", "It fails one run in ten.", marker, login=BOT, **kwargs
         )
     )
 
@@ -134,14 +134,14 @@ def test_data_that_isnt_bounded_json_is_refused(data: dict[str, Any]) -> None:
 
 
 def test_only_the_trailing_marker_of_this_version_is_read() -> None:
-    forged = github.Marker("scout/finding/1").text
+    forged = github.Marker("bot/finding/1").text
     assert github.marker_of(f"{forged}\n\nModel text.") is None
     assert github.marker_of(f"Model text {forged} and more.") is None
-    assert github.marker_of("x\n\n<!-- cayu-marker v2 scout/finding/1 -->") is None
+    assert github.marker_of("x\n\n<!-- cayu-marker v2 bot/finding/1 -->") is None
     assert github.marker_of('x\n\n<!-- cayu-marker v1 k {"a": -->') is None
     assert github.marker_of("x\n\n<!-- cayu-marker v1 k [1] -->") is None
     assert github.marker_of("x\n\n<!-- cayu-marker v1 a--b -->") is None
-    real = github.Marker("scout/finding/2")
+    real = github.Marker("bot/finding/2")
     assert github.marker_of(github.with_marker(f"Quoted: {forged}", real)) == real
 
 
@@ -227,7 +227,7 @@ def _cloud_slot(connector: str) -> FakeBroker:
 def test_a_cloud_github_app_slot_trusts_only_its_own_bot_login() -> None:
     broker = _cloud_slot("github-app")
     gh = github.GitHubClient(broker.client)
-    for login in ("acme-herald", SCOUT):
+    for login in ("acme-digest", BOT):
         with pytest.raises(ValueError, match=r"await gh\.login\(\)"):
             run(github.file_issue_once(gh, REPO, "t", "b", github.Marker("k"), login=login))
     assert broker.sent == []
@@ -255,8 +255,8 @@ def test_a_local_app_connection_trusts_only_its_own_bot_login(
 
     monkeypatch.setattr(app, "login", own_login)
     gh = github.GitHubClient(app)
-    with pytest.raises(ValueError, match=r"not 'acme-scout\[bot\]'"):
-        run(github.comment_once(gh, REPO, 7, "x", github.Marker("k"), login=SCOUT))
+    with pytest.raises(ValueError, match=r"not 'acme-agent\[bot\]'"):
+        run(github.comment_once(gh, REPO, 7, "x", github.Marker("k"), login=BOT))
 
 
 def test_a_slot_not_a_github_apps_trusts_a_users_login() -> None:
@@ -426,7 +426,7 @@ def test_a_comment_whose_answer_was_lost_is_looked_up_not_resent(
 def test_a_lost_answer_is_looked_for_until_the_listing_shows_it(
     fakes: Fakes, waits: list[float]
 ) -> None:
-    fake = fakes(SCOUT, listing_lag=timedelta(seconds=6))
+    fake = fakes(BOT, listing_lag=timedelta(seconds=6))
     fake.route("POST", r"issues", _landing_then_lost(fake))
     filed = _file(fake)
     assert (filed.outcome, filed.number) == (github.WriteOutcome.CREATED, _filed(fake)[0].number)
@@ -437,7 +437,7 @@ def test_a_lost_answer_is_looked_for_until_the_listing_shows_it(
 def test_a_lost_answer_never_listed_raises_after_about_20_seconds(
     fakes: Fakes, waits: list[float]
 ) -> None:
-    fake = fakes(SCOUT, listing_lag=timedelta(minutes=5))
+    fake = fakes(BOT, listing_lag=timedelta(minutes=5))
     fake.route("POST", r"issues", _landing_then_lost(fake))
     with pytest.raises(github.GitHubUnavailable) as raised:
         _file(fake)
@@ -476,7 +476,7 @@ def test_a_permission_refusal_on_the_write_is_raised(fakes: Fakes) -> None:
 
 
 def test_an_issue_is_filed_once_through_the_issues_listing(fakes: Fakes) -> None:
-    fake = fakes(SCOUT)
+    fake = fakes(BOT)
     filed = _file(fake)
     assert (filed.outcome, filed.labelled) == (github.WriteOutcome.CREATED, True)
     assert [issue.labels for issue in _filed(fake)] == [[LABEL]]
@@ -485,7 +485,7 @@ def test_an_issue_is_filed_once_through_the_issues_listing(fakes: Fakes) -> None
     assert lookup.path == ISSUES
     assert {name: lookup.query[name] for name in ("state", "creator", "sort", "direction")} == {
         "state": "all",
-        "creator": SCOUT,
+        "creator": BOT,
         "sort": "created",
         "direction": "asc",
     }
@@ -497,11 +497,11 @@ def test_an_issue_is_filed_once_through_the_issues_listing(fakes: Fakes) -> None
 
 
 def test_an_old_untouched_issue_is_still_found(fakes: Fakes) -> None:
-    fake = fakes(SCOUT)
+    fake = fakes(BOT)
     month_ago = datetime.now(UTC) - timedelta(days=30)
-    body = github.with_marker("Filed long ago", github.Marker("scout/finding/f1"))
+    body = github.with_marker("Filed long ago", github.Marker("bot/finding/f1"))
     old = fake.add_issue(
-        REPO, body=body, author=SCOUT, labels=[LABEL], created_at=month_ago, updated_at=month_ago
+        REPO, body=body, author=BOT, labels=[LABEL], created_at=month_ago, updated_at=month_ago
     )
     found = _file(fake)
     assert (found.outcome, found.number) == (github.WriteOutcome.FOUND, old.number)
@@ -509,16 +509,16 @@ def test_an_old_untouched_issue_is_still_found(fakes: Fakes) -> None:
 
 
 def test_issue_lookup_skips_pull_requests_and_other_authors(fakes: Fakes) -> None:
-    fake = fakes(SCOUT)
-    marked = github.with_marker("x", github.Marker("scout/finding/f1"))
+    fake = fakes(BOT)
+    marked = github.with_marker("x", github.Marker("bot/finding/f1"))
     fake.add_issue(REPO, body=marked, author=SOMEONE, labels=[LABEL])
-    fake.add_pull(REPO, body=marked, author=SCOUT, labels=[LABEL])
+    fake.add_pull(REPO, body=marked, author=BOT, labels=[LABEL])
     assert _file(fake).outcome is github.WriteOutcome.CREATED
 
 
 def test_the_author_is_checked_even_if_github_ignored_the_creator_filter(fakes: Fakes) -> None:
-    fake = fakes(SCOUT)
-    marked = github.with_marker("x", github.Marker("scout/finding/f1"))
+    fake = fakes(BOT)
+    marked = github.with_marker("x", github.Marker("bot/finding/f1"))
 
     def unfiltered(call: Call, groups: Any) -> ConnectionResponse:
         return reply(200, [{"number": 3, "body": marked, "user": {"login": SOMEONE}}])
@@ -528,11 +528,11 @@ def test_the_author_is_checked_even_if_github_ignored_the_creator_filter(fakes: 
 
 
 def test_an_issue_filed_without_its_labels_is_found_and_says_so(fakes: Fakes) -> None:
-    fake = fakes(SCOUT)
+    fake = fakes(BOT)
 
     def without_labels(call: Call, groups: Any) -> ConnectionResponse:
         document = call.json()
-        issue = fake.add_issue(REPO, title=document["title"], body=document["body"], author=SCOUT)
+        issue = fake.add_issue(REPO, title=document["title"], body=document["body"], author=BOT)
         return reply(201, {"number": issue.number, "html_url": "", "labels": []})
 
     fake.route("POST", r"issues", without_labels)
@@ -546,15 +546,15 @@ def test_an_issue_filed_without_its_labels_is_found_and_says_so(fakes: Fakes) ->
     )
     assert len(fake.writes()) == 1
     marked = github.with_marker("x", github.Marker("other"))
-    fake.add_issue(REPO, body=marked, author=SCOUT, labels=[LABEL])
+    fake.add_issue(REPO, body=marked, author=BOT, labels=[LABEL])
     assert _file(fake, "other").labelled is True
 
 
 def test_the_earliest_issue_is_found_whatever_its_labels(fakes: Fakes) -> None:
-    fake = fakes(SCOUT)
-    marked = github.with_marker("x", github.Marker("scout/finding/f1"))
-    earliest = fake.add_issue(REPO, body=marked, author=SCOUT)
-    later = fake.add_issue(REPO, body=marked, author=SCOUT, labels=[LABEL])
+    fake = fakes(BOT)
+    marked = github.with_marker("x", github.Marker("bot/finding/f1"))
+    earliest = fake.add_issue(REPO, body=marked, author=BOT)
+    later = fake.add_issue(REPO, body=marked, author=BOT, labels=[LABEL])
     found = _file(fake)
     assert (found.outcome, found.number, found.duplicates, found.labelled) == (
         github.WriteOutcome.FOUND,
@@ -566,9 +566,9 @@ def test_the_earliest_issue_is_found_whatever_its_labels(fakes: Fakes) -> None:
 
 
 def test_an_issue_lookup_fails_closed_at_its_page_limit(fakes: Fakes) -> None:
-    fake = fakes(SCOUT, page_size=1)
+    fake = fakes(BOT, page_size=1)
     for _ in range(2):
-        fake.add_issue(REPO, body="An unmarked issue", author=SCOUT)
+        fake.add_issue(REPO, body="An unmarked issue", author=BOT)
     with pytest.raises(github.GitHubLookupIncomplete, match="max_pages"):
         _file(fake, max_pages=1)
     assert fake.writes() == []
@@ -580,7 +580,7 @@ def test_an_issue_lookup_fails_closed_at_its_page_limit(fakes: Fakes) -> None:
 def test_a_quick_repeat_on_one_client_finds_its_write_before_the_listing_does(
     fakes: Fakes,
 ) -> None:
-    fake = fakes(SCOUT, listing_lag=timedelta(seconds=15))
+    fake = fakes(BOT, listing_lag=timedelta(seconds=15))
     gh = fake.client(read_retries=0)
     first = _file(fake, gh=gh)
     again = _file(fake, gh=gh)
@@ -593,7 +593,7 @@ def test_a_quick_repeat_on_one_client_finds_its_write_before_the_listing_does(
 
 
 def test_a_new_process_finds_a_just_filed_issue_by_its_known_number(fakes: Fakes) -> None:
-    fake = fakes(SCOUT, listing_lag=timedelta(seconds=15))
+    fake = fakes(BOT, listing_lag=timedelta(seconds=15))
     first = _file(fake)
     # A fresh client: no memory, and the listing doesn't show the issue yet.
     again = _file(fake, known=first.number)
@@ -605,10 +605,10 @@ def test_a_new_process_finds_a_just_filed_issue_by_its_known_number(fakes: Fakes
 
 
 def test_a_recalled_issue_doesnt_hide_an_earlier_one_or_its_duplicates(fakes: Fakes) -> None:
-    fake = fakes(SCOUT)
-    marked = github.with_marker("x", github.Marker("scout/finding/f1"))
-    earliest = fake.add_issue(REPO, body=marked, author=SCOUT)
-    later = fake.add_issue(REPO, body=marked, author=SCOUT)
+    fake = fakes(BOT)
+    marked = github.with_marker("x", github.Marker("bot/finding/f1"))
+    earliest = fake.add_issue(REPO, body=marked, author=BOT)
+    later = fake.add_issue(REPO, body=marked, author=BOT)
     gh = fake.client(read_retries=0)
     for _ in range(2):  # by known=, then from this client's memory of it
         found = _file(fake, gh=gh, known=later.number)
@@ -634,14 +634,14 @@ def test_a_recalled_comment_doesnt_hide_an_earlier_one(fakes: Fakes) -> None:
 
 
 def test_a_lagging_listing_still_finds_the_recalled_write_and_its_elders(fakes: Fakes) -> None:
-    fake = fakes(SCOUT, listing_lag=timedelta(seconds=15))
-    marked = github.with_marker("x", github.Marker("scout/finding/f1"))
+    fake = fakes(BOT, listing_lag=timedelta(seconds=15))
+    marked = github.with_marker("x", github.Marker("bot/finding/f1"))
     older = fake.add_issue(
-        REPO, body=marked, author=SCOUT, created_at=fake.clock() - timedelta(minutes=1)
+        REPO, body=marked, author=BOT, created_at=fake.clock() - timedelta(minutes=1)
     )
     fresh = _file(fake, known=None)
     assert (fresh.outcome, fresh.number) == (github.WriteOutcome.FOUND, older.number)
-    newest = fake.add_issue(REPO, body=marked, author=SCOUT)
+    newest = fake.add_issue(REPO, body=marked, author=BOT)
     found = _file(fake, known=newest.number)
     assert (found.outcome, found.number, found.duplicates) == (
         github.WriteOutcome.FOUND,
@@ -659,8 +659,8 @@ def test_a_lagging_listing_still_finds_the_recalled_write_and_its_elders(fakes: 
             200,
             {
                 "number": 99,
-                "body": github.with_marker("x", github.Marker("scout/finding/f1")),
-                "user": {"login": SCOUT},
+                "body": github.with_marker("x", github.Marker("bot/finding/f1")),
+                "user": {"login": BOT},
                 "html_url": "https://github.com/acme/elsewhere/issues/1",
             },
         ),
@@ -670,14 +670,14 @@ def test_a_lagging_listing_still_finds_the_recalled_write_and_its_elders(fakes: 
 def test_a_known_issue_gone_from_the_repository_is_skipped_and_forgotten(
     fakes: Fakes, answer: ConnectionResponse
 ) -> None:
-    fake = fakes(SCOUT)
+    fake = fakes(BOT)
     gh = fake.client(read_retries=0)
     first = _file(fake, gh=gh)
     fake.repository(REPO).issues.pop(first.number)
     fake.route("GET", r"issues/(\d+)", lambda call, groups: answer)
     again = _file(fake, gh=gh, known=99)
     assert again.outcome is github.WriteOutcome.CREATED
-    assert gh._written_once == {("acme/widgets", None, "scout/finding/f1"): again.number}
+    assert gh._written_once == {("acme/widgets", None, "bot/finding/f1"): again.number}
 
 
 def test_a_known_comment_is_read_directly_and_must_still_be_ours(fakes: Fakes) -> None:
@@ -705,7 +705,7 @@ def test_a_known_id_that_isnt_this_write_is_ignored(fakes: Fakes, case: str) -> 
 
 
 def test_an_issue_whose_answer_was_lost_is_found_not_filed_again(fakes: Fakes) -> None:
-    fake = fakes(SCOUT)
+    fake = fakes(BOT)
     fake.route("POST", r"issues", _landing_then_lost(fake))
     filed = _file(fake)
     assert (filed.outcome, filed.number) == (github.WriteOutcome.CREATED, _filed(fake)[0].number)

@@ -63,10 +63,10 @@ class _FakeCloud:
 
     def request(self, method: str, path: str, **_: object) -> dict[str, object]:
         if path == "/v1/applications":
-            return {"items": [{"id": "scout-agent", "name": "Scout"}]}
-        if path == "/v1/applications/scout-agent/service":
+            return {"items": [{"id": "acme-agent", "name": "Acme Agent"}]}
+        if path == "/v1/applications/acme-agent/service":
             return {"status": "running", "cayu_url": "http://127.0.0.1/"}
-        if path == "/v1/applications/scout-agent/operator-credentials":
+        if path == "/v1/applications/acme-agent/operator-credentials":
             return {
                 "username": "operator",
                 "password": _PASSWORD,
@@ -115,14 +115,12 @@ def _run(capsys, *argv: str) -> tuple[int, str, str]:
 
 
 def test_an_agent_returns_the_records_it_holds_without_private_ids(served, capsys) -> None:
-    code, out, _ = _run(
-        capsys, "runtime-timing", _SESSION, "--application", "scout-agent", "--json"
-    )
+    code, out, _ = _run(capsys, "runtime-timing", _SESSION, "--application", "acme-agent", "--json")
 
     assert code == 0, out
     assert _PASSWORD not in out
     payload = json.loads(out)
-    assert payload["source"] == {"kind": "cayu_cloud", "application": "scout-agent"}
+    assert payload["source"] == {"kind": "cayu_cloud", "application": "acme-agent"}
     assert payload["scope"] == "process"
     assert payload["process"] == {"owner_id": process_owner_id()}
     assert payload["session_execution"] == {
@@ -143,7 +141,7 @@ def test_an_agent_returns_the_records_it_holds_without_private_ids(served, capsy
     assert call["tool_name"] == "echo"
     assert {phase["name"] for phase in round_["phases"]} >= {"execution", "round_commit"}
     # A call is named as `cayu session tools` and its tool events name it.
-    tools = json.loads(_run(capsys, "tools", _SESSION, "--application", "scout-agent", "--json")[1])
+    tools = json.loads(_run(capsys, "tools", _SESSION, "--application", "acme-agent", "--json")[1])
     assert call["tool_call_id"] == tools["calls"][0]["tool_call_id"]
     assert any(
         record["after_tool_round"] is True
@@ -157,10 +155,10 @@ def test_an_agent_returns_the_records_it_holds_without_private_ids(served, capsy
 
 def test_a_call_is_named_by_its_original_identity(served, capsys) -> None:
     payload = json.loads(
-        _run(capsys, "runtime-timing", _LONG_SESSION, "--application", "scout-agent")[1]
+        _run(capsys, "runtime-timing", _LONG_SESSION, "--application", "acme-agent")[1]
     )
     tools = json.loads(
-        _run(capsys, "tools", _LONG_SESSION, "--application", "scout-agent", "--json")[1]
+        _run(capsys, "tools", _LONG_SESSION, "--application", "acme-agent", "--json")[1]
     )
 
     (round_,) = [record for record in payload["records"] if record["kind"] == "tool_round"]
@@ -170,7 +168,7 @@ def test_a_call_is_named_by_its_original_identity(served, capsys) -> None:
 
 def test_the_table_shows_records_and_phase_totals(served, capsys) -> None:
     code, out, _ = _run(
-        capsys, "runtime-timing", _SESSION, "--application", "scout-agent", "--table"
+        capsys, "runtime-timing", _SESSION, "--application", "acme-agent", "--table"
     )
 
     assert code == 0, out
@@ -183,10 +181,10 @@ def test_the_table_shows_records_and_phase_totals(served, capsys) -> None:
 
 def test_limit_keeps_the_newest_records(served, capsys) -> None:
     everything = json.loads(
-        _run(capsys, "runtime-timing", _SESSION, "--application", "scout-agent")[1]
+        _run(capsys, "runtime-timing", _SESSION, "--application", "acme-agent")[1]
     )["records"]
     newest = json.loads(
-        _run(capsys, "runtime-timing", _SESSION, "--application", "scout-agent", "--limit", "1")[1]
+        _run(capsys, "runtime-timing", _SESSION, "--application", "acme-agent", "--limit", "1")[1]
     )
 
     assert newest["limit"] == 1
@@ -219,7 +217,7 @@ def test_a_session_store_has_no_records(served, capsys, target) -> None:
 
 def test_an_unknown_session_is_not_found(served, capsys) -> None:
     code, out, _ = _run(
-        capsys, "runtime-timing", "missing", "--application", "scout-agent", "--json"
+        capsys, "runtime-timing", "missing", "--application", "acme-agent", "--json"
     )
 
     assert code == 1

@@ -101,7 +101,7 @@ def test_the_toolkit_has_read_tools_and_write_tools_only_when_asked() -> None:
 
 def test_read_pull_answers_the_facts_a_model_acts_on() -> None:
     fake = _fake()
-    pull = fake.add_pull(REPO, 7, behind_by=2, labels=["ready"], author="acme-scout[bot]")
+    pull = fake.add_pull(REPO, 7, behind_by=2, labels=["ready"], author="acme-agent[bot]")
     ci = fake.add_workflow_run(REPO, pull.head_sha, conclusion="failure")
     tests = fake.add_check_run(REPO, pull.head_sha, "tests", run=ci, conclusion="failure")
     fake.add_check_run(REPO, pull.head_sha, "lint", run=ci, conclusion="success")
@@ -220,7 +220,7 @@ def test_list_pulls_answers_each_pull_in_brief() -> None:
         "baseRefName": "main",
         "headRefName": "fix",
         "headRefOid": "a" * 40,
-        "author": {"__typename": "Bot", "login": "acme-scout"},
+        "author": {"__typename": "Bot", "login": "acme-agent"},
         "mergedBy": None,
         "labels": {"nodes": [{"name": "ready"}]},
         "assignees": {"nodes": []},
@@ -250,7 +250,7 @@ def test_list_pulls_answers_each_pull_in_brief() -> None:
     assert answer["pulls"][0] == {
         "number": 7,
         "title": "Fix the cache",
-        "author": "acme-scout[bot]",
+        "author": "acme-agent[bot]",
         "state": "open",
         "draft": False,
         "labels": ["ready"],

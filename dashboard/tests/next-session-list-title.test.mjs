@@ -11,8 +11,8 @@ test("session title precedence is authored title, first user text, specialist, t
   // Labels are shown beside the title, never as it.
   assert.equal(sessionDisplayTitle(record, null, message), "Inspect the report")
   assert.equal(
-    sessionDisplayTitle({ ...record, agent_name: "scout-ranker" }, null, null),
-    "scout-ranker session",
+    sessionDisplayTitle({ ...record, agent_name: "my-agent" }, null, null),
+    "my-agent session",
   )
   assert.equal(sessionDisplayTitle(record, null, null), "session-1")
 })

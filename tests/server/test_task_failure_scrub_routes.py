@@ -26,7 +26,7 @@ def _store_with_failures(*task_ids: str, error: dict | None = None) -> InMemoryT
 
     async def fill() -> None:
         for task_id in task_ids:
-            await store.create_task(TaskCreate(task_id=task_id, type="scout_run"))
+            await store.create_task(TaskCreate(task_id=task_id, type="report_run"))
             await store.fail_task(
                 task_id, error or {"code": "TimeoutExpired", "message": f"push with {_TOKEN}"}
             )
@@ -85,7 +85,7 @@ def test_scrub_error_masks_registered_secrets_first():
 
 def test_scrub_errors_sweeps_pages_and_reports_only_changes():
     store = _store_with_failures("task-c", "task-a", "task-b")
-    asyncio.run(store.create_task(TaskCreate(task_id="task-clean", type="scout_run")))
+    asyncio.run(store.create_task(TaskCreate(task_id="task-clean", type="report_run")))
     asyncio.run(store.fail_task("task-clean", {"message": "nothing secret"}))
     with _client(store) as client:
         first = client.post("/api/tasks/scrub-errors", json={"limit": 2, "dry_run": True})

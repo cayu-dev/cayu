@@ -69,7 +69,7 @@ async def _kept_entry(store, workflow: KnowledgeReviewWorkflow, entry_id: str) -
     await store.create_entry(
         KnowledgeEntry(
             id=entry_id,
-            text=f"The scout runs one process ({entry_id}).",
+            text=f"The researcher runs one process ({entry_id}).",
             status=KnowledgeStatus.PENDING,
         ),
         access_scope=_SCOPE,
@@ -102,7 +102,7 @@ def test_reviewed_archive_takes_a_kept_entry_out_of_search_and_records_why(open_
         try:
             workflow = KnowledgeReviewWorkflow(store, access_scope=_SCOPE)
             kept = await _kept_entry(store, workflow, "stale")
-            assert await _found(store, "scout process") == ["stale"]
+            assert await _found(store, "researcher process") == ["stale"]
 
             archived = await workflow.archive_reviewed(
                 "stale",
@@ -123,7 +123,7 @@ def test_reviewed_archive_takes_a_kept_entry_out_of_search_and_records_why(open_
             assert current.metadata["cayu:review_archive"]["reason"] == (
                 "The worker now runs three processes."
             )
-            assert await _found(store, "scout process") == []
+            assert await _found(store, "researcher process") == []
 
             # The same decision under the same operation replays; it doesn't conflict.
             replayed = await workflow.archive_reviewed(

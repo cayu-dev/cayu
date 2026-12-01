@@ -1892,7 +1892,7 @@ class CloneFactory(BrokeredSandboxCodingEnvironmentFactory):
     @property
     def rebuild_record(self) -> EnvironmentRebuildRecord:
         payload = {"source": self.source, "revision": self.revision}
-        return EnvironmentRebuildRecord("scout.clone", payload)
+        return EnvironmentRebuildRecord("repo.clone", payload)
 ```
 
 Registration reads the record and refuses a payload that contains a secret the
@@ -1920,7 +1920,7 @@ async def rebuild_clone(request):
     return EnvironmentRebuild(spec=slot_spec(request.environment_name), factory=factory)
 
 
-app.register_environment_rebuilder("scout.clone", rebuild_clone)
+app.register_environment_rebuilder("repo.clone", rebuild_clone)
 ```
 
 When that process forks a session (after the fork's controller and source

@@ -201,7 +201,7 @@ def _reference(value: str) -> tuple[str | None, str]:
     if not _is_key(key):
         raise CloudApiError(
             "setting_key_invalid",
-            f"{value!r} isn't a setting key; keys look like web.sleep or agent.scout.model.",
+            f"{value!r} isn't a setting key; keys look like web.sleep or agent.assistant.model.",
         )
     return namespace, key
 

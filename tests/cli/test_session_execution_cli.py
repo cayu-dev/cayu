@@ -33,10 +33,10 @@ class _FakeCloud:
 
     def request(self, method: str, path: str, **_: object) -> dict[str, object]:
         if path == "/v1/applications":
-            return {"items": [{"id": "scout-agent", "name": "Scout"}]}
-        if path == "/v1/applications/scout-agent/service":
+            return {"items": [{"id": "acme-agent", "name": "Acme Agent"}]}
+        if path == "/v1/applications/acme-agent/service":
             return {"status": "running", "cayu_url": "http://127.0.0.1/cayu/"}
-        if path == "/v1/applications/scout-agent/operator-credentials":
+        if path == "/v1/applications/acme-agent/operator-credentials":
             return {
                 "username": "operator",
                 "password": "s3cret-password",
@@ -54,7 +54,7 @@ def _seed(path: Path) -> None:
             for session_id in (_LOST, _LIVE, _IDLE):
                 await store.create(
                     RunRequest(
-                        agent_name="scout",
+                        agent_name="researcher",
                         session_id=session_id,
                         messages=[Message.text("user", "go")],
                     ),
@@ -74,7 +74,7 @@ def _seed(path: Path) -> None:
                     token=uuid4().hex,
                     owner_id=owner_id,
                     owner_kind="task_worker",
-                    owner_label="scout-worker",
+                    owner_label="agent-worker",
                     # Another host's process: only the lease says whether it is alive.
                     process_identity=processes.ProcessIdentity(
                         host_boot_id="another-host", pid=os.getpid()
@@ -124,7 +124,7 @@ def _targets(database: Path) -> dict[str, tuple[str, ...]]:
     return {
         "store": ("--sqlite", str(database)),
         "server": ("--server-url", "http://127.0.0.1/cayu"),
-        "agent": ("--application", "scout-agent"),
+        "agent": ("--application", "acme-agent"),
     }
 
 
@@ -147,7 +147,7 @@ def test_show_reports_who_holds_the_session_and_whether_it_is_gone(
     assert lost["state"] == "owner_lost"
     assert lost["owner_id"] == _LOST_OWNER
     assert lost["owner_kind"] == "task_worker"
-    assert lost["owner_label"] == "scout-worker"
+    assert lost["owner_label"] == "agent-worker"
     assert lost["local_owner"] is False
     assert lost["lease_expires_at"] is not None and lost["heartbeat_at"] is not None
     assert live["state"] == "executing" and live["owner_id"] == _LIVE_OWNER
@@ -193,7 +193,7 @@ def test_list_owner_lost_checks_the_newest_sessions_first_whatever_their_status(
         try:
             await store.create(
                 RunRequest(
-                    agent_name="scout",
+                    agent_name="researcher",
                     session_id="sess_newer",
                     messages=[Message.text("user", "go")],
                 ),
@@ -262,9 +262,9 @@ def test_an_agent_that_predates_execution_presence(database, served, capsys, mon
 
     monkeypatch.setattr(CayuApi, "get", without_execution)
 
-    shown = _json(capsys, "show", _LOST, "--application", "scout-agent")
+    shown = _json(capsys, "show", _LOST, "--application", "acme-agent")
     assert shown["execution"] is None
-    assert main(["session", "list", "--owner-lost", "--application", "scout-agent"]) == 1
+    assert main(["session", "list", "--owner-lost", "--application", "acme-agent"]) == 1
     assert "newer cayu release" in json.loads(capsys.readouterr().out)["error"]["message"]
 
 

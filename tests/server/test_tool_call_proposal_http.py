@@ -32,7 +32,7 @@ def test_dashboard_lists_and_denies_a_proposal_and_the_served_watcher_reacts() -
     )
     with TestClient(create_server(app, config=ServerConfig.local_development())) as client:
         pending = client.portal.call(
-            partial(app.propose_tool_call, "scout", "file_issue", {"title": "Stored title"})
+            partial(app.propose_tool_call, "researcher", "file_issue", {"title": "Stored title"})
         )
         assert pending.status is ToolCallProposalStatus.PENDING_APPROVAL
         response = client.get("/api/pending-actions")

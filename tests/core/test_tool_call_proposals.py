@@ -93,7 +93,7 @@ def _build(session_store=None, task_store=None, **kwargs) -> CayuApp:
         **kwargs,
     )
     app.register_agent(
-        AgentSpec(name="scout", model="unconfigured-model"),
+        AgentSpec(name="researcher", model="unconfigured-model"),
         tools=[FileIssue()],
         tool_policy=GuardedToolPolicy(
             guards=[PinnedTitle()], then=AlwaysRequireApprovalToolPolicy(tools=["file_issue"])
@@ -128,7 +128,7 @@ def test_approved_proposal_runs_the_tool_once_without_a_provider() -> None:
     async def scenario():
         app = _build()
         pending = await app.propose_tool_call(
-            "scout", "file_issue", {"title": "Stored title", "body": "Exact text."}
+            "researcher", "file_issue", {"title": "Stored title", "body": "Exact text."}
         )
         assert pending.status is ToolCallProposalStatus.PENDING_APPROVAL
         assert pending.tool_name == "file_issue" and pending.result is None
@@ -166,7 +166,7 @@ def test_approved_proposal_runs_the_tool_once_without_a_provider() -> None:
 def test_denied_proposal_records_the_denial_and_never_runs() -> None:
     async def scenario():
         app = _build()
-        pending = await app.propose_tool_call("scout", "file_issue", {"title": "Stored title"})
+        pending = await app.propose_tool_call("researcher", "file_issue", {"title": "Stored title"})
         await _drain(
             app.resolve_tool_approval(
                 _resolution(pending, ToolApprovalDecision.DENY, reason="Duplicate.")
@@ -189,8 +189,8 @@ def test_denied_proposal_records_the_denial_and_never_runs() -> None:
 def test_guarded_policy_applies_to_proposals_and_approval_edits() -> None:
     async def scenario():
         app = _build()
-        blocked = await app.propose_tool_call("scout", "file_issue", {"title": "Rewritten"})
-        pending = await app.propose_tool_call("scout", "file_issue", {"title": "Stored title"})
+        blocked = await app.propose_tool_call("researcher", "file_issue", {"title": "Rewritten"})
+        pending = await app.propose_tool_call("researcher", "file_issue", {"title": "Stored title"})
         # An approver's edit is re-authorized by the same guard and refused.
         with pytest.raises(ToolApprovalArgumentsRefused, match="denied the approved arguments"):
             await _drain(
@@ -220,7 +220,7 @@ def test_pending_proposal_resolves_in_a_restarted_process(tmp_path: Path) -> Non
     async def scenario():
         first = _build(SQLiteSessionStore(path))
         pending = await first.propose_tool_call(
-            "scout", "file_issue", {"title": "Stored title"}, session_id="restart-proposal"
+            "researcher", "file_issue", {"title": "Stored title"}, session_id="restart-proposal"
         )
         await first.aclose()
 
@@ -257,7 +257,7 @@ def test_attached_task_hands_off_and_completes_after_approval(tmp_path: Path) ->
 
     async def propose(app: CayuApp, task: Task, worker_id: str) -> TaskHandlerOutcome:
         outcome = await app.propose_tool_call(
-            "scout",
+            "researcher",
             "file_issue",
             task.input,
             session_id="task-proposal",
@@ -328,9 +328,9 @@ def test_proposal_refuses_secrets_owned_fields_and_unknown_agents() -> None:
 
     async def scenario():
         with pytest.raises(ValueError, match="registered secret"):
-            await app.propose_tool_call("scout", "file_issue", {"title": "sk-live-canary"})
+            await app.propose_tool_call("researcher", "file_issue", {"title": "sk-live-canary"})
         with pytest.raises(ValueError, match="owns these RunRequest fields: max_steps"):
-            await app.propose_tool_call("scout", "file_issue", {"title": "x"}, max_steps=5)
+            await app.propose_tool_call("researcher", "file_issue", {"title": "x"}, max_steps=5)
         with pytest.raises(KeyError):
             await app.propose_tool_call("nobody", "file_issue", {"title": "x"})
         await app.aclose()
@@ -342,7 +342,7 @@ def test_proposal_refuses_secrets_owned_fields_and_unknown_agents() -> None:
 
 def test_proposal_request_composes_with_run_and_keeps_caller_fields() -> None:
     request = tool_call_proposal_request(
-        "scout",
+        "researcher",
         "file_issue",
         {"title": "Stored title"},
         tool_call_id="call-1",
@@ -416,7 +416,7 @@ def test_watcher_reacts_to_a_denied_proposal() -> None:
             app.register_event_watcher(watcher)
         stop = asyncio.Event()
         loop = asyncio.create_task(serve_event_watchers(app, stop, poll_interval_seconds=0.05))
-        pending = await app.propose_tool_call("scout", "file_issue", {"title": "Stored title"})
+        pending = await app.propose_tool_call("researcher", "file_issue", {"title": "Stored title"})
         await _drain(app.resolve_tool_approval(_resolution(pending, ToolApprovalDecision.DENY)))
         async with asyncio.timeout(10):
             while not seen:
@@ -463,7 +463,7 @@ def test_secret_hidden_by_json_escaping_is_refused_before_any_session() -> None:
             {"arguments": {"title": "x"}, "tool_call_id": secret},
         ):
             with pytest.raises(ValueError, match="registered secret"):
-                await app.propose_tool_call("scout", "file_issue", **fields)
+                await app.propose_tool_call("researcher", "file_issue", **fields)
         page = await app.session_store.list_sessions()
         await app.aclose()
         return page
@@ -475,11 +475,11 @@ def test_expired_approval_is_reported_as_expired_not_denied() -> None:
     async def scenario():
         app = CayuApp(session_store=InMemorySessionStore(), enable_logging=False)
         app.register_agent(
-            AgentSpec(name="scout", model="unconfigured-model"),
+            AgentSpec(name="researcher", model="unconfigured-model"),
             tools=[FileIssue()],
             tool_policy=AlwaysRequireApprovalToolPolicy(expires_in_seconds=0.05),
         )
-        pending = await app.propose_tool_call("scout", "file_issue", {"title": "Late"})
+        pending = await app.propose_tool_call("researcher", "file_issue", {"title": "Late"})
         await asyncio.sleep(0.2)
         await _drain(app.resolve_tool_approval(_resolution(pending, ToolApprovalDecision.APPROVE)))
         events = await app.session_store.load_events(pending.session_id)
@@ -495,7 +495,7 @@ def test_expired_approval_is_reported_as_expired_not_denied() -> None:
 def test_approved_but_unsettled_call_is_no_longer_pending() -> None:
     async def scenario():
         app = _build()
-        pending = await app.propose_tool_call("scout", "file_issue", {"title": "Stored title"})
+        pending = await app.propose_tool_call("researcher", "file_issue", {"title": "Stored title"})
         await _drain(app.resolve_tool_approval(_resolution(pending, ToolApprovalDecision.APPROVE)))
         events = await app.session_store.load_events(pending.session_id)
         await app.aclose()
@@ -522,7 +522,7 @@ def test_proposal_that_quotes_the_redaction_marker_runs_exactly(tmp_path: Path) 
     async def scenario():
         first = _build(SQLiteSessionStore(path))
         pending = await first.propose_tool_call(
-            "scout", "file_issue", arguments, session_id="quoted-marker"
+            "researcher", "file_issue", arguments, session_id="quoted-marker"
         )
         await first.aclose()
 
@@ -547,7 +547,7 @@ def test_proposal_redacted_in_the_transcript_is_never_raised() -> None:
         # Unlike propose_tool_call, the request builder does not refuse a
         # secret, so the transcript records this proposal redacted.
         request = tool_call_proposal_request(
-            "scout",
+            "researcher",
             "file_issue",
             {"title": "Stored title", "body": f"{REDACTED_SECRET} and {secret}"},
         )
@@ -601,7 +601,7 @@ def test_secret_inside_the_stored_marker_escape_is_refused_before_any_session(
 
     async def scenario():
         with pytest.raises(ValueError, match="altered by secret redaction"):
-            await app.propose_tool_call("scout", "file_issue", arguments)
+            await app.propose_tool_call("researcher", "file_issue", arguments)
         page = await app.session_store.list_sessions()
         await app.aclose()
         return page
@@ -617,7 +617,7 @@ def test_failed_proposal_session_reports_its_error_as_the_reason() -> None:
         # Unlike propose_tool_call, the request builder does not refuse a
         # secret. The transcript records the proposal redacted, so the session
         # fails instead of raising the call.
-        request = tool_call_proposal_request("scout", "file_issue", {"title": secret})
+        request = tool_call_proposal_request("researcher", "file_issue", {"title": secret})
         events = await _drain(app.run(request))
         await app.aclose()
         return events
@@ -635,7 +635,7 @@ def test_failed_proposal_session_reports_its_error_as_the_reason() -> None:
 def test_closed_pending_proposal_is_no_longer_pending() -> None:
     async def scenario():
         app = _build()
-        pending = await app.propose_tool_call("scout", "file_issue", {"title": "Stored title"})
+        pending = await app.propose_tool_call("researcher", "file_issue", {"title": "Stored title"})
         await app.close_session(pending.session_id, reason="Nobody will review it.")
         events = await app.session_store.load_events(pending.session_id)
         await app.aclose()
@@ -694,7 +694,7 @@ def test_backlogged_watcher_does_not_starve_later_watchers() -> None:
 
         app = _build()
         for _ in range(3):
-            await app.propose_tool_call("scout", "file_issue", {"title": "Stored title"})
+            await app.propose_tool_call("researcher", "file_issue", {"title": "Stored title"})
         total = len(await app.session_store.query_events(EventQuery()))
         app.register_event_watcher(
             EventWatcher(name="busy", query=EventQuery(), handler=lambda c: order.append("busy"))
@@ -727,7 +727,7 @@ def test_failing_watcher_is_retried_at_the_poll_interval_while_others_progress()
     async def scenario():
         app = _build()
         for _ in range(3):
-            await app.propose_tool_call("scout", "file_issue", {"title": "Stored title"})
+            await app.propose_tool_call("researcher", "file_issue", {"title": "Stored title"})
         app.register_event_watcher(
             EventWatcher(name="busy", query=EventQuery(), handler=lambda c: None, batch_size=1)
         )
@@ -760,7 +760,7 @@ def test_secret_inside_an_immutable_json_array_is_refused() -> None:
 
     async def scenario():
         with pytest.raises(ValueError, match="registered secret"):
-            await app.propose_tool_call("scout", "file_issue", frozen)
+            await app.propose_tool_call("researcher", "file_issue", frozen)
         page = await app.session_store.list_sessions()
         await app.aclose()
         return page

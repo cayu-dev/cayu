@@ -13,7 +13,7 @@ from cayu.cli import main
 from cayu.cli._cloud_api import CloudApiError, _safe_api_error_code
 from cayu.cli._cloud_runtime_record import runtime_record_command
 
-_PATH = "/v1/admin/organizations/org_acme/applications/scout-agent/runtime-record"
+_PATH = "/v1/admin/organizations/org_acme/applications/acme-agent/runtime-record"
 _FORGET = f"{_PATH}/forget-migration-notes"
 _RECORD = {
     "deployment_id": "dep-two",
@@ -27,7 +27,7 @@ _RECORD = {
 }
 _SHOWN = {
     "organization_id": "org_acme",
-    "application_id": "scout-agent",
+    "application_id": "acme-agent",
     "revision": "17",
     "location": "cloud_database",
     "record": _RECORD,
@@ -57,7 +57,7 @@ def test_show_prints_the_whole_record_as_json(monkeypatch, capsys) -> None:
     cloud = _Cloud({_PATH: _SHOWN})
 
     code, out = _run(
-        monkeypatch, capsys, cloud, "show", "scout-agent", "--organization", "org_acme", "--json"
+        monkeypatch, capsys, cloud, "show", "acme-agent", "--organization", "org_acme", "--json"
     )
 
     assert code == 0
@@ -68,7 +68,7 @@ def test_show_prints_the_whole_record_as_json(monkeypatch, capsys) -> None:
             **_SHOWN,
             "commands": {
                 "forget_migration": "cayu cloud admin runtime-record forget-migration "
-                "scout-agent --organization org_acme --revision 17"
+                "acme-agent --organization org_acme --revision 17"
             },
         },
     }
@@ -77,7 +77,7 @@ def test_show_prints_the_whole_record_as_json(monkeypatch, capsys) -> None:
 
 def test_the_follow_up_command_keeps_the_selected_cloud() -> None:
     arguments = argparse.Namespace(
-        runtime_record_command="show", application="scout-agent", organization="org_acme"
+        runtime_record_command="show", application="acme-agent", organization="org_acme"
     )
 
     result = runtime_record_command(
@@ -87,7 +87,7 @@ def test_the_follow_up_command_keeps_the_selected_cloud() -> None:
     )
 
     assert result["result"]["commands"]["forget_migration"] == (
-        "cayu cloud --context staging.json admin runtime-record forget-migration scout-agent "
+        "cayu cloud --context staging.json admin runtime-record forget-migration acme-agent "
         "--organization org_acme --revision 17"
     )
 
@@ -98,7 +98,7 @@ def test_show_names_the_revision_and_the_notes_and_how_to_forget_one(monkeypatch
         capsys,
         _Cloud({_PATH: _SHOWN}),
         "show",
-        "scout-agent",
+        "acme-agent",
         "--organization",
         "org_acme",
     )
@@ -109,7 +109,7 @@ def test_show_names_the_revision_and_the_notes_and_how_to_forget_one(monkeypatch
     assert "app_database_migration  Release dep-one" in out
     assert "migrated_image_digest   sha256:" in out
     assert (
-        "cayu cloud admin runtime-record forget-migration scout-agent --organization org_acme "
+        "cayu cloud admin runtime-record forget-migration acme-agent --organization org_acme "
         "--revision 17" in out
     )
 
@@ -122,7 +122,7 @@ def test_control_characters_from_cloud_never_reach_the_terminal(monkeypatch, cap
         capsys,
         _Cloud({_PATH: shown}),
         "show",
-        "scout-agent",
+        "acme-agent",
         "--organization",
         "org_acme",
     )
@@ -140,7 +140,7 @@ def test_a_record_without_notes_says_so(monkeypatch, capsys) -> None:
         capsys,
         _Cloud({_PATH: shown}),
         "show",
-        "scout-agent",
+        "acme-agent",
         "--organization",
         "org_acme",
     )
@@ -161,7 +161,7 @@ def test_forget_sends_the_revision_and_the_app_migration_note_by_default(
         capsys,
         cloud,
         "forget-migration",
-        "scout-agent",
+        "acme-agent",
         "--organization",
         "org_acme",
         "--revision",
@@ -187,7 +187,7 @@ def test_forget_names_both_notes_once_each(monkeypatch, capsys) -> None:
         capsys,
         cloud,
         "forget-migration",
-        "scout-agent",
+        "acme-agent",
         "--organization",
         "org_acme",
         "--revision",
@@ -210,10 +210,10 @@ def test_forget_names_both_notes_once_each(monkeypatch, capsys) -> None:
 
 def test_an_organization_is_required_and_may_not_be_empty(monkeypatch, capsys) -> None:
     cloud = _Cloud({})
-    code, _ = _run(monkeypatch, capsys, cloud, "show", "scout-agent")
+    code, _ = _run(monkeypatch, capsys, cloud, "show", "acme-agent")
     assert code == 2
     code, out = _run(
-        monkeypatch, capsys, cloud, "show", "scout-agent", "--organization", " ", "--json"
+        monkeypatch, capsys, cloud, "show", "acme-agent", "--organization", " ", "--json"
     )
     assert code == 2
     assert json.loads(out)["error"]["category"] == "invalid_input"
@@ -248,7 +248,7 @@ def test_a_refusal_names_why(monkeypatch, capsys, failure: CloudApiError, catego
         capsys,
         _Cloud({_FORGET: failure}),
         "forget-migration",
-        "scout-agent",
+        "acme-agent",
         "--organization",
         "org_acme",
         "--revision",

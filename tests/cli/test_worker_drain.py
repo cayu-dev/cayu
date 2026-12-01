@@ -20,7 +20,7 @@ CLOUD = {
     "CAYU_RELEASE_ID": "dep_old",
 }
 DRAINING = {
-    "application_id": "scout-agent",
+    "application_id": "acme-agent",
     "release_id": "dep_old",
     "draining": True,
     "replaced_by": "dep_new",

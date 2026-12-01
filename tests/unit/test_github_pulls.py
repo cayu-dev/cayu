@@ -62,10 +62,10 @@ def _pull(**overrides: Any) -> dict[str, Any]:
         "html_url": f"https://github.com/{REPO}/pull/7",
         "state": "open",
         "draft": False,
-        "user": {"login": "acme-scout[bot]", "type": "Bot"},
+        "user": {"login": "acme-agent[bot]", "type": "Bot"},
         "labels": [{"name": "P0"}, {"name": "review: 4/5"}],
         "base": {"ref": "release/1.x"},
-        "head": {"ref": "scout/widgets", "sha": SHA},
+        "head": {"ref": "bot/widgets", "sha": SHA},
         "created_at": _at(10),
         "updated_at": _at(11),
         "merged_at": None,
@@ -197,10 +197,10 @@ def test_read_pull_answers_every_fact_through_rest() -> None:
     broker = _rest(_routes())
     facts = _read(broker, reviewer_app=REVIEWER)
 
-    assert (facts.number, facts.title, facts.author) == (7, "Add widgets", "acme-scout[bot]")
+    assert (facts.number, facts.title, facts.author) == (7, "Add widgets", "acme-agent[bot]")
     assert facts.state is github.PullState.OPEN and not facts.draft
     assert facts.labels == ("P0", "review: 4/5")
-    assert (facts.base, facts.head_ref, facts.head_sha) == ("release/1.x", "scout/widgets", SHA)
+    assert (facts.base, facts.head_ref, facts.head_sha) == ("release/1.x", "bot/widgets", SHA)
     assert facts.head_committed_at == _when(11, 8)
     assert (facts.created_at, facts.updated_at, facts.merged_at) == (_when(10), _when(11), None)
     assert facts.assignees == ("ana",) and facts.requested_reviewers == ("ben",)
@@ -539,7 +539,7 @@ def _node(number: int, updated: str = _at(11), **overrides: Any) -> dict[str, An
         "baseRefName": "main",
         "headRefName": f"feature/{number}",
         "headRefOid": SHA,
-        "author": _actor("acme-scout", "Bot"),
+        "author": _actor("acme-agent", "Bot"),
         "mergedBy": None,
         "labels": {"nodes": [{"name": "P0"}]},
         "assignees": {"nodes": [_actor("ana")]},
@@ -623,7 +623,7 @@ def test_list_pulls_reads_open_pulls_with_bot_logins_as_rest_writes_them() -> No
 
     assert listing.complete
     (pull,) = listing.pulls
-    assert pull.author == "acme-scout[bot]"
+    assert pull.author == "acme-agent[bot]"
     assert pull.state is github.PullState.OPEN
     assert pull.requested_reviewers == ("acme-reviewer[bot]",)
     assert pull.requested_teams == ("core",) and pull.assignees == ("ana",)

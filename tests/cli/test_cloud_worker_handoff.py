@@ -35,7 +35,7 @@ DRAIN = {
 }
 SCAN = {
     "id": "scan-7f2",
-    "type": "scout_run",
+    "type": "report_run",
     "title": "Nightly scan",
     "status": "running",
     "worker_id": "worker-a",
@@ -85,7 +85,7 @@ def test_a_held_tasks_refusal_prints_the_retry_that_interrupts_them(capsys) -> N
         "acknowledge_sessions": ["scan-7f2"],
         "code": "held_tasks",
         "message": "1 task the serving release's worker holds would be interrupted by this Release.",
-        "detail": "The serving release's worker holds 1 task: scan-7f2 (scout_run, running).",
+        "detail": "The serving release's worker holds 1 task: scan-7f2 (report_run, running).",
     }
     with pytest.raises(CloudApiError) as raised:
         _wait_for_service(_PublicationClient(refusal))
@@ -104,7 +104,7 @@ def test_a_held_tasks_refusal_prints_the_retry_that_interrupts_them(capsys) -> N
 
 
 EXITS = {
-    "application_id": "scout-agent",
+    "application_id": "acme-agent",
     "looked_at": "2026-10-29T03:14:00Z",
     "exits": [
         {
@@ -133,7 +133,7 @@ class _StatusCloud:
     def request(self, method: str, path: str, **kwargs: object) -> dict[str, Any]:
         del method, kwargs
         if path == "/v1/applications":
-            return {"items": [{"id": "scout-agent", "name": "Scout Agent"}]}
+            return {"items": [{"id": "acme-agent", "name": "Acme Agent"}]}
         if path.endswith("/worker-exits"):
             if isinstance(self.exits, Exception):
                 raise self.exits
@@ -155,7 +155,7 @@ def _run(monkeypatch, capsys, client, *argv: str) -> dict[str, Any]:
 
 def test_service_status_lists_each_drain(monkeypatch, capsys) -> None:
     service = {
-        "application_id": "scout-agent",
+        "application_id": "acme-agent",
         "deployment_id": "dep_new",
         "issues": [],
         "status": "running",
@@ -170,7 +170,7 @@ def test_service_status_lists_each_drain(monkeypatch, capsys) -> None:
         "service",
         "status",
         "--application",
-        "scout-agent",
+        "acme-agent",
     )
 
     (warning,) = output["warnings"]
@@ -189,7 +189,7 @@ def test_service_status_lists_each_drain(monkeypatch, capsys) -> None:
 def test_service_status_says_when_worker_exits_cant_be_read(
     monkeypatch, capsys, failure: CloudApiError, status: str
 ) -> None:
-    service = {"application_id": "scout-agent", "deployment_id": "dep_new", "status": "running"}
+    service = {"application_id": "acme-agent", "deployment_id": "dep_new", "status": "running"}
 
     output = _run(
         monkeypatch,
@@ -198,7 +198,7 @@ def test_service_status_says_when_worker_exits_cant_be_read(
         "service",
         "status",
         "--application",
-        "scout-agent",
+        "acme-agent",
     )
 
     assert output["result"]["worker_exits"]["status"] == status
@@ -230,7 +230,7 @@ def test_deployment_status_reports_interrupted_tasks_and_the_drain_it_started(
         "status",
         "dep_new",
         "--application",
-        "scout-agent",
+        "acme-agent",
     )
 
     interrupted, draining = output["warnings"]
@@ -251,7 +251,7 @@ def test_deployment_status_reports_interrupted_tasks_and_the_drain_it_started(
             "status",
             "dep_new",
             "--application",
-            "scout-agent",
+            "acme-agent",
         )
         assert [line[:20] for line in output["warnings"]] == ["1 task the previous "]
 
@@ -259,7 +259,7 @@ def test_deployment_status_reports_interrupted_tasks_and_the_drain_it_started(
 def test_a_published_deploy_reports_what_its_check_did_with_the_tasks_read_before() -> None:
     running = {
         "status": "read",
-        "tasks": [{"id": "scan-7f2", "type": "scout_run", "status": "running"}],
+        "tasks": [{"id": "scan-7f2", "type": "report_run", "status": "running"}],
         "complete": True,
     }
     release = {
@@ -273,7 +273,7 @@ def test_a_published_deploy_reports_what_its_check_did_with_the_tasks_read_befor
         return cloud_cli._deploy_handoff_warnings(
             client,
             **{
-                "application_id": "scout-agent",
+                "application_id": "acme-agent",
                 "deployment": {"id": "dep_new", "status": "promoted"},
                 "service": published,
                 "running_tasks": running,
@@ -315,7 +315,7 @@ def test_a_deploy_the_cli_promotes_names_the_tasks_it_interrupted(tmp_path, monk
 
     running = {
         "status": "read",
-        "tasks": [{"id": "scan-7f2", "type": "scout_run", "status": "running"}],
+        "tasks": [{"id": "scan-7f2", "type": "report_run", "status": "running"}],
         "complete": True,
     }
     monkeypatch.setattr(deploy_tasks, "read_running_tasks", lambda *args, **kwargs: running)

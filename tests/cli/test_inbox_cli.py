@@ -352,7 +352,7 @@ def test_a_long_refusal_from_the_agent_shows_its_first_line_through_cloud(monkey
     from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
 
     refusal = ExecutionProfileMismatchError(
-        session_id="scout-1-file",
+        session_id="agent-1-file",
         expected_profile_fingerprint="a" * 64,
         candidate_profile_fingerprint="b" * 64,
         changed_component_classes=(ExecutionProfileComponentClass.RUNTIME,),
@@ -375,7 +375,7 @@ def test_a_long_refusal_from_the_agent_shows_its_first_line_through_cloud(monkey
     with pytest.raises(InboxClientError) as refused:
         _run(inbox.settle("inbox_a", {"decision": "deny"}))
     assert str(refused.value) == (
-        "Cayu Cloud API returned HTTP 409: Session scout-1-file execution profile changed "
+        "Cayu Cloud API returned HTTP 409: Session agent-1-file execution profile changed "
         "in: runtime. No resumed work was admitted."
     )
     assert refused.value.code == "conflict" and refused.value.item == state

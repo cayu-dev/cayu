@@ -277,7 +277,7 @@ await store.create_entry(
         namespace="default",
         kind="not-a-bug",
         text="foo() in src/a.py returning None for empty input is intended.",
-        labels={"source": "scout", "module": "src/a.py"},
+        labels={"source": "researcher", "module": "src/a.py"},
     )
 )
 entry = await store.get_entry("not-a-bug-src-a-py-foo")

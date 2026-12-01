@@ -52,7 +52,7 @@ class EnvironmentRebuildRecord:
     """What another process needs to recreate one environment factory.
 
     ``kind`` names the rebuilder that understands ``payload``, for example
-    ``"scout.clone"``. ``payload`` is durable JSON, at most 16 KiB, and must not
+    ``"repo.clone"``. ``payload`` is durable JSON, at most 16 KiB, and must not
     hold secrets: it is stored in session events that operators and fork
     controllers can read. Registration refuses a payload that contains a
     secret the application's redactor knows.

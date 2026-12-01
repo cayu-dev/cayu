@@ -46,7 +46,7 @@ def store(request, tmp_path):
 
 
 async def _failed(store, task_id: str, error: dict) -> tuple[Task, TaskTerminalizationRequest]:
-    await store.create_task(TaskCreate(task_id=task_id, type="scout_run"))
+    await store.create_task(TaskCreate(task_id=task_id, type="report_run"))
     claimed = await store.claim_task("worker_a")
     assert claimed is not None and claimed.id == task_id
     request = TaskTerminalizationRequest(
@@ -67,7 +67,7 @@ def _text(value) -> str:
 def test_scrub_masks_shapes_records_counts_and_is_deterministic():
     task = Task(
         id="t1",
-        type="scout_run",
+        type="report_run",
         error={"code": "TimeoutExpired", "message": _MESSAGE, "details": [_TOKEN, 3]},
         invocation=_invocation(),
     )
@@ -141,7 +141,7 @@ def test_reconciliation_rereads_a_receipt_a_scrub_rewrote_between_its_reads():
 
     async def run() -> None:
         store = ScrubbedBetweenReads()
-        await store.create_task(TaskCreate(task_id="plain", type="scout_run"))
+        await store.create_task(TaskCreate(task_id="plain", type="report_run"))
         claimed = await store.claim_task("worker_a")
         assert claimed is not None
         outcome = await terminalize_task_with_retry(
@@ -160,7 +160,9 @@ def test_reconciliation_rereads_a_receipt_a_scrub_rewrote_between_its_reads():
         assert _TOKEN not in _text(outcome.task)
 
         policy = TaskRetryPolicy(max_attempts=2, initial_backoff_seconds=0, max_total_tokens=20)
-        await store.create_task(TaskCreate(task_id="series", type="scout_run", retry_policy=policy))
+        await store.create_task(
+            TaskCreate(task_id="series", type="report_run", retry_policy=policy)
+        )
         claimed = await store.claim_task("worker_a")
         assert claimed is not None and claimed.retry_series is not None
         settled = await settle_task_retry_attempt_with_retry(
@@ -186,7 +188,7 @@ def test_reconciliation_rereads_a_receipt_a_scrub_rewrote_between_its_reads():
 def test_scrub_covers_a_pending_cancellation_error_and_registered_secrets():
     task = Task(
         id="t2",
-        type="scout_run",
+        type="report_run",
         status_payload={"error": {"message": f"cancel: registered-value {_TOKEN}"}, "n": 1},
         invocation=_invocation(),
     )
@@ -238,7 +240,7 @@ def test_store_scrubs_a_retry_settlement_receipt_and_its_replay_still_matches(st
     async def run() -> None:
         policy = TaskRetryPolicy(max_attempts=2, initial_backoff_seconds=0, max_total_tokens=20)
         await store.create_task(
-            TaskCreate(task_id="series-1", type="scout_run", retry_policy=policy)
+            TaskCreate(task_id="series-1", type="report_run", retry_policy=policy)
         )
         claimed = await store.claim_task("worker_a")
         assert claimed is not None and claimed.retry_series is not None
@@ -269,7 +271,7 @@ def test_store_scrubs_a_retry_settlement_receipt_and_its_replay_still_matches(st
 
 def test_store_skips_a_leased_task_and_refuses_an_unknown_one(store):
     async def run() -> None:
-        await store.create_task(TaskCreate(task_id="task-held", type="scout_run"))
+        await store.create_task(TaskCreate(task_id="task-held", type="report_run"))
         assert await store.claim_task("worker_a") is not None
         result = await store.scrub_task_failure_text("task-held", _scrub())
         assert result.skipped_reason == "leased" and not result.applied
@@ -283,7 +285,7 @@ def test_store_lists_tasks_with_failure_text_in_pages(store):
     async def run() -> None:
         for name in ("task-c", "task-a", "task-b"):
             await _failed(store, name, {"message": "plain"})
-        await store.create_task(TaskCreate(task_id="task-ok", type="scout_run"))
+        await store.create_task(TaskCreate(task_id="task-ok", type="report_run"))
         first = await store.list_task_ids_with_failure_text(limit=2)
         assert first == ["task-a", "task-b"]
         assert await store.list_task_ids_with_failure_text(after_task_id="task-b") == ["task-c"]
@@ -304,20 +306,20 @@ def test_errors_other_records_bind_exactly_are_left_alone():
 
     session_failure = Task(
         id="t3",
-        type="scout_run",
+        type="report_run",
         error={"message": _MESSAGE, "runtime_task_failure": {"schema": "made-up"}},
         invocation=_invocation(),
     )
     assert scrub_skip_reason(session_failure) == "session_failure"
     reconciled = Task(
         id="t4",
-        type="scout_run",
+        type="report_run",
         error={"message": _MESSAGE},
         status_payload={"cancellation_reconciliation": {"made_up": True}},
         invocation=_invocation(),
     )
     assert scrub_skip_reason(reconciled) == "cancellation_reconciliation"
-    plain = Task(id="t5", type="scout_run", error={"message": _MESSAGE}, invocation=_invocation())
+    plain = Task(id="t5", type="report_run", error={"message": _MESSAGE}, invocation=_invocation())
     assert scrub_skip_reason(plain) is None
 
 
@@ -356,7 +358,7 @@ def test_reconciliation_retries_when_the_reread_after_a_scrub_fails():
 
     async def run() -> None:
         store = RereadFailsOnce()
-        await store.create_task(TaskCreate(task_id="plain", type="scout_run"))
+        await store.create_task(TaskCreate(task_id="plain", type="report_run"))
         claimed = await store.claim_task("worker_a")
         assert claimed is not None
         outcome = await terminalize_task_with_retry(

@@ -11,7 +11,7 @@ from cayu.cli._import_helper_calls import MAX_HELPER_DEPTH
 from cayu.cli.scaffold_check import check_declared_scaffold_source
 
 # An Agent's configuration and agent module.
-_SCOUT_SETTINGS = '''"""Settings."""
+_AGENT_SETTINGS = '''"""Settings."""
 
 import os
 
@@ -19,39 +19,39 @@ import os
 def configured_reasoning_summaries() -> bool:
     """Whether OpenAI sessions ask for reasoning summaries."""
 
-    selected = os.environ.get("SCOUT_REASONING_SUMMARIES", "off").strip().lower()
+    selected = os.environ.get("AGENT_REASONING_SUMMARIES", "off").strip().lower()
     if selected not in ("on", "off"):
-        raise ValueError(f"SCOUT_REASONING_SUMMARIES must be on or off, got {selected!r}")
+        raise ValueError(f"AGENT_REASONING_SUMMARIES must be on or off, got {selected!r}")
     return selected == "on"
 
 
-def scout_provider_options() -> dict:
-    """Provider options every scout agent sends."""
+def agent_provider_options() -> dict:
+    """Provider options every agent sends."""
 
     return {} if configured_reasoning_summaries() else {"openai": {"reasoning": {"summary": None}}}
 '''
-_SCOUT_AGENT = """from cayu import AgentSpec
+_AGENT_SPECS = """from cayu import AgentSpec
 
 from configuration import configured_model, configured_provider_name
-from tools.helper_settings import scout_provider_options
+from tools.helper_settings import agent_provider_options
 
 RANKER = AgentSpec(
-    name="scout-ranker",
+    name="my-agent",
     model=configured_model(),
     provider_name=configured_provider_name(),
-    provider_options=scout_provider_options(),
+    provider_options=agent_provider_options(),
     system_prompt="Rank.",
 )
 HUNTER = AgentSpec(
-    name="scout-hunter",
+    name="bug-hunter",
     model=configured_model(),
     provider_name=configured_provider_name(),
-    provider_options=scout_provider_options(),
+    provider_options=agent_provider_options(),
     system_prompt="Hunt.",
 )
 """
 # The same Agent's coding operations module.
-_SCOUT_EXCLUSIONS = """_FILE_PATTERNS = (".env", "*.pem", "credentials")
+_AGENT_EXCLUSIONS = """_FILE_PATTERNS = (".env", "*.pem", "credentials")
 _PATH_PATTERNS = (
     "data",
     *(
@@ -74,11 +74,11 @@ _PATH_PATTERN_KEYS = tuple(_exclusion_key(pattern) for pattern in _PATH_PATTERNS
 """
 
 _ACCEPTED: dict[str, dict[str, str]] = {
-    "scout_provider_options": {
-        "tools/helper_settings.py": _SCOUT_SETTINGS,
-        "tools/candidate.py": _SCOUT_AGENT,
+    "agent_provider_options": {
+        "tools/helper_settings.py": _AGENT_SETTINGS,
+        "tools/candidate.py": _AGENT_SPECS,
     },
-    "scout_exclusion_key": {"tools/candidate.py": _SCOUT_EXCLUSIONS},
+    "agent_exclusion_key": {"tools/candidate.py": _AGENT_EXCLUSIONS},
     # A package re-export, as configuration/__init__.py does for configured_model.
     "reexported_helper": {
         "tools/helper_pkg/__init__.py": (

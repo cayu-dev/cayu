@@ -51,7 +51,7 @@ class FakeCloud:
         if self.unreachable:
             raise httpx.ConnectError("offline")
         if request.method == "GET":
-            assert request.url.path == "/v1/applications/scout/settings/effective"
+            assert request.url.path == "/v1/applications/acme-agent/settings/effective"
             assert request.url.params["release"] == RELEASE
             self.reads += 1
             if self.schema_missing:
@@ -61,7 +61,7 @@ class FakeCloud:
                 headers={"Cache-Control": "no-store"},
                 json={
                     "contract": "cayu.managed-settings-values/v1",
-                    "application_id": "scout",
+                    "application_id": "acme-agent",
                     "release_id": RELEASE,
                     "schema_digest": "sha256:" + "0" * 64,
                     "revision": self.revision,
@@ -72,7 +72,7 @@ class FakeCloud:
                 },
             )
         assert request.method == "POST"
-        assert request.url.path == "/v1/applications/scout/settings/reports"
+        assert request.url.path == "/v1/applications/acme-agent/settings/reports"
         body = json.loads(request.content)
         self.reports.append(body)
         return httpx.Response(202, json={"sequence": body["sequence"]})
@@ -86,7 +86,7 @@ def _controller(cloud: FakeCloud, **kwargs) -> ManagedSettings:
     transport = httpx.MockTransport(cloud)
     channel = HttpManagedSettingsChannel(
         api_url="https://cloud.example",
-        application_id="scout",
+        application_id="acme-agent",
         release_id=RELEASE,
         token=TOKEN,
         transport=transport,
@@ -154,7 +154,7 @@ def test_outside_cloud_nothing_polls_and_the_code_defaults_apply(monkeypatch):
 def test_from_environment_uses_the_registry_credential_and_refuses_a_bad_destination(caplog):
     environ = {
         "CAYU_CLOUD_REGISTRY_TOKEN": TOKEN,
-        "CAYU_CLOUD_APPLICATION_ID": "scout",
+        "CAYU_CLOUD_APPLICATION_ID": "acme-agent",
         "CAYU_CLOUD_API_URL": "https://cloud.example/",
     }
     controller = ManagedSettings.from_environment(release_id=RELEASE, environ=environ)
@@ -384,7 +384,7 @@ def test_when_cloud_cannot_be_reached_the_last_good_snapshot_stays():
     controller = ManagedSettings(
         HttpManagedSettingsChannel(
             api_url="https://cloud.example",
-            application_id="scout",
+            application_id="acme-agent",
             release_id=RELEASE,
             token=TOKEN,
             transport=transport,
@@ -434,7 +434,7 @@ def test_the_channel_refuses_another_agents_values_and_never_follows_redirects()
             200,
             json={
                 "contract": "cayu.managed-settings-values/v1",
-                "application_id": "scout",
+                "application_id": "acme-agent",
                 "release_id": "rel_other",
                 "schema_digest": "sha256:" + "0" * 64,
                 "revision": 3,
@@ -451,7 +451,7 @@ def test_the_channel_refuses_another_agents_values_and_never_follows_redirects()
             controller = ManagedSettings(
                 HttpManagedSettingsChannel(
                     api_url="https://cloud.example",
-                    application_id="scout",
+                    application_id="acme-agent",
                     release_id=RELEASE,
                     token=TOKEN,
                     transport=httpx.MockTransport(handler),

@@ -3,6 +3,8 @@
 import asyncio
 
 import pytest
+from tests.runtime.runtime_provider_support import FakeProvider
+from tests.runtime.runtime_session_support import collect_events
 
 from cayu import AgentSpec, CayuApp, EventType, Message, RunRequest
 from cayu.environments import Environment, EnvironmentSpec, SyncBinding
@@ -10,8 +12,6 @@ from cayu.providers import ModelStreamEvent
 from cayu.sessions._completion_finalization import pending_completion_finalization_from_checkpoint
 from cayu.sessions.recovery import IncompleteSessionRecoveryRequest
 from cayu.workspaces import LocalWorkspace
-from tests.runtime.runtime_provider_support import FakeProvider
-from tests.runtime.runtime_session_support import collect_events
 
 
 @pytest.mark.parametrize("lose_diagnostic", [False, True])
@@ -72,7 +72,7 @@ def test_failed_run_clears_successful_finalization_marker_despite_diagnostic_los
             app,
             RunRequest(
                 agent_name="assistant",
-                session_id="scout_terminal_marker",
+                session_id="terminal_marker",
                 messages=[Message.text("user", "run")],
             ),
         )
@@ -92,13 +92,13 @@ def test_failed_run_clears_successful_finalization_marker_despite_diagnostic_los
         await binding.finalize(bound, outcome="completed")
         assert (target / "input.txt").read_text() == "successor session data"
         recovery = await app.recover_incomplete_session(
-            IncompleteSessionRecoveryRequest(session_id="scout_terminal_marker")
+            IncompleteSessionRecoveryRequest(session_id="terminal_marker")
         )
         assert (source / "input.txt").read_text() == "original", (
             "Recovery replayed an already-successful finalization using a successor's target",
             recovery.actions,
         )
-        checkpoint = await app.session_store.load_checkpoint("scout_terminal_marker")
+        checkpoint = await app.session_store.load_checkpoint("terminal_marker")
         assert pending_completion_finalization_from_checkpoint(checkpoint) is None
 
     asyncio.run(scenario())

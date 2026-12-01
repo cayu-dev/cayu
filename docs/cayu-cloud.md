@@ -477,7 +477,7 @@ timeout):
 
 ```toml
 [worker]
-command = "cayu worker scout"
+command = "cayu worker sync"
 stop_grace_seconds = 120
 ```
 
@@ -502,7 +502,7 @@ tasks it holds while the new release's worker takes every new task:
 
 ```toml
 [worker]
-command = "cayu worker scout"
+command = "cayu worker sync"
 drain_seconds = 10800
 ```
 
@@ -594,8 +594,8 @@ before, and `cayu cloud deploy` checks the input before uploading:
 
 ```toml
 [[schedules]]
-name = "scout"
-command = "python -m scout.run"  # reads CAYU_SCHEDULE_INPUT
+name = "pricing"
+command = "python -m pricing.run"  # reads CAYU_SCHEDULE_INPUT
 expression = "rate(6 hours)"
 input = { prompt = "Look for new pricing pages", limit = 20 }
 ```
@@ -969,7 +969,7 @@ Without `--wait`, the error says to pass it. So a script needs no loop between a
 and the next change, even when something else is changing the service too:
 
 ```bash
-cayu cloud deploy . && cayu cloud schedule run scout --application my-agent --wait
+cayu cloud deploy . && cayu cloud schedule run pricing --application my-agent --wait
 ```
 
 Cloud's deployment worker promotes a smoke-tested release on its own, so `deploy`'s
@@ -2229,10 +2229,10 @@ A platform administrator's `--organization` target is not checked.
 its [`/data`](#files-under-data), such as a run's record after the run failed:
 
 ```console
-$ cayu cloud data ls --application acme-scout scout/runs
-$ cayu cloud data cat --application acme-scout scout/runs/RUN/run.json
-$ cayu cloud data stat --application acme-scout scout/runs/RUN/run.json
-$ cayu cloud data get --application acme-scout scout/runs/RUN
+$ cayu cloud data ls --application my-agent reports/runs
+$ cayu cloud data cat --application my-agent reports/runs/RUN/run.json
+$ cayu cloud data stat --application my-agent reports/runs/RUN/run.json
+$ cayu cloud data get --application my-agent reports/runs/RUN
 Wrote RUN.tar.gz (48211 bytes).
 ```
 
@@ -2249,7 +2249,7 @@ Wrote RUN.tar.gz (48211 bytes).
   are left out and named. Get a larger directory's files one by one.
 - `--json` (except for `cat`) prints the JSON envelope the other `cayu cloud` commands print.
 
-PATH is relative to `/data`, for example `scout/runs/RUN/run.json`; `ls` without one lists
+PATH is relative to `/data`, for example `reports/runs/RUN/run.json`; `ls` without one lists
 `/data` itself. Absolute paths, `.` and `..` names are refused, and so is a path that leads out
 of `/data` through a symbolic link: links are followed only while they stay inside it. The
 commands only read. There is no `rm` or `put`: changing `/data` stays with the Agent's own code
@@ -2670,8 +2670,8 @@ curl -H "Authorization: Bearer $token" http://127.0.0.1:8000/api/cloud/v1/activi
 stands, for anyone who may see the Agent:
 
 ```bash
-cayu cloud activity status --application acme-scout
-cayu cloud activity status --application acme-scout --json
+cayu cloud activity status --application my-agent
+cayu cloud activity status --application my-agent --json
 ```
 
 It prints:

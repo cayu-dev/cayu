@@ -46,7 +46,7 @@ def _client(**app_options) -> TestClient:
                 id="other",
                 namespace="ops",
                 kind="denial",
-                labels={"agent": "scout"},
+                labels={"agent": "researcher"},
                 text="Another namespace.",
                 status=KnowledgeStatus.ACTIVE,
             ),
