@@ -1,5 +1,63 @@
 # Release notes
 
+## v0.24.1
+
+Upgrade: No migration or configuration change is needed; v0.24.0 processes can
+share a store with v0.24.1. Storage stays at revision 163 with compatibility
+floor 161, server contract stays 94 and app manifest schema stays 19. No CLI
+JSON `schema_version` changed.
+
+### Breaking changes
+
+None.
+
+### Added
+
+- `cayu session start --application NAME` (or `--server-url URL`) starts a
+  session on a deployed Agent, and the new `cayu session send SESSION_ID
+  --message TEXT` continues one. Both follow the run until it ends and print
+  its outcome and the agent's reply; `completed` and `waiting` exit 0,
+  `failed` and `interrupted` exit 1 and a timeout exits 124. Both are safe to
+  retry: a repeated start with the same `--session-id` can't open a second
+  session, and `send --operation-id` sends only once.
+- `cayu cloud reach list` shows which Agents of an Organization may reach
+  which, with the command that ends each grant, and `cayu cloud reach end
+  --application AGENT` removes an Agent's fork controller. A Cayu Cloud
+  without the list route gets a clear message.
+- `cayu cloud database` works with an Agent's database through Cayu Cloud,
+  with no database credential on the machine: `snapshot`, `snapshots` and
+  `delete-snapshot` keep copies; `dump --output FILE` streams only the
+  database out of a snapshot (`--include-files` writes the whole archive);
+  `restore --snapshot ID` restores one after Cloud takes a safety snapshot,
+  and `--stop` stops the Agent first and starts it again afterwards; `query`
+  runs one recorded read-only statement, and `query --write --yes-write` a
+  recorded break-glass write; `statements` lists the record. A Cayu Cloud
+  without these routes gets a clear message.
+
+### Fixed
+
+- A Cayu Cloud manifest may declare `capabilities = []`, so an Agent that
+  calls no model no longer has to declare one. The field is still required
+  and must be an array.
+- A session whose model request is over the 16 MiB durable document limit
+  resumes instead of failing with `json_value_too_large`; only the request
+  fingerprint's hash is kept, and the digest is unchanged.
+- Session lists are faster: the validated-row cache holds 1,024 entries and
+  PostgreSQL session rows use it, and a message's content is validated once
+  as it passes through model fields. A third-party `SessionStore` or context
+  policy that mutates a validated message in place must rebuild it before
+  storing it, as the built-in stores do.
+- Session closure erases of different sessions run at the same time instead
+  of one per application at a time; erases of the same session still take
+  turns.
+- Deleting sessions by query (`delete_sessions`) erases finished session
+  trees as a set: each tree is checked and claimed once, and every record
+  class is read, guarded and deleted for the whole set in a few statements in
+  bounded transactions, instead of one closure per session. A tree the set
+  path doesn't take still goes through the per-session closure. Stores declare
+  support with `supports_session_closure_sets`; a custom store without it
+  keeps the per-session path.
+
 ## v0.24.0
 
 Upgrade: Run `cayu storage migrate` before using a notice store; v0.23.x
