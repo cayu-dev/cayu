@@ -330,22 +330,47 @@ def upgrade_hint(method: InstallMethod) -> str:
     return "To update, upgrade the cayu package the way you installed it."
 
 
-def requests_json_output(arguments: Sequence[str]) -> bool:
-    """Whether a command line asks for JSON output (``--json``, ``--format json``...)."""
+def _requests_format(arguments: Sequence[str], flags: set[str], formats: frozenset[str]) -> bool:
+    """Whether a command line passes one of ``flags`` or ``--format`` one of ``formats``."""
 
     previous = None
     for argument in arguments:
         if argument == "--":
             break
         name, has_value, value = argument.partition("=")
-        if name in {"--json", "--jsonl"}:
+        if name in flags:
             return True
-        if name == "--format" and has_value and value in _JSON_FORMATS:
+        if name == "--format" and has_value and value in formats:
             return True
-        if previous == "--format" and argument in _JSON_FORMATS:
+        if previous == "--format" and argument in formats:
             return True
         previous = argument
     return False
+
+
+def requests_json_output(arguments: Sequence[str]) -> bool:
+    """Whether a command line asks for JSON output (``--json``, ``--format json``...)."""
+
+    return _requests_format(arguments, {"--json", "--jsonl"}, _JSON_FORMATS)
+
+
+def requests_json_lines(arguments: Sequence[str]) -> bool:
+    """Whether a command line asks for a stream of JSON records (``--jsonl``...)."""
+
+    return _requests_format(arguments, {"--jsonl"}, frozenset({"jsonl"}))
+
+
+def newer_release_notice(newer: NewerRelease, method: InstallMethod) -> dict[str, str]:
+    """The machine-readable form of the newer-release notice."""
+
+    return {
+        "kind": "newer_release",
+        "installed": newer.installed,
+        "latest": newer.latest,
+        "install_method": method,
+        "message": describe_newer_release(newer),
+        "upgrade": upgrade_hint(method),
+    }
 
 
 def in_ci(environ: Mapping[str, str] = os.environ) -> bool:
@@ -414,19 +439,26 @@ def print_newer_release_notice(
     stream: TextIO | None = None,
     environ: Mapping[str, str] = os.environ,
 ) -> bool:
-    """Tell a person at a terminal, once a day, that a newer Cayu release exists.
+    """Tell a person or an agent, once a day, that a newer Cayu release exists.
 
-    Prints on ``stream`` (stderr by default), never stdout. Silent when the check
-    is turned off, in CI, when the stream is not a terminal, when the command
-    asks for JSON output, from a source checkout, offline, or on the latest
+    Prints on ``stream`` (stderr by default), never stdout. A person at a terminal
+    gets a sentence and the upgrade command; a command that asks for JSON gets one
+    line ``{"cayu_notice": {...}}`` instead, whether or not stderr is a terminal, so
+    an agent or script driving the CLI is told too. Silent when the check is turned
+    off, in CI, for a stream of JSON records (``jsonl``), when a text command's
+    stream is not a terminal, from a source checkout, offline, or on the latest
     release. Never raises; returns whether it printed.
     """
 
     try:
         target = sys.stderr if stream is None else stream
-        if version_check_disabled(environ) or in_ci(environ) or not _is_terminal(target):
+        if version_check_disabled(environ) or in_ci(environ):
             return False
-        if requests_json_output(arguments):
+        json_output = requests_json_output(arguments)
+        if json_output and requests_json_lines(arguments):
+            # A stream of records gets nothing added, even on stderr.
+            return False
+        if not json_output and not _is_terminal(target):
             return False
         found = install_method()
         if found == "source":
@@ -439,7 +471,12 @@ def print_newer_release_notice(
             return False
         if sys.stdout is not None:
             sys.stdout.flush()
-        print(f"{describe_newer_release(newer)}\n{upgrade_hint(found)}", file=target)
+        if json_output:
+            # An agent or script reading JSON gets one machine-readable line on
+            # stderr, so stdout stays exactly what the command's contract says.
+            print(json.dumps({"cayu_notice": newer_release_notice(newer, found)}), file=target)
+        else:
+            print(f"{describe_newer_release(newer)}\n{upgrade_hint(found)}", file=target)
         target.flush()
         return True
     except (Exception, KeyboardInterrupt):

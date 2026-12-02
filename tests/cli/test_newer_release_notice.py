@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import sys
 from pathlib import Path
@@ -167,20 +168,64 @@ def test_a_failing_lookup_never_breaks_the_command(
     "arguments",
     [
         ["session", "list", "--json"],
-        ["session", "events", "--jsonl"],
         ["session", "list", "--format", "json"],
-        ["session", "list", "--format=jsonl"],
         ["cloud", "service", "status", "--json"],
         ["check", "--json=true"],
     ],
 )
-def test_json_output_is_never_followed_by_a_notice(
+@pytest.mark.parametrize("terminal", [True, False])
+def test_json_output_gets_one_machine_readable_notice_on_stderr(
+    pypi: dict[str, object], arguments: list[str], terminal: bool
+) -> None:
+    stream = _Terminal() if terminal else io.StringIO()
+    assert release_check.print_newer_release_notice(arguments, stream=stream) is True
+    lines = stream.getvalue().splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0]) == {
+        "cayu_notice": {
+            "kind": "newer_release",
+            "installed": "0.8.1",
+            "latest": "0.14.0",
+            "install_method": "uv-tool",
+            "message": NOTICE,
+            "upgrade": "To update, run `uv tool upgrade cayu`.",
+        }
+    }
+    # Once a day, like the terminal notice.
+    assert release_check.print_newer_release_notice(arguments, stream=stream) is False
+    assert pypi["fetches"] == 1
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["session", "events", "--jsonl"],
+        ["session", "list", "--format=jsonl"],
+        ["session", "list", "--format", "jsonl"],
+    ],
+)
+def test_a_stream_of_json_records_gets_no_notice(
     pypi: dict[str, object], arguments: list[str]
 ) -> None:
-    stream = pypi["stderr"]
-    assert isinstance(stream, io.StringIO)
+    stream = io.StringIO()
     assert release_check.print_newer_release_notice(arguments, stream=stream) is False
-    assert _stderr(pypi) == ""
+    assert stream.getvalue() == ""
+    assert pypi["fetches"] == 0
+
+
+@pytest.mark.parametrize(
+    "variable", [(release_check.NO_VERSION_CHECK_VARIABLE, "1"), ("CI", "true")]
+)
+def test_json_output_notice_is_off_when_disabled_or_in_ci(
+    pypi: dict[str, object], monkeypatch: pytest.MonkeyPatch, variable: tuple[str, str]
+) -> None:
+    monkeypatch.setenv(*variable)
+    stream = io.StringIO()
+    assert (
+        release_check.print_newer_release_notice(["session", "list", "--json"], stream=stream)
+        is False
+    )
+    assert stream.getvalue() == ""
     assert pypi["fetches"] == 0
 
 
@@ -197,14 +242,37 @@ def test_other_output_is_not_mistaken_for_json(arguments: list[str]) -> None:
     assert release_check.requests_json_output(arguments) is False
 
 
-def test_json_command_through_main_exits_as_before_without_a_notice(
-    pypi: dict[str, object],
+def test_version_json_always_reports_a_newer_release(
+    pypi: dict[str, object], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    with pytest.raises(SystemExit) as exited:
-        _run(pypi, ["version", "--json"])
-    assert exited.value.code == 2
-    assert NOTICE not in _stderr(pypi)
-    assert pypi["fetches"] == 0
+    for _ in range(2):
+        assert _run(pypi, ["version", "--json"]) == 0
+        document = json.loads(capsys.readouterr().out)
+        assert document["schema_version"] == "1"
+        assert document["install_method"] == "uv-tool"
+        assert document["newer_release"]["latest"] == "0.14.0"
+    # Both answers came from one lookup and the daily cache, and nothing went to stderr.
+    assert pypi["fetches"] == 1
+    assert _stderr(pypi) == ""
+
+
+def test_version_json_on_the_latest_release_says_none(
+    pypi: dict[str, object], capsys: pytest.CaptureFixture[str]
+) -> None:
+    pypi["latest"] = "0.8.1"
+    assert _run(pypi, ["version", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["newer_release"] is None
+
+
+def test_version_json_never_fails_on_a_broken_lookup(
+    pypi: dict[str, object], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def broken() -> str | None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(release_check, "fetch_latest_release", broken)
+    assert _run(pypi, ["version", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["newer_release"] is None
 
 
 def test_cayu_new_prints_only_its_own_notice(

@@ -28,9 +28,14 @@ install: in a uv project that depends on Cayu, allow the release in
 exact version), then `uv lock --upgrade-package cayu` and `uv sync`;
 `uv tool upgrade cayu` for a `uv tool` install; `uvx cayu@latest`
 under `uvx`; otherwise a generic line. A project's pin is left as a choice to
-make, not an error. The notice is skipped when stderr is not a terminal, when `CI`
-is set, for JSON output (`--json`, `--jsonl`, `--format json`), and with
-`CAYU_NO_VERSION_CHECK=1`.
+make, not an error. A command that prints JSON (`--json`, `--format json`) gets
+the notice as one line on stderr instead, `{"cayu_notice": {"kind": "newer_release",
+"installed", "latest", "install_method", "message", "upgrade"}}`, whether or not
+stderr is a terminal, so an agent or script driving the CLI is told too; stdout is
+unchanged. `cayu version --json` always reports `newer_release` (or `null`) from
+the same daily check. The notice is skipped for a stream of records (`--jsonl`,
+`--format jsonl`), for text output when stderr is not a terminal, when `CI` is set,
+and with `CAYU_NO_VERSION_CHECK=1`.
 
 After moving a generated project to a newer Cayu, run `uv run --no-sync cayu
 check` before starting it. Generated code belongs to the project, so an upgrade

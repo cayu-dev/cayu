@@ -11,8 +11,40 @@ def _version() -> str:
     return package_version()
 
 
-def _run_version(_args: argparse.Namespace) -> int:
-    print(f"cayu {_version()}")
+def _run_version(args: argparse.Namespace) -> int:
+    if not getattr(args, "json", False):
+        print(f"cayu {_version()}")
+        return 0
+    import json
+
+    from cayu.cli._release_check import (
+        install_method,
+        installed_release,
+        newer_release,
+        newer_release_notice,
+    )
+
+    installed = installed_release()
+    method = install_method()
+    newer = None
+    if method != "source":
+        # The same day-old cache the notice uses, or one bounded PyPI request; any
+        # failure reads as "not known" and never fails the command.
+        try:
+            newer = newer_release(installed)
+        except Exception:
+            newer = None
+    print(
+        json.dumps(
+            {
+                "schema_version": "1",
+                "version": installed,
+                "install_method": method,
+                "newer_release": None if newer is None else newer_release_notice(newer, method),
+            },
+            sort_keys=True,
+        )
+    )
     return 0
 
 
@@ -118,6 +150,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Print the Cayu version.",
         description="Print the installed Cayu version, then return to `cayu --help`.",
     )
+    version_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the version, how Cayu was installed and any newer release as JSON.",
+    )
     version_parser.set_defaults(_runner=_run_version)
 
     for name, add_parser, runner in _command_specs():
@@ -129,8 +166,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _newer_release_notice(arguments: list[str]) -> None:
     # `cayu new` prints its own notice, with the command that scaffolds with the
-    # newer release, before it creates anything.
-    if arguments and arguments[0] == "new":
+    # newer release, before it creates anything; `cayu version --json` reports it in
+    # its own output.
+    if arguments and (
+        arguments[0] == "new" or (arguments[0] == "version" and "--json" in arguments)
+    ):
         return
     from cayu.cli._release_check import print_newer_release_notice
 

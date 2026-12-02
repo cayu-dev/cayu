@@ -177,9 +177,12 @@ its output when a newer release exists, at most once a day, for example
 the way Cayu is installed: in a project that depends on Cayu, allow the release in
 `pyproject.toml` if its requirement excludes it (the pin stays yours to move), then
 `uv lock --upgrade-package cayu` and `uv sync`; `uv tool upgrade cayu`
-for a `uv tool` install, or `uvx cayu@latest` under `uvx`. It stays quiet when
-stderr is not a terminal, when `CI` is set, and when the command asks for JSON
-(`--json`, `--jsonl` or `--format json`), and never writes to stdout.
+for a `uv tool` install, or `uvx cayu@latest` under `uvx`. A command that asks
+for JSON (`--json` or `--format json`) gets it instead as one line on stderr,
+`{"cayu_notice": {...}}`, so an agent or script reading the output is told too;
+`cayu version --json` always reports `newer_release`. It stays quiet for a stream of
+records (`--jsonl`), for text output when stderr is not a terminal, and when `CI`
+is set, and never writes to stdout.
 
 The check waits at most about two seconds, asks PyPI at most once a day, and stays
 silent when PyPI is unreachable. Set `CAYU_NO_VERSION_CHECK=1` to turn it off.
