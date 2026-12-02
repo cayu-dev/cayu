@@ -10,7 +10,9 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from tests.core.test_tool_execution import _ScriptedProvider
 
+from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
 from cayu.events import Event, EventType
 from cayu.messages import Message
@@ -19,6 +21,7 @@ from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import SessionIdentity, SessionStatus
 from cayu.sessions.requests import RunRequest
 from cayu.tools import _terminal_bounds as terminal_bounds
+from cayu.tools import fit_items, terminal_payload_limit
 from cayu.tools._terminal_bounds import (
     MAX_TOOL_TERMINAL_PAYLOAD_BYTES,
     MIN_TOOL_TERMINAL_PAYLOAD_BYTES,
@@ -170,7 +173,6 @@ def test_builtin_bounds_below_the_minimum_are_rounded_up(value) -> None:
 
 
 def test_an_application_bound_below_the_minimum_reserves_and_enforces_the_minimum() -> None:
-    from cayu.agents import AgentSpec
     from cayu.tools.catalogue import ToolExecutionContract
 
     class _Receipt(Tool):
@@ -722,3 +724,159 @@ def test_subagent_result_all_sizes_pages_as_published_after_redaction() -> None:
     assert len(pages) > 1
     for page in pages:
         assert TERMINAL_PAYLOAD_TRUNCATION_FIELD not in page.structured
+
+
+def test_terminal_payload_limit_is_the_bound_the_runtime_enforces() -> None:
+    assert terminal_payload_limit(None) == MAX_TOOL_TERMINAL_PAYLOAD_BYTES
+    assert terminal_payload_limit(4_000) == MIN_TOOL_TERMINAL_PAYLOAD_BYTES
+    assert terminal_payload_limit(300_000) == 300_000
+    assert terminal_payload_limit(10**9) == MAX_TOOL_TERMINAL_PAYLOAD_BYTES
+
+
+@pytest.mark.parametrize(
+    ("declared", "expected"),
+    [
+        (None, MAX_TOOL_TERMINAL_PAYLOAD_BYTES),
+        (4_000, MIN_TOOL_TERMINAL_PAYLOAD_BYTES),
+        (300_000, 300_000),
+    ],
+)
+def test_tool_context_carries_the_calls_terminal_payload_limit(declared, expected) -> None:
+    seen: list[int | None] = []
+
+    class SaveTool(Tool):
+        spec = ToolSpec(name="save", max_terminal_payload_bytes=declared)
+
+        async def run(self, ctx: ToolContext, args: dict) -> ToolResult:
+            seen.append(ctx.max_terminal_payload_bytes)
+            return ToolResult(content="saved")
+
+    async def scenario() -> None:
+        app = CayuApp(session_store=InMemorySessionStore(), enable_logging=False)
+        app.register_provider(_ScriptedProvider([("save-call", "save", {})]), default=True)
+        app.register_agent(AgentSpec(name="agent", model="fake"), tools=[SaveTool()])
+        async for _ in app.run(
+            RunRequest(
+                session_id="terminal-limit",
+                agent_name="agent",
+                messages=[Message.text("user", "Save.")],
+            )
+        ):
+            pass
+
+    asyncio.run(scenario())
+    assert seen == [expected]
+
+
+def _problems(count: int) -> list[str]:
+    return [f'item-{index}: amount "{index}.00" is not a number\tcheck é' for index in range(count)]
+
+
+def test_fit_items_lists_every_item_when_they_fit() -> None:
+    result = fit_items(
+        _problems(3),
+        max_bytes=MIN_TOOL_TERMINAL_PAYLOAD_BYTES,
+        header="Refused:\n",
+        structured={"accepted": 2},
+        is_error=True,
+    )
+
+    assert result.content == "Refused:\n" + "\n".join(_problems(3))
+    assert result.structured == {"accepted": 2}
+    assert result.is_error is True
+
+
+def test_fit_items_keeps_whole_leading_items_and_counts_the_rest() -> None:
+    items = _problems(5_000)
+    budget = MIN_TOOL_TERMINAL_PAYLOAD_BYTES - terminal_bounds.TERMINAL_PAYLOAD_FIT_MARGIN_BYTES
+
+    def note(count: int) -> str:
+        return f"{count} more items were refused; fix the ones above and resend."
+
+    result = fit_items(
+        items,
+        max_bytes=MIN_TOOL_TERMINAL_PAYLOAD_BYTES,
+        header="Refused:\n",
+        omitted=note,
+        structured={"accepted": 0},
+        is_error=True,
+    )
+
+    lines = result.content.removeprefix("Refused:\n").split("\n")
+    kept = len(lines) - 1
+    assert 0 < kept < len(items)
+    assert lines[:kept] == items[:kept]
+    assert lines[-1] == note(len(items) - kept)
+    assert result.structured == {"accepted": 0, "items_omitted": len(items) - kept}
+    assert result.is_error is True
+    assert tool_result_payload_bytes(result) <= budget
+    # One more item would not have fit, and the same input gives the same result.
+    one_more = ToolResult(
+        content="Refused:\n" + "\n".join([*items[: kept + 1], note(len(items) - kept - 1)]),
+        structured={"accepted": 0, "items_omitted": len(items) - kept - 1},
+        is_error=True,
+    )
+    assert tool_result_payload_bytes(one_more) > budget
+    assert (
+        fit_items(
+            items,
+            max_bytes=MIN_TOOL_TERMINAL_PAYLOAD_BYTES,
+            header="Refused:\n",
+            omitted=note,
+            structured={"accepted": 0},
+            is_error=True,
+        )
+        == result
+    )
+
+
+def test_fit_items_never_cuts_an_item() -> None:
+    result = fit_items(
+        ["x" * (MIN_TOOL_TERMINAL_PAYLOAD_BYTES * 2), "short"],
+        max_bytes=MIN_TOOL_TERMINAL_PAYLOAD_BYTES,
+    )
+
+    assert result.content == "[2 more not shown]"
+    assert result.structured == {"items_omitted": 2}
+
+
+def test_fit_items_refuses_a_frame_that_leaves_no_room() -> None:
+    with pytest.raises(ValueError, match="do not fit"):
+        fit_items(["a"], max_bytes=MIN_TOOL_TERMINAL_PAYLOAD_BYTES, header="h" * 70_000)
+    with pytest.raises(ValueError, match="items_omitted"):
+        fit_items(["a"], max_bytes=MIN_TOOL_TERMINAL_PAYLOAD_BYTES, structured={"items_omitted": 1})
+
+
+def test_fit_items_lists_the_records_of_the_items_it_keeps() -> None:
+    from types import MappingProxyType
+
+    items = _problems(5_000)
+    records = [{"index": index, "problems": [item]} for index, item in enumerate(items)]
+
+    result = fit_items(
+        items,
+        max_bytes=MIN_TOOL_TERMINAL_PAYLOAD_BYTES,
+        structured=MappingProxyType({"accepted": 0}),
+        records=records,
+        records_field="refused",
+    )
+
+    assert result.structured is not None
+    kept = len(result.structured["refused"])
+    assert 0 < kept < len(items)
+    assert [dict(record) for record in result.structured["refused"]] == records[:kept]
+    assert result.structured["items_omitted"] == len(items) - kept
+    assert result.content.split("\n")[:kept] == items[:kept]
+    budget = MIN_TOOL_TERMINAL_PAYLOAD_BYTES - terminal_bounds.TERMINAL_PAYLOAD_FIT_MARGIN_BYTES
+    assert tool_result_payload_bytes(result) <= budget
+    one_more = ToolResult(
+        content="\n".join([*items[: kept + 1], f"[{len(items) - kept - 1} more not shown]"]),
+        structured={
+            "accepted": 0,
+            "refused": records[: kept + 1],
+            "items_omitted": len(items) - kept - 1,
+        },
+    )
+    assert tool_result_payload_bytes(one_more) > budget
+    small = fit_items(items[:2], max_bytes=MIN_TOOL_TERMINAL_PAYLOAD_BYTES, records=records[:2])
+    assert small.structured == {"items": records[:2]}

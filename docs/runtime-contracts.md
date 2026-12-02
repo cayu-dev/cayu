@@ -4031,6 +4031,20 @@ domain receives an exclusive oversize lease. The lease remains owned until every
 durable staged terminal has been published. This whole-round admission prevents
 sibling results from deadlocking after their effects have executed.
 
+A tool reads the bound it runs under from `ToolContext.max_terminal_payload_bytes`:
+the declaration as the runtime enforces it, or the 1,984 KiB ceiling when the
+tool declares none (`None` outside the runtime). `terminal_payload_limit(declared)`
+in `cayu.tools` gives the same value for a declaration, and
+`tool_result_payload_bytes(result)` measures a `ToolResult` the way the runtime
+does. A tool that lists many items, such as per-item problems when it refuses
+part of a batch, builds its result with
+`fit_items(items, max_bytes=ctx.max_terminal_payload_bytes, header=..., omitted=...)`:
+it keeps the longest leading run of whole items that fits, follows it with
+`omitted(count)` for the rest, adds `items_omitted: count` to `structured`, and
+leaves the 4 KiB the runtime keeps for redaction placeholders free. With
+`records=`, one JSON value per item, it lists the kept items' records under
+`structured[records_field]`. `SaveItemsTool` builds its refusals this way.
+
 Every built-in tool declares a bound and keeps its results inside it, except
 `subagent` with a foreground child, which declares none unless the application
 sets one; see

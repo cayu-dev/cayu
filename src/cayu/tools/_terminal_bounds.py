@@ -14,7 +14,7 @@ result that it was cut.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from functools import wraps
 from typing import Any, TypeVar
 
@@ -97,6 +97,20 @@ def spec_with_terminal_payload_bound(spec: ToolSpec, value: object, *, default: 
     if spec.max_terminal_payload_bytes == bound:
         return spec
     return spec.model_copy(update={"max_terminal_payload_bytes": bound})
+
+
+def terminal_payload_limit(max_terminal_payload_bytes: int | None) -> int:
+    """The largest result a tool declaring ``max_terminal_payload_bytes`` may return.
+
+    The runtime enforces the declaration rounded up to
+    ``MIN_TOOL_TERMINAL_PAYLOAD_BYTES``, and stores no terminal result larger
+    than ``MAX_TOOL_TERMINAL_PAYLOAD_BYTES`` whatever the tool declares.
+    """
+
+    enforced = enforced_terminal_payload_bound(max_terminal_payload_bytes)
+    if enforced is None:
+        return MAX_TOOL_TERMINAL_PAYLOAD_BYTES
+    return min(enforced, MAX_TOOL_TERMINAL_PAYLOAD_BYTES)
 
 
 def application_tool_declares_no_bound(
@@ -191,6 +205,111 @@ def fit_tool_result(result: ToolResult, max_bytes: int | None) -> ToolResult:
         note=note,
         notice=notice,
         budget=budget,
+    )
+
+
+ITEMS_OMITTED_FIELD = "items_omitted"
+
+
+def _items_not_shown(count: int) -> str:
+    return f"[{count} more not shown]"
+
+
+def fit_items(
+    items: Sequence[str],
+    *,
+    max_bytes: int,
+    header: str = "",
+    separator: str = "\n",
+    omitted: Callable[[int], str] = _items_not_shown,
+    structured: Mapping[str, Any] | None = None,
+    records: Sequence[Any] | None = None,
+    records_field: str = "items",
+    is_error: bool = False,
+) -> ToolResult:
+    """Return a result listing as many whole ``items`` as fit in ``max_bytes``.
+
+    ``content`` is ``header`` followed by the items joined with ``separator``.
+    When they do not all fit, it keeps the longest leading run of items that
+    does, followed by ``omitted(count)`` for the rest, and ``structured`` gains
+    ``items_omitted: count``. ``records``, one JSON value per item, are listed
+    under ``structured[records_field]`` for the same items. Items are never cut,
+    so the same input always gives the same result. ``max_bytes`` is a tool's
+    ``ToolContext.max_terminal_payload_bytes``; the size is the one the runtime
+    measures, less the room it keeps for redaction placeholders
+    (``TERMINAL_PAYLOAD_FIT_MARGIN_BYTES``), as ``fit_tool_result`` does.
+    Raises ``ValueError`` when ``header``, ``structured`` and the omission note
+    leave no room even for none of the items.
+    """
+
+    if type(max_bytes) is not int or max_bytes < 1:
+        raise ValueError("max_bytes must be a positive integer.")
+    items = tuple(items)
+    if any(type(item) is not str for item in items):
+        raise TypeError("items must be strings.")
+    listed_records = None if records is None else tuple(records)
+    if listed_records is not None and len(listed_records) != len(items):
+        raise ValueError("records must have one value per item.")
+    base = dict(structured or {})
+    for reserved in (ITEMS_OMITTED_FIELD, *(() if records is None else (records_field,))):
+        if reserved in base:
+            raise ValueError(f"structured must not set {reserved!r}.")
+    budget = max_bytes - TERMINAL_PAYLOAD_FIT_MARGIN_BYTES
+
+    def result(content: str, kept: int, count: int) -> ToolResult:
+        noted: dict[str, Any] | None = dict(base)
+        if listed_records is not None:
+            noted[records_field] = list(listed_records[:kept])
+        if count:
+            noted[ITEMS_OMITTED_FIELD] = count
+        if structured is None and not noted:
+            noted = None
+        return ToolResult(content=content, structured=noted, is_error=is_error)
+
+    # A string's escaped JSON size is the sum of its parts', and a list's is the
+    # sum of its values' plus a comma between each, so each candidate is sized
+    # from prefix sums instead of being built.
+    shell_bytes = tool_result_payload_bytes(result("", 0, 0))
+    noted_shell_bytes = tool_result_payload_bytes(result("", 0, 1)) - 1  # less the digit "1"
+    header_bytes = _json_string_body_size(header)
+    separator_bytes = _json_string_body_size(separator)
+    prefix = [0]
+    for index, item in enumerate(items):
+        size = _json_string_body_size(item) + separator_bytes
+        if listed_records is not None:
+            size += json_payload_bytes(listed_records[index]) + 1  # and its comma
+        prefix.append(prefix[-1] + size)
+
+    def listed(kept: int) -> int:
+        # Each kept item brought a separator and, with records, a comma; the
+        # last of either is not there when nothing follows it.
+        trailing = separator_bytes + (0 if listed_records is None else 1)
+        return prefix[kept] - (trailing if kept else 0)
+
+    if shell_bytes + header_bytes + listed(len(items)) <= budget:
+        return result(header + separator.join(items), len(items), 0)
+    for kept in range(len(items) - 1, -1, -1):
+        rest = len(items) - kept
+        note = omitted(rest)
+        if type(note) is not str:
+            raise TypeError("omitted must return a string.")
+        size = (
+            noted_shell_bytes
+            + len(str(rest))
+            + header_bytes
+            + listed(kept)
+            + (separator_bytes if kept else 0)
+            + _json_string_body_size(note)
+        )
+        if size <= budget:
+            fitted = result(header + separator.join((*items[:kept], note)), kept, rest)
+            if tool_result_payload_bytes(fitted) > budget:  # pragma: no cover - sizes are exact.
+                raise RuntimeError("A fitted item list exceeds its measured size.")
+            return fitted
+    raise ValueError(
+        "header, structured and the omission note do not fit in max_bytes "
+        f"({max_bytes} bytes, of which {TERMINAL_PAYLOAD_FIT_MARGIN_BYTES} are kept for "
+        "redaction placeholders)."
     )
 
 

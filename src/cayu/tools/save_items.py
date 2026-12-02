@@ -21,6 +21,8 @@ from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.tools._terminal_bounds import (
     DEFAULT_RECORD_TOOL_TERMINAL_PAYLOAD_BYTES,
     bounded_terminal_result,
+    fit_items,
+    terminal_payload_limit,
     tool_terminal_payload_bound,
 )
 from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
@@ -66,7 +68,10 @@ class SaveItemsTool(Tool):
     those; a call that refused none succeeds, so a ``ToolCompletionPolicy`` naming
     this tool can end the run on it. The result is fit to
     ``max_terminal_payload_bytes``, by default ``DEFAULT_RECORD_TOOL_TERMINAL_PAYLOAD_BYTES``
-    because it is a list of short records.
+    because it is a list of short records: when the refused items do not all fit,
+    it lists as many whole ones as do, in order, says how many more were refused,
+    and sets ``structured["items_omitted"]`` to that count. When not even the first
+    fits whole, the longest texts are shortened instead.
 
     ``effect`` defaults to ``IDEMPOTENT``: ``keep`` writes each value under its
     key, so replaying a call writes the same keys again. Pass ``EXTERNAL`` when
@@ -169,10 +174,12 @@ class SaveItemsTool(Tool):
             stored = self._keep(ctx, dict(kept))
             if inspect.isawaitable(stored):
                 await stored
-        return ToolResult(
-            content=_summary(list(kept), refused, len(items)),
-            structured={"kept": list(kept), "refused": refused},
-            is_error=bool(refused),
+        return _result(
+            list(kept),
+            refused,
+            len(items),
+            max_bytes=ctx.max_terminal_payload_bytes
+            or terminal_payload_limit(self.spec.max_terminal_payload_bytes),
         )
 
     def _admit(self, item: dict[str, Any], seen: set[str]) -> tuple[str | None, list[str]]:
@@ -195,11 +202,44 @@ class SaveItemsTool(Tool):
         return key, problems
 
 
-def _summary(kept: list[str], refused: list[dict[str, Any]], total: int) -> str:
-    lines = [f"Kept {len(kept)} of {total}" + (f": {', '.join(kept)}." if kept else ".")]
-    if refused:
-        lines.append(f"Refused {len(refused)}; fix these and send only them again:")
-        for item in refused:
-            name = item["key"] if item["key"] is not None else f"item {item['index']}"
-            lines.append(f"- {name}: {' '.join(item['problems'])}")
-    return "\n".join(lines)
+def _result(
+    kept: list[str], refused: list[dict[str, Any]], total: int, *, max_bytes: int
+) -> ToolResult:
+    header = f"Kept {len(kept)} of {total}" + (f": {', '.join(kept)}." if kept else ".")
+    if not refused:
+        return ToolResult(content=header, structured={"kept": kept, "refused": []})
+    header += f"\nRefused {len(refused)}; fix these and send only them again:\n"
+    lines = []
+    for item in refused:
+        name = item["key"] if item["key"] is not None else f"item {item['index']}"
+        lines.append(f"- {name}: {' '.join(item['problems'])}")
+    try:
+        fitted = fit_items(
+            lines,
+            max_bytes=max_bytes,
+            header=header,
+            omitted=_more_refused,
+            structured={"kept": kept},
+            records=refused,
+            records_field="refused",
+            is_error=True,
+        )
+    except ValueError:
+        fitted = None
+    if fitted is not None and (fitted.structured or {}).get("refused"):
+        return fitted
+    # Not even the first refusal fits whole (a problem that echoes a long field,
+    # or kept keys that fill the room): the generic fit shortens the text instead,
+    # so the model still sees which items to fix and why.
+    return ToolResult(
+        content=header + "\n".join(lines),
+        structured={"kept": kept, "refused": refused},
+        is_error=True,
+    )
+
+
+def _more_refused(count: int) -> str:
+    return (
+        f"- {count} more refused, not listed for room. Fix the items above, then send "
+        "every item not kept again to see the rest."
+    )

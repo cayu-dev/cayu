@@ -10,7 +10,13 @@ from cayu.providers import ModelStreamEvent
 from cayu.runtime import ToolCompletionPolicy
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.sessions import InMemorySessionStore
-from cayu.tools import ItemRefused, SaveItemsTool, ToolContext, ToolEffect
+from cayu.tools import (
+    ItemRefused,
+    SaveItemsTool,
+    ToolContext,
+    ToolEffect,
+    tool_result_payload_bytes,
+)
 from cayu.tools._terminal_bounds import (
     DEFAULT_RECORD_TOOL_TERMINAL_PAYLOAD_BYTES,
     MIN_TOOL_TERMINAL_PAYLOAD_BYTES,
@@ -149,19 +155,61 @@ def test_declares_its_effect_identity_schema_and_bound() -> None:
     assert custom.max_terminal_payload_bytes == MIN_TOOL_TERMINAL_PAYLOAD_BYTES
 
 
-def test_a_long_refusal_is_fit_to_the_tool_bound() -> None:
+def test_a_long_refusal_keeps_whole_items_and_counts_the_rest() -> None:
     def refuse(ctx: ToolContext, item: dict) -> dict:
-        raise ItemRefused("x" * 4096)
+        raise ItemRefused(f"{item['id']} needs a reason; " + "x" * 4096)
 
     store = Store()
     save = tool(store, check=refuse, max_terminal_payload_bytes=MIN_TOOL_TERMINAL_PAYLOAD_BYTES)
     items = [{"id": f"t{index}", "verdict": "ok"} for index in range(64)]
 
-    result = run(save, items)
+    result = asyncio.run(
+        save.run(
+            ToolContext(session_id="s", max_terminal_payload_bytes=MIN_TOOL_TERMINAL_PAYLOAD_BYTES),
+            {"items": items},
+        )
+    )
 
     assert result.is_error
+    assert tool_result_payload_bytes(result) <= MIN_TOOL_TERMINAL_PAYLOAD_BYTES
+    assert result.structured is not None
+    assert "terminal_payload_truncated" not in result.structured
+    listed = list(result.structured["refused"])
+    omitted = result.structured["items_omitted"]
+    assert 0 < len(listed) < len(items)
+    assert len(listed) + omitted == len(items)
+    assert [item["key"] for item in listed] == [f"t{index}" for index in range(len(listed))]
+    lines = result.content.split("\n")
+    assert lines[1] == "Refused 64; fix these and send only them again:"
+    refused_lines = lines[2:-1]
+    assert refused_lines == [
+        f"- t{index}: t{index} needs a reason; " + "x" * 4096 for index in range(len(listed))
+    ]
+    assert lines[-1].startswith(f"- {omitted} more refused, not listed for room.")
+    # Without a runtime context it uses its own declared bound, the same way.
+    assert run(save, items) == result
+
+
+def test_a_first_refusal_too_long_to_list_whole_is_shortened_not_dropped() -> None:
+    def refuse(ctx: ToolContext, item: dict) -> dict:
+        raise ItemRefused(f"{item['id']} echoes: " + "x" * 40_000)
+
+    save = tool(Store(), check=refuse, max_terminal_payload_bytes=MIN_TOOL_TERMINAL_PAYLOAD_BYTES)
+    items = [{"id": "t0", "verdict": "ok"}, {"id": "t1", "verdict": "ok"}]
+
+    result = asyncio.run(
+        save.run(
+            ToolContext(session_id="s", max_terminal_payload_bytes=MIN_TOOL_TERMINAL_PAYLOAD_BYTES),
+            {"items": items},
+        )
+    )
+
+    assert result.is_error
+    assert tool_result_payload_bytes(result) <= MIN_TOOL_TERMINAL_PAYLOAD_BYTES
     assert result.structured is not None
     assert "terminal_payload_truncated" in result.structured
+    assert "- t0: t0 echoes: x" in result.content
+    assert [item["key"] for item in result.structured["refused"]] == ["t0", "t1"]
 
 
 @pytest.mark.parametrize(

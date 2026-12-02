@@ -28,7 +28,9 @@ from cayu._validation import (
 from cayu.applications import CayuApp
 from cayu.runners.base import ExecCommand, Runner
 from cayu.runners.local import LocalRunner
+from cayu.tools._terminal_bounds import terminal_payload_limit
 from cayu.tools.base import ToolContext, ToolEffect, ToolResult
+from cayu.tools.catalogue import ToolExecutionContract
 from cayu.tools.isolated import ProcessIsolatedTool
 from cayu.workspaces import LocalWorkspace
 
@@ -946,6 +948,11 @@ async def verify_tool_effect(
                 workspace_id=workspace.id,
                 idempotency_key=idempotency_key,
                 workspace=workspace,
+                max_terminal_payload_bytes=terminal_payload_limit(
+                    ToolExecutionContract.model_validate(
+                        registered_tool.execution_contract
+                    ).max_terminal_payload_bytes
+                ),
                 metadata=effective_metadata,
             )
             tool_task = asyncio.create_task(

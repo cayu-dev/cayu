@@ -1227,6 +1227,11 @@ class ToolContext(BaseModel):
     #: knowledge operations to them.
     agent_knowledge_scope: Any = Field(default=None, exclude=True)
     mcp_servers: tuple[Any, ...] = Field(default_factory=tuple, exclude=True)
+    #: The largest result this call may return, in the bytes the runtime measures
+    #: (``tool_result_payload_bytes``): the tool's enforced ``max_terminal_payload_bytes``,
+    #: or the largest terminal result Cayu stores when the tool declares none. ``None``
+    #: outside the runtime. ``fit_items`` keeps a list of items inside it.
+    max_terminal_payload_bytes: StrictInt | None = Field(default=None, ge=1, exclude=True)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("session_labels", mode="before")

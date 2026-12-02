@@ -68,6 +68,7 @@ from cayu.tools._resources import (
 from cayu.tools._runner import (
     invocation_runner_handle,
 )
+from cayu.tools._terminal_bounds import terminal_payload_limit
 from cayu.tools.agent_runs import AgentRuns, declared_agent_runs
 from cayu.tools.base import (
     DurableToolOperationConflict,
@@ -75,7 +76,7 @@ from cayu.tools.base import (
     _bind_runtime_tool_invocation_authority,
     _RuntimeBrowserAllocationAuthority,
 )
-from cayu.tools.catalogue import SEARCH_TOOLS_NAME
+from cayu.tools.catalogue import SEARCH_TOOLS_NAME, ToolExecutionContract
 from cayu.tools.discovery import (
     _bind_runtime_tool_discovery_authority,
     tool_discovery_generation_id,
@@ -289,6 +290,12 @@ class ToolInvocationResources:
                 session.metadata, registered_agent.knowledge_scope
             ),
             mcp_servers=_mcp_servers(registered_environment),
+            # The bound the runtime enforces on this call's result.
+            max_terminal_payload_bytes=terminal_payload_limit(
+                ToolExecutionContract.model_validate(
+                    registered_tool.execution_contract
+                ).max_terminal_payload_bytes
+            ),
             metadata=ctx_metadata,
         )
         tool_context._bind_runtime_clock(self._clock)

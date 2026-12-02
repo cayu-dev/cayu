@@ -15,6 +15,7 @@ from cayu.testing.base import (
     ToolEffectVerificationStatus,
     verify_tool_effect,
 )
+from cayu.tools._terminal_bounds import MAX_TOOL_TERMINAL_PAYLOAD_BYTES
 from cayu.tools.isolated import (
     ProcessIsolatedTool,
     ProcessIsolatedToolFactoryRef,
@@ -326,6 +327,8 @@ def test_none_tool_reports_scoped_consistency_without_captured_content() -> None
     assert tool.context.agent_name == "worker"
     assert tool.context.environment_name == "isolated_workspace"
     assert tool.context.workspace_id == "isolated_workspace"
+    # The tool declares no bound, so it runs under the largest one Cayu stores.
+    assert tool.context.max_terminal_payload_bytes == MAX_TOOL_TERMINAL_PAYLOAD_BYTES
     assert tool.context.artifact_store is None
     assert tool.context.runner is None
     assert tool.context.vault is None
