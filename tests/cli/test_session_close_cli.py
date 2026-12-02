@@ -10,13 +10,15 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from tests.cli.test_session_cli_cloud import _FakeCloud
-from tests.server.test_server_inbox import _app
+from tests.server.test_server_inbox import _app, _respond
 
-from cayu import EventType, Message, RunRequest, SessionStatus
+from cayu import AgentSpec, CayuApp, EventType, Message, RunRequest, SessionStatus
 from cayu.cli import main
+from cayu.evals import ScriptedModelProvider
 from cayu.server import ServerConfig, create_server
 from cayu.server.auth import BasicAuth
 from cayu.storage import SQLiteSessionStore
+from cayu.tools.user_input import UserInputTool
 
 _DATABASE_ENV = "CAYU_TEST_SESSION_CLOSE_DB"
 
@@ -25,6 +27,15 @@ def build_app():
     """The project factory `--target` names; it opens the test's store."""
 
     return _app(session_store=SQLiteSessionStore(os.environ[_DATABASE_ENV]))
+
+
+def build_app_after_a_provider_change():
+    """The same Agent after it moved to another provider."""
+
+    app = CayuApp(session_store=SQLiteSessionStore(os.environ[_DATABASE_ENV]), enable_logging=False)
+    app.register_provider(ScriptedModelProvider(name="replacement", response_factory=_respond))
+    app.register_agent(AgentSpec(name="asker", model="ask"), tools=[UserInputTool()])
+    return app
 
 
 def _seed(database: Path, session_id: str, agent: str) -> None:
@@ -128,3 +139,19 @@ def test_close_in_the_project_application_records_the_local_user(
     local_with_context = ["session", "close", "local-waiting", "--context", "c.json"]
     assert main([*local_with_context, "--reason", "x", "--json"]) == 1
     assert "--application" in json.loads(capsys.readouterr().out)["error"]["message"]
+
+
+def test_close_in_the_project_application_needs_no_longer_the_sessions_provider(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    database = tmp_path / "moved.db"
+    _seed(database, "moved", "asker")
+    monkeypatch.setenv(_DATABASE_ENV, str(database))
+    target = "tests.cli.test_session_close_cli:build_app_after_a_provider_change"
+    argv = ["session", "close", "moved", "--target", target, "--reason", "Moved providers."]
+    assert main([*argv, "--json"]) == 0
+    answer = json.loads(capsys.readouterr().out)
+    assert (answer["closed"], answer["status"]) == (True, "failed")
+    status, [failed] = _status_and_failure(database, "moved")
+    assert status is SessionStatus.FAILED
+    assert failed.payload["closed"] is True

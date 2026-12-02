@@ -176,6 +176,8 @@ class SessionAbandonmentEntrances:
         A ``running`` session is closed only when its owner is provably gone (a
         lapsed execution lease, a process that died, or every task of it finished),
         including where its environment isn't registered; a live one is refused.
+        Closing calls no model, so the provider the session recorded needn't be
+        registered.
         ``waiting_on`` is an approval or input ID the session must still wait on.
         ``docs/runtime-contracts.md`` says what it records, closes and refuses.
         """

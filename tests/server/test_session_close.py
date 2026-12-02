@@ -11,10 +11,12 @@ from tests.server.test_server_inbox import (
     _items,
     _pause,
     _portal,
+    _respond,
     _settle,
 )
 
 from cayu import EventType, Message, ResumeRequest, RunRequest, SessionStatus
+from cayu._application_provider_registry import ProviderNotRegistered
 from cayu.approvals.actors import ResolutionActor
 from cayu.server import ServerConfig, create_server
 from cayu.sessions.records import SessionStatusConflict
@@ -229,6 +231,48 @@ def test_closing_a_question_stranded_by_a_changed_execution_profile(tmp_path) ->
             await after.aclose()
 
     asyncio.run(scenario())
+
+
+def test_closing_a_session_whose_provider_is_no_longer_registered(tmp_path) -> None:
+    from cayu import AgentSpec, CayuApp
+    from cayu.evals import ScriptedModelProvider
+    from cayu.storage import SQLiteSessionStore
+    from cayu.tools.user_input import UserInputTool
+
+    path = tmp_path / "moved.db"
+    before = _app(session_store=SQLiteSessionStore(path))
+    with _client(before) as client:
+        _pause(client, before, "moved", "asker")
+    # The application moved to another provider; closing calls no model, so it
+    # doesn't need the one the session recorded.
+    after = CayuApp(session_store=SQLiteSessionStore(path), enable_logging=False)
+    after.register_provider(ScriptedModelProvider(name="replacement", response_factory=_respond))
+    after.register_agent(AgentSpec(name="asker", model="ask"), tools=[UserInputTool()])
+    with _client(after) as client:
+
+        async def resume() -> None:
+            async for _event in after.resume(
+                ResumeRequest(session_id="moved", messages=[Message.text("user", "hi")])
+            ):
+                pass
+
+        # Continuing it does need that provider, and is refused as before.
+        with pytest.raises(ProviderNotRegistered, match="scripted"):
+            _portal(client).call(resume)
+
+        closed = _close(client, "moved", "signer", reason="Moved providers.")
+        assert closed.status_code == 200, closed.text
+        assert closed.json()["session"]["status"] == "failed"
+        assert "closed" in closed.json()["actions"]
+        events = _portal(client).call(after.session_store.load_events, "moved")
+        assert [event.type for event in events].count(EventType.SESSION_FAILED) == 1
+        assert events[-1].type is EventType.INTERACTION_FAILED
+        assert _items(client, "signer") == []
+
+        again = _close(client, "moved", "signer", reason="Moved providers.")
+        assert again.status_code == 200, again.text
+        with pytest.raises(ProviderNotRegistered, match="scripted"):
+            _portal(client).call(resume)
 
 
 def _query(session_id: str = "stranded"):

@@ -7,13 +7,14 @@ import binascii
 import contextlib
 import json
 import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid4, uuid5
 
+from cayu._application_provider_registry import ProviderNotRegistered
 from cayu._validation import (
     canonical_durable_json_bytes,
     copy_durable_json_value,
@@ -69,6 +70,7 @@ from cayu.execution_profiles import (
 )
 from cayu.messages import detach_message
 from cayu.observability.hooks import RuntimeHookPhase
+from cayu.providers.base import ModelProvider, ModelRequest, ModelStreamEvent
 from cayu.providers.operations import ProviderOperationAdapter, ProviderOperationMode
 from cayu.providers.retry_policy import RetryPolicy
 from cayu.releases import release_event_fields
@@ -355,6 +357,21 @@ _UNREPLAYABLE_TOOL_ROUND_ARCHIVE_SESSION_STATUSES = frozenset(
         SessionStatus.FAILED,
     }
 )
+
+
+class _UnregisteredProvider(ModelProvider):
+    """Stands in for the provider an abandoned session recorded, gone from this app.
+
+    Finishing an abandonment publishes terminal evidence and releases the environment
+    binding; it calls no model. Any call that would reach the provider is refused.
+    """
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
+        del request
+        raise ProviderNotRegistered(self.name)
 
 
 @dataclass(frozen=True)
@@ -2382,7 +2399,20 @@ class IncompleteSessionRecovery:
                     ) from None
             orphaned_work_without_environment = True
             registered_environment = None
-        registered_provider = self._resolve_registered_provider(session.provider_name)
+        try:
+            registered_provider = self._resolve_registered_provider(session.provider_name)
+        except ProviderNotRegistered:
+            if (
+                session.status is not SessionStatus.FAILED
+                or abandoned_session_from_checkpoint(checkpoint) is None
+            ):
+                raise
+            # An abandoned or closed session never continues, so finishing it needs no
+            # model: an app that changed or retired the provider can still close it.
+            registered_provider = runtime_records.RegisteredProvider(
+                name=session.provider_name,
+                provider=_UnregisteredProvider(session.provider_name),
+            )
         if (
             session.status is SessionStatus.RUNNING
             and _work_attempt is None
@@ -6311,9 +6341,9 @@ class IncompleteSessionRecovery:
 
         For a session a lost worker left ``running`` or ``interrupting`` (for example
         one a deploy cut off) where ordinary recovery can't take it over because this
-        application has no registration of its environment. The caller has proved the
-        owner gone (``execution_owner`` is ``lost``, or every task of the session
-        finished).
+        application has no registration of its environment or of its provider. The
+        caller has proved the owner gone (``execution_owner`` is ``lost``, or every task
+        of the session finished).
         The session's run is fenced under a recovery claim, which a live owner or
         activity within ``inactive_for_seconds`` of store time refuses; each tool call
         it was running keeps an ``outcome_unknown`` record and is listed as unknown;
@@ -6348,10 +6378,7 @@ class IncompleteSessionRecovery:
             raise KeyError(f"Session not found: {expected.id}")
         if (session.instance_id, session.run_epoch) != (expected.instance_id, expected.run_epoch):
             raise SessionStatusConflict("Session changed before it was abandoned.")
-        unavailable = (
-            f"The session's environment {session.environment_name!r} isn't registered in "
-            "this application"
-        )
+        unavailable = self._unavailable_registration(session)
         running = {SessionStatus.RUNNING, SessionStatus.INTERRUPTING}
         if session.status not in running:
             raise SessionStatusConflict(
@@ -6543,6 +6570,21 @@ class IncompleteSessionRecovery:
         }
         return windows <= finalized
 
+    def _unavailable_registration(self, session: Session) -> str:
+        """Name what this application lacks that ordinary recovery of ``session`` needs."""
+
+        if session.environment_name is not None:
+            try:
+                self._resolve_registered_environment(session.environment_name)
+            except KeyError:
+                return (
+                    f"The session's environment {session.environment_name!r} isn't "
+                    "registered in this application"
+                )
+        return (
+            f"The session's provider {session.provider_name!r} isn't registered in this application"
+        )
+
     async def _orphaned_model_call(
         self, session: Session, *, unavailable: str
     ) -> _OrphanedModelCall | None:
@@ -6684,10 +6726,7 @@ class IncompleteSessionRecovery:
         """Under ``claim``, fail the fenced run as abandoned and publish its evidence."""
 
         fenced = claim.session
-        unavailable = (
-            f"The session's environment {fenced.environment_name!r} isn't registered "
-            "in this application"
-        )
+        unavailable = self._unavailable_registration(fenced)
         # The lost run may have started, dispatched or finished model work after the
         # first check and before the fence; now that its epoch is fenced it can do
         # nothing more. A run that moved on may still be live, so it is left alone.

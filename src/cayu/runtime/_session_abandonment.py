@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid5
 
+from cayu._application_provider_registry import ProviderNotRegistered
 from cayu._validation import copy_durable_metadata
 from cayu.approvals.actors import ResolutionActor, resolution_actor_payload
 from cayu.approvals.user_input import (
@@ -823,7 +824,7 @@ class SessionAbandonment:
         inactive_for_seconds: int,
         closed: dict[str, str] | None,
     ) -> IncompleteSessionRecoveryResult:
-        """Fail a running session whose owner is gone, where its environment isn't.
+        """Fail a running session whose owner is gone, where its environment or provider isn't.
 
         ``session`` is the session as read before ordinary recovery, which refused a
         live owner or active work in this process before it needed the environment.
@@ -917,8 +918,13 @@ class SessionAbandonment:
                     if record is not None and "provider_operation_disposition" in record
                     else ""
                 )
-                + f" Its environment {session.environment_name!r} isn't registered in this "
-                "application, so its binding is left to be released where it is."
+                + (
+                    f" Its environment {session.environment_name!r} isn't registered in this "
+                    "application, so its binding is left to be released where it is."
+                    if await self._environment_unregistered(session.id)
+                    else f" Its provider {session.provider_name!r} isn't registered in this "
+                    "application."
+                )
             ),
         )
 
@@ -1005,24 +1011,30 @@ class SessionAbandonment:
                         abandon_unknown_tool_effects=True,
                     )
                 )
-            except KeyError:
+            except KeyError as missing:
                 # Recovery reconnects the session's environment, which a per-run one
-                # (registered only by the worker that ran it) never is here. Closing
-                # continues nothing and needs no environment.
-                if not await self._environment_unregistered(session_id):
+                # (registered only by the worker that ran it) never is here, and its
+                # provider, which an app that changed providers no longer registers.
+                # Closing continues nothing and needs neither.
+                environment_unregistered = await self._environment_unregistered(session_id)
+                if not environment_unregistered and not isinstance(missing, ProviderNotRegistered):
                     raise
                 if waiting_on is not None:
                     # A running session waits on no approval or question.
                     raise SessionStatusConflict(
                         "Session no longer waits on that approval or question."
                     ) from None
-                return await self._abandon_orphan_without_environment(
+                abandoned = await self._abandon_orphan_without_environment(
                     session,
                     reason=SESSION_CLOSED_REASON,
                     metadata=metadata,
                     inactive_for_seconds=0,
                     closed={},
                 )
+                if environment_unregistered:
+                    return abandoned
+                # The environment is registered here, so its binding is released now.
+                return await self._finish(session, metadata=metadata, passes=[abandoned])
         if not passes or (
             IncompleteSessionRecoveryAction.ABANDONED_TOOL_EFFECT not in passes[-1].actions
         ):

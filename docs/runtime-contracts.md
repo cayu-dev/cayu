@@ -2196,7 +2196,10 @@ transition commits only from `pending` or `interrupted` at the run epoch it read
 after the same terminal task-set claim abandonment makes, so a resumption or answer
 admitted first wins and one admitted later is refused as for any abandoned session.
 A second recovery pass then publishes `session.failed` with `closed: true` and
-releases the environment binding. With `waiting_on`, the session must still wait on
+releases the environment binding. Neither pass calls a model, so the session's
+provider needn't be registered and its execution profile needn't match the
+application's: the pass keeps the profile the run was frozen under. Continuing
+the session (resume, an answer) still needs that provider. With `waiting_on`, the session must still wait on
 that approval or input ID (private, or the public alias the pending-action API
 shows), so a pause that replaced the one a person saw is not closed in its place.
 Pending or interrupted child sessions are closed too: every refusal, each open
@@ -2220,13 +2223,14 @@ only when its owner is provably gone: the store records the owner of its current
 epoch with a lapsed execution lease or a process that died, or, without such a
 record, the session has tasks and every one is terminal. Recovery then takes it over
 and it is closed as above. Where its environment isn't registered in this
-application (a per-run environment only the worker that ran it registered), recovery
-can't take it over, so the close fences the lost run under a recovery claim (which a
+application (a per-run environment only the worker that ran it registered), or its
+provider isn't (the application moved to another one), recovery can't take it over,
+so the close fences the lost run under a recovery claim (which a
 live owner refuses at store time), keeps each tool call that run had started as
 `outcome_unknown`, fails the session as closed in the same fenced transition from
 `running` or `interrupting`, and publishes `session.failed` under that claim; the
 environment binding and any allocation the run started stay recorded for recovery
-where the environment is registered. Model work the run stopped inside is settled
+where the environment is registered, and are released by the close where it is. Model work the run stopped inside is settled
 without the environment too, since the environment is needed only to continue the
 run. Under the same claim:
 

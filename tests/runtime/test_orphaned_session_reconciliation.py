@@ -719,6 +719,42 @@ def test_reconciliation_ends_a_run_its_lost_worker_left_inside_a_model_call(
     asyncio.run(scenario())
 
 
+class _ReplacementProvider(VersionedFakeProvider):
+    """The provider the application moved to after the run started."""
+
+    name = "replacement"
+
+
+def test_close_ends_a_lost_run_whose_provider_is_no_longer_registered(tmp_path) -> None:
+    database_url = f"sqlite:///{tmp_path / 'cayu.db'}"
+    _model_orphan(tmp_path, database_url)
+
+    async def scenario() -> None:
+        stores = _stores(database_url, tmp_path / "cayu.db")
+        store = stores.session_store
+        # The environment is registered here; the run's provider isn't any more.
+        reader = _application(
+            store, environment=_slot(), provider=_ReplacementProvider, budget_policy=_budget()
+        )
+        stage = await _lost_model_call(store)
+
+        result = await reader.close_session("scan", reason="Moved providers.")
+
+        assert result.status is SessionStatus.FAILED, result.message
+        assert IncompleteSessionRecoveryAction.CLOSED in result.actions
+        assert "provider 'fake' isn't registered" in result.message
+        payload = await _failure(store, "scan")
+        assert (payload["reason"], payload["closed"]) == ("session_closed", True)
+        await _require_abandoned_model_call(stores, stage, payload)
+        assert (await store.inspect_session_execution("scan")).state == "terminal"
+        again = await reader.close_session("scan", reason="Moved providers.")
+        assert again.status is SessionStatus.FAILED
+        await reader.aclose()
+        await stores.close()
+
+    asyncio.run(scenario())
+
+
 def test_a_model_call_the_lost_run_never_dispatched_is_settled_without_an_effect(
     tmp_path, database_url
 ) -> None:
