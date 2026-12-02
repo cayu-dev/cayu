@@ -34,6 +34,11 @@ before it opens the page.
 hours), a page at a time: the answer's `next_cursor` goes on with `--cursor`, given with the
 `--since` instant the answer names so every page reads the same window.
 
+`connections remove` ends Cayu's access through the connection. Where Cloud answers that the
+account's grant stays at the provider (`grant_kept_at_provider`: a connector signed in through an
+app other installs share), it says so, with the provider's page where the person removes the
+app; `--json` prints the answer as Cloud gave it. An older Cloud answers 204 and nothing more.
+
 A person's own connection is their own account on a connector that takes one (`personal` in
 `GET /v1/connectors`, such as Snowflake): only they see it, and an Agent uses it only while they
 are the one asking. `connections connect --own CONNECTOR` adds yours, with its credential or
@@ -69,7 +74,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
@@ -187,6 +192,8 @@ _UNREACHABLE = re.compile(r"(?P<head>.+? can't reach )(?P<names>.+?)(?P<tail>: i
 _NAMED_REPOSITORIES = 5
 #: The longest Cloud message (a refusal's, a binding's warning) the CLI repeats.
 _MESSAGE_LIMIT = 512
+#: Where a removal kept the account's grant at the provider: `{"provider", "access_url"}`, or null.
+_GRANT_KEPT = "grant_kept_at_provider"
 
 
 class CredentialArgumentError(ValueError):
@@ -538,6 +545,12 @@ def add_connections_parsers(
     )
     remove.add_argument("name")
     _add_own_argument(remove)
+    remove.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the JSON envelope, also for a removal that kept a grant at the provider.",
+    )
+    remove.set_defaults(_cloud_render=render_removed)
 
     bound = actions.add_parser(
         "bound",
@@ -1116,6 +1129,35 @@ def render_bind(outcome: Mapping[str, Any]) -> str | None:
     )
 
 
+def render_removed(outcome: Mapping[str, Any]) -> str | None:
+    """A removal that kept the account's grant at the provider, in words: where the person
+    removes the app. Any other removal has no text form, so it prints the JSON envelope as it
+    always has."""
+
+    result = outcome["result"]
+    kept = result.get(_GRANT_KEPT)
+    if not isinstance(kept, Mapping):
+        return None
+    provider, url = kept.get("provider"), kept.get("access_url")
+    if not (_printed(provider) and _printed(url) and url.startswith("https://")):
+        return None
+    removed = (
+        f"your own {result.get('connector')} connection"
+        if result.get("own")
+        else result.get("name")
+    )
+    return (
+        f"Removed {removed}. Access through Cayu has ended, but your {provider} account still "
+        f"lists the app. Remove it at {url}."
+    )
+
+
+def _printed(value: object) -> TypeGuard[str]:
+    """Whether Cloud's ``value`` prints as one short line, with nothing that moves the terminal."""
+
+    return isinstance(value, str) and 0 < len(value) <= _MESSAGE_LIMIT and value.isprintable()
+
+
 def render_requests(outcome: Mapping[str, Any]) -> str:
     """Binding requests as a table, newest first, with the grant each asks for."""
 
@@ -1453,8 +1495,9 @@ def _connections_action(
             result = client.request("PUT", f"{path}/credential", payload={"credential": credential})
             return _judged(arguments, {"operation": "connections.rotate", "result": result})
         else:
-            client.request("DELETE", path)
-            result = {"name": arguments.name, "removed": True}
+            result = _removed(
+                client.request("DELETE", path), {"name": arguments.name, "removed": True}
+            )
     kind = "models" if action in {"bind", "unbind"} and arguments.model else "connections"
     return {"operation": f"{kind}.{action}", "result": result}
 
@@ -1690,11 +1733,21 @@ def _own_action(arguments: argparse.Namespace, client: CloudApiClient) -> dict[s
             "operation": operation,
             "result": _printable(client.request("POST", f"{path}/authorize")),
         }
-    client.request("DELETE", path)
     return {
         "operation": operation,
-        "result": {"connector": connector, "own": True, "removed": True},
+        "result": _removed(
+            client.request("DELETE", path), {"connector": connector, "own": True, "removed": True}
+        ),
     }
+
+
+def _removed(answer: Mapping[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    """A removal's ``result`` with the grant it kept at the provider as Cloud answered it, null
+    included; nothing from an older Cloud, which answers 204."""
+
+    if _GRANT_KEPT in answer:
+        result[_GRANT_KEPT] = answer[_GRANT_KEPT]
+    return result
 
 
 def _again(connection: Mapping[str, Any]) -> str:

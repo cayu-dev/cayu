@@ -532,6 +532,71 @@ def test_a_github_app_takes_its_id_plain_and_its_key_from_a_file(
     assert "fake" not in json.dumps(output)
 
 
+_KEPT = {"provider": "Google", "access_url": "https://myaccount.example.com/connections"}
+
+
+def test_a_removal_that_kept_the_grant_says_where_to_remove_the_app(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud(
+        {
+            ("DELETE", "/v1/connections/team-mail"): httpx.Response(
+                200, json={"name": "team-mail", "grant_kept_at_provider": _KEPT}
+            )
+        }
+    )
+
+    assert main(["cloud", "connections", "remove", "team-mail"]) == 0
+
+    assert capsys.readouterr().out == (
+        "Removed team-mail. Access through Cayu has ended, but your Google account still lists "
+        "the app. Remove it at https://myaccount.example.com/connections.\n"
+    )
+
+
+def test_a_removal_that_kept_the_grant_keeps_it_in_json(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud(
+        {
+            ("DELETE", "/v1/connections/team-mail"): httpx.Response(
+                200, json={"name": "team-mail", "grant_kept_at_provider": _KEPT}
+            )
+        }
+    )
+
+    code, output = _run(["connections", "remove", "team-mail", "--json"], capsys)
+
+    assert code == 0
+    assert output["result"] == {
+        "name": "team-mail",
+        "removed": True,
+        "grant_kept_at_provider": _KEPT,
+    }
+
+
+@pytest.mark.parametrize(
+    ("answer", "result"),
+    [
+        (
+            httpx.Response(200, json={"name": "team-mail", "grant_kept_at_provider": None}),
+            {"name": "team-mail", "removed": True, "grant_kept_at_provider": None},
+        ),
+        # An older Cloud answers 204 with no body.
+        (httpx.Response(204), {"name": "team-mail", "removed": True}),
+    ],
+)
+def test_a_removal_that_ended_the_grant_prints_no_notice(
+    cloud, capsys: pytest.CaptureFixture[str], answer: httpx.Response, result: dict[str, Any]
+) -> None:
+    cloud({("DELETE", "/v1/connections/team-mail"): answer})
+
+    code, output = _run(["connections", "remove", "team-mail"], capsys)
+
+    assert code == 0
+    assert output["result"] == result
+
+
 def test_a_refused_removal_reports_clouds_reason(cloud, capsys: pytest.CaptureFixture[str]) -> None:
     cloud(
         {

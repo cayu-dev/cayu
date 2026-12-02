@@ -245,6 +245,57 @@ def test_remove_own_removes_the_callers_own_connection(
     ]
 
 
+def test_remove_own_that_kept_the_grant_says_where_to_remove_the_app(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    kept = {"provider": "Microsoft", "access_url": "https://myapps.example.com/"}
+    cloud(
+        {
+            ("DELETE", f"{_OWN}/outlook"): httpx.Response(
+                200, json={"connector": "outlook", "grant_kept_at_provider": kept}
+            )
+        }
+    )
+
+    assert main(["cloud", "connections", "remove", "outlook", "--own"]) == 0
+    assert capsys.readouterr().out == (
+        "Removed your own outlook connection. Access through Cayu has ended, but your Microsoft "
+        "account still lists the app. Remove it at https://myapps.example.com/.\n"
+    )
+
+    code, output = _run(["connections", "remove", "outlook", "--own", "--json"], capsys)
+
+    assert code == 0
+    assert output["result"] == {
+        "connector": "outlook",
+        "own": True,
+        "removed": True,
+        "grant_kept_at_provider": kept,
+    }
+
+
+def test_remove_own_that_ended_the_grant_prints_no_notice(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud(
+        {
+            ("DELETE", f"{_OWN}/snowflake"): httpx.Response(
+                200, json={"connector": "snowflake", "grant_kept_at_provider": None}
+            )
+        }
+    )
+
+    code, output = _run(["connections", "remove", "snowflake", "--own"], capsys)
+
+    assert code == 0
+    assert output["result"] == {
+        "connector": "snowflake",
+        "own": True,
+        "removed": True,
+        "grant_kept_at_provider": None,
+    }
+
+
 def test_remove_own_without_one_reports_clouds_reason(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:

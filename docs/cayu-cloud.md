@@ -3376,7 +3376,10 @@ prints a credential. Developers and admins add connections and bind them to an A
 developer names the Agents a new connection is for with `--agent`, and an admin who names none
 makes it available to every Agent. Only an admin changes which Agents may use one (`agents`),
 rotates its credential or removes it, and Cloud refuses removing one while any Agent is bound to
-it. Members see only the connections the Agents they work with use.
+it. Removing a connection signed in through an app other installs share ends Cayu's access, but
+the account's grant to that app stays at the provider: `remove`, and `remove --own`, then say so
+with the provider's page where the person removes the app (`grant_kept_at_provider` with
+`--json`). Members see only the connections the Agents they work with use.
 
 SAP S/4HANA comes as three connectors to one system: `sap` signs in with OAuth client
 credentials, `sap-certificate` with a client certificate, and `sap-sandbox` reaches SAP's public
