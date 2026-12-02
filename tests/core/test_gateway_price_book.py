@@ -548,24 +548,57 @@ async def test_explicit_free_prices_and_absent_cache_prices_remain_distinct():
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("status", [401, 429, 503])
-async def test_catalog_failure_never_returns_free_book_or_retries(status, capsys, caplog):
+@pytest.mark.parametrize(
+    "status,code,retried",
+    [
+        (401, None, False),
+        (502, "upstream_unavailable", False),
+        (429, None, True),
+        (503, None, True),
+        (503, "gateway_unavailable", True),
+    ],
+)
+async def test_catalog_failure_never_returns_free_book_and_retries_like_model_calls(
+    status, code, retried, capsys, caplog, monkeypatch
+):
+    from cayu.providers import gateway
     from cayu.providers.base import ModelProviderError
+    from cayu.providers.retry_policy import RetryPolicy
+    from cayu.runtime import retry_policy
+
+    # A zero initial delay never waits, so the test does not wait out the backoff.
+    policy = RetryPolicy(initial_delay_s=0.0)
+    monkeypatch.setattr(gateway, "_LOOKUP_RETRY_POLICY", policy)
+    decided = []
+
+    def record(**kwargs):
+        decided.append(kwargs)
+        return original(**kwargs)
+
+    original = retry_policy.retry_decision
+    monkeypatch.setattr(retry_policy, "retry_decision", record)
 
     calls = []
     canary = "private-catalog-response-canary"
+    body = json.dumps({"error": {"code": code, "message": canary}}) if code else canary
 
     def handle(request):
         calls.append(request)
-        return httpx.Response(status, stream=httpx.ByteStream(canary.encode()))
+        return httpx.Response(
+            status, headers={"retry-after": "0"}, stream=httpx.ByteStream(body.encode())
+        )
 
     provider = provider_for(handle)
     try:
         with pytest.raises(ModelProviderError) as caught:
             await provider.price_book()
         assert caught.value.status_code == status
-        assert not caught.value.retryable
-        assert len(calls) == 1
+        # A Gateway code decides; without one the status does, under the retry policy.
+        assert caught.value.retryable is (None if code is None else retried)
+        assert len(calls) == (policy.max_attempts if retried else 1)
+        # Each failure reaches the model calls' retry decision with its Retry-After.
+        assert [kwargs["retry_after_s"] for kwargs in decided] == [0.0] * len(calls)
+        assert all(kwargs["policy"] is policy for kwargs in decided)
         captured = capsys.readouterr()
         assert (
             canary
@@ -575,6 +608,74 @@ async def test_catalog_failure_never_returns_free_book_or_retries(status, capsys
             + captured.out
             + captured.err
         )
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_stalled_error_body_keeps_its_final_status():
+    from cayu.providers.base import ModelProviderError
+
+    calls = []
+
+    class StalledBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            await asyncio.Event().wait()
+            yield b""
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(401, stream=StalledBody())
+
+    provider = provider_for(handle)
+    provider.timeout_s = 0.05
+    try:
+        with pytest.raises(ModelProviderError) as caught:
+            await provider.price_book()
+        assert caught.value.status_code == 401 and caught.value.retryable is None
+        assert len(calls) == 1
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.anyio
+async def test_price_lookup_retries_a_dropped_connection():
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        if len(calls) == 1:
+            raise httpx.ReadError("connection reset", request=request)
+        return catalog_response([model()])
+
+    provider = provider_for(handle)
+    try:
+        assert (await provider.price_book()).prices
+        assert len(calls) == 2
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.anyio
+async def test_price_lookup_is_bounded_by_the_retry_time_budget(monkeypatch):
+    from cayu.providers import gateway
+    from cayu.providers.base import ModelProviderError
+    from cayu.providers.retry_policy import RetryPolicy
+
+    calls = []
+
+    async def handle(request):
+        calls.append(request)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(gateway, "_LOOKUP_RETRY_POLICY", RetryPolicy(max_retry_elapsed_s=0.2))
+    provider = provider_for(handle)
+    try:
+        with pytest.raises(ModelProviderError):
+            async with asyncio.timeout(5):
+                await provider.price_book()
+        # A stall is not retried past the budget, whatever the provider's timeout_s.
+        assert provider.timeout_s > 5 and len(calls) == 1
     finally:
         await provider.aclose()
 
@@ -616,7 +717,7 @@ async def test_shared_price_book_failure_reaches_every_waiter_and_next_call_retr
     from cayu.providers.base import ModelProviderError
 
     calls, release = [], asyncio.Event()
-    provider = provider_for(gated_catalog(calls, release, [httpx.Response(503)]))
+    provider = provider_for(gated_catalog(calls, release, [httpx.Response(401)]))
     try:
         waiters = [asyncio.ensure_future(provider.price_book()) for _ in range(4)]
         await until(lambda: calls)
@@ -626,6 +727,22 @@ async def test_shared_price_book_failure_reaches_every_waiter_and_next_call_retr
         assert all(isinstance(result, ModelProviderError) for result in results)
         assert (await provider.price_book()).prices
         assert len(calls) == 2
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.anyio
+async def test_shared_price_book_lookup_retries_once_for_every_waiter():
+    calls, release = [], asyncio.Event()
+    unavailable = httpx.Response(503, headers={"retry-after": "0"})
+    provider = provider_for(gated_catalog(calls, release, [unavailable]))
+    try:
+        waiters = [asyncio.ensure_future(provider.price_book()) for _ in range(4)]
+        await until(lambda: calls)
+        release.set()
+        books = await asyncio.gather(*waiters)
+        assert len(calls) == 2
+        assert all(book == books[0] for book in books) and books[0].prices
     finally:
         await provider.aclose()
 

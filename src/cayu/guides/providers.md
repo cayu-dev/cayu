@@ -481,7 +481,7 @@ app.budget_policy = BudgetPolicy(limits=(BudgetLimit(
 ```
 
 This uses ordinary Runtime reservations and estimate-based settlement. The helper
-is optional: inference does not fetch prices automatically. It makes one authenticated
+is optional: inference does not fetch prices automatically. It makes an authenticated
 `/v1/models` lookup and returns an independently usable `PriceBook`; applications
 may compose its `prices` with other providers' entries in their own price book.
 It never reads generation receipts, sends a charge ceiling, or changes Cloud limits.
@@ -512,6 +512,10 @@ complete replacement `BudgetPolicy` as above (preserving your other limits).
 Fetching does not mutate the old book, existing reservations, or application policy.
 Calls made while a lookup is in flight share it instead of each sending their own; a
 finished lookup is never reused, so the next call fetches the catalog again.
+The lookup retries what a Gateway model call retries (Gateway unavailability,
+upstream overload, rate limits, dropped connections), honouring `Retry-After`, under
+the default `RetryPolicy`: its attempts and backoff, with its `max_retry_elapsed_s`
+bounding the whole lookup. A shared lookup retries once for all of its callers.
 If fetching/validation fails, no replacement occurs; decide whether to retain the
 previous estimate or suspend new admissions. Existing sessions retain their recorded
 execution profile; changing their pricing follows normal explicit profile-adoption

@@ -9,10 +9,13 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator, Mapping
+from contextlib import suppress
 from functools import partial
 from hashlib import sha256
 from typing import Any, Protocol
 from urllib.parse import urlencode, urlsplit
+
+import httpx
 
 from cayu._validation import copy_json_value, require_clean_nonblank
 from cayu.budgets.pricing import PriceBook
@@ -22,7 +25,10 @@ from cayu.providers._credential_boundary import (
     detach_provider_stream_traceback,
 )
 from cayu.providers._http import (
+    MAX_PROVIDER_ERROR_BODY_BYTES,
+    _is_retryable_transport_error,
     provider_request_timeout,
+    retry_after_seconds,
     sanitize_provider_cancellation,
     validate_url,
 )
@@ -37,8 +43,10 @@ from cayu.providers.chat_completions import (
     ChatCompletionsProvider,
     ChatCompletionsTransport,
     HttpxChatCompletionsTransport,
+    _chat_error_identity,
 )
 from cayu.providers.deadlines import ProviderStreamDeadlines
+from cayu.providers.retry_policy import RetryPolicy
 
 _MAX_LOOKUP_BYTES = 1_048_576
 # The Gateway's request-body extension (``cayu``): cost restrictions and the model slot.
@@ -51,6 +59,9 @@ _IDEMPOTENCY_KEY_PREFIX = "cayu-"
 # Gateway error codes that prove the request was not admitted or ran nothing, so a
 # retry is safe even without an Idempotency-Key. Every other Gateway code is final.
 _RETRYABLE_GATEWAY_CODES = frozenset({"rate_limited", "gateway_unavailable", "upstream_overloaded"})
+# The price-book lookup has no run, so it retries under the policy a model step gets when
+# its run sets none: the same attempts, backoff and time budget (`max_retry_elapsed_s`).
+_LOOKUP_RETRY_POLICY = RetryPolicy()
 _RESPONSE_UNAVAILABLE_MESSAGE = (
     "Gateway already ran this request under the same Idempotency-Key and cannot return "
     "its response (response_unavailable). It is not sent again; read its outcome with "
@@ -87,28 +98,38 @@ class HttpxGatewayTransport(HttpxChatCompletionsTransport):
         self, *, url: str, headers: Mapping[str, str], timeout_s: float
     ) -> Mapping[str, Any]:
         url = validate_url(url, "url", provider_label="Gateway", allow_http=self.allow_http)
-        async with asyncio.timeout(timeout_s):
-            async with self._client.get().stream(
-                "GET",
-                url,
-                headers={**headers, "Accept-Encoding": "identity"},
-                timeout=provider_request_timeout(timeout_s, read=timeout_s),
-                follow_redirects=False,
-            ) as response:
-                if response.status_code != 200:
-                    raise ModelProviderError(
-                        "Gateway lookup failed.",
-                        provider="cayu_gateway",
-                        status_code=response.status_code,
-                        retryable=False,
-                    )
-                if response.headers.get("content-encoding", "identity") != "identity":
-                    raise ValueError("Encoded lookup responses are unsupported.")
-                body = bytearray()
-                async for chunk in response.aiter_raw():
-                    if len(body) + len(chunk) > _MAX_LOOKUP_BYTES:
-                        raise ValueError("Gateway lookup response exceeds its bound.")
-                    body.extend(chunk)
+        failure = None
+        try:
+            async with asyncio.timeout(timeout_s):
+                async with self._client.get().stream(
+                    "GET",
+                    url,
+                    headers={**headers, "Accept-Encoding": "identity"},
+                    timeout=provider_request_timeout(timeout_s, read=timeout_s),
+                    follow_redirects=False,
+                ) as response:
+                    if response.status_code != 200:
+                        failure = ModelProviderError(
+                            "Gateway lookup failed.",
+                            provider="cayu_gateway",
+                            status_code=response.status_code,
+                            retry_after_s=retry_after_seconds(response),
+                        )
+                        await _classify_lookup_failure(failure, response)
+                        raise failure
+                    if response.headers.get("content-encoding", "identity") != "identity":
+                        raise ValueError("Encoded lookup responses are unsupported.")
+                    body = bytearray()
+                    async for chunk in response.aiter_raw():
+                        if len(body) + len(chunk) > _MAX_LOOKUP_BYTES:
+                            raise ValueError("Gateway lookup response exceeds its bound.")
+                        body.extend(chunk)
+        except TimeoutError:
+            # The status already arrived: an error body that stalls past the deadline
+            # leaves it to decide, rather than turning it into a retryable timeout.
+            if failure is None:
+                raise
+            raise failure from None
         result = json.loads(body)
         if not isinstance(result, dict):
             raise ValueError("Gateway lookup response must be an object.")
@@ -233,23 +254,33 @@ class GatewayProvider(ChatCompletionsProvider):
                 yield event
 
     @detach_provider_call_traceback
-    async def _read(self, path: str) -> dict[str, Any]:
-        failure_status = None
+    async def _read(self, path: str, *, timeout_s: float | None = None) -> dict[str, Any]:
+        failure_status = retry_after_s = None
+        retryable = False
         cancellation = None
         try:
             result = await self.gateway_transport.read_json(
                 url=f"{self.base_url.rstrip('/')}/{path}",
                 headers=self._headers(),
-                timeout_s=self.timeout_s,
+                timeout_s=self.timeout_s if timeout_s is None else timeout_s,
             )
             return copy_json_value(dict(result), "gateway_lookup")
         except asyncio.CancelledError as exc:
             cancellation = sanitize_provider_cancellation(
                 exc, provider_label="Gateway", credential_values=(self.api_key,)
             )
-        except Exception as exc:
-            if isinstance(exc, ModelProviderError):
-                failure_status = exc.status_code
+        except ModelProviderError as exc:
+            failure_status, retryable, retry_after_s = (
+                exc.status_code,
+                exc.retryable,
+                exc.retry_after_s,
+            )
+        except TimeoutError:
+            retryable = True
+        except httpx.RequestError as exc:
+            retryable = _is_retryable_transport_error(exc)
+        except Exception:
+            pass
         if cancellation is not None:
             raise cancellation from None
         # Never retain upstream bodies, transport diagnostics or credentials.
@@ -257,7 +288,8 @@ class GatewayProvider(ChatCompletionsProvider):
             "Gateway lookup failed.",
             provider=self.name,
             status_code=failure_status,
-            retryable=False,
+            retryable=retryable,
+            retry_after_s=retry_after_s,
         ) from None
 
     @detach_provider_call_traceback
@@ -277,7 +309,10 @@ class GatewayProvider(ChatCompletionsProvider):
     @detach_provider_call_traceback
     async def get_models(self) -> list[dict[str, Any]]:
         """Return the models currently visible to this inference key."""
-        result = await self._read("models")
+        return await self._get_models(self.timeout_s)
+
+    async def _get_models(self, timeout_s: float) -> list[dict[str, Any]]:
+        result = await self._read("models", timeout_s=timeout_s)
         data = result.get("data")
         if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
             raise ModelProviderError(
@@ -295,6 +330,12 @@ class GatewayProvider(ChatCompletionsProvider):
         is never reused, because the Gateway serves its catalog with
         ``Cache-Control: no-store``; a failure reaches every current caller and the
         next call looks up again. Existing policies are never mutated.
+
+        The lookup retries the failures a Gateway model call retries, under the
+        default ``RetryPolicy``: its attempts and backoff, ``Retry-After`` when the
+        Gateway sends one, and its ``max_retry_elapsed_s`` as the bound on the whole
+        lookup, attempts and waits included. A shared lookup retries once for all
+        of its callers.
         """
         key = (self.base_url, self.api_key)
         lookup = self._price_lookups.get(key)
@@ -307,10 +348,39 @@ class GatewayProvider(ChatCompletionsProvider):
 
     async def _lookup_price_book(self) -> PriceBook:
         from cayu.providers._gateway_pricing import catalog_price_book
+        from cayu.runtime.retry_policy import retry_decision
 
-        return catalog_price_book(
-            await self.get_models(), url=f"{self.base_url.rstrip('/')}/models"
-        )
+        policy = _LOOKUP_RETRY_POLICY
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        budget_s = policy.max_retry_elapsed_s
+        attempt = 1
+        while True:
+            timeout_s = self.timeout_s
+            if budget_s is not None:
+                timeout_s = min(timeout_s, budget_s - (loop.time() - started))
+            try:
+                models = await self._get_models(timeout_s)
+            except ModelProviderError as failure:
+                elapsed_s = loop.time() - started
+                decision = retry_decision(
+                    policy=policy,
+                    attempt=attempt,
+                    error=str(failure),
+                    status_code=failure.status_code,
+                    retryable=failure.retryable,
+                    retry_after_s=failure.retry_after_s,
+                    elapsed_s=elapsed_s,
+                )
+                # Another attempt needs time left after the wait.
+                if not decision.retry or (
+                    budget_s is not None and elapsed_s + decision.delay_seconds >= budget_s
+                ):
+                    raise
+            else:
+                return catalog_price_book(models, url=f"{self.base_url.rstrip('/')}/models")
+            await asyncio.sleep(decision.delay_seconds)
+            attempt += 1
 
     def _end_price_lookup(self, key: tuple[str, str], lookup: asyncio.Future[PriceBook]) -> None:
         if self._price_lookups.get(key) is lookup:
@@ -318,6 +388,31 @@ class GatewayProvider(ChatCompletionsProvider):
         if not lookup.cancelled():
             # Retrieved here so a failure every caller abandoned is not logged as unhandled.
             lookup.exception()
+
+
+async def _classify_lookup_failure(failure: ModelProviderError, response: httpx.Response) -> None:
+    """Classify a failed lookup as a model call's is: by the Gateway's error code.
+
+    A GET is never a charge, so with no code the status decides, as for a keyed
+    model call. Only a bounded prefix of the body is read and none of it is kept.
+    """
+    body = bytearray()
+    # The status stands if the body cannot be read; a dropped read must not make a
+    # final status look like a retryable connection failure.
+    with suppress(httpx.RequestError, httpx.StreamError):
+        async for chunk in response.aiter_raw():
+            body.extend(chunk[: MAX_PROVIDER_ERROR_BODY_BYTES - len(body)])
+            if len(body) >= MAX_PROVIDER_ERROR_BODY_BYTES:
+                break
+    code = None
+    try:
+        decoded = json.loads(body)
+    except (ValueError, RecursionError):
+        decoded = None
+    if isinstance(decoded, dict) and isinstance(decoded.get("error"), Mapping):
+        code = _chat_error_identity(decoded["error"])[1]
+    if code is not None:
+        failure.retryable = code in _RETRYABLE_GATEWAY_CODES
 
 
 def _gateway_error_event(
