@@ -769,6 +769,41 @@ be at the root of the upload, and Git must not ignore an untracked `uv.lock`.
 Files listed in `[tool.cayu.improvement] evaluator_only_paths` are uploaded for
 evaluation but kept out of the image the Agent runs.
 
+### Where an uploaded release came from in git
+
+From a Git checkout, `cayu cloud deploy .` also sends where the upload came from,
+read from the checkout alone without fetching anything:
+
+- `commit_sha`: the full commit checked out.
+- `branch`: the branch checked out, or null for a detached checkout.
+- `remote_url`: the URL the branch pushes to, as `git push` picks its remote (the
+  branch's `pushRemote`, `remote.pushDefault`, the branch's `remote`, then
+  `origin`), or null without one. Only the scheme, host, port and path are sent:
+  any user name, password or token in the URL, and any query or fragment, are
+  dropped, so `https://user:token@github.com/example/app.git` is sent as
+  `https://github.com/example/app.git`. An scp-like remote such as
+  `git@github.com:example/app.git` is sent as `ssh://github.com/example/app.git`.
+  A local path or another transport sends no URL.
+- `dirty`: true when the upload isn't exactly that commit's files under the
+  project. It is read when the bundle is built, by comparing the bundle's own
+  files with the commit: a file the upload holds that the commit doesn't (an
+  untracked file, or a manifest Git ignores, which the deploy adds anyway), a
+  file it holds with other content, or a file the commit has that the upload
+  would hold but doesn't (deleted) makes it dirty. What the deploy never uploads
+  (`.env`, `.venv` and the rest above, an untracked nested repository, a
+  submodule's files) doesn't count.
+
+A folder that isn't a Git checkout, or one with no commit yet, sends none of it,
+and so does `--no-git-provenance`. The deploy's JSON result shows what it read as
+`source.git`, and `source.git_recorded` says whether the Release Cloud answered
+records it. Cayu Cloud keeps it with the Release (`git_source` in `cayu cloud
+deployment status`, and in `applications show` for the selected release) as the
+uploading client's statement: Cloud doesn't check it against the uploaded files.
+A Cayu Cloud that doesn't record it refuses the field; the deploy then says so on
+stderr and deploys without it. A deploy of source Cloud already has, under the
+same submission, answers the Release with the statement it was first created
+with.
+
 ### Deploying from a repository
 
 `cayu cloud deploy OWNER/NAME` (or `https://github.com/OWNER/NAME`) has Cayu Cloud build the

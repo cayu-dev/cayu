@@ -1460,6 +1460,16 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
             "that can pause an Agent that isn't deployed."
         ),
     )
+    deploy.add_argument(
+        "--no-git-provenance",
+        action="store_true",
+        help=(
+            "Don't send where a local directory's source came from in git (the commit, the "
+            "branch, the remote it pushes to without credentials, and whether the uploaded "
+            "files have uncommitted changes), which a deploy from a git checkout sends to a "
+            "Cayu Cloud that records it."
+        ),
+    )
     _add_acknowledge_breaking_argument(deploy)
     _add_session_choice_arguments(deploy)
     deploy.add_argument("--poll-seconds", type=_positive_finite_seconds, default=5.0)
@@ -2286,6 +2296,50 @@ def _raise_unsupported_database(exc: CloudApiError) -> None:
         ) from exc
 
 
+def _create_release(
+    client: CloudApiClient,
+    path: str,
+    *,
+    payload: dict[str, Any],
+    git_source: dict[str, object] | None,
+    idempotency_key: str,
+) -> dict[str, Any]:
+    """Create the Release, with its git statement where there is one.
+
+    A Cloud that predates the statement, or whose bounds are newer than this CLI's, refuses it
+    while validating the request, before it records anything under the key, so the same
+    request goes again under the same key without it, saying so.
+    """
+
+    if git_source is None:
+        return client.request("POST", path, payload=payload, idempotency_key=idempotency_key)
+    try:
+        return client.request(
+            "POST",
+            path,
+            payload={**payload, "git_source": git_source},
+            idempotency_key=idempotency_key,
+        )
+    except CloudApiError as exc:
+        refused = [
+            kind
+            for location, kind in exc.rejected_fields
+            if location == "body.git_source" or location.startswith("body.git_source.")
+        ]
+        if exc.status_code != 422 or not refused or len(refused) != len(exc.rejected_fields):
+            raise
+        reason = (
+            "doesn't record where a release's source came from in git"
+            if refused == ["extra_forbidden"]
+            else "refused this CLI's statement of where the source came from in git"
+        )
+    print(
+        f"cayu cloud: this Cayu Cloud {reason}; deploying without it.",
+        file=sys.stderr,
+    )
+    return client.request("POST", path, payload=payload, idempotency_key=idempotency_key)
+
+
 def _raise_rejected_candidate(exc: CloudApiError) -> None:
     """Explain an HTTP 422 that names the candidate statement; any other passes through."""
 
@@ -2770,6 +2824,7 @@ def _execute(arguments: argparse.Namespace) -> dict[str, Any]:
                 arguments.source,
                 manifest_path=arguments.manifest,
                 revision=arguments.revision,
+                git_provenance=not arguments.no_git_provenance,
             )
             deploy_check = _deploy_check(project, skip=arguments.skip_deploy_check)
     if arguments.command == "doctor":
@@ -4115,6 +4170,8 @@ def _deploy(
         )
         repository = project.repository
         revision = project.revision
+        # Read with the bundle when `resolve_project` built it, so it describes those files.
+        git_source = None if getattr(arguments, "no_git_provenance", False) else project.git_source
         if project.bundle is not None:
             if project.content_digest is None:
                 raise CloudCommandError("source_invalid", "Local source bundle digest is missing.")
@@ -4145,6 +4202,8 @@ def _deploy(
             "repository": repository,
             "revision": revision,
             **({} if project.bundle is None else {"size_bytes": len(project.bundle)}),
+            # What this command read of the local checkout; None outside one.
+            **({} if project.root is None else {"git": git_source}),
         }
         create_payload = {
             **(acknowledgement or {}),
@@ -4164,10 +4223,11 @@ def _deploy(
             candidate=candidate,
         )
         try:
-            deployment = client.request(
-                "POST",
+            deployment = _create_release(
+                client,
                 f"/v1/applications/{application['id']}/deployments",
                 payload={**unacknowledged_payload, **create_payload},
+                git_source=git_source,
                 idempotency_key=source_key,
             )
         except CloudApiError as exc:
@@ -4196,6 +4256,10 @@ def _deploy(
                 raise
             deployment = existing
             acknowledge_existing = True
+        if project.root is not None:
+            # Whether the Release Cloud answered records where its source came from in git:
+            # not on a Cloud that predates it, nor for a Release first created without it.
+            source["git_recorded"] = isinstance(deployment.get("git_source"), dict)
     # Only a release of this submission is taken up; any other is reported as the conflict.
     _require_candidate_statement(
         deployment, requested=candidate, application_id=str(application["id"])

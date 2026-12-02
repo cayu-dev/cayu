@@ -3,12 +3,14 @@ its Releases.
 
 `applications show --application NAME` (or `applications show NAME`) reads the Agent, its
 selected Release and its newest Releases, and prints when the Agent last served a request,
-the selected Release (when it was selected, its source revision and the Cayu runtime its
-image is built with) and any candidate or in-flight Release. `deployment list --application
+the selected Release (when it was selected, its source revision, the git commit, branch and
+remote it was uploaded from where its client said, and the Cayu runtime its image is built
+with) and any candidate or in-flight Release. `deployment list --application
 NAME` lists the Agent's Releases, newest first.
 
 Both read routes every Cloud has. Older Clouds omit `selected_at` and `cayu_runtime`; the table
-says "not recorded" for those missing fields. A Release Cloud refused to publish is marked "not
+says "not recorded" for those missing fields. A Release's `git_source` is None from a Cloud that
+doesn't record it. A Release Cloud refused to publish is marked "not
 published", with Cloud's reason and its hint for getting past it.
 
 `release_application_id` finds the Agent of a Release from its id alone (`GET
@@ -197,6 +199,7 @@ def release_summary(release: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(revision, str) and isinstance(provenance, dict):
         revision = provenance.get("source_revision")
     runtime = release.get("cayu_runtime")
+    git_source = release.get("git_source")
     return {
         "id": release.get("id"),
         "version": release.get("version"),
@@ -212,6 +215,9 @@ def release_summary(release: Mapping[str, Any]) -> dict[str, Any]:
         "manifest_digest": release.get("manifest_digest"),
         "runtime_artifact_id": release.get("runtime_artifact_id"),
         "cayu_runtime": runtime if isinstance(runtime, dict) else None,
+        # Where an uploaded Release's source came from in git, as the client that uploaded it
+        # said; None when it didn't, or from a Cloud that doesn't record it.
+        "git_source": git_source if isinstance(git_source, dict) else None,
         "publication_error": release.get("publication_error"),
         "session_preflight": release.get("session_preflight"),
     }
@@ -267,8 +273,11 @@ def render_application(result: Mapping[str, Any]) -> str:
             f"  Selected at: {_when(selected['selected_at'], missing='not recorded')}",
             f"  Created at: {_when(selected['created_at'])}",
             f"  Source: {_source(selected)}",
-            f"  Cayu runtime: {_runtime(selected['cayu_runtime'])}",
         ]
+        git = _git_source(selected.get("git_source"))
+        if git is not None:
+            lines.append(f"  Uploaded from git: {git}")
+        lines.append(f"  Cayu runtime: {_runtime(selected['cayu_runtime'])}")
         provenance = _provenance(selected["cayu_runtime"])
         if provenance is not None:
             lines.append(f"  Cayu installed from: {provenance}")
@@ -356,6 +365,25 @@ def _source(release: Mapping[str, Any]) -> str:
     if repository is None:
         return _cell(revision)
     return f"{_cell(repository)} @ {_cell(revision)}"
+
+
+def _git_source(value: object) -> str | None:
+    """An uploaded Release's git statement in a line: the commit, the branch, the remote and
+    whether the uploaded files had uncommitted changes."""
+
+    source = _mapping(value)
+    commit = source.get("commit_sha")
+    if not isinstance(commit, str):
+        return None
+    text = f"commit {_short(commit)}"
+    branch, remote = source.get("branch"), source.get("remote_url")
+    if isinstance(branch, str):
+        text += f" on {_cell(branch, limit=64)}"
+    if isinstance(remote, str):
+        text += f" of {_cell(remote, limit=200)}"
+    if source.get("dirty") is True:
+        text += ", with uncommitted changes"
+    return text
 
 
 def _mapping(value: object) -> Mapping[str, Any]:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -303,10 +304,10 @@ def test_custom_manifest_path_checks_the_uploaded_root_manifest_not_a_later_edit
     _write_source(tmp_path, _BASE + _WEB, name="deploy/own.toml")
     archive = cloud_project._archive_project
 
-    def archive_then_edit(root: Path, *, required_file: Path) -> bytes:
-        bundle = archive(root, required_file=required_file)
+    def archive_then_edit(root: Path, *, required_file: Path) -> tuple[bytes, Any]:
+        archived = archive(root, required_file=required_file)
         (root / "cayu-cloud.toml").write_text(_BASE + _WEB + f'[sign_in]\nmode = "{edited}"\n')
-        return bundle
+        return archived
 
     monkeypatch.setattr(cloud_project, "_archive_project", archive_then_edit)
 

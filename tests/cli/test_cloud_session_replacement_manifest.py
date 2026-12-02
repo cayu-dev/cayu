@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -225,10 +226,10 @@ def test_custom_manifest_checks_archived_consent_not_later_tree(
     _source(tmp_path, _BASE, "deploy.toml")
     archive = project._archive_project
 
-    def archive_then_edit(root: Path, *, required_file: Path) -> bytes:
-        bundle = archive(root, required_file=required_file)
+    def archive_then_edit(root: Path, *, required_file: Path) -> tuple[bytes, Any]:
+        archived = archive(root, required_file=required_file)
         (root / "cayu-cloud.toml").write_text(_BASE)
-        return bundle
+        return archived
 
     monkeypatch.setattr(project, "_archive_project", archive_then_edit)
     with pytest.raises(CloudApiError, match="session_replacement"):

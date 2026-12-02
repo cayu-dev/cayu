@@ -980,6 +980,23 @@ class ResolvedCloudProject:
     revision: str
     bundle: bytes | None = None
     content_digest: str | None = None
+    # Where the bundle came from in git, read with it (`read_git_source`); None outside a git
+    # checkout, for a remote source, or when it wasn't asked for.
+    git_source: dict[str, object] | None = None
+
+
+@dataclass(frozen=True)
+class UploadedFile:
+    """One file of a source bundle as Git would hash it: a regular file or a symbolic link,
+    and the id of a blob with its exact content (or link target) by object format."""
+
+    symlink: bool
+    blob_ids: dict[str, str]
+
+
+def _blob_ids(data: bytes) -> dict[str, str]:
+    header = b"blob %d\0" % len(data)
+    return {name: hashlib.new(name, header + data).hexdigest() for name in ("sha1", "sha256")}
 
 
 @dataclass(frozen=True)
@@ -1564,7 +1581,12 @@ def resolve_project(
     *,
     manifest_path: Path | None,
     revision: str | None,
+    git_provenance: bool = False,
 ) -> ResolvedCloudProject:
+    """The deployment source. A local directory is archived into its bundle; with
+    ``git_provenance``, where that bundle came from in git is read with it, from the files the
+    bundle holds, and carried as ``git_source``."""
+
     candidate = Path(source).expanduser()
     if candidate.exists():
         project_root = candidate.resolve()
@@ -1592,7 +1614,12 @@ def resolve_project(
         manifest = CloudProjectManifest.load(selected_manifest)
         relative_manifest = selected_manifest.relative_to(project_root)
         _validate_source_manifest_path(manifest, relative_manifest)
-        bundle = _archive_project(project_root, required_file=selected_manifest)
+        bundle, uploaded = _archive_project(project_root, required_file=selected_manifest)
+        git_source = None
+        if git_provenance:
+            from cayu.cli._cloud_git_source import read_git_source
+
+            git_source = read_git_source(project_root, uploaded)
         if relative_manifest != _ROOT_MANIFEST:
             _validate_root_settings(_uploaded_root_manifest(bundle), relative_manifest)
         content_digest = "sha256:" + hashlib.sha256(bundle).hexdigest()
@@ -1605,6 +1632,7 @@ def resolve_project(
             revision=digest[:40],
             bundle=bundle,
             content_digest=content_digest,
+            git_source=git_source,
         )
     repository = _canonical_github_repository(source)
     if revision is None or _COMMIT.fullmatch(revision) is None:
@@ -1918,9 +1946,13 @@ def _validate_python_build_inputs(root: Path, bundle: bytes) -> None:
             raise CloudSourceInputsError(name, "not a usable file in the upload")
 
 
-def _archive_project(root: Path, *, required_file: Path) -> bytes:
+def _archive_project(root: Path, *, required_file: Path) -> tuple[bytes, dict[str, UploadedFile]]:
+    """The bundle, and each file it holds by its path relative to ``root``: the files Git
+    doesn't ignore, and ``required_file`` (the selected manifest) even when Git ignores it."""
+
     files = set(_listed_project_files(root))
     files.add(required_file.relative_to(root))
+    uploaded: dict[str, UploadedFile] = {}
     buffer = io.BytesIO()
     with (
         gzip.GzipFile(filename="", mode="wb", fileobj=buffer, mtime=0) as compressed,
@@ -1953,11 +1985,15 @@ def _archive_project(root: Path, *, required_file: Path) -> bytes:
                 info.mode = 0o755 if metadata.st_mode & 0o111 else 0o644
                 info.size = len(content)
                 archive.addfile(info, io.BytesIO(content))
+                uploaded[relative.as_posix()] = UploadedFile(False, _blob_ids(content))
             elif stat.S_ISLNK(metadata.st_mode):
                 info.type = tarfile.SYMTYPE
                 info.mode = 0o777
                 info.linkname = os.readlink(path)
                 archive.addfile(info)
+                uploaded[relative.as_posix()] = UploadedFile(
+                    True, _blob_ids(os.fsencode(info.linkname))
+                )
             else:
                 raise CloudApiError(
                     "source_invalid",
@@ -1973,7 +2009,7 @@ def _archive_project(root: Path, *, required_file: Path) -> bytes:
             "add large data, models or build output to it.",
         )
     _validate_python_build_inputs(root, bundle)
-    return bundle
+    return bundle, uploaded
 
 
 def deploy_upload_includes(root: Path) -> Callable[[Path], bool]:
@@ -2101,6 +2137,20 @@ def _gitignored_folder_files(root: Path) -> tuple[Path, ...] | None:
 
 def _git_metadata_present(root: Path) -> bool:
     return any(os.path.lexists(directory / ".git") for directory in (root, *root.parents))
+
+
+def source_path_uploaded(path: Path) -> bool:
+    """Whether `cayu cloud deploy` would upload this path, relative to the project, were it a
+    file Git doesn't ignore: it isn't one of the paths every upload leaves out."""
+
+    return not _source_path_excluded(path)
+
+
+def source_command_environment() -> dict[str, str]:
+    """The environment Git runs in when it reads the deployment source: no `CAYU_CLOUD_`
+    variables, and no prompt for a credential."""
+
+    return _source_command_environment()
 
 
 def _source_path_excluded(path: Path) -> bool:
