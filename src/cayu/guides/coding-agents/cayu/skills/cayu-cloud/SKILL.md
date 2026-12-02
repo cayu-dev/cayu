@@ -174,8 +174,10 @@ cayu session send SESSION_ID --application support-bot --context PATH --message 
 These read the Agent's own Cayu API with your login and wake a sleeping Agent first
 (`--no-wait` fails instead). `cayu session --help` and `cayu task --help` list the other
 reads (events, usage, tools, output). `session start` and `session send` talk to the Agent:
-they run its model, wait for the run to end and print the reply (exit 124 when it is still
-running after `--wait-seconds`). Commands there that change a session or task, such as
+they run its model as you, through the Agent's Cayu Cloud sign-in, wait for the run to end
+and print the reply (exit 124 when it is still running after `--wait-seconds`). An Agent on
+its own sign-in gets its operator login instead, and the command says the session names no
+person. Commands there that change a session or task, such as
 `session start`, `session send`, `session close` or `task cancel`, need the person's go-ahead
 like any other change.
 

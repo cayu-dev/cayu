@@ -32,6 +32,7 @@ import httpx
 from cayu.cli._cloud_diagnostics import safe_text
 
 if TYPE_CHECKING:
+    from cayu.cli._cloud_agent_call import AgentSignIn
     from cayu.cli._cloud_api import CloudApiClient
 
 # FastAPI's answer for a path no route serves, as opposed to a route's own "not found".
@@ -132,12 +133,18 @@ class CayuApi:
         root_fallback: bool = True,
         authorization_provider: Callable[[], str] | None = None,
         rejected_authorization: Callable[[str], str] | None = None,
+        cookie_provider: Callable[[bool], str] | None = None,
     ) -> None:
         parts = urlsplit(url)
         if authorization_provider is not None:
             authorization = authorization_provider()
         if parts.scheme not in {"http", "https"} or not parts.netloc:
             raise CayuApiError("invalid_url", f"{description}'s Cayu URL is not an HTTP(S) URL.")
+        if cookie_provider is not None and (parts.scheme != "https" or authorization is not None):
+            raise CayuApiError(
+                "invalid_url",
+                f"{description}'s sign-in cookie goes only to an HTTPS URL, and alone.",
+            )
         if parts.scheme == "http" and authorization is not None and not _is_loopback(parts):
             raise CayuApiError(
                 "invalid_url", f"{description}'s Cayu URL must use HTTPS to send credentials."
@@ -156,6 +163,12 @@ class CayuApi:
         # and replaced once when the server rejects it.
         self._authorization_provider = authorization_provider
         self._rejected_authorization = rejected_authorization
+        # A person's sign-in on a Cloud Agent: a session cookie the router turns into their
+        # identity, asked for before each request (``False``) and renewed once when the Agent
+        # rejects it (``True``).
+        self._cookie_provider = cookie_provider
+        if cookie_provider is not None:
+            self._set_cookie(cookie_provider(False))
         self.description = description
         self._http = http
         self._owns_http = http is None
@@ -356,13 +369,32 @@ class CayuApi:
             dict.fromkeys((*self._credential_parts, *_authorization_secrets(authorization)))
         )
 
+    def _set_cookie(self, cookie: str) -> None:
+        self._headers["Cookie"] = cookie
+        _, _, value = cookie.partition("=")
+        self._credential_parts = tuple(
+            dict.fromkeys((*self._credential_parts, *((value,) if value else ())))
+        )
+
     def _refresh_authorization(self) -> None:
         if self._authorization_provider is not None:
             self._set_authorization(self._authorization_provider())
+        if self._cookie_provider is not None:
+            self._set_cookie(self._cookie_provider(False))
 
     def _replace_authorization(self) -> bool:
         """Ask for a replacement of the rejected login; whether there is a new one."""
 
+        if self._cookie_provider is not None:
+            current_cookie = self._headers.get("Cookie")
+            try:
+                replacement_cookie = self._cookie_provider(True)
+            except Exception:
+                return False
+            if replacement_cookie == current_cookie:
+                return False
+            self._set_cookie(replacement_cookie)
+            return True
         current = self._headers.get("Authorization")
         if self._rejected_authorization is None or current is None:
             return False
@@ -818,22 +850,7 @@ def cloud_agent_api(
     from cayu.cli.cloud import CloudCommandError, operator_credentials
 
     try:
-        service = client.request("GET", f"/v1/applications/{quote(application_id)}/service")
-        status = service.get("status")
-        cayu_url = service.get("cayu_url")
-        if status in _NOT_SERVING_STATUSES:
-            raise CayuApiError(
-                "not_serving",
-                f"The Agent {application_id}'s service is {status}, so it can't be read. "
-                "`cayu cloud service status` shows why.",
-            )
-        if not isinstance(cayu_url, str) or not cayu_url:
-            # For example a worker-only Agent, whose worker may still be running tasks.
-            raise CayuApiError(
-                "no_address",
-                f"The Agent {application_id} serves no Cayu address, so its Cayu API can't be "
-                "read; an Agent without a [web] process has none.",
-            )
+        cayu_url = _serving_cayu_url(client, application_id)
         login = operator_credentials(client, application_id=application_id)
         authorization = basic_authorization(login["username"], login["password"])
     except CloudApiError as exc:
@@ -849,6 +866,78 @@ def cloud_agent_api(
         wake_timeout_seconds=wake_timeout_seconds,
         offers_wake_option=offers_wake_option,
     )
+
+
+def cloud_agent_person_api(
+    client: CloudApiClient,
+    application_id: str,
+    sign_in: AgentSignIn,
+    *,
+    timeout_seconds: float = 30.0,
+    wake_timeout_seconds: float = DEFAULT_WAKE_TIMEOUT_SECONDS,
+    offers_wake_option: bool = False,
+    http: httpx.Client | None = None,
+) -> CayuApi:
+    """The Cayu API of the Agent ``application_id`` as the person ``sign_in`` signed in.
+
+    Each request carries the person's Agent session as the router's cookie, at the address
+    Cloud named for that session with the Agent's Cayu mount path, and nothing else: the
+    router adds the person's identity and role, so the Agent records who asked. Raises as
+    ``cloud_agent_api`` does when the Agent serves no Cayu address.
+    """
+
+    from cayu.cli._cloud_api import CloudApiError
+    from cayu.cli._cloud_auth import CloudAuthError
+    from cayu.cli.cloud import CloudCommandError
+
+    try:
+        cayu_url = _serving_cayu_url(client, application_id)
+    except CloudApiError as exc:
+        raise CayuApiError(exc.category, str(exc), status_code=exc.status_code) from None
+    except (CloudAuthError, CloudCommandError) as exc:
+        raise CayuApiError(exc.category, str(exc)) from None
+
+    def cookie(renew: bool) -> str:
+        # A renewal asks Cloud again with the CLI's login, which may have gone meanwhile (a
+        # logout elsewhere, a refused refresh): reported like any other failed request.
+        try:
+            return sign_in.cookie(renew=renew)
+        except CloudApiError as exc:
+            raise CayuApiError(exc.category, str(exc), status_code=exc.status_code) from None
+        except CloudAuthError as exc:
+            raise CayuApiError(exc.category, str(exc)) from None
+
+    return CayuApi(
+        sign_in.url + urlsplit(cayu_url).path,
+        cookie_provider=cookie,
+        description=f"The Agent {application_id}",
+        http=http,
+        timeout_seconds=timeout_seconds,
+        wake_timeout_seconds=wake_timeout_seconds,
+        offers_wake_option=offers_wake_option,
+    )
+
+
+def _serving_cayu_url(client: CloudApiClient, application_id: str) -> str:
+    """The Agent's Cayu URL from its service status; ``CayuApiError`` when it serves none."""
+
+    service = client.request("GET", f"/v1/applications/{quote(application_id)}/service")
+    status = service.get("status")
+    cayu_url = service.get("cayu_url")
+    if status in _NOT_SERVING_STATUSES:
+        raise CayuApiError(
+            "not_serving",
+            f"The Agent {application_id}'s service is {status}, so it can't be read. "
+            "`cayu cloud service status` shows why.",
+        )
+    if not isinstance(cayu_url, str) or not cayu_url:
+        # For example a worker-only Agent, whose worker may still be running tasks.
+        raise CayuApiError(
+            "no_address",
+            f"The Agent {application_id} serves no Cayu address, so its Cayu API can't be "
+            "read; an Agent without a [web] process has none.",
+        )
+    return cayu_url
 
 
 def cloud_agent_read_api(

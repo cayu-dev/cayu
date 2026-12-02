@@ -1,12 +1,19 @@
 """`cayu session start` and `cayu session send` on a running Cayu server or a Cloud Agent.
 
-With ``--application NAME`` (or ``--server-url URL``) they reach the Agent's own Cayu API the
-way the task and knowledge actions do (`open_action_api`): signed in as `cayu cloud` is, with
-the Agent's Developer dashboard login, after waking a sleeping Agent. `start` sends
-``POST /run`` with a session id chosen here, and `send` sends ``POST /resume`` with a
-``Cayu-Mutation-ID``. Each follows the run's event stream until it ends or ``--wait-seconds``
-pass, then reads the session to report how it ended: completed, waiting for a person (an
-approval or a question), failed or interrupted, with the agent's last reply.
+With ``--application NAME`` they reach the Agent's own Cayu API as the person signed in to
+`cayu cloud`, after waking a sleeping Agent: Cayu Cloud opens a short sign-in for them on that
+Agent (`cayu.cli._cloud_agent_call.AgentSignIn`), each request carries it, and the Agent's
+router adds the person's identity and role, so the Agent records who started the session. A
+sign-in lives two minutes; a request already sent keeps its identity however long its run
+streams, and the reads after it open a fresh sign-in when the first is about to end. When Cloud
+signs no person in to the Agent (it uses its own sign-in, the CLI is signed in with an API key,
+or the Cloud predates these sign-ins), they use the Agent's operator login, as the task and
+knowledge actions do, and say that the session then names no person. With ``--server-url URL``
+they send ``--authorization-env``'s header. `start` sends ``POST /run`` with a session id
+chosen here, and `send` sends ``POST /resume`` with a ``Cayu-Mutation-ID``. Each follows the
+run's event stream until it ends or ``--wait-seconds`` pass, then reads the session to report
+how it ended: completed, waiting for a person (an approval or a question), failed or
+interrupted, with the agent's last reply, and for `start` the subject the Agent recorded.
 
 The server runs the work on its own once it is admitted, so leaving early stops nothing.
 A retry is safe: `start` again with ``--session-id`` is refused once that session exists,
@@ -26,7 +33,7 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -34,6 +41,9 @@ from cayu.cli._cloud_agent_api import CayuApi, CayuApiError, CayuApiNotFound, ad
 from cayu.cli._output import add_output_options, note, terminal_safe
 from cayu.cli._read_targets import _positive_seconds
 from cayu.cli._session_start import _failure_text
+
+if TYPE_CHECKING:
+    from cayu.cli._cloud_agent_call import AgentSignIn
 
 CLI_SCHEMA_VERSION = "1"
 #: How long a command waits for the run to end, by default.
@@ -99,7 +109,10 @@ def add_session_send_parser(commands: Any) -> None:
             "Continue a session with a message (`POST /resume`) on a Cayu Cloud Agent "
             "(--application NAME) or a running Cayu server (--server-url URL), wait for the "
             "run to end and print how it ended and the agent's reply. With --application it "
-            "signs in as `cayu cloud` does and wakes a sleeping Agent first. Exits 0 when "
+            "sends the message as the person signed in to `cayu cloud`, through the Agent's "
+            "Cayu Cloud sign-in (only the Agent's developers and admins may), and wakes a "
+            "sleeping Agent first; an Agent on its own sign-in, or an API key, gets the "
+            "Agent's operator login instead, and the command says so. Exits 0 when "
             "the run completed or waits for a person (an approval or a question; `cayu "
             "inbox` answers it), 1 when it failed or was interrupted or the message was "
             f"refused, and {EXIT_WAIT_TIMED_OUT} when it is still running after "
@@ -210,15 +223,87 @@ def _remote(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 "Agent answers with its own provider."
             )
     wait_seconds = DEFAULT_WAIT_SECONDS if args.wait_seconds is None else args.wait_seconds
-    api = open_action_api(args)
+    if args.application is None:
+        api, login = open_action_api(args), _Login(None)
+    else:
+        api, login = _open_cloud_agent(args)
     try:
-        return _converse(args, api, wait_seconds)
+        if login.signed_in_as == "operator" and args.output_format != "json":
+            note(
+                "Signed in with the Agent's operator login, so the session names no person: "
+                f"{login.reason}."
+            )
+        return _converse(args, api, wait_seconds, login)
     finally:
-        api.close()
+        try:
+            api.close()
+        finally:
+            if login.sign_in is not None:
+                login.sign_in.close()
+
+
+class _Login:
+    """How the command signed in to the Agent: as the person signed in to Cayu Cloud
+    (``person``, with their ``role`` for the Agent), with the Agent's operator login
+    (``operator``, and the ``reason`` no person could be signed in), or, on a server by URL,
+    with whatever ``--authorization-env`` holds (``None``)."""
+
+    def __init__(
+        self,
+        signed_in_as: str | None,
+        *,
+        role: str | None = None,
+        reason: str | None = None,
+        sign_in: AgentSignIn | None = None,
+    ) -> None:
+        self.signed_in_as = signed_in_as
+        self.role = role
+        self.reason = reason
+        self.sign_in = sign_in
+
+
+def _open_cloud_agent(args: argparse.Namespace) -> tuple[CayuApi, _Login]:
+    """The Cloud Agent's Cayu API as the person signed in to `cayu cloud`, through the
+    Agent's Cloud sign-in; with its operator login when Cloud signs no person in to it."""
+
+    from cayu._validation import require_durable_clean_nonblank
+    from cayu.cli._cloud_agent_api import cloud_agent_api, cloud_agent_person_api
+    from cayu.cli._cloud_agent_call import AgentSignIn, sign_in_not_offered
+    from cayu.cli._cloud_api import CloudApiError
+    from cayu.cli._cloud_auth import CloudAuthError
+    from cayu.cli.cloud import CloudCommandError, cloud_client, resolve_application_id
+
+    name = require_durable_clean_nonblank(args.application, "application")
+    options: dict[str, Any] = {
+        "timeout_seconds": args.timeout_seconds,
+        "wake_timeout_seconds": args.wake_timeout_seconds,
+        "offers_wake_option": True,
+    }
+    try:
+        client = cloud_client(context=args.context, timeout_seconds=args.timeout_seconds)
+        application_id = resolve_application_id(client, name)
+    except (CloudApiError, CloudAuthError, CloudCommandError) as exc:
+        raise CayuApiError(exc.category, str(exc)) from None
+    try:
+        sign_in = AgentSignIn(client, application_id)
+    except CloudAuthError as exc:
+        raise CayuApiError(exc.category, str(exc)) from None
+    except CloudApiError as exc:
+        reason = sign_in_not_offered(exc)
+        if reason is None:
+            raise CayuApiError(exc.category, str(exc), status_code=exc.status_code) from None
+        api = cloud_agent_api(client, application_id, **options)
+        return api, _Login("operator", reason=reason)
+    try:
+        api = cloud_agent_person_api(client, application_id, sign_in, **options)
+    except BaseException:
+        sign_in.close()
+        raise
+    return api, _Login("person", role=sign_in.role, sign_in=sign_in)
 
 
 def _converse(
-    args: argparse.Namespace, api: CayuApi, wait_seconds: float
+    args: argparse.Namespace, api: CayuApi, wait_seconds: float, login: _Login
 ) -> tuple[dict[str, Any], int]:
     starting = args.session_command == "start"
     headers: dict[str, str] = {}
@@ -288,6 +373,16 @@ def _converse(
                     "shows it.",
                     status_code=exc.status_code,
                 ) from None
+            elif exc.code == "role_forbidden" and login.signed_in_as == "person":
+                raise CayuApiError(
+                    exc.category,
+                    "The Agent lets only its developers and admins "
+                    f"{'start' if starting else 'continue'} a session this way, and you are "
+                    f"signed in to it as {login.role}. Nothing was "
+                    f"{'started' if starting else 'sent'}.",
+                    status_code=exc.status_code,
+                    code=exc.code,
+                ) from None
             elif not starting and exc.status_code == 409:
                 # Running, or waiting on an approval or a question: it takes no message now.
                 raise CayuApiError(
@@ -351,8 +446,13 @@ def _converse(
             else _follow_up(args, "show", session_id)
         ),
     }
+    if args.application is not None:
+        payload["signed_in_as"] = login.signed_in_as
+        payload["role"] = login.role
     if starting:
-        payload.update(subject=None, scripted=False)
+        # Who the Agent recorded as starting it, as it recorded it: the person's id, or the
+        # operator login's name when the command signed in with that.
+        payload.update(subject=_recorded_subject(session), scripted=False)
     else:
         payload["operation_id"] = operation
     if outcome == "timed_out":
@@ -480,6 +580,15 @@ def _session(api: CayuApi, session_id: str) -> dict[str, Any]:
     if not isinstance(answer, dict):
         raise CayuApiError("not_cayu", "The server answered the session without a JSON object.")
     return answer
+
+
+def _recorded_subject(session: dict[str, Any]) -> str | None:
+    """The subject the Agent verified when the session started (``invocation.origin``)."""
+
+    invocation = session.get("invocation")
+    origin = invocation.get("origin") if isinstance(invocation, dict) else None
+    subject = origin.get("subject") if isinstance(origin, dict) else None
+    return subject if isinstance(subject, str) else None
 
 
 def _exists(api: CayuApi, session_id: str) -> bool:

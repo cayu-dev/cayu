@@ -1070,12 +1070,25 @@ cayu session start --application example-agent --agent assistant \
 cayu session send SESSION_ID --application example-agent --message "And for Q4?"
 ```
 
-They reach the Agent as the [session reads](#sessions-of-a-cloud-agent) do: signed in as
-`cayu cloud` is, with the Agent's Developer dashboard login, after waking a sleeping Agent
-(`--wake-timeout-seconds`, `--no-wait`). `start` sends `POST /api/run` and `send` sends
-`POST /api/resume`, so the session runs as an operator; `--subject` and the scripted turns
-apply only to a local start. Each follows the run's event stream until the run ends, then
-reads the session and prints its id, its status and the agent's last reply in that run:
+With `--application` they reach the Agent as the person signed in to `cayu cloud`, through
+the Agent's Cayu Cloud sign-in, after waking a sleeping Agent (`--wake-timeout-seconds`,
+`--no-wait`): Cayu Cloud opens a two-minute sign-in for that person on that one Agent, each
+request carries it, and the Agent's router adds the person's identity and role, as it does
+for their browser. `start` sends `POST /api/run` and `send` sends `POST /api/resume`, which
+only the Agent's developers and admins may use; a member is told so and nothing is sent.
+The Agent records the person as the session's subject. A run may stream for longer than a
+sign-in lives: the request keeps the identity it was sent with, and the reads that follow
+it open a fresh sign-in, which the command ends when it is done. This needs a Cayu Cloud that
+opens Agent sign-ins for a person's own client and an Agent on Cloud sign-in (`[sign_in] mode
+= "cloud"` in its cayu-cloud.toml).
+
+When Cloud can't sign the person in to the Agent this way (the Agent uses its own sign-in,
+the CLI is signed in with an Organization API key, or the Cloud is older), the commands use
+the Agent's Developer dashboard login instead, as the [session reads](#sessions-of-a-cloud-agent)
+do, and say on standard error that the session then names no person: the Agent records the
+login's own name as the subject. `--subject` and the scripted turns apply only to a local
+start. Each follows the run's event stream until the run ends, then reads the session and
+prints its id, its status and the agent's last reply in that run:
 
 | Outcome | What it prints | Exit code |
 | --- | --- | --- |
@@ -1093,9 +1106,13 @@ the command stops waiting, and `--timeout-seconds` stays the bound on each reque
 The wait starts once the Agent admitted the run, and a quiet stream doesn't hold the
 command past it. `--format json` prints the session, `outcome`, `reply`, `waiting_on`,
 `failure`, `where` (`cloud` or `server`) and `next`, the command that reads on; `send` adds
-its `operation_id`. When the run ended but its reply can't be read, the outcome stands, with
-no reply and a `reply_error` (on standard error in a table) naming the `cayu session
-transcript` command that shows it.
+its `operation_id`. With `--application` it adds `signed_in_as` (`person`, or `operator` for
+the Developer dashboard login) and the person's `role` for the Agent (`null` with the
+operator login), and `start` adds `subject`: who the Agent recorded as starting the session
+(its `invocation.origin.subject`). A message sent with `send` is not recorded under the
+person's name; the session's subject stays whoever started it. When the run ended but its
+reply can't be read, the outcome stands, with no reply and a `reply_error` (on standard
+error in a table) naming the `cayu session transcript` command that shows it.
 
 A retry is safe. `start` chooses the session id before it sends anything (`--session-id`
 names it), and an Agent refuses a second start of a session that exists, so when the answer

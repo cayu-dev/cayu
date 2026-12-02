@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from cayu import AgentSpec, CayuApp, Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
+from cayu.cli import _cloud_agent_call, main
 from cayu.cli import _session_remote as session_remote
-from cayu.cli import main
+from cayu.cli._cloud_api import CloudApiError
+from cayu.cli._cloud_auth import CloudAuthError
 from cayu.evals import ScriptedModelProvider
 from cayu.messages import MessageRole
 from cayu.providers import ModelRequest, ModelStreamEvent
 from cayu.server import ServerConfig, create_server
 from cayu.server.auth import BasicAuth
+from cayu.server.development_identity import DevelopmentIdentityProxy
+from cayu.server.proxy_identity import ProxyIdentityAuth
 from cayu.tools import ToolPolicy, ToolPolicyDecision, ToolPolicyRequest, ToolPolicyResult
 from cayu.tools.user_input import UserInputTool
 
@@ -24,13 +29,31 @@ _APPLICATION = "example-agent"
 _CLOUD = ["--application", _APPLICATION]
 
 
-class _FakeCloud:
-    """The Cayu Cloud reads the CLI makes before it talks to the Agent."""
+def _own_sign_in() -> dict[str, object]:
+    raise CloudApiError(
+        "api_request_rejected",
+        "This Agent uses its own sign-in.",
+        status_code=409,
+        code="agent_sign_in_required",
+    )
 
-    def __init__(self, *, application: str = _APPLICATION) -> None:
+
+class _FakeCloud:
+    """The Cayu Cloud reads the CLI makes before it talks to the Agent. ``sign_in`` answers
+    the person's Agent sign-in; by default the Agent uses its own sign-in."""
+
+    def __init__(
+        self, *, application: str = _APPLICATION, sign_in: Callable[[], dict] = _own_sign_in
+    ) -> None:
         self.application = application
+        self.sign_in = sign_in
+        self.requests: list[str] = []
 
     def request(self, method: str, path: str, **_: object) -> dict[str, object]:
+        self.requests.append(f"{method} {path}")
+        if path == f"/v1/applications/{self.application}/sign-in/session":
+            assert method == "POST"
+            return self.sign_in()
         if path == "/v1/applications":
             return {"items": [{"id": self.application, "name": "Example Agent"}]}
         if path == f"/v1/applications/{self.application}/service":
@@ -223,7 +246,7 @@ def test_a_failed_run_exits_1_with_its_failure(agent, capsys) -> None:
     assert main([*start, "--session-id", "session-broken-2"]) == 1
     captured = capsys.readouterr()
     assert captured.out.startswith("Started session session-broken-2; it is failed.")
-    assert captured.err.startswith("It failed: ")
+    assert captured.err.splitlines()[-1].startswith("It failed: ")
 
 
 def test_sending_to_a_session_the_agent_does_not_have_is_refused(agent, capsys) -> None:
@@ -558,3 +581,346 @@ def test_an_output_that_is_the_cloud_context_is_refused_before_it_is_opened(
     assert main(argv) == 1
     assert "output must not refer to an input file" in capsys.readouterr().err
     assert context.read_text(encoding="utf-8") == '{"kept": true}'
+
+
+# The person's path: Cayu Cloud signs them in to the Agent, and its router adds who they are.
+
+_HOST = "example-agent.agents.example"
+_IDENTITY = DevelopmentIdentityProxy(audience=f"cayu-agent:{_APPLICATION}")
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _SignIns:
+    """Cayu Cloud's sign-ins for one person, and the Agent router in front of the Agent."""
+
+    def __init__(self, agent: TestClient, *, role: str = "developer", clock: _Clock) -> None:
+        self.agent = agent
+        self.role = role
+        self.clock = clock
+        self.opened: list[str] = []
+        self.ended: list[str] = []
+        self.expired: set[str] = set()
+        # Each request the Agent got, with the session it carried.
+        self.sent: list[tuple[str, str | None]] = []
+        # Called on a POST /api/run or /api/resume once it is answered: a long run.
+        self.after_run: Callable[[], None] = lambda: None
+        # How far Cloud's clock is from this machine's, in seconds.
+        self.cloud_clock_offset = 0
+        # Raised instead of opening a sign-in once this many are open: the CLI's login gone.
+        self.login_lasts: int | None = None
+        self.cloud = _FakeCloud(sign_in=self.open)
+
+    def open(self) -> dict[str, object]:
+        if self.login_lasts is not None and len(self.opened) >= self.login_lasts:
+            raise CloudAuthError("auth_required", "Sign in with `cayu cloud login` again.")
+        value = f"session-value-{len(self.opened) + 1:02d}" + "x" * 30
+        self.opened.append(value)
+        return {
+            "url": f"https://{_HOST}",
+            "cookie": "__Host-cayu-agent-session",
+            "session": value,
+            "sign_out_url": f"https://{_HOST}/.cayu/sign-out",
+            "expires_at": int(time.time()) + self.cloud_clock_offset + 120,
+            "role": self.role,
+        }
+
+    def route(self, request: httpx.Request) -> httpx.Response:
+        assert request.url.host == _HOST and request.url.scheme == "https"
+        # The person's sign-in is all the CLI sends: never the operator login.
+        assert "authorization" not in request.headers
+        cookie = request.headers.get("cookie", "")
+        name, _, value = cookie.partition("=")
+        assert name == "__Host-cayu-agent-session"
+        if request.url.path == "/.cayu/sign-out":
+            self.ended.append(value)
+            return httpx.Response(200, text="Signed out")
+        live = value in self.opened and value not in self.expired and value not in self.ended
+        self.sent.append((f"{request.method} {request.url.path}", value if live else None))
+        if not live:
+            # As the router answers a session that ended.
+            return httpx.Response(401, headers={"X-Cayu-Sign-In": "required"}, text="Sign in")
+        headers = {
+            key: item
+            for key, item in request.headers.items()
+            if key.lower() not in {"cookie", "host", "content-length"}
+        }
+        headers.update(_IDENTITY.headers("person-alice", org="org-example", role=self.role))
+        answer = self.agent.request(
+            request.method,
+            request.url.raw_path.decode(),
+            headers=headers,
+            content=request.content,
+        )
+        if request.url.path in {"/api/run", "/api/resume"}:
+            self.after_run()
+        return httpx.Response(
+            answer.status_code,
+            headers=[
+                (key, item)
+                for key, item in answer.headers.multi_items()
+                if key.lower() not in {"content-length", "content-encoding"}
+            ],
+            content=answer.content,
+        )
+
+
+@pytest.fixture
+def person(monkeypatch) -> Iterator[_SignIns]:
+    """A deployed Agent on Cayu Cloud's sign-in, reached as a person with a developer role."""
+
+    auth = ProxyIdentityAuth(
+        issuer=_IDENTITY.issuer,
+        audience=_IDENTITY.audience,
+        signing_keys=_IDENTITY.signing_keys(),
+        fallback=BasicAuth(username="operator", password="s3cret-password"),
+    )
+    server = create_server(_app(), config=ServerConfig.protected(auth))
+    clock = _Clock()
+    monkeypatch.setattr(_cloud_agent_call, "_monotonic", clock)
+    with TestClient(server, base_url=f"https://{_HOST}") as agent:
+        sign_ins = _SignIns(agent, clock=clock)
+        monkeypatch.setattr("cayu.cli.cloud.cloud_client", lambda **_: sign_ins.cloud)
+        client = httpx.Client
+        monkeypatch.setattr(
+            "cayu.cli._cloud_agent_api.httpx.Client",
+            lambda **_: client(transport=httpx.MockTransport(sign_ins.route)),
+        )
+        yield sign_ins
+
+
+def _service_reads(cloud: _FakeCloud) -> list[str]:
+    return [line for line in cloud.requests if "operator-credentials" in line]
+
+
+def test_start_and_send_run_as_the_person_and_print_the_subject_the_agent_recorded(
+    person, capsys
+) -> None:
+    start = ["session", "start", "--agent", "assistant", "--message", "Hello", *_CLOUD]
+    assert main([*start, "--session-id", "session-person", "--json"]) == 0
+    captured = capsys.readouterr()
+    started = json.loads(captured.out)
+    assert (started["outcome"], started["reply"]) == ("completed", "You said: Hello")
+    assert (started["signed_in_as"], started["role"]) == ("person", "developer")
+    # What the Agent recorded, not what the CLI was told.
+    assert started["subject"] == "person-alice"
+    assert "names no person" not in captured.err
+    # One sign-in carried every request and was ended at the router afterwards, and the
+    # operator login was never asked for.
+    assert len(person.opened) == 1 and person.ended == person.opened
+    assert {value for _, value in person.sent} == {person.opened[0]}
+    assert _service_reads(person.cloud) == []
+    for value in person.opened:
+        assert value not in captured.out and value not in captured.err
+
+    recorded = person.agent.get(
+        "/api/sessions/session-person", auth=("operator", "s3cret-password")
+    ).json()
+    assert recorded["invocation"]["origin"] == {
+        "trust": "server_verified",
+        "subject": "person-alice",
+        "tenant": "org-example",
+    }
+
+    send = ["session", "send", "session-person", "--message", "Again", *_CLOUD, "--json"]
+    assert main(send) == 0
+    sent = _json(capsys)
+    assert (sent["outcome"], sent["reply"]) == ("completed", "You said: Again")
+    assert (sent["signed_in_as"], sent["role"]) == ("person", "developer")
+    # A message names no subject: the session's stays whoever started it.
+    assert "subject" not in sent
+    assert len(person.opened) == 2 and person.ended == person.opened
+
+
+@pytest.mark.parametrize("command", ["start", "send"])
+def test_reads_after_a_run_that_outlived_its_sign_in_open_a_fresh_one(
+    person, capsys, command
+) -> None:
+    if command == "send":
+        assert main(["session", "start", "--agent", "assistant", "--message", "Hi", *_CLOUD]) == 0
+        session_id = capsys.readouterr().out.split()[2].rstrip(";")
+        argv = ["session", "send", session_id, "--message", "Long one", *_CLOUD, "--json"]
+        before = len(person.opened)
+    else:
+        argv = ["session", "start", "--agent", "assistant", "--message", "Long one", *_CLOUD]
+        argv += ["--session-id", "session-long", "--json"]
+        before = 0
+
+    def long_run() -> None:
+        # The run streamed for longer than the sign-in lives: the router let it finish with
+        # the identity it began with, and the sign-in has ended since.
+        person.clock.now += 300
+        person.expired.add(person.opened[-1])
+
+    person.after_run = long_run
+    assert main(argv) == 0
+    payload = _json(capsys)
+    assert (payload["outcome"], payload["signed_in_as"]) == ("completed", "person")
+    if command == "start":
+        assert payload["subject"] == "person-alice"
+    first, second = person.opened[before:]
+    run_path = "POST /api/run" if command == "start" else "POST /api/resume"
+    requests = [request for request, _ in person.sent]
+    ran_at = len(requests) - 1 - requests[::-1].index(run_path)
+    # The run itself carried the first sign-in, so the Agent knew who asked.
+    assert person.sent[ran_at][1] == first
+    # Every read after it carried the fresh sign-in, never the ended one.
+    reads = person.sent[ran_at + 1 :]
+    assert reads and all(value == second for _, value in reads)
+    # The ended one isn't signed out again; the fresh one is, when the command is done.
+    assert first not in person.ended and person.ended[-1] == second
+
+
+def test_a_member_is_told_only_developers_and_admins_may_and_nothing_is_sent(
+    person, capsys
+) -> None:
+    person.role = "member"
+    start = ["session", "start", "--agent", "assistant", "--message", "Hi", *_CLOUD]
+    assert main([*start, "--session-id", "session-member", "--json"]) == 1
+    error = _json(capsys)["error"]
+    assert error["status_code"] == 403
+    assert error["message"] == (
+        "The Agent lets only its developers and admins start a session this way, and you are "
+        "signed in to it as member. Nothing was started."
+    )
+    assert person.ended == person.opened
+
+    assert main(["session", "send", "session-member", "--message", "Hi", *_CLOUD]) == 1
+    err = capsys.readouterr().err
+    assert "lets only its developers and admins continue a session this way" in err
+    assert "Nothing was sent." in err
+
+
+def _refusing(status: int, code: str | None) -> Callable[[], dict]:
+    def refuse() -> dict:
+        raise CloudApiError(
+            "agent_call_unsupported" if status == 404 else "api_request_rejected",
+            "Refused.",
+            status_code=status,
+            code=code,
+        )
+
+    return refuse
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "reason"),
+    [
+        (409, "agent_sign_in_required", "the Agent doesn't take Cayu Cloud's sign-in"),
+        (403, "person_required", "an Organization API key signs no person in to an Agent"),
+        (404, None, "this Cayu Cloud doesn't open Agent sign-ins for a person's own client"),
+        (405, None, "this Cayu Cloud doesn't open Agent sign-ins for a person's own client"),
+    ],
+    ids=["own-sign-in", "api-key", "older-cloud-404", "older-cloud-405"],
+)
+@pytest.mark.parametrize("command", ["start", "send"])
+def test_without_a_persons_sign_in_it_uses_the_operator_login_and_says_so(
+    agent, monkeypatch, capsys, status, code, reason, command
+) -> None:
+    cloud = _FakeCloud(sign_in=_refusing(status, code))
+    monkeypatch.setattr("cayu.cli.cloud.cloud_client", lambda **_: cloud)
+    session_id = f"session-operator-{command}"
+    start = ["session", "start", "--agent", "assistant", "--message", "Hi", *_CLOUD]
+    assert main([*start, "--session-id", session_id]) == 0
+    captured = capsys.readouterr()
+    assert captured.err.splitlines() == [
+        f"Signed in with the Agent's operator login, so the session names no person: {reason}."
+    ]
+    argv = (
+        [*start, "--session-id", f"{session_id}-json"]
+        if command == "start"
+        else ["session", "send", session_id, "--message", "More", *_CLOUD]
+    )
+    assert main([*argv, "--json"]) == 0
+    payload = _json(capsys)
+    assert (payload["signed_in_as"], payload["role"]) == ("operator", None)
+    if command == "start":
+        # The shared login's own name, as the Agent recorded it.
+        assert payload["subject"] == "operator"
+    assert _service_reads(cloud)
+
+
+def test_a_refusal_that_is_the_persons_own_stops_before_anything_is_sent(
+    agent, monkeypatch, capsys
+) -> None:
+    cloud = _FakeCloud(sign_in=_refusing(403, "agent_not_yours"))
+    monkeypatch.setattr("cayu.cli.cloud.cloud_client", lambda **_: cloud)
+    start = ["session", "start", "--agent", "assistant", "--message", "Hi", *_CLOUD, "--json"]
+    assert main(start) == 1
+    error = _json(capsys)["error"]
+    assert (error["code"], error["status_code"]) == ("SESSION_START_FAILED", 403)
+    assert _service_reads(cloud) == []
+
+
+def test_a_sign_in_the_router_ended_early_is_replaced_once_for_the_next_read(
+    person, capsys
+) -> None:
+    # Ended before its time (the person signed out of the portal, say): the next read is
+    # refused, and the command asks Cloud once for a fresh sign-in and reads again.
+    person.after_run = lambda: person.expired.add(person.opened[-1])
+    start = ["session", "start", "--agent", "assistant", "--message", "Hi", *_CLOUD, "--json"]
+    assert main(start) == 0
+    payload = _json(capsys)
+    assert (payload["outcome"], payload["subject"]) == ("completed", "person-alice")
+    first, second = person.opened
+    refused = [request for request, value in person.sent if value is None]
+    assert len(refused) == 1 and refused[0].startswith("GET /api/sessions/")
+    assert person.ended == [first, second]
+
+
+@pytest.mark.parametrize(
+    "offset", [-3600, -100, 100, 3600], ids=["behind-1h", "behind", "ahead", "ahead-1h"]
+)
+@pytest.mark.parametrize("command", ["start", "send"])
+def test_a_cloud_clock_far_from_this_machines_opens_one_sign_in_per_command(
+    person, capsys, offset, command
+) -> None:
+    # Cloud's `expires_at` says nothing this machine's clock can be trusted to compare with:
+    # the sign-in's life is counted from when Cloud answered.
+    person.cloud_clock_offset = offset
+    start = ["session", "start", "--agent", "assistant", "--message", "Hi", *_CLOUD]
+    assert main([*start, "--session-id", "session-skew"]) == 0
+    capsys.readouterr()
+    if command == "send":
+        argv = ["session", "send", "session-skew", "--message", "More", *_CLOUD]
+        assert main(argv) == 0
+        capsys.readouterr()
+    # One sign-in for each command, each signed out when its command was done.
+    assert len(person.opened) == (1 if command == "start" else 2)
+    assert person.ended == person.opened
+
+
+@pytest.mark.parametrize("command", ["start", "send"])
+def test_a_login_gone_while_a_long_run_streamed_still_names_what_a_retry_needs(
+    person, capsys, command
+) -> None:
+    if command == "send":
+        assert main(["session", "start", "--agent", "assistant", "--message", "Hi", *_CLOUD]) == 0
+        session_id = capsys.readouterr().out.split()[2].rstrip(";")
+        argv = ["session", "send", session_id, "--message", "Long one", *_CLOUD, "--json"]
+    else:
+        argv = ["session", "start", "--agent", "assistant", "--message", "Long one", *_CLOUD]
+        argv += ["--session-id", "session-logged-out", "--json"]
+    person.login_lasts = len(person.opened) + 1
+
+    def long_run() -> None:
+        person.clock.now += 300
+        person.expired.add(person.opened[-1])
+
+    person.after_run = long_run
+    assert main(argv) == 1
+    error = _json(capsys)["error"]
+    assert error["category"] == "auth_required"
+    assert "cayu cloud login" in error["message"]
+    if command == "start":
+        assert error["session_id"] == "session-logged-out"
+        assert "Session session-logged-out started" in error["message"]
+    else:
+        assert error["operation_id"].startswith("cli-session-send-")
+        assert "won't send it twice" in error["message"]

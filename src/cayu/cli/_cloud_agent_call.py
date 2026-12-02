@@ -21,6 +21,7 @@ import argparse
 import json
 import re
 import sys
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -64,8 +65,14 @@ _SIGN_IN_REFUSALS = {
 #: The most of the Agent's answer the command reads.
 MAX_ANSWER_BYTES = 16 * 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS = 60.0
+#: How long a session Cloud opens for a person's own client lives, whatever is done with it.
+SESSION_SECONDS = 120.0
+#: A session with less than this left is replaced before a request, so none expires mid-way.
+_RENEW_MARGIN_SECONDS = 30.0
 #: How long ending the session may take; it ends by itself within two minutes anyway.
 _SIGN_OUT_TIMEOUT_SECONDS = 10.0
+#: The clock a session's remaining life is measured on.
+_monotonic = time.monotonic
 
 
 def add_agent_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -215,6 +222,10 @@ class _Session:
         self.url = url
         self.value = value
         self.role = role
+        # Two minutes from when Cloud answered, on this machine's monotonic clock: never from
+        # Cloud's `expires_at`, which only this machine's wall clock could compare, and which
+        # one running ahead of Cloud's would make look already over.
+        self.ends_at = _monotonic() + SESSION_SECONDS
 
     def __repr__(self) -> str:
         # Never the value.
@@ -380,3 +391,82 @@ def _end_session(session: _Session) -> None:
         "cayu cloud: couldn't end the Agent sign-in now; it ends by itself within two minutes.",
         file=sys.stderr,
     )
+
+
+#: Cloud's answers that mean the person can't sign in to the Agent from their own client at all,
+#: whoever they are, and why, for a command that then reaches the Agent another way.
+_SIGN_IN_NOT_OFFERED = {
+    "agent_sign_in_required": "the Agent doesn't take Cayu Cloud's sign-in",
+    "person_required": "an Organization API key signs no person in to an Agent",
+    "agent_sign_in_unavailable": "this Cayu Cloud doesn't sign people in to Agents",
+}
+
+
+def sign_in_not_offered(error: CloudApiError) -> str | None:
+    """Why Cloud opened no sign-in for the person on the Agent, when the reason is the Agent's,
+    the credential's or the install's rather than this person's (``None`` otherwise): an Agent
+    on its own sign-in, an API key, or a Cloud that doesn't open these sessions."""
+
+    reason = _SIGN_IN_NOT_OFFERED.get(error.code or "")
+    if reason is not None:
+        return reason
+    if error.category == "agent_call_unsupported" or (
+        error.status_code == 405 and error.code is None
+    ):
+        return "this Cayu Cloud doesn't open Agent sign-ins for a person's own client"
+    return None
+
+
+class AgentSignIn:
+    """The signed-in person's sign-in on one Agent, for a command that makes several requests.
+
+    Each session Cloud opens lives two minutes whatever is done with it, so ``cookie`` opens a
+    fresh one when the current one is about to end (or ``renew`` asks for it after the Agent
+    refused it) and ends the one it replaces. A request already sent keeps the identity the
+    router gave it at the start. ``close`` ends the last one. The value is sent only to
+    ``url``, the Agent address Cloud named for it.
+    """
+
+    def __init__(self, client: CloudApiClient, application_id: str) -> None:
+        self._client = client
+        self._application_id = application_id
+        self._session: _Session | None = _open_session(client, application_id)
+
+    @property
+    def url(self) -> str:
+        assert self._session is not None
+        return self._session.url
+
+    @property
+    def role(self) -> str:
+        assert self._session is not None
+        return self._session.role
+
+    def __repr__(self) -> str:
+        return f"AgentSignIn({self._session!r})"
+
+    def cookie(self, *, renew: bool = False) -> str:
+        """The ``Cookie`` header value for the next request to ``url``."""
+
+        current = self._session
+        if current is None:
+            raise RuntimeError("The Agent sign-in was closed.")
+        left = current.ends_at - _monotonic()
+        if renew or left < _RENEW_MARGIN_SECONDS:
+            fresh = _open_session(self._client, self._application_id)
+            if fresh.url != current.url:
+                _end_session(fresh)
+                raise CloudApiError(
+                    "api_response_invalid",
+                    "Cayu Cloud named another address for the Agent's sign-in than before.",
+                )
+            self._session = fresh
+            if left > 0:
+                _end_session(current)
+            current = fresh
+        return current.cookie
+
+    def close(self) -> None:
+        session, self._session = self._session, None
+        if session is not None and session.ends_at > _monotonic():
+            _end_session(session)
