@@ -59,6 +59,7 @@ from cayu.cli._cloud_compass import CompassWriteError, add_compass_parser, compa
 from cayu.cli._cloud_compass_grants import WRITES as COMPASS_GRANT_WRITES
 from cayu.cli._cloud_compound import MISSION_WRITES as COMPOUND_MISSION_WRITES
 from cayu.cli._cloud_compound import add_compound_parser, compound_command
+from cayu.cli._cloud_compound_pull import ChangePullError
 from cayu.cli._cloud_connections import (
     ConnectionCheckFailedError,
     add_connections_parsers,
@@ -1097,6 +1098,7 @@ def _cloud_failure(
             ServiceStillSwitchingError,
             SourceDownloadError,
             DatabaseRefusalError,
+            ChangePullError,
         ),
     ):
         error.update(exc.details)

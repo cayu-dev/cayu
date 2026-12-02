@@ -4584,6 +4584,7 @@ cayu cloud compound requests answer MISSION_ID REQUEST_ID --message "Only EU cus
 cayu cloud compound changes list MISSION_ID
 cayu cloud compound changes show MISSION_ID CHANGE_ID
 cayu cloud compound changes approve MISSION_ID CHANGE_ID
+cayu cloud compound changes pull MISSION_ID CHANGE_ID
 ```
 
 - **Before starting.** `readiness` says whether a mission can start on the Agent's selected
@@ -4612,6 +4613,40 @@ cayu cloud compound changes approve MISSION_ID CHANGE_ID
   or dropped each. `changes list|show` reads the changes it kept; `changes approve` makes a
   candidate Release of one, promotable for `--expires-in-seconds` (7 days by default) with
   `cayu cloud deployment promote`, and `changes reject --reason TEXT` turns it down.
+- **Taking a change into your source.** A kept change lives in Cayu Cloud until it reaches
+  the Agent's source, and the next `cayu cloud deploy` from a checkout without it drops it.
+  `changes pull` records it in the git repository of the project directory (`--path`, `.` by
+  default, as `cayu cloud deploy` takes it) as one commit on a new branch, `compound/` and the
+  change id's first 12 characters unless `--branch NAME` says otherwise. The commit's parent
+  is the commit you have checked out (`base_commit` in the answer), and the change is applied
+  to the files as that commit holds them, so uncommitted work doesn't matter. The pull writes
+  git objects and that branch and nothing else: your files, the index and the current branch
+  stay as they are, nothing is checked out, and no git hook runs. The branch holds a change
+  nobody has reviewed in this repository: review it before checking it out, merging or
+  pushing it, as with any branch you didn't write. The answer lists the commands for that
+  (`git log -p -1 BRANCH`, then `git merge BRANCH`, then `git push`). The commit is authored by
+  your git identity (`git config user.name` and `user.email`; without one the pull is refused
+  with `git_identity_missing` rather than guessed), and its message names the mission, the
+  change, the Release it was evaluated against, the brief's title and the receipts acceptance
+  rests on. It doesn't push, deploy or change anything in Cloud.
+
+  A change is pulled while it is pending, approving or approved; a rejected one is refused
+  (`change_not_pullable`). The checked-out commit must be at the source the change was made
+  against: every hunk of Cloud's diff applies at its exact lines, and one that ends the
+  change's file must end the commit's file too, or no branch is made
+  (`change_does_not_apply`, naming each file and the evaluated Release). A commit that already
+  has the change answers `already_present` and makes no branch; a file that fits the change
+  both before and after it (it already has the line the change adds, say) is refused rather
+  than guessed at. Cloud's diff covers UTF-8 text files only, so a change that touches a
+  binary file or one whose diff is larger than Cloud shows is refused by name
+  (`change_not_reproducible`), as is a file the repository's attributes or settings store
+  differently from how it is checked out (a filter, `ident`, a working-tree encoding, or
+  line endings converted to or from CRLF): Cloud's diff is over the checked-out file. A
+  changed file keeps its mode, and an added file is a regular, non-executable file. Paths are
+  checked before anything is written: absolute ones, `..`, `.git`, control characters, two
+  that differ only in case, and any path through a link, a submodule or a file in the
+  checked-out commit are refused (`unsafe_change_path`). An existing branch is never moved
+  (`branch_exists`).
 
 Every command prints one JSON document. Writes (`start`, `approve-plan`, `steer`, `pause`,
 `resume`, `requests answer`, `changes approve`) take `--idempotency-key`; without one a fresh

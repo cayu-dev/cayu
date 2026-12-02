@@ -3,8 +3,10 @@
 Each command calls Cayu Cloud's Compound routes (`/v1/compound/...`) with the `cayu cloud
 login` (or a selected context's API key) and prints one JSON document. A mission is started on
 one of the Agent's Releases, waits for a person to approve its plan before it spends anything,
-asks questions a person answers, and proposes changes a person approves or rejects. Writes take
-`--idempotency-key` (`_cloud_writes`).
+asks questions a person answers, and proposes changes a person approves or rejects, and
+`changes pull` records a kept change on a branch of a local git checkout
+(`_cloud_compound_pull`). Writes
+take `--idempotency-key` (`_cloud_writes`).
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_compass_findings import DIMENSIONS
+from cayu.cli._cloud_compound_pull import pull_change
 from cayu.cli._cloud_writes import (
     add_idempotency_key_argument,
     add_message_arguments,
@@ -253,7 +256,8 @@ def add_compound_parser(
         help="The changes the mission kept, and their review.",
         description=(
             "The changes the mission kept. Approving one makes a candidate Release of it that "
-            "`cayu cloud deployment promote` can promote; rejecting one says why."
+            "`cayu cloud deployment promote` can promote; rejecting one says why; pulling "
+            "one records it as a commit on a new branch of your git checkout."
         ),
     )
     change_actions = changes.add_subparsers(dest="changes_command", required=True)
@@ -278,6 +282,29 @@ def add_compound_parser(
     change_reject.add_argument("mission_id")
     change_reject.add_argument("change_id")
     change_reject.add_argument("--reason", required=True)
+    change_pull = change_actions.add_parser(
+        "pull",
+        help="Record a kept change as a commit on a new branch of your git checkout.",
+        description=(
+            "Apply a kept change to the commit checked out in the git checkout of the project "
+            "`cayu cloud deploy` uploads, and record it as one commit on a new branch. Only "
+            "git objects and that branch are written: the working tree, the index and the "
+            "current branch stay as they are. Review the branch before checking it out, "
+            "merging or pushing it. It doesn't push, deploy or change anything in Cayu Cloud."
+        ),
+    )
+    change_pull.add_argument("mission_id")
+    change_pull.add_argument("change_id")
+    change_pull.add_argument(
+        "--path",
+        type=Path,
+        default=Path("."),
+        help="The project directory, as `cayu cloud deploy` takes it (default .).",
+    )
+    change_pull.add_argument(
+        "--branch",
+        help="The new branch (default compound/ and the change id's first 12 characters).",
+    )
 
 
 def compound_command(
@@ -381,6 +408,17 @@ def compound_command(
     change = f"{mission}/changes/{quote(arguments.change_id, safe='')}"
     if arguments.changes_command == "show":
         return _answer(operation, client.request("GET", change))
+    if arguments.changes_command == "pull":
+        return _answer(
+            operation,
+            pull_change(
+                client,
+                mission_id=arguments.mission_id,
+                change_id=arguments.change_id,
+                path=arguments.path,
+                branch=arguments.branch,
+            ),
+        )
     if arguments.changes_command == "approve":
         approval: dict[str, object] = {}
         if arguments.expires_in_seconds is not None:
