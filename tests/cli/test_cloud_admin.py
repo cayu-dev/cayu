@@ -734,3 +734,91 @@ def test_gateway_policy_refuses_an_empty_reason_before_anything_is_sent(
     assert output["error"]["category"] == "invalid_input"
     assert "--reason must not be empty" in output["error"]["message"]
     assert fake.requests == []
+
+
+_CHECKS = "/v1/admin/connections/checks"
+_CHECKS_ANSWER = {
+    "interval_seconds": 86400,
+    "connectors": {
+        "github-app": {"due": 3, "never_checked": 1, "oldest_due_at": "2026-11-30T08:00:00+00:00"},
+        "sap": {"due": 0, "never_checked": 0, "oldest_due_at": None},
+    },
+}
+
+
+def test_connection_checks_print_cloud_s_answer(cloud, capsys: pytest.CaptureFixture[str]) -> None:
+    fake = cloud({("GET", _CHECKS): httpx.Response(200, json=_CHECKS_ANSWER)})
+
+    code, output = _run(["connections", "checks", "--json"], capsys)
+
+    assert code == 0, output
+    assert _sent(fake) == [("GET", _CHECKS, None)]
+    assert output["operation"] == "admin.connections.checks"
+    assert output["result"] == _CHECKS_ANSWER
+
+
+def test_connection_checks_print_a_table_per_connector(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud({("GET", _CHECKS): httpx.Response(200, json=_CHECKS_ANSWER)})
+
+    code = main(["cloud", "admin", "connections", "checks"])
+
+    assert code == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "Cloud checks each bound, ready connection every 1 day.",
+        "",
+        "CONNECTOR   DUE  NEVER CHECKED  OLDEST DUE SINCE",
+        "github-app  3    1              2026-11-30T08:00:00+00:00",
+        "sap         0    0              -",
+    ]
+
+
+def test_connection_checks_say_when_no_connector_has_one(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    answer = {"interval_seconds": 5400, "connectors": {}}
+    cloud({("GET", _CHECKS): httpx.Response(200, json=answer)})
+
+    code = main(["cloud", "admin", "connections", "checks"])
+
+    assert code == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "Cloud checks each bound, ready connection every 90 minutes.",
+        "No connector in this install has a check.",
+    ]
+
+
+def test_connection_checks_are_refused_to_anyone_but_a_platform_administrator(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud({("GET", _CHECKS): _REFUSED})
+
+    code, output = _run(["connections", "checks", "--json"], capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == "platform_admin_required"
+
+
+@pytest.mark.parametrize(
+    ("status", "category"),
+    [
+        (httpx.Response(404, json={"detail": "Not Found"}), "connection_checks_unavailable"),
+        (httpx.Response(200, json={"enabled": True}), "connection_checks_unavailable"),
+        (httpx.Response(200, json={"enabled": False}), "connections_disabled"),
+    ],
+)
+def test_connection_checks_on_a_cloud_without_the_route_say_why(
+    cloud, capsys: pytest.CaptureFixture[str], status: httpx.Response, category: str
+) -> None:
+    cloud(
+        {
+            ("GET", _CHECKS): httpx.Response(404, json={"detail": "Not Found"}),
+            ("GET", "/v1/connections-status"): status,
+        }
+    )
+
+    code, output = _run(["connections", "checks", "--json"], capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == category

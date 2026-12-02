@@ -12,6 +12,7 @@ key included, gets `platform_admin_required`:
 - `archive blocked|show|confirm-exit`: archives that wait on work Cloud can't see end;
 - `connections move-model-credentials`: move model connections' credentials an earlier version
   kept with the app's into the model credential store;
+- `connections checks`: whether Cloud's background connection checks keep up, per connector;
 - `gateway usage`: one month's Gateway requests, tokens and cost for every Organization (or one),
   per model;
 - `gateway policy show|follow-catalog|set-models|add-models ORG`: an Organization's Gateway
@@ -20,7 +21,8 @@ key included, gets `platform_admin_required`:
   `refused`, `conflict`, `outcome_unknown`).
 
 Commands that name another Organization's Agent take its exact id and `--organization`, the
-Organization that owns it, as `admin runtime-record` does. Each prints one JSON document.
+Organization that owns it, as `admin runtime-record` does. Each prints one JSON document,
+except `connections checks`, which prints a table unless given `--json`.
 """
 
 from __future__ import annotations
@@ -34,13 +36,23 @@ from typing import Any
 from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
+from cayu.cli._cloud_connections import _connections_served
 from cayu.cli._cloud_gateway_month import month_argument
+from cayu.cli._cloud_releases import add_output_argument
+from cayu.cli._cloud_settings import _cell, _table
 
 # A move waits a bounded time for the Gateway's worker and restarts the Agent in one call.
 _MOVE_TIMEOUT_SECONDS = 120.0
 _ARCHIVE_BLOCKED_LIMIT = 100
 _ACCESS_REQUEST_PAGE_LIMIT = 100
 ACCESS_REQUEST_STATUSES = ("pending", "provisioning", "invited", "accepted", "rejected", "failed")
+#: A Cloud from before its background connection checks answers their route with a bare 404, as
+#: one with connections turned off does; `_connections_served` tells the two apart.
+_CHECKS_PREDATE = (
+    "connection_checks_unavailable",
+    "This Cayu Cloud doesn't report its background connection checks: it predates them. "
+    "`cayu cloud platform` shows which revision it runs.",
+)
 
 
 def add_platform_admin_parsers(
@@ -305,10 +317,21 @@ def _add_archive(
 def _add_connections(actions: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     group = actions.add_parser(
         "connections",
-        help="Move model connections' credentials to the model credential store.",
+        help="See the background connection checks; move model connections' credentials.",
         description="Maintain the install's connections across Organizations.",
     )
     commands = group.add_subparsers(dest="connections_command", required=True)
+    checks = commands.add_parser(
+        "checks",
+        help="Show whether the background connection checks keep up, per connector.",
+        description=(
+            "Show how often Cloud checks each bound, ready connection in the background, and "
+            "for each connector it checks, across every Organization: how many connections are "
+            "due a check now (those being checked included), how many of them were never "
+            "checked, and since when the longest-waiting one checked before has been due."
+        ),
+    )
+    add_output_argument(checks, render_connection_checks)
     commands.add_parser(
         "move-model-credentials",
         help="Move model connections' credentials kept with the app's into the model store.",
@@ -423,6 +446,18 @@ def platform_admin_command(
         return _organizations(arguments, client)
     if group == "applications":
         return _move(arguments, client, recovery_arguments)
+    if group == "connections" and arguments.connections_command == "checks":
+        result = _connections_served(
+            client,
+            lambda: admin_request(
+                client,
+                "GET",
+                "/v1/admin/connections/checks",
+                what="Reading the background connection checks",
+            ),
+            predates=_CHECKS_PREDATE,
+        )
+        return {"operation": "admin.connections.checks", "result": result}
     if group == "connections":
         result = admin_request(
             client,
@@ -458,6 +493,47 @@ def platform_admin_command(
         )
         return {"operation": "admin.archive.blocked", "result": result}
     return _owned(arguments, client)
+
+
+def render_connection_checks(outcome: Mapping[str, Any]) -> str:
+    """The background connection checks as text: how often each connection is checked, then
+    one row per connector Cloud checks."""
+
+    result = outcome["result"]
+    interval = result.get("interval_seconds")
+    lines = [
+        f"Cloud checks each bound, ready connection every {_seconds(interval)}."
+        if type(interval) is int
+        else "Cloud didn't say how often it checks each connection."
+    ]
+    connectors = result.get("connectors")
+    if not isinstance(connectors, Mapping) or not connectors:
+        lines.append("No connector in this install has a check.")
+        return "\n".join(lines)
+    rows = []
+    for connector, times in connectors.items():
+        times = times if isinstance(times, Mapping) else {}
+        rows.append(
+            (
+                _cell(connector),
+                _cell(times.get("due")),
+                _cell(times.get("never_checked")),
+                _cell(times.get("oldest_due_at")),
+            )
+        )
+    lines.append("")
+    lines.extend(_table(("CONNECTOR", "DUE", "NEVER CHECKED", "OLDEST DUE SINCE"), rows))
+    return "\n".join(lines)
+
+
+def _seconds(seconds: int) -> str:
+    """A whole number of seconds in the largest unit that divides it: `1 day`, `90 seconds`."""
+
+    for unit, size in (("day", 86400), ("hour", 3600), ("minute", 60)):
+        if seconds and seconds % size == 0:
+            count = seconds // size
+            return f"{count} {unit}" + ("" if count == 1 else "s")
+    return f"{seconds} second" + ("" if seconds == 1 else "s")
 
 
 def _platform_admin(arguments: argparse.Namespace, client: CloudApiClient) -> dict[str, Any]:

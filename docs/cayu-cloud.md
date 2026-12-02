@@ -3337,6 +3337,10 @@ the Gateway has. The command succeeds and warns "Waiting for Cayu Cloud's Gatewa
 role; read the connection again in a few minutes."; `connections show` reads it again. `check`
 of such a connection fails with Cloud's refusal, `checked_by_gateway`.
 
+Cloud also checks each bound, `ready` connection it can check in the background, once each
+interval (a day unless the install sets another). `cayu cloud admin connections checks` (platform
+administrators) shows whether those checks keep up; see [Platform administration](#platform-administration).
+
 A GitHub App comes as `github-app`: its plain `app_id` (or client id, `Iv...`) and its
 unencrypted `private_key` from a file, the `.pem` GitHub generated. Cloud reads the App with
 the key when it is added, and its scopes are the App's repository permissions
@@ -3887,7 +3891,8 @@ Cloud without these commands gives `runtime_records_unsupported`.
 ## Platform administration
 
 A signed-in Cayu platform administrator manages the install and repairs any Organization's
-Agents from `cayu cloud admin`. Each command prints one JSON document. Cloud refuses the commands
+Agents from `cayu cloud admin`. Each command prints one JSON document (`connections checks`
+prints a table unless given `--json`). Cloud refuses the commands
 below to anyone else, an Organization admin or an Organization API key included (the
 Organization-scoped repairs further down are the exception): the command exits `2` with
 category `platform_admin_required`, saying to sign in with `cayu cloud login` and run it without
@@ -3913,6 +3918,7 @@ cayu cloud admin archive show my-agent --organization org_123
 cayu cloud admin archive confirm-exit my-agent --organization org_123 --kind agent_task \
   --subject TASK --reason "The task's container is gone."
 cayu cloud admin connections move-model-credentials
+cayu cloud admin connections checks [--json]
 cayu cloud admin gateway usage 2026-10 [--organization org_123]
 cayu cloud admin gateway policy show org_123
 cayu cloud admin gateway policy set-models org_123 --model claude-haiku --reason "Asked for it."
@@ -3958,6 +3964,15 @@ cayu cloud admin gateway policy follow-catalog org_123 --reason "Back to the cat
 - `connections move-model-credentials` moves the credentials an earlier Cloud kept for model
   connections with the app's into the model credential store, and prints how many; run again,
   it moves nothing.
+- `connections checks` shows Cloud's background connection checks across every Organization:
+  how often each bound, `ready` connection is checked (`interval_seconds`), then, for each
+  connector Cloud checks, how many of its connections are due a check now (`due`, those being
+  checked included), how many of those were never checked (`never_checked`), and since when
+  the longest-waiting one checked before has been due (`oldest_due_at`, empty where none is or
+  only never-checked ones are). A `due` that stays high, or an `oldest_due_at` well past one
+  interval, means the checks are falling behind. It prints a table, or the JSON envelope with
+  `--json`. A Cloud from before these checks answers `connection_checks_unavailable`, and one
+  with connections turned off `connections_disabled`.
 - `gateway usage` is the whole install's Gateway usage for one UTC month (`YYYY-MM`, the current
   month by default): the report `gateway usage month` gives an Organization, for every
   Organization on the install, or only the one `--organization` names. It is measured usage at
