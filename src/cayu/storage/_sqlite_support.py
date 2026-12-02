@@ -40,6 +40,10 @@ from cayu.storage._context_selection_schema import validate_sqlite_context_selec
 from cayu.storage._diagnostic_inspection import current_diagnostic_store_inspection
 from cayu.storage._participant_bindings_schema import validate_sqlite_participant_bindings
 from cayu.storage._product_operation_schema import validate_sqlite_product_operation_schema
+from cayu.storage._redundant_index_schema import (
+    REDUNDANT_INDEX_REVISION,
+    drop_sqlite_redundant_indexes,
+)
 from cayu.storage.knowledge_transition import require_empty_knowledge_revision_transition
 from cayu.tasks.handoff import TaskInterruptedHandoffRequest, prepare_interrupted_task_handoff
 from cayu.tasks.records import Task, TaskStatus
@@ -998,6 +1002,7 @@ _MIGRATION_HOOKS: dict[int, Callable[[sqlite3.Connection], None]] = {
     62: _migrate_revision_sixty_two_payloads,
     76: _backfill_interrupted_handoff_generations,
     115: _upgrade_continuation_indexes,
+    REDUNDANT_INDEX_REVISION: drop_sqlite_redundant_indexes,
 }
 
 

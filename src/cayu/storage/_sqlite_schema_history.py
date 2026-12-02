@@ -40,6 +40,7 @@ from cayu.storage._notice_schema import NOTICE_REVISION, SQLITE_NOTICE_DDL
 from cayu.storage._participant_bindings_schema import SQLITE_PARTICIPANT_BINDINGS_DDL
 from cayu.storage._pending_action_counts_sql import SQLITE_PENDING_ACTION_COUNTS_INDEX_DDL
 from cayu.storage._product_operation_schema import SQLITE_PRODUCT_OPERATION_DDL
+from cayu.storage._redundant_index_schema import REDUNDANT_INDEX_REVISION
 from cayu.storage._retention_schema import SQLITE_RETENTION_AUDIT_DDL
 from cayu.storage._session_execution import SQLITE_EXECUTION_DDL
 from cayu.storage._session_list_index_schema import (
@@ -860,6 +861,9 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     TOOL_CALL_PREAUTHORIZATION_REVISION: SQLITE_TOOL_CALL_PREAUTHORIZATION_DDL,
     # Notices an application raises and resolves by key.
     NOTICE_REVISION: SQLITE_NOTICE_DDL,
+    # Drops indexes another index on the same table already provides; the drop
+    # checks the table first, so it runs as a migration hook.
+    REDUNDANT_INDEX_REVISION: "",
     128: """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE BINARY PRIMARY KEY,
         state_json TEXT NOT NULL

@@ -48,6 +48,10 @@ from cayu.storage._model_policy_schema import POSTGRES_MODEL_POLICY_DDL
 from cayu.storage._notice_schema import NOTICE_REVISION, POSTGRES_NOTICE_DDL
 from cayu.storage._participant_bindings_schema import POSTGRES_PARTICIPANT_BINDINGS_DDL
 from cayu.storage._product_operation_schema import POSTGRES_PRODUCT_OPERATION_DDL
+from cayu.storage._redundant_index_schema import (
+    POSTGRES_REDUNDANT_INDEX_DDL,
+    REDUNDANT_INDEX_REVISION,
+)
 from cayu.storage._retention_schema import POSTGRES_RETENTION_AUDIT_DDL
 from cayu.storage._session_closure_sql import POSTGRES_TASK_CLOSURE_GUARD_DDL
 from cayu.storage._session_execution import POSTGRES_EXECUTION_DDL
@@ -1080,6 +1084,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     TOOL_CALL_PREAUTHORIZATION_REVISION: POSTGRES_TOOL_CALL_PREAUTHORIZATION_DDL,
     # Notices an application raises and resolves by key.
     NOTICE_REVISION: POSTGRES_NOTICE_DDL,
+    # Drop indexes another index on the same table already provides.
+    REDUNDANT_INDEX_REVISION: POSTGRES_REDUNDANT_INDEX_DDL,
     128: (
         """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE "C" PRIMARY KEY,

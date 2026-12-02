@@ -36,6 +36,7 @@ from cayu.storage._artifact_index_schema import ARTIFACT_INDEX_REVISION
 from cayu.storage._eval_view_summary_schema import EVAL_VIEW_SUMMARIES_REVISION
 from cayu.storage._knowledge_lookup_schema import KNOWLEDGE_LOOKUP_TOTALS_REVISION
 from cayu.storage._notice_schema import NOTICE_REVISION
+from cayu.storage._redundant_index_schema import REDUNDANT_INDEX_REVISION
 from cayu.storage._session_list_index_schema import (
     ENVIRONMENT_ACTIVITY_INDEX_REVISION,
     SESSION_LIST_INDEX_REVISION,
@@ -749,6 +750,19 @@ REVISIONS: tuple[Revision, ...] = (
     # stays at revision 161's.
     Revision(
         revision=NOTICE_REVISION, kind=RevisionKind.ADDITIVE, compatible_from=TASK_SERIES_REVISION
+    ),
+    # Drop indexes whose keys another index on the same table already leads
+    # with, unique where they are unique, and the PostgreSQL insert_xid index
+    # no query reads (_redundant_index_schema). No binary from the floor on
+    # names them in a query or a schema check, and every lookup they served
+    # reads an index that stays, so older binaries keep working and the floor
+    # stays at revision 161's. Rolling the application
+    # back leaves the database at this revision without those indexes; nothing
+    # recreates them, and older binaries read the indexes that stay.
+    Revision(
+        revision=REDUNDANT_INDEX_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
     ),
 )
 
