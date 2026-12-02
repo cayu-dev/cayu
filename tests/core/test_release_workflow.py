@@ -203,6 +203,27 @@ def test_every_apt_install_uses_the_bounded_shared_mirror_step() -> None:
         assert "apt-get" not in path.read_text(), path.name
 
 
+def test_every_dockerfile_download_retries_within_a_bound() -> None:
+    dockerfiles = [
+        path
+        for path in _REPOSITORY_ROOT.glob("examples/**/Dockerfile*")
+        if "curl " in path.read_text()
+    ]
+    assert dockerfiles
+    for path in dockerfiles:
+        text = path.read_text()
+        downloads = re.findall(r"[^\n]*curl -fsSL[^\n]*", text)
+        assert downloads, path
+        for download in downloads:
+            for option in (
+                "timeout 300 curl",
+                "--retry 5",
+                "--retry-all-errors",
+                "--max-time 50",
+            ):
+                assert option in download, (path, download)
+
+
 def test_shared_apt_step_stops_downloading_before_every_callers_step_limit() -> None:
     action = _SYSTEM_PACKAGES.read_text()
     [stop_after] = re.findall(r'cayu-system-packages-started"\) \+ (\d+) \)\)', action)

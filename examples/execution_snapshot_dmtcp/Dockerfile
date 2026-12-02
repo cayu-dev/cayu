@@ -1,7 +1,8 @@
 FROM python:3.13-slim-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential curl ca-certificates && \
-    curl -fsSL https://github.com/dmtcp/dmtcp/archive/refs/tags/v4.2.0.tar.gz -o /tmp/dmtcp.tar.gz && \
+    timeout 300 curl -fsSL --retry 5 --retry-all-errors --max-time 50 \
+        https://github.com/dmtcp/dmtcp/archive/refs/tags/v4.2.0.tar.gz -o /tmp/dmtcp.tar.gz && \
     echo '043410566fd7c09f21e0ec485cf72e9481722629ea877650142b7505e0d7f2d2  /tmp/dmtcp.tar.gz' | sha256sum -c - && \
     tar -xzf /tmp/dmtcp.tar.gz -C /tmp && cd /tmp/dmtcp-4.2.0 && \
     CFLAGS=-O2 CXXFLAGS=-O2 ./configure --prefix=/opt/cayu-dmtcp && \

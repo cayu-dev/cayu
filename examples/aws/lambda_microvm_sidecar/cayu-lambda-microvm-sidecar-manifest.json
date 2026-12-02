@@ -1,12 +1,12 @@
 {
   "artifact_version": 1,
   "cayu_version": "0.24.3",
-  "content_digest": "sha256:6eda1fb1b8d42e7a6cdc80caab2d300b2b734c7dec3711b36f782d05b360c67a",
+  "content_digest": "sha256:8123f964ccb0db5c56c08c426359b67aeaa246882e60de2b02866d12a1051b50",
   "files": [
     {
       "path": "Dockerfile",
-      "sha256": "sha256:2a87cce0609a7fcc85e32259466170f2614b89f65a57d27d1dbbd17f64cd6ae3",
-      "size": 1900
+      "sha256": "sha256:326a4eebeaf3e299daf8b09d8d06ac05b02e5d50b5bb5048da4521d358eb0a1d",
+      "size": 2265
     },
     {
       "path": "README.md",
@@ -25,8 +25,8 @@
     },
     {
       "path": "browser/Dockerfile",
-      "sha256": "sha256:6ac1d33afd8069c5c334552e4f6c077ee3e4fe526298e88ce3959dea325c970c",
-      "size": 4160
+      "sha256": "sha256:7534124ef1950b3d375892dd2f72e4ed98dbe3f4b7c9b1b942c3d1579055fbc2",
+      "size": 4525
     },
     {
       "path": "browser/start.sh",

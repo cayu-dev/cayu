@@ -20,6 +20,10 @@ RUN dnf install -y \
     && dnf clean all
 
 # Pinned ripgrep for coding search tools; the digest is checked before install.
+# Bounded retries: release CI builds this image inside a job limited to 10
+# minutes that usually finishes in about 4. Six tries of at most 50 s each
+# (300 s) still leave a minute for the job to report a failed download;
+# `timeout` also bounds the waits between tries, which a server can lengthen.
 ARG RIPGREP_VERSION=14.1.1
 RUN case "$(uname -m)" in \
         aarch64) asset="ripgrep-${RIPGREP_VERSION}-aarch64-unknown-linux-gnu" \
@@ -28,7 +32,8 @@ RUN case "$(uname -m)" in \
             && digest="4cf9f2741e6c465ffdb7c26f38056a59e2a2544b51f7cc128ef28337eeae4d8e" ;; \
         *) echo "unsupported architecture $(uname -m)" >&2 && exit 1 ;; \
     esac \
-    && curl -fsSL -o /tmp/ripgrep.tar.gz \
+    && timeout 300 curl -fsSL --retry 5 --retry-all-errors --max-time 50 \
+        -o /tmp/ripgrep.tar.gz \
         "https://github.com/BurntSushi/ripgrep/releases/download/${RIPGREP_VERSION}/${asset}.tar.gz" \
     && echo "${digest}  /tmp/ripgrep.tar.gz" | sha256sum -c - \
     && tar -xzf /tmp/ripgrep.tar.gz -C /tmp \
