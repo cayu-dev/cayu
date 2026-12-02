@@ -87,6 +87,7 @@ def test_agent_project_converts_to_a_fresh_docker_coding_scaffold(
         "observability/CAPABILITY.md",
         "tests/test_memory.py",
         "tests/test_standard_capabilities.py",
+        "tests/test_verified_task.py",
         *conversations,
     ]
     assert _source_files(project) == before

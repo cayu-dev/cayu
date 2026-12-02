@@ -13,6 +13,11 @@ check, its evidence, and the rejection history must be durable and attributable.
 For the general observe/propose/act-once lifecycle, see
 `cayu guide durable-operations`.
 
+A project made with `cayu new` starts with a smaller example: in
+`operations/completion.py`, a contract whose deterministic verifier accepts the
+agent's reply only when it quotes the reference in the task's input, and in
+`operations/tasks.py`, the handler and worker that run it.
+
 ## Shortest deterministic journey
 
 ```text

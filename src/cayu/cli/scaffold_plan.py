@@ -332,8 +332,8 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         summary="Durable tasks and application-owned operation lifecycle wiring.",
         status="preset-owned",
         supported_presets=("agent", "service", "coding", "long-running", "b2b"),
-        files=("operations/tasks.py",),
-        owned_files=("operations/tasks.py", "operations/TASKS.md"),
+        files=("operations/tasks.py", "operations/completion.py"),
+        owned_files=("operations/tasks.py", "operations/TASKS.md", "tests/test_verified_task.py"),
     ),
     CapabilitySpec(
         name="workers",
