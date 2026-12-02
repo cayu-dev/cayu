@@ -299,6 +299,10 @@ class ToolEffectReconciler(Protocol):
     ) -> ToolEffectReconciliationResult: ...
 
 
+#: The longest a reconciler may be given to answer (``ToolEffectReconcilerSpec.timeout_seconds``).
+MAX_RECONCILER_TIMEOUT_SECONDS = 300.0
+
+
 class ToolEffectReconcilerSpec(BaseModel):
     """Registration-time, profile-bound contract for one external receipt schema."""
 
@@ -310,7 +314,7 @@ class ToolEffectReconcilerSpec(BaseModel):
     receipt_schema_version: StrictInt = Field(ge=1, le=2**31 - 1)
     required: StrictBool = False
     supports_lookup: StrictBool = False
-    timeout_seconds: StrictFloat = Field(default=30.0, gt=0, le=300)
+    timeout_seconds: StrictFloat = Field(default=30.0, gt=0, le=MAX_RECONCILER_TIMEOUT_SECONDS)
     result_schema: dict[str, Any]
     integrity_fields: tuple[StrictStr, ...] = ()
     resource_version_fields: tuple[StrictStr, ...] = ()

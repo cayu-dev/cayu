@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from collections.abc import Callable, Collection, Mapping
@@ -25,7 +26,7 @@ from cayu.connectors.github.client import (
     _checked_repository,
     _LogDownloadFailed,
 )
-from cayu.connectors.github.markers import plain_text
+from cayu.connectors.github.markers import Marker, plain_text, with_marker
 from cayu.connectors.github.pulls import (
     PullCheck,
     PullRequestFacts,
@@ -90,6 +91,8 @@ _STATES = {
     "all": None,
 }
 
+_CALL_MARKER_NAMESPACE = b"cayu.connectors.github.comment:"
+
 _NUMBER = {"type": "integer", "minimum": 1, "description": "The pull request's or issue's number."}
 _HEAD_SHA = {
     "type": "string",
@@ -120,6 +123,8 @@ def tools(
     ``plain_comments=False``.
     """
 
+    from cayu.connectors.github._reconciler import comment_reconciler
+
     resolved = _common.resolved_client(client)
     gh = None if resolved is None else GitHubClient(resolved, slot)
     writes_through = slot if write_slot is None else write_slot
@@ -131,7 +136,11 @@ def tools(
         writes = gh
         if resolved is not None and write_slot is not None and write_slot != slot:
             writes = GitHubClient(resolved, write_slot)
-        made.append(_Comment(writes, allowed, reviewer_app, plain=plain_comments))
+        comment = _Comment(writes, allowed, reviewer_app, plain=plain_comments)
+        comment.tool_effect_reconciler = comment_reconciler(
+            writes, None if allowed is None else tuple(allowed.values())
+        )
+        made.append(comment)
         kinds = (_RerunFailedJobs, _UpdateBranch, _MergePull)
         made.extend(kind(writes, allowed, reviewer_app) for kind in kinds)
     return [
@@ -163,6 +172,14 @@ def review_fields() -> dict[str, tuple[str, ...]]:
         UPDATE_BRANCH: ("repository", "number", "head_sha"),
         MERGE_PULL: ("repository", "number", "head_sha", "merge_method"),
     }
+
+
+def call_marker(idempotency_key: str) -> Marker:
+    """The marker ending a comment the call with ``idempotency_key`` posts: a digest of the key,
+    never the key itself."""
+
+    digest = hashlib.sha256(_CALL_MARKER_NAMESPACE + idempotency_key.encode()).hexdigest()
+    return Marker(f"cayu.call:{digest}")
 
 
 def _target(arguments: Mapping[str, Any]) -> str:
@@ -258,7 +275,7 @@ class _GitHubTool(Tool):
         if self._gh is None:
             return _common.no_client_result()
         try:
-            return await self._run(self._gh, self._repository(args), args)
+            return await self._run(self._gh, self._repository(args), args, ctx)
         except _Failed as failed:
             return failed.result
         except _InvalidArguments as error:
@@ -266,7 +283,9 @@ class _GitHubTool(Tool):
         except GitHubError as error:
             return _error_result(error, self._gh.slot, self.CHECK)
 
-    async def _run(self, gh: GitHubClient, repository: str, args: dict[str, Any]) -> ToolResult:
+    async def _run(
+        self, gh: GitHubClient, repository: str, args: dict[str, Any], ctx: ToolContext
+    ) -> ToolResult:
         raise NotImplementedError
 
     def _repository(self, args: Mapping[str, Any]) -> str:
@@ -568,7 +587,9 @@ class _ReadPull(_GitHubTool):
     PROPERTIES = {"number": _NUMBER}
     REQUIRED = ("number",)
 
-    async def _run(self, gh: GitHubClient, repository: str, args: dict[str, Any]) -> ToolResult:
+    async def _run(
+        self, gh: GitHubClient, repository: str, args: dict[str, Any], ctx: ToolContext
+    ) -> ToolResult:
         number = _number(args)
         facts = await read_pull(
             gh, repository, number, reviewer_app=self._reviewer_app, comments=False
@@ -609,7 +630,9 @@ class _ListPulls(_GitHubTool):
     }
     REQUIRED = ()
 
-    async def _run(self, gh: GitHubClient, repository: str, args: dict[str, Any]) -> ToolResult:
+    async def _run(
+        self, gh: GitHubClient, repository: str, args: dict[str, Any], ctx: ToolContext
+    ) -> ToolResult:
         state = args.get("state", "open")
         if state not in _STATES:
             raise _InvalidArguments(f"state is one of {', '.join(_STATES)}.")
@@ -668,7 +691,9 @@ class _ReadIssue(_GitHubTool):
     }
     REQUIRED = ("number",)
 
-    async def _run(self, gh: GitHubClient, repository: str, args: dict[str, Any]) -> ToolResult:
+    async def _run(
+        self, gh: GitHubClient, repository: str, args: dict[str, Any], ctx: ToolContext
+    ) -> ToolResult:
         number = _number(args)
         wanted = _integer(args, "comments", _DEFAULT_COMMENTS, _MAX_COMMENTS, minimum=0)
         issue = await gh.get(f"/repos/{repository}/issues/{number}")
@@ -739,7 +764,9 @@ class _ReadJobLog(_GitHubTool):
     }
     REQUIRED = ("job_id",)
 
-    async def _run(self, gh: GitHubClient, repository: str, args: dict[str, Any]) -> ToolResult:
+    async def _run(
+        self, gh: GitHubClient, repository: str, args: dict[str, Any], ctx: ToolContext
+    ) -> ToolResult:
         job_id = _number(args, "job_id")
         lines = _integer(args, "lines", _DEFAULT_LOG_LINES, _MAX_LOG_LINES)
         try:
@@ -788,11 +815,16 @@ class _Comment(_GitHubTool):
         super().__init__(*settings)
         self._plain = plain
 
-    async def _run(self, gh: GitHubClient, repository: str, args: dict[str, Any]) -> ToolResult:
+    async def _run(
+        self, gh: GitHubClient, repository: str, args: dict[str, Any], ctx: ToolContext
+    ) -> ToolResult:
         number = _number(args)
         body = _text(args, "body", MAX_COMMENT_CHARACTERS)
         if self._plain:
             body = plain_text(body, limit=MAX_COMMENT_CHARACTERS)
+        if ctx.idempotency_key is not None:
+            # Last, after the model's text, so a marker that text holds is never the one read.
+            body = with_marker(body, call_marker(ctx.idempotency_key))
         made = await gh.post(f"/repos/{repository}/issues/{number}/comments", json={"body": body})
         return _common.answer_result(
             {
@@ -824,7 +856,9 @@ class _RerunFailedJobs(_GitHubTool):
     EFFECT = ToolEffect.EXTERNAL
     CHECK = "read the run's attempts"
 
-    async def _run(self, gh: GitHubClient, repository: str, args: dict[str, Any]) -> ToolResult:
+    async def _run(
+        self, gh: GitHubClient, repository: str, args: dict[str, Any], ctx: ToolContext
+    ) -> ToolResult:
         run_id = _number(args, "run_id")
         run = f"/repos/{repository}/actions/runs/{run_id}"
         head_sha = None if args.get("head_sha") is None else _sha(args)
@@ -856,7 +890,9 @@ class _UpdateBranch(_GitHubTool):
     EFFECT = ToolEffect.EXTERNAL
     CHECK = "read the pull request's head"
 
-    async def _run(self, gh: GitHubClient, repository: str, args: dict[str, Any]) -> ToolResult:
+    async def _run(
+        self, gh: GitHubClient, repository: str, args: dict[str, Any], ctx: ToolContext
+    ) -> ToolResult:
         number = _number(args)
         head_sha = _sha(args)
         await gh.put(
@@ -884,7 +920,9 @@ class _MergePull(_GitHubTool):
     EFFECT = ToolEffect.EXTERNAL
     CHECK = "read whether the pull request was merged"
 
-    async def _run(self, gh: GitHubClient, repository: str, args: dict[str, Any]) -> ToolResult:
+    async def _run(
+        self, gh: GitHubClient, repository: str, args: dict[str, Any], ctx: ToolContext
+    ) -> ToolResult:
         number = _number(args)
         asked: dict[str, Any] = {"sha": _sha(args)}
         method = args.get("merge_method")

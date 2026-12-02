@@ -27,6 +27,7 @@ from cayu.connectors.slack.toolkit import (
 )
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.runtime.tool_effects import (
+    MAX_RECONCILER_TIMEOUT_SECONDS,
     ToolEffectReceipt,
     ToolEffectReconcilerSpec,
     ToolEffectReconciliationContext,
@@ -39,13 +40,7 @@ RECEIPT_SCHEMA = "cayu.slack.post_message"
 _PAGE = str(MAX_PAGE_SIZE)
 #: A lookup may take as long as the runtime lets any reconciler wait, since it reads everything
 #: the app can see: the upper bound of ``ToolEffectReconcilerSpec.timeout_seconds``.
-LOOKUP_TIMEOUT_SECONDS = float(
-    next(
-        bound.le
-        for bound in ToolEffectReconcilerSpec.model_fields["timeout_seconds"].metadata
-        if getattr(bound, "le", None) is not None
-    )
-)
+LOOKUP_TIMEOUT_SECONDS = MAX_RECONCILER_TIMEOUT_SECONDS
 
 
 class SlackLookupIncomplete(RuntimeError):

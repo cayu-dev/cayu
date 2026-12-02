@@ -1219,6 +1219,28 @@ def _list_comments(r: _Served) -> ConnectionResponse:
     return r.page(comments)
 
 
+def _list_repository_comments(r: _Served) -> ConnectionResponse:
+    """Every issue's and pull request's comments in the repository, oldest first by default as
+    GitHub answers them, or sorted by ``created`` or ``updated`` in a ``direction``."""
+
+    query = r.filters("since", "sort", "direction")
+    since = _when(query["since"]) if "since" in query else None
+    key = query.get("sort", "created")
+    if key not in ("created", "updated"):
+        raise r.fake.unanswerable(r.call, f"FakeGitHub doesn't sort comments by {key}.")
+    listed = sorted(
+        (
+            (getattr(comment, f"{key}_at"), comment.id, number, comment)
+            for number, issue in r.repository.issues.items()
+            for comment in issue.comments
+            if (since is None or comment.updated_at >= since) and r.fake.listed(comment.created_at)
+        ),
+        key=lambda found: found[:2],
+        reverse="sort" in query and query.get("direction", "desc") == "desc",
+    )
+    return r.page([_comment_body(r.repository, number, comment) for *_, number, comment in listed])
+
+
 def _create_comment(r: _Served) -> ConnectionResponse:
     issue = r.item()
     if issue is None:
@@ -1340,6 +1362,7 @@ _ROUTES: tuple[tuple[str, re.Pattern[str], Callable[[_Served], ConnectionRespons
         ("PATCH", r"issues/(\d+)", _edit_issue),
         ("GET", r"issues/(\d+)/comments", _list_comments),
         ("POST", r"issues/(\d+)/comments", _create_comment),
+        ("GET", r"issues/comments", _list_repository_comments),
         ("GET", r"issues/comments/(\d+)", _get_comment),
         ("PATCH", r"issues/comments/(\d+)", _edit_comment),
         ("POST", r"issues/(\d+)/labels", _labels),

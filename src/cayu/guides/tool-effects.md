@@ -295,6 +295,25 @@ it couldn't read and why; the call stays unknown, and a later lookup or a
 receipt can settle it. When the runtime's wait itself runs out, the caller gets
 `ToolEffectReconciliationTimeout` and the lookup stops at its next Slack call.
 
+`github_comment` from `cayu.connectors.github` carries one too. Each comment
+ends with a hidden marker (`call_marker`) holding a digest of the call's
+idempotency key. A lookup reads the comments of each repository the toolkit was
+given (`repositories`), a page of each in turn, newest first, until GitHub has
+no more, and settles the call as completed with a comment that ends with the
+marker and was written by the login the tool writes as. Given no
+`repositories`, it can't list where the tool may have commented, so a lookup
+answers `unsupported`. A receipt whose `structured` names `repository`,
+`number` and `id` is checked by reading that comment, and is a `conflict` when
+it isn't the call's. A lookup that finds nothing is `not_found`, and a GitHub
+failure on the way is raised; either way the call stays unknown. A lookup
+still reading when the runtime's wait ends stops there and raises
+`CommentLookupIncomplete`. The toolkit's
+other writes (`github_rerun_failed_jobs`, `github_update_branch`,
+`github_merge_pull`) and `snowflake_execute` carry no reconciler: nothing they
+leave downstream names the call, and a reconciler isn't given the call's
+arguments, so a call of theirs left unknown stays unknown until the session is
+abandoned. Check it in GitHub or Snowflake by hand before deciding.
+
 ## Inspect a receipt-reconciliation target
 
 For an external call interrupted while resolving a user-input pause, include the

@@ -569,7 +569,8 @@ assert not fake.unanswered
 - **Routes.** Pulls (list, read, merge, update-branch, reviews), compare, a commit, a commit's
   check runs and combined status, workflow runs (listed or read one by one) and their reruns, a job's log (a 302 to a download the fake serves
   through `download_transport`, which `GitHubClient` takes from it), issues (list, create, read,
-  edit), comments (list with `since`, create, read, edit), labels, releases and a
+  edit), comments (list an issue's with `since`, or a repository's sorted newest or oldest
+  first, create, read, edit), labels, releases and a
   collaborator's permission. Listings page with GitHub's next-page links, `page_size` items a
   page at most. `listing_lag` leaves a new issue or comment out of listings until it is that
   old by `clock`, as GitHub's listings show one seconds late; a direct read finds it at once.
@@ -678,6 +679,16 @@ method, the run id and head of a rerun, or the body of a comment.
   `plain_comments=False` posts it as written, for applications that mean to mention. A comment
   isn't written once: a failure with `ambiguous: true` advises reading the latest comments
   before retrying (see Errors).
+- **Unknown outcomes.** The write tools are `external`: when a restart leaves a call's outcome
+  unknown, Cayu never makes it again on its own. `github_comment` carries a reconciler
+  (`Tool.tool_effect_reconciler`), so registering it registers that too. A comment ends with a
+  hidden marker naming its call by a digest of its idempotency key, added after `plain_text`,
+  and a lookup (`reconcile_tool_effect` with `lookup=True`) reads the comments of the
+  `repositories` the toolkit was given for one with that marker by the login the tool writes
+  as. Without `repositories` the lookup is `unsupported` and only a receipt naming the comment
+  is checked. The rerun, branch update and merge tools carry none: GitHub keeps nothing that
+  names the call, and a reconciler isn't given the call's arguments (see the
+  [tool-effects guide](../src/cayu/guides/tool-effects.md#register-a-reconciler)).
 
 ## Errors
 
