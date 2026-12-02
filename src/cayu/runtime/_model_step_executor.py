@@ -1183,9 +1183,11 @@ class ModelStepExecutor:
         ) = None,
         model_completion_publisher: ModelCompletionPublisher | None = None,
         model_execution_selection: ModelExecutionSelection | None = None,
+        max_steps: int | None = None,
     ) -> ModelStepRun:
         return ModelStepRun(
             self,
+            max_steps=max_steps,
             provider=provider,
             session=session,
             registered_agent=registered_agent,
@@ -2634,8 +2636,10 @@ class ModelStepRun:
         model_completion_recovery_context_factory: ModelCompletionRecoveryContextFactory,
         model_completion_publisher: ModelCompletionPublisher | None = None,
         model_execution_selection: ModelExecutionSelection | None = None,
+        max_steps: int | None = None,
     ) -> None:
         self._executor = executor
+        self._max_steps = max_steps
         self._provider = provider
         self._session = session
         self._registered_agent = registered_agent
@@ -3418,6 +3422,7 @@ class ModelStepRun:
                 context_recall_telemetry,
                 memory_evidence_reference,
             ) = await _build_context(
+                max_steps=self._max_steps,
                 context_policy=self._registered_agent.context_policy,
                 session_store=self._executor._session_store,
                 session=self._session,
@@ -4797,6 +4802,7 @@ class ModelStepRun:
                 recall_telemetry,
                 recovery_memory_evidence_reference,
             ) = await _build_context(
+                max_steps=self._max_steps,
                 context_policy=overflow_policy,
                 session_store=self._executor._session_store,
                 session=self._session,
@@ -6042,6 +6048,7 @@ async def _build_context(
     force_bounded_compaction: bool = False,
     provider: ModelProvider,
     recall_anchor_index_map: Mapping[int, int] | None = None,
+    max_steps: int | None = None,
 ) -> tuple[
     list[Message],
     dict[str, Any] | None,
@@ -6078,6 +6085,7 @@ async def _build_context(
         agent=agent_spec.model_copy(deep=True),
         messages=[message.model_copy(deep=True) for message in messages],
         step=step,
+        max_steps=max_steps,
         interaction_id=interaction_id,
         model_step_id=model_step_id,
         environment_name=environment_name,

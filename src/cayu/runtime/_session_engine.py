@@ -7917,6 +7917,7 @@ class SessionEngine(BeforeStopPolicies):
                     )
 
             model_step_run = self._model_step_executor.create_run(
+                max_steps=max_steps,
                 provider=provider,
                 session=outcome_state.session,
                 registered_agent=registered_agent,

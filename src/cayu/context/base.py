@@ -790,6 +790,9 @@ class ContextRequest(BaseModel):
     agent: AgentSpec
     messages: list[Message]
     step: StrictInt = Field(ge=1)
+    max_steps: StrictInt | None = Field(default=None, ge=1, exclude=True)
+    """The run's model-step limit, or ``None`` when the run sets none or the
+    request is built outside a run (explicit compaction, rollover)."""
     interaction_id: str | None = Field(default=None, exclude=True)
     model_step_id: str | None = Field(default=None, exclude=True)
     environment_name: str | None = None
@@ -2013,31 +2016,78 @@ class DefaultContextPolicy(ContextPolicy):
         )
 
 
+# The first user message, plus the smallest valid recent suffix that can end a
+# tool round: an assistant tool call and its one tool message.
+_MIN_MESSAGES_KEEPING_FIRST_USER = 3
+
+
 class MessageWindowContextPolicy(ContextPolicy):
-    """Built-in policy that keeps a valid recent message window."""
+    """Built-in policy that keeps a valid recent message window.
+
+    ``max_messages=None`` sizes the window from the run's ``max_steps``: the
+    message that opened the run plus two per step, since each model step adds
+    one assistant message and ``validate_context_messages`` answers its tool
+    calls with exactly one tool message. So the window holds the whole current
+    run and drops only earlier history. When the run sets no ``max_steps`` the
+    whole transcript is sent, as ``DefaultContextPolicy`` does.
+
+    ``keep_first_user_message=True`` keeps the session's first user message
+    (usually the task statement) ahead of the window when the window would drop
+    it. It counts toward ``max_messages``.
+    """
 
     def __init__(
         self,
         *,
-        max_messages: int,
+        max_messages: int | None,
         preserve_system: bool = True,
         max_attachment_results: int = 1,
+        keep_first_user_message: bool = False,
     ) -> None:
-        if type(max_messages) is not int:
-            raise TypeError("max_messages must be an integer.")
+        if max_messages is not None and type(max_messages) is not int:
+            raise TypeError("max_messages must be an integer or None.")
         if type(preserve_system) is not bool:
             raise TypeError("preserve_system must be a bool.")
-        if max_messages < 1:
+        if type(keep_first_user_message) is not bool:
+            raise TypeError("keep_first_user_message must be a bool.")
+        if max_messages is not None and max_messages < 1:
             raise ValueError("max_messages must be greater than zero.")
+        if (
+            keep_first_user_message
+            and max_messages is not None
+            and max_messages < _MIN_MESSAGES_KEEPING_FIRST_USER
+        ):
+            raise ValueError(
+                "max_messages must be at least 3 to keep the first user message "
+                "(it, plus one tool call and its result)."
+            )
         self.max_messages = max_messages
         self.preserve_system = preserve_system
+        self.keep_first_user_message = keep_first_user_message
         self.max_attachment_results = _validate_max_attachment_results(max_attachment_results)
 
     async def build(self, request: ContextRequest) -> list[Message]:
-        trimmed = trim_context_messages(
-            request.messages,
-            max_messages=self.max_messages,
-            preserve_system=self.preserve_system,
+        max_messages = self.max_messages
+        if max_messages is None and request.max_steps is not None:
+            # One opening message, plus an assistant message and its one tool message per step.
+            max_messages = 1 + 2 * request.max_steps
+        messages = request.messages
+        if self.keep_first_user_message:
+            # Expire prompt files against the whole transcript first: trimming removes the later
+            # user turns that mark the pinned message's files as answered.
+            messages = strip_old_file_attachments(
+                messages,
+                max_attachment_results=self.max_attachment_results,
+            )
+        trimmed = (
+            messages
+            if max_messages is None
+            else trim_context_messages(
+                messages,
+                max_messages=max_messages,
+                preserve_system=self.preserve_system,
+                keep_first_user_message=self.keep_first_user_message,
+            )
         )
         return strip_old_file_attachments(
             trimmed,
@@ -6800,15 +6850,28 @@ def trim_context_messages(
     *,
     max_messages: int,
     preserve_system: bool = True,
+    keep_first_user_message: bool = False,
 ) -> list[Message]:
-    """Return a recent valid suffix without cutting through a tool round."""
+    """Return a recent valid suffix without cutting through a tool round.
+
+    With ``keep_first_user_message`` the first non-system user message stays
+    ahead of the suffix when the suffix would not include it, and counts toward
+    ``max_messages``.
+    """
 
     if type(max_messages) is not int:
         raise TypeError("max_messages must be an integer.")
     if type(preserve_system) is not bool:
         raise TypeError("preserve_system must be a bool.")
+    if type(keep_first_user_message) is not bool:
+        raise TypeError("keep_first_user_message must be a bool.")
     if max_messages < 1:
         raise ValueError("max_messages must be greater than zero.")
+    if keep_first_user_message and max_messages < _MIN_MESSAGES_KEEPING_FIRST_USER:
+        raise ValueError(
+            "max_messages must be at least 3 to keep the first user message "
+            "(it, plus one tool call and its result)."
+        )
     copied_messages = [copy_message(message) for message in messages]
     system_prefix, body = _split_system_prefix(copied_messages, preserve_system)
     candidate = system_prefix + body
@@ -6816,10 +6879,21 @@ def trim_context_messages(
         validate_context_messages(candidate)
         return [copy_message(message) for message in candidate]
 
+    pinned: list[Message] = []
     body_limit = max(1, max_messages - len(system_prefix))
+    if keep_first_user_message:
+        first_user = next(
+            (index for index, message in enumerate(body) if message.role == MessageRole.USER),
+            None,
+        )
+        if first_user is not None and first_user < len(body) - body_limit:
+            # The last two messages always hold a valid suffix: a tool message follows its call.
+            body_limit = max(2, body_limit - 1)
+            if first_user < len(body) - body_limit:
+                pinned = [body[first_user]]
     start = max(0, len(body) - body_limit)
     for index in range(start, len(body)):
-        candidate = system_prefix + body[index:]
+        candidate = system_prefix + pinned + body[index:]
         try:
             validate_context_messages(candidate)
         except ValueError:

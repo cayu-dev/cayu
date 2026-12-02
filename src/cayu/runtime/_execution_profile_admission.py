@@ -1584,6 +1584,8 @@ def _cayu_context_policy_material(
                 "max_messages": policy.max_messages,
                 "preserve_system": policy.preserve_system,
                 "max_attachment_results": policy.max_attachment_results,
+                # Named only when set, so windows without it keep their profile identity.
+                **({"keep_first_user_message": True} if policy.keep_first_user_message else {}),
             },
             recall={"kind": "none", "version": 1},
             compaction={"kind": "none", "version": 1},
