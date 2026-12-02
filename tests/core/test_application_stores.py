@@ -995,3 +995,51 @@ def test_a_concurrent_close_waits_for_and_reports_the_close_in_progress() -> Non
         assert all(isinstance(result, RuntimeError) for result in results)
 
     asyncio.run(scenario())
+
+
+def test_app_built_on_handed_over_stores_exposes_them_to_its_parts(tmp_path: Path) -> None:
+    from cayu import CayuApp
+
+    async def scenario() -> None:
+        stores = open_application_stores(
+            None, sqlite_path=tmp_path / "cayu.db", knowledge_scope=_SCOPE
+        )
+        app = CayuApp(
+            session_store=stores.session_store,
+            knowledge_store=stores.knowledge_store,
+            enable_logging=False,
+            owned_resources=iter((stores,)),
+        )
+        assert app.application_stores is stores
+        scoped = app.application_stores.knowledge_store_for(_SCOPE_A)
+        assert scoped.bound_access_scope() == _SCOPE_A
+        await app.aclose()
+        with pytest.raises(RuntimeError, match="closed"):
+            stores.knowledge_store_for(_SCOPE_B)
+
+    asyncio.run(scenario())
+
+
+def test_app_without_its_stores_handed_over_exposes_none(tmp_path: Path) -> None:
+    from cayu import CayuApp
+
+    async def scenario() -> None:
+        stores = open_application_stores(None, sqlite_path=tmp_path / "cayu.db")
+        other = open_application_stores(None, sqlite_path=tmp_path / "other.db")
+        try:
+            assert CayuApp(enable_logging=False).application_stores is None
+            injected = CayuApp(session_store=stores.session_store, enable_logging=False)
+            assert injected.application_stores is None
+            # Owned stores the app does not run on are not the app's stores.
+            foreign = CayuApp(
+                session_store=stores.session_store,
+                enable_logging=False,
+                owned_resources=(other,),
+            )
+            assert foreign.application_stores is None
+            await foreign.aclose()
+        finally:
+            await other.close()
+            await stores.close()
+
+    asyncio.run(scenario())

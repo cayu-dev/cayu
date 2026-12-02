@@ -101,6 +101,13 @@ itself is accepted; it need not lie within `knowledge_scope`. Each call builds a
 new store, so build one per scope at startup. `ApplicationStores.close()` closes
 them with the other stores.
 
+A `CayuApp` built on these stores' session store that takes them in
+`owned_resources`, as generated projects do, exposes them as
+`app.application_stores`, so a worker, router or tool that is given only the app
+can call `app.application_stores.knowledge_store_for(scope)` without a second
+pool. The app closes them at shutdown; parts don't. It is `None` when the app
+runs on stores it was given without that handover, so check before using it.
+
 A PostgreSQL-backed application process therefore opens at most
 `CAYU_DATABASE_POOL_MAX` pooled connections, one dedicated listener connection,
 and, when `cayu serve` or `cayu check` assembles the project, the Evals store's

@@ -868,6 +868,7 @@ if TYPE_CHECKING:
     from cayu.sessions._session_continuation import ContinuationRecord
     from cayu.sessions.supervision_events import SupervisionEventPage, SupervisionEventQuery
     from cayu.sessions.trace_events import TraceEvent
+    from cayu.storage.application import ApplicationStores
     from cayu.storage.retention import (
         RetentionProgressCallback,
         StorageRetentionPolicy,
@@ -1024,6 +1025,7 @@ class CayuApp(
         model_slots: ModelSlots | None = None,
     ) -> None:
         self._admission = ApplicationAdmission()
+        owned_resources = tuple(owned_resources)
         # Caller-supplied stores and providers are never closed by the app. A
         # caller may hand ownership over explicitly; those are closed, in reverse
         # order, only once a shutdown settles every subsystem.
@@ -1264,6 +1266,19 @@ class CayuApp(
         for closure_store in closure_stores:
             if not isinstance(getattr(closure_store, "store_id", None), str):
                 raise TypeError("session_closure_stores must expose a string store_id.")
+        from cayu.storage.application import ApplicationStores
+
+        # Handed-over stores whose session store the app runs on; parts built
+        # from the app reach them through ``application_stores``.
+        self._application_stores = next(
+            (
+                resource
+                for resource in owned_resources
+                if isinstance(resource, ApplicationStores)
+                and resource.session_store is self.session_store
+            ),
+            None,
+        )
         self._task_store = task_store
         self._task_progress_store = task_progress_store
         self._notice_store = notice_store
@@ -6237,6 +6252,20 @@ class CayuApp(
         """Return the application default environment; an agent's own default overrides it."""
 
         return self._environment_registry.default_name
+
+    @property
+    def application_stores(self) -> ApplicationStores | None:
+        """The ``ApplicationStores`` this app was built on, or ``None``.
+
+        Set when ``owned_resources`` hands over an ``ApplicationStores`` whose
+        ``session_store`` is the app's, as generated projects do, so a worker,
+        router or tool given the app can call ``knowledge_store_for(scope)`` on
+        the same database and pool. The app still closes them at shutdown; parts
+        must not close them. ``None`` when the app runs on stores it was given
+        without that handover.
+        """
+
+        return self._application_stores
 
     @property
     def task_store(self) -> TaskStore | None:
