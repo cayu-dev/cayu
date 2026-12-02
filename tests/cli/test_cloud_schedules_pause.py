@@ -111,7 +111,7 @@ def test_service_pause_sends_the_reason_and_answers_who_paused(
     fake = cloud({("POST", f"{_APP}/service/pause"): httpx.Response(200, json=service)})
 
     code, output = _run(
-        ["service", "pause", "--application", "acme-scout", "--reason", "Cleaning up data"],
+        ["service", "pause", "--application", "acme-agent", "--reason", "Cleaning up data"],
         capsys,
     )
 
@@ -127,7 +127,7 @@ def test_service_pause_with_a_reason_warns_when_cloud_does_not_record_it(
     service = {"status": "running", "paused": True, "paused_at": "2026-10-26T18:00:00Z"}
     cloud({("POST", f"{_APP}/service/pause"): httpx.Response(200, json=service)})
 
-    code = main(["cloud", "service", "pause", "--application", "acme-scout", "--reason", "Cleanup"])
+    code = main(["cloud", "service", "pause", "--application", "acme-agent", "--reason", "Cleanup"])
 
     captured = capsys.readouterr()
     assert code == 0
@@ -151,7 +151,7 @@ def test_service_pause_passes_clouds_refusal_of_the_reason_through(
     cloud({("POST", f"{_APP}/service/pause"): httpx.Response(422, json=refusal)})
 
     code, output = _run(
-        ["service", "pause", "--application", "acme-scout", "--reason", "x" * 5000], capsys
+        ["service", "pause", "--application", "acme-agent", "--reason", "x" * 5000], capsys
     )
 
     assert code == 2
