@@ -331,10 +331,43 @@ answers `unsupported`. A receipt whose `structured` names `repository`,
 it isn't the call's. A lookup that finds nothing is `not_found`, and a GitHub
 failure on the way is raised; either way the call stays unknown. A lookup
 still reading when the runtime's wait ends stops there and raises
-`CommentLookupIncomplete`. The toolkit's
-other writes (`github_rerun_failed_jobs`, `github_update_branch`,
-`github_merge_pull`) and `snowflake_execute` carry no reconciler yet, so a
-call of theirs left unknown stays unknown until the session is abandoned. Check it in GitHub or Snowflake by hand before deciding.
+`CommentLookupIncomplete`.
+
+The toolkit's other writes leave nothing that names the call, so their
+reconcilers read the state the context's `arguments` name, and a lookup without
+them is `unsupported`. `github_merge_pull` is `completed` when the pull request
+is merged by the tool's login at the call's `head_sha`, and a `conflict` when
+someone else merged it or it merged at another head. `github_update_branch` is
+`completed` when the head has a merge commit by the tool's login whose first
+parent is the call's `head_sha`; while the head is still `head_sha` it is
+`not_found` and `retryable`, since GitHub merges the base in after accepting.
+`github_rerun_failed_jobs` is `completed` when an attempt of the run was
+started by the tool's login at or after `dispatched_at`, and `unsupported`
+without it. GitHub refuses to rerun a run that hasn't finished, so an earlier
+rerun by the same login could pass for this call's only if GitHub's clock ran
+ahead of ours by that earlier attempt's whole run. A receipt repeating the
+tool's answer is checked against the same state, and is a `conflict` when the
+state doesn't bear it out. A lookup still reading when the runtime's wait ends
+raises `WriteLookupIncomplete`.
+
+`snowflake_execute` from `cayu.connectors.snowflake` appends a marker naming
+its call (`call_tag`, a digest of the idempotency key) to the query tag the
+statement would have had (the user's or the account's `QUERY_TAG`, which it
+reads first), and sets it for that request only. Snowflake takes a tag of at
+most 2,000 characters; when the user's tag leaves no room, the statement runs
+with that tag unchanged, and a lookup is `unsupported`. A lookup reads the
+connection user's `INFORMATION_SCHEMA.QUERY_HISTORY` for the earliest-started
+statement whose tag ends with the marker (a procedure's own statements carry its
+tag and start after it): first among those that ended from `dispatched_at` on or are
+still running, then those before it, since Snowflake states no bound on its
+clock's difference from ours. Each read covers at most the 10,000 statements
+Snowflake's `RESULT_LIMIT` allows, and one that reaches it without a match
+raises `StatementLookupIncomplete`, as does a read Snowflake refuses; the
+history keeps 7 days. A statement that succeeded settles the call `completed`;
+one that failed settles it `failed` with a `partial` observation, since a
+procedure may have committed part of its work; one still running is
+`not_found` and `retryable`. A receipt naming a `statement_handle` is checked
+against the statement the marker finds.
 
 ## Inspect a receipt-reconciliation target
 

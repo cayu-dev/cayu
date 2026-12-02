@@ -158,12 +158,6 @@ def test_registering_the_toolkit_registers_the_comment_reconciler() -> None:
         registered = tools["github_comment"].effect_reconciler
         assert registered is not None
         assert registered.material()["supports_lookup"] is looks_up
-        # The other writes leave nothing on GitHub that names their call.
-        assert all(
-            tool.effect_reconciler is None
-            for tool_name, tool in tools.items()
-            if tool_name != "github_comment"
-        )
 
 
 def test_a_lookup_finds_the_calls_comment_by_the_tools_login_and_never_writes() -> None:

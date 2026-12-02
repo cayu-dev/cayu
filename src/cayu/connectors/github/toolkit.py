@@ -124,6 +124,7 @@ def tools(
     """
 
     from cayu.connectors.github._reconciler import comment_reconciler
+    from cayu.connectors.github._write_reconcilers import write_reconciler
 
     resolved = _common.resolved_client(client)
     gh = None if resolved is None else GitHubClient(resolved, slot)
@@ -136,13 +137,14 @@ def tools(
         writes = gh
         if resolved is not None and write_slot is not None and write_slot != slot:
             writes = GitHubClient(resolved, write_slot)
+        named = None if allowed is None else tuple(allowed.values())
         comment = _Comment(writes, allowed, reviewer_app, plain=plain_comments)
-        comment.tool_effect_reconciler = comment_reconciler(
-            writes, None if allowed is None else tuple(allowed.values())
-        )
+        comment.tool_effect_reconciler = comment_reconciler(writes, named)
         made.append(comment)
-        kinds = (_RerunFailedJobs, _UpdateBranch, _MergePull)
-        made.extend(kind(writes, allowed, reviewer_app) for kind in kinds)
+        for kind in (_RerunFailedJobs, _UpdateBranch, _MergePull):
+            write = kind(writes, allowed, reviewer_app)
+            write.tool_effect_reconciler = write_reconciler(kind.NAME, writes, named)
+            made.append(write)
     return [
         _common.declaring(
             tool,

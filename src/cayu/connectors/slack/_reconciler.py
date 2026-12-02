@@ -194,11 +194,11 @@ class _Lookup:
         """
 
         if thread_ts is None:
-            method, items = "conversations.history", "messages"
+            method = "conversations.history"
             query = {"channel": channel, "include_all_metadata": "true"}
             what = f"the history of {channel}"
         else:
-            method, items = "conversations.replies", "messages"
+            method = "conversations.replies"
             query = {"channel": channel, "ts": thread_ts, "include_all_metadata": "true"}
             what = f"the thread {thread_ts} in {channel}"
         if dispatched_at is None:
@@ -211,7 +211,7 @@ class _Lookup:
                 {**query, "latest": since, "inclusive": "true"},
             ]
         for part in parts:
-            async for message in self._pages(method, part, items, what):
+            async for message in self._pages(method, part, "messages", what):
                 if posted_by_call(message, key):
                     return _found(channel, message)
         return None

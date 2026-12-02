@@ -4,6 +4,11 @@ A statement is submitted asynchronously with a request ID derived from the call'
 key and ``retry=true``, so Snowflake can answer a retried call with the first submission's
 result instead of running the statement again. The tool reads the statement's handle until it
 finishes or the tool's time runs out, and cancels it then.
+
+``snowflake_execute`` also tags its statement with a marker naming the call (``call_tag``),
+appended to the query tag the statement would have had, so a lookup can find the statement in
+Snowflake's query history after a restart. The tag is set for that one request, never for the
+user or the account.
 """
 
 from __future__ import annotations
@@ -16,7 +21,7 @@ import math
 import re
 import uuid
 import zlib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -64,6 +69,11 @@ _STATEMENTS = "/api/v2/statements"
 _HANDLE = re.compile(r"[0-9A-Za-z][0-9A-Za-z_-]{0,127}")
 _HEADERS = {"content-type": "application/json", "accept": "application/json"}
 _REQUEST_ID_NAMESPACE = b"cayu.connectors.snowflake.request-id.v1\x00"
+_CALL_TAG_NAMESPACE = b"cayu.connectors.snowflake.call-tag.v1\x00"
+#: The longest query tag Snowflake takes: its documented maximum for the QUERY_TAG parameter.
+MAX_QUERY_TAG_CHARACTERS = 2_000
+#: Reads the query tag a statement of this user would carry: the user's, else the account's.
+_CURRENT_TAG = "SHOW PARAMETERS LIKE 'QUERY_TAG' IN SESSION"
 
 #: Broker refusals a read of a running statement tries again: the call didn't get through.
 _TRANSIENT_CODES = frozenset({None, "upstream_failed"})
@@ -125,9 +135,13 @@ def tools(
         timeout_seconds=float(timeout_seconds),
         context=context,
     )
+    from cayu.connectors.snowflake._reconciler import statement_reconciler
+
     made: list[_SnowflakeTool] = [_Query(settings)]
     if include_writes is True:
-        made.append(_Execute(replace(settings, slot=write_slot)))
+        execute = _Execute(replace(settings, slot=write_slot))
+        execute.tool_effect_reconciler = statement_reconciler(execute.settings)
+        made.append(execute)
     return [
         _common.declaring(
             tool,
@@ -187,6 +201,23 @@ def _request_id(idempotency_key: str | None) -> str:
     return str(uuid.UUID(bytes=digest[:16], version=4))
 
 
+def call_tag(idempotency_key: str) -> str:
+    """The marker naming the call with ``idempotency_key`` in its statement's query tag: a
+    digest of the key, never the key itself."""
+
+    digest = hashlib.sha256(_CALL_TAG_NAMESPACE + idempotency_key.encode()).hexdigest()
+    return f"cayu.call:{digest}"
+
+
+def tagged(current: str, marker: str) -> str | None:
+    """``current`` with ``marker`` appended, or None when that is longer than Snowflake takes.
+    The author's tag is never cut to make room: the statement then runs with it unchanged and
+    without the marker, so a lookup can't find it and its call stays for a person to settle."""
+
+    joined = f"{current} {marker}" if current else marker
+    return joined if len(joined) <= MAX_QUERY_TAG_CHARACTERS else None
+
+
 class _Statement:
     """One call's statement, from submission to its bounded answer."""
 
@@ -216,18 +247,45 @@ class _Statement:
                 self._settings.slot, method, path, query=query, headers=_HEADERS, body=body
             )
 
+    async def current_tag(self, context: Mapping[str, str]) -> str | ToolResult:
+        """The query tag a statement would carry, or why it couldn't be read."""
+
+        result = await self.run(_CURRENT_TAG, str(uuid.uuid4()), context, write=False)
+        if result.is_error:
+            return result
+        answer = result.structured or {}
+        names = [column.get("name") for column in answer.get("columns") or []]
+        rows = answer.get("rows") or []
+        if "value" not in names or not rows or not isinstance(rows[0], Sequence):
+            return _common.error_result(
+                "upstream_invalid_response",
+                "Snowflake's answer doesn't say the statement's query tag.",
+                _common.TEMPORARY,
+            )
+        value = rows[0][names.index("value")]
+        return value if isinstance(value, str) else ""
+
     async def run(
-        self, statement: str, request: str, context: Mapping[str, str], *, write: bool
+        self,
+        statement: str,
+        request: str,
+        context: Mapping[str, str],
+        *,
+        write: bool,
+        query_tag: str | None = None,
     ) -> ToolResult:
         """The statement's bounded answer. A ``write`` whose submission may have reached
         Snowflake fails ``ambiguous``: a retry of the same call is deduplicated by its request
-        ID, but a new call would run it again."""
+        ID, but a new call would run it again. ``query_tag`` is set for this request only."""
 
+        parameters = {"MULTI_STATEMENT_COUNT": "1"}
+        if query_tag is not None:
+            parameters["QUERY_TAG"] = query_tag
         body = {
             "statement": statement,
             # Snowflake stops the statement itself shortly after the tool would cancel it.
             "timeout": math.ceil(self._budget + _CANCEL_SECONDS),
-            "parameters": {"MULTI_STATEMENT_COUNT": "1"},
+            "parameters": parameters,
             **context,
         }
         try:
@@ -577,8 +635,20 @@ class _SnowflakeTool(Tool):
                 "deadline_too_close",
                 "The run's deadline leaves no time to run a statement.",
             )
-        return await _Statement(self._settings, client, budget).run(
-            statement, _request_id(ctx.idempotency_key), context, write=not reads
+        run = _Statement(self._settings, client, budget)
+        query_tag = None
+        if not self.reads_only and ctx.idempotency_key is not None:
+            current = await run.current_tag(context)
+            if isinstance(current, ToolResult):
+                # Nothing ran yet: the call failed before its statement.
+                return current
+            query_tag = tagged(current, call_tag(ctx.idempotency_key))
+        return await run.run(
+            statement,
+            _request_id(ctx.idempotency_key),
+            context,
+            write=not reads,
+            query_tag=query_tag,
         )
 
 

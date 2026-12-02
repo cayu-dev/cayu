@@ -23,6 +23,7 @@ from tests.connector_broker_support import (
 from cayu.approvals import ToolArgumentReview
 from cayu.connections import LocalConnections, LocalSlot
 from cayu.connectors import slack, snowflake
+from cayu.connectors.snowflake import toolkit as snowflake_toolkit
 from cayu.connectors.snowflake.toolkit import _request_id
 from cayu.deadlines import ExecutionDeadline
 from cayu.tools import (
@@ -34,6 +35,18 @@ from cayu.tools import (
 )
 
 HANDLE = "01b2c3d4-0000-1111-0000-000000000001"
+
+
+@pytest.fixture(autouse=True)
+def untagged_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The user has no query tag of its own, known without a request."""
+
+    async def no_tag(self: Any, context: Any) -> str:
+        return ""
+
+    monkeypatch.setattr(snowflake_toolkit._Statement, "current_tag", no_tag)
+
+
 COLUMNS = [{"name": "ID", "type": "fixed", "nullable": False}, {"name": "NAME", "type": "text"}]
 
 

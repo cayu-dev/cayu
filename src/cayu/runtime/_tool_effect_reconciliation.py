@@ -10,7 +10,7 @@ from hashlib import sha256
 from typing import Any
 
 from cayu._task_wait import unexpected_child_cancellation_error
-from cayu._validation import canonical_bounded_durable_json_bytes, copy_durable_json_object
+from cayu._validation import canonical_bounded_durable_json_bytes
 from cayu.runtime._tool_effect_state import ToolEffectConflict, ToolEffectRecord, _copy_model
 from cayu.runtime.tool_effects import (
     TOOL_EFFECT_RECEIPT_MAX_BYTES,
@@ -378,15 +378,15 @@ class ToolEffectReconciliationOwner:
 
 
 def _matching_arguments(arguments: Mapping[str, Any] | None, digest: str) -> dict[str, Any] | None:
-    """A detached copy of ``arguments`` when they are the call's own, else ``None``."""
+    """``arguments`` when they are the call's own, else ``None``; the context detaches them."""
     if arguments is None:
         return None
+    candidate = dict(arguments)
     try:
-        copied = copy_durable_json_object(dict(arguments), "effect_arguments")
-        matches = tool_effect_arguments_digest(copied) == digest
+        matches = tool_effect_arguments_digest(candidate) == digest
     except (TypeError, ValueError):
         return None
-    return copied if matches else None
+    return candidate if matches else None
 
 
 def _unsupported() -> ToolEffectReconciliationResult:

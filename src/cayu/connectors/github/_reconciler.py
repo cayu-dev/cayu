@@ -230,13 +230,30 @@ def _named_comment(
 def _completed(
     context: ToolEffectReconciliationContext, answer: Mapping[str, Any]
 ) -> ToolEffectReconciliationResult:
-    structured = dict(answer)
+    return _settled(
+        context,
+        schema=RECEIPT_SCHEMA,
+        receipt_id=f"{answer['repository']}/comments/{answer['id']}",
+        structured=answer,
+    )
+
+
+def _settled(
+    context: ToolEffectReconciliationContext,
+    *,
+    schema: str,
+    receipt_id: str,
+    structured: Mapping[str, Any],
+) -> ToolEffectReconciliationResult:
+    """The call completed, with the tool's own ``structured`` answer."""
+
+    structured = dict(structured)
     return ToolEffectReconciliationResult(
         outcome="completed",
         observation="sent",
         receipt=ToolEffectReceipt(
-            receipt_id=f"{structured['repository']}/comments/{structured['id']}",
-            receipt_schema=RECEIPT_SCHEMA,
+            receipt_id=receipt_id,
+            receipt_schema=schema,
             receipt_schema_version=1,
             tool_call_id=context.tool_call_id,
             idempotency_key=context.idempotency_key,

@@ -267,6 +267,14 @@ the SQL with its database and schema for `snowflake_execute`.
   cancels it. Either answer names the `statement_handle` and whether the cancel was confirmed.
   Snowflake's own statement timeout is set just past the tool's, in case the cancel never
   arrives.
+- **Unknown outcomes.** `snowflake_execute` carries a reconciler. Before a call with an
+  idempotency key, the tool reads the query tag its statement would carry and appends a marker
+  naming the call, set for that one request, so a lookup can find the statement in the query
+  history. The author's tag is never cut: when the marker doesn't fit in Snowflake's 2,000
+  characters, the statement runs with the tag as it was and the call can't be looked up. A tag
+  that can't be read fails the call before its statement runs. The
+  [tool-effects guide](../src/cayu/guides/tool-effects.md#register-a-reconciler) says what a
+  lookup reads.
 - **Suppliers' banks.** A supplier's number and its business partner's often differ, so
   `include_bank` finds each supplier's partner in `A_BusinessPartner` by its `Supplier` field and
   reads the partner's expanded `to_BusinessPartnerBank`. A supplier whose partner isn't found, or
@@ -709,7 +717,10 @@ method, the run id and head of a rerun, or the body of a comment.
   and a lookup (`reconcile_tool_effect` with `lookup=True`) reads the comments of the
   `repositories` the toolkit was given for one with that marker by the login the tool writes
   as. Without `repositories` the lookup is `unsupported` and only a receipt naming the comment
-  is checked. The rerun, branch update and merge tools carry none yet (see the
+  is checked. The rerun, branch update and merge tools carry one too, which reads what the
+  call's own arguments name: whether the pull request was merged by the tool's login at the
+  call's head, whether the head has the tool's merge commit on the call's head, or whether the
+  tool's login started an attempt of the run after the call was dispatched (see the
   [tool-effects guide](../src/cayu/guides/tool-effects.md#register-a-reconciler)).
 
 ## Errors
