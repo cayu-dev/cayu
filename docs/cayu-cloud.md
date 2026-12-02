@@ -860,6 +860,56 @@ manifest names or the one `--application` selects instead, as `cayu cloud deploy
 and takes `--no-promote`. It refuses a ref or a named connection with
 `repository_build_unsupported` before anything is created.
 
+### A deploy that would drop a promoted Compound change
+
+A change a person approved from a [Compound mission](#compound-missions) and promoted runs in
+the Agent, but it isn't in the source you deploy from until you put it there. So that the next
+deploy doesn't undo it unnoticed, Cayu Cloud compares each deploy's source with the Agent's
+promoted changes, for a local directory and a repository alike, and refuses one that doesn't
+hold a change exactly as it was promoted at every path it changed. The check compares content
+only: an edit of the same file counts as dropping the change until a deploy has carried it
+once; after that, Cloud stops checking that change. A refused deploy creates nothing:
+
+```json
+{"ok": false, "error": {
+  "category": "api_request_rejected",
+  "code": "drops_kept_change",
+  "message": "This source would drop change 3f9c...e21a of mission m-4d2a9b7c1e0f5a3b, promoted in Release dep_7k2m9 (prompts/triage.md). ... Nothing was deployed. ...",
+  "changes": [{"change_id": "3f9c...e21a", "mission_id": "m-4d2a9b7c1e0f5a3b",
+               "release_id": "dep_7k2m9", "paths": ["prompts/triage.md"], "paths_total": 1}],
+  "next": {
+    "keep": ["cayu cloud compound changes pull m-4d2a9b7c1e0f5a3b 3f9c...e21a"],
+    "drop": "cayu cloud deploy --acknowledge-dropped-change 3f9c...e21a ."
+  }
+}}
+```
+
+(The ids are shortened here; the output has them in full.) `changes` names each change, its
+mission, the Release that promoted it and up to 20 of its paths (`paths_total` counts them
+all). `next` has the two ways forward as commands to run. They are rebuilt from the deploy's
+own options, shell-quoted, and never repeat a user name or password in a URL. They name the
+Organization the deploy acted in, and a context or API key file the environment chose, by their
+flags; `note` names `CAYU_CLOUD_API_URL` or `CAYU_CLOUD_API_KEY` when a command still relies on
+it, and says what to run instead when a credential was left out or a command can't be shown:
+
+- **Keep it** (`next.keep`): `cayu cloud compound changes pull MISSION_ID CHANGE_ID` writes
+  the change into your git checkout as a commit on a new branch; merge it and deploy again.
+  For a repository Cloud builds, pull it in a checkout of that repository (with `--path` set to
+  the manifest's directory when it isn't the root) and push it.
+- **Drop it on purpose** (`next.drop`): the same deploy with `--acknowledge-dropped-change
+  CHANGE_ID` for each change (repeatable, the full 64-character id, at most 32 in one deploy).
+  Cloud records that you dropped it, on the new Release and on the one that promoted the
+  change, and stops checking it.
+
+Only a signed-in person can acknowledge a change: an Organization API key that sends
+`--acknowledge-dropped-change` is refused with `person_required`. So a deploy from CI with an
+API key stays refused until a person deploys once with the flag, or the change reaches the
+source CI deploys. A Cayu Cloud that doesn't check promoted changes has nothing to
+acknowledge: it rejects the flag, and the deploy stops with
+`dropped_change_acknowledgement_unsupported` instead of deploying without it; run it again
+without the flag. Without the flag a deploy sends nothing new, so it deploys to such a Cloud as
+before.
+
 ### The release smoke test
 
 Before a Release can serve, Cloud starts each distinct process command (the
@@ -4614,7 +4664,10 @@ cayu cloud compound changes pull MISSION_ID CHANGE_ID
   candidate Release of one, promotable for `--expires-in-seconds` (7 days by default) with
   `cayu cloud deployment promote`, and `changes reject --reason TEXT` turns it down.
 - **Taking a change into your source.** A kept change lives in Cayu Cloud until it reaches
-  the Agent's source, and the next `cayu cloud deploy` from a checkout without it drops it.
+  the Agent's source, and the next `cayu cloud deploy` from a checkout without it drops it;
+  once the change is promoted, Cloud refuses that deploy until the change is in the source or
+  a person drops it on purpose ([A deploy that would drop a promoted Compound
+  change](#a-deploy-that-would-drop-a-promoted-compound-change)).
   `changes pull` records it in the git repository of the project directory (`--path`, `.` by
   default, as `cayu cloud deploy` takes it) as one commit on a new branch, `compound/` and the
   change id's first 12 characters unless `--branch NAME` says otherwise. The commit's parent

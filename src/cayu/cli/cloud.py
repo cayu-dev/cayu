@@ -104,6 +104,14 @@ from cayu.cli._cloud_features import _reworded, add_features_parser, features_co
 from cayu.cli._cloud_gateway import add_gateway_parser, gateway_command
 from cayu.cli._cloud_inbox import DECISIONS as INBOX_DECISIONS
 from cayu.cli._cloud_inbox import add_inbox_parser, inbox_command
+from cayu.cli._cloud_kept_changes import (
+    KeptChangeRefusalError,
+    acknowledged_changes,
+    acknowledgement_payload,
+    add_acknowledge_dropped_change_argument,
+    raise_acknowledgement_unsupported,
+    raise_kept_change_refusal,
+)
 from cayu.cli._cloud_organization_limits import WRITES as ORGANIZATION_LIMIT_WRITES
 from cayu.cli._cloud_organization_limits import (
     add_organization_limits_parser,
@@ -1087,6 +1095,7 @@ def _cloud_failure(
         (
             _CloudDeployCheckError,
             _CloudRepositoryRefusalError,
+            KeptChangeRefusalError,
             AgentOrganizationError,
             CompassWriteError,
             CloudWriteError,
@@ -1473,6 +1482,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
         ),
     )
     _add_acknowledge_breaking_argument(deploy)
+    add_acknowledge_dropped_change_argument(deploy)
     _add_session_choice_arguments(deploy)
     deploy.add_argument("--poll-seconds", type=_positive_finite_seconds, default=5.0)
     deploy.add_argument("--wait-seconds", type=_positive_finite_seconds, default=1800.0)
@@ -3863,6 +3873,7 @@ def _repository_idempotency_key(
     preview: RepositoryPreview,
     acknowledge_breaking: Sequence[int],
     session_choice: dict[str, Any] | None,
+    acknowledge_dropped: Sequence[str] = (),
 ) -> str:
     """The key of a repository build: the same commit, manifest and choices replay their
     Release, as a local deploy of unchanged source does."""
@@ -3878,7 +3889,13 @@ def _repository_idempotency_key(
             preview.source.manifest_path,
             sorted(set(acknowledge_breaking)),
             session_choice,
-        ],
+        ]
+        # Only when given, so a deploy without them keeps the key it always had.
+        + (
+            [{"acknowledge_dropped_changes": sorted(set(acknowledge_dropped))}]
+            if acknowledge_dropped
+            else []
+        ),
         ensure_ascii=True,
         separators=(",", ":"),
         sort_keys=True,
@@ -3893,6 +3910,7 @@ def _submit_repository_build(
     preview: RepositoryPreview,
     payload: dict[str, Any] | None,
     idempotency_key: str,
+    explain: Callable[[CloudApiError], None],
 ) -> tuple[dict[str, Any], bool]:
     """Ask Cloud to build the Agent's Release from the previewed commit, and whether the
     Release is one Cloud built from it before, taken up as a local deploy takes up its earlier
@@ -3907,6 +3925,8 @@ def _submit_repository_build(
             idempotency_key=idempotency_key,
         )
     except CloudApiError as exc:
+        # Refusals of the deploy itself, before any Cloud's repository refusal is read.
+        explain(exc)
         key_reused = exc.status_code == 409 and exc.code in {None, "idempotency_conflict"}
         if exc.code != "release_exists" and not key_reused:
             _raise_repository_refusal(exc, source=preview.source, agent=application_id)
@@ -4136,6 +4156,23 @@ def _deploy(
     correlation_id = _correlation_id("deploy")
     acknowledged = _acknowledged_revisions(arguments)
     acknowledgement = _acknowledgement_payload(acknowledged)
+    # Promoted Compound changes this source drops on purpose. Sent only where a Release is
+    # created, under a key that names them, so a repeat of this command replays exactly this
+    # request; a retry of a Release isn't checked for them, so it never carries them.
+    dropped = acknowledged_changes(arguments)
+    dropped_payload = acknowledgement_payload(dropped)
+
+    def explain_refusal(exc: CloudApiError) -> None:
+        raise_acknowledgement_unsupported(exc)
+        prefix, relied_on = _suggestion_prefix(arguments)
+        raise_kept_change_refusal(
+            exc,
+            deploy_command=_deploy_command(arguments, prefix),
+            pull_command=prefix,
+            pull_options=_pull_options(arguments, project),
+            relied_on=relied_on,
+        )
+
     # Every explicit choice, including default wait, goes to create/retry/promote.
     # Its presence also belongs in the key because it overrides source consent.
     session_choice = _session_choice(arguments)
@@ -4152,13 +4189,15 @@ def _deploy(
             preview=project,
             acknowledge_breaking=acknowledged,
             session_choice=session_choice,
+            acknowledge_dropped=dropped,
         )
         deployment, acknowledge_existing = _submit_repository_build(
             client,
             application_id=str(application["id"]),
             preview=project,
-            payload=retry_payload,
+            payload={**(retry_payload or {}), **(dropped_payload or {})} or None,
             idempotency_key=source_key,
+            explain=explain_refusal,
         )
         has_processes = _release_has_processes(deployment)
         running_tasks = _running_tasks_before_deploy(
@@ -4211,6 +4250,7 @@ def _deploy(
             **(acknowledgement or {}),
             **(session_payload or {}),
             **({} if candidate is None else {"candidate": candidate}),
+            **(dropped_payload or {}),
         }
         unacknowledged_payload = project.manifest.deployment_payload(
             repository=repository,
@@ -4223,6 +4263,7 @@ def _deploy(
             acknowledge_breaking=acknowledged,
             session_choice=session_choice,
             candidate=candidate,
+            acknowledge_dropped=dropped,
         )
         try:
             deployment = _create_release(
@@ -4233,6 +4274,7 @@ def _deploy(
                 idempotency_key=source_key,
             )
         except CloudApiError as exc:
+            explain_refusal(exc)
             _raise_unsupported_database(exc)
             _raise_unsupported_schedule_timezone(exc)
             if staging:
@@ -5279,6 +5321,7 @@ def _deployment_idempotency_key(
     acknowledge_breaking: Sequence[int] = (),
     session_choice: dict[str, Any] | None = None,
     candidate: dict[str, Any] | None = None,
+    acknowledge_dropped: Sequence[str] = (),
 ) -> str:
     # Presence is authority: explicit default wait overrides source consent, whereas
     # omission allows Cloud to consult it. Every supplied choice belongs in the key.
@@ -5286,7 +5329,12 @@ def _deployment_idempotency_key(
         [application_id, version, revision]
         + ([sorted(set(acknowledge_breaking))] if acknowledge_breaking else [])
         + ([{"session_policy": session_choice}] if session_choice is not None else [])
-        + ([{"candidate": candidate}] if candidate is not None else []),
+        + ([{"candidate": candidate}] if candidate is not None else [])
+        + (
+            [{"acknowledge_dropped_changes": sorted(set(acknowledge_dropped))}]
+            if acknowledge_dropped
+            else []
+        ),
         ensure_ascii=True,
         separators=(",", ":"),
         sort_keys=True,
@@ -8108,6 +8156,113 @@ def _cloud_recovery_arguments(arguments: argparse.Namespace) -> tuple[str, ...]:
     return tuple(result)
 
 
+def _suggestion_prefix(arguments: argparse.Namespace) -> tuple[tuple[str, ...], list[str]]:
+    """`cayu cloud` and the options that make a suggested command act where this one did,
+    whatever selected it: the Organization it acted in, and a context or API key file chosen
+    through the environment, each by its flag. A key file is named by its path, never read.
+    Also the names of the variables a suggestion still relies on, which no flag repeats (an
+    API URL, or an API key given by value, which is never repeated); never their values."""
+
+    words = list(_cloud_recovery_arguments(arguments))
+    context = os.environ.get("CAYU_CLOUD_CONTEXT")
+    if getattr(arguments, "context", None) is None and context:
+        words[:0] = ["--context", context]
+    key_file = os.environ.get("CAYU_CLOUD_API_KEY_FILE")
+    if getattr(arguments, "api_key_file", None) is None and key_file:
+        words[:0] = ["--api-key-file", key_file]
+    relied_on = [
+        name for name in ("CAYU_CLOUD_API_URL", "CAYU_CLOUD_API_KEY") if os.environ.get(name)
+    ]
+    return ("cayu", "cloud", *words), relied_on
+
+
+def _deploy_command(
+    arguments: argparse.Namespace, prefix: Sequence[str] = ("cayu", "cloud")
+) -> tuple[str, ...]:
+    """This deploy again, for a next step that repeats it, rebuilt from its parsed options:
+    only `deploy`'s own options and Cloud options, never the words as typed. Timing options
+    left at their defaults are left out."""
+
+    def option(flag: str, value: object) -> list[str]:
+        # A value that could be read as an option is joined to its flag.
+        text = str(value)
+        return [f"{flag}={text}"] if text.startswith("-") else [flag, text]
+
+    def given(flag: str, value: object) -> list[str]:
+        return [] if value is None else option(flag, value)
+
+    def each(flag: str, values: Sequence[object] | None) -> list[str]:
+        return [item for value in values or () for item in option(flag, value)]
+
+    switches = {
+        "--no-wait": "no_wait",
+        "--no-wait-live": "no_wait_live",
+        "--no-promote": "no_promote",
+        "--skip-deploy-check": "skip_deploy_check",
+        "--paused": "paused",
+        "--no-git-provenance": "no_git_provenance",
+    }
+    source = str(getattr(arguments, "source", "."))
+    receipts = [
+        f"{receipt_id}={fingerprint}"
+        for receipt_id, fingerprint in getattr(arguments, "receipt", None) or ()
+    ]
+    return (
+        *prefix,
+        "deploy",
+        *given("--manifest-path", getattr(arguments, "manifest", None)),
+        *given("--ref", getattr(arguments, "ref", None)),
+        *given("--revision", getattr(arguments, "revision", None)),
+        *given("--connection", getattr(arguments, "connection", None)),
+        *given("--application", getattr(arguments, "application", None)),
+        *(flag for flag, name in switches.items() if getattr(arguments, name, False)),
+        *([] if getattr(arguments, "retry_failed", True) else ["--no-retry-failed"]),
+        *given("--evaluated-against", getattr(arguments, "evaluated_against", None)),
+        *given("--expires-in-seconds", getattr(arguments, "expires_in_seconds", None)),
+        *given("--snapshot-root", getattr(arguments, "snapshot_root", None)),
+        *given("--brief", getattr(arguments, "brief", None)),
+        *each("--requirement", getattr(arguments, "requirement", None)),
+        *each("--receipt", receipts),
+        *each("--acknowledge-breaking", _acknowledged_revisions(arguments)),
+        *given("--session-policy", getattr(arguments, "session_policy", None)),
+        *given("--session-wait-seconds", getattr(arguments, "session_wait_seconds", None)),
+        *each("--acknowledge-session", getattr(arguments, "acknowledge_session", None)),
+        *each("--acknowledge-dropped-change", acknowledged_changes(arguments)),
+        *(
+            given("--poll-seconds", arguments.poll_seconds)
+            if getattr(arguments, "poll_seconds", 5.0) != 5.0
+            else []
+        ),
+        *(
+            given("--wait-seconds", arguments.wait_seconds)
+            if getattr(arguments, "wait_seconds", 1800.0) != 1800.0
+            else []
+        ),
+        # Last, after `--` when it could be read as an option.
+        *(["--"] if source.startswith("-") else []),
+        source,
+    )
+
+
+def _pull_options(
+    arguments: argparse.Namespace, project: ResolvedCloudProject | RepositoryPreview
+) -> tuple[str, ...]:
+    """What `compound changes pull` needs to find the project directory a change's paths are
+    relative to: the local directory this deploy uploads, or, for a repository, the manifest's
+    directory in a checkout of it (Cloud builds that subdirectory); none for `.` or a
+    repository's root."""
+
+    if isinstance(project, RepositoryPreview):
+        directory = Path(project.source.manifest_path).parent.as_posix()
+    elif project.root is None:
+        directory = project.manifest_path.parent.as_posix()
+    else:
+        directory = str(getattr(arguments, "source", "."))
+    if directory == ".":
+        return ()
+    return ("--path", directory) if not directory.startswith("-") else (f"--path={directory}",)
+
+
 def _correlation_id(operation: str) -> str:
     return f"{operation}:{secrets.token_hex(12)}"
 
@@ -8146,6 +8301,7 @@ def _preflight_wait(arguments: argparse.Namespace) -> None:
 
 def _preflight_deploy_wait(arguments: argparse.Namespace) -> None:
     _acknowledged_revisions(arguments)
+    acknowledged_changes(arguments)
     _session_choice(arguments)
     if _requested_candidate(arguments) is not None and getattr(arguments, "paused", False):
         raise CloudCommandError(

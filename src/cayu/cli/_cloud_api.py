@@ -170,6 +170,9 @@ _REPORTED_API_REFUSALS = frozenset(
         (422, "compass_refused"),
         (422, "idempotency_key_required"),
         (502, "invalid_compass_record"),
+        # `cayu cloud deploy`: a source that would drop a promoted Compound change, whose
+        # `changes` name each one (an API key acknowledging one gets `person_required`, above).
+        (409, "drops_kept_change"),
         # `cayu cloud schedule runs`: an install whose platform can't list schedule runs.
         (501, "schedule_runs_unsupported"),
         # `cayu cloud eval run`: an evaluation service without isolated corpus runs, or an eval
