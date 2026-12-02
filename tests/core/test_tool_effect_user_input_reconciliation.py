@@ -128,6 +128,8 @@ def test_user_input_sibling_receipt_recovers_without_repeating_external_effect(
         class Reconciler:
             async def reconcile(self, *, context, receipt):
                 lookups.append(context.idempotency_key)
+                # The user-input path hands over the same arguments and dispatch time.
+                assert context.arguments == {} and context.dispatched_at is not None
                 if lookup_control in {"cancel", "deadline"} and len(lookups) == 1:
                     entered.set()
                     try:

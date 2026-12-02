@@ -235,6 +235,12 @@ def test_public_reconciliation_consumes_verified_outcome_without_external_replay
                     assert receipt.receipt_id == "external-receipt"
                     assert receipt.idempotency_key == calls[0]
                 assert context.idempotency_key == calls[0]
+                # Every recovery path hands over the call's own arguments and dispatch time.
+                assert context.arguments == {"value": 7}
+                dispatched = ToolEffectRecord.model_validate(
+                    await store.load_session_operation("receipt-public", store.effect_keys[0])
+                ).dispatched_at
+                assert dispatched is not None and context.dispatched_at == dispatched
                 starts = [
                     event
                     for event in await store.load_events("receipt-public")

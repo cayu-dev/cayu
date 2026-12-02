@@ -867,3 +867,49 @@ def test_stable_call_identity_does_not_hide_conflicting_intent(field, value, bac
                 await store.close()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_dispatch_time_is_stamped_once_and_kept_through_settlement(backend, tmp_path):
+    async def scenario():
+        store = (
+            InMemorySessionStore()
+            if backend == "memory"
+            else SQLiteSessionStore(str(tmp_path / "effects.db"))
+        )
+        intent = await _intent(store)
+        owner = ToolEffectStateOwner(store)
+        prepared = await owner.prepare(intent, run_epoch=0)
+        assert prepared.dispatched_at is None
+        before = datetime.now(UTC)
+        executing = await owner.transition(prepared, state="executing", run_epoch=0)
+        after = datetime.now(UTC)
+        assert executing.dispatched_at is not None
+        assert before <= executing.dispatched_at <= after
+        unknown = await owner.transition(executing, state="outcome_unknown", run_epoch=0)
+        event = _event(intent)
+        settled = await owner.transition(
+            unknown,
+            state="reconciled_completed",
+            terminal=_terminal(event, _receipt(intent)),
+            run_epoch=0,
+            events=(event,),
+        )
+        assert unknown.dispatched_at == settled.dispatched_at == executing.dispatched_at
+        assert await owner.load(intent) == settled
+        if backend == "sqlite":
+            await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_dispatch_time_requires_a_dispatch():
+    async def scenario():
+        store = InMemorySessionStore()
+        prepared = await ToolEffectStateOwner(store).prepare(await _intent(store), run_epoch=0)
+        with pytest.raises(ValueError, match="Dispatch time requires a consumed effect dispatch"):
+            ToolEffectRecord.model_validate(
+                {**prepared.model_dump(mode="json"), "dispatched_at": datetime.now(UTC)}
+            )
+
+    asyncio.run(scenario())

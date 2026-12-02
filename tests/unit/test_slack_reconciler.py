@@ -32,6 +32,7 @@ from cayu.runtime.tool_effects import (
     ToolEffectReconciliationRegistration,
     ToolEffectReconciliationRequest,
     ToolEffectReconciliationResult,
+    tool_effect_arguments_digest,
 )
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import SessionStatus
@@ -59,18 +60,13 @@ class FakeSlack:
             items = [{"id": id, "is_member": id in self.members} for id in self.channels]
             return _page(query, "channels", items)
         if method == "conversations.history":
-            messages = self.channels[query["channel"]]
-            if "oldest" in query:
-                messages = [item for item in messages if item["ts"] == query["oldest"]]
-            return _page(query, "messages", messages)
+            return _page(query, "messages", _between(query, self.channels[query["channel"]]))
         if method == "conversations.replies":
-            replies = self.threads.get(query["ts"], [])
-            if "oldest" in query:
-                replies = [item for item in replies if item["ts"] == query["oldest"]]
-            return _page(query, "messages", replies)
+            return _page(query, "messages", _between(query, self.threads.get(query["ts"], [])))
         if method == "chat.postMessage":
             body = sent.json()
-            message = {"ts": f"17000.{len(self.channels[body['channel']]) + 1}", "user": "UAPP"}
+            # Slack stamps the post with its clock when it arrives.
+            message = {"ts": f"{datetime.now(UTC).timestamp():.6f}", "user": "UAPP"}
             if "metadata" in body:
                 message["metadata"] = body["metadata"]
             self.channels[body["channel"]].insert(0, message)
@@ -83,6 +79,14 @@ class FakeSlack:
 
 def _ok(**body: Any) -> Answer:
     return Answer(body={"ok": True, **body})
+
+
+def _between(query: dict[str, Any], messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The messages from ``oldest`` to ``latest``, both included, as the lookups ask."""
+
+    assert query.get("inclusive", "true") == "true"
+    oldest, latest = float(query.get("oldest", "-inf")), float(query.get("latest", "inf"))
+    return [item for item in messages if oldest <= float(item["ts"]) <= latest]
 
 
 def _page(query: dict[str, Any], name: str, items: list[dict[str, Any]]) -> Answer:
@@ -113,7 +117,11 @@ def _post_tool(broker: FakeBroker) -> Tool:
 
 
 def _reconcile(
-    fake: FakeSlack, receipt: ToolEffectReceipt | None = None
+    fake: FakeSlack,
+    receipt: ToolEffectReceipt | None = None,
+    *,
+    arguments: dict[str, Any] | None = None,
+    dispatched_at: datetime | None = None,
 ) -> ToolEffectReconciliationResult:
     registration = _post_tool(fake.broker).tool_effect_reconciler
     assert registration is not None
@@ -128,8 +136,10 @@ def _reconcile(
         tool_name="slack_post_message",
         idempotency_key=KEY,
         intent_digest="a" * 64,
-        arguments_digest="b" * 64,
+        arguments_digest="b" * 64 if arguments is None else tool_effect_arguments_digest(arguments),
         record_revision=1,
+        arguments=arguments,
+        dispatched_at=dispatched_at,
     )
     result = asyncio.run(registered.operation(context=call_context, receipt=receipt))
     # What the runtime itself checks against the registered contract before settling.
@@ -351,6 +361,102 @@ def test_every_channels_first_page_is_read_before_any_older_page() -> None:
     assert all("cursor" not in sent.query for sent in histories)
 
 
+DISPATCHED = datetime.fromtimestamp(1000, UTC)
+
+
+def _histories(fake: FakeSlack) -> list[dict[str, Any]]:
+    return [sent.query for sent in fake.broker.sent if "history" in sent.path]
+
+
+def test_a_lookup_with_the_calls_arguments_reads_its_channel_from_the_dispatch_time() -> None:
+    older = [{"ts": f"{n}.0"} for n in range(900, 900 + 2 * MAX_PAGE_SIZE)]
+    fake = FakeSlack(
+        {"C1": [_posted("1000.5"), *older], "C2": [_posted("5.0")]}, members={"C1", "C2"}
+    )
+    result = _reconcile(fake, arguments={"channel": "C1", "text": "Hi"}, dispatched_at=DISPATCHED)
+
+    assert result.receipt is not None
+    assert result.receipt.structured == {"channel": "C1", "ts": "1000.5", "thread_ts": None}
+    # One page of the one channel, from the dispatch time: no channel list, no other channel.
+    assert fake.methods() == ["conversations.history"]
+    [history] = _histories(fake)
+    assert (history["channel"], history["oldest"]) == ("C1", "1000.000000")
+
+
+def test_a_lookup_with_a_thread_reads_only_that_threads_replies() -> None:
+    fake = FakeSlack({"C1": [{"ts": "900.0", "reply_users": ["UAPP"]}]}, members={"C1"})
+    fake.threads["900.0"] = [{"ts": "900.0"}, {"ts": "950.0"}, _posted("1000.5", thread_ts="900.0")]
+    result = _reconcile(
+        fake,
+        arguments={"channel": "C1", "thread_ts": "900.0", "text": "Hi"},
+        dispatched_at=DISPATCHED,
+    )
+
+    assert result.receipt is not None
+    assert result.receipt.structured == {"channel": "C1", "ts": "1000.5", "thread_ts": "900.0"}
+    assert fake.methods() == ["conversations.replies"]
+    assert fake.broker.sent[0].query["oldest"] == "1000.000000"
+
+
+def test_a_post_slack_stamped_before_our_dispatch_time_is_still_found() -> None:
+    # Slack's clock behind ours: its ts for the post is earlier than the dispatch time.
+    fake = FakeSlack({"C1": [{"ts": "1000.5"}, _posted("999.0")]}, members={"C1"})
+    result = _reconcile(fake, arguments={"channel": "C1", "text": "Hi"}, dispatched_at=DISPATCHED)
+
+    assert result.receipt is not None and result.receipt.structured["ts"] == "999.0"
+    first, second = _histories(fake)
+    assert first["oldest"] == second["latest"] == "1000.000000"
+
+
+def test_a_destination_without_the_post_is_read_whole_before_it_says_not_found() -> None:
+    fake = FakeSlack(
+        {"C1": [{"ts": "1000.5"}, _posted("999.0", key="another-call")], "C2": [_posted("5.0")]},
+        members={"C1", "C2"},
+    )
+    result = _reconcile(fake, arguments={"channel": "C1", "text": "Hi"}, dispatched_at=DISPATCHED)
+
+    assert (result.outcome, result.observation) == ("not_found", "outcome_unknown")
+    assert [query["channel"] for query in _histories(fake)] == ["C1", "C1"]
+    assert "conversations.list" not in fake.methods()
+
+
+def test_a_destination_without_a_dispatch_time_is_read_whole_newest_first() -> None:
+    fake = FakeSlack({"C1": [{"ts": "1000.5"}, _posted("999.0")]}, members={"C1"})
+    result = _reconcile(fake, arguments={"channel": "C1", "text": "Hi"})
+
+    assert result.receipt is not None and result.receipt.structured["ts"] == "999.0"
+    [history] = _histories(fake)
+    assert "oldest" not in history and "latest" not in history
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        None,
+        # A name can point at another channel after a rename; a user's ID posts to a DM.
+        {"channel": "#general", "text": "Hi"},
+        {"channel": "general", "text": "Hi"},
+        {"channel": "U123", "text": "Hi"},
+    ],
+)
+def test_a_lookup_without_a_channel_id_reads_every_member_channel(
+    arguments: dict[str, Any] | None,
+) -> None:
+    fake = FakeSlack({"C1": [{"ts": "1.0"}], "C2": [_posted("3.0")]}, members={"C1", "C2"})
+    result = _reconcile(fake, arguments=arguments, dispatched_at=DISPATCHED)
+
+    assert result.receipt is not None and result.receipt.structured["channel"] == "C2"
+    assert "conversations.list" in fake.methods()
+    assert all("oldest" not in query for query in _histories(fake))
+
+
+def test_a_destination_slack_refuses_says_so() -> None:
+    fake = FakeSlack({"C1": [_posted("1000.5")]}, members={"C1"})
+    fake.broker.connector = lambda sent: Answer(body={"ok": False, "error": "not_in_channel"})
+    with pytest.raises(SlackLookupIncomplete, match="Couldn't read the history of C1"):
+        _reconcile(fake, arguments={"channel": "C1", "text": "Hi"}, dispatched_at=DISPATCHED)
+
+
 def test_a_receipt_is_checked_against_the_message_it_names() -> None:
     fake = FakeSlack({"C1": [_posted("2.0"), _posted("1.0", key="another-call")]}, members=set())
     fake.threads["2.0"] = [_posted("2.0"), _posted("2.5", thread_ts="2.0")]
@@ -453,7 +559,12 @@ def test_a_post_the_worker_lost_is_settled_by_lookup_without_posting_again(raise
             await look_up()
 
             assert fake.methods().count("chat.postMessage") == 1
-            assert "conversations.history" in fake.methods()
+            # The runtime handed over the post's arguments and dispatch time: only its channel
+            # was read, from when it was sent.
+            assert "conversations.list" not in fake.methods()
+            histories = _histories(fake)
+            assert histories and {query["channel"] for query in histories} == {"C1"}
+            assert float(histories[-1]["oldest"]) <= float(fake.channels["C1"][0]["ts"])
             assert (await store.load("weekly")).status is SessionStatus.COMPLETED
             [result] = [
                 part
@@ -463,7 +574,7 @@ def test_a_post_the_worker_lost_is_settled_by_lookup_without_posting_again(raise
             ]
             assert json.loads(result.content) == {
                 "channel": "C1",
-                "ts": "17000.1",
+                "ts": fake.channels["C1"][0]["ts"],
                 "thread_ts": None,
             }
         finally:

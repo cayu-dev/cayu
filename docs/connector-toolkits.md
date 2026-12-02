@@ -209,8 +209,10 @@ reachable. Looking a user up by email needs the binding to hold `users:read.emai
 posts it again on its own. The tool carries a reconciler (`Tool.tool_effect_reconciler`), so
 registering it with an agent registers that too. Each post holds Slack message metadata naming
 its call by a digest of its idempotency key, and a lookup (`reconcile_tool_effect` with
-`lookup=True`) reads the channels the app is a member of for that message, which is why the
-tool also declares `channels:read` and `channels:history`. A post it finds settles the call as
+`lookup=True`) reads the channel or thread the call posted to, from when it was sent, for that
+message; when the call named its channel by name, or its arguments weren't kept intact, it reads
+every channel the app is a member of. That is why the tool also declares `channels:read` and
+`channels:history`. A post it finds settles the call as
 completed; one it doesn't find stays unknown, since Slack can't prove a message wasn't posted.
 The [tool-effects guide](../src/cayu/guides/tool-effects.md#register-a-reconciler) says what a
 lookup reads and how a receipt naming a message is checked.
@@ -707,8 +709,7 @@ method, the run id and head of a rerun, or the body of a comment.
   and a lookup (`reconcile_tool_effect` with `lookup=True`) reads the comments of the
   `repositories` the toolkit was given for one with that marker by the login the tool writes
   as. Without `repositories` the lookup is `unsupported` and only a receipt naming the comment
-  is checked. The rerun, branch update and merge tools carry none: GitHub keeps nothing that
-  names the call, and a reconciler isn't given the call's arguments (see the
+  is checked. The rerun, branch update and merge tools carry none yet (see the
   [tool-effects guide](../src/cayu/guides/tool-effects.md#register-a-reconciler)).
 
 ## Errors

@@ -1,16 +1,20 @@
 """Settling a ``slack_post_message`` call a restart left unknown, by asking Slack.
 
-Each post carries message metadata naming its call (``toolkit.call_metadata``). A lookup reads
-every public channel the app is a member of, all of each one's history and every thread the app
-replied in, and settles the call as completed when it finds that message. A receipt naming a
-message is checked the same way, by reading that message. Slack can't prove a message was never
-posted, so a lookup that read everything and found nothing leaves the call unknown; one that
-couldn't read everything raises ``SlackLookupIncomplete`` saying what it couldn't read and why.
+Each post carries message metadata naming its call (``toolkit.call_metadata``). When the runtime
+hands the reconciler the call's arguments and they name a channel by its ID, a lookup reads only
+that channel's history, or that thread's replies, from the call's dispatch time first and then
+the rest. Otherwise it reads every public channel the app is a member of, all of each one's
+history and every thread the app replied in. It settles the call as completed when it finds that
+message. A receipt naming a message is checked the same way, by reading that message. Slack can't
+prove a message was never posted, so a lookup that read everything and found nothing leaves the
+call unknown; one that couldn't read everything raises ``SlackLookupIncomplete`` saying what it
+couldn't read and why.
 """
 
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -41,6 +45,13 @@ _PAGE = str(MAX_PAGE_SIZE)
 #: A lookup may take as long as the runtime lets any reconciler wait, since it reads everything
 #: the app can see: the upper bound of ``ToolEffectReconcilerSpec.timeout_seconds``.
 LOOKUP_TIMEOUT_SECONDS = MAX_RECONCILER_TIMEOUT_SECONDS
+
+
+#: A conversation's ID (``C`` for a channel, ``G`` and ``D`` for group and direct messages), as
+#: opposed to its name, which holds no upper-case letters, or a user's ID (``U``, ``W``), which
+#: Slack turns into a direct message. A name can point at another channel after a rename, so only
+#: an ID narrows a lookup.
+_CONVERSATION_ID = re.compile(r"[CGD][A-Z0-9]+")
 
 
 class SlackLookupIncomplete(RuntimeError):
@@ -98,7 +109,11 @@ class PostMessageReconciler:
         key = context.idempotency_key
         lookup = _Lookup(self._client, self._slot, asyncio.get_running_loop().time())
         if receipt is None:
-            found = await lookup.search(key)
+            destination = _destination(context.arguments)
+            if destination is None:
+                found = await lookup.search(key)
+            else:
+                found = await lookup.search_destination(key, *destination, context.dispatched_at)
             if found is None:
                 return _unknown("not_found")
             return _completed(context, *found)
@@ -164,6 +179,41 @@ class _Lookup:
                     del cursors[channel]
                 else:
                     cursors[channel] = following
+        return None
+
+    async def search_destination(
+        self, key: str, channel: str, thread_ts: str | None, dispatched_at: datetime | None
+    ) -> tuple[str, str, str | None] | None:
+        """The post in the one channel or thread the call posted to.
+
+        Slack stamps a message's ``ts`` with its own clock when the post arrives, after the
+        runtime's clock read ``dispatched_at``. With the clocks in step the post is at or after
+        it, so that part is read first. Slack states no bound on how far its clock may be from
+        ours, so the part before it is read too before the lookup says the post isn't there:
+        the dispatch time only orders the reads, and clock skew can cost reads but never a post.
+        """
+
+        if thread_ts is None:
+            method, items = "conversations.history", "messages"
+            query = {"channel": channel, "include_all_metadata": "true"}
+            what = f"the history of {channel}"
+        else:
+            method, items = "conversations.replies", "messages"
+            query = {"channel": channel, "ts": thread_ts, "include_all_metadata": "true"}
+            what = f"the thread {thread_ts} in {channel}"
+        if dispatched_at is None:
+            parts = [query]
+        else:
+            # Slack's ts is seconds since the epoch with six decimal places.
+            since = f"{dispatched_at.timestamp():.6f}"
+            parts = [
+                {**query, "oldest": since, "inclusive": "true"},
+                {**query, "latest": since, "inclusive": "true"},
+            ]
+        for part in parts:
+            async for message in self._pages(method, part, items, what):
+                if posted_by_call(message, key):
+                    return _found(channel, message)
         return None
 
     async def read(
@@ -255,6 +305,19 @@ def _found(channel: str, message: Mapping[str, Any]) -> tuple[str, str, str | No
     thread_ts = message.get("thread_ts")
     ts = message["ts"]
     return channel, ts, thread_ts if isinstance(thread_ts, str) and thread_ts != ts else None
+
+
+def _destination(arguments: Mapping[str, Any] | None) -> tuple[str, str | None] | None:
+    """The channel ID and thread the call's arguments posted to, when they name them exactly."""
+
+    if arguments is None:
+        return None
+    channel, thread_ts = arguments.get("channel"), arguments.get("thread_ts")
+    if not (isinstance(channel, str) and _CONVERSATION_ID.fullmatch(channel)):
+        return None
+    if thread_ts is not None and not (isinstance(thread_ts, str) and thread_ts.strip()):
+        return None
+    return channel, thread_ts
 
 
 def _named_message(receipt: ToolEffectReceipt) -> tuple[str, str, str | None] | None:

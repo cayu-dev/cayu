@@ -271,8 +271,26 @@ tool, in `tools` or `proposal_tools`, registers it, and an entry in
 `tool_effect_reconcilers` replaces it. Tools that reach an agent another way
 (a fork controller's tools, a refreshed MCP toolset) can't bring one and are
 refused if they do. The
-reconciler gets the call's identity and its `idempotency_key`, never its
-arguments, so the tool must leave something downstream that the key finds.
+reconciler gets the call's identity and its `idempotency_key` in a
+`ToolEffectReconciliationContext`, so the tool must leave something downstream
+that the key finds. Every path that runs a reconciler (`reconcile_tool_effect`,
+the CLI, the server) passes the same context, with two lookup aids:
+
+- `arguments` are the call's own arguments, but only when the copy the runtime
+  kept hashes to the call's `arguments_digest`. They are `None` when they can't
+  be trusted to be what the tool ran with: redacted because they held a
+  registered secret, changed by approval or targeting, or unavailable. They can
+  still hold private data, so use them to find the effect and never log or
+  return them.
+- `dispatched_at` is when the runtime's clock marked the call as started, just
+  before the tool ran, or `None` for a call recorded before the runtime kept
+  it. The downstream system stamps the effect with its own clock, which may be
+  behind ours, so an effect can carry an earlier time than `dispatched_at`.
+  Read from it first, but don't treat it as a cut-off unless the downstream
+  system bounds its clock's difference from yours.
+
+A reconciler that gets `None` for either falls back to a lookup that doesn't
+need it.
 
 A reconciler never guesses. It answers `completed` only with positive evidence
 tied to the call, and leaves the call unknown (`not_found`, `conflict` or
@@ -280,9 +298,15 @@ tied to the call, and leaves the call unknown (`not_found`, `conflict` or
 
 `slack_post_message` from `cayu.connectors.slack` carries one. Each post holds
 Slack message metadata with a digest of the call's idempotency key (never the
-key). A lookup reads every public channel the app is a member of, all of each
-one's history and every thread in it the app replied in, a page at a time until
-Slack has no more, and settles the call as completed with the message it finds.
+key). When the context's `arguments` name the channel by its ID, a lookup reads
+only that channel's history, or with `thread_ts` only that thread's replies:
+first from `dispatched_at` on (Slack's `oldest`), then the part before it
+(`latest`), since Slack states no bound on how far its clock, which stamps a
+message's `ts`, may be from ours. Without them, or for a channel given by name
+(which a rename can point at another channel), it reads every public channel
+the app is a member of, all of each one's history and every thread in it the
+app replied in. Either way it reads a page at a time until Slack has no more,
+and settles the call as completed with the message it finds.
 It waits out each Slack rate limit (`Retry-After`) that ends within its wait,
 which is the longest `ToolEffectReconcilerSpec.timeout_seconds` allows. A
 receipt whose `structured` names `channel`, `ts` and `thread_ts` (null for a
@@ -309,10 +333,8 @@ failure on the way is raised; either way the call stays unknown. A lookup
 still reading when the runtime's wait ends stops there and raises
 `CommentLookupIncomplete`. The toolkit's
 other writes (`github_rerun_failed_jobs`, `github_update_branch`,
-`github_merge_pull`) and `snowflake_execute` carry no reconciler: nothing they
-leave downstream names the call, and a reconciler isn't given the call's
-arguments, so a call of theirs left unknown stays unknown until the session is
-abandoned. Check it in GitHub or Snowflake by hand before deciding.
+`github_merge_pull`) and `snowflake_execute` carry no reconciler yet, so a
+call of theirs left unknown stays unknown until the session is abandoned. Check it in GitHub or Snowflake by hand before deciding.
 
 ## Inspect a receipt-reconciliation target
 

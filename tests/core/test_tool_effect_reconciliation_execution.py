@@ -14,9 +14,11 @@ from cayu.runtime._tool_effect_reconciliation import (
 )
 from cayu.runtime._tool_effect_state import ToolEffectConflict, ToolEffectStateOwner
 from cayu.runtime.tool_effects import (
+    ToolEffectReconciliationContext,
     ToolEffectReconciliationRegistration,
     ToolEffectReconciliationRequest,
     ToolEffectReconciliationResult,
+    tool_effect_arguments_digest,
 )
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.tools._operation_boundary import InvocationOperationCapacityError
@@ -390,3 +392,71 @@ def _receipt_with_message(message):
         source="reconciler",
         observed_at=datetime(2026, 9, 8, tzinfo=UTC),
     )
+
+
+class _Capture:
+    def __init__(self):
+        self.contexts = []
+
+    async def reconcile(self, *, context, receipt):
+        self.contexts.append(context)
+        return ToolEffectReconciliationResult(outcome="not_found", observation="outcome_unknown")
+
+
+def test_reconciler_gets_the_calls_own_arguments_and_dispatch_time():
+    arguments = {"channel": "C1", "text": "private words"}
+
+    async def scenario():
+        callback = _Capture()
+        registered, record, request, _ = await _setup(callback)
+        # The fixture's intent binds a placeholder digest; bind these arguments instead.
+        intent = record.intent.model_copy(
+            update={"arguments_digest": tool_effect_arguments_digest(arguments)}
+        )
+        record = record.model_copy(update={"intent": intent})
+        owner = ToolEffectReconciliationOwner()
+        for supplied in (
+            arguments,
+            {**arguments, "text": "[REDACTED]"},
+            {**arguments, "channel": "C2"},
+            {"not": object()},
+            None,
+        ):
+            await owner.reconcile(
+                request=request,
+                record=record,
+                run_epoch=0,
+                registered=registered,
+                arguments=supplied,
+            )
+        own, redacted, changed, unserializable, absent = callback.contexts
+        assert own.arguments == arguments and own.arguments is not arguments
+        assert [redacted.arguments, changed.arguments] == [None, None]
+        assert [unserializable.arguments, absent.arguments] == [None, None]
+        assert {context.dispatched_at for context in callback.contexts} == {record.dispatched_at}
+        assert record.dispatched_at is not None
+        assert "private words" not in repr(own)
+        assert await owner.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_context_refuses_arguments_its_digest_does_not_bind():
+    context = ToolEffectReconciliationContext(
+        session_id="session",
+        session_instance_id="instance",
+        tool_round_id="round",
+        tool_call_id="call",
+        tool_name="post",
+        idempotency_key="key",
+        intent_digest="a" * 64,
+        arguments_digest=tool_effect_arguments_digest({"channel": "C1"}),
+        record_revision=1,
+    )
+    assert context.arguments is None and context.dispatched_at is None
+    fields = {name: getattr(context, name) for name in ToolEffectReconciliationContext.model_fields}
+    with pytest.raises(ValueError, match="differ from the call's digest"):
+        ToolEffectReconciliationContext(**{**fields, "arguments": {"channel": "C2"}})
+    assert ToolEffectReconciliationContext(
+        **{**fields, "arguments": {"channel": "C1"}}
+    ).arguments == {"channel": "C1"}

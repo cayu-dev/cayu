@@ -28,6 +28,7 @@ from cayu.runtime._tool_invocation.context import (
     _targeted_tool_invocation_payload,
 )
 from cayu.runtime._tool_invocation.resources import ToolInvocationCall
+from cayu.runtime.tool_effects import tool_effect_arguments_digest
 from cayu.sessions._tool_effect_intent import ToolEffectIntent
 from cayu.sessions.store import SessionStore
 from cayu.tools.base import (
@@ -154,12 +155,7 @@ class ToolInvocationDispatch:
                         "effect_schema",
                     )
                 ).hexdigest(),
-                arguments_digest=hashlib.sha256(
-                    canonical_durable_json_bytes(
-                        effective_tool_call.arguments,
-                        "effect_arguments",
-                    )
-                ).hexdigest(),
+                arguments_digest=tool_effect_arguments_digest(effective_tool_call.arguments),
                 approval_id=approval_id,
                 pause_id=input_id,
                 environment_name=environment_name,

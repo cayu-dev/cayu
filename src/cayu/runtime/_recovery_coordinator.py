@@ -9150,6 +9150,7 @@ class RecoveryCoordinator:
             record=record,
             run_epoch=source_run_epoch,
             registered=registered_tool.effect_reconciler,
+            arguments=pending_tool_call.arguments,
         )
         started = self._event_writer.prepare(
             event_with_execution_profile_authority(
@@ -9198,6 +9199,9 @@ class RecoveryCoordinator:
             record=record,
             run_epoch=source_run_epoch,
             registered=registered_tool.effect_reconciler,
+            # The paused round's copy; the owner passes it on only when it
+            # matches the intent's digest (redacted or changed copies don't).
+            arguments=pending_tool_call.arguments,
         )
         record = admitted
         receipt_redactor = _redactor_for_tool_calls(
