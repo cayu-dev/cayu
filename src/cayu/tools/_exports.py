@@ -214,6 +214,8 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "SearchTextTool": ("cayu.tools.search", "SearchTextTool"),
     "SessionReadAccess": ("cayu.tools.session_reads", "SessionReadAccess"),
     "SleepUntilTool": ("cayu.tools.sleep_until", "SleepUntilTool"),
+    "SaveItemsTool": ("cayu.tools.save_items", "SaveItemsTool"),
+    "ItemRefused": ("cayu.tools.save_items", "ItemRefused"),
     "PlanTool": ("cayu.tools.plan", "PlanTool"),
     "SharedArtifactAudience": ("cayu.tools.shared_artifacts", "SharedArtifactAudience"),
     "SharedArtifactAuthorizationError": (
@@ -593,6 +595,8 @@ PUBLIC_NAMES = [
     "SearchTextTool",
     "SessionReadAccess",
     "SleepUntilTool",
+    "SaveItemsTool",
+    "ItemRefused",
     "PlanTool",
     "SharedArtifactAudience",
     "SharedArtifactAuthorizationError",
