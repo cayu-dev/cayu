@@ -679,10 +679,6 @@ async def _validate_knowledge_revision_schema(
             "cayu_knowledge_impact_targets",
             "using btree (impact_target, entry_id, entry_revision)",
         ),
-        "idx_cayu_knowledge_chunks_entry_revision_index": (
-            "cayu_knowledge_chunks",
-            "using btree (entry_id, entry_revision, chunk_index)",
-        ),
         "idx_cayu_knowledge_chunks_text_fts": (
             "cayu_knowledge_chunks",
             "using gin",
@@ -1539,10 +1535,6 @@ async def _validate_knowledge_index_readiness_schema(cur: Any) -> None:
                 _raise_knowledge_index_readiness_schema_error(table)
 
     expected_indexes = {
-        "idx_cayu_knowledge_index_readiness_identity_sequence": (
-            "cayu_knowledge_index_readiness_events",
-            "using btree (identity_sha256, sequence)",
-        ),
         "idx_cayu_knowledge_index_readiness_entry_revision": (
             "cayu_knowledge_index_readiness_events",
             "using btree (entry_id, entry_revision, projection_type, sequence)",

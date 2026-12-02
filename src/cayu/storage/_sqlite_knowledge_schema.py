@@ -251,10 +251,6 @@ def _validate_revision_42_knowledge_schema(
             "cayu_knowledge_impact_targets",
             ("impact_target", "entry_id", "entry_revision"),
         ),
-        "idx_cayu_knowledge_chunks_entry_revision_index": (
-            "cayu_knowledge_chunks",
-            ("entry_id", "entry_revision", "chunk_index"),
-        ),
         "idx_cayu_knowledge_publication_receipts_entry_revision": (
             "cayu_knowledge_publication_receipts",
             ("entry_id", "entry_revision"),
@@ -1289,10 +1285,6 @@ def _validate_revision_44_knowledge_schema(connection: sqlite3.Connection) -> No
             _raise_revision_44_sqlite_schema_error(table)
 
     required_indexes = {
-        "idx_cayu_knowledge_index_readiness_identity_sequence": (
-            "cayu_knowledge_index_readiness_events",
-            ("identity_sha256", "sequence"),
-        ),
         "idx_cayu_knowledge_index_readiness_entry_revision": (
             "cayu_knowledge_index_readiness_events",
             ("entry_id", "entry_revision", "projection_type", "sequence"),

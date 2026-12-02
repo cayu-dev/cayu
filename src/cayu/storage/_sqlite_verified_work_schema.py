@@ -209,7 +209,7 @@ def _validate_verified_work_schema(
                 f"SQLite schema object {table!r} conflicts with Cayu's "
                 f"revision-{contract_revision} verified-work contract."
             )
-    required_indexes = {
+    required_indexes: dict[str, tuple[str, tuple[str, ...], bool, str | None]] = {
         "idx_cayu_completion_claim_current": (
             "cayu_completion_verification_claims",
             ("proposal_id",),
@@ -227,12 +227,6 @@ def _validate_verified_work_schema(
             ("session_id", "created_at", "id"),
             False,
             "where work_contract_json is not null",
-        ),
-        "idx_cayu_work_attempts_task_latest": (
-            "cayu_work_attempts",
-            ("task_id", "ordinal"),
-            False,
-            None,
         ),
     }
     if require_verifier_profiles:

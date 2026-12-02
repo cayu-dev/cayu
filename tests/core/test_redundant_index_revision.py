@@ -298,3 +298,44 @@ def test_postgres_migrated_schema_has_no_dropped_index_and_reads_the_constraints
 
 
 pytestmark = pytest.mark.store_semantics
+
+
+#: Exact duplicates of a unique constraint that binaries at revisions 161 to 163 still
+#: look for by name. Opening a store no longer requires them, so a later revision can
+#: drop them once the oldest binary that may open the database is past this change.
+_NO_LONGER_REQUIRED = (
+    "idx_cayu_work_attempts_task_latest",
+    "idx_cayu_knowledge_chunks_entry_revision_index",
+    "idx_cayu_knowledge_index_readiness_identity_sequence",
+)
+
+
+def test_sqlite_store_opens_without_the_duplicates_it_no_longer_requires(tmp_path) -> None:
+    path = _migrated_sqlite_database(tmp_path)
+    with contextlib.closing(sqlite3.connect(path)) as connection:
+        for index in _NO_LONGER_REQUIRED:
+            connection.execute(f"DROP INDEX {index}")
+        connection.commit()
+    # Opening the store again validates the schema without the dropped indexes.
+    _migrated_sqlite_database(tmp_path)
+
+
+def test_postgres_store_opens_without_the_duplicates_it_no_longer_requires(request) -> None:
+    import psycopg
+
+    from cayu.storage.postgres import PostgresSessionStore
+
+    dsn = request.getfixturevalue("postgres_dsn")
+
+    async def open_store(mode: migrations.SchemaMode) -> None:
+        store = PostgresSessionStore(dsn, schema_mode=mode)
+        try:
+            await store.ensure_schema()
+        finally:
+            await store.close()
+
+    asyncio.run(open_store(migrations.SchemaMode.CREATE))
+    with psycopg.connect(dsn) as connection:
+        for index in _NO_LONGER_REQUIRED:
+            connection.execute(f"DROP INDEX {index}")
+    asyncio.run(open_store(migrations.SchemaMode.VALIDATE))

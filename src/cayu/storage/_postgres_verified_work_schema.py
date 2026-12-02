@@ -614,12 +614,6 @@ async def _validate_verified_work_schema(
             "(session_id, created_at, id)",
             "work_contract is not null",
         ),
-        "idx_cayu_work_attempts_task_latest": (
-            "cayu_work_attempts",
-            False,
-            "(task_id, ordinal desc)",
-            None,
-        ),
     }
     if require_verifier_profiles:
         required_indexes["idx_cayu_completion_verifier_profiles_task"] = (
