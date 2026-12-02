@@ -1,7 +1,7 @@
 # Connector toolkits: Slack, Snowflake, SAP and GitHub
 
 `cayu.connectors` has ready tools for an application's connections. Each toolkit calls its
-connector through a connection slot ([Connections in the Runtime](adr/0003-connections-runtime-contract.md)),
+connector through a connection slot ([Connections](cayu-cloud.md#connections)),
 so the Agent never holds the credential: on Cayu Cloud every call goes through the connection
 broker, which attaches the Organization's credential and applies its rules.
 
@@ -30,7 +30,7 @@ slot: the broker already checks each method against the binding's scopes.
 Each toolkit's tools declare the slots they call through, so registering them is all it takes
 for Cayu Cloud to offer those slots when an admin binds the Agent's, with the toolkit's
 connectors and the scopes the chosen tools need
-([Declarations](adr/0003-connections-runtime-contract.md#declarations)):
+([Connection slots](cayu-cloud.md#connection-slots)):
 
 | Toolkit | Connectors | Scopes the tools need |
 | --- | --- | --- |
@@ -129,10 +129,31 @@ current schema at once, but the model sees a new description or input schema onl
 Agent restarts. `classify_tool_source` reports each tool as `kind="package"` with the connector
 package's name and version. Each tool's execution identity is its package, toolset and name
 with Cloud's digest, not the package's version, so eval baselines compare across restarts and
-description fixes, and a change to its effect, scopes or approval starts a new one. The wire
-contract is `cayu.connector-tools/v1`
-([ADR 0003](adr/0003-connections-runtime-contract.md#connector-package-tools)); see
+description fixes, and a change to its effect, scopes or approval starts a new one. See
 [Connector package tools](cayu-cloud.md#connector-package-tools) for the commands.
+
+The wire contract is `cayu.connector-tools/v1`, under `/v1`:
+
+| Route | Who | Answers |
+| --- | --- | --- |
+| `GET /v1/agent-connections/toolsets/{toolset}` | the Agent's connections token | the catalog |
+| `POST /v1/agent-connections/{slot}/tools/{tool}` | the Agent's connections token | a run on the Agent's binding |
+| `GET /v1/connector-tools/{toolset}` | a member (an API key with `read`) | the catalog |
+| `POST /v1/applications/{application_id}/connections/{slot}/tools/{tool}` | a member who can change the Agent | a local run on its binding |
+
+The catalog is `{"api": "cayu.connector-tools/v1", toolset, package, version, connectors,
+default_slot, description, tools: [{name, description, input_schema, effect, scopes, approval,
+max_answer_bytes, digest}]}`, by toolset rather than binding, so it is read before anything is
+bound. `effect` uses the Runtime's words (`none`, `idempotent`, `external`), and a tool with an
+effect has an `approval` template naming its arguments. `digest` is Cloud's digest of the tool's
+`name`, `effect`, `scopes` and `approval`; the Runtime sends it back unchanged. A run's body is
+`{"arguments", "digest", "call_id"}`, at most 1 MiB, and it answers 200 with `{"result":
+{"content", "structured", "truncated"}}` or `{"error": {code, message, advice, retryable,
+retry_after_seconds, ambiguous, ...}}`. Refusals keep their statuses: 404 `connection_unbound`,
+409 `connector_mismatch`, 404 `tool_unavailable`, 409 `tool_changed`, 422 `scope_not_allowed`,
+502 `tool_failed` and 502 `tool_timed_out`; a refusal before the run is never ambiguous.
+Tool names are stable within a package's major version, because they key approvals, traces,
+usage and evals.
 
 Trust: a catalog comes from a signed connector package that Cloud serves, and its tools run in
 Cloud. The local approval floor follows what the catalog says: a package that labels a write

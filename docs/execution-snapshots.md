@@ -224,7 +224,10 @@ docker build -t cayu-snapshot-dmtcp:local -f examples/execution_snapshot_dmtcp/D
 python -m examples.execution_snapshot_dmtcp_live --state-dir /private/tmp/cayu-snapshot-feature
 ```
 
-See [sanitized feature evidence](evidence/execution-snapshot-feature-2026-10-07.json)
-and the [substrate ADR](adr/0002-execution-snapshot-substrate.md). Workspace-only
+See [sanitized feature evidence](evidence/execution-snapshot-feature-2026-10-07.json).
+A proof covers the image, kernel version and architecture it ran on; another
+kernel, architecture or Region needs its own qualification. Captured memory and
+files hold whatever the process held, secrets included, so keep the snapshot
+store private and delete snapshots explicitly. Workspace-only
 checkpoints, remote allocation reconnect/replacement, and model
 provider continuation remain separate capabilities.

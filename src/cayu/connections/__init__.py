@@ -5,7 +5,7 @@ credential behind it when a host serves the slot for it. A ``ConnectionClient`` 
 request through a slot and answers the connector's response:
 
 * ``CloudConnectionBroker`` sends it to Cayu Cloud's connection broker, which attaches the
-  Organization's credential bound to the slot (``docs/adr/0003-connections-runtime-contract.md``).
+  Organization's credential bound to the slot (``docs/cayu-cloud.md``, Connections).
   ``from_environment`` configures it from ``CAYU_CONNECTIONS_URL`` and the Agent's own
   ``CAYU_CONNECTIONS_TOKEN``, both of which only Cayu Cloud sets.
 * ``LocalConnections`` sends it straight to each slot's own host with headers the application

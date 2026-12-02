@@ -68,8 +68,7 @@ none. Cloud answers 422 `model_slots_invalid` for slots it refuses, or
 `settings_schema_invalid` with the slots' refusal in `detail.also` when it refuses
 both; either way it keeps the rest, and the reporter registers again without what
 it refused for the rest of the process's life. An unnamed 422 leaves out the model
-slots first, then the settings schema. See
-[ADR 0003](adr/0003-connections-runtime-contract.md#models).
+slots first, then the settings schema. See [Model slots](cayu-cloud.md#model-slots).
 
 When the Release declares connection slots (its agents' toolkit tools, or
 `CayuApp.require_connection`), the body
@@ -83,7 +82,7 @@ raises such a refusal that names none it sent. Either way it
 leaves them out for the rest of the process's life, so after Cloud is upgraded under a
 running Agent its declarations appear only once the Agent restarts. An unnamed 422
 leaves out the connection slots before the model slots. See
-[ADR 0003](adr/0003-connections-runtime-contract.md#declarations).
+[Connection slots](cayu-cloud.md#connection-slots).
 
 Each tool is reported once by name, with every specialist that has it, its
 declared description, effect, approval and source:

@@ -166,8 +166,8 @@ the same database:
 
 ## Deployment migration step
 
-Postgres stores validate their schema at startup and never run DDL
-(ADR 0001). Apply migrations as a separate deployment step:
+Postgres stores validate their schema at startup and never run DDL, so a
+running service never changes the schema under another version. Apply migrations as a separate deployment step:
 
 1. Run `cayu storage migrate` as a one-off task from the release image, with
    the service's exact environment and secrets, before the new service

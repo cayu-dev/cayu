@@ -1,11 +1,11 @@
-"""Cross-backend schema versioning + migration model (ADR 0001).
+"""Cross-backend schema versioning + migration model.
 
 Backend-agnostic core: the revision history, the additive/breaking compatibility
 model, and the validate/plan logic. Backend adapters (SQLite, Postgres) own the
 DDL execution, the ``cayu_schema_migrations`` table CRUD, and the coordination lock;
 they read this module's revision list and reuse :func:`validate` / :func:`pending`.
 
-Compatibility model (ADR 0001, Decision 7):
+Compatibility model:
 
 - Every revision is ``additive`` (forward-compatible — only adds tables/columns/
   indexes; older binaries keep working because the stores select explicit columns)
@@ -43,7 +43,7 @@ from cayu.storage._trace_event_schema import TRACE_EVENTS_REVISION
 from cayu.storage._usage_projection_schema import USAGE_PROJECTION_REVISION
 
 # Prefix for every Cayu-owned table, so Cayu state never collides with an app's own
-# tables in a shared database (ADR 0001, Decision 5).
+# tables in a shared database.
 TABLE_PREFIX = "cayu_"
 
 #: Name of the migration-bookkeeping table (already prefixed).

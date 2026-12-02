@@ -1,8 +1,8 @@
 """`cayu storage` subcommands: schema status / migrate, JSON/JSONL export, and prune.
 
-Realizes ADR 0001 Phase 2 (explicit migrate + status) and Phase 3 (JSONL
-export). Migrations are an explicit, operator-run step — never silent on import
-(Decision 6) — so this CLI is the supported way to migrate a production database.
+Migrations are an explicit, operator-run step, never silent on import, so this
+CLI is the supported way to migrate a production database; JSONL is the portable
+export format.
 """
 
 from __future__ import annotations

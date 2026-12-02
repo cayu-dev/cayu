@@ -1091,7 +1091,7 @@ def reconcile_schema(
     *,
     app_min_supported: int = schema.MIN_SUPPORTED_REVISION,
 ) -> None:
-    """Reconcile the SQLite schema with this binary per ``schema_mode`` (ADR 0001).
+    """Reconcile the SQLite schema with this binary per ``schema_mode``.
 
     SQLite's single writer plus ``PRAGMA busy_timeout`` provides the cross-process
     coordination that the Postgres backend gets from an advisory lock.

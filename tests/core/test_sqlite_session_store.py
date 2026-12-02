@@ -2012,7 +2012,7 @@ def test_sqlite_session_store_rejects_duplicate_sessions_and_mismatched_events(t
 
 
 def test_sqlite_session_store_validate_mode_fails_fast_on_uninitialized(tmp_path):
-    # validate-at-startup (ADR 0001 Q4): a store opened in validate mode against an
+    # validate-at-startup: a store opened in validate mode against an
     # empty database fails fast instead of silently creating the schema.
     db_path = tmp_path / "sessions.sqlite"
     with pytest.raises(schema_migrations.SchemaUninitialized):
@@ -3060,7 +3060,7 @@ def test_sqlite_reservation_claim_is_atomic_across_store_instances(tmp_path) -> 
 
 
 def test_sqlite_session_store_coexists_with_foreign_app_tables(tmp_path):
-    # The cayu_ prefix (ADR 0001 Decision 5) means an app's own unprefixed tables in
+    # The cayu_ prefix means an app's own unprefixed tables in
     # the same database no longer block initialization — they simply coexist.
     db_path = tmp_path / "sessions.sqlite"
     connection = sqlite3.connect(db_path)
@@ -3096,7 +3096,7 @@ def test_sqlite_session_store_initializes_new_unversioned_database(tmp_path):
     finally:
         connection.close()
 
-    # user_version now mirrors the ADR 0001 schema revision (the cross-backend
+    # user_version now mirrors the schema revision (the cross-backend
     # source of truth is the cayu_schema_migrations table).
     assert version == schema_migrations.LATEST_REVISION
 
@@ -4189,7 +4189,7 @@ def test_cayu_app_can_resume_with_sqlite_session_store(tmp_path):
 
 def test_sqlite_session_store_rejects_incompatibly_new_database(tmp_path):
     # A database migrated past a breaking revision this binary doesn't understand
-    # (compatible_from floor above the app's latest) fails fast (ADR 0001 Decision 7).
+    # (compatible_from floor above the app's latest) fails fast.
     db_path = tmp_path / "newer.sqlite"
     connection = sqlite3.connect(db_path)
     try:

@@ -58,7 +58,7 @@ from cayu.tasks.records import Task, TaskStatus
 # A fixed 63-bit advisory-lock key. Every Cayu store sharing a database takes this
 # lock before touching schema, so concurrent creators/migrators (the production
 # PostgresSessionStore + PostgresTaskStore on one pool) serialize: one runs the
-# DDL, the rest wait and then validate (ADR 0001, Decision 4). The value is the
+# DDL, the rest wait and then validate. The value is the
 # ASCII bytes of "cayuschm" masked to stay positive (signed bigint); its only
 # requirement is being a stable constant unlikely to collide with app locks.
 _SCHEMA_ADVISORY_LOCK_KEY = 0x6361_7975_7363_686D & 0x7FFF_FFFF_FFFF_FFFF
@@ -813,7 +813,7 @@ class _PostgresStoreBase:
         """Reconcile the database schema with this binary per ``schema_mode``.
 
         Concurrent stores serialize transactional schema work on one
-        transaction-scoped advisory lock (ADR 0001, Decision 4). Concurrent index
+        transaction-scoped advisory lock. Concurrent index
         DDL necessarily runs outside that transaction, so it polls the same key as
         a short-lived session advisory lock while validating or building each
         index. The lock is held only on this dedicated migration connection, which

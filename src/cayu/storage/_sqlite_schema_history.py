@@ -80,8 +80,8 @@ from cayu.storage._usage_projection_schema import (
     USAGE_PROJECTION_REVISION,
 )
 
-# Baseline-revision (ADR 0001 revision 1) DDL. Every table carries the cayu_ prefix
-# (Decision 5) so Cayu state never collides with an app's own tables. The
+# Baseline-revision (revision 1) DDL. Every table carries the cayu_ prefix
+# so Cayu state never collides with an app's own tables. The
 # cayu_schema_migrations bookkeeping table is created separately by the migrator.
 _BASELINE_DDL = """
     CREATE TABLE IF NOT EXISTS cayu_sessions (

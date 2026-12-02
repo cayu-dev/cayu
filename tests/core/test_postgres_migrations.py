@@ -1,4 +1,4 @@
-"""Postgres schema-migrator behavior (ADR 0001, Phases 1-2).
+"""Postgres schema-migrator behavior.
 
 Proves the per-backend realization of the shared migration model against a real
 Postgres: validate-at-startup fail-fast, create-records-baseline, migrate, and

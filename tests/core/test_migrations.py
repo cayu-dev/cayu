@@ -1,4 +1,4 @@
-"""Schema versioning / compatibility model (ADR 0001, Decision 7)."""
+"""Schema versioning and the compatibility-floor model."""
 
 from __future__ import annotations
 
@@ -78,7 +78,7 @@ def test_validate_rejects_incompatibly_new_db():
 def test_validate_tolerates_additively_newer_db():
     # DB is newer than the binary, but only by ADDITIVE revisions: the floor
     # (compatible_from=3) is still <= the binary's latest (3), so an older binary
-    # keeps running. This is what makes rolling deploys / rollback safe (Q1/Q3).
+    # keeps running. This is what makes rolling deploys and rollback safe.
     m.validate(
         m.SchemaState(revision=5, compatible_from=3),
         app_latest=3,

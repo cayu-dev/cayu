@@ -3669,8 +3669,18 @@ nobody bound yet (see [An Agent's slots](#an-agents-slots)); with `--json` it an
 `declared` beside the bound slots (`items`), each with its `description`, `connectors`,
 `scopes` and whether it is `bound`. A declaration only informs:
 the binding's connection and scopes decide what calls through the slot may do, and a slot
-nobody declared can still be bound. See
-[ADR 0003](adr/0003-connections-runtime-contract.md#declarations).
+nobody declared can still be bound.
+
+`register_agent` declares the slots of every tool in `tools` and `proposal_tools`
+(`Tool.connection_slots`). One slot from several tools takes their scopes together, the connectors
+they all accept (none accepts any) and the description of the first tool registered with it;
+tools whose connectors share none are refused, naming both, so such toolkits need slots of their
+own. For a slot tools declare too, `require_connection`'s connectors and description win where it
+gives them, and its scopes are added. A slot takes at most 16 connectors and 64 scopes (each 1 to
+128 printable characters without spaces) and a description of one line of at most 200 characters;
+an application declares at most 64 slots, from tools and declarations together, and a slot name is
+declared once across connection and model slots. A declaration holds no credential, and one that
+contains a secret is refused. The app manifest lists them as `connection_slots`.
 
 ### Connector package tools
 
@@ -3753,8 +3763,19 @@ bindings in the background and resolves its slot when a session starts, so a bin
 sessions only; resumed sessions keep their model. A slot nobody bound uses its declared default.
 If the bound model is later no longer approved, new sessions are refused rather than moved to
 another model. `session.started` records the slot and where its model came from (`bound`,
-`default`, or `unread` when the bindings could not be read since the process started). See
-[ADR 0003](adr/0003-connections-runtime-contract.md#models).
+`default`, or `unread` when the bindings could not be read since the process started).
+
+`require_model(slot, *, default, label=None)` takes a model id as `default`, or None when the slot
+needs a binding; an application declares at most 64 model slots. An agent naming a slot the
+application doesn't declare is refused by `cayu check`, when the application registers and when a
+session starts. A new session's model is, in order: a queued durable child's prepared model,
+`RunRequest.target`, the agent's slot (its binding, else its default), then `AgentSpec.model`.
+Nothing falls back to another model: a slot whose model isn't approved refuses new sessions with
+`ModelSlotUnavailable` (`model_not_approved`), and one with neither binding nor default with
+`model_slot_unbound`. A session whose model came from its slot keeps `{"slot", "source", "model"}`
+in its runtime-owned `cayu:model_slot` metadata, and while its requests use that model the
+Gateway provider sends the slot name for attribution only. Outside Cayu Cloud there is no
+broker, so a slot uses its default, recorded as `default`.
 
 ### An Agent's slots
 

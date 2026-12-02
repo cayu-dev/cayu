@@ -3027,7 +3027,7 @@ def test_sqlite_budget_ledger_fails_closed_on_missing_attempt_identity(
 
 
 def test_sqlite_budget_ledger_migrates_legacy_unprefixed_table(tmp_path) -> None:
-    # Before ADR 0001 revision 8 the ledger created an ad-hoc unprefixed
+    # Before revision 8 the ledger created an ad-hoc unprefixed
     # `budget_reservations` table. Opening such a database must carry terminal
     # reservations into `cayu_budget_reservations` and drop the legacy table.
     path = tmp_path / "budget.sqlite"

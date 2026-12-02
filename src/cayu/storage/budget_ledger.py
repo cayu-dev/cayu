@@ -69,7 +69,7 @@ class SQLiteBudgetLedger(BudgetLedger):
     """SQLite-backed atomic budget reservation ledger.
 
     The ``cayu_budget_reservations`` table is owned by the shared migration
-    machinery (ADR 0001 revision 8), not created ad hoc by this class.
+    machinery (revision 8), not created ad hoc by this class.
     """
 
     _producer_budget_readback_version = 1

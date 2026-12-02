@@ -78,7 +78,7 @@ class PostgresBudgetLedger(postgres_base._PostgresStoreBase, BudgetLedger):
     connections cannot jointly overshoot ``max_estimated_cost``; ``reconcile``
     and ``release`` row-lock the reservation with ``SELECT ... FOR UPDATE``.
     The ``cayu_budget_reservations`` table is owned by the shared migration
-    machinery (ADR 0001 revision 8).
+    machinery (revision 8).
     """
 
     _min_required_revision = 109

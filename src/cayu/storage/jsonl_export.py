@@ -1,7 +1,7 @@
 """Backend-agnostic JSONL export/import for Cayu storage.
 
 JSONL (one JSON object per line) is Cayu's portable export/replay/backup
-format (ADR 0001 Phase 3). These helpers read only through the public
+format. These helpers read only through the public
 ``SessionStore`` / ``TaskStore`` contract methods, so they work identically
 across the in-memory, SQLite, and Postgres backends.
 

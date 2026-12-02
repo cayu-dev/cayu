@@ -1,4 +1,4 @@
-"""`cayu storage` CLI: status / migrate / export (ADR 0001 Phases 2-3)."""
+"""`cayu storage` CLI: status / migrate / export."""
 
 from __future__ import annotations
 

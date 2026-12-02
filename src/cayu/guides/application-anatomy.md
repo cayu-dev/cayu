@@ -259,8 +259,8 @@ no retention run in the last week. See [storage retention](https://github.com/ca
 
 Keep application-owned durable records in the configured database. Application
 tables may share it with their own table prefix; Cayu reserves `cayu_` for its
-tables (ADR 0001). `data/` locally and `/data` in a deployment hold files such as
-artifacts, uploads, and fixtures. Do not open SQLite files there for durable
+tables, so an application's own tables never collide with them. `data/` locally
+and `/data` in a deployment hold files such as artifacts, uploads, and fixtures. Do not open SQLite files there for durable
 application state: a deployment's `/data` may be a network filesystem, where
 SQLite is slow and its WAL mode is unsupported. Deployments of applications with
 automatic memory must set `CAYU_MEMORY_EVIDENCE_KEY`, because the local

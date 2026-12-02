@@ -190,7 +190,7 @@ default:
   or an enum when you pass `choices`. It applies at `next_session` (or
   `restart`). Declare a model slot instead (`app.require_model(SLOT,
   default=MODEL)` and `register_agent(..., model_slot=SLOT)`; see
-  [ADR 0003](adr/0003-connections-runtime-contract.md#models)), which Cayu
+  [Model slots](cayu-cloud.md#model-slots)), which Cayu
   Cloud binds per Agent. Calling `model_setting()` warns with a
   `DeprecationWarning`, and `cayu check` reports `MODEL_SETTING_DEPRECATED`.
   Until the setting is removed, an agent registered with it uses a model slot

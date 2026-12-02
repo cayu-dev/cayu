@@ -83,12 +83,12 @@ from cayu.storage._usage_projection_schema import (
     USAGE_PROJECTION_REVISION,
 )
 
-# Postgres schema mirrors the SQLite store (both at ADR 0001 baseline revision 1)
+# Postgres schema mirrors the SQLite store (both at baseline revision 1)
 # but uses Postgres-native types: TEXT ids, JSONB payloads, TIMESTAMPTZ times,
 # a global BIGINT identity event cursor, and a per-session monotonic order column.
-# All tables carry the cayu_ prefix (ADR 0001 Decision 5) so Cayu state never
+# All tables carry the cayu_ prefix so Cayu state never
 # collides with an application's own tables in a shared database. This tuple is the
-# baseline-revision DDL (ADR 0001 revision 1); the cayu_schema_migrations
+# baseline-revision DDL (revision 1); the cayu_schema_migrations
 # bookkeeping table is created separately by the migrator.
 SESSION_MESSAGE_ACCEPTANCE_INDEX_DDL = (
     "CREATE INDEX IF NOT EXISTS idx_cayu_events_queue_acceptance "
