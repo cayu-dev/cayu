@@ -230,3 +230,114 @@ def test_long_helper_chains_and_attribute_chains_do_not_exhaust_recursion(tmp_pa
 
 def _line(source: str, text: str) -> int:
     return next(number for number, row in enumerate(source.splitlines(), 1) if text in row)
+
+
+_IMPORT = "from cayu.approvals import ResolutionActor, ToolApprovalDecision, ToolApprovalRequest"
+_RESOLVE = """await app.resolve_tool_approval(
+    ToolApprovalRequest(
+        **ids, decision=ToolApprovalDecision.APPROVE, resolved_by=ResolutionActor(subject="jobs")
+    )
+)"""
+
+
+def _indent(text: str, depth: int) -> str:
+    return "\n".join("    " * depth + row for row in text.splitlines())
+
+
+_NESTED_IMPORTS = {
+    "function": f"""
+async def settle(app, ids):
+{_indent(_IMPORT, 1)}
+{_indent(_RESOLVE, 1)}
+""",
+    "method": f"""
+class Approvals:
+    async def settle(self, app, ids):
+{_indent(_IMPORT, 2)}
+{_indent(_RESOLVE, 2)}
+""",
+    "enclosing function": f"""
+def make_settle():
+{_indent(_IMPORT, 1)}
+    async def settle(app, ids):
+{_indent(_RESOLVE, 2)}
+    return settle
+""",
+    "conditional in a function": f"""
+async def settle(app, ids, approve):
+    if approve:
+{_indent(_IMPORT, 2)}
+{_indent(_RESOLVE, 2)}
+""",
+    "conditional in the module": f"""
+try:
+{_indent(_IMPORT, 1)}
+except ImportError:
+    raise
+async def settle(app, ids):
+{_indent(_RESOLVE, 1)}
+""",
+    "module in a function": f"""
+async def settle(app, ids):
+    import cayu.approvals as approvals
+{_indent(_RESOLVE.replace("Tool", "approvals.Tool").replace("Resolution", "approvals.Resolution"), 1)}
+""",
+}
+
+
+@pytest.mark.parametrize("source", _NESTED_IMPORTS.values(), ids=_NESTED_IMPORTS.keys())
+def test_approval_imports_inside_functions_are_read(tmp_path, source):
+    line = _line(source, 'ResolutionActor(subject="jobs")')
+    assert _check(tmp_path, source) == [("APPROVAL_SELF_RESOLVED", f"jobs.py:{line}")]
+
+
+def test_an_actor_helper_with_its_own_import_is_followed(tmp_path):
+    source = """
+def worker():
+    from cayu.approvals import ResolutionActor
+    return ResolutionActor(subject="jobs")
+async def settle(app, ids):
+    from cayu.approvals import ToolApprovalDecision, ToolApprovalRequest
+    await app.resolve_tool_approval(
+        ToolApprovalRequest(**ids, decision=ToolApprovalDecision.APPROVE, resolved_by=worker())
+    )
+"""
+    line = _line(source, 'ResolutionActor(subject="jobs")')
+    assert _check(tmp_path, source) == [("APPROVAL_SELF_RESOLVED", f"jobs.py:{line}")]
+
+
+_UNRELATED_IMPORTS = {
+    "another package": f"""
+async def settle(app, ids):
+{_indent(_IMPORT.replace("cayu.approvals", "workflows.approvals"), 1)}
+{_indent(_RESOLVE, 1)}
+""",
+    "a sibling function": f"""
+def setup():
+{_indent(_IMPORT, 1)}
+async def settle(app, ids):
+{_indent(_RESOLVE, 1)}
+""",
+    "a fallback import": f"""
+async def settle(app, ids):
+    try:
+{_indent(_IMPORT, 2)}
+    except ImportError:
+{_indent(_IMPORT.replace("cayu.approvals", "workflows.approvals"), 2)}
+{_indent(_RESOLVE, 1)}
+""",
+    "a fallback import hiding the module's": f"""
+{_IMPORT}
+async def settle(app, ids):
+    try:
+        from workflows.approvals import ResolutionActor
+    except ImportError:
+        from legacy.approvals import ResolutionActor
+{_indent(_RESOLVE, 1)}
+""",
+}
+
+
+@pytest.mark.parametrize("source", _UNRELATED_IMPORTS.values(), ids=_UNRELATED_IMPORTS.keys())
+def test_approval_names_not_imported_from_cayu_in_scope_are_not_reported(tmp_path, source):
+    assert _check(tmp_path, source) == []

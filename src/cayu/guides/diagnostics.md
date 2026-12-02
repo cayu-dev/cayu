@@ -186,10 +186,12 @@ sessions. See `cayu guide references#cost-control`.
 that approves is resolved by a `ResolutionActor` with a system source or a
 subject written into the code, so the application answers its own approval
 pause. The actor is followed from `resolved_by`: inline, a name assigned in the
-same function or module, or a module function that returns it. When a person
-allows the effect before the run, record it with a tool authorization grant or
-`PreauthorizedToolCallPolicy`, so the policy allows that call and no pause is
-created; see
+same function or module, or a module function that returns it. The approval
+types are recognized wherever the code can see their import: at module level,
+under a condition, or in the same function, method or an enclosing function.
+When a person allows the effect before the run, record it with a tool
+authorization grant or `PreauthorizedToolCallPolicy`, so the policy allows that
+call and no pause is created; see
 [tool authorization grants](../../../docs/tool-authorization-grants.md#preauthorizing-one-exact-call).
 A person's decision relayed with their own identity, and a system actor that
 only denies (an approval deadline), are not reported.

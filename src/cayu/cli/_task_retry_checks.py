@@ -117,16 +117,7 @@ def module_names(tree: ast.Module) -> tuple[dict[str, str], dict[str, int]]:
     A name the module binds anywhere else is not attributed to its import. This
     deliberately favors missing a dynamic call over a false diagnostic.
     """
-    imports: dict[str, str] = {}
-    for statement in tree.body:
-        if isinstance(statement, ast.ImportFrom) and statement.level == 0:
-            for item in statement.names:
-                imports[item.asname or item.name] = f"{statement.module}.{item.name}"
-        elif isinstance(statement, ast.Import):
-            for item in statement.names:
-                imports[item.asname or item.name.split(".")[0]] = (
-                    item.name if item.asname else item.name.split(".")[0]
-                )
+    imports = imported_names(tree.body)
     bindings: dict[str, int] = {}
     for node in ast.walk(tree):
         name = None
@@ -139,6 +130,21 @@ def module_names(tree: ast.Module) -> tuple[dict[str, str], dict[str, int]]:
         if name is not None:
             bindings[name] = bindings.get(name, 0) + 1
     return {name: target for name, target in imports.items() if name not in bindings}, bindings
+
+
+def imported_names(statements: Iterable[ast.AST]) -> dict[str, str]:
+    """The dotted path each absolute import among *statements* binds, by local name."""
+    imports: dict[str, str] = {}
+    for statement in statements:
+        if isinstance(statement, ast.ImportFrom) and statement.level == 0:
+            for item in statement.names:
+                imports[item.asname or item.name] = f"{statement.module}.{item.name}"
+        elif isinstance(statement, ast.Import):
+            for item in statement.names:
+                imports[item.asname or item.name.split(".")[0]] = (
+                    item.name if item.asname else item.name.split(".")[0]
+                )
+    return imports
 
 
 def qualified_name(node: ast.expr, imports: dict[str, str]) -> str:

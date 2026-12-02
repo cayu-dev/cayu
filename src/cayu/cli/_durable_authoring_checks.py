@@ -7,7 +7,7 @@ import re
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
-from cayu.cli._task_retry_checks import module_names
+from cayu.cli._task_retry_checks import imported_names, module_names
 from cayu.cli._task_retry_checks import qualified_name as _qualified
 from cayu.runtime.checks import DiagnosticSeverity, ProjectDiagnostic
 
@@ -37,9 +37,9 @@ def durable_authoring_diagnostics(
         except (OSError, UnicodeError, SyntaxError, RecursionError):
             continue
         location = path.relative_to(root).as_posix()
-        imports, _ = module_names(tree)
+        imports, bindings = module_names(tree)
         findings.extend(
-            _self_approval(f"{location}:{line}") for line in _self_approving_actors(tree, imports)
+            _self_approval(f"{location}:{line}") for line in _self_approving_actors(tree, bindings)
         )
         for node in ast.walk(tree):
             if (
@@ -103,27 +103,38 @@ def _is_run_call(call: ast.Call, imports: dict[str, str]) -> bool:
     )
 
 
-def _self_approving_actors(tree: ast.Module, imports: dict[str, str]) -> list[int]:
+def _self_approving_actors(tree: ast.Module, bindings: dict[str, int]) -> list[int]:
     """Lines of fixed actors that resolve a request approving a tool call.
 
     The actor is followed from the request's ``resolved_by``: written inline, a
     name assigned in the same function or at module level, or a module function
-    that returns one. An actor used only for denials is never reported.
+    that returns one. An actor used only for denials is never reported. Imports
+    count where Python would see them: a function or method sees its own, and
+    those of the functions around it and of the module, conditional or not.
     """
+    module_imports = _scope_imports(tree.body, bindings)
     functions = {
-        node.name: node
+        node.name: (node, {**module_imports, **_scope_imports(node.body, bindings)})
         for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
     module_values = _assigned_values(tree.body)
     lines: set[int] = set()
 
-    scopes: list[tuple[list[ast.stmt], dict[str, list[ast.expr]]]] = [(tree.body, module_values)]
+    scopes: list[tuple[list[ast.stmt], dict[str, list[ast.expr]], dict[str, str]]] = [
+        (tree.body, module_values, module_imports)
+    ]
     while scopes:
-        scope, values = scopes.pop()
+        scope, values, imports = scopes.pop()
         for node in _nodes(scope):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                scopes.append((node.body, {**values, **_assigned_values(node.body)}))
+                scopes.append(
+                    (
+                        node.body,
+                        {**values, **_assigned_values(node.body)},
+                        {**imports, **_scope_imports(node.body, bindings)},
+                    )
+                )
             elif (
                 isinstance(node, ast.Call)
                 and _qualified(node.func, imports).startswith("cayu.")
@@ -133,8 +144,28 @@ def _self_approving_actors(tree: ast.Module, imports: dict[str, str]) -> list[in
                 actor = next(
                     (item.value for item in node.keywords if item.arg == "resolved_by"), None
                 )
-                lines.update(_fixed_actor_lines(actor, values, functions, imports))
+                lines.update(_fixed_actor_lines(actor, values, imports, functions))
     return sorted(lines)
+
+
+def _scope_imports(scope: list[ast.stmt], bindings: dict[str, int]) -> dict[str, str]:
+    """Imports *scope* makes outside the functions it defines, conditional ones too.
+
+    A name the module also binds otherwise is left out. A name this scope imports
+    from two places (``try``/``except ImportError``) maps to no path, so it still
+    hides an outer import of that name, as Python's scoping does, without guessing.
+    """
+    imports: dict[str, str] = {}
+    conflicting: set[str] = set()
+    for node in _nodes(scope):
+        for name, target in imported_names([node]).items():
+            if imports.setdefault(name, target) != target:
+                conflicting.add(name)
+    return {
+        name: "" if name in conflicting else target
+        for name, target in imports.items()
+        if name not in bindings
+    }
 
 
 def _nodes(scope: list[ast.stmt]) -> Iterator[ast.AST]:
@@ -171,8 +202,8 @@ def _approves(request: ast.Call, imports: dict[str, str]) -> bool:
 def _fixed_actor_lines(
     actor: ast.expr | None,
     values: dict[str, list[ast.expr]],
-    functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
     imports: dict[str, str],
+    functions: dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, dict[str, str]]],
 ) -> set[int]:
     """Fixed actors *actor* may be, following names and module helper functions.
 
@@ -181,14 +212,16 @@ def _fixed_actor_lines(
     """
     lines: set[int] = set()
     visited: set[str] = set()
-    pending: list[tuple[ast.expr | None, dict[str, list[ast.expr]]]] = [(actor, values)]
+    pending: list[tuple[ast.expr | None, dict[str, list[ast.expr]], dict[str, str]]] = [
+        (actor, values, imports)
+    ]
     while pending:
-        expression, scope = pending.pop()
+        expression, scope, imports = pending.pop()
         if isinstance(expression, ast.Await):
             expression = expression.value
         if isinstance(expression, ast.Name):
             # One step through a name; a value that is itself a name stops there.
-            pending.extend((value, {}) for value in scope.get(expression.id, []))
+            pending.extend((value, {}, imports) for value in scope.get(expression.id, []))
             continue
         if not isinstance(expression, ast.Call):
             continue
@@ -199,13 +232,13 @@ def _fixed_actor_lines(
             continue
         if not isinstance(expression.func, ast.Name):
             continue
-        function = functions.get(expression.func.id)
-        if function is None or function.name in visited:
+        if expression.func.id not in functions or expression.func.id in visited:
             continue
-        visited.add(function.name)
+        visited.add(expression.func.id)
+        function, function_imports = functions[expression.func.id]
         local_values = _assigned_values(function.body)
         pending.extend(
-            (node.value, local_values)
+            (node.value, local_values, function_imports)
             for node in _nodes(function.body)
             if isinstance(node, ast.Return)
         )
