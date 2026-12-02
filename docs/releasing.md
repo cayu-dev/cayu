@@ -14,7 +14,11 @@ PRs since the previous release; do not rely on an accumulated `Unreleased` secti
    with an upgrade summary paragraph that begins with `Upgrade:`, and give it a
    `### Breaking changes` heading that says "None." when nothing breaks. See the
    [stability policy](stability.md#release-notes-format) for the format and for
-   when a release must be a minor rather than a patch.
+   when a release must be a minor rather than a patch. The upgrade summary says
+   which earlier release a deploy can be rolled back to by redeploying it. For a
+   minor release, set `ROLLBACK_RELEASE` and `ROLLBACK_REVISION` in
+   `src/cayu/storage/migrations.py` to the previous minor line and the newest
+   storage revision it shipped.
 2. Regenerate versioned assets:
 
    ```bash

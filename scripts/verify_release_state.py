@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 import subprocess
 import tomllib
@@ -330,21 +331,57 @@ def release_section_requires_format(title: str) -> bool:
     return key is None or key > _FORMAT_POLICY_CUTOFF
 
 
+#: The last release published before each release's upgrade summary had to say
+#: which earlier release a deploy can be rolled back to by redeploying it.
+LAST_RELEASE_BEFORE_ROLLBACK_LINE = "v0.24.3"
+_ROLLBACK_CUTOFF = _release_version_key(LAST_RELEASE_BEFORE_ROLLBACK_LINE)
+_ROLLBACK = re.compile(r"\broll(?:ed)?\s+back\b", re.IGNORECASE)
+
+
+def release_section_rollback_errors(title: str, body: list[str]) -> list[str]:
+    """Require a release newer than the cutoff to say what a deploy rolls back to."""
+
+    key = _release_version_key(title)
+    if key is None or key <= _ROLLBACK_CUTOFF:
+        return []
+    paragraph: list[str] = []
+    for line in body:
+        if line.strip():
+            paragraph.append(line)
+        elif paragraph:
+            break
+    if _ROLLBACK.search(" ".join(paragraph)):
+        return []
+    return ["upgrade summary must say which earlier release a deploy can be rolled back to"]
+
+
 def verify_release_note_format(document: str) -> None:
     """Require the upgrade summary and breaking-changes heading in new sections.
 
     ``## Unreleased`` and every release newer than
-    :data:`LAST_RELEASE_BEFORE_FORMAT_POLICY` must follow the format.
+    :data:`LAST_RELEASE_BEFORE_FORMAT_POLICY` must follow the format. Every release
+    newer than :data:`LAST_RELEASE_BEFORE_ROLLBACK_LINE` also names its rollback.
     """
 
     problems = [
         f"release notes section '## {title}' {error}"
         for title, body in _release_sections(document)
         if release_section_requires_format(title)
-        for error in release_section_format_errors(body)
+        for error in [
+            *release_section_format_errors(body),
+            *release_section_rollback_errors(title, body),
+        ]
     ]
     if problems:
         raise ValueError("; ".join(problems))
+
+
+def _project_version(pyproject_path: Path) -> str:
+    with pyproject_path.open("rb") as pyproject:
+        version = tomllib.load(pyproject).get("project", {}).get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise ValueError("pyproject.toml must declare a non-empty project.version")
+    return version
 
 
 def verify_source_version(*, repository: Path, pyproject_path: Path) -> None:
@@ -355,10 +392,7 @@ def verify_source_version(*, repository: Path, pyproject_path: Path) -> None:
         pyproject_path.resolve().relative_to(repository)
     except ValueError as exc:
         raise ValueError("pyproject.toml must be inside the Git repository") from exc
-    with pyproject_path.open("rb") as pyproject:
-        version = tomllib.load(pyproject).get("project", {}).get("version")
-    if not isinstance(version, str) or not version.strip():
-        raise ValueError("pyproject.toml must declare a non-empty project.version")
+    version = _project_version(pyproject_path)
 
     tag = f"v{version}"
     if tag not in _release_tags(repository):
@@ -369,6 +403,54 @@ def verify_source_version(*, repository: Path, pyproject_path: Path) -> None:
         raise ValueError(
             f"source version {version} is already published by {tag}; "
             "use a distinct development version"
+        )
+
+
+#: Where ``ROLLBACK_RELEASE`` records the previous minor release line.
+MIGRATIONS_PATH = Path("src") / "cayu" / "storage" / "migrations.py"
+
+
+def recorded_rollback_release(migrations_path: Path) -> str:
+    """Read ``ROLLBACK_RELEASE`` without importing Cayu."""
+
+    tree = ast.parse(migrations_path.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and [getattr(target, "id", None) for target in node.targets] == ["ROLLBACK_RELEASE"]
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            return node.value.value
+    raise ValueError(f"{migrations_path} must assign ROLLBACK_RELEASE a string")
+
+
+def verify_rollback_release(*, version: str, migrations_path: Path) -> None:
+    """Require the storage floor's rollback release to be the minor line before ``version``.
+
+    The floor may rise only to a revision that line shipped, so a patch release
+    can't carry a floor recorded for its own minor line, and a minor release
+    moves the record forward. A tree without the migrations module has no floor.
+    """
+
+    if not migrations_path.is_file():
+        return
+    match = re.match(r"(\d+)\.(\d+)", version)
+    if match is None:
+        raise ValueError(f"cannot read the minor release line from version {version}")
+    major, minor = int(match[1]), int(match[2])
+    if minor == 0:
+        # The line before X.0 is the last minor of the previous major, which the
+        # version alone doesn't name.
+        return
+    expected = f"{major}.{minor - 1}"
+    recorded = recorded_rollback_release(migrations_path)
+    if recorded != expected:
+        raise ValueError(
+            f"ROLLBACK_RELEASE in {MIGRATIONS_PATH.as_posix()} is {recorded}, but version "
+            f"{version} rolls back to the {expected} line; a minor release moves "
+            "ROLLBACK_RELEASE and ROLLBACK_REVISION to the line before it, and a patch "
+            "release can't raise the storage floor past what that line shipped"
         )
 
 
@@ -389,6 +471,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         verify_release_note_format(document)
         verify_source_version(repository=args.repository, pyproject_path=pyproject)
+        verify_rollback_release(
+            version=_project_version(pyproject),
+            migrations_path=args.repository / MIGRATIONS_PATH,
+        )
     except (subprocess.CalledProcessError, ValueError) as exc:
         parser.error(str(exc))
     return 0

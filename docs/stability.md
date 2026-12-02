@@ -49,7 +49,7 @@ These are the parts every application and generated project touches.
 
 | Contract | Version source | Rule |
 | --- | --- | --- |
-| Storage schema | `cayu.storage.migrations`: `LATEST_REVISION`, `MIN_SUPPORTED_REVISION`, the `cayu_schema_migrations` table | Migrations are forward-only and run only through `cayu storage migrate`; startup never runs DDL (see [Deployment migration step](session-store-targets.md#deployment-migration-step)). Additive revisions may ship in patches, because an existing database still validates against the new binary. Additive does not mean online: a revision can lock tables while it backfills, so stop writers before migrating or expect them to wait. A breaking revision, one that raises the compatibility floor (`MIN_SUPPORTED_REVISION`), ships only in a minor release, needs `--acknowledge-breaking REVISION`, and is listed under `Breaking changes` with its rollback consequence. |
+| Storage schema | `cayu.storage.migrations`: `LATEST_REVISION`, `MIN_SUPPORTED_REVISION`, the `cayu_schema_migrations` table | Migrations are forward-only and run only through `cayu storage migrate`; startup never runs DDL (see [Deployment migration step](session-store-targets.md#deployment-migration-step)). Additive revisions may ship in patches, because an existing database still validates against the new binary. Additive does not mean online: a revision can lock tables while it backfills, so stop writers before migrating or expect them to wait. A breaking revision, one that raises the compatibility floor (`MIN_SUPPORTED_REVISION`), ships only in a minor release, needs `--acknowledge-breaking REVISION`, and is listed under `Breaking changes` with its rollback consequence. Every release can be rolled back to the previous minor release by redeploying it: the floor rises only to a revision that minor release shipped (`ROLLBACK_RELEASE` and `ROLLBACK_REVISION`). So a change older binaries can't keep up with ships in minor release N with the floor unchanged, and nothing creates data an older binary would mishandle until N+1, whose breaking revision raises the floor to it. A revision whose data older readers would misread even when nothing new is created can't be split: it raises the floor at once, names why in its `floor_exception`, and is listed under `Breaking changes` as an exception whose rollback needs a pre-upgrade backup. The migration tests and `scripts/verify_release_state.py` enforce this. |
 | Execution profiles | `cayu.runtime` execution-profile identity | Existing sessions continue across a patch upgrade without an `ExecutionProfilePolicy`. Any profile change that needs application adoption ships only in a minor release and is listed under `Breaking changes`. |
 | CLI JSON output | `schema_version` in the JSON of `cayu session`, `cayu task`, `cayu knowledge`, `cayu inbox`, `cayu grants`, `cayu storage`, `cayu check`, `cayu inspect`, `cayu doctor`, `cayu providers`, `cayu diagnostics`, `cayu execution-profile`, `cayu recovery`, `cayu eval` and `cayu guide` | Within one `schema_version`, fields are only added. Removing, renaming or retyping a field bumps `schema_version` and ships only in a minor release. Table and text output is for people and is not covered. JSON without a `schema_version` (for example `cayu agent`) is provisional until it gets one. |
 | Server HTTP contract | `SERVER_CONTRACT_VERSION` in `src/cayu/_server_contract_version.py` | Bumps only in minor releases and is listed under `Breaking changes` when older clients must not use the new server. The bundled dashboard always matches. |
@@ -201,7 +201,8 @@ release preparation) has this shape:
 
 Upgrade: one or two sentences. Who needs to do anything, and what. Then a
 compatibility line: storage revision, compatibility floor, server contract,
-manifest schema, and whether each changed.
+manifest schema, and whether each changed, and which earlier release a deploy
+can be rolled back to by redeploying it.
 
 ### Breaking changes
 
@@ -230,6 +231,12 @@ before this policy, must:
 - start with a paragraph that begins with `Upgrade:` followed by text;
 - contain exactly one `### Breaking changes` heading;
 - have text under that heading, "None." when nothing breaks.
+
+Every release section newer than `v0.24.3` must also say in its upgrade summary
+which earlier release a deploy can be rolled back to (the verifier looks for
+"roll back" or "rolled back"). The verifier also checks that `ROLLBACK_RELEASE`
+in `cayu.storage.migrations` names the minor release line before the version
+being released.
 
 Sections for `v0.11.4` and older releases keep the format they were published
 with. The check depends only on the version in each heading, not on which tags a

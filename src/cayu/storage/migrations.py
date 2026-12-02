@@ -12,7 +12,13 @@ Compatibility model:
   or ``breaking`` (rename/drop/retype/semantic change).
 - Each revision records a ``compatible_from`` floor: the oldest app revision that
   can still operate against a database at that revision. An additive revision
-  inherits the prior revision's floor; a breaking revision sets the floor to itself.
+  inherits the prior revision's floor; a breaking revision raises it.
+- The floor rises no higher than :data:`ROLLBACK_REVISION`, the newest revision the
+  previous minor release shipped, so redeploying that release rolls a deploy back.
+  A change older binaries can't keep up with ships with the floor unchanged, and a
+  breaking revision in the next minor release raises the floor to it. A revision
+  whose data older readers would misread at once raises the floor at once and
+  names why in ``floor_exception``.
 - ``validate`` passes iff ``app_latest >= db.compatible_from`` (binary new enough
   for the DB) and ``db.revision >= app_min_supported`` (DB not ancient).
 """
@@ -78,11 +84,16 @@ class Revision:
     kind: RevisionKind
     #: Oldest app revision that can operate against a DB at this revision.
     compatible_from: int
+    #: Why this revision raises the floor above :data:`ROLLBACK_REVISION`, so the
+    #: previous minor release can't open a migrated database. Empty for every
+    #: revision that keeps the one-minor rollback.
+    floor_exception: str = ""
 
 
 # Append-only migration history. Greenfield baseline = revision 1 (the full current
 # schema). Future schema changes append a Revision here; an additive one keeps
-# ``compatible_from`` at the prior value, a breaking one sets it to its own number.
+# ``compatible_from`` at the prior value, a breaking one raises it, no higher than
+# ROLLBACK_REVISION unless it names a floor_exception.
 REVISIONS: tuple[Revision, ...] = (
     Revision(revision=1, kind=RevisionKind.BREAKING, compatible_from=1),
     # Revisions 2-6 are purely additive (new tables/columns/indexes only): they
@@ -741,6 +752,16 @@ REVISIONS: tuple[Revision, ...] = (
     ),
 )
 
+#: The previous minor release line and the newest revision it shipped. A revision
+#: added after it sets ``compatible_from`` no higher than ``ROLLBACK_REVISION``
+#: unless it names a ``floor_exception``, so redeploying that release rolls a
+#: deploy back. Preparing a minor release moves both to the line before it (a
+#: change that raises the floor sooner moves them itself, and the next release is
+#: then a minor), and ``scripts/verify_release_state.py`` checks the line against
+#: the release version.
+ROLLBACK_RELEASE = "0.23"
+ROLLBACK_REVISION = 162
+
 #: The revision an empty database is initialized to.
 BASELINE_REVISION = REVISIONS[0].revision
 #: The newest revision this binary knows how to produce.
@@ -917,6 +938,8 @@ __all__ = [
     "MIGRATIONS_TABLE",
     "MIN_SUPPORTED_REVISION",
     "REVISIONS",
+    "ROLLBACK_RELEASE",
+    "ROLLBACK_REVISION",
     "TABLE_PREFIX",
     "UNINITIALIZED",
     "MigrationProgressCallback",

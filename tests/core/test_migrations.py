@@ -86,12 +86,59 @@ def test_validate_tolerates_additively_newer_db():
     )
 
 
-def test_additive_revision_inherits_floor_breaking_raises_it():
-    # Documents the intended authoring rule for REVISIONS entries.
-    base = m.Revision(revision=2, kind=m.RevisionKind.ADDITIVE, compatible_from=1)
+def _floor_violations(revisions: tuple[m.Revision, ...], rollback_revision: int) -> list[int]:
+    """Revisions after the rollback revision that raise the floor above it without reason.
+
+    A breaking revision that names a floor exception may raise the floor, and later
+    revisions may keep the floor it raised.
+    """
+
+    allowed = rollback_revision
+    violations: list[int] = []
+    for rev in revisions:
+        if rev.kind is m.RevisionKind.BREAKING and rev.floor_exception.strip():
+            allowed = max(allowed, rev.compatible_from)
+        elif rev.revision > rollback_revision and rev.compatible_from > allowed:
+            violations.append(rev.revision)
+    return violations
+
+
+def test_floor_rises_only_to_a_revision_the_previous_minor_release_shipped() -> None:
+    # A database migrated by this build must still open in the previous minor
+    # release, so redeploying it rolls a deploy back.
+    assert m.revision(m.ROLLBACK_REVISION).revision <= m.LATEST_REVISION
+    assert _floor_violations(m.REVISIONS, m.ROLLBACK_REVISION) == []
+    floors = [rev.compatible_from for rev in m.REVISIONS]
+    assert floors == sorted(floors)
+
+
+def test_floor_guard_rejects_a_breaking_revision_that_floors_at_itself() -> None:
+    shipped = m.Revision(revision=2, kind=m.RevisionKind.ADDITIVE, compatible_from=1)
     breaking = m.Revision(revision=3, kind=m.RevisionKind.BREAKING, compatible_from=3)
-    assert base.compatible_from == 1  # additive keeps the prior floor
-    assert breaking.compatible_from == breaking.revision  # breaking floors at itself
+    expand = m.Revision(revision=3, kind=m.RevisionKind.ADDITIVE, compatible_from=1)
+    raised_next_minor = m.Revision(revision=4, kind=m.RevisionKind.BREAKING, compatible_from=3)
+    unexplained = m.Revision(
+        revision=3, kind=m.RevisionKind.ADDITIVE, compatible_from=3, floor_exception="why"
+    )
+    exception = m.Revision(
+        revision=3,
+        kind=m.RevisionKind.BREAKING,
+        compatible_from=3,
+        floor_exception="older readers misread rows that already exist",
+    )
+
+    assert _floor_violations((shipped, breaking), rollback_revision=2) == [3]
+    assert _floor_violations((shipped, unexplained), rollback_revision=2) == [3]
+    assert _floor_violations((shipped, exception), rollback_revision=2) == []
+    # A revision after the exception may keep the floor it raised, not raise it more.
+    keeps = m.Revision(revision=4, kind=m.RevisionKind.ADDITIVE, compatible_from=3)
+    raises = m.Revision(revision=4, kind=m.RevisionKind.BREAKING, compatible_from=4)
+    assert _floor_violations((shipped, exception, keeps), rollback_revision=2) == []
+    assert _floor_violations((shipped, exception, raises), rollback_revision=2) == [4]
+    # The change ships with the floor unchanged; one minor later, once it has
+    # shipped, a breaking revision raises the floor to it.
+    assert _floor_violations((shipped, expand), rollback_revision=2) == []
+    assert _floor_violations((shipped, expand, raised_next_minor), rollback_revision=3) == []
 
 
 def test_revision_110_fences_writers_without_producer_retention() -> None:

@@ -603,3 +603,63 @@ def test_repository_release_notes_follow_the_format() -> None:
     document = (_REPOSITORY_ROOT / "docs" / "release-notes.md").read_text(encoding="utf-8")
 
     _load_verifier().verify_release_note_format(document)
+
+
+@pytest.mark.parametrize(
+    ("title", "upgrade", "errors"),
+    [
+        ("v0.24.3", "Upgrade: no action needed.", []),
+        ("v0.24.4", "Upgrade: no action needed. Roll back by redeploying v0.24.3.", []),
+        (
+            "v0.25.0",
+            "Upgrade: run `cayu storage migrate`. A deploy can be\nrolled back by redeploying "
+            "v0.24.3.",
+            [],
+        ),
+        (
+            "v0.25.0",
+            "Upgrade: run `cayu storage migrate`.",
+            ["upgrade summary must say which earlier release a deploy can be rolled back to"],
+        ),
+    ],
+)
+def test_release_note_upgrade_summary_names_the_rollback_release(
+    title: str, upgrade: str, errors: list[str]
+) -> None:
+    verifier = _load_verifier()
+    body = ["", *upgrade.splitlines(), "", "### Breaking changes", "", "None.", "", "Roll back."]
+
+    assert verifier.release_section_rollback_errors(title, body) == errors
+
+
+def _migrations_module(path: Path, rollback_release: str) -> Path:
+    path.write_text(f'ROLLBACK_RELEASE = "{rollback_release}"\nROLLBACK_REVISION = 7\n')
+    return path
+
+
+@pytest.mark.parametrize("version", ["0.25.0", "0.25.3", "0.25.4.dev0"])
+def test_release_verifier_accepts_the_previous_minor_as_rollback_release(
+    tmp_path: Path, version: str
+) -> None:
+    migrations = _migrations_module(tmp_path / "migrations.py", "0.24")
+
+    _load_verifier().verify_rollback_release(version=version, migrations_path=migrations)
+
+
+@pytest.mark.parametrize(("version", "recorded"), [("0.24.4", "0.24"), ("0.26.0", "0.24")])
+def test_release_verifier_rejects_a_rollback_release_that_is_not_the_previous_minor(
+    tmp_path: Path, version: str, recorded: str
+) -> None:
+    migrations = _migrations_module(tmp_path / "migrations.py", recorded)
+
+    with pytest.raises(ValueError, match="ROLLBACK_RELEASE .* is 0.24"):
+        _load_verifier().verify_rollback_release(version=version, migrations_path=migrations)
+
+
+def test_release_verifier_reads_the_repository_rollback_release() -> None:
+    from cayu.storage import migrations
+
+    verifier = _load_verifier()
+    path = _REPOSITORY_ROOT / verifier.MIGRATIONS_PATH
+
+    assert verifier.recorded_rollback_release(path) == migrations.ROLLBACK_RELEASE
