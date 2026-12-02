@@ -564,8 +564,10 @@ def add_session_parser(subparsers: Any) -> None:
             "session is compacted first, and when it still doesn't, the rollover is "
             "refused naming the bound. A session waiting on an approval, an answer, a tool "
             "round or a sleep, or holding peer content, is refused. Apart from that "
-            "compaction the source is left as it was; continue the successor instead. It "
-            "opens the project's application in this process, as `cayu session close` does."
+            "compaction the source is left as it was; continue the successor instead. With "
+            "--application NAME it rolls over a Cayu Cloud Agent's session through the "
+            "Agent's API (developer or admin). Without it, it opens the project's "
+            "application in this process, as `cayu session close` does."
         ),
     )
     rollover_parser.add_argument("session_id")
@@ -577,11 +579,37 @@ def add_session_parser(subparsers: Any) -> None:
             "returns the same successor."
         ),
     )
-    rollover_parser.add_argument(
+    from cayu.cli._read_targets import _positive_seconds
+
+    rollover_target = rollover_parser.add_mutually_exclusive_group()
+    rollover_target.add_argument(
+        "--application",
+        metavar="NAME",
+        help="A Cayu Cloud Agent's id, name or slug, signed in like `cayu cloud` commands.",
+    )
+    rollover_target.add_argument(
         "--target",
         metavar="MODULE:FACTORY",
-        help="Override project discovery with a module:factory target.",
+        help="Override project discovery with a module:factory target (local only).",
     )
+    rollover_parser.add_argument(
+        "--context",
+        type=Path,
+        metavar="PATH",
+        help="Private Cayu Cloud context JSON for --application; defaults to `cayu cloud`'s.",
+    )
+    rollover_parser.add_argument(
+        "--timeout-seconds",
+        type=_positive_seconds,
+        default=30.0,
+        metavar="SECONDS",
+        help=(
+            "With --application: how long the request may take (default: 30). A rollover "
+            "that compacts the session first calls the model; if the request times out, "
+            "running it again returns the same successor."
+        ),
+    )
+    add_wake_options(rollover_parser)
     add_output_options(rollover_parser, formats=("json", "table"))
 
     delete_parser = commands.add_parser(
@@ -811,8 +839,17 @@ def _close_session(args: argparse.Namespace) -> int:
 
 
 def _roll_over_session(args: argparse.Namespace) -> int:
-    rollover = asyncio.run(_roll_over_local_session(args))
-    payload = {"schema_version": CLI_SCHEMA_VERSION, **rollover.model_dump(mode="json")}
+    if args.application is not None:
+        rollover = _roll_over_cloud_session(args)
+    else:
+        if args.context is not None:
+            raise ValueError("--context selects the Cayu Cloud for --application NAME.")
+        rollover = asyncio.run(_roll_over_local_session(args))
+    payload = {
+        "schema_version": CLI_SCHEMA_VERSION,
+        "where": "cloud" if args.application is not None else "local",
+        **rollover.model_dump(mode="json"),
+    }
     if args.output_format == "json":
         _render_detail("json", payload)
     else:
@@ -830,6 +867,43 @@ def _roll_over_session(args: argparse.Namespace) -> int:
             )
         )
     return 0
+
+
+def _roll_over_cloud_session(args: argparse.Namespace) -> SessionRollover:
+    from urllib.parse import quote
+
+    from pydantic import ValidationError
+
+    from cayu.cli._cloud_agent_api import CayuApiError, CayuApiNotFound
+    from cayu.cli._control_plane_actions import open_action_api
+
+    try:
+        api = open_action_api(args)
+    except CayuApiError as exc:
+        raise RuntimeError(str(exc)) from None
+    try:
+        answer = api.mutate(
+            f"/sessions/{quote(args.session_id, safe='')}/rollover",
+            {"successor_session_id": args.successor_id},
+            resource="session rollover",
+        )
+    except CayuApiNotFound:
+        raise ValueError(f"Session not found: {args.session_id}") from None
+    except CayuApiError as exc:
+        if exc.category == "request_rejected" and exc.detail:
+            raise ValueError(exc.detail) from None
+        if exc.category == "outcome_unknown":
+            raise RuntimeError(
+                f"{exc} Running the same rollover again is safe: from the same position it "
+                "returns the same successor."
+            ) from None
+        raise RuntimeError(str(exc)) from None
+    finally:
+        api.close()
+    try:
+        return SessionRollover.model_validate(answer)
+    except ValidationError:
+        raise RuntimeError("The Agent answered the rollover without a rollover result.") from None
 
 
 async def _roll_over_local_session(args: argparse.Namespace) -> SessionRollover:

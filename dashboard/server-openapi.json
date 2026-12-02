@@ -41986,6 +41986,26 @@
         "title": "RoleForbiddenResponse",
         "type": "object"
       },
+      "RollOverSessionBody": {
+        "additionalProperties": false,
+        "properties": {
+          "successor_session_id": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The successor's session id. Without it one is derived from the source's position, so a retry from the same position returns the same successor.",
+            "title": "Successor Session Id"
+          }
+        },
+        "title": "RollOverSessionBody",
+        "type": "object"
+      },
       "RollupDurations": {
         "description": "Milliseconds summed over a group's sessions; see the module docstring.",
         "properties": {
@@ -45835,6 +45855,96 @@
           "accepted_at"
         ],
         "title": "SessionQueuedMessage",
+        "type": "object"
+      },
+      "SessionRollover": {
+        "additionalProperties": false,
+        "description": "A successor started from a completed session's context summary.\n\n``successor_session_id`` is a fork of ``source_session_id`` (its\n``parent_session_id``, with a ``session.forked`` event naming the source) that\nholds only ``transcript_cursor`` of the source's messages and starts from a\n``context_compaction`` summary of the rest. ``summarized_through`` is where the\nsource's own summary ended, ``carried_message_count`` how many later source\nmessages were written into the successor's summary after it, and\n``summary_chars`` that summary's length.\n\n``context_bound_tokens`` is the input the successor's first request may hold\nbefore its policy would compact it, ``context_bound_source`` where that comes\nfrom (``model_catalog`` or ``fallback`` for the adaptive policy's context window,\n``policy_setting`` for a fixed trigger), and ``context_tokens`` that request's\nreading, below the bound. All three are ``None`` under turn-based selection,\nwhich sets no bound. ``compacted_source`` is true when the source had to be\ncompacted first for the seed to fit.",
+        "properties": {
+          "carried_message_count": {
+            "maximum": 9.223372036854776e+18,
+            "minimum": 0.0,
+            "title": "Carried Message Count",
+            "type": "integer"
+          },
+          "compacted_source": {
+            "default": false,
+            "title": "Compacted Source",
+            "type": "boolean"
+          },
+          "context_bound_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Bound Source"
+          },
+          "context_bound_tokens": {
+            "anyOf": [
+              {
+                "maximum": 9.223372036854776e+18,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Bound Tokens"
+          },
+          "context_tokens": {
+            "anyOf": [
+              {
+                "maximum": 9.223372036854776e+18,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Tokens"
+          },
+          "source_session_id": {
+            "title": "Source Session Id",
+            "type": "string"
+          },
+          "successor_session_id": {
+            "title": "Successor Session Id",
+            "type": "string"
+          },
+          "summarized_through": {
+            "maximum": 9.223372036854776e+18,
+            "minimum": 0.0,
+            "title": "Summarized Through",
+            "type": "integer"
+          },
+          "summary_chars": {
+            "maximum": 9.223372036854776e+18,
+            "minimum": 1.0,
+            "title": "Summary Chars",
+            "type": "integer"
+          },
+          "transcript_cursor": {
+            "maximum": 9.223372036854776e+18,
+            "minimum": 0.0,
+            "title": "Transcript Cursor",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "source_session_id",
+          "successor_session_id",
+          "transcript_cursor",
+          "summarized_through",
+          "carried_message_count",
+          "summary_chars"
+        ],
+        "title": "SessionRollover",
         "type": "object"
       },
       "SessionRollupQuery": {
@@ -65668,6 +65778,57 @@
           }
         },
         "summary": "Post Session Model Calls"
+      }
+    },
+    "/api/sessions/{session_id}/rollover": {
+      "post": {
+        "description": "Start a successor of a completed session from its context summary, as\n``CayuApp.roll_over_session`` does: a fork that starts from the session's\ncompaction summary and the messages after it, linked to the source. Sending\nit again from the same source position returns the same successor. A session\nthat isn't completed, waits on anything, holds no summary, or whose successor\ncan't fit its first request is refused with 409.",
+        "operationId": "roll_over_session_api_sessions__session_id__rollover_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RollOverSessionBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionRollover"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Continue a completed long-lived session in a fresh successor"
       }
     },
     "/api/sessions/{session_id}/runtime-timing": {

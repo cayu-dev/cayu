@@ -20847,6 +20847,18 @@ export type RoleForbiddenResponse = {
 };
 
 /**
+ * RollOverSessionBody
+ */
+export type RollOverSessionBody = {
+    /**
+     * Successor Session Id
+     *
+     * The successor's session id. Without it one is derived from the source's position, so a retry from the same position returns the same successor.
+     */
+    successor_session_id?: string | null;
+};
+
+/**
  * RollupDurations
  *
  * Milliseconds summed over a group's sessions; see the module docstring.
@@ -22926,6 +22938,70 @@ export type SessionQueuedMessage = {
      */
     session_id: string;
     status: SessionMessageQueueStatus;
+};
+
+/**
+ * SessionRollover
+ *
+ * A successor started from a completed session's context summary.
+ *
+ * ``successor_session_id`` is a fork of ``source_session_id`` (its
+ * ``parent_session_id``, with a ``session.forked`` event naming the source) that
+ * holds only ``transcript_cursor`` of the source's messages and starts from a
+ * ``context_compaction`` summary of the rest. ``summarized_through`` is where the
+ * source's own summary ended, ``carried_message_count`` how many later source
+ * messages were written into the successor's summary after it, and
+ * ``summary_chars`` that summary's length.
+ *
+ * ``context_bound_tokens`` is the input the successor's first request may hold
+ * before its policy would compact it, ``context_bound_source`` where that comes
+ * from (``model_catalog`` or ``fallback`` for the adaptive policy's context window,
+ * ``policy_setting`` for a fixed trigger), and ``context_tokens`` that request's
+ * reading, below the bound. All three are ``None`` under turn-based selection,
+ * which sets no bound. ``compacted_source`` is true when the source had to be
+ * compacted first for the seed to fit.
+ */
+export type SessionRollover = {
+    /**
+     * Carried Message Count
+     */
+    carried_message_count: number;
+    /**
+     * Compacted Source
+     */
+    compacted_source?: boolean;
+    /**
+     * Context Bound Source
+     */
+    context_bound_source?: string | null;
+    /**
+     * Context Bound Tokens
+     */
+    context_bound_tokens?: number | null;
+    /**
+     * Context Tokens
+     */
+    context_tokens?: number | null;
+    /**
+     * Source Session Id
+     */
+    source_session_id: string;
+    /**
+     * Successor Session Id
+     */
+    successor_session_id: string;
+    /**
+     * Summarized Through
+     */
+    summarized_through: number;
+    /**
+     * Summary Chars
+     */
+    summary_chars: number;
+    /**
+     * Transcript Cursor
+     */
+    transcript_cursor: number;
 };
 
 /**
@@ -33875,6 +33951,36 @@ export type PostSessionModelCallsApiSessionsSessionIdModelCallsPostResponses = {
 };
 
 export type PostSessionModelCallsApiSessionsSessionIdModelCallsPostResponse = PostSessionModelCallsApiSessionsSessionIdModelCallsPostResponses[keyof PostSessionModelCallsApiSessionsSessionIdModelCallsPostResponses];
+
+export type RollOverSessionApiSessionsSessionIdRolloverPostData = {
+    body: RollOverSessionBody;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: never;
+    url: '/api/sessions/{session_id}/rollover';
+};
+
+export type RollOverSessionApiSessionsSessionIdRolloverPostErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type RollOverSessionApiSessionsSessionIdRolloverPostError = RollOverSessionApiSessionsSessionIdRolloverPostErrors[keyof RollOverSessionApiSessionsSessionIdRolloverPostErrors];
+
+export type RollOverSessionApiSessionsSessionIdRolloverPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: SessionRollover;
+};
+
+export type RollOverSessionApiSessionsSessionIdRolloverPostResponse = RollOverSessionApiSessionsSessionIdRolloverPostResponses[keyof RollOverSessionApiSessionsSessionIdRolloverPostResponses];
 
 export type GetSessionRuntimeTimingApiSessionsSessionIdRuntimeTimingGetData = {
     body?: never;

@@ -469,6 +469,7 @@ from cayu.sessions.requests import (
     run_request_with_runtime_generated_authority,
     run_request_with_runtime_invocation,
 )
+from cayu.sessions.rollover import SessionRollover
 from cayu.sessions.store import SessionStore
 from cayu.sessions.summaries import SessionOutcome
 from cayu.sessions.supervision_events import (
@@ -2257,6 +2258,18 @@ class CloseSessionBody(BaseModel):
     waiting_on: NonBlankString | None = Field(
         default=None,
         description="An approval or input ID the session must still wait on to be closed.",
+    )
+
+
+class RollOverSessionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    successor_session_id: NonBlankString | None = Field(
+        default=None,
+        description=(
+            "The successor's session id. Without it one is derived from the source's "
+            "position, so a retry from the same position returns the same successor."
+        ),
     )
 
 
@@ -9219,6 +9232,37 @@ def create_router(
             "actions": [action.value for action in result.actions],
             "message": result.message,
         }
+
+    @router.post(
+        "/sessions/{session_id}/rollover",
+        response_model=SessionRollover,
+        dependencies=protected,
+        summary="Continue a completed long-lived session in a fresh successor",
+    )
+    async def roll_over_session(session_id: NonBlankString, body: RollOverSessionBody):
+        """Start a successor of a completed session from its context summary, as
+        ``CayuApp.roll_over_session`` does: a fork that starts from the session's
+        compaction summary and the messages after it, linked to the source. Sending
+        it again from the same source position returns the same successor. A session
+        that isn't completed, waits on anything, holds no summary, or whose successor
+        can't fit its first request is refused with 409.
+        """
+
+        try:
+            private_session_id = await cayu_app._resolve_public_session_id(session_id)
+        except PublicSessionAliasNotFound:
+            raise HTTPException(status_code=404, detail="Session not found") from None
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if await session_store.load(private_session_id) is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+        try:
+            return await cayu_app.roll_over_session(
+                session_id, successor_session_id=body.successor_session_id
+            )
+        except (KeyError, RuntimeError, ValueError) as exc:
+            detail = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
+            raise HTTPException(status_code=409, detail=cayu_app.redact_json(str(detail))) from exc
 
     @router.post(
         "/sessions/deletions",

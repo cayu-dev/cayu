@@ -280,7 +280,7 @@ transcript grows for its whole life. For the second, the agent needs
 your own thresholds); a generated project's `policies/context.py` already gives it
 the adaptive one for a model the model catalog lists. When a completed session has grown
 long, call `await app.roll_over_session(session_id)` (or `cayu session rollover
-SESSION_ID`): it starts a successor fork with only the system prompt, seeded with
+SESSION_ID`, with `--application NAME` for a Cayu Cloud Agent): it starts a successor fork with only the system prompt, seeded with
 the session's compaction summary and the messages after it, and you continue the
 successor. The seed must fit below the policy's compaction trigger (for the
 adaptive policy, the one it works out from the model's context window); when it

@@ -106,11 +106,17 @@ written after it, and the summary's length; whether the source was compacted fir
 bound (`context_bound_tokens`) and the bound's source (`context_bound_source`:
 `model_catalog` or `fallback` for the adaptive policy's window, `policy_setting` for a fixed
 trigger, `None` under turn-based selection). From the terminal, against the project's
-application:
+application, or with `--application NAME` against a Cayu Cloud Agent, through the Agent's
+`POST /api/sessions/{session_id}/rollover` (a developer or admin; the route answers 404
+for an unknown session and 409 with the reason for one it refuses):
 
 ```console
 cayu session rollover SESSION_ID --successor-id SESSION_ID-2 --table
+cayu session rollover SESSION_ID --application my-agent --json
 ```
+
+A request that times out may still have rolled the session over; running it again from the
+same position returns the same successor.
 
 For recurring work, a scheduled task that starts a new session per run suits runs that share
 little; a session that sleeps between runs (`SleepUntilTool`) and is rolled over when it gets

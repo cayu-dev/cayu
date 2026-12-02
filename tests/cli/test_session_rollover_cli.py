@@ -5,10 +5,18 @@ import json
 import os
 from pathlib import Path
 
+from fastapi.testclient import TestClient
+from tests.cli.test_session_cli_cloud import _FakeCloud
 from tests.core.test_session_rollover import _answer, _app, _compacted_source
+from tests.server.test_session_rollover_route import (
+    _store_call,
+    rollover_server,
+    seed_compacted_source,
+)
 
 from cayu.cli import main
 from cayu.evals import ScriptedModelProvider
+from cayu.sessions.records import SessionStatus
 from cayu.storage import SQLiteSessionStore
 
 _DATABASE_ENV = "CAYU_TEST_SESSION_ROLLOVER_DB"
@@ -42,6 +50,7 @@ def test_rollover_in_the_project_application(tmp_path: Path, monkeypatch, capsys
 
     assert main([*argv, "--successor-id", "daily-check-2", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
+    assert payload["where"] == "local"
     assert payload["source_session_id"] == "daily-check"
     assert payload["successor_session_id"] == "daily-check-2"
     assert payload["transcript_cursor"] == 1
@@ -59,3 +68,44 @@ def test_rollover_in_the_project_application(tmp_path: Path, monkeypatch, capsys
     refused = json.loads(capsys.readouterr().out)["error"]
     assert refused["code"] == "SESSION_ROLLOVER_FAILED"
     assert "not found" in refused["message"]
+
+
+def test_rollover_on_a_cloud_agent(tmp_path: Path, monkeypatch, capsys) -> None:
+    database = tmp_path / "cayu.db"
+    seed_compacted_source(database)
+    monkeypatch.setattr("cayu.cli.cloud.cloud_client", lambda **_: _FakeCloud())
+    with TestClient(rollover_server(database), base_url="http://127.0.0.1") as client:
+        monkeypatch.setattr(client, "close", lambda: None)
+        monkeypatch.setattr("cayu.cli._cloud_agent_api.httpx.Client", lambda **_: client)
+        argv = ["session", "rollover", "daily-check", "--application", "bug-hunter-agent"]
+
+        assert main([*argv, "--successor-id", "daily-check-2", "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["where"] == "cloud"
+        assert payload["source_session_id"] == "daily-check"
+        assert payload["successor_session_id"] == "daily-check-2"
+        assert payload["transcript_cursor"] == 1
+
+        # Running it again returns the same successor.
+        assert main([*argv, "--successor-id", "daily-check-2", "--table"]) == 0
+        assert "over into daily-check-2" in capsys.readouterr().out
+
+        missing = ["session", "rollover", "no-such-session", "--application", "bug-hunter-agent"]
+        assert main([*missing, "--json"]) == 1
+        refused = json.loads(capsys.readouterr().out)["error"]
+        assert refused["code"] == "SESSION_ROLLOVER_FAILED"
+        assert "not found" in refused["message"].lower()
+
+    _store_call(database, lambda store: store.update_status("daily-check", SessionStatus.FAILED))
+    with TestClient(rollover_server(database), base_url="http://127.0.0.1") as client:
+        monkeypatch.setattr(client, "close", lambda: None)
+        monkeypatch.setattr("cayu.cli._cloud_agent_api.httpx.Client", lambda **_: client)
+        # The Agent's refusal is passed through.
+        assert main([*argv, "--json"]) == 1
+        refused = json.loads(capsys.readouterr().out)["error"]
+        assert "Only a completed session" in refused["message"]
+
+    # --context selects a Cloud, so it needs --application.
+    local = ["session", "rollover", "daily-check", "--context", "c.json", "--json"]
+    assert main(local) == 1
+    assert "--application" in json.loads(capsys.readouterr().out)["error"]["message"]
