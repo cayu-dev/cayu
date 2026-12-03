@@ -2736,10 +2736,26 @@ cayu cloud agent call --application my-agent POST /app/runs/7/retry --json '{"re
 cayu cloud agent call --application my-agent GET '/app/runs?state=failed'
 ```
 
-The CLI asks Cayu Cloud for a sign-in on that one Agent for two minutes, sends the call to
-the Agent's address with it, so Cloud adds the person's identity on the way, and ends the
-sign-in once the Agent answers. The sign-in goes only to the Agent's address and is never
-printed or kept. It prints the Agent's answer (JSON indented) and exits 1 when the Agent
+The CLI asks Cayu Cloud for a sign-in on that one Agent for two minutes and sends the call to
+the Agent's address with it, so Cloud adds the person's identity on the way. The sign-in goes
+only to the Agent's address and is never printed. It is kept beside the login, in
+`auth-agent-sign-ins.json` next to `auth.json` (readable only by you), for that person,
+Organization and Agent, so later calls reuse it until its two minutes are over instead of
+signing in again. The router refusing it (it ended, or you were taken off the Agent) makes
+the CLI sign in once more and send the call again. `cayu cloud logout`, `login` and
+`organizations use` end every kept sign-in.
+
+`--batch` reads requests from standard input, one per line as `METHOD PATH [JSON body]`
+(blank lines and lines starting with `#` are skipped), sends them over one connection with the
+kept sign-in, and prints one JSON line per request as it comes back: `line`, `method`,
+`path`, `status`, `content_type`, `json` or `text`, and `role`, or an `error` for a line it
+couldn't send. It exits 1 when any request failed:
+
+```console
+printf 'GET /app/whoami\nGET /app/runs?state=failed\n' | cayu cloud agent call --application my-agent --batch
+```
+
+A single call prints the Agent's answer (JSON indented) and exits 1 when the Agent
 answered with anything but a success, saying the status on standard error; `--envelope`
 prints the status, content type and answer as JSON instead. `--json` takes a JSON body, or
 `@FILE` to read one; `--timeout-seconds` bounds the wait (default 60). `PATH` is a path on

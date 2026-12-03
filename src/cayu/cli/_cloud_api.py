@@ -641,6 +641,16 @@ def _transport_error(exc: httpx.RequestError) -> str:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class CloudLogin:
+    """The saved login a client acts with: its file, the person, and the Organization it acts in
+    for this command (``--organization`` included)."""
+
+    path: Path
+    user_id: str
+    organization_id: str
+
+
 @dataclass(frozen=True)
 class CloudApiClient:
     api_url: str
@@ -662,6 +672,8 @@ class CloudApiClient:
     # Compound it needs is starting (`_starting_wait`), counted from its first send; 0 never
     # sends it again.
     agent_start_wait_seconds: float = DEFAULT_AGENT_START_WAIT_SECONDS
+    # The person's saved login, for state kept beside it (an Agent sign-in); None for a key.
+    login: CloudLogin | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _check_api_url(self.api_url)

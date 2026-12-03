@@ -34,12 +34,14 @@ from cayu.cli._cloud_agent_homes import (
     require_agent_home,
     require_intended_organization,
 )
+from cayu.cli._cloud_agent_sign_ins import end_kept_sign_ins
 from cayu.cli._cloud_ai_connections import WRITES as AI_CONNECTION_WRITES
 from cayu.cli._cloud_ai_connections import add_ai_connections_parser, ai_connections_command
 from cayu.cli._cloud_api import (
     CANDIDATE_REFUSAL_CODES,
     CloudApiClient,
     CloudApiError,
+    CloudLogin,
     _is_loopback,
     archived_agent_error,
 )
@@ -3268,6 +3270,8 @@ def _login(arguments: argparse.Namespace) -> dict[str, Any]:
     if install is not None:
         _create_install_directory(install)
     store.save(credentials)
+    # The earlier login's Agent sign-ins may be another person's or Organization's.
+    end_kept_sign_ins(store.path)
     if install is None:
         _clear_active_context()
         context_path = None
@@ -3356,6 +3360,7 @@ def _use_organization(arguments: argparse.Namespace, organization_id: str) -> di
     credentials = switch_cloud_organization(
         store, organization_id, timeout_seconds=arguments.timeout_seconds
     )
+    end_kept_sign_ins(store.path)
     identity = CloudApiClient(
         api_url=credentials.api_url,
         api_key=credentials.access_token,
@@ -3674,6 +3679,9 @@ def _logout(arguments: argparse.Namespace) -> dict[str, Any]:
     signed_out = store.delete()
     # The other Organizations' access tokens `--organization` kept go with the login.
     forget_organization_credentials(store)
+    # Then the Agent sign-ins kept beside it: with the login gone first, a command still running
+    # can neither open a new one nor keep one (`_cloud_agent_sign_ins.login_is_current`).
+    end_kept_sign_ins(store.path)
     result: dict[str, Any] = {
         "operation": "logout",
         "result": {
@@ -8113,6 +8121,11 @@ def _login_client(
         # A long deploy wait can outlive a token Cloud rejects before the local
         # clock says it expires; refresh it once instead of failing the wait.
         rejected_api_key_provider=current_access_token,
+        login=CloudLogin(
+            path=auth_store.path,
+            user_id=credentials.user_id,
+            organization_id=credentials.organization_id,
+        ),
     )
 
 

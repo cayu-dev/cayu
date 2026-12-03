@@ -8,11 +8,13 @@ this command gets the same one for the person signed in to ``cayu cloud``:
    (``POST /v1/applications/{id}/sign-in/session``): two minutes, for that one Agent and host;
 2. it sends the call to the Agent's address with that session as the sign-in cookie, so Cloud's
    router adds the person's identity, with their role for the Agent, exactly as for their browser;
-3. it ends the session at the router's sign-out once the Agent has answered, whatever it answered.
+3. it keeps the session beside the CLI's login (``_cloud_agent_sign_ins``), so later calls reuse
+   it until it ends instead of paying for a new one; ``cayu cloud logout`` ends it at the
+   router's sign-out. ``--batch`` sends many requests in one command over one connection.
 
-The session is sent only to the address Cloud names for it, never to Cloud's API, never printed,
-and never kept. An Organization API key can't do this: only a person signs in to an Agent. This
-needs a Cayu Cloud that opens these sessions and an Agent on Cloud sign-in.
+The session is sent only to the address Cloud names for it, never to Cloud's API, and never
+printed. An Organization API key can't do this: only a person signs in to an Agent. This needs a
+Cayu Cloud that opens these sessions and an Agent on Cloud sign-in.
 """
 
 from __future__ import annotations
@@ -29,7 +31,9 @@ from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
+from cayu.cli import _cloud_agent_sign_ins
 from cayu.cli._cloud_api import CloudApiError
+from cayu.cli._cloud_auth import CloudAuthError
 from cayu.cli._cloud_reference import APPLICATION_HELP
 
 if TYPE_CHECKING:
@@ -41,6 +45,8 @@ _BODYLESS = frozenset({"GET", "HEAD"})
 _ROUTER_PATHS = "/.cayu/"
 _SIGN_OUT_PATH = "/.cayu/sign-out"
 _SESSION_COOKIE = "__Host-cayu-agent-session"
+#: The router's header on its refusal of a session that ended.
+_SIGN_IN_HEADER = "x-cayu-sign-in"
 #: A session value as Cloud issues one: URL-safe base64.
 _SESSION_VALUE = re.compile(r"[A-Za-z0-9_-]{32,256}")
 _MAX_PATH = 2048
@@ -62,6 +68,8 @@ _SIGN_IN_REFUSALS = {
     ),
     "agent_sign_in_rate_limited": "Too many Agent sign-ins in a minute; try again shortly.",
 }
+#: Failures of one request in a batch, which go on to the next; any other stops the batch.
+_ONE_REQUESTS_ERRORS = frozenset({"agent_unreachable", "agent_answer_too_large"})
 #: The most of the Agent's answer the command reads.
 MAX_ANSWER_BYTES = 16 * 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS = 60.0
@@ -88,19 +96,24 @@ def add_agent_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
     actions = agent.add_subparsers(dest="agent_command", required=True)
     call = actions.add_parser(
         "call",
-        help="Send one request to an Agent's own route as you.",
+        help="Send requests to an Agent's own routes as you.",
         description=(
-            "Send one request to a route of the Agent's own, at its address, as you. Cayu Cloud "
-            "opens a two-minute sign-in for you on that one Agent, the call carries it, and the "
-            "command ends it once the Agent answers. Prints the Agent's answer; exits 1 when it "
-            "isn't a success. Needs a person's sign-in (`cayu cloud login`), not an API key, "
+            "Send a request to a route of the Agent's own, at its address, as you. Cayu Cloud "
+            "opens a two-minute sign-in for you on that one Agent, which the call carries; it is "
+            "kept beside your login and reused by later calls until it ends, and ended on "
+            "`cayu cloud logout`. Prints the Agent's answer; exits 1 when it isn't a success. "
+            "With --batch, reads one request per line from standard input and prints one JSON "
+            "answer per line. Needs a person's sign-in (`cayu cloud login`), not an API key, "
             'and an Agent on Cloud sign-in (`[sign_in] mode = "cloud"` in its cayu-cloud.toml).'
         ),
     )
     call.add_argument("--application", required=True, help=APPLICATION_HELP)
-    call.add_argument("method", type=_method, metavar="METHOD", help=", ".join(METHODS) + ".")
+    call.add_argument(
+        "method", nargs="?", type=_method, metavar="METHOD", help=", ".join(METHODS) + "."
+    )
     call.add_argument(
         "path",
+        nargs="?",
         type=_path,
         metavar="PATH",
         help="The route's path on the Agent's address, with any query, such as /app/runs/7/retry.",
@@ -118,6 +131,15 @@ def add_agent_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
         type=_timeout,
         default=DEFAULT_TIMEOUT_SECONDS,
         help=f"How long to wait for the Agent's answer (default: {DEFAULT_TIMEOUT_SECONDS:g}).",
+    )
+    call.add_argument(
+        "--batch",
+        action="store_true",
+        help=(
+            "Read requests from standard input instead, one per line as METHOD PATH [JSON "
+            "body], and print each answer as a JSON line (line, method, path, status, "
+            "content_type, json or text, role; or error) as it comes back."
+        ),
     )
     call.add_argument(
         "--envelope",
@@ -182,25 +204,28 @@ def agent_command(
         from cayu.cli._cloud_agent_routes import routes_command
 
         return routes_command(client=client, application_id=application_id)
+    if arguments.batch:
+        if arguments.method is not None or arguments.body is not None or arguments.envelope:
+            raise ValueError("--batch reads each request from standard input; give no other.")
+        return _batch(arguments, client=client, application_id=application_id)
+    if arguments.method is None or arguments.path is None:
+        raise ValueError("Give METHOD and PATH, or --batch to read requests from standard input.")
     body = _body(arguments.method, arguments.body)
-    session = _open_session(client, application_id)
+    sign_in = _KeptSignIn(client, application_id)
     try:
-        answer = _call(
-            session,
-            method=arguments.method,
-            path=arguments.path,
-            body=body,
-            timeout_seconds=arguments.call_timeout_seconds,
-        )
+        with _agent_http(arguments) as http:
+            answer, role = sign_in.send(
+                http, method=arguments.method, path=arguments.path, body=body
+            )
     finally:
-        _end_session(session)
+        sign_in.close()
     result = {
         "operation": "agent.call",
         "application_id": application_id,
         "method": arguments.method,
         "path": arguments.path,
         "result": answer,
-        "role": session.role,
+        "role": role,
         "_envelope": bool(arguments.envelope),
     }
     if not 200 <= answer["status"] < 300:
@@ -208,9 +233,72 @@ def agent_command(
     return result
 
 
+def _agent_http(arguments: argparse.Namespace) -> httpx.Client:
+    """One client for every request of the command, so they share a connection to the Agent."""
+
+    return httpx.Client(timeout=arguments.call_timeout_seconds, follow_redirects=False)
+
+
+def _batch(
+    arguments: argparse.Namespace, *, client: CloudApiClient, application_id: str
+) -> dict[str, Any]:
+    """Send each request read from standard input, one per line (``METHOD PATH [JSON body]``,
+    blank and ``#`` lines skipped), and print one JSON answer per line as each comes back. A
+    line that can't be sent, or the Agent couldn't answer, is printed as its ``error``; the
+    batch stops only when Cloud won't sign the person in."""
+
+    sign_in = _KeptSignIn(client, application_id)
+    sent = failed = 0
+    try:
+        with _agent_http(arguments) as http:
+            for number, line in enumerate(sys.stdin, start=1):
+                request = line.strip()
+                if not request or request.startswith("#"):
+                    continue
+                sent += 1
+                printed: dict[str, Any] = {"line": number}
+                try:
+                    method, path, body = _request_line(request)
+                    printed.update(method=method, path=path)
+                    answer, role = sign_in.send(http, method=method, path=path, body=body)
+                except (argparse.ArgumentTypeError, ValueError) as exc:
+                    printed["error"] = {"category": "invalid_input", "message": str(exc)}
+                except CloudApiError as exc:
+                    if exc.category not in _ONE_REQUESTS_ERRORS:
+                        raise
+                    printed["error"] = {"category": exc.category, "message": str(exc)}
+                else:
+                    printed.update(answer, role=role)
+                if "error" in printed or not 200 <= printed["status"] < 300:
+                    failed += 1
+                print(json.dumps(printed, sort_keys=True), flush=True)
+    finally:
+        sign_in.close()
+    result: dict[str, Any] = {
+        "operation": "agent.call",
+        "application_id": application_id,
+        "result": {"requests": sent, "failed": failed},
+        "_batch": True,
+    }
+    if failed:
+        result["_exit_status"] = 1
+    return result
+
+
+def _request_line(line: str) -> tuple[str, str, bytes | None]:
+    parts = line.split(None, 2)
+    if len(parts) < 2:
+        raise ValueError("A request line is METHOD PATH [JSON body].")
+    method, path = _method(parts[0]), _path(parts[1])
+    return method, path, _body(method, parts[2] if len(parts) == 3 else None)
+
+
 def render_call(outcome: dict[str, Any]) -> str | None:
     """The Agent's answer as it gave it (JSON indented); the envelope with ``--envelope``."""
 
+    if outcome.pop("_batch", False):
+        # Each answer was printed as it came back.
+        return ""
     if outcome.pop("_envelope", False):
         return None
     answer = outcome["result"]
@@ -226,14 +314,14 @@ def render_call(outcome: dict[str, Any]) -> str | None:
 
 
 class _Session:
-    def __init__(self, *, url: str, value: str, role: str) -> None:
+    def __init__(self, *, url: str, value: str, role: str, ends_at: float | None = None) -> None:
         self.url = url
         self.value = value
         self.role = role
-        # Two minutes from when Cloud answered, on this machine's monotonic clock: never from
+        # Two minutes from when it was asked for, on this machine's monotonic clock: never from
         # Cloud's `expires_at`, which only this machine's wall clock could compare, and which
         # one running ahead of Cloud's would make look already over.
-        self.ends_at = _monotonic() + SESSION_SECONDS
+        self.ends_at = _monotonic() + SESSION_SECONDS if ends_at is None else ends_at
 
     def __repr__(self) -> str:
         # Never the value.
@@ -261,6 +349,8 @@ def _body(method: str, raw: str | None) -> bytes | None:
 
 
 def _open_session(client: CloudApiClient, application_id: str) -> _Session:
+    # Its two minutes are counted from before the request, so it never outlives the estimate.
+    asked_at = _monotonic()
     try:
         answer = client.request(
             "POST", f"/v1/applications/{quote(application_id, safe='')}/sign-in/session"
@@ -283,7 +373,7 @@ def _open_session(client: CloudApiClient, application_id: str) -> _Session:
             code=exc.code,
             retry_after=exc.retry_after,
         ) from None
-    return _checked_session(answer)
+    return _checked_session(answer, ends_at=asked_at + SESSION_SECONDS)
 
 
 def agent_address(client: CloudApiClient, application_id: str) -> str:
@@ -295,7 +385,7 @@ def agent_address(client: CloudApiClient, application_id: str) -> str:
     return session.url
 
 
-def _checked_session(answer: Mapping[str, Any]) -> _Session:
+def _checked_session(answer: Mapping[str, Any], *, ends_at: float | None = None) -> _Session:
     """The session Cloud answered, sent only where it says: an https Agent origin, with the
     router's own cookie and sign-out there."""
 
@@ -320,26 +410,27 @@ def _checked_session(answer: Mapping[str, Any]) -> _Session:
         raise CloudApiError(
             "api_response_invalid", "Cayu Cloud's answer to the Agent sign-in isn't usable."
         )
-    return _Session(url=f"https://{parsed.netloc}", value=value, role=role)
+    return _Session(url=f"https://{parsed.netloc}", value=value, role=role, ends_at=ends_at)
 
 
 def _call(
+    http: httpx.Client,
     session: _Session,
     *,
     method: str,
     path: str,
     body: bytes | None,
-    timeout_seconds: float,
+    refusable: bool = False,
 ) -> dict[str, Any]:
+    """The Agent's answer; with ``refusable``, raises ``_SignInRefused`` when the router refused
+    the session instead of sending the request on."""
+
     headers = {"Accept": "application/json, text/plain;q=0.9, */*;q=0.1", "Cookie": session.cookie}
     if body is not None:
         headers["Content-Type"] = "application/json"
     request_name = f"{method} {path.split('?', 1)[0]}"
     try:
-        with (
-            httpx.Client(timeout=timeout_seconds, follow_redirects=False) as http,
-            http.stream(method, session.url + path, headers=headers, content=body) as response,
-        ):
+        with http.stream(method, session.url + path, headers=headers, content=body) as response:
             content = _read_bounded(response)
     except httpx.RequestError as exc:
         raise CloudApiError(
@@ -353,7 +444,22 @@ def _call(
             "Check that the Agent's serving Release is on Cloud sign-in, then try again.",
             status_code=response.status_code,
         )
+    if refusable and _refused_sign_in(response):
+        raise _SignInRefused
     return _answer(response, content)
+
+
+class _SignInRefused(Exception):
+    """The Agent's router refused the session (it ended, or the person may not open the Agent
+    any more) and sent nothing to the Agent."""
+
+
+def _refused_sign_in(response: httpx.Response) -> bool:
+    """Whether the answer is the router's own refusal of the session: 401 with its
+    ``X-Cayu-Sign-In: required``. A 401 the Agent gives on a route of its own keeps the
+    session, so a route that wants other credentials never costs a sign-in per call."""
+
+    return response.status_code == 401 and response.headers.get(_SIGN_IN_HEADER) == "required"
 
 
 def _read_bounded(response: httpx.Response) -> bytes:
@@ -393,9 +499,9 @@ def _answer(response: httpx.Response, content: bytes) -> dict[str, Any]:
     return answer
 
 
-def _end_session(session: _Session) -> None:
+def _end_session(session: _Session, *, quiet: bool = False) -> None:
     """End the session at the router's sign-out; it ends by itself within two minutes if this
-    can't, so a failure is only said."""
+    can't, so a failure is only said (unless ``quiet``: one the router already refused)."""
 
     try:
         with httpx.Client(timeout=_SIGN_OUT_TIMEOUT_SECONDS, follow_redirects=False) as http:
@@ -404,10 +510,138 @@ def _end_session(session: _Session) -> None:
             return
     except httpx.RequestError:
         pass
+    if quiet:
+        return
     print(
         "cayu cloud: couldn't end the Agent sign-in now; it ends by itself within two minutes.",
         file=sys.stderr,
     )
+
+
+def end_kept_entry(entry: Mapping[str, Any]) -> None:
+    """End a sign-in kept beside the login (``_cloud_agent_sign_ins``) at its router, when it is
+    still one Cloud could have issued; one that isn't is never sent anywhere."""
+
+    try:
+        session = _kept_session(entry)
+    except CloudApiError:
+        return
+    _end_session(session)
+
+
+def _kept_session(entry: Mapping[str, Any]) -> _Session:
+    """A kept entry checked as Cloud's answer is, its end moved onto the monotonic clock."""
+
+    url = entry.get("url")
+    return _checked_session(
+        {
+            "url": url,
+            "cookie": _SESSION_COOKIE,
+            "session": entry.get("session"),
+            "sign_out_url": f"{url}{_SIGN_OUT_PATH}",
+            "role": entry.get("role"),
+        },
+        ends_at=_monotonic() + (float(entry["ends_at"]) - _cloud_agent_sign_ins._clock()),
+    )
+
+
+class _KeptSignIn:
+    """The person's sign-in on one Agent for ``agent call``, reused across calls while it lives.
+
+    It is the one kept beside the login (``_cloud_agent_sign_ins``) when there is one, else one
+    Cloud opens now, kept there unless another process kept one first. The router refusing it
+    (401: it ended, or the person was taken off the Agent) forgets it and sends the request once
+    more with the one another process kept meanwhile or a new one; the router sent the refused
+    request nowhere, so sending it again does nothing twice. ``close``
+    ends only the ones this command opened and couldn't keep; a kept one lives on to its end.
+    Without a saved login (an API key) nothing is kept and every one is ended, as before.
+    """
+
+    def __init__(self, client: CloudApiClient, application_id: str) -> None:
+        self._client = client
+        self._application_id = application_id
+        login = client.login
+        self._kept = (
+            None
+            if login is None
+            else _cloud_agent_sign_ins.KeptSignIns(login, client.api_url.rstrip("/"))
+        )
+        self._session: _Session | None = None
+        self._own: list[_Session] = []
+
+    def __repr__(self) -> str:
+        return f"_KeptSignIn({self._session!r})"
+
+    def send(
+        self, http: httpx.Client, *, method: str, path: str, body: bytes | None
+    ) -> tuple[dict[str, Any], str]:
+        """The Agent's answer to one request, and the role it was sent with."""
+
+        session = self._current()
+        login = self._client.login
+        if login is not None and not _cloud_agent_sign_ins.login_is_current(login):
+            # Signed out (or in as someone else) while this command runs: nothing more is sent
+            # as the person, not even with a sign-in still in hand.
+            raise CloudAuthError(
+                "login_required", "The Cayu Cloud login this command started with is gone."
+            )
+        try:
+            answer = _call(http, session, method=method, path=path, body=body, refusable=True)
+        except _SignInRefused:
+            session = self._replace(session)
+            answer = _call(http, session, method=method, path=path, body=body)
+        return answer, session.role
+
+    def close(self) -> None:
+        own, self._own, self._session = self._own, [], None
+        for session in own:
+            if session.ends_at > _monotonic():
+                _end_session(session)
+
+    def _current(self) -> _Session:
+        session = self._session
+        if session is not None and session.ends_at > _monotonic():
+            return session
+        if self._kept is not None:
+            entry = self._kept.live(self._application_id)
+            if entry is not None:
+                try:
+                    self._session = _kept_session(entry)
+                    return self._session
+                except (CloudApiError, ValueError):
+                    self._kept.forget(self._application_id, str(entry.get("session")))
+        return self._open()
+
+    def _replace(self, refused: _Session) -> _Session:
+        self._session = None
+        if refused in self._own:
+            self._own.remove(refused)
+        _end_session(refused, quiet=True)
+        if self._kept is not None:
+            newer = self._kept.forget(self._application_id, refused.value)
+            if newer is not None:
+                try:
+                    self._session = _kept_session(newer)
+                    return self._session
+                except (CloudApiError, ValueError):
+                    self._kept.forget(self._application_id, str(newer.get("session")))
+        return self._open()
+
+    def _open(self) -> _Session:
+        session = _open_session(self._client, self._application_id)
+        self._session = session
+        left = session.ends_at - _monotonic()
+        if self._kept is None or not self._kept.keep(
+            self._application_id,
+            {
+                "url": session.url,
+                "session": session.value,
+                "role": session.role,
+                "ends_at": _cloud_agent_sign_ins._clock() + left,
+            },
+        ):
+            self._own.append(session)
+        return session
 
 
 #: Cloud's answers that mean the person can't sign in to the Agent from their own client at all,
