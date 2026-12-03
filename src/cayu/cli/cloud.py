@@ -1166,7 +1166,12 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     login = commands.add_parser(
         "login",
         help="Sign in through WorkOS.",
-        description="Sign in to Cayu Cloud through WorkOS in a web browser.",
+        description=(
+            "Sign in to Cayu Cloud through WorkOS in a web browser. Behind a proxy or a "
+            "sandbox allowlist, a login needs two hosts: the Cayu Cloud address, and the "
+            "sign-in host it names as `workos_api_hostname` at ADDRESS/v1/portal-config. "
+            "`cayu cloud agent call` also needs the Agent's own address."
+        ),
     )
     login.add_argument(
         "--no-browser",

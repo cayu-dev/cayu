@@ -11,6 +11,8 @@ import json
 import math
 import os
 import re
+import socket
+import ssl
 import sys
 import time
 from collections.abc import Coroutine, Iterator
@@ -453,6 +455,10 @@ class WorkOSDeviceAuthClient:
             "refresh_token": credentials.refresh_token,
         }
         response: httpx.Response | None = None
+        refresh_url = (
+            f"{_workos_base_url(credentials.workos_api_hostname)}/user_management/authenticate"
+        )
+        failure = ""
         retry_started_monotonic = time.monotonic()
         retry_started_wall = time.time()
         for attempt, retry_delay in enumerate((*_REFRESH_RETRY_DELAYS_SECONDS, None)):
@@ -460,7 +466,7 @@ class WorkOSDeviceAuthClient:
                 started_monotonic=retry_started_monotonic,
                 started_wall=retry_started_wall,
             ):
-                return _transient_refresh_fallback(credentials)
+                return _transient_refresh_fallback(credentials, failure)
             try:
                 attempt_timeout_seconds = min(
                     self.timeout_seconds,
@@ -468,7 +474,7 @@ class WorkOSDeviceAuthClient:
                 )
                 response = self._request(
                     "POST",
-                    f"{_workos_base_url(credentials.workos_api_hostname)}/user_management/authenticate",
+                    refresh_url,
                     form=form,
                     timeout_seconds=attempt_timeout_seconds,
                     total_timeout_seconds=attempt_timeout_seconds,
@@ -476,9 +482,11 @@ class WorkOSDeviceAuthClient:
             except CloudAuthError as exc:
                 if exc.category != "login_unavailable":
                     raise
+                failure = str(exc)
             else:
                 if 200 <= response.status_code < 300:
                     break
+                failure = f"{_url_host(refresh_url)} answered HTTP {response.status_code}."
                 if not _transient_refresh_status(response.status_code):
                     if (
                         organization_id is not None
@@ -504,7 +512,7 @@ class WorkOSDeviceAuthClient:
                 started_wall=retry_started_wall,
                 additional_seconds=retry_delay,
             ):
-                return _transient_refresh_fallback(credentials)
+                return _transient_refresh_fallback(credentials, failure)
             time.sleep(retry_delay)
 
         if response is None:  # pragma: no cover - the loop always attempts one request
@@ -553,10 +561,11 @@ class WorkOSDeviceAuthClient:
                 timeout=(self.timeout_seconds if timeout_seconds is None else timeout_seconds),
             ) as client:
                 return client.request(method, url, data=form)
-        except (httpx.RequestError, TimeoutError):
+        except (httpx.RequestError, TimeoutError) as exc:
             raise CloudAuthError(
                 "login_unavailable",
-                "Cayu Cloud authentication service is unavailable.",
+                f"Couldn't connect to {_url_host(url)} ({_connection_failure(exc)}). "
+                "If you're behind a proxy or a sandbox allowlist, allow that host.",
             ) from None
 
     async def _request_with_total_timeout(
@@ -870,13 +879,46 @@ def _refresh_retry_window_open(
 
 def _transient_refresh_fallback(
     credentials: CloudAuthCredentials,
+    failure: str,
 ) -> CloudAuthCredentials:
+    """The login as it was while it still works; otherwise an error saying what ``failure``
+    stopped the refresh (the host that couldn't be reached, or its answer)."""
+
     if credentials.expires_at > time.time():
         return credentials
     raise CloudAuthError(
         "login_refresh_unavailable",
-        "The Cayu Cloud login could not refresh temporarily; retry this command.",
+        " ".join(
+            ("The Cayu Cloud login could not refresh temporarily; retry this command.", failure)
+        ).rstrip(),
     )
+
+
+def _url_host(url: str) -> str:
+    return urlsplit(url).netloc.rpartition("@")[2]
+
+
+def _connection_failure(exc: BaseException) -> str:
+    """What kind of connection failure ``exc`` is, in a few words for an error message."""
+
+    if isinstance(exc, TimeoutError | httpx.TimeoutException):
+        return "timed out"
+    if isinstance(exc, httpx.ProxyError):
+        return "the proxy refused the connection"
+    seen: set[int] = set()
+    cause: BaseException | None = exc
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, ssl.SSLError):
+            return "TLS handshake failed"
+        if isinstance(cause, socket.gaierror):
+            return "DNS lookup failed"
+        if isinstance(cause, ConnectionRefusedError):
+            return "connection refused"
+        if isinstance(cause, ConnectionResetError):
+            return "connection reset"
+        cause = cause.__cause__ or cause.__context__
+    return "connection failed"
 
 
 def _workos_payload(response: httpx.Response) -> dict[str, Any] | None:

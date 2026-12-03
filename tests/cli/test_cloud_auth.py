@@ -4,6 +4,8 @@ import asyncio
 import base64
 import json
 import os
+import socket
+import ssl
 import stat
 import threading
 import time
@@ -2974,3 +2976,132 @@ def test_a_command_carries_on_with_the_token_another_command_kept_meanwhile(
     # One exchange in all: the other command's, whose kept token this one reused.
     assert len(forms) == 1
     assert store.load() == replace(credentials, refresh_token="refresh-org_demo")
+
+
+def _closed_local_port() -> int:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return int(listener.getsockname()[1])
+
+
+def test_a_login_request_that_cannot_connect_names_the_host_and_the_failure() -> None:
+    port = _closed_local_port()
+
+    with pytest.raises(CloudAuthError) as raised:
+        WorkOSDeviceAuthClient(api_url="https://cloud.cayu.dev")._request(
+            "POST",
+            f"http://127.0.0.1:{port}/user_management/authorize/device",
+            form={"client_id": "client_test"},
+        )
+
+    assert raised.value.category == "login_unavailable"
+    assert str(raised.value) == (
+        f"Couldn't connect to 127.0.0.1:{port} (connection refused). "
+        "If you're behind a proxy or a sandbox allowlist, allow that host."
+    )
+
+
+def _caused_by(error: Exception, cause: BaseException) -> Exception:
+    error.__cause__ = cause
+    return error
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (httpx.ConnectTimeout("slow"), "timed out"),
+        (httpx.ReadTimeout("slow"), "timed out"),
+        (TimeoutError(), "timed out"),
+        (httpx.ProxyError("403 Forbidden"), "the proxy refused the connection"),
+        (
+            _caused_by(httpx.ConnectError("tls"), ssl.SSLCertVerificationError("bad")),
+            "TLS handshake failed",
+        ),
+        (
+            _caused_by(httpx.ConnectError("dns"), socket.gaierror(-2, "unknown")),
+            "DNS lookup failed",
+        ),
+        (
+            _caused_by(
+                httpx.ConnectError("refused"),
+                _caused_by(OSError("all attempts failed"), ConnectionRefusedError()),
+            ),
+            "connection refused",
+        ),
+        (
+            _caused_by(httpx.ReadError("reset"), ConnectionResetError()),
+            "connection reset",
+        ),
+        (httpx.ReadError("broken"), "connection failed"),
+    ],
+)
+def test_a_login_connection_failure_says_what_kind_it_was(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, expected: str
+) -> None:
+    class FailingClient:
+        def __init__(self, **_options: object) -> None:
+            pass
+
+        def __enter__(self) -> FailingClient:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def request(self, *_args: object, **_kwargs: object) -> httpx.Response:
+            raise error
+
+    monkeypatch.setattr(cloud_auth.httpx, "Client", FailingClient)
+
+    with pytest.raises(CloudAuthError) as raised:
+        WorkOSDeviceAuthClient(api_url="https://cloud.cayu.dev")._request(
+            "POST", "https://user:secret@auth.example.test/user_management/authorize/device"
+        )
+
+    assert str(raised.value) == (
+        f"Couldn't connect to auth.example.test ({expected}). "
+        "If you're behind a proxy or a sandbox allowlist, allow that host."
+    )
+
+
+@pytest.mark.parametrize(
+    ("transient_status", "expected"),
+    [
+        (
+            None,
+            "Couldn't connect to auth.example.test (timed out). "
+            "If you're behind a proxy or a sandbox allowlist, allow that host.",
+        ),
+        (503, "auth.example.test answered HTTP 503."),
+    ],
+)
+def test_an_expired_login_that_cannot_refresh_says_what_stopped_it(
+    monkeypatch: pytest.MonkeyPatch, transient_status: int | None, expected: str
+) -> None:
+    now = time.time()
+    credentials = CloudAuthCredentials(
+        api_url="https://cloud.cayu.dev",
+        workos_api_hostname="auth.example.test",
+        workos_client_id="client_test",
+        access_token=_jwt(expires_at=now - 1, marker="expired"),
+        refresh_token="refresh-token-current",
+        expires_at=now - 1,
+        organization_id="org_test",
+        user_id="user_test",
+    )
+
+    async def answer(self: object, _method: str, _url: str, **_kwargs: object) -> httpx.Response:
+        if transient_status is None:
+            raise httpx.ConnectTimeout("slow")
+        return httpx.Response(transient_status, json={"error": "temporary"})
+
+    monkeypatch.setattr(cloud_auth.httpx.AsyncClient, "request", answer)
+    monkeypatch.setattr(cloud_auth.time, "sleep", lambda _seconds: None)
+
+    with pytest.raises(CloudAuthError) as raised:
+        WorkOSDeviceAuthClient(api_url=credentials.api_url).refresh(credentials)
+
+    assert raised.value.category == "login_refresh_unavailable"
+    assert str(raised.value) == (
+        f"The Cayu Cloud login could not refresh temporarily; retry this command. {expected}"
+    )
