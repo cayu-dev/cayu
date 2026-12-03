@@ -215,6 +215,7 @@ def test_base_policy_argument_rule_denial_names_rule_without_value():
         assert denied.payload["metadata"] == {
             "parameter": "selector",
             "violation": "disallowed_value",
+            "policy": "parameter_constrained",
         }
         assert "SECRET" not in json.dumps(denied.payload)
         assert any(expected in str(m) for m in provider.requests[-1].messages)

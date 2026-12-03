@@ -9344,7 +9344,8 @@ hook. OpenTelemetry's bounded identity cache
 therefore cannot collapse distinct private events whose public fields redact to
 the same marker, while an actual retry remains idempotent. Only events
 successfully applied to telemetry state enter the cache, so out-of-order events
-whose prerequisite span has not arrived remain retryable. Cayu attempts all
+whose prerequisite span has not arrived remain retryable for tracing; with metrics
+on, such an event is remembered as counted so its retry doesn't count it again. Cayu attempts all
 configured sinks even when one fails, persists one `runtime.sink.failed` event
 per failed attempt, and retains the originating handoff for retry. If every
 external effect succeeds but final acknowledgement fails, Cayu logs the

@@ -42,7 +42,12 @@ from cayu.sessions.records import Session
 from cayu.sessions.store import SessionStore
 from cayu.tools import _argument_publication as tool_argument_publication
 from cayu.tools.base import ToolResult
-from cayu.tools.policy import ToolPolicyDecision, ToolPolicyResult
+from cayu.tools.policy import (
+    POLICY_NAME_METADATA_KEY,
+    ToolPolicyDecision,
+    ToolPolicyResult,
+    policy_name_from_metadata,
+)
 from cayu.vaults.redaction import SecretRedactor
 
 APPROVAL_INTERRUPT_CLOSE_INTENT_KEY = "approval_close_intent"
@@ -407,20 +412,26 @@ def public_policy_denial_result(
         raise TypeError("publish_arguments must be a bool.")
     if policy_result.decision is not ToolPolicyDecision.DENY:
         raise ValueError("Public policy result must be a denial.")
+    # The policy's own name is a declared name, not call content, so it stays
+    # published wherever the rest of the metadata is withheld.
+    name = policy_name_from_metadata(policy_result.metadata)
+    named = {} if name is None else {POLICY_NAME_METADATA_KEY: name}
     if policy_result.command_denial_code is not None:
         code = policy_result.command_denial_code
         return ToolPolicyResult(
             decision=ToolPolicyDecision.DENY,
             reason=COMMAND_DENIAL_HINTS[code],
-            metadata={"command_denial_code": code.value},
+            metadata={"command_denial_code": code.value, **named},
             command_denial_code=code,
         )
     if secret_resolution_scope == "static" and publish_arguments:
         return policy_result.model_copy(deep=True)
     parameter_denial = _public_parameter_denial(policy_result.metadata, tool_schema)
     if parameter_denial is not None:
-        return parameter_denial
-    return ToolPolicyResult(decision=ToolPolicyDecision.DENY)
+        return parameter_denial.model_copy(
+            update={"metadata": {**parameter_denial.metadata, **named}}
+        )
+    return ToolPolicyResult(decision=ToolPolicyDecision.DENY, metadata=named)
 
 
 # Runtime-owned text for argument-rule denials. Only the violation category and

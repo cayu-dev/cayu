@@ -1961,7 +1961,7 @@
     "OpenTelemetryEventSink._start_session_span"
   ],
   "cayu.observability.otel:_MAX_RECENT_EVENT_IDENTITIES": [
-    "OpenTelemetryEventSink._emit_correlated"
+    "OpenTelemetryEventSink._remember_identity"
   ],
   "cayu.observability.otel:_emit_opentelemetry_delivery": [
     "cayu.runtime._event_writer:_emit_event_sink"

@@ -230,7 +230,7 @@ def test_cayu_app_blocks_tool_call_before_execution_with_tool_policy():
         "denied_by": "tool_policy",
         "decision": "deny",
         "reason": "Tool denied by policy: side_effect",
-        "metadata": {},
+        "metadata": {"policy": "static"},
         "argument_presence": {"keys": [], "key_count": 1, "unlisted_key_count": 1},
         "arguments_state": "unavailable",
         "arguments_exact": False,
@@ -242,7 +242,7 @@ def test_cayu_app_blocks_tool_call_before_execution_with_tool_policy():
             "structured": {
                 "decision": "deny",
                 "reason": "Tool denied by policy: side_effect",
-                "metadata": {},
+                "metadata": {"policy": "static"},
             },
             "artifacts": [],
             "is_error": True,

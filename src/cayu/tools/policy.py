@@ -52,6 +52,9 @@ TOOL_POLICY_DRY_RUN_METADATA_KEY = "cayu:dry_run"
 # Names the approval gate (class of decision) on a REQUIRE_APPROVAL result.
 # Re-exported as ``cayu.approvals.TOOL_APPROVAL_GATE_METADATA_KEY``.
 APPROVAL_GATE_METADATA_KEY = "cayu:approval_gate"
+# Names the policy that decided, on a result's metadata ("taint_aware", "static").
+# A declared name, never call content: telemetry labels policy blocks with it.
+POLICY_NAME_METADATA_KEY = "policy"
 
 
 class ToolPolicyRequest(BaseModel):
@@ -306,12 +309,14 @@ class StaticToolPolicy(ToolPolicy):
             return ToolPolicyResult(
                 decision=ToolPolicyDecision.DENY,
                 reason=f"Tool denied by policy: {request.tool_name}",
+                metadata={POLICY_NAME_METADATA_KEY: "static"},
             )
 
         if self.allow is not None and request.tool_name not in self.allow:
             return ToolPolicyResult(
                 decision=ToolPolicyDecision.DENY,
                 reason=f"Tool not allowed by policy: {request.tool_name}",
+                metadata={POLICY_NAME_METADATA_KEY: "static"},
             )
 
         return ToolPolicyResult(decision=ToolPolicyDecision.ALLOW)
@@ -351,6 +356,7 @@ class EnvironmentScopedToolPolicy(ToolPolicy):
         return ToolPolicyResult(
             decision=ToolPolicyDecision.DENY,
             reason="Tool is not authorized in this execution environment.",
+            metadata={POLICY_NAME_METADATA_KEY: "environment_scoped"},
         )
 
 
@@ -792,7 +798,7 @@ class ParameterConstrainedToolPolicy(ToolPolicy):
             violation = rule.check(request.arguments)
             if violation is not None:
                 metadata = {
-                    "policy": "parameter_constrained",
+                    POLICY_NAME_METADATA_KEY: "parameter_constrained",
                     "tool_name": request.tool_name,
                     "parameter": rule.parameter,
                     "rule": type(rule).__name__,
@@ -914,13 +920,29 @@ class TaintAwareToolPolicy(ToolPolicy):
             decision=self.decision,
             reason="Tool call is protected after untrusted data entered the session.",
             metadata={
-                "policy": "taint_aware",
+                POLICY_NAME_METADATA_KEY: "taint_aware",
                 "tool_name": request.tool_name,
                 "taint_labels": sorted(active_labels),
                 "matched_taint_labels": sorted(matched_labels),
                 "protected_taint_labels": sorted(protected_labels),
             },
         )
+
+
+_POLICY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*")
+
+
+def policy_name_from_metadata(metadata: Mapping[str, Any]) -> str | None:
+    """Return the policy's own name from result metadata, if it is shaped like a name.
+
+    Anything else (free text, a value with spaces) is not a name and returns ``None``,
+    so call content can't reach a telemetry label through it.
+    """
+
+    name = metadata.get(POLICY_NAME_METADATA_KEY)
+    if type(name) is str and _POLICY_NAME.fullmatch(name):
+        return name
+    return None
 
 
 def taint_labels_from_metadata(metadata: Mapping[str, Any]) -> frozenset[str]:

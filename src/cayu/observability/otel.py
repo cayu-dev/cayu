@@ -11,14 +11,18 @@ from cayu.events import Event, EventType, copy_event, event_durable_sequence
 from cayu.observability.events import EventSink, _EventSinkDelivery
 from cayu.observability.timing import RuntimeTimingRecord, ToolRoundTiming
 from cayu.runtime._event_projection import project_runtime_event, public_event_sequence
+from cayu.runtime.stop_policy import StopLimit
+from cayu.tools.base import ToolEffect
+from cayu.tools.policy import policy_name_from_metadata
 from cayu.tools.result_projection import (
     tool_result_projection_suppresses_result_content,
 )
 from cayu.vaults.redaction import SecretRedactor
 
-# GenAI attribute names, mirrored as plain strings from the OpenTelemetry GenAI
-# semantic conventions so the sink does not import (or couple to the version of)
-# `opentelemetry-semantic-conventions`. Update here if the conventions move.
+# GenAI attribute and metric names, mirrored as plain strings from the OpenTelemetry
+# GenAI semantic conventions so the sink does not import (or couple to the version of)
+# `opentelemetry-semantic-conventions`, whose GenAI module is marked as moved to its
+# own repository. A test compares them with the installed package.
 GEN_AI_SYSTEM = "gen_ai.system"
 GEN_AI_PROVIDER_NAME = "gen_ai.provider.name"
 GEN_AI_OPERATION_NAME = "gen_ai.operation.name"
@@ -32,6 +36,25 @@ GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS = "gen_ai.usage.cache_creation.input_to
 GEN_AI_USAGE_REASONING_OUTPUT_TOKENS = "gen_ai.usage.reasoning.output_tokens"
 GEN_AI_TOOL_NAME = "gen_ai.tool.name"
 GEN_AI_TOOL_CALL_ID = "gen_ai.tool.call.id"
+GEN_AI_AGENT_NAME = "gen_ai.agent.name"
+GEN_AI_TOKEN_TYPE = "gen_ai.token.type"
+ERROR_TYPE = "error.type"
+ERROR_TYPE_OTHER = "_OTHER"
+# GenAI client metrics, with the units the conventions give them.
+GEN_AI_CLIENT_TOKEN_USAGE = "gen_ai.client.token.usage"
+GEN_AI_CLIENT_OPERATION_DURATION = "gen_ai.client.operation.duration"
+
+# Cayu metrics (no GenAI equivalent). Each is a counter; labels are names the
+# application declared, the tool's declared effect, and a closed outcome.
+CAYU_TOOL_CALLS = "cayu.tool.calls"
+CAYU_TOOL_APPROVALS = "cayu.tool.approvals"
+CAYU_TOOL_POLICY_BLOCKS = "cayu.tool.policy_blocks"
+CAYU_LIMIT_REFUSALS = "cayu.limit.refusals"
+CAYU_TOOL_EFFECT = "cayu.tool.effect"
+CAYU_TOOL_OUTCOME = "cayu.tool.outcome"
+CAYU_APPROVAL_OUTCOME = "cayu.approval.outcome"
+CAYU_POLICY_NAME = "cayu.policy.name"
+CAYU_LIMIT_NAME = "cayu.limit.name"
 
 # cayu-specific span attributes (no GenAI equivalent).
 CAYU_SESSION_ID = "cayu.session.id"
@@ -97,6 +120,30 @@ _TOOL_CALL_ERROR_EVENTS = frozenset(
         EventType.TOOL_CALL_APPROVAL_DENIED,
     }
 )
+# Tool terminal event -> cayu.tool.outcome.
+_TOOL_CALL_OUTCOMES: dict[str, str] = {
+    EventType.TOOL_CALL_COMPLETED: "completed",
+    EventType.TOOL_CALL_FAILED: "failed",
+    EventType.TOOL_CALL_BLOCKED: "blocked",
+    EventType.TOOL_CALL_APPROVAL_DENIED: "denied",
+}
+# Approvals count per call that needed one. A round pauses on one
+# APPROVAL_REQUESTED listing every call (each with its policy decision); then each
+# call that required approval gets its own APPROVED, or an APPROVAL_DENIED with
+# approval_required=true (and expired=true when the approval ran out). Allowed
+# siblings of a denied round are skipped with approval_required=false.
+_APPROVAL_EVENTS = frozenset(
+    {
+        EventType.TOOL_CALL_APPROVAL_REQUESTED,
+        EventType.TOOL_CALL_APPROVED,
+        EventType.TOOL_CALL_APPROVAL_DENIED,
+    }
+)
+_STOP_LIMITS = frozenset(limit.value for limit in StopLimit)
+_TOOL_EFFECTS = frozenset(effect.value for effect in ToolEffect)
+_METRIC_EVENT_TYPES = frozenset(
+    {*_TOOL_CALL_OUTCOMES, *_APPROVAL_EVENTS, EventType.SESSION_LIMIT_REACHED}
+)
 _TRACED_EVENT_TYPES = frozenset(
     {
         *_SESSION_START_EVENTS,
@@ -151,6 +198,45 @@ class _SessionSpans:
         self.auxiliary: tuple[str, Any] | None = None
         self.tools: dict[str, Any] = {}
         self.last_activity_ns = last_activity_ns
+        # With metrics on: each open model call's start and metric attributes,
+        # and each started tool call's declared effect until its terminal event.
+        self.model_metrics: tuple[int, dict[str, str]] | None = None
+        self.auxiliary_metrics: tuple[int, dict[str, str]] | None = None
+        self.tool_effects: dict[str, str] = {}
+
+
+class _SinkMetrics:
+    """The sink's instruments, created from the meter provider the app passed."""
+
+    def __init__(self, meter: Any) -> None:
+        self.token_usage = meter.create_histogram(
+            GEN_AI_CLIENT_TOKEN_USAGE,
+            unit="{token}",
+            description="Number of input and output tokens used.",
+        )
+        self.operation_duration = meter.create_histogram(
+            GEN_AI_CLIENT_OPERATION_DURATION,
+            unit="s",
+            description="GenAI operation duration.",
+        )
+        self.tool_calls = meter.create_counter(
+            CAYU_TOOL_CALLS, unit="{call}", description="Tool calls, by outcome."
+        )
+        self.approvals = meter.create_counter(
+            CAYU_TOOL_APPROVALS,
+            unit="{approval}",
+            description="Tool approvals, by outcome.",
+        )
+        self.policy_blocks = meter.create_counter(
+            CAYU_TOOL_POLICY_BLOCKS,
+            unit="{block}",
+            description="Tool calls a policy blocked, by policy.",
+        )
+        self.limit_refusals = meter.create_counter(
+            CAYU_LIMIT_REFUSALS,
+            unit="{refusal}",
+            description="Runs a limit or budget stopped, by limit.",
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +278,11 @@ class OpenTelemetryEventSink(EventSink):
         - Timing: span ``start_time``/``end_time`` come from ``Event.timestamp`` (when
           the work happened), not from when the sink processes the event, so a buffered
           event bus or a slow downstream sink does not skew latency traces.
+        - Metrics: off unless ``meter_provider`` is given. The sink then counts tool
+          calls, approvals, policy blocks and limit refusals, and records GenAI token
+          usage and model-call duration, from the same events it traces. Labels are
+          names the application declared and closed outcomes, never call content. A
+          replayed event counts once, through the same identity cache as spans.
     """
 
     def __init__(
@@ -200,11 +291,14 @@ class OpenTelemetryEventSink(EventSink):
         tracer_name: str = DEFAULT_TRACER_NAME,
         tracer: Any | None = None,
         redactor: SecretRedactor | None = None,
+        meter_provider: Any | None = None,
     ) -> None:
         if type(tracer_name) is not str or not tracer_name.strip():
             raise ValueError("OpenTelemetryEventSink tracer_name must be a non-empty string.")
         if redactor is not None and not isinstance(redactor, SecretRedactor):
             raise TypeError("OpenTelemetryEventSink redactor must be a SecretRedactor.")
+        if meter_provider is not None and not callable(getattr(meter_provider, "get_meter", None)):
+            raise TypeError("OpenTelemetryEventSink meter_provider must be a MeterProvider.")
         self._trace = _import_otel("opentelemetry.trace")
         status_module = _import_otel("opentelemetry.trace.status")
         self._status = status_module.Status
@@ -214,10 +308,15 @@ class OpenTelemetryEventSink(EventSink):
         self._redactor = redactor or SecretRedactor()
         self._propagator_instance: Any | None = None
         self._sessions: dict[str, _SessionSpans] = {}
-        self._recent_event_identities: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._recent_event_identities: OrderedDict[tuple[str, str], bool] = OrderedDict()
         self._timing_contexts: OrderedDict[tuple[str, str | None], Any] = OrderedDict()
         self._pending_timing: deque[tuple[RuntimeTimingRecord, str, tuple[str, ...]]] = deque()
         self._evicted_sessions = 0
+        # Metrics are off unless the app passes its own meter provider; the sink
+        # never falls back to the global one or picks an exporter.
+        self._metrics = (
+            None if meter_provider is None else _SinkMetrics(meter_provider.get_meter(tracer_name))
+        )
 
     @property
     def evicted_sessions(self) -> int:
@@ -405,11 +504,19 @@ class OpenTelemetryEventSink(EventSink):
         correlation: _OtelCorrelation,
     ) -> None:
         event_type = event.type
-        if event_type not in _TRACED_EVENT_TYPES:
+        if event_type not in _TRACED_EVENT_TYPES and (
+            self._metrics is None or event_type not in _METRIC_EVENT_TYPES
+        ):
             return
-        if identity in self._recent_event_identities:
+        # One identity cache serves spans and counters. True: applied to spans.
+        # False: counted, but not (yet) applied to spans, so the span side stays
+        # retryable while a replay can't count the event again.
+        seen = self._recent_event_identities.get(identity)
+        if seen:
             self._recent_event_identities.move_to_end(identity)
             return
+        if seen is None and self._record_event_metrics(event, correlation=correlation):
+            self._remember_identity(identity, applied=False)
         applied = False
         if event_type in _SESSION_START_EVENTS:
             applied = self._start_session_span(event, correlation=correlation)
@@ -438,9 +545,90 @@ class OpenTelemetryEventSink(EventSink):
                 event, correlation=correlation, error=_tool_error_text(event)
             )
         if applied:
-            self._recent_event_identities[identity] = None
-            if len(self._recent_event_identities) > _MAX_RECENT_EVENT_IDENTITIES:
-                self._recent_event_identities.popitem(last=False)
+            self._remember_identity(identity, applied=True)
+
+    def _remember_identity(self, identity: tuple[str, str], *, applied: bool) -> None:
+        self._recent_event_identities[identity] = applied
+        self._recent_event_identities.move_to_end(identity)
+        if len(self._recent_event_identities) > _MAX_RECENT_EVENT_IDENTITIES:
+            self._recent_event_identities.popitem(last=False)
+
+    def _record_event_metrics(self, event: Event, *, correlation: _OtelCorrelation) -> bool:
+        """Count one tool, approval or limit event. Returns whether it counted."""
+
+        metrics = self._metrics
+        event_type = event.type
+        if metrics is None or event_type not in _METRIC_EVENT_TYPES:
+            return False
+        payload = event.payload
+        attributes: dict[str, str] = {}
+        _set_label(attributes, GEN_AI_AGENT_NAME, event.agent_name)
+        if event_type == EventType.SESSION_LIMIT_REACHED:
+            limit = payload.get("limit")
+            attributes[CAYU_LIMIT_NAME] = (
+                limit if type(limit) is str and limit in _STOP_LIMITS else ERROR_TYPE_OTHER
+            )
+            metrics.limit_refusals.add(1, attributes)
+            return True
+        _set_label(attributes, GEN_AI_TOOL_NAME, event.tool_name)
+        if event_type == EventType.TOOL_CALL_APPROVAL_REQUESTED:
+            for tool_name in _approval_requested_tools(payload, event.tool_name):
+                labels = {**attributes, CAYU_APPROVAL_OUTCOME: "requested"}
+                _set_label(labels, GEN_AI_TOOL_NAME, tool_name)
+                metrics.approvals.add(1, labels)
+        elif event_type == EventType.TOOL_CALL_APPROVED:
+            metrics.approvals.add(1, {**attributes, CAYU_APPROVAL_OUTCOME: "approved"})
+        elif (
+            event_type == EventType.TOOL_CALL_APPROVAL_DENIED
+            and payload.get("approval_required") is True
+        ):
+            approval = "expired" if payload.get("expired") is True else "denied"
+            metrics.approvals.add(1, {**attributes, CAYU_APPROVAL_OUTCOME: approval})
+        outcome = _TOOL_CALL_OUTCOMES.get(event_type)
+        if outcome is None:
+            return True
+        state = self._sessions.get(correlation.private_session_id)
+        effect = None
+        if state is not None:
+            effect = state.tool_effects.pop(correlation.private_tool_call_id or "", None)
+        if event_type == EventType.TOOL_CALL_BLOCKED:
+            denied_by = payload.get("denied_by")
+            if type(denied_by) is str and denied_by:
+                metadata = payload.get("metadata")
+                policy = (
+                    policy_name_from_metadata(metadata) if type(metadata) is dict else None
+                ) or denied_by
+                metrics.policy_blocks.add(1, {**attributes, CAYU_POLICY_NAME: policy})
+        _set_label(attributes, CAYU_TOOL_EFFECT, effect)
+        metrics.tool_calls.add(1, {**attributes, CAYU_TOOL_OUTCOME: outcome})
+        return True
+
+    def _record_model_metrics(
+        self,
+        started: tuple[int, dict[str, str]] | None,
+        event: Event,
+        *,
+        error_type: str | None,
+    ) -> None:
+        if self._metrics is None or started is None:
+            return
+        start_ns, attributes = started
+        attributes = dict(attributes)
+        payload = event.payload
+        usage = payload.get("usage_metrics")
+        usage = usage if type(usage) is dict else {}
+        _set_label(attributes, GEN_AI_RESPONSE_MODEL, usage.get("model") or payload.get("model"))
+        if error_type is not None:
+            attributes[ERROR_TYPE] = error_type if error_type.isidentifier() else ERROR_TYPE_OTHER
+        self._metrics.operation_duration.record(
+            max(0, _event_time_ns(event) - start_ns) / 1_000_000_000, attributes
+        )
+        for token_type, key in (("input", "input_tokens"), ("output", "output_tokens")):
+            tokens = usage.get(key)
+            if type(tokens) is int and tokens >= 0:
+                self._metrics.token_usage.record(
+                    tokens, {**attributes, GEN_AI_TOKEN_TYPE: token_type}
+                )
 
     def traceparent_for(self, session_id: str) -> str | None:
         """Return the W3C ``traceparent`` for an active session's root span.
@@ -554,7 +742,21 @@ class OpenTelemetryEventSink(EventSink):
         _set_str(span, GEN_AI_REQUEST_MODEL, model)
         _set_int(span, CAYU_MODEL_STEP, payload.get("step"))
         state.model = span
+        state.model_metrics = self._model_metric_start(
+            event_ns, event, provider=provider, model=model
+        )
         return True
+
+    def _model_metric_start(
+        self, start_ns: int, event: Event, *, provider: Any, model: Any
+    ) -> tuple[int, dict[str, str]] | None:
+        if self._metrics is None:
+            return None
+        attributes = {GEN_AI_OPERATION_NAME: _OPERATION_CHAT}
+        _set_label(attributes, GEN_AI_PROVIDER_NAME, provider)
+        _set_label(attributes, GEN_AI_REQUEST_MODEL, model)
+        _set_label(attributes, GEN_AI_AGENT_NAME, event.agent_name)
+        return start_ns, attributes
 
     def _end_model_span(
         self,
@@ -572,6 +774,15 @@ class OpenTelemetryEventSink(EventSink):
         state.model = None
         self._set_model_result_attributes(span, event)
         self._finish(span, error=error, end_time=event_ns)
+        started, state.model_metrics = state.model_metrics, None
+        error_type = event.payload.get("error_type")
+        self._record_model_metrics(
+            started,
+            event,
+            error_type=None
+            if error is None
+            else (error_type if type(error_type) is str else ERROR_TYPE_OTHER),
+        )
         return True
 
     def _auxiliary_span(self, event: Event, *, correlation: _OtelCorrelation) -> bool:
@@ -604,6 +815,12 @@ class OpenTelemetryEventSink(EventSink):
                 for key in ("operation_id", "purpose", "tool_call_id"):
                     _set_str(span, f"cayu.auxiliary.{key}", attribution.get(key))
             state.auxiliary = (attempt_id, span)
+            state.auxiliary_metrics = self._model_metric_start(
+                event_ns,
+                event,
+                provider=event.payload.get("provider_name"),
+                model=event.payload.get("requested_model"),
+            )
         else:
             if state.auxiliary is None or state.auxiliary[0] != attempt_id:
                 # Recovery-only or delayed evidence cannot close a different call
@@ -619,6 +836,14 @@ class OpenTelemetryEventSink(EventSink):
                 span,
                 error=None if outcome == "completed" else "Auxiliary inference did not complete",
                 end_time=event_ns,
+            )
+            started, state.auxiliary_metrics = state.auxiliary_metrics, None
+            self._record_model_metrics(
+                started,
+                event,
+                error_type=None
+                if outcome == "completed"
+                else (outcome if type(outcome) is str else ERROR_TYPE_OTHER),
             )
         state.last_activity_ns = event_ns
         return True
@@ -663,6 +888,9 @@ class OpenTelemetryEventSink(EventSink):
             event=event,
             start_time=event_ns,
         )
+        effect = event.payload.get("effect")
+        if self._metrics is not None and type(effect) is str and effect in _TOOL_EFFECTS:
+            state.tool_effects[tool_call_id] = effect
         self._remember_timing_context(
             correlation.private_session_id, tool_call_id, state.tools[tool_call_id]
         )
@@ -902,6 +1130,25 @@ def _public_tool_call_id(event: Event) -> str:
 def _set_str(span: Any, key: str, value: Any) -> None:
     if type(value) is str and value:
         span.set_attribute(key, value)
+
+
+def _approval_requested_tools(payload: dict[str, Any], tool_name: str | None) -> list[Any]:
+    """The tools of a paused round's calls that require approval, one per call."""
+
+    approval = payload.get("approval")
+    calls = approval.get("tool_calls") if type(approval) is dict else None
+    required = [
+        call.get("tool_name")
+        for call in (calls if type(calls) is list else ())
+        if type(call) is dict and call.get("policy_decision") == "require_approval"
+    ]
+    # An ambiguous policy result pauses on its one gating call.
+    return required or [tool_name]
+
+
+def _set_label(attributes: dict[str, str], key: str, value: Any) -> None:
+    if type(value) is str and value:
+        attributes[key] = value
 
 
 def _set_int(span: Any, key: str, value: Any) -> None:

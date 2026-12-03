@@ -67,6 +67,7 @@ authoritative only where a maintained guide points to the implementation or the
 - [Recipient sessions](recipient-sessions.md)
 - [Named checks](named-checks.md)
 - [OpenAI subscription](openai-subscription.md)
+- [OpenTelemetry metrics](opentelemetry-metrics.md): tool calls, approvals, policy blocks and limit refusals to alert on
 - [Project server](project-server.md)
 - [Project workers](project-workers.md)
 - [Approved remote Git delivery](remote-git-delivery.md)
