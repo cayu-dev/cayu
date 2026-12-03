@@ -696,8 +696,14 @@ async def run_task_worker(
       if the process exits first, the task needs
       ``reconcile_abandoned_task_cancellation``.
     - ``max_tasks`` bounds the total handled across all slots, including recovered
-      continuations and contracted-task parking. To return once nothing is
+      continuations and contracted tasks. To return once nothing is
       claimable, use :func:`cayu.tasks.run_task_worker_until_idle`.
+    - A claimed task bound to a work contract never reaches ``handler``. When
+      the app registered a handler for its contract
+      (``CayuApp.register_verified_task_handler``), the worker runs it through a
+      ``VerifiedTaskWorker`` with the app's verifier and result resolver, and
+      also takes over those contracts' unfinished attempts; otherwise it parks
+      the task as ``needs_attention`` (``verified_work_contract_runner_required``).
     - ``concurrency`` is the positive number of independently heartbeated handler
       slots; it defaults to one. Handler failures are isolated. Setting ``stop``
       stops new claims and drains active handlers; cancelling this coroutine
@@ -913,6 +919,14 @@ async def run_task_worker(
         return infrastructure_stop.is_set() or _worker_should_stop(app, stop)
 
     async def run_slot(*, owns_maintenance: bool) -> int:
+        # Runs the contracted tasks this slot claims whose contract has a handler.
+        verified = app._registered_verified_task_worker(
+            task_store,
+            worker_id=worker_id,
+            query=query,
+            lease_seconds=lease_seconds,
+            poll_interval_s=poll_interval_s,
+        )
         expired_handoff_after: tuple[datetime, str] | None = None
         continuation_after: tuple[datetime, str] | None = None
         continuation_scan_scanned = 0
@@ -1246,6 +1260,15 @@ async def run_task_worker(
                         stop=True,
                         activity=meaningful_activity,
                     )
+                if verified is not None:
+                    async with maintained_while_busy():
+                        recovered = await verified._recover_one()
+                    if recovered:
+                        return DurableWorkerStep(
+                            handled=handled_this_step + recovered,
+                            continue_immediately=True,
+                            activity=True,
+                        )
             if (
                 until_idle is not None
                 and owns_maintenance
@@ -1394,6 +1417,23 @@ async def run_task_worker(
                     claimed_at=datetime.now(UTC),
                 )
                 task = copy_task(task)
+                if (
+                    verified is not None
+                    and task.work_contract is not None
+                    and verified._handles(task.work_contract)
+                ):
+                    poller.metrics.handler_started()
+                    try:
+                        async with maintained_while_busy():
+                            # 0 when it waits for a later pass, which recovery takes.
+                            ran = await verified._run_claimed(task)
+                    finally:
+                        poller.metrics.handler_finished()
+                    return DurableWorkerStep(
+                        handled=handled_this_step + ran,
+                        continue_immediately=True,
+                        activity=True,
+                    )
                 if task.work_contract is not None:
                     task_id = task.id
                     contract = task.work_contract
@@ -1515,6 +1555,8 @@ async def run_task_worker(
             if admission_wakeup is not None:
                 admission_wakeup.close()
             poller.close()
+            if verified is not None:
+                await verified.aclose()
 
     # One lag sampler per worker run, kept until every slot has drained. It also
     # records the lag on the sessions it slowed.

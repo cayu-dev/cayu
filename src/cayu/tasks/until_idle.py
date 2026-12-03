@@ -204,7 +204,7 @@ async def run_task_worker_until_idle(
     recovers interrupted handoffs, finishes a whole recovery pass; with a
     ``recovered_interrupted_task_handler`` it also finishes one continuation
     scan, again after recovery hands off more sessions. It then claims and
-    handles tasks as usual, parks contracted tasks, and returns once a claim
+    handles tasks as usual, runs or parks contracted tasks, and returns once a claim
     finds nothing while no handler is running. With ``concurrency`` above one,
     a slot that finds nothing waits until the other slots' handlers finish,
     because they may create work that is due at once. ``max_tasks`` still caps

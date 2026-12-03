@@ -964,12 +964,13 @@ own verified work and replace the check. See
 
 import hashlib
 
-from cayu import CayuApp
+from cayu import CayuApp, Message, RunRequest
 from cayu.messages import MessageRole
 from cayu.runtime import ExecutionProfileBehaviorIdentity
 from cayu.sessions import MAX_CHILD_SESSION_RESULT_MAX_CHARS, SessionStore
 from cayu.tasks import (
     CompletionContinuationPolicy,
+    CompletionProposalCreate,
     CompletionCriterionOutcome,
     CompletionGap,
     CompletionRejectionAction,
@@ -992,7 +993,13 @@ from cayu.verification import (
     CompletionResultUnavailable,
     CompletionVerifierRequest,
     DeterministicCompletionVerifier,
+    VerifiedTaskHandler,
+    VerifiedTaskHandlerReport,
+    VerifiedTaskPreparationContext,
+    VerifiedTaskProposalContext,
 )
+
+from agents.agent import AGENT
 
 CITED_REPLY = "cited-reply"
 
@@ -1187,51 +1194,6 @@ class CitedReplyResolver(CompletionResultResolver):
         return {"reply": reply}
 
 
-def register_verified_work(app: CayuApp) -> None:
-    """Register the verifier and resolver the contract names, before any worker runs."""
-
-    contract = cited_reply_contract()
-    app.register_completion_verifier(contract.verifier, CitedReplyVerifier(app))
-    app.register_completion_result_resolver(
-        contract.result_resolver, CitedReplyResolver(app)
-    )
-'''
-
-_OPERATIONS_TASKS_PY = '''"""Task declaration, dispatch, and durable task-state boundaries.
-
-create_cited_reply_task queues a task bound to the cited-reply work contract
-(operations/completion.py), and build_verified_task_worker runs such tasks.
-Ordinary task workers never run a contract-bound task. To run them with
-`cayu worker verified`, declare the worker in pyproject.toml:
-
-    [tool.cayu.workers]
-    verified = "operations.tasks:run_verified_tasks"
-"""
-
-import asyncio
-import os
-import socket
-
-from cayu import CayuApp, Message, RunRequest
-from cayu.tasks import CompletionProposalCreate, Task, TaskCreate, TaskQuery
-from cayu.verification import (
-    VerifiedTaskHandler,
-    VerifiedTaskHandlerReport,
-    VerifiedTaskPreparationContext,
-    VerifiedTaskProposalContext,
-    VerifiedTaskWorker,
-)
-
-from agents.agent import AGENT
-from operations.completion import (
-    CITED_REPLY,
-    cited_reply_contract,
-    load_reply,
-    reply_evidence,
-    reply_result,
-)
-
-
 class CitedReplyHandler(VerifiedTaskHandler):
     """Start the agent and turn its reply into a claim; the verifier decides.
 
@@ -1271,6 +1233,34 @@ class CitedReplyHandler(VerifiedTaskHandler):
         )
 
 
+def register_verified_work(app: CayuApp) -> None:
+    """Register the contract's handler, verifier and resolver, before any worker runs.
+
+    Any task worker (`run_task_worker`) then runs cited-reply tasks.
+    """
+
+    contract = cited_reply_contract()
+    app.register_verified_task_handler(contract.contract_id, CitedReplyHandler(app))
+    app.register_completion_verifier(contract.verifier, CitedReplyVerifier(app))
+    app.register_completion_result_resolver(
+        contract.result_resolver, CitedReplyResolver(app)
+    )
+'''
+
+_OPERATIONS_TASKS_PY = '''"""Task declaration, dispatch, and durable task-state boundaries.
+
+create_cited_reply_task queues a task bound to the cited-reply work contract
+(operations/completion.py). Any task worker (`run_task_worker`) runs it with the
+handler, verifier and resolver that register_verified_work registered, beside
+this project's ordinary tasks.
+"""
+
+from cayu import CayuApp
+from cayu.tasks import Task, TaskCreate
+
+from operations.completion import CITED_REPLY, cited_reply_contract
+
+
 async def create_cited_reply_task(
     app: CayuApp, *, task_id: str, request: str, reference: str
 ) -> Task:
@@ -1285,24 +1275,6 @@ async def create_cited_reply_task(
             work_contract=contract.reference(),
         )
     )
-
-
-def build_verified_task_worker(app: CayuApp) -> VerifiedTaskWorker:
-    """A worker for cited-reply tasks; use it as an async context manager."""
-
-    return VerifiedTaskWorker(
-        app,
-        CitedReplyHandler(app),
-        worker_id=f"{socket.gethostname()}-{os.getpid()}-verified",
-        query=TaskQuery(type=CITED_REPLY),
-    )
-
-
-async def run_verified_tasks(app: CayuApp, stop: asyncio.Event) -> None:
-    """The `cayu worker` entry point: run cited-reply tasks until stop is set."""
-
-    async with build_verified_task_worker(app) as worker:
-        await worker.run(stop=stop)
 '''
 
 _TEST_VERIFIED_TASK_PY = '''"""A task bound to a work contract completes only once its verifier accepts it."""
@@ -1312,10 +1284,10 @@ import asyncio
 from cayu.evals import ScriptedModelProvider
 from cayu.providers import ModelStreamEvent
 from cayu.sessions import InMemorySessionStore
-__TEST_KNOWLEDGE_IMPORT__from cayu.tasks import InMemoryTaskStore, TaskStatus
+__TEST_KNOWLEDGE_IMPORT__from cayu.tasks import InMemoryTaskStore, Task, TaskStatus, run_task_worker
 
 from app import build_app
-from operations.tasks import build_verified_task_worker, create_cited_reply_task
+from operations.tasks import create_cited_reply_task
 
 
 def _reply(text: str) -> list[ModelStreamEvent]:
@@ -1323,6 +1295,10 @@ def _reply(text: str) -> list[ModelStreamEvent]:
         ModelStreamEvent.text_delta(text),
         ModelStreamEvent.completed({"finish_reason": "stop"}),
     ]
+
+
+async def _no_ordinary_task(app, task: Task, worker_id: str) -> None:
+    raise AssertionError(f"Only the cited-reply task was queued, not {task.id}.")
 
 
 def test_a_reply_without_its_reference_is_sent_back_until_it_quotes_it() -> None:
@@ -1346,8 +1322,15 @@ __TEST_KNOWLEDGE_SECOND_ARGUMENT__    )
                 request="When does my order ship?",
                 reference="REF-7",
             )
-            async with build_verified_task_worker(app) as worker:
-                await worker.run(max_tasks=1)
+            # The ordinary task worker runs it with the parts app.py registered.
+            await run_task_worker(
+                app,
+                app.task_store,
+                _no_ordinary_task,
+                worker_id="test-worker",
+                max_tasks=1,
+                poll_interval_s=0.05,
+            )
             return await app.task_store.load_task(task.id)
 
     task = asyncio.run(exercise())

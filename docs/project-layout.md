@@ -135,14 +135,13 @@ With the tasks capability (every preset but coding), `operations/completion.py`
 and `operations/tasks.py` start with one verified task. `cited_reply_contract()` is a
 work contract whose deterministic verifier accepts the agent's reply only when it
 quotes the reference in the task's input, read from the task record.
-`register_verified_work(app)` in `app.py` registers that verifier and its result
-resolver, `create_cited_reply_task` queues a bound task, and
-`build_verified_task_worker` runs it. A rejected reply goes back to the agent with the
+`register_verified_work(app)` in `app.py` registers that verifier, its result
+resolver and the handler that runs the task, and `create_cited_reply_task` queues a
+bound task. Any task worker (`run_task_worker`, such as one a `cayu worker` entry
+starts) runs it with those parts. A rejected reply goes back to the agent with the
 verifier's gaps, within the contract's default attempt and repeated-gap ceilings;
 `tests/test_verified_task.py` walks through one rejection and the accepted retry.
-Ordinary task workers don't run contract-bound tasks: declare
-`operations.tasks:run_verified_tasks` in `[tool.cayu.workers]` to run them with
-`cayu worker`. The agent preset's `--without tasks` leaves all of it out. See
+The agent preset's `--without tasks` leaves all of it out. See
 `cayu guide verified-work`.
 
 Within a generated project, `configuration/settings.py` is the sole ambient

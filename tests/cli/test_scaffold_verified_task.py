@@ -1,8 +1,9 @@
 """Generated projects start with one task that a deterministic verifier must accept.
 
-`operations/completion.py` holds the cited-reply work contract, its verifier and
-its result resolver, `app.py` registers them, and `operations/tasks.py` creates
-the task and the worker that runs it. `--without tasks` leaves all of it out.
+`operations/completion.py` holds the cited-reply work contract with its verifier,
+result resolver and handler, `app.py` registers them, `operations/tasks.py`
+creates the task, and an ordinary task worker runs it. `--without tasks` leaves
+all of it out.
 """
 
 from __future__ import annotations
@@ -20,7 +21,12 @@ from cayu.evals import ScriptedModelProvider
 from cayu.providers import ModelStreamEvent
 from cayu.sessions import InMemorySessionStore
 from cayu.storage import InMemoryKnowledgeStore
-from cayu.tasks import CompletionContinuationPolicy, InMemoryTaskStore, TaskStatus
+from cayu.tasks import (
+    CompletionContinuationPolicy,
+    InMemoryTaskStore,
+    TaskStatus,
+    run_task_worker,
+)
 
 _REGISTRATION = "        register_verified_work(app)\n"
 
@@ -38,6 +44,10 @@ def _reply(text: str) -> list[ModelStreamEvent]:
         ModelStreamEvent.text_delta(text),
         ModelStreamEvent.completed({"finish_reason": "stop"}),
     ]
+
+
+async def _no_ordinary_task(app, task, worker_id) -> None:
+    raise AssertionError(f"Only the cited-reply task was queued, not {task.id}.")
 
 
 def _settle(tmp_path: Path, preset: str, replies: list[str]):
@@ -60,8 +70,10 @@ def _settle(tmp_path: Path, preset: str, replies: list[str]):
                 task = await tasks.create_cited_reply_task(
                     app, task_id="question", request="When does it ship?", reference="REF-7"
                 )
-                async with tasks.build_verified_task_worker(app) as worker:
-                    await worker.run(max_tasks=1)
+                # The ordinary task worker runs it.
+                await run_task_worker(
+                    app, app.task_store, _no_ordinary_task, worker_id="worker", max_tasks=1
+                )
                 return await app.task_store.load_task(task.id)
 
         return asyncio.run(run()), provider

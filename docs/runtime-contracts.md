@@ -7429,12 +7429,17 @@ signal and carries one detached, workload-secret-redacted cause containing the
 ordered settlement failures. Every runtime layer that transports the detached
 cancellation preserves that explicit cause; it must not reconstruct a clean
 cancellation and discard the settlement evidence.
-The ordinary built-in task worker does not execute contract-bound tasks. After
-claiming one, it atomically parks the task in `needs_attention` with
-`status_reason="verified_work_contract_runner_required"`; that claimed item
-counts toward `max_tasks`. Use `VerifiedTaskWorker` for the contracted queue and
-`TaskQuery(has_work_contract=False)` for an ordinary worker that must not claim
-governed work. The admission primitive below is not itself a queue consumer.
+The ordinary built-in task worker runs a contract-bound task it claims when the
+app registered a handler for the task's contract with
+`CayuApp.register_verified_task_handler(contract_id, handler)`: it hands the
+claim to a `VerifiedTaskWorker` with that handler and the app's registered
+verifier and result resolver, and its maintenance slot also takes over those
+contracts' unfinished attempts in its scope. A claimed contract-bound task whose
+contract has no registered handler is atomically parked in `needs_attention`
+with `status_reason="verified_work_contract_runner_required"`. Either counts
+toward `max_tasks`. Use `TaskQuery(has_work_contract=False)` for an ordinary
+worker that must not claim governed work. The admission primitive below is not
+itself a queue consumer.
 
 ### Verified task worker
 

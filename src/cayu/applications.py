@@ -882,6 +882,8 @@ if TYPE_CHECKING:
         TaskGroupSnapshot,
     )
     from cayu.tasks.operations import TaskCreationOperation
+    from cayu.tasks.queries import TaskQuery
+    from cayu.verification.verified_task_worker import VerifiedTaskHandler, VerifiedTaskWorker
 
 
 def _resolve_cayu_app_config(
@@ -1420,6 +1422,7 @@ class CayuApp(
             admission=self._admission,
         )
         self._task_types = ApplicationTaskTypes(self._secret_redactor)
+        self._verified_task_handlers: dict[str, VerifiedTaskHandler] = {}
         self._knowledge_publication_scope = KnowledgePublicationScope()
         self._provider_registry = ApplicationProviderRegistry(secret_redactor=self._secret_redactor)
         # Idle-resource releases still running after a drain or close deadline.
@@ -6127,6 +6130,47 @@ class CayuApp(
             raise
         del reference, resolver
         return registered
+
+    def register_verified_task_handler(
+        self, contract_id: str, handler: VerifiedTaskHandler
+    ) -> None:
+        """Let task workers run tasks bound to this work contract.
+
+        ``run_task_worker`` runs a claimed task whose contract has a registered
+        handler through the verified-work runner, with the verifier and result
+        resolver the contract names; it parks a task whose contract has none.
+        """
+
+        from cayu.verification.verified_task_worker import VerifiedTaskHandler
+
+        contract_id = require_clean_nonblank(contract_id, "contract_id")
+        if not isinstance(handler, VerifiedTaskHandler):
+            raise TypeError("handler must implement VerifiedTaskHandler.")
+        if contract_id in self._verified_task_handlers:
+            raise ValueError(f"A handler is already registered for contract {contract_id!r}.")
+        self._verified_task_handlers[contract_id] = handler
+
+    def _registered_verified_task_worker(
+        self,
+        task_store: object,
+        *,
+        worker_id: str,
+        query: TaskQuery | None,
+        lease_seconds: int,
+        poll_interval_s: float,
+    ) -> VerifiedTaskWorker | None:
+        """The verified worker a task worker hands registered contracted tasks to."""
+
+        from cayu.verification.verified_task_worker import registered_verified_task_worker
+
+        return registered_verified_task_worker(
+            self,
+            task_store,
+            worker_id=worker_id,
+            query=query,
+            lease_seconds=lease_seconds,
+            poll_interval_s=poll_interval_s,
+        )
 
     async def _release_mcp_toolsets(self, timeout_s: float) -> bool:
         return await self._agent_registry.release_mcp_toolsets(timeout_s)

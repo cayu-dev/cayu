@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
@@ -169,6 +169,25 @@ class VerifiedTaskHandler(ABC):
     async def propose(self, context: VerifiedTaskProposalContext) -> VerifiedTaskHandlerReport: ...
 
 
+_CALLBACK_TIMEOUT_SECONDS = 30.0
+
+
+class _RegisteredHandlers(VerifiedTaskHandler):
+    """The handlers an application registered, chosen by each task's contract."""
+
+    def __init__(self, handlers: Mapping[str, VerifiedTaskHandler]) -> None:
+        self._handlers = handlers
+
+    def handles(self, contract: WorkContractRef) -> bool:
+        return contract.contract_id in self._handlers
+
+    async def prepare(self, context: VerifiedTaskPreparationContext) -> RunRequest:
+        return await self._handlers[context.contract.contract_id].prepare(context)
+
+    async def propose(self, context: VerifiedTaskProposalContext) -> VerifiedTaskHandlerReport:
+        return await self._handlers[context.contract.contract_id].propose(context)
+
+
 class VerifiedTaskWorkerDraining(RuntimeError):
     """Owned work is still settling; retain the worker and retry aclose()."""
 
@@ -276,7 +295,7 @@ class VerifiedTaskWorker:
         lease_seconds: int = 300,
         poll_interval_s: float = 1.0,
         max_elapsed_seconds: int = 3600,
-        callback_timeout_seconds: float = 30.0,
+        callback_timeout_seconds: float = _CALLBACK_TIMEOUT_SECONDS,
         verifier_lease_seconds: int = 300,
         verifier_timeout_seconds: float = 30.0,
     ) -> None:
@@ -333,7 +352,7 @@ class VerifiedTaskWorker:
         self.callback_timeout_seconds = callback_timeout_seconds
         self.verifier_lease_seconds = verifier_lease_seconds
         self.verifier_timeout_seconds = float(verifier_timeout_seconds)
-        self._running: asyncio.Task[CapturedAwaitableOutcome[int]] | None = None
+        self._running: asyncio.Task[Any] | None = None
         self._verification: _RetainedVerifier | None = None
         self._preparation_settlement: _RetainedPreparationSettlement | None = None
         self._pre_entry_settlement: WorkAttemptLifecycleSettlement | None = None
@@ -344,6 +363,10 @@ class VerifiedTaskWorker:
         from cayu.tasks._group_maintenance import TaskGroupMaintenance
 
         self._group_maintenance = TaskGroupMaintenance.for_store(self.store)
+
+    def _handles(self, contract: WorkContractRef) -> bool:
+        handler = self.handler
+        return not isinstance(handler, _RegisteredHandlers) or handler.handles(contract)
 
     def _validate(self, factory: Callable[[], _T], name: str) -> _T:
         captured = capture_sensitive_result_validation(
@@ -746,11 +769,52 @@ class VerifiedTaskWorker:
         )
 
     async def run(self, stop: asyncio.Event | None = None, max_tasks: int | None = None) -> int:
+        handled = await self._run_owned(
+            lambda: run_durable_worker_loop(
+                self._step,
+                poll_interval_s=self.poll_interval_s,
+                stop=stop,
+                max_handled=max_tasks,
+            ),
+            max_tasks=max_tasks,
+        )
+        return 0 if handled is None else handled
+
+    async def _run_claimed(self, task: Task) -> int:
+        """Run one task this worker's id has claimed until it settles; 1 once handled."""
+
+        step = await self._run_owned(lambda: self._step_with(lambda: self._run_claimed_task(task)))
+        return 0 if step is None else step.handled
+
+    async def _recover_one(self) -> int:
+        """Take over the first unfinished attempt it can in one discovery pass; 1 once handled.
+
+        The pass reads candidates until one is handled or none is left, so a
+        skipped or not-yet-due candidate never hides a later one from a caller
+        that treats 0 as nothing to recover.
+        """
+
+        async def discover() -> DurableWorkerStep:
+            while True:
+                step = await self._discover_unfinished_attempt()
+                if step is not None:
+                    return step
+                if self._recovery_cursor is None:
+                    return DurableWorkerStep(idle=True)
+
+        step = await self._run_owned(lambda: self._step_with(discover))
+        return 0 if step is None else step.handled
+
+    async def _run_owned(
+        self, work: Callable[[], Awaitable[_T]], *, max_tasks: int | None = None
+    ) -> _T | None:
+        """Run ``work`` as this worker's one owned run; None when the app is not open."""
+
         if self._closed:
             raise RuntimeError("VerifiedTaskWorker is closed.")
         # A closing app's stores may already be closed: do no settlement work.
         if self.app.lifecycle_state != "open":
-            return 0
+            return None
         if self._running is not None:
             raise VerifiedTaskWorkerDraining("The prior worker run must settle before another run.")
         if max_tasks is not None and (type(max_tasks) is not int or max_tasks < 0):
@@ -775,16 +839,7 @@ class VerifiedTaskWorker:
             raise NotImplementedError(
                 "The task store does not implement the complete verified-worker contract."
             )
-        running = asyncio.create_task(
-            capture_owned_task_outcome(
-                lambda: run_durable_worker_loop(
-                    self._step,
-                    poll_interval_s=self.poll_interval_s,
-                    stop=stop,
-                    max_handled=max_tasks,
-                )
-            )
-        )
+        running = asyncio.create_task(capture_owned_task_outcome(work))
         self._running = running
         try:
             completed = await asyncio.shield(running)
@@ -972,13 +1027,18 @@ class VerifiedTaskWorker:
             raise failure from exception_cause(failure)
 
     async def _step(self, now: float, _handled: int) -> DurableWorkerStep:
+        return await self._step_with(lambda: self._claim_and_run(now))
+
+    async def _step_with(
+        self, action: Callable[[], Awaitable[DurableWorkerStep]]
+    ) -> DurableWorkerStep:
         # A closing app refuses new execution and its stores may already be
         # closed, so stop before any maintenance. A running step is counted, so
         # the app's shutdown waits for it.
         if self.app.lifecycle_state != "open":
             return DurableWorkerStep(stop=True)
         try:
-            return await self.app._run_worker_step(lambda: self._claim_and_run(now))
+            return await self.app._run_worker_step(action)
         except ApplicationAdmissionsSealed:
             # Only this worker's own closing app is shutdown; nothing terminal
             # was recorded, and the claim expires and is reclaimed as after a
@@ -1008,6 +1068,9 @@ class VerifiedTaskWorker:
         )
         if task is None:
             return DurableWorkerStep(idle=True)
+        return await self._run_claimed_task(task)
+
+    async def _run_claimed_task(self, task: Task) -> DurableWorkerStep:
         task = self._validate(lambda: copy_task(task), "Verified task claim validation")
         if (
             task.work_contract is None
@@ -1073,7 +1136,7 @@ class VerifiedTaskWorker:
 
         admission = self._validate(require_candidate, "Verified recovery candidate")
         self._recovery_cursor = None if admission is None else admission.admission_id
-        if admission is None:
+        if admission is None or not self._handles(admission.contract):
             return None
         if admission.state in {
             WorkAttemptAdmissionState.PREPARING,
@@ -2230,3 +2293,42 @@ class VerifiedTaskWorker:
             lease_seconds=self.verifier_lease_seconds,
             execution_timeout_seconds=self.verifier_timeout_seconds,
         ), None
+
+
+def registered_verified_task_worker(
+    app: CayuApp,
+    task_store: object,
+    *,
+    worker_id: str,
+    query: TaskQuery | None,
+    lease_seconds: int,
+    poll_interval_s: float,
+) -> VerifiedTaskWorker | None:
+    """A verified worker for the task worker's contracted tasks, if the app registered handlers.
+
+    It runs the claimed tasks whose contract has a registered handler, and
+    recovers their unfinished attempts within the task worker's scope.
+    """
+
+    handlers = app._verified_task_handlers
+    if not handlers or task_store is not app.task_store:
+        return None
+    scope = None
+    if query is not None:
+        scope = TaskQuery(
+            type=query.type if query.types is None or len(query.types) != 1 else query.types[0],
+            session_id=query.session_id,
+            parent_task_id=query.parent_task_id,
+            assigned_agent_name=query.assigned_agent_name,
+        )
+    return VerifiedTaskWorker(
+        app,
+        _RegisteredHandlers(handlers),
+        worker_id=worker_id,
+        query=scope,
+        lease_seconds=lease_seconds,
+        poll_interval_s=poll_interval_s,
+        # The worker needs a callback timeout shorter than the lease; keep its
+        # default unless the task worker's lease is shorter, then half the lease.
+        callback_timeout_seconds=min(_CALLBACK_TIMEOUT_SECONDS, lease_seconds / 2),
+    )

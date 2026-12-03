@@ -15,8 +15,8 @@ For the general observe/propose/act-once lifecycle, see
 
 A project made with `cayu new` starts with a smaller example: in
 `operations/completion.py`, a contract whose deterministic verifier accepts the
-agent's reply only when it quotes the reference in the task's input, and in
-`operations/tasks.py`, the handler and worker that run it.
+agent's reply only when it quotes the reference in the task's input, and the
+handler that runs it; any task worker runs the task `operations/tasks.py` queues.
 
 ## Shortest deterministic journey
 
@@ -81,9 +81,12 @@ fingerprinted contract. It carries:
   repeated-gap ceilings.
 
 Create the task with `CayuApp.create_task(TaskCreate(task_id=..., work_contract=contract.reference()))`.
-A bound task needs a caller-stable `task_id`. Ordinary task workers never run
-bound tasks; they park one as `needs_attention` with
-`verified_work_contract_runner_required`.
+A bound task needs a caller-stable `task_id`. To let an ordinary
+`run_task_worker` run bound tasks, register the handler below for the contract
+with `app.register_verified_task_handler(contract_id, handler)` beside its
+verifier and resolver; the worker then runs them through a `VerifiedTaskWorker`.
+A task worker parks a bound task whose contract has no registered handler as
+`needs_attention` with `verified_work_contract_runner_required`.
 
 The handler is two read-only, retry-safe callbacks. `prepare` returns the
 `RunRequest` for the first attempt; the worker assigns task, session, and lease.
