@@ -4013,11 +4013,33 @@ def _expression_root_name(expression: ast.expr) -> str | None:
 # `__init_subclass__` or `__set_name__` hook, so a subclass runs nothing when it
 # is defined. They are accepted by name (`AsyncBaseTransport`) or as an attribute
 # of the imported package (`httpx.AsyncBaseTransport`).
+# Standard-library classes whose metaclass is plain `type` and that define no
+# `__init_subclass__` anywhere in their MRO, so defining a subclass runs nothing
+# but the class body. A test checks both facts on every supported Python.
+_INERT_STANDARD_LIBRARY_BASES = frozenset(
+    {
+        ("argparse", "Action"),
+        ("argparse", "HelpFormatter"),
+        ("ast", "NodeTransformer"),
+        ("ast", "NodeVisitor"),
+        ("html.parser", "HTMLParser"),
+        ("json", "JSONDecoder"),
+        ("json", "JSONEncoder"),
+        ("logging", "Filter"),
+        ("logging", "Formatter"),
+        ("logging", "Handler"),
+        ("string", "Formatter"),
+        ("textwrap", "TextWrapper"),
+    }
+)
+
+
 _REVIEWED_LIBRARY_BASES = frozenset(
     {
         ("httpx", "AsyncBaseTransport"),
         ("httpx", "BaseTransport"),
         ("httpx", "Auth"),
+        *_INERT_STANDARD_LIBRARY_BASES,
     }
 )
 

@@ -101,6 +101,23 @@ class Probe(Tool):
         "    def handle_request(self, request: Request) -> Response:\n"
         "        raise RuntimeError('read only')\n"
     ),
+    "stdlib_node_transformer_attribute": (
+        "import ast\n\n\nclass DropDocstrings(ast.NodeTransformer):\n"
+        "    def visit_Expr(self, node: ast.Expr) -> ast.AST | None:\n"
+        "        return None if isinstance(node.value, ast.Constant) else node\n"
+    ),
+    "stdlib_bases_by_name": (
+        "import json\nfrom html.parser import HTMLParser\nfrom logging import Filter\n\n\n"
+        "class Links(HTMLParser):\n"
+        "    def handle_starttag(self, tag: str, attrs: list) -> None:\n"
+        "        pass\n\n\n"
+        "class Quiet(Filter):\n"
+        "    def filter(self, record: object) -> bool:\n"
+        "        return False\n\n\n"
+        "class Encoder(json.JSONEncoder):\n"
+        "    def default(self, o: object) -> object:\n"
+        "        return str(o)\n"
+    ),
     "frozen_dataclass_data": (
         "from dataclasses import dataclass, field\n\n\n@dataclass(frozen=True)\n"
         'class Question:\n    """A demo question."""\n\n    text: str\n'
@@ -395,3 +412,17 @@ def test_refused_forms_name_the_accepted_way(project: Path, name: str, accepted:
     (finding,) = _findings(project, _REJECTED[name][0])
 
     assert accepted in finding.hint
+
+
+def test_reviewed_standard_library_bases_run_nothing_when_subclassed() -> None:
+    """Each listed base keeps the plain `type` metaclass and no `__init_subclass__`."""
+
+    import importlib
+
+    from cayu.cli.scaffold_check import _INERT_STANDARD_LIBRARY_BASES
+
+    for module, name in sorted(_INERT_STANDARD_LIBRARY_BASES):
+        base = getattr(importlib.import_module(module), name)
+        assert type(base) is type, f"{module}.{name}"
+        hooks = [k for k in base.__mro__ if k is not object and "__init_subclass__" in vars(k)]
+        assert hooks == [], f"{module}.{name}"
