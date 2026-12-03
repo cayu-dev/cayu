@@ -353,6 +353,10 @@ app.register_agent(
 )
 ```
 
+`WebFetchTool` declares `untrusted_content_source = True`, so `cayu check` reports
+`UNTRUSTED_SOURCE_UNTAINTED` while an external-effect tool of the agent can run
+without approval and no taint policy protects it from fetched text.
+
 Taint is origin-based runtime policy, not a prompt-injection detector. The tool
 still participates in Cayu's normal policy, approval, hook, event, transcript,
 budget, cancellation, and recovery paths, and declares `ToolEffect.NONE`.

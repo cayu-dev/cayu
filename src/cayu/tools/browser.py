@@ -440,6 +440,8 @@ _register_builtin_adapter_access_source(
 class ScreenshotPageTool(Tool):
     """Capture one bounded public HTTPS page as an artifact-backed PNG attachment."""
 
+    untrusted_content_source = True
+
     spec = ToolSpec(
         display=ToolDisplay(verb="Took", noun="screenshot"),
         name="screenshot_page",

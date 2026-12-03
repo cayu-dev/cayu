@@ -1916,6 +1916,8 @@ class _VisualPublicationDenied(Exception):
 class BrowserSessionTool(Tool):
     """One closed stateful browser interface backed by an admitted runner."""
 
+    untrusted_content_source = True
+
     spec = ToolSpec(
         display=ToolDisplay(verb="Used the browser"),
         name="browser_session",

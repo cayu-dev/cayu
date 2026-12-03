@@ -359,6 +359,8 @@ class WebBridgeRoute:
 class WebAccessRoutingTool(Tool):
     """Execute only the finite application-owned WebBridge route graph."""
 
+    untrusted_content_source = True
+
     spec = ToolSpec(
         display=ToolDisplay(verb="Fetched", noun="page"),
         name="web_fetch",

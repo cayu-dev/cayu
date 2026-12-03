@@ -572,6 +572,7 @@ def _pull(facts: PullRequestFacts, limit: int) -> dict[str, Any]:
 
 
 class _ReadPull(_GitHubTool):
+    untrusted_content_source = True
     NAME = READ_PULL
     SCOPES = (
         "actions:read",
@@ -614,6 +615,7 @@ class _ReadPull(_GitHubTool):
 
 
 class _ListPulls(_GitHubTool):
+    untrusted_content_source = True
     NAME = LIST_PULLS
     SCOPES = ("actions:read", "checks:read", "pull_requests:read", "statuses:read")
     DESCRIPTION = (
@@ -675,6 +677,7 @@ class _ListPulls(_GitHubTool):
 
 
 class _ReadIssue(_GitHubTool):
+    untrusted_content_source = True
     NAME = READ_ISSUE
     SCOPES = ("issues:read",)
     DESCRIPTION = (
@@ -749,6 +752,7 @@ async def _newest_comments(
 
 
 class _ReadJobLog(_GitHubTool):
+    untrusted_content_source = True
     NAME = READ_JOB_LOG
     SCOPES = ("actions:read",)
     DESCRIPTION = (

@@ -350,6 +350,8 @@ class HttpxWebFetchTransport:
 class WebFetchTool(Tool):
     """Fetch bounded text from public HTTPS pages in the trusted Cayu process."""
 
+    untrusted_content_source = True
+
     spec = ToolSpec(
         display=ToolDisplay(verb="Fetched", noun="page"),
         name="web_fetch",
@@ -777,6 +779,8 @@ def _web_search_tool_spec(*, default_results: int, max_results: int) -> ToolSpec
 
 class WebSearchTool(Tool):
     """Search through one explicitly selected hosted-provider adapter."""
+
+    untrusted_content_source = True
 
     spec = _web_search_tool_spec(
         default_results=DEFAULT_WEB_SEARCH_RESULTS,

@@ -16,6 +16,7 @@ from cayu.runtime.service_manifest import (
     ServiceMode,
 )
 from cayu.tools.gateway import tool_input_schema_supported
+from cayu.tools.policy import ANY_TAINT_LABEL
 
 CHECK_REPORT_SCHEMA_VERSION = "2"
 AVAILABLE_CHECK_TAGS = frozenset({"authoring", "configuration", "deploy", "providers", "security"})
@@ -53,6 +54,7 @@ BUILTIN_DIAGNOSTIC_CODES = (
     "TOOL_POLICY_SETTING_DEFAULT_ALLOWS",
     "TOOL_POLICY_SETTING_INVALID",
     "TOOL_PROPOSAL_ONLY_EXPOSED",
+    "UNTRUSTED_SOURCE_UNTAINTED",
 )
 # Every code `check_public_service_deployment` reports. `cayu serve` refuses to start a
 # production public service while any of them is reported.
@@ -139,6 +141,9 @@ class ProjectCheckReport(BaseModel):
     manifest_fingerprint: str
     diagnostics: tuple[ProjectDiagnostic, ...]
     service_evidence: ServiceCheckEvidence
+    # Every code this Runtime's built-in checks can report, so a reader can tell a check
+    # that found nothing from one this Runtime doesn't have.
+    diagnostic_codes: tuple[str, ...] = BUILTIN_DIAGNOSTIC_CODES
 
 
 def check_manifest(
@@ -710,6 +715,9 @@ def check_manifest(
                     verification_command="cayu inspect --json && cayu check --deploy --json",
                 )
             )
+        diagnostics.extend(
+            _untrusted_source_diagnostics(agent.name, agent.tool_policy, agent.tools)
+        )
 
     if project_control_plane is not None:
         diagnostics.extend(_check_project_control_plane(project_control_plane))
@@ -730,6 +738,84 @@ def check_manifest(
         diagnostics=tuple(selected),
         service_evidence=_service_evidence(service_manifest, diagnostics),
     )
+
+
+def _untrusted_source_diagnostics(
+    agent: str, policy: str, tools: tuple[ToolManifest, ...]
+) -> list[ProjectDiagnostic]:
+    """Untrusted-content sources whose content could steer an unapproved external tool.
+
+    A declared source is covered when the agent's one ``TaintAwareToolPolicy`` takes it as
+    a taint source and is the policy deciding every external-effect tool that can run
+    without a person's approval, protecting each with one of the source's labels (or
+    ``*``). A tool decided by a custom policy can't be shown to be protected, so it counts
+    as unprotected.
+    """
+
+    # A source whose every call is denied brings nothing in.
+    sources = [
+        tool for tool in tools if tool.untrusted_content_source and tool.policy_coverage != "denied"
+    ]
+    exposed = [
+        tool
+        for tool in tools
+        if tool.effect == "external"
+        and tool.policy_coverage not in {"denied", "approval_required"}
+        # An approval floor over a conditional policy: each call is denied or waits.
+        and not tool._approval_floored
+        and not (
+            tool.implementation_provenance.kind == "built_in"
+            and tool.implementation_provenance.symbol == _ASK_USER_SYMBOL
+        )
+    ]
+    found: list[ProjectDiagnostic] = []
+    for source in sources:
+        labels = frozenset(source._taint_source_labels)
+        unprotected = [
+            tool.name
+            for tool in exposed
+            if not labels
+            or tool._taint_protected_labels is None
+            or not (
+                ANY_TAINT_LABEL in tool._taint_protected_labels
+                or labels.intersection(tool._taint_protected_labels)
+            )
+        ]
+        if not unprotected:
+            continue
+        names = ", ".join(f"'{name}'" for name in unprotected)
+        plural = "s" if len(unprotected) > 1 else ""
+        found.append(
+            ProjectDiagnostic(
+                code="UNTRUSTED_SOURCE_UNTAINTED",
+                severity=DiagnosticSeverity.WARNING,
+                subject=f"tool:{agent}/{source.name}",
+                path=f"agents.{agent}.tools.{source.name}.untrusted_content_source",
+                message=(
+                    f"Tool '{source.name}' brings untrusted content into agent '{agent}''s "
+                    f"sessions, and afterwards external-effect tool{plural} {names} can still "
+                    f"run without approval under {policy}: no taint policy takes "
+                    f"'{source.name}' as a source and protects {'them' if plural else 'it'}."
+                ),
+                hint=(
+                    "Register a TaintAwareToolPolicy with the tool in taint_sources and "
+                    "each external-effect tool in protected_tools under one of its labels "
+                    "(or '*'), deciding those tools (route them to it with "
+                    "ToolPolicyRouter), or require approval for those tools."
+                ),
+                tags=("security",),
+                parameters={
+                    "agent": agent,
+                    "tool": source.name,
+                    "tools": unprotected,
+                    "labels": sorted(labels),
+                    "policy": policy,
+                },
+                documentation_anchor="cayu guide diagnostics#untrusted-source-untainted",
+                verification_command="cayu check --tag security --json",
+            )
+        )
+    return found
 
 
 def _setting_policy_diagnostics(agent: str, tool: ToolManifest) -> list[ProjectDiagnostic]:

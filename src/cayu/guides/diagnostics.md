@@ -386,6 +386,46 @@ in-process fact: a manifest read back from JSON reports the tool as
 `EXTERNAL_TOOL_COVERAGE_UNKNOWN`. Keep the application's authorization tested,
 since nothing in Cayu checks its rules.
 
+## untrusted-source-untainted
+
+`UNTRUSTED_SOURCE_UNTAINTED` is a warning. A tool declares
+`untrusted_content_source = True`: its results carry content someone outside the
+application could have written, such as a web page, a search result, a chat
+message or an issue. Once that content is in a session it can steer the model,
+and the agent has external-effect tools that can still run without a person's
+approval. Cayu's `web_fetch`, `web_search`, `browser_session` and
+`screenshot_page`, and the reading tools of the GitHub and Slack connectors,
+declare it; declare it on your own tools that read outside content:
+
+```python
+class ReadInbox(Tool):
+    untrusted_content_source = True
+    spec = ToolSpec(name="read_inbox", effect=ToolEffect.NONE, ...)
+```
+
+The source is covered when the agent's `TaintAwareToolPolicy` takes it as a taint
+source and is the policy deciding each external-effect tool that could otherwise
+run without approval, protecting it with one of the source's labels or `*`:
+
+```python
+ToolPolicyRouter(
+    {"send_email": TaintAwareToolPolicy(
+        taint_sources={"web_fetch": ["web"]},
+        protected_tools={"send_email": ["web"]},
+    )},
+    default=...,
+)
+```
+
+Tools that are denied, that always need approval, that an approval floor names,
+or that a person answers (`ask_user`) need no protection, and a source whose
+every call is denied isn't reported. A tool decided by a custom policy, a
+`TaintAwareToolPolicy` subclass included, can't be shown to be protected, so it
+is reported. The report names the source in `tool`,
+the unprotected tools in `tools` and the source's labels in `labels`. What the
+taint policy holds is an in-process fact: a manifest read back from JSON reports
+every declared source.
+
 ## tool-policy-setting-invalid
 
 `TOOL_POLICY_SETTING_INVALID` means a tool is decided by `SettingToolPolicy`, but

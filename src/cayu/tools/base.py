@@ -1447,6 +1447,12 @@ class Tool(ABC):
     #: registers it, unless ``tool_effect_reconcilers`` names one for the tool; a connector
     #: toolkit sets it. None, the default, registers none.
     tool_effect_reconciler: ToolEffectReconciliationRegistration | None = None
+    #: Whether the tool's results carry content that someone outside the application could
+    #: have written (a web page, a search result, a message, an issue), which can steer the
+    #: model. ``cayu check`` reports such a source that no ``TaintAwareToolPolicy`` takes as a
+    #: taint source protecting the agent's external-effect tools
+    #: (``UNTRUSTED_SOURCE_UNTAINTED``). A declaration about the tool, not a policy decision.
+    untrusted_content_source: bool = False
 
     def __init__(self, spec: ToolSpec | None = None) -> None:
         if spec is not None:

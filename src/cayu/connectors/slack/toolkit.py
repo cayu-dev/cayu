@@ -394,6 +394,7 @@ def _message_text(args: Mapping[str, Any]) -> str:
 
 
 class _ListChannels(_SlackTool):
+    untrusted_content_source = True
     SCOPES = ("channels:read",)
     spec = _spec(
         LIST_CHANNELS,
@@ -446,6 +447,7 @@ def _channel(item: Mapping[str, Any], topic_limit: int) -> dict[str, Any]:
 
 
 class _ReadChannel(_SlackTool):
+    untrusted_content_source = True
     SCOPES = ("channels:history",)
     spec = _spec(
         READ_CHANNEL,
@@ -472,6 +474,7 @@ class _ReadChannel(_SlackTool):
 
 
 class _ReadThread(_SlackTool):
+    untrusted_content_source = True
     SCOPES = ("channels:history",)
     spec = _spec(
         READ_THREAD,
@@ -492,6 +495,7 @@ class _ReadThread(_SlackTool):
 
 
 class _LookupUser(_SlackTool):
+    untrusted_content_source = True
     SCOPES = ("users:read", "users:read.email")
     spec = _spec(
         LOOKUP_USER,

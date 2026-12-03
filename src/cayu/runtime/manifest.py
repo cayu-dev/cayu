@@ -58,7 +58,7 @@ from cayu.tools.policy import (
     ToolPolicy,
     ToolPolicyDecision,
 )
-from cayu.tools.policy_router import ToolPolicyRouter
+from cayu.tools.policy_router import ToolPolicyRouter, taint_policies
 from cayu.tools.result_projection import (
     ArtifactExternalizingToolResultPolicy,
     ToolResultProjectionPolicy,
@@ -277,6 +277,9 @@ class ToolManifest(_ManifestModel):
     offered_to_model: bool = Field(default=True, exclude_if=lambda value: value)
     # The managed setting a SettingToolPolicy decides this tool's calls from.
     policy_setting: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    # The tool declares that its results carry content someone outside the application
+    # could have written. Omitted when false, so other manifests keep their fingerprint.
+    untrusted_content_source: bool = Field(default=False, exclude_if=lambda value: not value)
     registration_provenance: RegistrationProvenance
     implementation_provenance: RegistrationProvenance
     # In-process fact for checks, not part of the published manifest: the
@@ -301,6 +304,14 @@ class ToolManifest(_ManifestModel):
     # In-process fact for checks, like the ones above: the opaque policy names this
     # tool in its ``application_owned_tools``.
     _application_owned: bool = PrivateAttr(default=False)
+    # In-process facts for checks, like the ones above: the labels the agent's one
+    # TaintAwareToolPolicy adds when this tool returns, and the labels that protect
+    # this tool when that policy is the one deciding its calls (None when it isn't).
+    _taint_source_labels: tuple[str, ...] = PrivateAttr(default=())
+    _taint_protected_labels: tuple[str, ...] | None = PrivateAttr(default=None)
+    # In-process fact for checks, like the ones above: an approval floor or a mandatory
+    # control names this tool, so no call runs without a person.
+    _approval_floored: bool = PrivateAttr(default=False)
 
     @field_validator("adapter_identity", mode="before")
     @classmethod
@@ -753,6 +764,15 @@ def describe_app(app: CayuApp, *, project_root: str | Path | None = None) -> App
         for tool in agent.tools
         if tool._application_owned
     }
+    taint_facts = {
+        (agent.name, tool.name): (
+            tool._taint_source_labels,
+            tool._taint_protected_labels,
+            tool._approval_floored,
+        )
+        for agent in agents
+        for tool in agent.tools
+    }
     for agent in manifest.agents:
         for tool in agent.tools:
             tool._proposal_only_exposed = (agent.name, tool.name) in proposal_only_exposed
@@ -763,6 +783,11 @@ def describe_app(app: CayuApp, *, project_root: str | Path | None = None) -> App
             tool._application_owned = (agent.name, tool.name) in application_owned
             tool._terminal_payload_bound_undeclared = (agent.name, tool.name) in unbounded
             tool._knowledge_store_unavailable = (agent.name, tool.name) in without_knowledge
+            (
+                tool._taint_source_labels,
+                tool._taint_protected_labels,
+                tool._approval_floored,
+            ) = taint_facts.get((agent.name, tool.name), ((), None, False))
     from cayu.runtime._execution_profile_admission import undeclared_execution_identity_components
     from cayu.runtime._execution_profile_continuation import _runtime_version
 
@@ -829,12 +854,14 @@ def describe_inventory_tools(
             root,
             fallback=registration.spec,
         )
+        agent_taint_policy = _agent_taint_policy(registration.tool_policy)
         result[name] = tuple(
             _describe_tool(
                 app,
                 tool_name=tool_name,
                 tool=tool,
                 tool_policy=registration.tool_policy,
+                taint_policy=agent_taint_policy,
                 registration_provenance=provenance,
                 project_root=root,
             )
@@ -891,6 +918,9 @@ def _describe_agent(
     )
     from cayu.runtime._proposal_only_tools import exposure_policy_names_proposal_tool
 
+    # Found once for the agent: it doesn't depend on the tool.
+    agent_taint_policy = _agent_taint_policy(registration.tool_policy)
+
     exposed_proposal_tools = exposure_policy_names_proposal_tool(
         registration.tool_exposure_policy, registration.proposal_tool_names
     )
@@ -920,6 +950,7 @@ def _describe_agent(
                 tool_name=tool_name,
                 tool=tool,
                 tool_policy=registration.tool_policy,
+                taint_policy=agent_taint_policy,
                 registration_provenance=registration_provenance,
                 project_root=project_root,
                 knowledge_store_unavailable=knowledge_store_unavailable,
@@ -947,12 +978,24 @@ def _describe_agent(
     )
 
 
+def _agent_taint_policy(tool_policy: ToolPolicy) -> TaintAwareToolPolicy | None:
+    """The agent's one taint-aware policy, as the runtime takes a session's taint labels from
+    it (``cayu.tools.policy_router.taint_policies``). Only Cayu's own ``TaintAwareToolPolicy``
+    counts: a subclass can override ``authorize()``, so its protection can't be read."""
+
+    found = taint_policies(tool_policy)
+    if len(found) != 1 or type(found[0]) is not TaintAwareToolPolicy:
+        return None
+    return found[0]
+
+
 def _describe_tool(
     app: CayuApp,
     *,
     tool_name: str,
     tool: runtime_records.RegisteredTool,
     tool_policy: ToolPolicy,
+    taint_policy: TaintAwareToolPolicy | None,
     registration_provenance: RegistrationProvenance,
     project_root: Path | None,
     knowledge_store_unavailable: bool = False,
@@ -1006,10 +1049,21 @@ def _describe_tool(
         named_checks=_named_check_manifests(tool.tool),
         offered_to_model=not proposal_only,
         policy_setting=None if setting_policy is None else setting_policy.setting,
+        untrusted_content_source=getattr(tool.tool, "untrusted_content_source", False) is True,
         registration_provenance=registration_provenance,
         implementation_provenance=_provenance(tool.tool, project_root),
     )
     manifest._proposal_only_exposed = exposure_policy_names_it
+    # Every call that isn't denied waits for a person, whatever the decisive policy allows.
+    manifest._approval_floored = _approval_always_waits(tool_policy, tool_name)
+    if taint_policy is not None:
+        manifest._taint_source_labels = tuple(
+            sorted(taint_policy.labels_for_source_tool(tool_name))
+        )
+        if decisive is taint_policy:
+            manifest._taint_protected_labels = tuple(
+                sorted(taint_policy.protected_labels_for_tool(tool_name))
+            )
     if setting_policy is not None:
         manifest._setting_policy = _setting_policy_facts(
             app, setting_policy, tool.schema, floored=floored
@@ -1499,6 +1553,50 @@ def _routed_policy(policy: ToolPolicy, tool_name: str) -> ToolPolicy:
         seen.add(id(policy))
         policy = policy.policy_for(tool_name)
     return policy
+
+
+def _approval_always_waits(policy: ToolPolicy | None, tool_name: str) -> bool:
+    """Whether a person must approve every call of the tool that isn't denied.
+
+    True for a mandatory control on the whole tool, which nothing lifts, and for an approval
+    floor naming it that no outer layer can lift: a grant policy that lists the tool as
+    grantable, or a preauthorization policy that lists it, turns the floor's approval into an
+    allow when a grant or preauthorization matches, so a floor behind one doesn't count.
+    """
+
+    from cayu.approvals.authorization_grant_policy import ToolAuthorizationGrantPolicy
+    from cayu.approvals.authorization_grants import is_mandatory_control
+    from cayu.approvals.tool_call_preauthorizations import PreauthorizedToolCallPolicy
+    from cayu.tools.structured_commands import StructuredCommandToolPolicy
+
+    liftable = False
+    seen: set[int] = set()
+    while policy is not None and id(policy) not in seen:
+        seen.add(id(policy))
+        if type(policy) is ToolPolicyRouter:
+            policy = policy.policy_for(tool_name)
+        elif type(policy) is GuardedToolPolicy:
+            # Guards can only deny.
+            policy = policy.then
+        elif type(policy) is ApprovalFloorToolPolicy:
+            if tool_name in policy.tools and not liftable:
+                return True
+            policy = policy.inner
+        elif type(policy) is StructuredCommandToolPolicy and policy._base_policy is not None:
+            policy = policy._base_policy
+        elif type(policy) is ToolAuthorizationGrantPolicy:
+            if is_mandatory_control(
+                policy.mandatory_controls, tool_name=tool_name, approval_gate=None
+            ):
+                return True
+            liftable = liftable or tool_name in policy.grantable
+            policy = policy.then
+        elif type(policy) is PreauthorizedToolCallPolicy:
+            liftable = liftable or tool_name in policy.tools
+            policy = policy.then
+        else:
+            return False
+    return False
 
 
 def _decisive_policy(policy: ToolPolicy, tool_name: str) -> tuple[ToolPolicy, bool]:

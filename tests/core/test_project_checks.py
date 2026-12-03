@@ -27,7 +27,9 @@ from cayu.runtime.checks import (
 from cayu.runtime.service_manifest import PublicServiceManifest
 from cayu.storage import InMemoryKnowledgeStore, KnowledgeAccessScope
 from cayu.tools import (
+    AllowAllToolPolicy,
     AlwaysRequireApprovalToolPolicy,
+    ApprovalFloorToolPolicy,
     ExecCommandTool,
     ParameterConstrainedToolPolicy,
     ProcessCommandPolicy,
@@ -36,8 +38,11 @@ from cayu.tools import (
     SearchKnowledgeTool,
     SettingToolPolicy,
     StaticToolExposurePolicy,
+    StaticToolPolicy,
+    TaintAwareToolPolicy,
     ToolPolicyDecision,
     ToolPolicyResult,
+    ToolPolicyRouter,
     WriteFileTool,
 )
 from cayu.tools.subagents import SubagentSpec, SubagentTool
@@ -72,6 +77,19 @@ class _ConfiguredTool(Tool):
 
     async def run(self, ctx, args):
         return ToolResult(content=self._content)
+
+
+class _SourceTool(Tool):
+    untrusted_content_source = True
+    spec = ToolSpec(
+        name="read_page",
+        effect=ToolEffect.NONE,
+        input_schema={"type": "object", "additionalProperties": False},
+        max_terminal_payload_bytes=_BOUND,
+    )
+
+    async def run(self, ctx, args):
+        return ToolResult(content="page")
 
 
 class _UnconstrainedTool(Tool):
@@ -158,6 +176,7 @@ def test_builtin_diagnostic_codes_are_unique_and_compatibility_pinned() -> None:
         "TOOL_POLICY_SETTING_DEFAULT_ALLOWS",
         "TOOL_POLICY_SETTING_INVALID",
         "TOOL_PROPOSAL_ONLY_EXPOSED",
+        "UNTRUSTED_SOURCE_UNTAINTED",
     )
     assert len(BUILTIN_DIAGNOSTIC_CODES) == len(set(BUILTIN_DIAGNOSTIC_CODES))
 
@@ -699,6 +718,12 @@ def test_every_builtin_diagnostic_has_a_seeded_misconfiguration() -> None:
     unsafe.register_agent(AgentSpec(name="unsafe", model="model"), tools=[_ExternalTool()])
     unsafe_codes = {item.code for item in check_manifest(unsafe.describe()).diagnostics}
 
+    untainted = CayuApp(enable_logging=False)
+    untainted.register_agent(
+        AgentSpec(name="untainted", model="model"), tools=[_ExternalTool(), _SourceTool()]
+    )
+    untainted_codes = {item.code for item in check_manifest(untainted.describe()).diagnostics}
+
     unknown = CayuApp(enable_logging=False)
     unknown.register_agent(
         AgentSpec(name="unknown", model="model"),
@@ -856,6 +881,7 @@ def test_every_builtin_diagnostic_has_a_seeded_misconfiguration() -> None:
         | homeless_codes
         | ambiguous_codes
         | unsafe_codes
+        | untainted_codes
         | unknown_codes
         | misaligned_codes
         | structurally_incomplete_codes
@@ -1247,3 +1273,183 @@ def test_process_isolated_application_tool_reports_missing_bound(
     assert len(warnings) == len(findings) == (1 if bound is None else 0)
     if findings:
         assert findings[0].parameters == {"agent": "worker", "tool": "isolated_report"}
+
+
+def _untainted(policy, *tools: Tool) -> list[ProjectDiagnostic]:
+    app = CayuApp(enable_logging=False)
+    app.register_agent(
+        AgentSpec(name="reader", model="model"),
+        tools=[_SourceTool(), *tools] if tools else [_SourceTool(), _ExternalTool()],
+        tool_policy=policy,
+    )
+    return [
+        item
+        for item in check_manifest(app.describe()).diagnostics
+        if item.code == "UNTRUSTED_SOURCE_UNTAINTED"
+    ]
+
+
+def test_untrusted_source_without_a_taint_policy_over_unapproved_external_tools() -> None:
+    [finding] = _untainted(StaticToolPolicy(allow=["read_page", "send"]))
+    assert finding.severity == "warning"
+    assert finding.subject == "tool:reader/read_page"
+    assert finding.path == "agents.reader.tools.read_page.untrusted_content_source"
+    assert finding.tags == ("security",)
+    assert finding.parameters == {
+        "agent": "reader",
+        "tool": "read_page",
+        "tools": ("send",),
+        "labels": (),
+        "policy": "StaticToolPolicy",
+    }
+    assert "'send'" in finding.message
+    assert finding.documentation_anchor == "cayu guide diagnostics#untrusted-source-untainted"
+
+
+def test_untrusted_source_covered_by_a_taint_policy_deciding_the_external_tool() -> None:
+    taint = TaintAwareToolPolicy(
+        taint_sources={"read_page": ["web"]}, protected_tools={"send": ["web"]}
+    )
+    assert _untainted(taint) == []
+    assert _untainted(ToolPolicyRouter({"send": taint}, default=AllowAllToolPolicy())) == []
+    wildcard = TaintAwareToolPolicy(
+        taint_sources={"read_page": ["web"]}, protected_tools={"send": ["*"]}
+    )
+    assert _untainted(wildcard) == []
+
+
+def test_untrusted_source_taint_gaps_are_reported() -> None:
+    # Protected under a label the source never adds.
+    [mislabelled] = _untainted(
+        TaintAwareToolPolicy(
+            taint_sources={"read_page": ["web"]}, protected_tools={"send": ["mail"]}
+        )
+    )
+    assert mislabelled.parameters["labels"] == ("web",)
+    assert mislabelled.parameters["tools"] == ("send",)
+    # The taint policy exists, but another route decides the external tool.
+    taint = TaintAwareToolPolicy(
+        taint_sources={"read_page": ["web"]}, protected_tools={"send": ["web"]}
+    )
+    [routed_away] = _untainted(ToolPolicyRouter({"read_page": taint}, default=AllowAllToolPolicy()))
+    assert routed_away.parameters["tools"] == ("send",)
+    # A custom policy's coverage is unknown, so it counts as unprotected.
+    [custom] = _untainted(_PermissiveApprovalPolicy(tools=["send"]))
+    assert custom.parameters["tools"] == ("send",)
+
+
+def test_untrusted_source_needs_no_taint_when_external_tools_need_approval() -> None:
+    assert _untainted(AlwaysRequireApprovalToolPolicy(tools=["send"])) == []
+    assert _untainted(StaticToolPolicy(deny=["send"])) == []
+    # No external-effect tool at all.
+    assert _untainted(AllowAllToolPolicy(), _UnconstrainedTool()) == []
+
+
+def test_untrusted_source_declaration_is_published_and_reported_after_reload() -> None:
+    app = CayuApp(enable_logging=False)
+    taint = TaintAwareToolPolicy(
+        taint_sources={"read_page": ["web"]}, protected_tools={"send": ["web"]}
+    )
+    app.register_agent(
+        AgentSpec(name="reader", model="model"),
+        tools=[_SourceTool(), _ExternalTool()],
+        tool_policy=taint,
+    )
+    manifest = app.describe()
+    source, send = sorted(manifest.agents[0].tools, key=lambda tool: tool.name)
+    assert source.untrusted_content_source is True
+    assert source.model_dump(mode="json")["untrusted_content_source"] is True
+    assert "untrusted_content_source" not in send.model_dump(mode="json")
+    report = check_manifest(manifest)
+    assert "UNTRUSTED_SOURCE_UNTAINTED" not in {item.code for item in report.diagnostics}
+    assert "UNTRUSTED_SOURCE_UNTAINTED" in report.diagnostic_codes
+    assert report.model_dump(mode="json")["diagnostic_codes"] == list(BUILTIN_DIAGNOSTIC_CODES)
+    # Taint facts are in-process; a manifest read back from JSON reports the source.
+    reloaded = type(manifest).model_validate_json(manifest.model_dump_json())
+    assert "UNTRUSTED_SOURCE_UNTAINTED" in {
+        item.code for item in check_manifest(reloaded).diagnostics
+    }
+
+
+def test_untrusted_content_source_must_be_a_bool() -> None:
+    class _Loose(_SourceTool):
+        untrusted_content_source = "yes"  # type: ignore[assignment]
+
+    app = CayuApp(enable_logging=False)
+    with pytest.raises(TypeError, match="untrusted_content_source must be a bool"):
+        app.register_agent(AgentSpec(name="reader", model="model"), tools=[_Loose()])
+
+
+class _AppTaintPolicy(TaintAwareToolPolicy):
+    async def authorize(self, request):
+        return ToolPolicyResult(decision=ToolPolicyDecision.ALLOW)
+
+
+def test_untrusted_source_findings_follow_what_can_actually_run() -> None:
+    # A subclass can override authorize(), so its protection isn't trusted.
+    [subclassed] = _untainted(
+        _AppTaintPolicy(taint_sources={"read_page": ["web"]}, protected_tools={"send": ["web"]})
+    )
+    assert subclassed.parameters["tools"] == ("send",)
+    # A source whose every call is denied brings nothing in.
+    assert _untainted(StaticToolPolicy(allow=["send"])) == []
+    # An approval floor over a conditional policy: each send is denied or waits for a person.
+    floored = ApprovalFloorToolPolicy(
+        {"send": "Review the message."},
+        ParameterConstrainedToolPolicy({"send": [RequiredFieldRule("to")]}),
+    )
+    assert _untainted(floored) == []
+
+
+def test_an_approval_floor_a_grant_can_lift_does_not_count() -> None:
+    from cayu.approvals import (
+        InMemoryToolAuthorizationGrantStore,
+        ToolAuthorizationGrantControl,
+        ToolAuthorizationGrantPolicy,
+    )
+
+    floored = ApprovalFloorToolPolicy({"send": "Review the message."})
+
+    def grants(grantable: dict[str, str], **extra) -> ToolAuthorizationGrantPolicy:
+        return ToolAuthorizationGrantPolicy(
+            policy_id="p",
+            store=InMemoryToolAuthorizationGrantStore(),
+            grantable=grantable,
+            then=floored,
+            **extra,
+        )
+
+    # A matching grant turns the floor's approval into an allow.
+    [finding] = _untainted(grants({"send": "tool_call"}))
+    assert finding.parameters["tools"] == ("send",)
+    # A grant policy that doesn't list the tool leaves the floor in place.
+    assert _untainted(grants({"other": "tool_call"})) == []
+    # A mandatory control always asks a person, grant or not.
+    mandatory = grants(
+        {"send": "tool_call"},
+        mandatory_controls=[ToolAuthorizationGrantControl(tool_name="send")],
+    )
+    assert _untainted(mandatory) == []
+
+
+def test_an_approval_floor_a_preauthorization_can_lift_does_not_count() -> None:
+    from cayu.approvals import InMemoryToolCallPreauthorizationStore, PreauthorizedToolCallPolicy
+
+    floored = ApprovalFloorToolPolicy({"send": "Review the message."})
+
+    def preauthorized(tools: list[str]) -> PreauthorizedToolCallPolicy:
+        return PreauthorizedToolCallPolicy(
+            store=InMemoryToolCallPreauthorizationStore(), tools=tools, then=floored
+        )
+
+    [finding] = _untainted(preauthorized(["send"]))
+    assert finding.parameters["tools"] == ("send",)
+    assert _untainted(preauthorized(["other"])) == []
+    # The floor outside the preauthorization still asks a person for every call.
+    outer = ApprovalFloorToolPolicy(
+        {"send": "Review the message."},
+        PreauthorizedToolCallPolicy(
+            store=InMemoryToolCallPreauthorizationStore(), tools=["send"], then=None
+        ),
+    )
+    assert _untainted(outer) == []

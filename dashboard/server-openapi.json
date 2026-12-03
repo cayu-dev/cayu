@@ -50912,6 +50912,11 @@
             "title": "Timeout Strength",
             "type": "string"
           },
+          "untrusted_content_source": {
+            "default": false,
+            "title": "Untrusted Content Source",
+            "type": "boolean"
+          },
           "workspace_mutation": {
             "default": false,
             "title": "Workspace Mutation",

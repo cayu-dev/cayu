@@ -119,6 +119,8 @@ def _validate_registered_tool(
         raise TypeError("Tool model argument retention policy must be a bool.")
     if type(publish_arguments) is not bool:
         raise TypeError(f"{type(tool).__name__} argument publication policy must be a bool.")
+    if type(getattr(tool, "untrusted_content_source", False)) is not bool:
+        raise TypeError(f"{type(tool).__name__}.untrusted_content_source must be a bool.")
     validated_spec = ToolSpec(
         name=name,
         description=spec.description,

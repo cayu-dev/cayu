@@ -25804,6 +25804,10 @@ export type ToolManifest = {
      */
     timeout_strength?: 'none' | 'cooperative_in_process' | 'hard_process_deadline';
     /**
+     * Untrusted Content Source
+     */
+    untrusted_content_source?: boolean;
+    /**
      * Workspace Mutation
      */
     workspace_mutation?: boolean;
