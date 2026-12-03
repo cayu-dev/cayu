@@ -3277,6 +3277,32 @@ class SessionEventChainResponse(ApiBaseModel):
     broken: SessionEventChainBreak | None
 
 
+class SessionEventChainHeadResponse(ApiBaseModel):
+    """A session's chain start and its latest chained event and hash."""
+
+    session_id: str
+    sequence: StrictInt | None
+    chain_hash: str | None
+    start_hash: str
+    starts_after_sequence: StrictInt | None
+    fork_parent_session_id: str | None
+    fork_parent_sequence: StrictInt | None
+
+
+class EventChainHeadChangeView(ApiBaseModel):
+    session_id: str
+    sequence: StrictInt
+    chain_hash: str
+
+
+class EventChainHeadsResponse(ApiBaseModel):
+    """Sessions whose latest chain hash changed after a cursor, oldest change first."""
+
+    heads: list[EventChainHeadChangeView]
+    next_cursor: str
+    has_more: StrictBool
+
+
 class SessionTraceSpanEventsResponse(ApiBaseModel):
     session_id: str
     session_instance_id: str

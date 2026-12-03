@@ -42,6 +42,10 @@ class SessionExportBoundary(BaseModel):
     event_sequences: tuple[StrictInt, ...]
     through_sequence: StrictInt = Field(ge=0, le=MAX_DURABLE_JSON_INTEGER)
     transcript_cursor: StrictInt = Field(ge=0, le=MAX_DURABLE_JSON_INTEGER)
+    #: The chain hash the export was taken at: that of its last chained event, at
+    #: ``chain_sequence``. None when none of its events is chained.
+    chain_hash: str | None = None
+    chain_sequence: StrictInt | None = None
 
 
 def validate_export_ownership(
@@ -192,6 +196,13 @@ class SessionExportBuilder:
         self.size = 0
         self.events: list[EventRecord] = []
         self.transcript: list[TranscriptRecord] = []
+        self.chain: tuple[int, str] | None = None
+
+    def chain_hash(self, sequence: int, chain_hash: str | None) -> None:
+        """Note an exported event's chain hash; the last one names the export's."""
+
+        if chain_hash is not None:
+            self.chain = (sequence, chain_hash)
 
     def preflight_bytes(self, total_bytes: int, largest_record: int) -> None:
         if largest_record > self.limits.max_record_bytes:
@@ -243,6 +254,8 @@ class SessionExportBuilder:
                 event_sequences=tuple(record.sequence for record in self.events),
                 through_sequence=self.events[-1].sequence if self.events else 0,
                 transcript_cursor=transcript_cursor,
+                chain_hash=None if self.chain is None else self.chain[1],
+                chain_sequence=None if self.chain is None else self.chain[0],
             ),
         )
         if (

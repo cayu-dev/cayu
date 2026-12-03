@@ -91,6 +91,43 @@ The answer names:
 
 Sequences are the event sequence numbers `cayu session events` shows.
 
+## Keeping the latest hashes outside the store
+
+Something outside the Agent's database keeps the hashes by reading them:
+
+```bash
+cayu session chain-head SESSION_ID          # one session
+cayu session chain-heads                    # every session, from the start
+cayu session chain-heads --after CURSOR     # those whose hash changed since
+```
+
+On a Cayu server these are `GET /api/sessions/{session_id}/chain/head` and
+`GET /api/event-chains?after=CURSOR&limit=N`; on the stores,
+`read_event_chain_head(session_id)` and `list_event_chain_heads(after=..., limit=...)`.
+
+A head names the session's latest chained event `sequence` and its
+`chain_hash`, with `start_hash`, `starts_after_sequence` and, for a fork, its
+parent. A listing returns `heads` (each `session_id`, `sequence`,
+`chain_hash`), oldest change first and each session once with its latest
+hash, then `next_cursor` and `has_more`. The cursor is opaque; pass
+`next_cursor` as `after` to continue, and keep it for the next read: it is
+returned on an empty page too, so a reader that polls never lists a change
+twice or skips one. A listing reads one index of one row per session, however
+many events the sessions hold. On PostgreSQL it reads only up to the sequence
+every committed transaction has reached, so a session whose events are still
+committing appears on a later page.
+
+`limit` is at most as many heads as fit in the largest answer the Cayu client
+reads from an Agent (64 MiB): each head takes at most
+`2 × 2048 + 64 + 20 + 46 = 4226` bytes of JSON (a session id of at most 2048
+bytes, each escaped to at most two, the hash, the sequence and the item's keys).
+A reader that relays answers under a smaller cap asks for its cap divided by
+4226.
+
+A session export (`cayu storage export`) names the chain hash it was taken
+at: its `snapshot` carries `chain_hash` and `chain_sequence`, those of the last
+chained event it holds.
+
 ## What the chain shows, and what it does not
 
 The chain detects an edit, a removal or a reordering of stored events by

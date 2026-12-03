@@ -63,6 +63,7 @@ from cayu.sessions.summary_rows import (
 from cayu.storage import _artifact_index_store as artifact_index_ops
 from cayu.storage import _creation_fence
 from cayu.storage import _event_chain as event_chain
+from cayu.storage import _event_chain_heads as event_chain_heads
 from cayu.storage import _session_summary_rows as summary_rows
 from cayu.storage import _sqlite_context_views as context_view_ops
 from cayu.storage import _sqlite_event_delivery as event_delivery_ops
@@ -85,6 +86,11 @@ from cayu.storage._context_selection_fence import SQLiteContextSelectionFenceMix
 from cayu.storage._creation_fence import SQLiteCreationFenceMixin
 from cayu.storage._diagnostic_inspection import alias_keyring_optional
 from cayu.storage._event_chain import EventChainVerification
+from cayu.storage._event_chain_heads import (
+    MAX_EVENT_CHAIN_HEADS_PAGE,
+    EventChainHead,
+    EventChainHeadPage,
+)
 from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
 from cayu.storage._external_wait_sqlite import SQLiteExternalWaitMixin
 from cayu.storage._phase_timing import TimedStoreLock, TimedStoreReadQueue
@@ -6810,6 +6816,7 @@ class SQLiteSessionStore(
                 while page := rows.fetchmany(SESSION_EXPORT_PAGE_SIZE):
                     for row in page:
                         builder.event(sqlite_records.stored_event_record_from_row(row))
+                        builder.chain_hash(row["sequence"], row["chain_hash"])
                 rows = connection.execute(
                     "SELECT session_order, interaction_id, message_json FROM cayu_transcript_messages "
                     "WHERE session_id = ? ORDER BY session_order",
@@ -6955,6 +6962,32 @@ class SQLiteSessionStore(
         if result is None:
             raise KeyError(f"Session not found: {session_id}")
         return result
+
+    async def read_event_chain_head(self, session_id: str) -> EventChainHead:
+        """The session's chain start and its latest chained event and hash."""
+
+        session_id = require_clean_nonblank(session_id, "session_id")
+        head = await self._run_read(
+            lambda connection: event_chain_heads.read_sqlite_head(connection, session_id)
+        )
+        if head is None:
+            raise KeyError(f"Session not found: {session_id}")
+        return head
+
+    async def list_event_chain_heads(
+        self, *, after: str | None = None, limit: int = MAX_EVENT_CHAIN_HEADS_PAGE
+    ) -> EventChainHeadPage:
+        """Sessions whose latest chain hash changed after the opaque ``after`` cursor.
+
+        Oldest change first, each session once with its latest hash. Pass the
+        page's ``next_cursor`` to continue; see ``docs/event-chain.md``.
+        """
+
+        return await self._run_read(
+            lambda connection: event_chain_heads.list_sqlite_heads(
+                connection, after=after, limit=limit
+            )
+        )
 
     async def read_usage_accounting(
         self, query: EventQuery, *, by_session: bool = False, by_identity: bool = False

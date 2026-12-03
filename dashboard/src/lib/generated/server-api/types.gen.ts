@@ -13050,6 +13050,44 @@ export type Event = {
 };
 
 /**
+ * EventChainHeadChangeView
+ */
+export type EventChainHeadChangeView = {
+    /**
+     * Chain Hash
+     */
+    chain_hash: string;
+    /**
+     * Sequence
+     */
+    sequence: number;
+    /**
+     * Session Id
+     */
+    session_id: string;
+};
+
+/**
+ * EventChainHeadsResponse
+ *
+ * Sessions whose latest chain hash changed after a cursor, oldest change first.
+ */
+export type EventChainHeadsResponse = {
+    /**
+     * Has More
+     */
+    has_more: boolean;
+    /**
+     * Heads
+     */
+    heads: Array<EventChainHeadChangeView>;
+    /**
+     * Next Cursor
+     */
+    next_cursor: string;
+};
+
+/**
  * EventOrder
  */
 export type EventOrder = 'sequence_asc' | 'sequence_desc';
@@ -22256,6 +22294,42 @@ export type SessionEventChainBreak = {
 };
 
 /**
+ * SessionEventChainHeadResponse
+ *
+ * A session's chain start and its latest chained event and hash.
+ */
+export type SessionEventChainHeadResponse = {
+    /**
+     * Chain Hash
+     */
+    chain_hash: string | null;
+    /**
+     * Fork Parent Sequence
+     */
+    fork_parent_sequence: number | null;
+    /**
+     * Fork Parent Session Id
+     */
+    fork_parent_session_id: string | null;
+    /**
+     * Sequence
+     */
+    sequence: number | null;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Start Hash
+     */
+    start_hash: string;
+    /**
+     * Starts After Sequence
+     */
+    starts_after_sequence: number | null;
+};
+
+/**
  * SessionEventChainResponse
  *
  * What walking one session's event chain found; see `docs/event-chain.md`.
@@ -31307,6 +31381,40 @@ export type ListEvalTargetsApiEvalsTargetsGetResponses = {
 
 export type ListEvalTargetsApiEvalsTargetsGetResponse = ListEvalTargetsApiEvalsTargetsGetResponses[keyof ListEvalTargetsApiEvalsTargetsGetResponses];
 
+export type ListEventChainHeadsApiEventChainsGetData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * After
+         */
+        after?: string | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/event-chains';
+};
+
+export type ListEventChainHeadsApiEventChainsGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListEventChainHeadsApiEventChainsGetError = ListEventChainHeadsApiEventChainsGetErrors[keyof ListEventChainHeadsApiEventChainsGetErrors];
+
+export type ListEventChainHeadsApiEventChainsGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: EventChainHeadsResponse;
+};
+
+export type ListEventChainHeadsApiEventChainsGetResponse = ListEventChainHeadsApiEventChainsGetResponses[keyof ListEventChainHeadsApiEventChainsGetResponses];
+
 export type EventSideEffectDeliveriesApiEventSideEffectsDeliveriesGetData = {
     body?: never;
     path?: never;
@@ -32963,6 +33071,36 @@ export type GetSessionChainApiSessionsSessionIdChainGetResponses = {
 };
 
 export type GetSessionChainApiSessionsSessionIdChainGetResponse = GetSessionChainApiSessionsSessionIdChainGetResponses[keyof GetSessionChainApiSessionsSessionIdChainGetResponses];
+
+export type GetSessionChainHeadApiSessionsSessionIdChainHeadGetData = {
+    body?: never;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: never;
+    url: '/api/sessions/{session_id}/chain/head';
+};
+
+export type GetSessionChainHeadApiSessionsSessionIdChainHeadGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetSessionChainHeadApiSessionsSessionIdChainHeadGetError = GetSessionChainHeadApiSessionsSessionIdChainHeadGetErrors[keyof GetSessionChainHeadApiSessionsSessionIdChainHeadGetErrors];
+
+export type GetSessionChainHeadApiSessionsSessionIdChainHeadGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: SessionEventChainHeadResponse;
+};
+
+export type GetSessionChainHeadApiSessionsSessionIdChainHeadGetResponse = GetSessionChainHeadApiSessionsSessionIdChainHeadGetResponses[keyof GetSessionChainHeadApiSessionsSessionIdChainHeadGetResponses];
 
 export type CloseSessionApiSessionsSessionIdClosePostData = {
     body: CloseSessionBody;

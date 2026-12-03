@@ -379,6 +379,82 @@ async def test_the_route_and_the_command_report_the_chain(tmp_path, request) -> 
     assert result["broken"] == {"sequence": expected.sequence, "reason": "changed"}
 
 
+async def test_heads_read_and_list_sessions_whose_hash_changed(backend) -> None:
+    app, first = await _session(backend)
+    start = await backend.store.list_event_chain_heads(limit=1)
+    # Page to the end, then only what changes afterwards is listed.
+    cursor = start.next_cursor
+    while (page := await backend.store.list_event_chain_heads(after=cursor, limit=50)).heads:
+        cursor = page.next_cursor
+    assert page.next_cursor == cursor
+    _, second = await _session(backend)
+    await _resume(app, first)
+
+    changed = await backend.store.list_event_chain_heads(after=cursor, limit=1)
+    rest = await backend.store.list_event_chain_heads(after=changed.next_cursor, limit=50)
+
+    listed = [*changed.heads, *rest.heads]
+    assert changed.has_more and not rest.has_more
+    assert [head.session_id for head in listed] == [second, first]
+    for head in listed:
+        verified = await backend.store.verify_event_chain(head.session_id)
+        assert (head.sequence, head.chain_hash) == (verified.sequence, verified.chain_hash)
+        read = await backend.store.read_event_chain_head(head.session_id)
+        assert (read.sequence, read.chain_hash) == (head.sequence, head.chain_hash)
+    with pytest.raises(ValueError, match="cursor"):
+        await backend.store.list_event_chain_heads(after="not-a-cursor", limit=1)
+    with pytest.raises(KeyError):
+        await backend.store.read_event_chain_head("missing-" + uuid4().hex)
+
+
+async def test_an_export_names_the_chain_hash_it_was_taken_at(backend) -> None:
+    _, session_id = await _session(backend)
+    verified = await backend.store.verify_event_chain(session_id)
+
+    snapshot = await backend.store.load_session_export_snapshot(session_id)
+
+    assert snapshot is not None
+    boundary = snapshot.document()["snapshot"]
+    assert (boundary["chain_sequence"], boundary["chain_hash"]) == (
+        verified.sequence,
+        verified.chain_hash,
+    )
+
+
+async def test_the_heads_route_and_commands(tmp_path, request) -> None:
+    backend = _Backend("sqlite", tmp_path, request)
+    try:
+        app, session_id = await _session(backend)
+        head = await backend.store.read_event_chain_head(session_id)
+        server = create_server(app, config=ServerConfig.local_development())
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=server), base_url="http://test"
+        ) as client:
+            one = (await client.get(f"/api/sessions/{session_id}/chain/head")).json()
+            listed = (await client.get("/api/event-chains", params={"limit": 10})).json()
+            bad = await client.get("/api/event-chains", params={"after": "nope"})
+        assert (one["session_id"], one["chain_hash"]) == (session_id, head.chain_hash)
+        assert listed["heads"] == [
+            {"session_id": session_id, "sequence": head.sequence, "chain_hash": head.chain_hash}
+        ]
+        assert listed["has_more"] is False
+        assert bad.status_code == 422
+    finally:
+        await backend.store.close()
+
+    def command(argv: list[str]) -> dict[str, Any]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert main(argv) == 0
+        return json.loads(out.getvalue())
+
+    target = ["--sqlite", str(backend.path)]
+    shown = await asyncio.to_thread(command, ["session", "chain-head", session_id, *target])
+    page = await asyncio.to_thread(command, ["session", "chain-heads", *target])
+    assert shown["chain_hash"] == head.chain_hash
+    assert [item["session_id"] for item in page["heads"]] == [session_id]
+
+
 async def test_a_naive_timestamp_is_hashed_as_utc_as_the_stores_write_it(backend) -> None:
     session = await backend.store.create(
         RunRequest(agent_name="reader", session_id="naive-" + uuid4().hex, messages=[]),

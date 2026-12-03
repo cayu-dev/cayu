@@ -58,6 +58,8 @@
   "GET /api/sessions/{session_id}/trace name=get_session_trace class=APIRoute GET=get_session_trace_api_sessions__session_id__trace_get",
   "GET /api/sessions/{session_id}/trace/spans/{span_id}/events name=get_session_trace_span_events class=APIRoute GET=get_session_trace_span_events_api_sessions__session_id__trace_spans__span_id__events_get",
   "GET /api/sessions/{session_id}/chain name=get_session_chain class=APIRoute GET=get_session_chain_api_sessions__session_id__chain_get",
+  "GET /api/sessions/{session_id}/chain/head name=get_session_chain_head class=APIRoute GET=get_session_chain_head_api_sessions__session_id__chain_head_get",
+  "GET /api/event-chains name=list_event_chain_heads class=APIRoute GET=list_event_chain_heads_api_event_chains_get",
   "GET /api/sessions/{session_id}/transcript/{message_index} name=get_session_transcript_message class=APIRoute GET=get_session_transcript_message_api_sessions__session_id__transcript__message_index__get",
   "GET /api/sessions/{session_id}/events name=list_session_events class=APIRoute GET=list_session_events_api_sessions__session_id__events_get",
   "GET /api/sessions/{session_id}/event-heads name=list_session_event_heads class=APIRoute GET=list_session_event_heads_api_sessions__session_id__event_heads_get",

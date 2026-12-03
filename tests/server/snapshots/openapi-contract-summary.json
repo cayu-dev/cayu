@@ -16913,6 +16913,58 @@
       "title": "Event",
       "type": "object"
     },
+    "EventChainHeadChangeView": {
+      "additionalProperties": false,
+      "properties": {
+        "chain_hash": {
+          "title": "Chain Hash",
+          "type": "string"
+        },
+        "sequence": {
+          "title": "Sequence",
+          "type": "integer"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "sequence",
+        "chain_hash"
+      ],
+      "title": "EventChainHeadChangeView",
+      "type": "object"
+    },
+    "EventChainHeadsResponse": {
+      "additionalProperties": false,
+      "description": "Sessions whose latest chain hash changed after a cursor, oldest change first.",
+      "properties": {
+        "has_more": {
+          "title": "Has More",
+          "type": "boolean"
+        },
+        "heads": {
+          "items": {
+            "$ref": "#/components/schemas/EventChainHeadChangeView"
+          },
+          "title": "Heads",
+          "type": "array"
+        },
+        "next_cursor": {
+          "title": "Next Cursor",
+          "type": "string"
+        }
+      },
+      "required": [
+        "heads",
+        "next_cursor",
+        "has_more"
+      ],
+      "title": "EventChainHeadsResponse",
+      "type": "object"
+    },
     "EventOrder": {
       "enum": [
         "sequence_asc",
@@ -28943,6 +28995,86 @@
       "title": "SessionEventChainBreak",
       "type": "object"
     },
+    "SessionEventChainHeadResponse": {
+      "additionalProperties": false,
+      "description": "A session's chain start and its latest chained event and hash.",
+      "properties": {
+        "chain_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Chain Hash"
+        },
+        "fork_parent_sequence": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Fork Parent Sequence"
+        },
+        "fork_parent_session_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Fork Parent Session Id"
+        },
+        "sequence": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Sequence"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "start_hash": {
+          "title": "Start Hash",
+          "type": "string"
+        },
+        "starts_after_sequence": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Starts After Sequence"
+        }
+      },
+      "required": [
+        "session_id",
+        "sequence",
+        "chain_hash",
+        "start_hash",
+        "starts_after_sequence",
+        "fork_parent_session_id",
+        "fork_parent_sequence"
+      ],
+      "title": "SessionEventChainHeadResponse",
+      "type": "object"
+    },
     "SessionEventChainResponse": {
       "additionalProperties": false,
       "description": "What walking one session's event chain found; see `docs/event-chain.md`.",
@@ -40014,6 +40146,62 @@
         }
       }
     },
+    "/api/event-chains": {
+      "get": {
+        "operation_id": "list_event_chain_heads_api_event_chains_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 15879,
+              "maximum": 15879,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "request_body": {
+          "content": {}
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/EventChainHeadsResponse"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/event-side-effects/deliveries": {
       "get": {
         "operation_id": "event_side_effect_deliveries_api_event_side_effects_deliveries_get",
@@ -43326,6 +43514,42 @@
             "content": {
               "application/json": {
                 "$ref": "#/components/schemas/SessionEventChainResponse"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/sessions/{session_id}/chain/head": {
+      "get": {
+        "operation_id": "get_session_chain_head_api_sessions__session_id__chain_head_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "request_body": {
+          "content": {}
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/SessionEventChainHeadResponse"
               }
             }
           },

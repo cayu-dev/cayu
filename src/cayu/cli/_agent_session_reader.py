@@ -434,6 +434,12 @@ class AgentSessionReader:
     async def event_chain(self, session_id: str, *, through_sequence: int | None) -> dict[str, Any]:
         return self._session_get(session_id, "chain", params={"through_sequence": through_sequence})
 
+    async def event_chain_head(self, session_id: str) -> dict[str, Any]:
+        return self._session_get(session_id, "chain", "head")
+
+    async def event_chain_heads(self, *, after: str | None, limit: int) -> dict[str, Any]:
+        return self._get_supported(_path("event-chains"), {"after": after, "limit": limit})
+
     async def query_transcript(self, query: TranscriptQuery) -> TranscriptView:
         body = self._session_get(
             query.session_id,

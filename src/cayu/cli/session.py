@@ -61,6 +61,7 @@ from cayu.sessions.store import SessionStore
 from cayu.sessions.transcript_queries import TranscriptQuery
 from cayu.storage import SQLiteSessionStore
 from cayu.storage import migrations as schema
+from cayu.storage._event_chain_heads import MAX_EVENT_CHAIN_HEADS_PAGE
 
 FORMAT_CHOICES = ("json", "table", "jsonl")
 CLI_SCHEMA_VERSION = "9"
@@ -373,6 +374,36 @@ def add_session_parser(subparsers: Any) -> None:
         help="Stop at event N and report the hash recomputed there.",
     )
     add_output_options(chain_parser, formats=FORMAT_CHOICES)
+    head_parser = commands.add_parser(
+        "chain-head",
+        help="Show a session's latest event-chain hash and where its chain starts.",
+        description=(
+            "Show the session's latest event-chain hash, its event sequence and where its "
+            "chain starts. Keep the hash outside the session's database, then check it later "
+            "with `cayu session verify-chain --through-sequence`. See docs/event-chain.md."
+        ),
+    )
+    head_parser.add_argument("session_id")
+    _add_target_options(head_parser)
+    add_output_options(head_parser, formats=FORMAT_CHOICES)
+    heads_parser = commands.add_parser(
+        "chain-heads",
+        help="List the sessions whose latest event-chain hash changed after a cursor.",
+        description=(
+            "List the sessions whose latest event-chain hash changed after --after, oldest "
+            "change first, each once with its latest hash. Pass next_cursor as --after to "
+            "continue. See docs/event-chain.md."
+        ),
+    )
+    _add_target_options(heads_parser)
+    heads_parser.add_argument("--after", metavar="CURSOR", help="Continue after this cursor.")
+    heads_parser.add_argument(
+        "--limit",
+        type=_positive_int,
+        default=MAX_EVENT_CHAIN_HEADS_PAGE,
+        help="Most sessions on the page (default and most: %(default)s).",
+    )
+    add_output_options(heads_parser, formats=FORMAT_CHOICES)
 
     usage_parser = commands.add_parser(
         "usage",
@@ -1418,6 +1449,19 @@ async def _run_session_command(
             )
             _render_detail(args.output_format, {"schema_version": CLI_SCHEMA_VERSION, **result})
             return 0 if result.get("holds") is True else EXIT_CHAIN_BROKEN
+        if args.session_command == "chain-head":
+            head = await reader.event_chain_head(args.session_id)
+            _render_detail(args.output_format, {"schema_version": CLI_SCHEMA_VERSION, **head})
+            return 0
+        if args.session_command == "chain-heads":
+            page = await reader.event_chain_heads(after=args.after, limit=args.limit)
+            _render_collection(
+                args.output_format,
+                {"schema_version": CLI_SCHEMA_VERSION, **page},
+                page["heads"],
+                headers=("session_id", "sequence", "chain_hash"),
+            )
+            return 0
         if args.session_command == "usage":
             return await _session_usage(args, reader)
         if args.session_command == "tools":
