@@ -38,6 +38,7 @@ from cayu.sessions.queries import SessionQuery
 from cayu.sessions.records import EventRecord, Session, SessionStatus
 from cayu.sessions.store import SessionStore
 from cayu.sessions.transcript_queries import TranscriptQuery
+from cayu.storage._event_chain import event_chain_document
 
 #: The most inbox item ids `session show` lists for one session's pending actions.
 MAX_SHOWN_INBOX_ITEMS = 50
@@ -160,6 +161,10 @@ class SessionReader(Protocol):
     async def query_events(self, query: EventQuery) -> list[EventRecord]: ...
 
     async def query_transcript(self, query: TranscriptQuery) -> TranscriptView: ...
+
+    async def event_chain(self, session_id: str, *, through_sequence: int | None) -> dict[str, Any]:
+        """The `GET /api/sessions/{id}/chain` verification; raises like `require_session`."""
+        ...
 
     async def close(self) -> None: ...
 
@@ -496,6 +501,16 @@ class StoreSessionReader:
 
     async def query_events(self, query: EventQuery) -> list[EventRecord]:
         return await self.store.query_events(query)
+
+    async def event_chain(self, session_id: str, *, through_sequence: int | None) -> dict[str, Any]:
+        verify = getattr(self.store, "verify_event_chain", None)
+        if verify is None:
+            raise ValueError("This session store keeps no event chain.")
+        try:
+            result = await verify(session_id, through_sequence=through_sequence)
+        except KeyError:
+            raise ValueError(f"Session not found: {session_id}") from None
+        return event_chain_document(result)
 
     async def query_transcript(self, query: TranscriptQuery) -> TranscriptView:
         page = await self.store.query_transcript(query)

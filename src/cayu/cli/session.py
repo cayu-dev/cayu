@@ -74,6 +74,8 @@ _MAX_TRANSCRIPT_SUMMARY_PARTS = 100
 #: (argparse usage error).
 EXIT_NO_STRUCTURED_OUTPUT = 3
 EXIT_SESSION_NOT_FINISHED = 4
+#: `cayu session verify-chain` exit code when the session's event chain does not hold.
+EXIT_CHAIN_BROKEN = 5
 _UNFINISHED_SESSION_STATUSES = frozenset(
     {SessionStatus.PENDING.value, SessionStatus.RUNNING.value, SessionStatus.INTERRUPTING.value}
 )
@@ -352,6 +354,25 @@ def add_session_parser(subparsers: Any) -> None:
     interactions_parser.add_argument("--before-sequence", type=_positive_int)
     interactions_parser.add_argument("--limit", type=_positive_limit, default=50)
     add_output_options(interactions_parser, formats=FORMAT_CHOICES)
+
+    chain_parser = commands.add_parser(
+        "verify-chain",
+        help="Check that a session's stored events still match their chain hashes.",
+        description=(
+            "Walk the session's event chain and report that it holds, or the first event "
+            "sequence where it breaks. Exits 5 when it does not hold. See "
+            "docs/event-chain.md for what the chain shows."
+        ),
+    )
+    chain_parser.add_argument("session_id")
+    _add_target_options(chain_parser)
+    chain_parser.add_argument(
+        "--through-sequence",
+        type=_positive_int,
+        metavar="N",
+        help="Stop at event N and report the hash recomputed there.",
+    )
+    add_output_options(chain_parser, formats=FORMAT_CHOICES)
 
     usage_parser = commands.add_parser(
         "usage",
@@ -1391,6 +1412,12 @@ async def _run_session_command(
             return 0
         if args.session_command == "interactions":
             return await _session_interactions(args, reader)
+        if args.session_command == "verify-chain":
+            result = await reader.event_chain(
+                args.session_id, through_sequence=args.through_sequence
+            )
+            _render_detail(args.output_format, {"schema_version": CLI_SCHEMA_VERSION, **result})
+            return 0 if result.get("holds") is True else EXIT_CHAIN_BROKEN
         if args.session_command == "usage":
             return await _session_usage(args, reader)
         if args.session_command == "tools":

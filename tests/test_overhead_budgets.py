@@ -133,21 +133,22 @@ BUDGETS: dict[str, dict[str, int]] = {
     "model reply 3 to session end": {"store_calls": 35},
     "during the model calls": {"store_calls": 2},
     # The same session on a file-backed SQLite store: the statements it sends to
-    # SQLite and the transactions it commits.
-    "session start to model request 1 on SQLite": {"sql_statements": 183, "sql_commits": 18},
-    "model reply 1 to first tool start on SQLite": {"sql_statements": 105, "sql_commits": 9},
-    "between tool calls in round 1 on SQLite": {"sql_statements": 68, "sql_commits": 6},
+    # SQLite and the transactions it commits. Each event write reads the session's
+    # event-chain head once, to chain the new events onto it.
+    "session start to model request 1 on SQLite": {"sql_statements": 188, "sql_commits": 18},
+    "model reply 1 to first tool start on SQLite": {"sql_statements": 107, "sql_commits": 9},
+    "between tool calls in round 1 on SQLite": {"sql_statements": 69, "sql_commits": 6},
     "round 1 last tool result to model request 2 on SQLite": {
-        "sql_statements": 183,
+        "sql_statements": 187,
         "sql_commits": 18,
     },
-    "model reply 2 to first tool start on SQLite": {"sql_statements": 105, "sql_commits": 9},
+    "model reply 2 to first tool start on SQLite": {"sql_statements": 107, "sql_commits": 9},
     "round 2 last tool result to model request 3 on SQLite": {
-        "sql_statements": 172,
+        "sql_statements": 176,
         "sql_commits": 15,
     },
-    "model reply 3 to session end on SQLite": {"sql_statements": 173, "sql_commits": 14},
-    "during the model calls on SQLite": {"sql_statements": 14, "sql_commits": 2},
+    "model reply 3 to session end on SQLite": {"sql_statements": 177, "sql_commits": 14},
+    "during the model calls on SQLite": {"sql_statements": 15, "sql_commits": 2},
     # One Cloud activity page (GET /cloud/v1/activity) over an in-memory store.
     # Its runs are replies and tool calls, and denied approvals; a page costs
     # the same calls whatever the number of its runs and touches.

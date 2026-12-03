@@ -33,6 +33,7 @@ from cayu.sessions.mcp_manifest_history import (
     _validate_mcp_manifest_publication_state,
 )
 from cayu.sessions.records import Session
+from cayu.storage import _event_chain as event_chain
 from cayu.storage import _sqlite_event_delivery as event_delivery_ops
 from cayu.storage import _sqlite_records as sqlite_records
 from cayu.storage._sqlite_connection import SQLiteOperationRunner
@@ -310,6 +311,7 @@ async def append_workflow_step_started(
             lookup_key, projection, projection_bytes = pending_action_event_storage_values(
                 copied_event
             )
+            (chain_hash,) = event_chain.sqlite_chain_hashes(connection, session_id, [copied_event])
             connection.execute(
                 """
                     INSERT INTO cayu_events (
@@ -325,9 +327,9 @@ async def append_workflow_step_started(
                         payload_json,
                         pending_action_lookup_key,
                         pending_action_projection_json,
-                        pending_action_projection_bytes
+                        pending_action_projection_bytes, chain_hash
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                 (
                     session_id,
@@ -343,6 +345,7 @@ async def append_workflow_step_started(
                     lookup_key,
                     projection,
                     projection_bytes,
+                    chain_hash,
                 ),
             )
             event_delivery_ops.enqueue_persisted_event_side_effects(
@@ -456,7 +459,8 @@ async def compare_and_publish_mcp_manifest_checks(
                 _check_closure_lineage_owner(owner, (session_id,))
             touch_activity(connection, session_id, store_now())
             event_rows = []
-            for event in copied_events:
+            chain_hashes = event_chain.sqlite_chain_hashes(connection, session_id, copied_events)
+            for event, chain_hash in zip(copied_events, chain_hashes, strict=True):
                 lookup_key, projection, projection_bytes = pending_action_event_storage_values(
                     event
                 )
@@ -475,6 +479,7 @@ async def compare_and_publish_mcp_manifest_checks(
                         lookup_key,
                         projection,
                         projection_bytes,
+                        chain_hash,
                     )
                 )
             connection.executemany(
@@ -483,9 +488,9 @@ async def compare_and_publish_mcp_manifest_checks(
                         session_id, event_id, interaction_id, event_type, timestamp, agent_name,
                         environment_name, workflow_name, tool_name, payload_json,
                         pending_action_lookup_key, pending_action_projection_json,
-                        pending_action_projection_bytes
+                        pending_action_projection_bytes, chain_hash
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                 event_rows,
             )

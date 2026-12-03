@@ -44299,6 +44299,147 @@
         "title": "SessionDisplaysResponse",
         "type": "object"
       },
+      "SessionEventChainBreak": {
+        "additionalProperties": false,
+        "properties": {
+          "reason": {
+            "enum": [
+              "changed",
+              "unchained",
+              "unreadable",
+              "missing",
+              "head"
+            ],
+            "title": "Reason",
+            "type": "string"
+          },
+          "sequence": {
+            "title": "Sequence",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sequence",
+          "reason"
+        ],
+        "title": "SessionEventChainBreak",
+        "type": "object"
+      },
+      "SessionEventChainResponse": {
+        "additionalProperties": false,
+        "description": "What walking one session's event chain found; see `docs/event-chain.md`.",
+        "properties": {
+          "broken": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionEventChainBreak"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "chain_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chain Hash"
+          },
+          "checked": {
+            "minimum": 0.0,
+            "title": "Checked",
+            "type": "integer"
+          },
+          "fork_parent_sequence": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fork Parent Sequence"
+          },
+          "fork_parent_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fork Parent Session Id"
+          },
+          "holds": {
+            "title": "Holds",
+            "type": "boolean"
+          },
+          "sequence": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sequence"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "start_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Hash"
+          },
+          "starts_after_sequence": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Starts After Sequence"
+          },
+          "uncovered": {
+            "minimum": 0.0,
+            "title": "Uncovered",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session_id",
+          "holds",
+          "checked",
+          "uncovered",
+          "start_hash",
+          "starts_after_sequence",
+          "sequence",
+          "chain_hash",
+          "fork_parent_session_id",
+          "fork_parent_sequence",
+          "broken"
+        ],
+        "title": "SessionEventChainResponse",
+        "type": "object"
+      },
       "SessionExecutionProfiles": {
         "additionalProperties": false,
         "description": "Redacted profiles a later invocation of one session must match.\n\n``boundary`` is where Runtime meets this session next. ``continuation``\n(pending approval, user input, tool round, child wait, model-completion\nstage or provider-operation resolution, or an unreleased invocation) must\nmatch ``active_invocation.profile`` exactly. ``resume`` (the last invocation\nreleased with nothing pending) is compared with ``expected``. ``boundary``\nis ``None`` when the profile it needs is missing or the records conflict;\na conflict is reported in ``issues``. Both profiles contain only component\nclasses, strengths, fingerprints and typed authority.",
@@ -62955,6 +63096,65 @@
           }
         },
         "summary": "Get Session"
+      }
+    },
+    "/api/sessions/{session_id}/chain": {
+      "get": {
+        "description": "Walk the session's event chain and report that it holds, or the first sequence where it breaks and why. With `through_sequence` the walk stops there and `chain_hash` is the hash recomputed at that event, to compare with one recorded outside the store.",
+        "operationId": "get_session_chain_api_sessions__session_id__chain_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "through_sequence",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 9223372036854775807,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Through Sequence"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionEventChainResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session Chain"
       }
     },
     "/api/sessions/{session_id}/close": {

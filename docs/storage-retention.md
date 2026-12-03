@@ -76,7 +76,9 @@ totals before and after. Compaction never touches an event that an
 interaction pointer or an undelivered event side effect still references, and
 running it again finds nothing to do. The removed payloads cannot be
 recovered: replaying a compacted session's token stream, or reading the full
-tool output from its stored event, is no longer possible.
+tool output from its stored event, is no longer possible. Compaction keeps each
+session's [event chain](event-chain.md) verifying: deltas are not chained, and a
+tool output is chained through the SHA-256 its marker names.
 
 `compaction_level` chooses how far `compact` goes:
 

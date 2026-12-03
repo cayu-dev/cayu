@@ -86,6 +86,7 @@ from cayu.sessions.records import (
     TranscriptRecord,
     _validate_status_set,
 )
+from cayu.storage import _event_chain as event_chain
 from cayu.storage import _sqlite_event_delivery as event_delivery_ops
 from cayu.storage import _sqlite_model_stage as model_stage_ops
 from cayu.storage import _sqlite_records as sqlite_records
@@ -671,17 +672,24 @@ async def publish_runtime(
                     checkpoint_values,
                 )
             if event_rows:
+                chain_hashes = event_chain.sqlite_chain_hashes(
+                    connection, session_id, request.events
+                )
                 connection.executemany(
                     """
                         INSERT INTO cayu_events (
                             session_id, event_id, interaction_id, event_type, timestamp,
                             agent_name, environment_name, workflow_name, tool_name,
                             payload_json, pending_action_lookup_key,
-                            pending_action_projection_json, pending_action_projection_bytes
+                            pending_action_projection_json, pending_action_projection_bytes,
+                            chain_hash
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                    event_rows,
+                    [
+                        (*row, chain_hash)
+                        for row, chain_hash in zip(event_rows, chain_hashes, strict=True)
+                    ],
                 )
                 event_delivery_ops.enqueue_persisted_event_side_effects(
                     connection,
@@ -1099,17 +1107,24 @@ async def publish_checkpoint_events(
                         "The active model-completion stage changed during disposition."
                     )
             if event_rows:
+                chain_hashes = event_chain.sqlite_chain_hashes(
+                    connection, session_id, copied_events
+                )
                 connection.executemany(
                     """
                         INSERT INTO cayu_events (
                             session_id, event_id, interaction_id, event_type, timestamp,
                             agent_name, environment_name, workflow_name, tool_name,
                             payload_json, pending_action_lookup_key,
-                            pending_action_projection_json, pending_action_projection_bytes
+                            pending_action_projection_json, pending_action_projection_bytes,
+                            chain_hash
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                    event_rows,
+                    [
+                        (*row, chain_hash)
+                        for row, chain_hash in zip(event_rows, chain_hashes, strict=True)
+                    ],
                 )
                 record_terminal_receipts(
                     connection, session_id, copied_events, activity_at=updated_at

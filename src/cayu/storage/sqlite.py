@@ -62,6 +62,7 @@ from cayu.sessions.summary_rows import (
 )
 from cayu.storage import _artifact_index_store as artifact_index_ops
 from cayu.storage import _creation_fence
+from cayu.storage import _event_chain as event_chain
 from cayu.storage import _session_summary_rows as summary_rows
 from cayu.storage import _sqlite_context_views as context_view_ops
 from cayu.storage import _sqlite_event_delivery as event_delivery_ops
@@ -83,6 +84,8 @@ from cayu.storage._artifact_index_schema import ARTIFACT_INDEX_REVISION
 from cayu.storage._context_selection_fence import SQLiteContextSelectionFenceMixin
 from cayu.storage._creation_fence import SQLiteCreationFenceMixin
 from cayu.storage._diagnostic_inspection import alias_keyring_optional
+from cayu.storage._event_chain import EventChainVerification
+from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
 from cayu.storage._external_wait_sqlite import SQLiteExternalWaitMixin
 from cayu.storage._phase_timing import TimedStoreLock, TimedStoreReadQueue
 from cayu.storage._read_lanes import ReadLane, current_read_lane
@@ -464,6 +467,7 @@ from cayu.tools.grants import (
 _SQLITE_NON_SESSION_MIN_REQUIRED_REVISION = 18
 _SQLITE_SESSION_MIN_REQUIRED_REVISION = max(
     ARTIFACT_INDEX_REVISION,
+    EVENT_CHAIN_REVISION,
     TRACE_EVENTS_REVISION,
     SESSION_SUMMARY_REVISION,
     USAGE_PROJECTION_REVISION,
@@ -949,7 +953,8 @@ def _insert_event_rows_in_transaction(
 
     _publish_budget_reservation_identities(connection, list(events))
     rows = []
-    for event in events:
+    chain_hashes = event_chain.sqlite_chain_hashes(connection, session_id, events)
+    for event, chain_hash in zip(events, chain_hashes, strict=True):
         lookup_key, projection, projection_bytes = pending_action_event_storage_values(event)
         rows.append(
             (
@@ -966,6 +971,7 @@ def _insert_event_rows_in_transaction(
                 lookup_key,
                 projection,
                 projection_bytes,
+                chain_hash,
             )
         )
     connection.executemany(
@@ -983,9 +989,10 @@ def _insert_event_rows_in_transaction(
             payload_json,
             pending_action_lookup_key,
             pending_action_projection_json,
-            pending_action_projection_bytes
+            pending_action_projection_bytes,
+            chain_hash
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         rows,
     )
@@ -4185,7 +4192,12 @@ class SQLiteSessionStore(
                         admission_events.append(prepared_model_transition.event)
                     if started_event is not None:
                         admission_events.append(started_event)
-                    for admission_event in admission_events:
+                    admission_hashes = event_chain.sqlite_chain_hashes(
+                        self._connection, session_id, admission_events
+                    )
+                    for admission_event, chain_hash in zip(
+                        admission_events, admission_hashes, strict=True
+                    ):
                         lookup_key, projection, projection_bytes = (
                             pending_action_event_storage_values(admission_event)
                         )
@@ -4196,8 +4208,8 @@ class SQLiteSessionStore(
                                 timestamp, agent_name, environment_name, workflow_name,
                                 tool_name, payload_json, pending_action_lookup_key,
                                 pending_action_projection_json,
-                                pending_action_projection_bytes
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                pending_action_projection_bytes, chain_hash
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 session_id,
@@ -4213,6 +4225,7 @@ class SQLiteSessionStore(
                                 lookup_key,
                                 projection,
                                 projection_bytes,
+                                chain_hash,
                             ),
                         )
                     if admission_events:
@@ -4371,14 +4384,17 @@ class SQLiteSessionStore(
                     copied_event
                 )
                 _touch_session_activity(self._connection, session_id, self._ownership_clock())
+                (chain_hash,) = event_chain.sqlite_chain_hashes(
+                    self._connection, session_id, [copied_event]
+                )
                 self._connection.execute(
                     """
                     INSERT INTO cayu_events (
                         session_id, event_id, interaction_id, event_type,
                         timestamp, agent_name, environment_name, workflow_name,
                         tool_name, payload_json, pending_action_lookup_key,
-                        pending_action_projection_json, pending_action_projection_bytes
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        pending_action_projection_json, pending_action_projection_bytes, chain_hash
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         session_id,
@@ -4394,6 +4410,7 @@ class SQLiteSessionStore(
                         lookup_key,
                         projection,
                         projection_bytes,
+                        chain_hash,
                     ),
                 )
                 event_delivery_ops.enqueue_persisted_event_side_effects(
@@ -5174,7 +5191,12 @@ class SQLiteSessionStore(
                 committed_events = [
                     event for event in (copied_event, copied_terminal_event) if event is not None
                 ]
-                for committed_event in committed_events:
+                committed_hashes = event_chain.sqlite_chain_hashes(
+                    connection, session_id, committed_events
+                )
+                for committed_event, chain_hash in zip(
+                    committed_events, committed_hashes, strict=True
+                ):
                     lookup_key, projection, projection_bytes = pending_action_event_storage_values(
                         committed_event
                     )
@@ -5184,9 +5206,9 @@ class SQLiteSessionStore(
                         session_id, event_id, interaction_id, event_type, timestamp,
                         agent_name, environment_name, workflow_name, tool_name,
                         payload_json, pending_action_lookup_key,
-                        pending_action_projection_json, pending_action_projection_bytes
+                        pending_action_projection_json, pending_action_projection_bytes, chain_hash
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             session_id,
@@ -5202,6 +5224,7 @@ class SQLiteSessionStore(
                             lookup_key,
                             projection,
                             projection_bytes,
+                            chain_hash,
                         ),
                     )
                 _record_invocation_terminal_event_receipts(
@@ -6913,6 +6936,26 @@ class SQLiteSessionStore(
             )
         )
 
+    async def verify_event_chain(
+        self, session_id: str, *, through_sequence: int | None = None
+    ) -> EventChainVerification:
+        """Walk one session's event chain and report that it holds or where it breaks.
+
+        Verification is its own read, never part of an ordinary event read. With
+        ``through_sequence`` it stops there and reports the hash recomputed at that
+        event, for comparison with a hash recorded outside the store.
+        """
+
+        session_id = require_clean_nonblank(session_id, "session_id")
+        result = await self._run_read(
+            lambda connection: event_chain.verify_sqlite_chain(
+                connection, session_id, through_sequence=through_sequence
+            )
+        )
+        if result is None:
+            raise KeyError(f"Session not found: {session_id}")
+        return result
+
     async def read_usage_accounting(
         self, query: EventQuery, *, by_session: bool = False, by_identity: bool = False
     ) -> UsageAccountingSnapshot:
@@ -7344,6 +7387,7 @@ class SQLiteSessionStore(
                                     'interaction.interrupted'
                                 )
                           )
+                        RETURNING session_id, sequence, chain_hash
                         """,
                         (
                             cutoff,
@@ -7454,6 +7498,7 @@ class SQLiteSessionStore(
                                     'interaction.interrupted'
                                 )
                           )
+                        RETURNING session_id, sequence, chain_hash
                         """,
                         (
                             session_id,
@@ -7468,7 +7513,10 @@ class SQLiteSessionStore(
                             f'$."{FORK_EXECUTION_PROFILE_METADATA_KEY}".decision.event_id',
                         ),
                     )
-            return cursor.rowcount
+                # A pruned event's chain hash becomes the start of what is kept.
+                pruned = cursor.fetchall()
+                event_chain.sqlite_restart_pruned_chains(connection, pruned)
+            return len(pruned)
 
         return await self._run_write(statement)
 

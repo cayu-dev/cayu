@@ -63,6 +63,7 @@ from cayu.sessions.summary_rows import (
 )
 from cayu.storage import _artifact_index_store as artifact_index_ops
 from cayu.storage import _creation_fence
+from cayu.storage import _event_chain as event_chain
 from cayu.storage import _postgres_alias_checks as alias_checks
 from cayu.storage import _postgres_base as postgres_base
 from cayu.storage import _postgres_context_views as context_view_ops
@@ -89,6 +90,8 @@ from cayu.storage._artifact_index_schema import ARTIFACT_INDEX_REVISION
 from cayu.storage._context_selection_fence import PostgresContextSelectionFenceMixin
 from cayu.storage._creation_fence import PostgresCreationFenceMixin
 from cayu.storage._diagnostic_inspection import alias_keyring_optional
+from cayu.storage._event_chain import EventChainVerification
+from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
 from cayu.storage._external_wait_postgres import PostgresExternalWaitMixin
 from cayu.storage._receipt_ledger_rows import join_receipt_ledger
 from cayu.storage._session_execution import PostgresSessionExecutionMixin
@@ -474,6 +477,7 @@ from cayu.tools.grants import (
 
 _POSTGRES_SESSION_MIN_REQUIRED_REVISION = max(
     ARTIFACT_INDEX_REVISION,
+    EVENT_CHAIN_REVISION,
     TRACE_EVENTS_REVISION,
     SESSION_SUMMARY_REVISION,
     USAGE_PROJECTION_REVISION,
@@ -3826,6 +3830,9 @@ class PostgresSessionStore(
                             not defer_source or existing_deferred[0] != interaction_id
                         ):
                             raise RuntimeError("Session already has deferred interaction input.")
+                        admission_hashes = await event_chain.postgres_chain_hashes(
+                            cur, session_id, admission_events
+                        )
                         for event_offset, admission_event in enumerate(admission_events):
                             lookup_key, projection, projection_bytes = (
                                 pending_action_event_storage_values(admission_event)
@@ -3837,10 +3844,10 @@ class PostgresSessionStore(
                                     event_type, timestamp, agent_name, environment_name,
                                     workflow_name, tool_name, payload, event,
                                     pending_action_lookup_key, pending_action_projection,
-                                    pending_action_projection_bytes
+                                    pending_action_projection_bytes, chain_hash
                                 ) VALUES (
                                     %s, %s, %s, %s, %s, %s, %s, %s,
-                                    %s, %s, %s, %s, %s, %s, %s
+                                    %s, %s, %s, %s, %s, %s, %s, %s
                                 )
                                 """,
                                 (
@@ -3859,6 +3866,7 @@ class PostgresSessionStore(
                                     lookup_key,
                                     projection,
                                     projection_bytes,
+                                    admission_hashes[event_offset],
                                 ),
                             )
                         if admission_events:
@@ -4026,6 +4034,9 @@ class PostgresSessionStore(
                     lookup_key, projection, projection_bytes = pending_action_event_storage_values(
                         copied_event
                     )
+                    (chain_hash,) = await event_chain.postgres_chain_hashes(
+                        cur, session_id, [copied_event]
+                    )
                     await cur.execute(
                         """
                         INSERT INTO cayu_events (
@@ -4033,10 +4044,10 @@ class PostgresSessionStore(
                             event_type, timestamp, agent_name, environment_name,
                             workflow_name, tool_name, payload, event,
                             pending_action_lookup_key, pending_action_projection,
-                            pending_action_projection_bytes
+                            pending_action_projection_bytes, chain_hash
                         ) VALUES (
                             %s, %s, %s, %s, %s, %s, %s, %s,
-                            %s, %s, %s, %s, %s, %s, %s
+                            %s, %s, %s, %s, %s, %s, %s, %s
                         )
                         """,
                         (
@@ -4055,6 +4066,7 @@ class PostgresSessionStore(
                             lookup_key,
                             projection,
                             projection_bytes,
+                            chain_hash,
                         ),
                     )
                     await event_delivery_ops.enqueue_persisted_event_side_effects(
@@ -4550,6 +4562,9 @@ class PostgresSessionStore(
                         cur, session_id, committed_events, codec=self.public_authority_alias_codec
                     )
                     first_session_order = order_row[0] - len(committed_events) + 1
+                    committed_hashes = await event_chain.postgres_chain_hashes(
+                        cur, session_id, committed_events
+                    )
                     for event_offset, committed_event in enumerate(committed_events):
                         lookup_key, projection, projection_bytes = (
                             pending_action_event_storage_values(committed_event)
@@ -4561,11 +4576,11 @@ class PostgresSessionStore(
                             event_type, timestamp, agent_name, environment_name,
                             workflow_name, tool_name, payload, event,
                             pending_action_lookup_key, pending_action_projection,
-                            pending_action_projection_bytes
+                            pending_action_projection_bytes, chain_hash
                         )
                         VALUES (
                             %s, %s, %s, %s, %s, %s, %s, %s,
-                            %s, %s, %s, %s, %s, %s, %s
+                            %s, %s, %s, %s, %s, %s, %s, %s
                         )
                             """,
                             (
@@ -4584,6 +4599,7 @@ class PostgresSessionStore(
                                 lookup_key,
                                 projection,
                                 projection_bytes,
+                                committed_hashes[event_offset],
                             ),
                         )
                     await self._record_invocation_terminal_event_receipts(
@@ -5413,6 +5429,7 @@ class PostgresSessionStore(
                     projection_bytes,
                 )
             )
+        chain_hashes = await event_chain.postgres_chain_hashes(cur, session_id, copied_events)
         await cur.executemany(
             """
             INSERT INTO cayu_events (
@@ -5420,14 +5437,14 @@ class PostgresSessionStore(
                 event_type, timestamp,
                 agent_name, environment_name, workflow_name, tool_name,
                 payload, event, pending_action_lookup_key,
-                pending_action_projection, pending_action_projection_bytes
+                pending_action_projection, pending_action_projection_bytes, chain_hash
             )
             VALUES (
                 %s, %s, %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s, %s, %s
+                %s, %s, %s, %s, %s, %s, %s, %s
             )
             """,
-            rows,
+            [(*row, chain_hash) for row, chain_hash in zip(rows, chain_hashes, strict=True)],
         )
         await self._record_invocation_terminal_event_receipts(
             cur, session_id, copied_events, activity_at=activity_at
@@ -6736,6 +6753,25 @@ class PostgresSessionStore(
 
         async with self._ready_connection() as conn, conn.cursor() as cur:
             return await verify_postgres_events(cur, after_sequence=after_sequence, limit=limit)
+
+    async def verify_event_chain(
+        self, session_id: str, *, through_sequence: int | None = None
+    ) -> EventChainVerification:
+        """Walk one session's event chain and report that it holds or where it breaks.
+
+        Verification is its own read, never part of an ordinary event read. With
+        ``through_sequence`` it stops there and reports the hash recomputed at that
+        event, for comparison with a hash recorded outside the store.
+        """
+
+        session_id = require_clean_nonblank(session_id, "session_id")
+        async with self._ready_connection() as conn:
+            result = await event_chain.verify_postgres_chain(
+                conn, session_id, through_sequence=through_sequence
+            )
+        if result is None:
+            raise KeyError(f"Session not found: {session_id}")
+        return result
 
     async def event_exists(self, query: EventQuery) -> bool:
         return await session_queries.event_exists(self._ready_connection, query)

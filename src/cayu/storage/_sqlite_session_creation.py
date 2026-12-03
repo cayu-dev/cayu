@@ -72,6 +72,7 @@ from cayu.sessions.transcript_queries import (
     fork_transcript_is_accepted,
 )
 from cayu.storage import _creation_fence
+from cayu.storage import _event_chain as event_chain
 from cayu.storage import _sqlite_event_delivery as event_delivery_ops
 from cayu.storage import _sqlite_records as sqlite_records
 from cayu.storage import _sqlite_transcript as transcript_ops
@@ -350,6 +351,9 @@ async def create(
                     lookup_key, projection, projection_bytes = pending_action_event_storage_values(
                         started_event
                     )
+                    (chain_hash,) = event_chain.sqlite_chain_hashes(
+                        connection, session.id, [started_event]
+                    )
                     connection.execute(
                         """
                             INSERT INTO cayu_events (
@@ -357,8 +361,8 @@ async def create(
                                 timestamp, agent_name, environment_name, workflow_name,
                                 tool_name, payload_json, pending_action_lookup_key,
                                 pending_action_projection_json,
-                                pending_action_projection_bytes
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                pending_action_projection_bytes, chain_hash
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                         (
                             session.id,
@@ -374,6 +378,7 @@ async def create(
                             lookup_key,
                             projection,
                             projection_bytes,
+                            chain_hash,
                         ),
                     )
                     event_delivery_ops.enqueue_persisted_event_side_effects(
@@ -703,6 +708,7 @@ async def create_fork(
                     """,
                 sqlite_records.session_to_row_values(fork),
             )
+            event_chain.sqlite_start_fork_chain(connection, fork.id, source_session_id)
             if initial_operation_records:
                 connection.executemany(
                     "INSERT INTO cayu_session_operations "
@@ -766,7 +772,8 @@ async def create_fork(
 
                 touch_activity(connection, fork.id, store_now())
                 rows = []
-                for event in events:
+                chain_hashes = event_chain.sqlite_chain_hashes(connection, fork.id, events)
+                for event, chain_hash in zip(events, chain_hashes, strict=True):
                     lookup_key, projection, projection_bytes = pending_action_event_storage_values(
                         event
                     )
@@ -785,6 +792,7 @@ async def create_fork(
                             lookup_key,
                             projection,
                             projection_bytes,
+                            chain_hash,
                         )
                     )
                 connection.executemany(
@@ -793,8 +801,9 @@ async def create_fork(
                             session_id, event_id, interaction_id, event_type, timestamp,
                             agent_name, environment_name, workflow_name, tool_name,
                             payload_json, pending_action_lookup_key,
-                            pending_action_projection_json, pending_action_projection_bytes
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            pending_action_projection_json, pending_action_projection_bytes,
+                            chain_hash
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                     rows,
                 )

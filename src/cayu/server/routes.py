@@ -235,6 +235,7 @@ from cayu.server._session_call_routes import (
     register_session_forks_route,
     register_session_rollup_route,
 )
+from cayu.server._session_chain import register_session_chain
 from cayu.server._session_events import (
     REPLAY_ACTIVE_SESSION_STATUSES as _REPLAY_ACTIVE_SESSION_STATUSES,
 )
@@ -8921,6 +8922,13 @@ def create_router(
         ),
     )
 
+    register_session_chain(
+        router,
+        protected=protected,
+        store=session_store,
+        resolve_session=_resolve_public_session_id,
+        project_session=cayu_app.project_session_id_for_exposure,
+    )
     register_transcript_message(
         router,
         protected=protected,

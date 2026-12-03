@@ -72,6 +72,7 @@ from cayu.sessions.transcript_queries import (
     fork_transcript_is_accepted,
 )
 from cayu.storage import _creation_fence
+from cayu.storage import _event_chain as event_chain
 from cayu.storage import _postgres_event_delivery as event_delivery_ops
 from cayu.storage import _postgres_support as pg_support
 from cayu.storage import _postgres_transcript as transcript_ops
@@ -363,6 +364,9 @@ async def create(
                         "UPDATE cayu_sessions SET event_seq = 1 WHERE id = %s",
                         (session.id,),
                     )
+                    (chain_hash,) = await event_chain.postgres_chain_hashes(
+                        cur, session.id, [started_event]
+                    )
                     await cur.execute(
                         """
                             INSERT INTO cayu_events (
@@ -370,10 +374,10 @@ async def create(
                                 event_type, timestamp, agent_name, environment_name,
                                 workflow_name, tool_name, payload, event,
                                 pending_action_lookup_key, pending_action_projection,
-                                pending_action_projection_bytes
+                                pending_action_projection_bytes, chain_hash
                             ) VALUES (
                                 %s, %s, %s, %s, %s, %s, %s, %s,
-                                %s, %s, %s, %s, %s, %s, %s
+                                %s, %s, %s, %s, %s, %s, %s, %s
                             )
                             """,
                         (
@@ -392,6 +396,7 @@ async def create(
                             lookup_key,
                             projection,
                             projection_bytes,
+                            chain_hash,
                         ),
                     )
                     await event_delivery_ops.enqueue_persisted_event_side_effects(
@@ -681,6 +686,7 @@ async def create_fork(
                         """,
                     pg_support.session_insert_values(fork),
                 )
+                await event_chain.postgres_start_fork_chain(cur, fork.id, source_session_id)
                 if initial_operation_records:
                     await cur.executemany(
                         "INSERT INTO cayu_session_operations "
@@ -779,6 +785,7 @@ async def create_fork(
                                 projection_bytes,
                             )
                         )
+                    chain_hashes = await event_chain.postgres_chain_hashes(cur, fork.id, events)
                     await cur.executemany(
                         """
                             INSERT INTO cayu_events (
@@ -786,13 +793,16 @@ async def create_fork(
                                 event_type, timestamp, agent_name, environment_name,
                                 workflow_name, tool_name, payload, event,
                                 pending_action_lookup_key, pending_action_projection,
-                                pending_action_projection_bytes
+                                pending_action_projection_bytes, chain_hash
                             ) VALUES (
                                 %s, %s, %s, %s, %s, %s, %s, %s,
-                                %s, %s, %s, %s, %s, %s, %s
+                                %s, %s, %s, %s, %s, %s, %s, %s
                             )
                             """,
-                        rows,
+                        [
+                            (*row, chain_hash)
+                            for row, chain_hash in zip(rows, chain_hashes, strict=True)
+                        ],
                     )
                     await event_delivery_ops.enqueue_persisted_event_side_effects(
                         cur,

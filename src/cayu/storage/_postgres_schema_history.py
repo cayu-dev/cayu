@@ -38,6 +38,7 @@ from cayu.storage._eval_view_summary_schema import (
     EVAL_VIEW_SUMMARIES_REVISION,
     POSTGRES_EVAL_VIEW_SUMMARIES_DDL,
 )
+from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION, POSTGRES_EVENT_CHAIN_DDL
 from cayu.storage._external_wait_schema import POSTGRES_EXTERNAL_WAIT_DDL
 from cayu.storage._knowledge_lookup_schema import (
     KNOWLEDGE_LOOKUP_TOTALS_REVISION,
@@ -1086,6 +1087,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     NOTICE_REVISION: POSTGRES_NOTICE_DDL,
     # Drop indexes another index on the same table already provides.
     REDUNDANT_INDEX_REVISION: POSTGRES_REDUNDANT_INDEX_DDL,
+    # Each session's event chain: its start and, by trigger, its latest hash.
+    EVENT_CHAIN_REVISION: POSTGRES_EVENT_CHAIN_DDL,
     128: (
         """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE "C" PRIMARY KEY,

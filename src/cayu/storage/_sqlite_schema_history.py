@@ -29,6 +29,11 @@ from cayu.storage._eval_view_summary_schema import (
     EVAL_VIEW_SUMMARIES_REVISION,
     SQLITE_EVAL_VIEW_SUMMARIES_DDL,
 )
+from cayu.storage._event_chain_schema import (
+    EVENT_CHAIN_REVISION,
+    SQLITE_EVENT_CHAIN_ADDED_COLUMNS,
+    SQLITE_EVENT_CHAIN_DDL,
+)
 from cayu.storage._external_wait_schema import SQLITE_EXTERNAL_WAIT_DDL
 from cayu.storage._knowledge_lookup_schema import (
     KNOWLEDGE_LOOKUP_TOTALS_REVISION,
@@ -864,6 +869,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     # Drops indexes another index on the same table already provides; the drop
     # checks the table first, so it runs as a migration hook.
     REDUNDANT_INDEX_REVISION: "",
+    # Each session's event chain: its start and, by trigger, its latest hash.
+    EVENT_CHAIN_REVISION: SQLITE_EVENT_CHAIN_DDL,
     128: """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE BINARY PRIMARY KEY,
         state_json TEXT NOT NULL
@@ -4549,6 +4556,7 @@ CREATE INDEX IF NOT EXISTS idx_cayu_side_effect_outstanding
 # They run before the revision's _MIGRATION_STEPS DDL so indexes on the new
 # columns are created only after the columns exist.
 _MIGRATION_ADD_COLUMNS: dict[int, tuple[tuple[str, str, str], ...]] = {
+    EVENT_CHAIN_REVISION: SQLITE_EVENT_CHAIN_ADDED_COLUMNS,
     USAGE_PROJECTION_REVISION: SQLITE_USAGE_EVENT_ADDED_COLUMNS,
     142: (
         (

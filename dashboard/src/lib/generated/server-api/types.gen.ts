@@ -22117,6 +22117,69 @@ export type SessionDisplaysResponse = {
 };
 
 /**
+ * SessionEventChainBreak
+ */
+export type SessionEventChainBreak = {
+    /**
+     * Reason
+     */
+    reason: 'changed' | 'unchained' | 'unreadable' | 'missing' | 'head';
+    /**
+     * Sequence
+     */
+    sequence: number;
+};
+
+/**
+ * SessionEventChainResponse
+ *
+ * What walking one session's event chain found; see `docs/event-chain.md`.
+ */
+export type SessionEventChainResponse = {
+    broken: SessionEventChainBreak | null;
+    /**
+     * Chain Hash
+     */
+    chain_hash: string | null;
+    /**
+     * Checked
+     */
+    checked: number;
+    /**
+     * Fork Parent Sequence
+     */
+    fork_parent_sequence: number | null;
+    /**
+     * Fork Parent Session Id
+     */
+    fork_parent_session_id: string | null;
+    /**
+     * Holds
+     */
+    holds: boolean;
+    /**
+     * Sequence
+     */
+    sequence: number | null;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Start Hash
+     */
+    start_hash: string | null;
+    /**
+     * Starts After Sequence
+     */
+    starts_after_sequence: number | null;
+    /**
+     * Uncovered
+     */
+    uncovered: number;
+};
+
+/**
  * SessionExecutionProfiles
  *
  * Redacted profiles a later invocation of one session must match.
@@ -32740,6 +32803,41 @@ export type GetSessionApiSessionsSessionIdGetResponses = {
 };
 
 export type GetSessionApiSessionsSessionIdGetResponse = GetSessionApiSessionsSessionIdGetResponses[keyof GetSessionApiSessionsSessionIdGetResponses];
+
+export type GetSessionChainApiSessionsSessionIdChainGetData = {
+    body?: never;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: {
+        /**
+         * Through Sequence
+         */
+        through_sequence?: number | null;
+    };
+    url: '/api/sessions/{session_id}/chain';
+};
+
+export type GetSessionChainApiSessionsSessionIdChainGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetSessionChainApiSessionsSessionIdChainGetError = GetSessionChainApiSessionsSessionIdChainGetErrors[keyof GetSessionChainApiSessionsSessionIdChainGetErrors];
+
+export type GetSessionChainApiSessionsSessionIdChainGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: SessionEventChainResponse;
+};
+
+export type GetSessionChainApiSessionsSessionIdChainGetResponse = GetSessionChainApiSessionsSessionIdChainGetResponses[keyof GetSessionChainApiSessionsSessionIdChainGetResponses];
 
 export type CloseSessionApiSessionsSessionIdClosePostData = {
     body: CloseSessionBody;

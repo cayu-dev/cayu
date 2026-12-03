@@ -431,6 +431,9 @@ class AgentSessionReader:
         )
         return list(islice(merged, query.limit))
 
+    async def event_chain(self, session_id: str, *, through_sequence: int | None) -> dict[str, Any]:
+        return self._session_get(session_id, "chain", params={"through_sequence": through_sequence})
+
     async def query_transcript(self, query: TranscriptQuery) -> TranscriptView:
         body = self._session_get(
             query.session_id,

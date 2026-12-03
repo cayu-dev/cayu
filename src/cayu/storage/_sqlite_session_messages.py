@@ -71,6 +71,7 @@ from cayu.sessions.transcript_input import (
     SESSION_STARTED_INPUT_CONTRACT_PAYLOAD_KEY,
     session_messages_input_contract_evidence,
 )
+from cayu.storage import _event_chain as event_chain
 from cayu.storage import _sqlite_event_delivery as event_delivery_ops
 from cayu.storage import _sqlite_records as sqlite_records
 from cayu.storage import _sqlite_transcript as transcript_ops
@@ -653,15 +654,18 @@ async def enqueue_session_message(
             lookup_key, projection, projection_bytes = pending_action_event_storage_values(
                 accepted_event
             )
+            (chain_hash,) = event_chain.sqlite_chain_hashes(
+                connection, request.session_id, [accepted_event]
+            )
             connection.execute(
                 """
                     INSERT INTO cayu_events (
                         session_id, event_id, interaction_id, event_type, timestamp, agent_name,
                         environment_name, workflow_name, tool_name, payload_json,
                         pending_action_lookup_key, pending_action_projection_json,
-                        pending_action_projection_bytes
+                        pending_action_projection_bytes, chain_hash
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                 (
                     request.session_id,
@@ -677,6 +681,7 @@ async def enqueue_session_message(
                     lookup_key,
                     projection,
                     projection_bytes,
+                    chain_hash,
                 ),
             )
             event_delivery_ops.enqueue_persisted_event_side_effects(
@@ -1171,7 +1176,8 @@ async def deliver_queued_session_messages(
                 *delivery_events,
             ]
             event_rows = []
-            for event in persisted_events:
+            chain_hashes = event_chain.sqlite_chain_hashes(connection, session_id, persisted_events)
+            for event, chain_hash in zip(persisted_events, chain_hashes, strict=True):
                 lookup_key, projection, projection_bytes = pending_action_event_storage_values(
                     event
                 )
@@ -1190,6 +1196,7 @@ async def deliver_queued_session_messages(
                         lookup_key,
                         projection,
                         projection_bytes,
+                        chain_hash,
                     )
                 )
             connection.executemany(
@@ -1197,8 +1204,8 @@ async def deliver_queued_session_messages(
                 "event_type, timestamp, "
                 "agent_name, environment_name, workflow_name, tool_name, payload_json, "
                 "pending_action_lookup_key, pending_action_projection_json, "
-                "pending_action_projection_bytes) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "pending_action_projection_bytes, chain_hash) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 event_rows,
             )
             event_delivery_ops.enqueue_persisted_event_side_effects(

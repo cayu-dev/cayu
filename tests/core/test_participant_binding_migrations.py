@@ -302,6 +302,10 @@ def test_historical_postgres_upgrade_continues_session(postgres_dsn, revision, m
                     # 149); an empty table falls back to full payloads, and the
                     # upgrade creates its triggers and backfills it.
                     await connection.execute(POSTGRES_USAGE_EVENTS_DDL[0])
+                    # Writers chain events (revision 165); its DDL is idempotent,
+                    # so creating it here leaves the upgrade as is.
+                    for statement in postgres_schema_history._MIGRATION_STEPS[165]:
+                        await connection.execute(statement)
                 events = [
                     event
                     async for event in _app(store).run(

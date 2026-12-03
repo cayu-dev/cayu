@@ -68,6 +68,7 @@ from cayu.sessions.transcript_input import (
     SESSION_STARTED_INPUT_CONTRACT_PAYLOAD_KEY,
     session_messages_input_contract_evidence,
 )
+from cayu.storage import _event_chain as event_chain
 from cayu.storage import _postgres_event_delivery as event_delivery_ops
 from cayu.storage import _postgres_stored_events as pg_stored_events
 from cayu.storage import _postgres_support as pg_support
@@ -650,6 +651,9 @@ async def enqueue_session_message(
                     request.session_id,
                     [accepted_event],
                 )
+                (chain_hash,) = await event_chain.postgres_chain_hashes(
+                    cur, request.session_id, [accepted_event]
+                )
                 await cur.execute(
                     """
                         INSERT INTO cayu_events (
@@ -657,9 +661,9 @@ async def enqueue_session_message(
                             event_type, timestamp,
                             agent_name, environment_name, workflow_name, tool_name,
                             payload, event, pending_action_lookup_key,
-                            pending_action_projection, pending_action_projection_bytes
+                            pending_action_projection, pending_action_projection_bytes, chain_hash
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         """,
                     (
                         request.session_id,
@@ -677,6 +681,7 @@ async def enqueue_session_message(
                         lookup_key,
                         projection,
                         projection_bytes,
+                        chain_hash,
                     ),
                 )
                 await event_delivery_ops.enqueue_persisted_event_side_effects(
@@ -1226,14 +1231,20 @@ async def deliver_queued_session_messages(
                             projection_bytes,
                         )
                     )
+                chain_hashes = await event_chain.postgres_chain_hashes(
+                    cur, session_id, persisted_events
+                )
                 await cur.executemany(
                     "INSERT INTO cayu_events (session_id, session_order, event_id, "
                     "interaction_id, event_type, timestamp, agent_name, "
                     "environment_name, workflow_name, "
                     "tool_name, payload, event, pending_action_lookup_key, "
-                    "pending_action_projection, pending_action_projection_bytes) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                    event_rows,
+                    "pending_action_projection, pending_action_projection_bytes, chain_hash) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    [
+                        (*row, chain_hash)
+                        for row, chain_hash in zip(event_rows, chain_hashes, strict=True)
+                    ],
                 )
                 await event_delivery_ops.enqueue_persisted_event_side_effects(
                     cur,

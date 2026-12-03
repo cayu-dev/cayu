@@ -31,6 +31,7 @@ from cayu.sessions.mcp_manifest_history import (
     _validate_mcp_manifest_publication_state,
 )
 from cayu.sessions.records import Session
+from cayu.storage import _event_chain as event_chain
 from cayu.storage import _postgres_event_delivery as event_delivery_ops
 from cayu.storage import _postgres_locked_reads as locked_reads
 from cayu.storage import _postgres_stored_events as pg_stored_events
@@ -414,6 +415,9 @@ async def append_workflow_step_started(
                 lookup_key, projection, projection_bytes = pending_action_event_storage_values(
                     copied_event
                 )
+                (chain_hash,) = await event_chain.postgres_chain_hashes(
+                    cur, session_id, [copied_event]
+                )
                 await cur.execute(
                     """
                         INSERT INTO cayu_events (
@@ -421,11 +425,11 @@ async def append_workflow_step_started(
                             event_type, timestamp,
                             agent_name, environment_name, workflow_name, tool_name,
                             payload, event, pending_action_lookup_key,
-                            pending_action_projection, pending_action_projection_bytes
+                            pending_action_projection, pending_action_projection_bytes, chain_hash
                         )
                         VALUES (
                             %s, %s, %s, %s, %s, %s, %s, %s,
-                            %s, %s, %s, %s, %s, %s, %s
+                            %s, %s, %s, %s, %s, %s, %s, %s
                         )
                         """,
                     (
@@ -444,6 +448,7 @@ async def append_workflow_step_started(
                         lookup_key,
                         projection,
                         projection_bytes,
+                        chain_hash,
                     ),
                 )
                 await event_delivery_ops.enqueue_persisted_event_side_effects(
@@ -626,6 +631,9 @@ async def compare_and_publish_mcp_manifest_checks(
                             projection_bytes,
                         )
                     )
+                chain_hashes = await event_chain.postgres_chain_hashes(
+                    cur, session_id, copied_events
+                )
                 await cur.executemany(
                     """
                         INSERT INTO cayu_events (
@@ -633,14 +641,17 @@ async def compare_and_publish_mcp_manifest_checks(
                             event_type, timestamp,
                             agent_name, environment_name, workflow_name, tool_name,
                             payload, event, pending_action_lookup_key,
-                            pending_action_projection, pending_action_projection_bytes
+                            pending_action_projection, pending_action_projection_bytes, chain_hash
                         )
                         VALUES (
                             %s, %s, %s, %s, %s, %s, %s, %s,
-                            %s, %s, %s, %s, %s, %s, %s
+                            %s, %s, %s, %s, %s, %s, %s, %s
                         )
                         """,
-                    event_rows,
+                    [
+                        (*row, chain_hash)
+                        for row, chain_hash in zip(event_rows, chain_hashes, strict=True)
+                    ],
                 )
                 await event_delivery_ops.enqueue_persisted_event_side_effects(
                     cur,

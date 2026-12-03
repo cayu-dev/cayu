@@ -39,6 +39,7 @@ from cayu.sessions.transcript_input import (
     session_messages_input_contract_evidence,
 )
 from cayu.storage import _creation_fence
+from cayu.storage import _event_chain as event_chain
 from cayu.storage import _sqlite_records as sqlite_records
 from cayu.storage._sqlite_connection import SQLiteOperationRunner
 
@@ -345,11 +346,15 @@ async def append_peer_content(
                     SESSION_STARTED_INPUT_CONTRACT_PAYLOAD_KEY,
                 )
                 lookup_key, projection, projection_bytes = (None, None, None)
+                # This writer sets no authority bit on the row, so none is chained.
+                (chain_hash,) = event_chain.sqlite_chain_hashes(
+                    connection, target_id, [accepted_event], authority=False
+                )
                 connection.execute(
                     "INSERT INTO cayu_events (session_id, event_id, event_type, timestamp, "
                     "agent_name, environment_name, payload_json, pending_action_lookup_key, "
-                    "pending_action_projection_json, pending_action_projection_bytes) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "pending_action_projection_json, pending_action_projection_bytes, "
+                    "chain_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         target_id,
                         accepted_event.id,
@@ -361,6 +366,7 @@ async def append_peer_content(
                         lookup_key,
                         projection,
                         projection_bytes,
+                        chain_hash,
                     ),
                 )
                 connection.execute(

@@ -88,6 +88,7 @@ from cayu.sessions.records import (
     TranscriptRecord,
     _validate_status_set,
 )
+from cayu.storage import _event_chain as event_chain
 from cayu.storage import _postgres_event_delivery as event_delivery_ops
 from cayu.storage import _postgres_locked_reads as locked_reads
 from cayu.storage import _postgres_model_stage as model_stage_ops
@@ -772,6 +773,9 @@ async def publish_runtime(
                     next_order += 1
                     event_rows.append((row[0], next_order, *row[1:]))
                 if event_rows:
+                    chain_hashes = await event_chain.postgres_chain_hashes(
+                        cur, session_id, request.events
+                    )
                     await cur.executemany(
                         """
                             INSERT INTO cayu_events (
@@ -779,14 +783,17 @@ async def publish_runtime(
                                 event_type, timestamp,
                                 agent_name, environment_name, workflow_name, tool_name,
                                 payload, event, pending_action_lookup_key,
-                                pending_action_projection, pending_action_projection_bytes
+                                pending_action_projection, pending_action_projection_bytes, chain_hash
                             )
                             VALUES (
                                 %s, %s, %s, %s, %s, %s, %s, %s,
-                                %s, %s, %s, %s, %s, %s, %s
+                                %s, %s, %s, %s, %s, %s, %s, %s
                             )
                             """,
-                        event_rows,
+                        [
+                            (*row, chain_hash)
+                            for row, chain_hash in zip(event_rows, chain_hashes, strict=True)
+                        ],
                     )
                     await event_delivery_ops.enqueue_persisted_event_side_effects(
                         cur,
@@ -1221,6 +1228,9 @@ async def publish_checkpoint_events(
                         )
                     )
                 if rows:
+                    chain_hashes = await event_chain.postgres_chain_hashes(
+                        cur, session_id, copied_events
+                    )
                     await cur.executemany(
                         """
                             INSERT INTO cayu_events (
@@ -1228,14 +1238,17 @@ async def publish_checkpoint_events(
                                 event_type, timestamp,
                                 agent_name, environment_name, workflow_name, tool_name,
                                 payload, event, pending_action_lookup_key,
-                                pending_action_projection, pending_action_projection_bytes
+                                pending_action_projection, pending_action_projection_bytes, chain_hash
                             )
                             VALUES (
                                 %s, %s, %s, %s, %s, %s, %s, %s,
-                                %s, %s, %s, %s, %s, %s, %s
+                                %s, %s, %s, %s, %s, %s, %s, %s
                             )
                             """,
-                        rows,
+                        [
+                            (*row, chain_hash)
+                            for row, chain_hash in zip(rows, chain_hashes, strict=True)
+                        ],
                     )
                     await record_terminal_receipts(
                         cur, session_id, copied_events, activity_at=updated_at

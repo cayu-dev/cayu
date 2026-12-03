@@ -34,6 +34,7 @@ from cayu.sessions.messaging import (
 )
 from cayu.sessions.records import Session
 from cayu.storage import _creation_fence
+from cayu.storage import _event_chain as event_chain
 from cayu.storage import _postgres_locked_reads as locked_reads
 from cayu.storage import _postgres_support as pg_support
 
@@ -364,12 +365,16 @@ async def append_peer_content(
                 event_order_row = await cur.fetchone()
                 if event_order_row is None:
                     raise RuntimeError("Peer event session sequence was not advanced.")
+                # This writer sets no authority bit on the row, so none is chained.
+                (chain_hash,) = await event_chain.postgres_chain_hashes(
+                    cur, target_id, [accepted_event], authority=False
+                )
                 await cur.execute(
                     "INSERT INTO cayu_events (session_id, session_order, event_id, "
                     "interaction_id, event_type, timestamp, agent_name, environment_name, "
                     "workflow_name, tool_name, payload, event, pending_action_lookup_key, "
-                    "pending_action_projection, pending_action_projection_bytes) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    "pending_action_projection, pending_action_projection_bytes, chain_hash) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                     (
                         target_id,
                         event_order_row[0],
@@ -386,6 +391,7 @@ async def append_peer_content(
                         None,
                         None,
                         None,
+                        chain_hash,
                     ),
                 )
                 result = PeerContentReceipt(

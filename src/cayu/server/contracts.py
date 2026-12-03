@@ -3247,6 +3247,27 @@ class SessionTraceResponse(ApiBaseModel):
     spans: list[ApiTraceSpan]
 
 
+class SessionEventChainBreak(ApiBaseModel):
+    sequence: StrictInt
+    reason: Literal["changed", "unchained", "unreadable", "missing", "head"]
+
+
+class SessionEventChainResponse(ApiBaseModel):
+    """What walking one session's event chain found; see `docs/event-chain.md`."""
+
+    session_id: str
+    holds: StrictBool
+    checked: StrictInt = Field(ge=0)
+    uncovered: StrictInt = Field(ge=0)
+    start_hash: str | None
+    starts_after_sequence: StrictInt | None
+    sequence: StrictInt | None
+    chain_hash: str | None
+    fork_parent_session_id: str | None
+    fork_parent_sequence: StrictInt | None
+    broken: SessionEventChainBreak | None
+
+
 class SessionTraceSpanEventsResponse(ApiBaseModel):
     session_id: str
     session_instance_id: str

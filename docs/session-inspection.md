@@ -544,6 +544,9 @@ cayu session transcript SESSION_ID --interaction-id INTERACTION_ID
 # The structured output a finished session answered with.
 cayu session output SESSION_ID
 cayu session output SESSION_ID --interaction-id INTERACTION_ID --table
+
+# Whether the stored events still match their chain hashes (see event-chain.md).
+cayu session verify-chain SESSION_ID
 ```
 
 ### Model work in `session show`

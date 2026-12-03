@@ -34,6 +34,7 @@ from enum import StrEnum
 
 from cayu.storage._artifact_index_schema import ARTIFACT_INDEX_REVISION
 from cayu.storage._eval_view_summary_schema import EVAL_VIEW_SUMMARIES_REVISION
+from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
 from cayu.storage._knowledge_lookup_schema import KNOWLEDGE_LOOKUP_TOTALS_REVISION
 from cayu.storage._notice_schema import NOTICE_REVISION
 from cayu.storage._redundant_index_schema import REDUNDANT_INDEX_REVISION
@@ -761,6 +762,17 @@ REVISIONS: tuple[Revision, ...] = (
     # recreates them, and older binaries read the indexes that stay.
     Revision(
         revision=REDUNDANT_INDEX_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # Each stored event carries cayu_events.chain_hash, over the previous one's
+    # and its own content, and cayu_event_chains keeps each session's chain
+    # start and, by trigger, its latest hash. Older binaries keep working; the
+    # events they write carry no hash, and verification reports them as
+    # outside the chain. The floor stays at revision 161's. Session stores
+    # require it.
+    Revision(
+        revision=EVENT_CHAIN_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),
