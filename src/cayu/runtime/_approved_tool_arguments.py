@@ -9,10 +9,9 @@ from typing import Any
 from cayu._validation import canonical_durable_json_bytes, copy_durable_metadata
 from cayu.approvals.authorization_grants import (
     APPROVED_ARGUMENTS_REAUTHORIZATION_METADATA_KEY,
-    MANDATORY_CONTROL_OFFER_REASON,
     TOOL_AUTHORIZATION_GRANT_METADATA_KEY,
     TOOL_AUTHORIZATION_GRANT_OFFER_METADATA_KEY,
-    TOOL_MANDATORY_APPROVAL_METADATA_KEY,
+    is_mandatory_approval,
 )
 from cayu.approvals.tools import (
     PendingToolApproval,
@@ -70,12 +69,7 @@ def _approval_authority(metadata: dict[str, Any]) -> tuple[dict[str, Any], bool]
     authority, so an edit is covered only when every such value is equal.
     """
 
-    offer = metadata.get(TOOL_AUTHORIZATION_GRANT_OFFER_METADATA_KEY)
-    mandatory = metadata.get(TOOL_MANDATORY_APPROVAL_METADATA_KEY) is True or (
-        type(offer) is dict
-        and offer.get("grantable") is False
-        and offer.get("reason") == MANDATORY_CONTROL_OFFER_REASON
-    )
+    mandatory = is_mandatory_approval(metadata)
     expressed = {
         key: value for key, value in metadata.items() if key not in _RUNTIME_POLICY_METADATA_KEYS
     }

@@ -33,6 +33,7 @@ from cayu._validation import (
 )
 from cayu.approvals.actors import ResolutionActorSource
 from cayu.approvals.revisions import ApprovalArgumentsRevision, ApprovalRevision
+from cayu.approvals.tools import ApprovalContext
 from cayu.budgets.aggregates import (
     MAX_USAGE_PRICING_TIER_BOUNDARIES,
     AggregateAccuracy,
@@ -2775,6 +2776,14 @@ class ApiPendingAction(ApiBaseModel):
     options: list[str] = Field(default_factory=list)
     arguments: dict[str, Any] | None = None
     delegated_action: DelegatedActionReference | None = None
+    approval_context: ApprovalContext | None = Field(
+        default=None,
+        description=(
+            "A tool approval's declared tool effect, which policy asked, the matched taint "
+            "labels and the calls whose results added them (by event_sequence); null for "
+            "other kinds."
+        ),
+    )
     execution_deadline: ExecutionDeadlineReport | None = Field(
         default=None,
         description=(

@@ -37,6 +37,7 @@ from cayu.proxies.base import CredentialProxy
 from cayu.proxies.passthrough import PassthroughProxy
 from cayu.runtime import _tool_execution as tool_execution
 from cayu.runtime.execution_profiles import EXECUTION_PROFILE_FINGERPRINT_FIELD
+from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.requests import ResumeRequest, RunRequest
 from cayu.tools.base import Tool, ToolContext, ToolResult, ToolSpec, _bound_policy_denial_text
@@ -851,6 +852,26 @@ def test_cayu_app_taint_policy_requires_approval_from_prior_durable_tool_result(
     assert approval["metadata"]["policy"] == "taint_aware"
     assert approval["metadata"]["matched_taint_labels"] == ["external_email"]
     assert side_effect_tool.calls == []
+    (source_record,) = asyncio.run(
+        store.query_events(
+            EventQuery(
+                session_id="sess_taint_prior", event_type=EventType.TOOL_CALL_COMPLETED, limit=2
+            )
+        )
+    )
+    # The person sees the effect, the matched label and the call whose result added it.
+    assert approval["approval_context"] == {
+        "tool_effect": "external",
+        "policy": "taint_aware",
+        "matched_taint_labels": ["external_email"],
+        "taint_sources": [
+            {
+                "tool_name": "echo",
+                "event_sequence": source_record.sequence,
+                "taint_labels": ["external_email"],
+            }
+        ],
+    }
 
 
 @pytest.mark.parametrize("guard_depth", [0, 1, 2])
@@ -916,6 +937,10 @@ def test_cayu_app_taint_policy_applies_within_same_tool_round(guard_depth):
     assert approval["metadata"]["policy"] == "taint_aware"
     assert approval["metadata"]["matched_taint_labels"] == ["external_email"]
     assert side_effect_tool.calls == []
+    # The source is an earlier call in the same round, which has not run yet.
+    assert approval["approval_context"]["taint_sources"] == [
+        {"tool_name": "echo", "event_sequence": None, "taint_labels": ["external_email"]}
+    ]
 
 
 def test_cayu_app_tool_policy_receives_resume_request_metadata_copy():

@@ -28,7 +28,7 @@ An item has an `id`, a `kind` (`approval`, `question`, `recovery`, `notice` or `
 
 | Kind | Comes from | Decisions |
 | --- | --- | --- |
-| `approval` | A tool call a `ToolPolicy` sent for approval. `detail` is the policy's `reason`; `tool_name` names the tool. | `approve`, `deny` |
+| `approval` | A tool call a `ToolPolicy` sent for approval. `detail` is the policy's `reason`; `tool_name` names the tool; `approval` says what kind of action it is and why it was asked (see [What an approval is for](#what-an-approval-is-for)). | `approve`, `deny` |
 | `question` | An `ask_user` call. `question` and `options` hold what the agent asked. | `answer` |
 | `recovery` | A tool call whose outcome is unknown after an interruption. | `dismiss`, when the session will never continue (see [Dismissing a recovery item](#dismissing-a-recovery-item)); otherwise recover it in the Developer dashboard, with the evidence of what happened |
 | `notice` | A notice the application raised (see [Notices](#notices)). `notice` names its `key`, `occurrence` and `severity` (`info`, `warning` or `error`); `title` is the notice's title and `detail` its whole text. | `acknowledge` |
@@ -181,6 +181,46 @@ server = create_server(
 This environment name is an example host convention; Runtime does not read it
 automatically. Hosts using `mount_cayu` or `create_router` pass the same decoded
 bytes to that function instead. Neither this code nor Runtime prints a key.
+
+### What an approval is for
+
+An approval item's `approval` holds what the Runtime recorded when it paused for the
+call, so a person can tell what kind of action they are deciding and whether untrusted
+content came before it:
+
+- `tool_effect`: the tool's declared `ToolEffect` (`none`, `idempotent` or `external`).
+- `policy`: which policy asked, when the Runtime can tell: `taint_aware` (a
+  `TaintAwareToolPolicy` matched the session's taint labels), `mandatory_control` (a
+  mandatory control of the tool authorization grants), or `approval_floor` (the tool's
+  own `approval_reason`). Another policy leaves it `null`; `detail` still holds its reason.
+- `matched_taint_labels`: the labels the tool is protected from that were active, when
+  `taint_aware` asked; otherwise empty.
+- `taint_sources`: for each matched label, the earliest tool call whose result added it:
+  its `tool_name`, the labels it added, and `event_id`, the session event that recorded
+  its result (`GET /api/sessions/{id}/events?event_id=...` reads it). `event_id` is `null`
+  for an earlier call in the same tool round, which has not run yet. A label the run
+  request or the session's metadata seeded has no source. Sources name calls, never
+  their content.
+
+These are names the application chose (its tools' declared effects, its taint labels and
+tool names), not model or outside text, so they are shown without a human-review policy.
+They are still redacted for known secrets like every other text field. A label in
+`matched_taint_labels` is matched by `q`. `GET /api/pending-actions` returns the same
+record on a tool approval as `approval_context`, with `event_sequence` in place of
+`event_id`.
+
+```json
+"approval": {
+  "tool_effect": "external",
+  "policy": "taint_aware",
+  "matched_taint_labels": ["web"],
+  "taint_sources": [
+    {"tool_name": "web_fetch", "event_id": "cayu_event_8", "taint_labels": ["web"]}
+  ]
+}
+```
+
+`cayu inbox list` and `show` print them.
 
 ## Notices
 
@@ -655,6 +695,12 @@ later calls of the same kind run without asking; `cayu grants` lists and revokes
 Locally, `--as SUBJECT` reads and decides through
 `app.access(SUBJECT).inbox`, so a developer sees exactly what alice sees and her
 decisions are recorded as hers; the application needs a resource access policy.
+
+`list` marks an approval whose tool's effect is external with `[external]` and the
+taint labels that asked for it with `[taint: LABEL, ...]`; `show` prints the tool's
+`effect`, which policy asked (`asked by`), the matched labels (`taint`) and the calls
+that added them (`taint from`), as [What an approval is for](#what-an-approval-is-for)
+describes.
 
 `list` reads the inbox page by page until every item is listed, then prints them
 oldest first, so a large inbox is listed whole. `--limit N` (1 to 200) lists one page

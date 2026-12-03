@@ -309,6 +309,17 @@ export interface InboxItem {
    * when one decides what protected human review shows.
    */
   arguments_unavailable_reason: "quarantined" | "no_review_policy" | null
+  /**
+   * An approval's tool effect and why it was asked; null for other kinds. Names the
+   * application chose: shown without a human review policy.
+   */
+  approval: {
+    tool_effect: "none" | "idempotent" | "external"
+    policy: "taint_aware" | "approval_floor" | "mandatory_control" | null
+    matched_taint_labels: string[]
+    /** The earliest call that added each matched label; event_id is null within the same round. */
+    taint_sources: { tool_name: string; event_id: string | null; taint_labels: string[] }[]
+  } | null
   question: string | null
   options: string[]
   knowledge: { entry_id: string; revision: number; kind: string } | null

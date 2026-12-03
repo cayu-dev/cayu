@@ -21,10 +21,7 @@ from pydantic import Field, StrictInt, field_validator, model_validator
 from cayu._clock import utc_clock
 from cayu.approvals.authorization_grants import (
     APPROVED_ARGUMENTS_REAUTHORIZATION_METADATA_KEY,
-    MANDATORY_CONTROL_OFFER_REASON,
     TOOL_AUTHORIZATION_GRANT_MAX_LIFETIME_SECONDS,
-    TOOL_AUTHORIZATION_GRANT_OFFER_METADATA_KEY,
-    TOOL_MANDATORY_APPROVAL_METADATA_KEY,
     ToolAuthorizationGrantActor,
     ToolAuthorizationGrantConflict,
     ToolAuthorizationGrantNotFound,
@@ -33,6 +30,7 @@ from cayu.approvals.authorization_grants import (
     _identifier,
     _optional_identifier,
     _optional_timestamp,
+    is_mandatory_approval,
     normalize_grant_timestamp,
     tool_arguments_digest,
 )
@@ -437,19 +435,6 @@ class InMemoryToolCallPreauthorizationStore(ToolCallPreauthorizationStore):
             return record
 
 
-def _mandatory(metadata: Mapping[str, Any]) -> bool:
-    """Whether a REQUIRE_APPROVAL result is a mandatory approval, in either form the
-    runtime reads: the ``cayu:mandatory_approval`` mark, or a grant policy's offer
-    refused because a mandatory control covers the call."""
-
-    offer = metadata.get(TOOL_AUTHORIZATION_GRANT_OFFER_METADATA_KEY)
-    return metadata.get(TOOL_MANDATORY_APPROVAL_METADATA_KEY) is True or (
-        type(offer) is dict
-        and offer.get("grantable") is False
-        and offer.get("reason") == MANDATORY_CONTROL_OFFER_REASON
-    )
-
-
 class PreauthorizedToolCallPolicy(ToolPolicy):
     """Turn REQUIRE_APPROVAL into ALLOW when a person preauthorized this exact call.
 
@@ -527,7 +512,7 @@ class PreauthorizedToolCallPolicy(ToolPolicy):
                 base = base.model_copy(update={"metadata": metadata})
         if (
             base.decision is not ToolPolicyDecision.REQUIRE_APPROVAL
-            or _mandatory(base.metadata)
+            or is_mandatory_approval(base.metadata)
             or request.tool_name not in self._tools
             or request.metadata.get(APPROVED_ARGUMENTS_REAUTHORIZATION_METADATA_KEY) is True
         ):

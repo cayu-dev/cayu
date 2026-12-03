@@ -3194,6 +3194,17 @@
     "ApiPendingAction": {
       "additionalProperties": false,
       "properties": {
+        "approval_context": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/ApprovalContext"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A tool approval's declared tool effect, which policy asked, the matched taint labels and the calls whose results added them (by event_sequence); null for other kinds."
+        },
         "approval_id": {
           "anyOf": [
             {
@@ -8351,6 +8362,56 @@
       "title": "ApprovalArgumentsRevision",
       "type": "object"
     },
+    "ApprovalContext": {
+      "additionalProperties": false,
+      "description": "What kind of action an approval is for and why it was asked, as the runtime saw it.\n\nEvery value is a name the application chose (a tool's declared effect, a\npolicy kind, taint labels, tool names) or a durable event sequence, never\nmodel or outside text, so it is shown without an argument review policy.\n``policy`` names the policy that asked when the runtime can tell:\n``taint_aware`` (``TaintAwareToolPolicy`` matched ``matched_taint_labels``),\n``mandatory_control`` or ``approval_floor`` (a tool's ``approval_reason``).\n``taint_sources`` holds, for each matched label, the earliest call whose\nresult added it; a label seeded by the run request or the session's\nmetadata has none.",
+      "properties": {
+        "matched_taint_labels": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Matched Taint Labels",
+          "type": "array"
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "enum": [
+                "taint_aware",
+                "approval_floor",
+                "mandatory_control"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Policy"
+        },
+        "taint_sources": {
+          "items": {
+            "$ref": "#/components/schemas/ApprovalTaintSource"
+          },
+          "title": "Taint Sources",
+          "type": "array"
+        },
+        "tool_effect": {
+          "enum": [
+            "none",
+            "idempotent",
+            "external"
+          ],
+          "title": "Tool Effect",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool_effect"
+      ],
+      "title": "ApprovalContext",
+      "type": "object"
+    },
     "ApprovalRevision": {
       "additionalProperties": false,
       "description": "The proposed and approved versions of one approved call, as digests.",
@@ -8371,6 +8432,41 @@
         "approved_digest"
       ],
       "title": "ApprovalRevision",
+      "type": "object"
+    },
+    "ApprovalTaintSource": {
+      "additionalProperties": false,
+      "description": "A tool call whose result added taint labels that a protected tool matched.\n\n``event_sequence`` is the durable sequence of the call's terminal event;\n``None`` means an earlier call in the same tool round, which has not run yet.",
+      "properties": {
+        "event_sequence": {
+          "anyOf": [
+            {
+              "minimum": 1.0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Event Sequence"
+        },
+        "taint_labels": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Taint Labels",
+          "type": "array"
+        },
+        "tool_name": {
+          "title": "Tool Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool_name",
+        "taint_labels"
+      ],
+      "title": "ApprovalTaintSource",
       "type": "object"
     },
     "ArchivedKnowledgeDetailResponse": {
@@ -19121,6 +19217,60 @@
       "title": "HumanReviewView",
       "type": "object"
     },
+    "InboxApproval": {
+      "additionalProperties": false,
+      "description": "What kind of action an approval is for, and why it was asked.\n\nEvery value is a name the application chose (a tool's declared effect, a\npolicy kind, taint labels, tool names), never model or outside text, so it\nis shown without a human review policy.",
+      "properties": {
+        "matched_taint_labels": {
+          "description": "The taint labels that matched the tool's protection, when taint_aware asked.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Matched Taint Labels",
+          "type": "array"
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "enum": [
+                "taint_aware",
+                "approval_floor",
+                "mandatory_control"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which policy asked: taint_aware (TaintAwareToolPolicy matched matched_taint_labels), approval_floor (the tool's approval_reason) or mandatory_control; null for any other policy.",
+          "title": "Policy"
+        },
+        "taint_sources": {
+          "description": "The earliest call that added each matched label. A label the run request or the session's metadata seeded has none.",
+          "items": {
+            "$ref": "#/components/schemas/InboxTaintSource"
+          },
+          "title": "Taint Sources",
+          "type": "array"
+        },
+        "tool_effect": {
+          "description": "The tool's declared effect (ToolEffect).",
+          "enum": [
+            "none",
+            "idempotent",
+            "external"
+          ],
+          "title": "Tool Effect",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool_effect"
+      ],
+      "title": "InboxApproval",
+      "type": "object"
+    },
     "InboxConflict": {
       "additionalProperties": false,
       "description": "Why a settle was refused, with the item's current state when it is known.",
@@ -19336,6 +19486,17 @@
             }
           ],
           "title": "Agent Name"
+        },
+        "approval": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/InboxApproval"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "An approval's tool effect and why it was asked; null for other kinds."
         },
         "arguments": {
           "description": "Proposed arguments remain quarantined before execution.",
@@ -19930,6 +20091,42 @@
         "decision"
       ],
       "title": "InboxSettlement",
+      "type": "object"
+    },
+    "InboxTaintSource": {
+      "additionalProperties": false,
+      "description": "A tool call whose result added taint labels the approved tool is protected from.",
+      "properties": {
+        "event_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The session event that recorded the call's result. Null for an earlier call in the same tool round, which has not run yet.",
+          "title": "Event Id"
+        },
+        "taint_labels": {
+          "description": "The matched labels this call added first.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Taint Labels",
+          "type": "array"
+        },
+        "tool_name": {
+          "title": "Tool Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool_name",
+        "taint_labels"
+      ],
+      "title": "InboxTaintSource",
       "type": "object"
     },
     "InteractionStatus": {

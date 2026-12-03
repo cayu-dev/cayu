@@ -77,6 +77,19 @@ _PROCESS_COMMAND_KEYS = frozenset(
 )
 
 
+def is_mandatory_approval(metadata: Mapping[str, Any]) -> bool:
+    """Whether a REQUIRE_APPROVAL result is a mandatory approval, in either form the
+    runtime reads: the ``cayu:mandatory_approval`` mark, or a grant policy's offer
+    refused because a mandatory control covers the call."""
+
+    offer = metadata.get(TOOL_AUTHORIZATION_GRANT_OFFER_METADATA_KEY)
+    return metadata.get(TOOL_MANDATORY_APPROVAL_METADATA_KEY) is True or (
+        type(offer) is dict
+        and offer.get("grantable") is False
+        and offer.get("reason") == MANDATORY_CONTROL_OFFER_REASON
+    )
+
+
 class ToolAuthorizationGrantError(Exception):
     """Base class for authorization-grant failures."""
 

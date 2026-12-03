@@ -55,6 +55,10 @@ APPROVAL_GATE_METADATA_KEY = "cayu:approval_gate"
 # Names the policy that decided, on a result's metadata ("taint_aware", "static").
 # A declared name, never call content: telemetry labels policy blocks with it.
 POLICY_NAME_METADATA_KEY = "policy"
+#: The ``policy`` metadata value of a result from ``TaintAwareToolPolicy``.
+TAINT_AWARE_POLICY = "taint_aware"
+#: The ``policy`` metadata value of an approval ``ApprovalFloorToolPolicy`` asked for.
+APPROVAL_FLOOR_POLICY = "approval_floor"
 
 
 class ToolPolicyRequest(BaseModel):
@@ -422,7 +426,8 @@ class ApprovalFloorToolPolicy(ToolPolicy):
 
     ``tools`` maps each tool name to the reason the approver reads: a string, or a function of
     the call's arguments that answers one. Every other decision is ``inner``'s, so a call it
-    denies stays denied and one it sends for approval keeps its result and metadata. ``cayu
+    denies stays denied and one it sends for approval keeps its result and metadata; an approval
+    the floor asks for carries ``{"policy": "approval_floor"}`` in its metadata. ``cayu
     check`` reads it: a named tool is ``approval_required`` wherever ``inner`` allows it.
     """
 
@@ -463,7 +468,7 @@ class ApprovalFloorToolPolicy(ToolPolicy):
         return ToolPolicyResult(
             decision=ToolPolicyDecision.REQUIRE_APPROVAL,
             reason=reason if isinstance(reason, str) else reason(request.arguments),
-            metadata=decided.metadata,
+            metadata={**decided.metadata, POLICY_NAME_METADATA_KEY: APPROVAL_FLOOR_POLICY},
         )
 
 
@@ -920,7 +925,7 @@ class TaintAwareToolPolicy(ToolPolicy):
             decision=self.decision,
             reason="Tool call is protected after untrusted data entered the session.",
             metadata={
-                POLICY_NAME_METADATA_KEY: "taint_aware",
+                POLICY_NAME_METADATA_KEY: TAINT_AWARE_POLICY,
                 "tool_name": request.tool_name,
                 "taint_labels": sorted(active_labels),
                 "matched_taint_labels": sorted(matched_labels),

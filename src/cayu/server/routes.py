@@ -2730,6 +2730,12 @@ def _serialize_pending_action(
         untrusted_container_fields={"arguments"},
     )
     payload["id"] = f"{public_event_id(action.event.sequence)}:{action.kind.value}"
+    if action.approval_context is not None:
+        # The effect and policy kind are closed vocabularies the model validated, not text
+        # that can hold a secret; a secret that happens to equal one must not turn them
+        # into a value their schema refuses. Labels and tool names stay redacted.
+        payload["approval_context"]["tool_effect"] = action.approval_context.tool_effect
+        payload["approval_context"]["policy"] = action.approval_context.policy
     if action.delegated_action is not None:
         # This is navigation to the child-owned action, not a copied resolution
         # authority. Use the same session alias as the child inspection routes;

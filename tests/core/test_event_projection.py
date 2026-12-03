@@ -21,7 +21,12 @@ from cayu._event_schema import (
 )
 from cayu._validation import MAX_DURABLE_JSON_INTEGER
 from cayu.applications import CayuApp
-from cayu.approvals.tools import PendingToolApproval, PendingToolCallApproval
+from cayu.approvals.tools import (
+    ApprovalContext,
+    ApprovalTaintSource,
+    PendingToolApproval,
+    PendingToolCallApproval,
+)
 from cayu.approvals.user_input import (
     AMBIGUOUS_USER_INPUT_SUPERSESSION_INTENT_KEY,
     AmbiguousUserInputSupersessionIntent,
@@ -1994,6 +1999,15 @@ def test_typed_pause_payload_keys_survive_exact_short_secret_collisions() -> Non
         workspace_id_explicit=True,
         publish_arguments=True,
         tool_calls=[pending_call],
+        # Set so the optional approval context and its nested keys are exercised too.
+        approval_context=ApprovalContext(
+            tool_effect="external",
+            policy="taint_aware",
+            matched_taint_labels=["web"],
+            taint_sources=[
+                ApprovalTaintSource(tool_name="fetch", event_sequence=3, taint_labels=["web"])
+            ],
+        ),
     )
     user_input = PendingUserInput(
         session_id="session",
@@ -2062,6 +2076,13 @@ def test_typed_pause_payload_keys_survive_exact_short_secret_collisions() -> Non
             "continuation": wake_continuation.model_dump(mode="json"),
         },
     )
+
+    for field_name in event_schema._APPROVAL_CONTEXT_FIELD_NAMES:
+        prepared = prepare_new_runtime_event(approval_event, redactor=SecretRedactor(field_name))
+        assert field_name in prepared.payload["approval"]["approval_context"]
+    for field_name in event_schema._APPROVAL_TAINT_SOURCE_FIELD_NAMES:
+        prepared = prepare_new_runtime_event(approval_event, redactor=SecretRedactor(field_name))
+        assert field_name in prepared.payload["approval"]["approval_context"]["taint_sources"][0]
 
     for container_name, event, field_names in (
         (

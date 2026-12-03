@@ -1063,6 +1063,7 @@ def _print_state(state: dict[str, Any]) -> None:
             ("title", item.get("title")),
             ("severity", (item.get("notice") or {}).get("severity")),
             ("tool", item.get("tool_name")),
+            *_approval_rows(item),
             ("detail", item.get("detail")),
             ("question", item.get("question")),
             ("options", _numbered(item.get("options") or ())),
@@ -1144,10 +1145,44 @@ def _print_arguments(
             print(f"{label} can't be read whole ({read.get('status')}).")
 
 
+def _approval_marks(item: dict[str, Any]) -> str:
+    """An approval's external effect and matched taint labels, each marked: `[external]`,
+    `[taint: untrusted_web]`."""
+
+    approval = item.get("approval")
+    if not isinstance(approval, dict):
+        return ""
+    marks = []
+    if approval.get("tool_effect") == "external":
+        marks.append("[external]")
+    if approval.get("matched_taint_labels"):
+        marks.append(f"[taint: {', '.join(map(str, approval['matched_taint_labels']))}]")
+    return " ".join(marks)
+
+
+def _approval_rows(item: dict[str, Any]) -> list[tuple[str, object]]:
+    approval = item.get("approval")
+    if not isinstance(approval, dict):
+        return []
+    sources = [
+        f"{source.get('tool_name')} ({source.get('event_id') or 'earlier in this round'}): "
+        + ", ".join(map(str, source.get("taint_labels") or ()))
+        for source in approval.get("taint_sources") or ()
+    ]
+    return [
+        ("effect", approval.get("tool_effect")),
+        ("asked by", approval.get("policy")),
+        ("taint", ", ".join(map(str, approval.get("matched_taint_labels") or ())) or None),
+        ("taint from", "\n".join(sources) or None),
+    ]
+
+
 def _summary(item: dict[str, Any]) -> str:
     kind = item.get("kind")
     if kind in {"approval", "recovery"} and item.get("tool_name"):
-        text = f"{item['tool_name']}: {item.get('detail') or item.get('title') or ''}"
+        marks = _approval_marks(item)
+        tool = f"{item['tool_name']} {marks}" if marks else item["tool_name"]
+        text = f"{tool}: {item.get('detail') or item.get('title') or ''}"
     elif kind == "question" and item.get("question"):
         text = str(item["question"])
     else:

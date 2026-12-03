@@ -857,6 +857,7 @@ _PENDING_TOOL_CALL_FIELD_NAMES = frozenset(
 _PENDING_APPROVAL_FIELD_NAMES = frozenset(
     {
         "agent_name",
+        "approval_context",
         "approval_id",
         "arguments",
         "arguments_state",
@@ -944,9 +945,26 @@ def _pause_schema_paths(
     )
 
 
-_APPROVAL_NESTED_SCHEMA_PATHS = _pause_schema_paths(
-    "approval",
-    _PENDING_APPROVAL_FIELD_NAMES,
+_APPROVAL_CONTEXT_FIELD_NAMES = frozenset(
+    {"matched_taint_labels", "policy", "taint_sources", "tool_effect"}
+)
+
+
+_APPROVAL_TAINT_SOURCE_FIELD_NAMES = frozenset({"event_sequence", "taint_labels", "tool_name"})
+
+
+_APPROVAL_NESTED_SCHEMA_PATHS = (
+    _pause_schema_paths(
+        "approval",
+        _PENDING_APPROVAL_FIELD_NAMES,
+    )
+    | frozenset(
+        ("approval", "approval_context", field_name) for field_name in _APPROVAL_CONTEXT_FIELD_NAMES
+    )
+    | frozenset(
+        ("approval", "approval_context", "taint_sources", "*", field_name)
+        for field_name in _APPROVAL_TAINT_SOURCE_FIELD_NAMES
+    )
 )
 
 

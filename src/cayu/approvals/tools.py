@@ -560,6 +560,68 @@ class PendingToolCallApproval(BaseModel):
         return projected
 
 
+ApprovalPolicyKind = Literal["taint_aware", "approval_floor", "mandatory_control"]
+
+
+class ApprovalTaintSource(BaseModel):
+    """A tool call whose result added taint labels that a protected tool matched.
+
+    ``event_sequence`` is the durable sequence of the call's terminal event;
+    ``None`` means an earlier call in the same tool round, which has not run yet.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    tool_name: str
+    event_sequence: StrictInt | None = Field(default=None, ge=1)
+    taint_labels: list[str]
+
+    @field_validator("tool_name")
+    @classmethod
+    def validate_tool_name(cls, value: str) -> str:
+        return require_durable_clean_nonblank(value, "tool_name")
+
+    @field_validator("taint_labels", mode="before")
+    @classmethod
+    def validate_taint_labels(cls, value: Any) -> list[str]:
+        return _copy_label_list(value, "taint_labels")
+
+
+class ApprovalContext(BaseModel):
+    """What kind of action an approval is for and why it was asked, as the runtime saw it.
+
+    Every value is a name the application chose (a tool's declared effect, a
+    policy kind, taint labels, tool names) or a durable event sequence, never
+    model or outside text, so it is shown without an argument review policy.
+    ``policy`` names the policy that asked when the runtime can tell:
+    ``taint_aware`` (``TaintAwareToolPolicy`` matched ``matched_taint_labels``),
+    ``mandatory_control`` or ``approval_floor`` (a tool's ``approval_reason``).
+    ``taint_sources`` holds, for each matched label, the earliest call whose
+    result added it; a label seeded by the run request or the session's
+    metadata has none.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    tool_effect: Literal["none", "idempotent", "external"]
+    policy: ApprovalPolicyKind | None = None
+    matched_taint_labels: list[str] = Field(default_factory=list)
+    taint_sources: list[ApprovalTaintSource] = Field(default_factory=list)
+
+    @field_validator("matched_taint_labels", mode="before")
+    @classmethod
+    def validate_matched_taint_labels(cls, value: Any) -> list[str]:
+        return _copy_label_list(value, "matched_taint_labels")
+
+
+def _copy_label_list(value: Any, field_name: str) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list | tuple):
+        raise TypeError(f"{field_name} must be a list of strings.")
+    return [require_durable_clean_nonblank(item, field_name) for item in value]
+
+
 class PendingToolApproval(BaseModel):
     """Durable checkpoint state for a tool call waiting on caller approval.
 
@@ -614,6 +676,10 @@ class PendingToolApproval(BaseModel):
     budget_limits: tuple[BudgetLimit, ...] | None = None
     retry_policy: RetryPolicy | None = None
     expires_at: datetime | None = None
+    # The gating call's effect and why it was asked, for the person deciding.
+    approval_context: ApprovalContext | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_step_limit_authority(self):
@@ -809,6 +875,9 @@ class PendingToolApprovalEventView(BaseModel):
     budget_limits: tuple[BudgetLimit, ...] | None = None
     retry_policy: RetryPolicy | None = None
     expires_at: datetime | None = None
+    approval_context: ApprovalContext | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("arguments", "metadata", mode="before")
     @classmethod
@@ -1121,6 +1190,7 @@ def copy_pending_tool_approval(approval: PendingToolApproval) -> PendingToolAppr
         ),
         retry_policy=copy_retry_policy(approval.retry_policy) if approval.retry_policy else None,
         expires_at=approval.expires_at,
+        approval_context=approval.approval_context,
     )
 
 

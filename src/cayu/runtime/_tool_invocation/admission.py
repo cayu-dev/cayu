@@ -54,6 +54,7 @@ from cayu.runtime import _approval_support as approval_support
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _tool_execution as tool_execution
 from cayu.runtime import _tool_round_recovery as tool_round_recovery
+from cayu.runtime._approval_context import approval_context
 from cayu.runtime._durable_tool_round import (
     InterruptedToolRoundRequest as InterruptedToolRoundRequest,
 )
@@ -1410,6 +1411,16 @@ class ToolInvocationAdmission:
             ),
             retry_policy=copy_retry_policy(retry_policy) if retry_policy is not None else None,
             expires_at=expires_at,
+            approval_context=await approval_context(
+                session_store=self._session_store,
+                session_id=session.id,
+                tool_name=tool_call.name,
+                tool_effect=_tool_effect(registered_agent, tool_call),
+                policy_result=policy_result,
+                taint_policy=_taint_policy(registered_agent.tool_policy),
+                active_taint_labels=active_taint_by_id.get(tool_call.id, frozenset()),
+                same_round_sources=_same_round_taint_sources(tool_call, policy_outcomes),
+            ),
         )
         approval_payload = _require_secret_free_durable_object(
             approval.model_dump(mode="json"),
@@ -1867,6 +1878,24 @@ def _tool_round_publishes_arguments(
         if registered_tool is None or not registered_tool.publish_arguments:
             return False
     return True
+
+
+def _same_round_taint_sources(
+    tool_call: runtime_records.ToolCallRequest,
+    policy_outcomes: list[runtime_records.ToolCallPolicyOutcome] | None,
+) -> list[str]:
+    """The earlier calls in the round whose labels ``tool_call`` was authorized with.
+
+    As in policy planning, a call adds its labels once policy allowed it.
+    """
+
+    names: list[str] = []
+    for outcome in policy_outcomes or ():
+        if outcome.call.id == tool_call.id:
+            break
+        if outcome.result is not None and outcome.result.decision == ToolPolicyDecision.ALLOW:
+            names.append(outcome.call.name)
+    return names
 
 
 def _taint_labels_for_source_tool(

@@ -27,7 +27,7 @@ from cayu._validation import (
 )
 from cayu._validation import require_durable_clean_nonblank as require_clean_nonblank
 from cayu._validation import require_durable_nonblank as require_nonblank
-from cayu.approvals.tools import ToolPolicyEvidence
+from cayu.approvals.tools import ApprovalContext, ToolPolicyEvidence
 from cayu.sessions import records as session_record_rules
 from cayu.sessions.records import (
     EventRecord,
@@ -252,6 +252,10 @@ class PendingActionRecord(BaseModel):
     # when the session continues on its own. No person acts on it.
     wake_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     wake_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
+    # A tool approval's effect and why it was asked (``ApprovalContext``).
+    approval_context: ApprovalContext | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="before")
     @classmethod

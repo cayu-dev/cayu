@@ -126,6 +126,52 @@ class InboxNotice(_InboxModel):
     severity: NoticeSeverity
 
 
+class InboxTaintSource(_InboxModel):
+    """A tool call whose result added taint labels the approved tool is protected from."""
+
+    tool_name: str
+    event_id: str | None = Field(
+        default=None,
+        description=(
+            "The session event that recorded the call's result. Null for an earlier call "
+            "in the same tool round, which has not run yet."
+        ),
+    )
+    taint_labels: list[str] = Field(description="The matched labels this call added first.")
+
+
+class InboxApproval(_InboxModel):
+    """What kind of action an approval is for, and why it was asked.
+
+    Every value is a name the application chose (a tool's declared effect, a
+    policy kind, taint labels, tool names), never model or outside text, so it
+    is shown without a human review policy.
+    """
+
+    tool_effect: Literal["none", "idempotent", "external"] = Field(
+        description="The tool's declared effect (ToolEffect)."
+    )
+    policy: Literal["taint_aware", "approval_floor", "mandatory_control"] | None = Field(
+        default=None,
+        description=(
+            "Which policy asked: taint_aware (TaintAwareToolPolicy matched "
+            "matched_taint_labels), approval_floor (the tool's approval_reason) or "
+            "mandatory_control; null for any other policy."
+        ),
+    )
+    matched_taint_labels: list[str] = Field(
+        default_factory=list,
+        description="The taint labels that matched the tool's protection, when taint_aware asked.",
+    )
+    taint_sources: list[InboxTaintSource] = Field(
+        default_factory=list,
+        description=(
+            "The earliest call that added each matched label. A label the run request or "
+            "the session's metadata seeded has none."
+        ),
+    )
+
+
 class InboxItem(_InboxModel):
     """One thing waiting on a person.
 
@@ -168,6 +214,10 @@ class InboxItem(_InboxModel):
             "inbox never lists them, and the agent's review policy decides what protected "
             "human review shows."
         ),
+    )
+    approval: InboxApproval | None = Field(
+        default=None,
+        description="An approval's tool effect and why it was asked; null for other kinds.",
     )
     question: str | None = None
     options: list[str] = Field(default_factory=list)

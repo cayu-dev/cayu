@@ -52,6 +52,7 @@ from cayu.knowledge.records import KnowledgeRevisionConflict, KnowledgeStatus
 from cayu.knowledge.search import decode_knowledge_list_cursor, encode_knowledge_list_cursor
 from cayu.notices import NoticeConflict
 from cayu.runtime._approval_support import approval_resolution_request_digest
+from cayu.runtime._event_projection import public_event_id
 from cayu.runtime._inbox_continuation import controlled_inbox_continuation
 from cayu.runtime._session_abandonment import (
     SESSION_CLOSED_REASON,
@@ -77,6 +78,7 @@ from cayu.server._knowledge_preview import INBOX_DETAIL_CHARS, knowledge_excerpt
 from cayu.server.contracts import ApiErrorResponse
 from cayu.server.inbox import (
     INBOX_DECISIONS,
+    InboxApproval,
     InboxConflict,
     InboxConflictCode,
     InboxConflictResponse,
@@ -96,6 +98,7 @@ from cayu.server.inbox import (
     InboxSettlement,
     InboxSettleRequest,
     InboxSettleResponse,
+    InboxTaintSource,
     inbox_decisions,
 )
 from cayu.sessions._inbox_item_ids import (
@@ -577,6 +580,30 @@ def _notice_state(
     return InboxItemState(id=item_id, kind="notice", status="settled", settlement=settlement)
 
 
+def _inbox_approval(context: dict[str, Any] | None) -> InboxApproval | None:
+    """The inbox's view of a pending action's redacted ``approval_context``."""
+
+    if context is None:
+        return None
+    return InboxApproval(
+        tool_effect=context["tool_effect"],
+        policy=context.get("policy"),
+        matched_taint_labels=context.get("matched_taint_labels", []),
+        taint_sources=[
+            InboxTaintSource(
+                tool_name=source["tool_name"],
+                event_id=(
+                    None
+                    if source.get("event_sequence") is None
+                    else public_event_id(source["event_sequence"])
+                ),
+                taint_labels=source["taint_labels"],
+            )
+            for source in context.get("taint_sources", [])
+        ],
+    )
+
+
 def _inbox_item_matches_query(item: InboxItem, q: str | None) -> bool:
     """Match only the redacted public projection, never quarantined source fields."""
     if q is None:
@@ -590,6 +617,7 @@ def _inbox_item_matches_query(item: InboxItem, q: str | None) -> bool:
         item.tool_name,
         item.question,
         *item.options,
+        *(() if item.approval is None else item.approval.matched_taint_labels),
     ]
     if item.knowledge is not None:
         values.extend((item.knowledge.entry_id, item.knowledge.kind))
@@ -755,6 +783,9 @@ def inbox_operations(
                 if cayu_app.human_review_configured
                 else "no_review_policy"
             ),
+            approval=_inbox_approval(projected.get("approval_context"))
+            if kind == "approval"
+            else None,
             question=projected["question"],
             options=projected["options"],
             decisions=inbox_decisions(kind, action.session.execution_deadline),

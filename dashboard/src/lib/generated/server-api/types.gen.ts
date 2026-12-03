@@ -1790,6 +1790,10 @@ export type ApiKnowledgeProposalCluster = {
  */
 export type ApiPendingAction = {
     /**
+     * A tool approval's declared tool effect, which policy asked, the matched taint labels and the calls whose results added them (by event_sequence); null for other kinds.
+     */
+    approval_context?: ApprovalContext | null;
+    /**
      * Approval Id
      */
     approval_id?: string | null;
@@ -4306,6 +4310,40 @@ export type ApprovalArgumentsRevision = {
 };
 
 /**
+ * ApprovalContext
+ *
+ * What kind of action an approval is for and why it was asked, as the runtime saw it.
+ *
+ * Every value is a name the application chose (a tool's declared effect, a
+ * policy kind, taint labels, tool names) or a durable event sequence, never
+ * model or outside text, so it is shown without an argument review policy.
+ * ``policy`` names the policy that asked when the runtime can tell:
+ * ``taint_aware`` (``TaintAwareToolPolicy`` matched ``matched_taint_labels``),
+ * ``mandatory_control`` or ``approval_floor`` (a tool's ``approval_reason``).
+ * ``taint_sources`` holds, for each matched label, the earliest call whose
+ * result added it; a label seeded by the run request or the session's
+ * metadata has none.
+ */
+export type ApprovalContext = {
+    /**
+     * Matched Taint Labels
+     */
+    matched_taint_labels?: Array<string>;
+    /**
+     * Policy
+     */
+    policy?: 'taint_aware' | 'approval_floor' | 'mandatory_control' | null;
+    /**
+     * Taint Sources
+     */
+    taint_sources?: Array<ApprovalTaintSource>;
+    /**
+     * Tool Effect
+     */
+    tool_effect: 'none' | 'idempotent' | 'external';
+};
+
+/**
  * ApprovalRevision
  *
  * The proposed and approved versions of one approved call, as digests.
@@ -4319,6 +4357,29 @@ export type ApprovalRevision = {
      * Proposed Digest
      */
     proposed_digest: string;
+};
+
+/**
+ * ApprovalTaintSource
+ *
+ * A tool call whose result added taint labels that a protected tool matched.
+ *
+ * ``event_sequence`` is the durable sequence of the call's terminal event;
+ * ``None`` means an earlier call in the same tool round, which has not run yet.
+ */
+export type ApprovalTaintSource = {
+    /**
+     * Event Sequence
+     */
+    event_sequence?: number | null;
+    /**
+     * Taint Labels
+     */
+    taint_labels: Array<string>;
+    /**
+     * Tool Name
+     */
+    tool_name: string;
 };
 
 /**
@@ -14280,6 +14341,42 @@ export type HumanReviewView = {
 };
 
 /**
+ * InboxApproval
+ *
+ * What kind of action an approval is for, and why it was asked.
+ *
+ * Every value is a name the application chose (a tool's declared effect, a
+ * policy kind, taint labels, tool names), never model or outside text, so it
+ * is shown without a human review policy.
+ */
+export type InboxApproval = {
+    /**
+     * Matched Taint Labels
+     *
+     * The taint labels that matched the tool's protection, when taint_aware asked.
+     */
+    matched_taint_labels?: Array<string>;
+    /**
+     * Policy
+     *
+     * Which policy asked: taint_aware (TaintAwareToolPolicy matched matched_taint_labels), approval_floor (the tool's approval_reason) or mandatory_control; null for any other policy.
+     */
+    policy?: 'taint_aware' | 'approval_floor' | 'mandatory_control' | null;
+    /**
+     * Taint Sources
+     *
+     * The earliest call that added each matched label. A label the run request or the session's metadata seeded has none.
+     */
+    taint_sources?: Array<InboxTaintSource>;
+    /**
+     * Tool Effect
+     *
+     * The tool's declared effect (ToolEffect).
+     */
+    tool_effect: 'none' | 'idempotent' | 'external';
+};
+
+/**
  * InboxConflict
  *
  * Why a settle was refused, with the item's current state when it is known.
@@ -14390,6 +14487,10 @@ export type InboxItem = {
      * Agent Name
      */
     agent_name?: string | null;
+    /**
+     * An approval's tool effect and why it was asked; null for other kinds.
+     */
+    approval?: InboxApproval | null;
     /**
      * Arguments
      *
@@ -14680,6 +14781,30 @@ export type InboxSettlement = {
      * Reason
      */
     reason?: string | null;
+};
+
+/**
+ * InboxTaintSource
+ *
+ * A tool call whose result added taint labels the approved tool is protected from.
+ */
+export type InboxTaintSource = {
+    /**
+     * Event Id
+     *
+     * The session event that recorded the call's result. Null for an earlier call in the same tool round, which has not run yet.
+     */
+    event_id?: string | null;
+    /**
+     * Taint Labels
+     *
+     * The matched labels this call added first.
+     */
+    taint_labels: Array<string>;
+    /**
+     * Tool Name
+     */
+    tool_name: string;
 };
 
 /**
