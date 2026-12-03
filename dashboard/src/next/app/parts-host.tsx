@@ -11,6 +11,7 @@ import { fetchPendingKnowledgeEntry } from "@/lib/api"
 import { dashboardConfig } from "@/lib/config"
 import { dashboardReviewApi } from "@/lib/human-review"
 import { fetchSessionRecovery } from "@/lib/session-recovery"
+import { guardUnsentInput, sessionDraftStore } from "@/lib/unsent-input"
 import {
   type InboxApi,
   type PartLink,
@@ -66,6 +67,10 @@ export function DashboardPartsHost({ children }: { children: ReactNode }) {
     return {
       now,
       Link: DashboardLink,
+      // Unsent Inbox text survives a sign-in renewal's reload or gate; text a part must not
+      // store (protected review) asks before the page unloads instead.
+      drafts: sessionDraftStore(`cayu.inbox-draft:${dashboardConfig.apiBaseUrl}:`),
+      holdUnsentInput: () => guardUnsentInput(true),
       onSettled: async () => {
         await Promise.all(
           SETTLED_KEYS.map((key) => queryClient.invalidateQueries({ queryKey: [key] })),

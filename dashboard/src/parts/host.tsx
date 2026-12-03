@@ -9,7 +9,15 @@
  * what its signed-in person may do. A page that shows only the Inbox supplies only the
  * `inbox` section.
  */
-import { type ComponentType, createContext, type ReactNode, useContext } from "react"
+import {
+  type ComponentType,
+  createContext,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useState,
+} from "react"
 import type {
   ApiPendingAction,
   HumanReviewReference,
@@ -121,12 +129,31 @@ export interface InboxHost {
   pollMs?: number | false
 }
 
+/** Text a person typed but hasn't sent, by key; `null` clears a key. */
+export interface DraftStore {
+  read(key: string): string | null
+  write(key: string, value: string | null): void
+}
+
 export interface PartsHost {
   /** The clock. */
   now(): number
   Link: PartLink
   /** After a part changed something and refreshed its own queries; the host refreshes its own. */
   onSettled?(change: PartChange): void | Promise<void>
+  /**
+   * Where a part keeps text the person typed but hasn't sent (an Inbox answer, reason or edited
+   * arguments), by key, so a reload or a sign-in gate that unmounts the page can't drop it. The
+   * part clears its keys once the text is sent. A browser host keeps them in the tab's
+   * `sessionStorage`. Optional: without it drafts live only while the part is mounted.
+   */
+  drafts?: DraftStore
+  /**
+   * While a part holds input it must not store (protected review), it calls this and calls the
+   * returned function when the input is sent or cleared; a browser host asks before the page
+   * unloads in between. Optional: without it nothing is held.
+   */
+  holdUnsentInput?(): () => void
   inbox?: InboxHost
 }
 
@@ -150,4 +177,28 @@ export function useInboxHost(): PartsHost & { inbox: InboxHost } {
       'This part needs the host\'s "inbox" section. Pass `inbox` to <PartsHostProvider>.',
     )
   return host as PartsHost & { inbox: InboxHost }
+}
+
+/** While `unsent` is true, asks the host to keep the page from unloading without asking. */
+export function useUnsentInputHold(unsent: boolean): void {
+  // Optional: a part rendered on its own, with no host, simply goes without the hold.
+  const hold = useContext(PartsHostContext)?.holdUnsentInput
+  useEffect(() => (unsent && hold ? hold() : undefined), [unsent, hold])
+}
+
+/**
+ * A text field's value that the host's `drafts` keeps under `key`: it starts from what was kept
+ * and keeps every change, and an empty value or `initial` clears the key.
+ */
+export function useDraft(key: string, initial: string): [string, (value: string) => void] {
+  const drafts = usePartsHost().drafts
+  const [value, setValue] = useState(() => drafts?.read(key) ?? initial)
+  const update = useCallback(
+    (next: string) => {
+      setValue(next)
+      drafts?.write(key, next === "" || next === initial ? null : next)
+    },
+    [drafts, key, initial],
+  )
+  return [value, update]
 }

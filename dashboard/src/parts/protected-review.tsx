@@ -11,7 +11,7 @@
 
 import { Button, Card, CardContent, Input } from "@kit/ui"
 import { useEffect, useRef, useState } from "react"
-import type { ProtectedReviewDecision } from "./host"
+import { type ProtectedReviewDecision, useUnsentInputHold } from "./host"
 import type { HumanReviewLongFieldView, HumanReviewReference, HumanReviewView } from "./types"
 
 /** The two reads protected review needs: client.js's, the dashboard's `/api`, or an app's. */
@@ -74,6 +74,8 @@ export function ProtectedReviewPart({
   const [busy, setBusy] = useState(false)
   const [answer, setAnswer] = useState("")
   const [reason, setReason] = useState("")
+  // Protected text is never stored, so a host may only ask before the page unloads over it.
+  useUnsentInputHold(answer.trim() !== "" || reason.trim() !== "")
   // Complete text of long fields, by key, for the view on screen only.
   const [longText, setLongText] = useState<Record<string, string>>({})
   const [reading, setReading] = useState<string | null>(null)

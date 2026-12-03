@@ -18,7 +18,7 @@ import { Button } from "@kit/ui"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Fragment, type ReactNode, useState } from "react"
 import { relativeTime } from "../format"
-import { type PartChange, useInboxHost } from "../host"
+import { type PartChange, useDraft, useInboxHost } from "../host"
 import { partKeys } from "../keys"
 import { ErrorState } from "../states"
 import type {
@@ -103,11 +103,18 @@ export function InboxCard({
     retry: false,
   })
   const queryClient = useQueryClient()
-  const [answer, setAnswer] = useState("")
-  const [reason, setReason] = useState("")
-  const [claimTask, setClaimTask] = useState(false)
-  const [override, setOverride] = useState(false)
-  const [argumentsText, setArgumentsText] = useState("{}")
+  // Kept by the host until sent, so a sign-in reload or gate can't drop what was typed.
+  const [answer, setAnswer] = useDraft(`inbox:${item.id}:answer`, "")
+  const [reason, setReason] = useDraft(`inbox:${item.id}:reason`, "")
+  // The choices that give the text its meaning are kept with it, so a restored draft can't go
+  // out under a different decision.
+  const [claimTaskDraft, setClaimTaskDraft] = useDraft(`inbox:${item.id}:claim-task`, "")
+  const [overrideDraft, setOverrideDraft] = useDraft(`inbox:${item.id}:override`, "")
+  const claimTask = claimTaskDraft === "1"
+  const override = overrideDraft === "1"
+  const setClaimTask = (value: boolean) => setClaimTaskDraft(value ? "1" : "")
+  const setOverride = (value: boolean) => setOverrideDraft(value ? "1" : "")
+  const [argumentsText, setArgumentsText] = useDraft(`inbox:${item.id}:arguments`, "{}")
   const [argumentError, setArgumentError] = useState<string | null>(null)
   const canOverride = fullAccess
   const overrideSuspended = override && !canOverride
@@ -115,7 +122,15 @@ export function InboxCard({
   const refresh = (change: PartChange) => refreshAfterChange(queryClient, host, change)
   const settleItem = useMutation({
     mutationFn: (body: InboxSettleRequest) => api.settle(item.id, body),
-    onSuccess: (state, body) => refresh({ part: "inbox", item: state, decision: body.decision }),
+    onSuccess: (state, body) => {
+      // Sent: nothing of it is a draft any more.
+      setAnswer("")
+      setReason("")
+      setArgumentsText("{}")
+      setClaimTask(false)
+      setOverride(false)
+      return refresh({ part: "inbox", item: state, decision: body.decision })
+    },
   })
   const recover = useMutation({
     mutationFn: async (body: RecoveryRequest) => {
@@ -575,9 +590,12 @@ function RecoveryForm({
   busy: boolean
   onRecover: (body: Omit<RecoveryRequest, "attention_id">) => void
 }) {
-  const [outcome, setOutcome] = useState<RecoveryRequest["outcome"]>("completed")
-  const [message, setMessage] = useState("")
-  const [answer, setAnswer] = useState("")
+  // Kept with the text: a restored explanation must not go out under the other outcome.
+  const [outcomeDraft, setOutcomeDraft] = useDraft(`inbox:${id}:recovery-outcome`, "completed")
+  const outcome: RecoveryRequest["outcome"] = outcomeDraft === "failed" ? "failed" : "completed"
+  const setOutcome = (value: RecoveryRequest["outcome"]) => setOutcomeDraft(value)
+  const [message, setMessage] = useDraft(`inbox:${id}:recovery-message`, "")
+  const [answer, setAnswer] = useDraft(`inbox:${id}:recovery-answer`, "")
   const needsAnswer = question !== null
   const ready = !!message.trim() && (!needsAnswer || !!answer.trim())
   const field =

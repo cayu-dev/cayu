@@ -25,7 +25,9 @@ version than the installed Cayu.
   Tailwind generates the parts' classes.
 - React 19, React DOM 19 and TanStack Query 5, as peer dependencies.
 - A host: `<PartsHostProvider value={host}>` around the parts, with `now`, a `Link`,
-  an optional `onSettled`, and an `inbox` section (its `api` and what the person may
+  an optional `onSettled`, optional `drafts` (where an Inbox card keeps an answer, reason or
+  edited arguments until sent), an optional `holdUnsentInput` (while protected review holds
+  text it must not store, so a browser host can ask before a reload drops it), and an `inbox` section (its `api` and what the person may
   do). `inboxApiFromCayuClient(client)` builds the `api` from client.js.
 
 ## Entries

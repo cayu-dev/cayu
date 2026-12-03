@@ -676,6 +676,13 @@ async def _exercise_member(
             card.get_by_text("Your current role cannot change arguments", exact=False)
         ).to_be_visible()
         await expect(card.get_by_role("button", name="Approve", exact=True)).to_be_disabled()
+        # The changed-arguments choice is kept with the draft, across pages too, until the
+        # member takes the original arguments.
+        await page.reload(wait_until="networkidle")
+        card = page.locator("[data-inbox-item]").first
+        await expect(card.get_by_role("button", name="Approve", exact=True)).to_be_disabled()
+        await card.get_by_role("button", name="Use original arguments", exact=True).click()
+        await expect(card.get_by_role("button", name="Approve", exact=True)).to_be_enabled()
 
         # The server refuses the same writes however they arrive.
         refusals = await page.evaluate(

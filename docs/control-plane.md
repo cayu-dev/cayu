@@ -413,7 +413,11 @@ The app provides:
 - `@import "@cayu-tech/dashboard-parts/styles.css";` in its kit stylesheet, so Tailwind
   generates the parts' classes.
 - A `PartsHostProvider` around the parts: the clock, a `Link` for sessions and tasks, an
-  optional `onSettled` to refresh its own views after a decision, and an `inbox` section with
+  optional `onSettled` to refresh its own views after a decision, optional
+  `drafts` (`read`/`write` by key) where an Inbox card keeps an answer, reason or edited
+  arguments until they're sent, so a reload or sign-in gate can't drop them, an optional
+  `holdUnsentInput` for text a part must not store (protected review: return a function that
+  releases it; a browser host asks before the page unloads), and an `inbox` section with
   the client and what the person may do. `inboxApiFromCayuClient(await connect())` builds the
   client from `client.js`; an app that forwards `/app/inbox` to Cayu writes its own.
 
