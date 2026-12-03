@@ -668,6 +668,22 @@ if the deploy fails. A Cayu Cloud that can't pause an Agent without a service
 is refused with category `deploy_paused_unsupported` before anything is
 deployed; `--paused` can't be combined with `--no-promote`.
 
+`cayu cloud service quarantine --application AGENT --reason TEXT` cuts an Agent
+off at once and keeps it for review: its web process, worker and schedules
+stop, and Cayu Cloud refuses its connection calls, its Gateway key, reach to
+and from it, and its sandboxes (ending the running ones), each naming the
+quarantine, who set it and who can lift it. Deploys, restarts, resumes and wakes
+are refused while it holds; nothing is deleted. An API key may quarantine, so an
+alert can act. The command prints Cloud's record of it and `lift_command`;
+`service status` shows it as `quarantine`, with a warning. When the Agent's
+service was busy with a deploy, the answer has `complete: false` and a warning:
+the same command again finishes stopping its processes.
+`cayu cloud service quarantine lift --application AGENT` restores exactly what
+the quarantine stopped (a worker paused before it stays paused). Only an
+Organization admin signed in as a person can lift it; an API key is refused
+with `person_required`. These need a Cayu Cloud that supports quarantine; an
+older one answers `service_quarantine_unsupported`.
+
 ### The runtime image
 
 Cloud builds each Release on the official `python:3.13-alpine` image, so the

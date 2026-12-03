@@ -235,7 +235,16 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
     ("rollback",): "agent",
     **{
         ("service", action): "agent"
-        for action in ("destroy", "pause", "redeploy", "restart", "resume", "sleep", "wake")
+        for action in (
+            "destroy",
+            "pause",
+            "quarantine",
+            "redeploy",
+            "restart",
+            "resume",
+            "sleep",
+            "wake",
+        )
     },
     # A call to an Agent's own route may change it, as the person.
     ("agent", "call"): "agent",
@@ -1698,6 +1707,14 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
             "Restart the Agent service on its selected immutable release, with the bindings it "
             "was published with; `redeploy` publishes it again with current ones."
         ),
+        "quarantine": (
+            "Cut the Agent off at once and keep it for review: its web process, worker and "
+            "schedules stop, and its connections, Gateway key, reach to and from it and its "
+            "sandboxes are refused, naming the quarantine. Deploys, restarts, resumes and "
+            "wakes are refused until it is lifted. Nothing is deleted. `quarantine lift` "
+            "restores exactly what it stopped; only an Organization admin signed in as a "
+            "person can lift it."
+        ),
         "resume": "Start the paused Agent worker again and let its schedules run.",
         "sleep": "Scale only the Agent web service to zero.",
         "status": "Show the Agent web, worker, schedule, and endpoint state.",
@@ -1720,6 +1737,20 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
                 help=(
                     "Why the Agent is paused. Cayu Cloud records it with who paused it, and "
                     "`service status` shows both until the Agent is resumed."
+                ),
+            )
+        if action == "quarantine":
+            operation.add_argument(
+                "step",
+                nargs="?",
+                choices=("lift",),
+                help="`lift` lifts the Agent's quarantine instead.",
+            )
+            operation.add_argument(
+                "--reason",
+                help=(
+                    "Why the Agent is quarantined; required to quarantine. Cayu Cloud records "
+                    "it with who quarantined it, and every refusal while it holds repeats it."
                 ),
             )
         if action in _SWITCH_REFUSED_SERVICE_ACTIONS:
@@ -6200,6 +6231,7 @@ def _service(
             *(
                 warning
                 for warning in (
+                    _quarantine_warning(result, arguments, application_id),
                     fenced_tasks_warning(result, application_id),
                     system_change_warning(
                         result,
@@ -6237,6 +6269,8 @@ def _service(
                 "or the --reason; a newer Cayu Cloud does.",
                 file=sys.stderr,
             )
+    elif action == "quarantine":
+        return _quarantine(arguments, client=client, application_id=application_id)
     elif action == "logs":
         return service_logs(
             arguments,
@@ -6395,6 +6429,108 @@ def _resume_command(arguments: argparse.Namespace, application_id: str) -> str:
     )
 
 
+def _lift_command(arguments: argparse.Namespace, application_id: str) -> str:
+    """`service quarantine lift` for the Agent, naming the context and Organization this command
+    used, so a copied one acts where this one did. Never its API key file: only a person signed
+    in lifts a quarantine, and an explicit key would take precedence over their login."""
+
+    recovery = list(_cloud_recovery_arguments(arguments))
+    if "--api-key-file" in recovery:
+        index = recovery.index("--api-key-file")
+        del recovery[index : index + 2]
+    return shlex.join(
+        [
+            "cayu",
+            "cloud",
+            *recovery,
+            "service",
+            "quarantine",
+            "lift",
+            "--application",
+            application_id,
+        ]
+    )
+
+
+def _quarantine_warning(
+    service: dict[str, Any], arguments: argparse.Namespace, application_id: str
+) -> str | None:
+    """What `service status` says of a quarantine in force: Cloud's own message, which names who
+    set it, why and who can lift it, and the lift for this context; None without one."""
+
+    quarantine = service.get("quarantine")
+    if not isinstance(quarantine, dict):
+        return None
+    message = quarantine.get("message")
+    said = message if isinstance(message, str) and message else "The Agent is quarantined."
+    return f"{said} Lift it with `{_lift_command(arguments, application_id)}`."
+
+
+def _quarantine(
+    arguments: argparse.Namespace, *, client: CloudApiClient, application_id: str
+) -> dict[str, Any]:
+    """Quarantine the Agent (`--reason` required), or lift its quarantine (`lift`).
+
+    A quarantine Cloud recorded but couldn't finish applying, because a deploy held the Agent's
+    service, answers `complete: false`: every gate refuses the Agent already, and the same
+    command again finishes stopping its processes, which the warning says."""
+
+    path = f"/v1/applications/{application_id}/service/quarantine"
+    lift = arguments.step == "lift"
+    if lift and arguments.reason is not None:
+        raise CloudCommandError(
+            "invalid_input", "--reason is for a quarantine; `quarantine lift` takes none."
+        )
+    if not lift and (arguments.reason is None or not arguments.reason.strip()):
+        raise CloudCommandError(
+            "invalid_input",
+            "--reason is required: Cayu Cloud records why the Agent is quarantined, and every "
+            "refusal while it holds repeats it.",
+        )
+    try:
+        result = _unsupported_when_missing(
+            lambda: client.request(
+                "POST",
+                f"{path}/lift" if lift else path,
+                payload=None if lift else {"reason": arguments.reason},
+            ),
+            "service_quarantine_unsupported",
+            "This Cayu Cloud can't quarantine Agents yet.",
+        )
+    except CloudApiError as exc:
+        if not lift:
+            _raise_refused_pause_reason(exc)
+        raise
+    operation = "service.quarantine.lift" if lift else "service.quarantine"
+    if lift:
+        return {"operation": operation, "result": result}
+    result = {**result, "lift_command": _lift_command(arguments, application_id)}
+    if result.get("complete") is False:
+        again = shlex.join(
+            [
+                "cayu",
+                "cloud",
+                *_cloud_recovery_arguments(arguments),
+                "service",
+                "quarantine",
+                "--application",
+                application_id,
+                "--reason",
+                arguments.reason,
+            ]
+        )
+        return {
+            "operation": operation,
+            "result": result,
+            "warnings": [
+                "The quarantine is recorded and Cayu Cloud refuses the Agent's connections, "
+                "Gateway key, reach and sandboxes, but its service was busy with another change, "
+                f"so its processes may still run. Run `{again}` again to finish stopping them."
+            ],
+        }
+    return {"operation": operation, "result": result}
+
+
 def _raise_refused_pause_reason(exc: CloudApiError) -> None:
     """Show Cloud's own words when its validation refused the pause's ``--reason`` (blank, or
     longer than Cloud keeps); otherwise return, leaving ``exc`` to the caller."""
@@ -6414,6 +6550,12 @@ def _raise_paused_without_service(
     --paused`); otherwise return, leaving ``exc`` to the caller."""
 
     body = exc.body or {}
+    if exc.code == "service_not_deployed" and isinstance(body.get("quarantine"), dict):
+        raise CloudCommandError(
+            "service_not_deployed",
+            "The Agent's service is not deployed. "
+            + str(_quarantine_warning(body, arguments, application_id)),
+        ) from None
     if exc.code != "service_not_deployed" or body.get("paused") is not True:
         return
     since = body.get("paused_at")
