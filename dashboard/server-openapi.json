@@ -61401,6 +61401,27 @@
         "summary": "List Pending Actions"
       }
     },
+    "/api/project-routes": {
+      "get": {
+        "description": "Return an OpenAPI document of the routes this server serves besides Cayu's own: the application's routes, with each one's method, path, summary, parameters and answer as the application declared them. It describes the routes; each route still decides who may call it.",
+        "operationId": "get_project_routes_api_project_routes_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Project Routes Api Project Routes Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Project Routes"
+      }
+    },
     "/api/provider-operations/resolve": {
       "post": {
         "operationId": "resolve_provider_operation_api_provider_operations_resolve_post",

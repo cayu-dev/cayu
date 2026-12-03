@@ -369,6 +369,7 @@ from cayu.server.evals_registry import (
 )
 from cayu.server.evals_worker import EvalRunCoordinator
 from cayu.server.inbox import InboxAccess, InboxItemKind
+from cayu.server.project_routes import register_project_routes
 from cayu.server.proxy_identity import ControlPlaneRoles
 from cayu.server.sse import (
     SSE_ERROR_TEXT_MAX_BYTES,
@@ -4835,6 +4836,7 @@ def create_router(
 
     optional_auth_context = Depends(_optional_auth_context)
 
+    register_project_routes(router, optional_auth_context=optional_auth_context)
     role_policy = getattr(auth, "control_plane_roles", None)
     register_app_info_routes(
         router,

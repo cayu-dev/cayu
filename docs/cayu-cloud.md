@@ -77,7 +77,8 @@ top-level commands are:
 - `connectors` and `connections list|show|add|connect|authorize|check|activity|repositories|agents|rotate|remove|bound|bind|unbind` for the
   Organization's [connections](#connections) and [people's own](#peoples-own-connections);
 - `models list` for an Agent's [model slots](#model-slots);
-- `agent call` to [call an Agent's own routes as you](#calling-an-agents-own-routes-as-you);
+- `agent routes` and `agent call` to list and
+  [call an Agent's own routes as you](#calling-an-agents-own-routes-as-you);
 - `admin system-agents` to list [the install's system Agents](#the-installs-system-agents),
   `admin arena-enrollments` to list [Arena case enrollments](#arena-case-enrollments) with each
   Agent's corpus schema, and `admin runtime-record show|forget-migration` to read
@@ -2723,6 +2724,26 @@ Cloud refuses one on its own sign-in (`agent_sign_in_required`), and a member wh
 of the Agent's people (`agent_not_yours`). This needs a Cayu Cloud that opens Agent sign-ins
 for a person's own client; an older one answers 404, which the command reports as
 `agent_call_unsupported`. Cloud and the CLI's own failures exit 2.
+
+`cayu cloud agent routes` lists the routes there are to call, as the Agent's application
+declares them:
+
+```console
+$ cayu cloud agent routes --application my-agent
+METHOD  PATH                      ACCESS  SUMMARY
+GET     /app/runs                 read    List runs
+POST    /app/runs/{run_id}/retry  write   Retry a run
+```
+
+`ACCESS` is `read` for `GET` and `HEAD` and `write` for every other method. `--json` prints
+the Agent's whole OpenAPI document under `result.openapi`, with each route's parameters,
+request body and answer, for a tool that builds calls from it. The list comes from the
+Agent's own Cayu (`GET /api/project-routes`, [the project's own
+routes](project-server.md#describe-the-projects-own-routes)), read through the same sign-in
+as `agent call`. Where Cloud opens no person's sign-in on the Agent (an Organization API
+key, an Agent on its own sign-in), it is read with the Agent's operator login instead, as
+`cayu session` reads are. It describes the routes; each route still decides whether your
+role may call it.
 
 ### The Organization's People
 

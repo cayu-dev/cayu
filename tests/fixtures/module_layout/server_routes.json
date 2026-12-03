@@ -1,4 +1,5 @@
 [
+  "GET /api/project-routes name=get_project_routes class=APIRoute GET=get_project_routes_api_project_routes_get",
   "GET /api/app name=get_app_info class=APIRoute GET=get_app_info_api_app_get",
   "GET /api/task-types name=task_types class=APIRoute GET=task_types_api_task_types_get",
   "GET /api/tasks/{task_id}/replay name=replay_availability class=APIRoute GET=replay_availability_api_tasks__task_id__replay_get",

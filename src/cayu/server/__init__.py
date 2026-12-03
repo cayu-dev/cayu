@@ -115,6 +115,7 @@ try:
     from cayu.server.eval_report_auth import EvalReportingAccess
     from cayu.server.inbox import InboxAccess
     from cayu.server.oidc import OidcBearerAuth, OidcSigningKeys, OidcTokenError
+    from cayu.server.project_routes import claim_cayu_routes
     from cayu.server.proxy_identity import ControlPlaneRoles, ProxyIdentityAuth
     from cayu.server.routes import create_router
     from cayu.server.service import (
@@ -650,6 +651,7 @@ def create_server(
                 disable_with="dashboard.enabled=False",
             )
 
+    claim_cayu_routes(server)
     return server
 
 
@@ -787,6 +789,7 @@ def mount_cayu(
     opt in, or ``False`` to turn it off. ``observe_host_requests=True`` also opts
     in unless timing is explicitly off.
     """
+    host_routes = tuple(server.routes)
     resolved_project_context = resolve_project_control_plane_context(_project_context, app)
     deployment_kind = resolve_deployment_kind(
         deployment_kind,
@@ -944,6 +947,7 @@ def mount_cayu(
             dashboard_app=dashboard_app,
             name=name,
         )
+    claim_cayu_routes(server, before=host_routes)
 
 
 def _bind_control_plane_roles(api_path: str, *dependencies: Any) -> None:

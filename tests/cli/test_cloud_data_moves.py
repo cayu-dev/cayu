@@ -387,3 +387,19 @@ def test_a_service_project_is_told_how_to_serve_its_moves(
     )
     _data_moves_service_notice(project, served)
     assert "Data moves: /cayu/api/data-moves (letters)" in capsys.readouterr().out
+
+
+def test_served_moves_are_cayus_routes_not_the_projects(project: Path) -> None:
+    from cayu.cli.serve import _include_data_moves
+    from cayu.server.project_routes import project_routes_openapi
+
+    server = FastAPI()
+
+    @server.get("/app/letters")
+    async def letters() -> list[str]:
+        return []
+
+    _include_data_moves(server, project, "/api", auth=None)
+
+    assert any(route.path.startswith("/api/data-moves") for route in server.routes)
+    assert list(project_routes_openapi(server)["paths"]) == ["/app/letters"]

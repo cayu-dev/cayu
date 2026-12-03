@@ -171,6 +171,7 @@ _READ_AND_DECIDE_ROUTES: Final = frozenset(
             "/knowledge/pending/{entry_id}",
             "/knowledge/kept/{entry_id}",
             "/pending-actions",
+            "/project-routes",
             "/task-series",
             "/task-series/{series_id:path}",
             "/sessions",

@@ -337,6 +337,19 @@ An application that mounts Cayu with `mount_cayu` uses the same part with the de
 it gives `AuthenticatedAccess`, or with `None` and `development=True` beside
 `OpenAccess(trusted_local_development=True)`.
 
+### Describe the project's own routes
+
+`GET /api/project-routes` answers with an OpenAPI document of the routes the server serves
+besides Cayu's own: the routers in `[tool.cayu.serve] routers`, or the host application's
+routes around `mount_cayu`. Each route appears with its method and path, and with the
+summary, parameters, request body and answer its function declares, so give a route a
+`summary`, a docstring and typed parameters and return values to have them listed. A route
+declared with `include_in_schema=False` is left out, and so are the routes of an
+application attached with `mount()`, which FastAPI describes separately. Callers who may read Cayu's API may
+read the description, a `member` behind a sign-in proxy included; it says what the routes
+are, and each route still decides who may call it. On Cayu Cloud,
+`cayu cloud agent routes --application AGENT` prints it.
+
 ### Sign in as a person locally
 
 `cayu serve --identity-proxy` runs a development stand-in for Cayu Cloud's router in

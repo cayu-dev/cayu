@@ -41519,6 +41519,26 @@
         }
       }
     },
+    "/api/project-routes": {
+      "get": {
+        "operation_id": "get_project_routes_api_project_routes_get",
+        "parameters": [],
+        "request_body": {
+          "content": {}
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "additionalProperties": true,
+                "title": "Response Get Project Routes Api Project Routes Get",
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/provider-operations/resolve": {
       "post": {
         "operation_id": "resolve_provider_operation_api_provider_operations_resolve_post",

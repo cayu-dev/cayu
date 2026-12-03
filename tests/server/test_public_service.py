@@ -3712,3 +3712,16 @@ def test_a_service_that_opts_in_serves_its_data_moves_behind_operator_access(
     assert started.status_code == 202
     assert run["status"] == "finished" and run["report"]["counts"]["created"] == 2
     assert (tmp_path / "data-moves" / f"{run_id}.json").is_file()
+
+
+def test_a_services_data_moves_are_not_described_as_its_own_routes(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("CAYU_DATA_VOLUME", str(tmp_path))
+    service, _, _ = _build_service(data_moves={"letters": _letters_move()})
+
+    with TestClient(service.asgi_app) as client:
+        described = client.get("/cayu/api/project-routes", auth=("operator", "operator-secret"))
+
+    paths = list(described.json()["paths"])
+    # The service's product routes are its own; nothing under Cayu's mount is.
+    assert paths
+    assert all(path.startswith("/api/") for path in paths)

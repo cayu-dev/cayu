@@ -32093,6 +32093,26 @@ export type ListPendingActionsApiPendingActionsGetResponses = {
 
 export type ListPendingActionsApiPendingActionsGetResponse = ListPendingActionsApiPendingActionsGetResponses[keyof ListPendingActionsApiPendingActionsGetResponses];
 
+export type GetProjectRoutesApiProjectRoutesGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/project-routes';
+};
+
+export type GetProjectRoutesApiProjectRoutesGetResponses = {
+    /**
+     * Response Get Project Routes Api Project Routes Get
+     *
+     * Successful Response
+     */
+    200: {
+        [key: string]: unknown;
+    };
+};
+
+export type GetProjectRoutesApiProjectRoutesGetResponse = GetProjectRoutesApiProjectRoutesGetResponses[keyof GetProjectRoutesApiProjectRoutesGetResponses];
+
 export type ResolveProviderOperationApiProviderOperationsResolvePostData = {
     body: ProviderOperationResolutionBody;
     headers?: {

@@ -2968,8 +2968,10 @@ def create_agent_service(
         from cayu.server.auth import server_auth_dependency
         from cayu.server.config import auth_dependency_for
         from cayu.server.data_moves import data_move_router
+        from cayu.server.project_routes import claim_cayu_routes
 
         operator_auth = auth_dependency_for(operator_mount_access)
+        product_routes = tuple(server.routes)
         # Before the control plane mounts its dashboard at `control_plane_path`, which would
         # otherwise answer these paths first.
         server.include_router(
@@ -2979,6 +2981,7 @@ def create_agent_service(
             ),
             prefix=f"{control_plane_path}/api",
         )
+        claim_cayu_routes(server, before=product_routes)
     mount_cayu(
         server,
         app,

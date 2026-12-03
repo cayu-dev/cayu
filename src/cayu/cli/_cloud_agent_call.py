@@ -78,10 +78,11 @@ _monotonic = time.monotonic
 def add_agent_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     agent = commands.add_parser(
         "agent",
-        help="Call an Agent's own routes as you.",
+        help="List and call an Agent's own routes as you.",
         description=(
-            "Call an Agent's own routes, such as its web app's /app routes, as the person "
-            "signed in to Cayu Cloud, with the same identity and role your browser gets there."
+            "List and call an Agent's own routes, such as its web app's /app routes, as the "
+            "person signed in to Cayu Cloud, with the same identity and role your browser "
+            "gets there."
         ),
     )
     actions = agent.add_subparsers(dest="agent_command", required=True)
@@ -124,6 +125,9 @@ def add_agent_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
         help="Print the JSON envelope (status, content type and answer) instead of the answer.",
     )
     call.set_defaults(_cloud_render=render_call)
+    from cayu.cli._cloud_agent_routes import add_routes_parser
+
+    add_routes_parser(actions)
 
 
 def _method(value: str) -> str:
@@ -172,8 +176,12 @@ def _timeout(value: str) -> float:
 def agent_command(
     arguments: argparse.Namespace, *, client: CloudApiClient, application_id: str
 ) -> dict[str, Any]:
-    """Run ``cayu cloud agent call`` on the Agent ``application_id``."""
+    """Run ``cayu cloud agent call`` or ``routes`` on the Agent ``application_id``."""
 
+    if arguments.agent_command == "routes":
+        from cayu.cli._cloud_agent_routes import routes_command
+
+        return routes_command(client=client, application_id=application_id)
     body = _body(arguments.method, arguments.body)
     session = _open_session(client, application_id)
     try:
