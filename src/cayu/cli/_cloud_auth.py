@@ -326,6 +326,26 @@ class WorkOSDeviceAuthClient:
         self.timeout_seconds = timeout_seconds
 
     def portal_config(self) -> tuple[str, str]:
+        """The install's WorkOS client id and sign-in host, which `cayu cloud login` uses."""
+
+        client_id, api_hostname = self._sign_in_settings()
+        if client_id is None or api_hostname is None:
+            raise CloudAuthError(
+                "workos_unavailable",
+                "This Cayu Cloud does not offer WorkOS CLI authentication.",
+            )
+        return client_id, api_hostname
+
+    def sign_in_host(self) -> str | None:
+        """The host a login signs in and renews at (`workos_api_hostname`), or None when this
+        Cayu Cloud offers no WorkOS sign-in. Read without a login, as `cayu cloud login` reads it."""
+
+        return self._sign_in_settings()[1]
+
+    def _sign_in_settings(self) -> tuple[str | None, str | None]:
+        """``GET /v1/portal-config``'s WorkOS client id and sign-in host; both None when the
+        install doesn't sign people in through WorkOS."""
+
         response = self._request("GET", f"{self.api_url}/v1/portal-config")
         if not 200 <= response.status_code < 300:
             # The portal serves its sign-in settings; an install's bare API host doesn't.
@@ -341,10 +361,7 @@ class WorkOSDeviceAuthClient:
             )
         payload = _json_object(response)
         if payload.get("authentication") != "workos":
-            raise CloudAuthError(
-                "workos_unavailable",
-                "This Cayu Cloud does not offer WorkOS CLI authentication.",
-            )
+            return None, None
         client_id = _required_string(payload, "workos_client_id")
         api_hostname = _required_string(payload, "workos_api_hostname")
         _workos_base_url(api_hostname)

@@ -34,7 +34,8 @@ top-level commands are:
   `team people|agent-people|set-agent-people` for [who works with each Agent](#an-agents-people);
 - `access-requests submit` to [ask for access to Cayu Cloud](#access-requests);
 - `applications list|show|archive|archive-status` for Agent discovery and archive;
-- `context use|show|clear` and `doctor` for connection selection and diagnosis;
+- `context use|show|clear` and `doctor` for connection selection and diagnosis, and `hosts` for
+  [the hosts to allow behind a proxy or a sandbox allowlist](#hosts-to-allow);
 - `platform` for [which Cayu Cloud revision runs and when it rolled out](#cloud-rollouts);
 - `init` and `deploy` for local project setup and publication, and for
   [deploying from a repository](#deploying-from-a-repository);
@@ -1338,6 +1339,34 @@ sign-in settings, such as an install's bare API host, exits `2` with
 the error is `device_authorization_refused` with WorkOS's HTTP status and error code: check that
 the install's WorkOS environment allows device authorization (CLI sign-in) for the client named
 in the message.
+
+## Hosts to allow
+
+Behind a proxy or a sandbox allowlist (an assistant's sandbox, say), `cayu cloud hosts` lists
+the hosts to allow before anyone signs in:
+
+```console
+$ cayu cloud hosts
+cloud.example.com  Cayu Cloud's API and portal, for every `cayu cloud` command
+auth.example.com   sign-in, for `cayu cloud login` and renewing a login
+
+One wildcard entry, *.example.com, covers every host above.
+
+Not listed: the Agent domain. Cayu Cloud names an Agent's address only to a signed-in person. Once signed in, `cayu cloud hosts --application AGENT` looks up the Agent domain from that Agent's address.
+```
+
+It lists the Cloud the other commands would act on (`--context`, `CAYU_CLOUD_CONTEXT` or
+`CAYU_CLOUD_API_URL`; production without one): its own address, and the sign-in host it names
+as `workos_api_hostname` at `GET /v1/portal-config`, the request `cayu cloud login` starts with.
+Cloud serves each Agent at a host of its own under one Agent domain, which it names only in the
+sign-in it opens for a person on an Agent; so once signed in, `--application AGENT` opens one on
+that Agent, ends it at once, and adds `*.DOMAIN` for `cayu cloud agent call`. When every host
+listed shares a parent domain, the command names the one wildcard entry that covers them.
+`--json` prints the JSON envelope instead.
+
+A lookup that fails doesn't stop the others. The command lists what it learned, says what it
+couldn't learn and why, and exits `1`; a connection failure names the host it couldn't reach,
+as `cayu cloud login` does.
 
 ## Organizations
 

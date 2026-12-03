@@ -23,7 +23,7 @@ from urllib.parse import quote, urlsplit
 from cayu.cli._cloud_access_requests import add_access_requests_parser, submit_access_request
 from cayu.cli._cloud_activity import activity_command, add_activity_parser
 from cayu.cli._cloud_admin_operations import CHANGING_COMMANDS as ADMIN_AGENT_CHANGES
-from cayu.cli._cloud_agent_call import add_agent_parser, agent_command
+from cayu.cli._cloud_agent_call import add_agent_parser, agent_address, agent_command
 from cayu.cli._cloud_agent_homes import (
     ORGANIZATION_ID,
     AgentOrganizationError,
@@ -102,6 +102,7 @@ from cayu.cli._cloud_evidence import EvidenceRecorder
 from cayu.cli._cloud_features import WRITES as FEATURE_WRITES
 from cayu.cli._cloud_features import _reworded, add_features_parser, features_command
 from cayu.cli._cloud_gateway import add_gateway_parser, gateway_command
+from cayu.cli._cloud_hosts import add_hosts_parser, hosts_command
 from cayu.cli._cloud_inbox import DECISIONS as INBOX_DECISIONS
 from cayu.cli._cloud_inbox import add_inbox_parser, inbox_command
 from cayu.cli._cloud_kept_changes import (
@@ -1168,9 +1169,8 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
         help="Sign in through WorkOS.",
         description=(
             "Sign in to Cayu Cloud through WorkOS in a web browser. Behind a proxy or a "
-            "sandbox allowlist, a login needs two hosts: the Cayu Cloud address, and the "
-            "sign-in host it names as `workos_api_hostname` at ADDRESS/v1/portal-config. "
-            "`cayu cloud agent call` also needs the Agent's own address."
+            "sandbox allowlist, run `cayu cloud hosts` first: it lists the hosts to allow, the "
+            "Cayu Cloud address and the sign-in host it names, without a login."
         ),
     )
     login.add_argument(
@@ -1330,6 +1330,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
         help="Verify authentication and API access.",
         description="Verify authentication and API access to the selected Cayu Cloud.",
     )
+    add_hosts_parser(commands)
 
     initialize = commands.add_parser(
         "init",
@@ -2799,6 +2800,8 @@ def _execute(arguments: argparse.Namespace) -> dict[str, Any]:
         return _use_organization(arguments, arguments.organization_id)
     if arguments.command == "logout":
         return _logout(arguments)
+    if arguments.command == "hosts":
+        return _hosts(arguments)
     recorder = EvidenceRecorder(_evidence_directory(arguments))
     if arguments.command == "context":
         if arguments.context_command == "use":
@@ -3379,6 +3382,45 @@ def _use_organization(arguments: argparse.Namespace, organization_id: str) -> di
     if warning is not None:
         result["warnings"] = [warning]
     return result
+
+
+def _hosts(arguments: argparse.Namespace) -> dict[str, Any]:
+    """`cayu cloud hosts` for the Cloud the other commands would act on, without a login."""
+
+    context_path = _selected_context_path(arguments.context)
+    context = _read_context(context_path) if context_path is not None else {}
+    api_url = (
+        _configured_cloud_api_url(arguments, context=context, context_path=context_path)
+        or _PRODUCTION_API_URL
+    )
+    lookup: Callable[[], str] | None = None
+    if arguments.application is not None:
+
+        def lookup() -> str:
+            client = _cloud_client(
+                arguments,
+                context=context,
+                context_path=context_path,
+                organization=arguments._cloud_organization,
+            )
+            # A saved login acts on the Cloud it was made for, which CAYU_CLOUD_API_URL doesn't
+            # change; an Agent looked up there would mix two installs' hosts in one list.
+            signed_in_at = _normalized_api_url(client.api_url)
+            if signed_in_at != api_url:
+                raise CloudCommandError(
+                    "context_api_mismatch",
+                    f"Looking up the Agent would sign in to {signed_in_at}, not to {api_url}, "
+                    f"whose hosts this lists. Sign in to {api_url} with `cayu cloud login "
+                    "--api-url URL`, or select its context, and run this again.",
+                )
+            return agent_address(client, _application_id(client, arguments.application))
+
+    return hosts_command(
+        api_url=api_url,
+        timeout_seconds=arguments.timeout_seconds,
+        agent_address=lookup,
+        lookup_failures=(CloudApiError, CloudAuthError, CloudCommandError, ValueError),
+    )
 
 
 def _login_api_url(arguments: argparse.Namespace) -> str:

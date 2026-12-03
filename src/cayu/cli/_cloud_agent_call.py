@@ -286,6 +286,15 @@ def _open_session(client: CloudApiClient, application_id: str) -> _Session:
     return _checked_session(answer)
 
 
+def agent_address(client: CloudApiClient, application_id: str) -> str:
+    """The address Cloud serves the Agent at (``https://HOST``). Cloud names it only in the
+    sign-in it opens for the person on that Agent, so this opens one and ends it at once."""
+
+    session = _open_session(client, application_id)
+    _end_session(session)
+    return session.url
+
+
 def _checked_session(answer: Mapping[str, Any]) -> _Session:
     """The session Cloud answered, sent only where it says: an https Agent origin, with the
     router's own cookie and sign-out there."""

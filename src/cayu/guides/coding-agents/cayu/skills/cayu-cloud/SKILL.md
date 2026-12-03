@@ -40,7 +40,8 @@ cayu cloud doctor          # whether sign-in and the API work
 Signing in is for the person, not for you. `cayu cloud login --no-browser` prints a URL and a
 code for them to finish in their browser; `cayu cloud login --api-url URL` signs in to
 another install (a staging one, say) and writes and selects a context file for it. Never
-read, print or copy a login, an API key file or a context's key.
+read, print or copy a login, an API key file or a context's key. In a sandbox with a host
+allowlist, `cayu cloud hosts` lists the hosts to allow, before anyone signs in.
 
 **Before any change, confirm where it will land, then pin it there.** The selected context and
 the saved login are shared state that another session, `cayu cloud context use` or
