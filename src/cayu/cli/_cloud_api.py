@@ -676,6 +676,11 @@ class CloudApiClient:
     agent_start_wait_seconds: float = DEFAULT_AGENT_START_WAIT_SECONDS
     # The person's saved login, for state kept beside it (an Agent sign-in); None for a key.
     login: CloudLogin | None = field(default=None, repr=False, compare=False)
+    # Given Cloud's HTTP 401 for a credential it has ended, the error to raise instead (a CLI
+    # sign-in through the portal, which can't be renewed); None raises Cloud's own.
+    ended_credential: Callable[[CloudApiError], Exception] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         _check_api_url(self.api_url)
@@ -755,7 +760,7 @@ class CloudApiClient:
         if not 200 <= response.status_code < 300:
             if told and product is not None:
                 raise _still_starting(response, product, _monotonic() - started) from None
-            raise _rejection(response) from None
+            raise self._refusal(_rejection(response)) from None
         if response.status_code == 204:
             return {}
         try:
@@ -771,6 +776,13 @@ class CloudApiClient:
                 "Cayu Cloud API returned an unsupported response.",
             )
         return result
+
+    def _refusal(self, error: CloudApiError) -> Exception:
+        """Cloud's refusal ``error``, or for a 401 what `ended_credential` makes of it."""
+
+        if error.status_code == 401 and self.ended_credential is not None:
+            return self.ended_credential(error)
+        return error
 
     def _send_with_login(
         self,
@@ -886,7 +898,9 @@ class CloudApiClient:
                                 api_key = replacement
                                 continue
                         if not 200 <= response.status_code < 300:
-                            raise _rejection(_bounded_error_response(response)) from None
+                            raise self._refusal(
+                                _rejection(_bounded_error_response(response))
+                            ) from None
                         digest = hashlib.sha256()
                         written = 0
                         for chunk in response.iter_bytes(_DOWNLOAD_CHUNK_BYTES):

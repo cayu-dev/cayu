@@ -1356,6 +1356,34 @@ the error is `device_authorization_refused` with WorkOS's HTTP status and error 
 the install's WorkOS environment allows device authorization (CLI sign-in) for the client named
 in the message.
 
+### An install with its own identity provider
+
+An install that signs people in with its own identity provider (OIDC) signs the CLI in through
+its portal when its `GET /v1/portal-config` offers `cli_sign_in`. Cayu uses that sign-in whenever
+it is offered, whoever signs people in, and WorkOS's device sign-in only on a WorkOS install that
+doesn't offer it. `cayu cloud login --api-url URL` then prints the portal's `/cli` address and a code on standard error, and opens the address
+unless `--no-browser` is given. The address never carries the code: type it on that page, check
+the device and the time shown there, and approve. The CLI asks for its token as often as Cloud
+allows, and less often when Cloud says to slow down. Cloud gives it an opaque token that acts as
+you, sent as the bearer of every request; no credential of the identity provider reaches the
+machine, and the token is never printed.
+
+The token is kept in the install's own `cli-session.json` (mode `0600`) beside its `context.json`,
+which names it as `cli_session_file`. The `auth.json` the context names as its `login_file` is
+not created, so an older Cayu reports that you aren't logged in rather than failing to read the
+login. `result.authentication` and `context show` report the identity provider's kind, such as
+`oidc`. The sign-in acts in one Organization: `--organization` naming another, and
+`organizations use`, are refused. It lasts at most 30 days, ending sooner after 7 days without
+use or when you revoke it in the portal; then run the login again. `cayu cloud logout` ends it at
+Cloud and deletes the file; if Cloud can't end it, the file is still deleted and `warnings` says
+so.
+When Cloud has ended it, for example after the person left the identity provider's group, the next command exits `2` with `login_required`, Cloud's reason and the login command to run, and the file is deleted. A WorkOS login to the same install replaces it the same way. If confirming the person or saving
+the sign-in fails, the new token is ended at Cloud before the error is reported.
+
+An identity-provider install whose Cloud doesn't offer `cli_sign_in` yet exits `2` with
+`cli_sign_in_unavailable`; use an Organization API key there. A code that expires before it is
+approved ends the login with `login_expired`, and a sign-in Cloud refuses with `login_denied`.
+
 ## Hosts to allow
 
 Behind a proxy or a sandbox allowlist (an assistant's sandbox, say), `cayu cloud hosts` lists

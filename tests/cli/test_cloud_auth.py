@@ -30,6 +30,7 @@ from cayu.cli._cloud_auth import (
     CloudAuthError,
     CloudAuthStore,
     DeviceAuthorization,
+    PortalSignIn,
     WorkOSDeviceAuthClient,
 )
 
@@ -202,11 +203,11 @@ def test_cloud_login_uses_production_despite_environment_endpoint(
 
     selected_api_urls: list[str] = []
 
-    def portal_config(client: WorkOSDeviceAuthClient) -> tuple[str, str]:
+    def sign_in(client: WorkOSDeviceAuthClient) -> PortalSignIn:
         selected_api_urls.append(client.api_url)
         raise CloudAuthError("login_unavailable", "Cayu Cloud login is unavailable.")
 
-    monkeypatch.setattr(WorkOSDeviceAuthClient, "portal_config", portal_config)
+    monkeypatch.setattr(WorkOSDeviceAuthClient, "sign_in", sign_in)
 
     assert main(["cloud", "login", "--no-browser"]) == 2
 
@@ -247,11 +248,11 @@ def test_cloud_login_without_endpoint_configuration_ignores_saved_nonproduction_
 
     selected_api_urls: list[str] = []
 
-    def portal_config(client: WorkOSDeviceAuthClient) -> tuple[str, str]:
+    def sign_in(client: WorkOSDeviceAuthClient) -> PortalSignIn:
         selected_api_urls.append(client.api_url)
         raise CloudAuthError("login_unavailable", "Cayu Cloud login is unavailable.")
 
-    monkeypatch.setattr(WorkOSDeviceAuthClient, "portal_config", portal_config)
+    monkeypatch.setattr(WorkOSDeviceAuthClient, "sign_in", sign_in)
 
     assert main(["cloud", "login", "--no-browser"]) == 2
 
@@ -2692,7 +2693,9 @@ def _browser_signs_in_to(monkeypatch, credentials, organization_id):
         refresh_token=f"refresh-{organization_id}",
     )
     monkeypatch.setattr(
-        WorkOSDeviceAuthClient, "portal_config", lambda _self: ("client_test", "127.0.0.1:9")
+        WorkOSDeviceAuthClient,
+        "sign_in",
+        lambda _self: PortalSignIn("workos", ("client_test", "127.0.0.1:9"), None),
     )
     monkeypatch.setattr(
         WorkOSDeviceAuthClient, "authorize_device", lambda _self, **_kw: _device_authorization()

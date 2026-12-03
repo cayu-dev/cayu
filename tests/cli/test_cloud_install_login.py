@@ -20,6 +20,7 @@ from cayu.cli._cloud_auth import (
     CloudAuthCredentials,
     CloudAuthStore,
     DeviceAuthorization,
+    PortalSignIn,
     WorkOSDeviceAuthClient,
 )
 
@@ -91,14 +92,14 @@ def _browser_signs_in(monkeypatch: pytest.MonkeyPatch, marker: str) -> list[str]
 
     signed_in: list[str] = []
 
-    def portal_config(client: WorkOSDeviceAuthClient) -> tuple[str, str]:
+    def sign_in(client: WorkOSDeviceAuthClient) -> PortalSignIn:
         signed_in.append(client.api_url)
-        return f"client_{marker}", "api.workos.example.test"
+        return PortalSignIn("workos", (f"client_{marker}", "api.workos.example.test"), None)
 
     def poll(client: WorkOSDeviceAuthClient, *_args: object, **_kwargs: object):
         return _credentials(client.api_url, marker)
 
-    monkeypatch.setattr(WorkOSDeviceAuthClient, "portal_config", portal_config)
+    monkeypatch.setattr(WorkOSDeviceAuthClient, "sign_in", sign_in)
     monkeypatch.setattr(
         WorkOSDeviceAuthClient,
         "authorize_device",

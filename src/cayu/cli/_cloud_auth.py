@@ -1,4 +1,4 @@
-"""WorkOS device authentication for the Cayu Cloud CLI."""
+"""WorkOS device authentication for the Cayu Cloud CLI, and how an install signs the CLI in."""
 
 from __future__ import annotations
 
@@ -46,6 +46,8 @@ _AUTH_TEXT_MAX_BYTES = 32_768
 _AUTH_REFRESH_STAGING_PREFIX = ".cayu-cloud-auth-refresh-"
 _WORKOS_ERROR_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _WORKOS_CLIENT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+#: A path `portal-config`'s `cli_sign_in` names: one under `/v1/` on the install's own address.
+CLI_SIGN_IN_PATH = re.compile(r"/v1/[a-z0-9_/-]{1,128}")
 
 
 class CloudAuthError(RuntimeError):
@@ -105,6 +107,28 @@ class DeviceAuthorization:
     verification_uri_complete: str
     expires_in: float
     interval: float
+
+
+@dataclass(frozen=True, slots=True)
+class CliSignInPaths:
+    """Where an install signs the CLI in through its portal (`portal-config`'s `cli_sign_in`),
+    each a path on the install's own address (`_cloud_cli_sign_in`)."""
+
+    device_path: str
+    token_path: str
+    logout_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class PortalSignIn:
+    """How an install signs the CLI in, as ``GET /v1/portal-config`` says."""
+
+    authentication: str | None
+    #: The WorkOS client id and sign-in host; None when the install doesn't sign in through WorkOS.
+    workos: tuple[str, str] | None
+    #: Signing in through the portal, which the CLI uses whenever it is offered, WorkOS installs
+    #: included; None where the install doesn't offer it.
+    cli_sign_in: CliSignInPaths | None
 
 
 class CloudAuthStore:
@@ -325,26 +349,9 @@ class WorkOSDeviceAuthClient:
             raise ValueError("API timeout must be positive.")
         self.timeout_seconds = timeout_seconds
 
-    def portal_config(self) -> tuple[str, str]:
-        """The install's WorkOS client id and sign-in host, which `cayu cloud login` uses."""
-
-        client_id, api_hostname = self._sign_in_settings()
-        if client_id is None or api_hostname is None:
-            raise CloudAuthError(
-                "workos_unavailable",
-                "This Cayu Cloud does not offer WorkOS CLI authentication.",
-            )
-        return client_id, api_hostname
-
-    def sign_in_host(self) -> str | None:
-        """The host a login signs in and renews at (`workos_api_hostname`), or None when this
-        Cayu Cloud offers no WorkOS sign-in. Read without a login, as `cayu cloud login` reads it."""
-
-        return self._sign_in_settings()[1]
-
-    def _sign_in_settings(self) -> tuple[str | None, str | None]:
-        """``GET /v1/portal-config``'s WorkOS client id and sign-in host; both None when the
-        install doesn't sign people in through WorkOS."""
+    def sign_in(self) -> PortalSignIn:
+        """How this install signs the CLI in (``GET /v1/portal-config``), which `cayu cloud
+        login` reads without a login."""
 
         response = self._request("GET", f"{self.api_url}/v1/portal-config")
         if not 200 <= response.status_code < 300:
@@ -360,12 +367,25 @@ class WorkOSDeviceAuthClient:
                 f"answered HTTP {response.status_code}.{hint}",
             )
         payload = _json_object(response)
-        if payload.get("authentication") != "workos":
-            return None, None
-        client_id = _required_string(payload, "workos_client_id")
-        api_hostname = _required_string(payload, "workos_api_hostname")
-        _workos_base_url(api_hostname)
-        return client_id, api_hostname
+        authentication = payload.get("authentication")
+        workos = None
+        if authentication == "workos":
+            client_id = _required_string(payload, "workos_client_id")
+            api_hostname = _required_string(payload, "workos_api_hostname")
+            _workos_base_url(api_hostname)
+            workos = (client_id, api_hostname)
+        return PortalSignIn(
+            authentication if isinstance(authentication, str) else None,
+            workos,
+            _cli_sign_in_paths(payload.get("cli_sign_in")),
+        )
+
+    def sign_in_host(self) -> str | None:
+        """The host a login signs in and renews at (`workos_api_hostname`), or None when this
+        Cayu Cloud offers no WorkOS sign-in. Read without a login, as `cayu cloud login` reads it."""
+
+        workos = self.sign_in().workos
+        return None if workos is None else workos[1]
 
     def authorize_device(
         self,
@@ -936,6 +956,25 @@ def _connection_failure(exc: BaseException) -> str:
             return "connection reset"
         cause = cause.__cause__ or cause.__context__
     return "connection failed"
+
+
+def _cli_sign_in_paths(value: Any) -> CliSignInPaths | None:
+    """`portal-config`'s `cli_sign_in`: None where the install doesn't offer it."""
+
+    if value is None:
+        return None
+    invalid = CloudAuthError(
+        "portal_config_invalid", "This Cayu Cloud's CLI sign-in settings are invalid."
+    )
+    if not isinstance(value, dict):
+        raise invalid
+    paths: list[str] = []
+    for key in ("device_path", "token_path", "logout_path"):
+        path = value.get(key)
+        if not isinstance(path, str) or CLI_SIGN_IN_PATH.fullmatch(path) is None:
+            raise invalid
+        paths.append(path)
+    return CliSignInPaths(*paths)
 
 
 def _workos_payload(response: httpx.Response) -> dict[str, Any] | None:

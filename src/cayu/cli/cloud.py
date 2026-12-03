@@ -47,6 +47,7 @@ from cayu.cli._cloud_api import (
 )
 from cayu.cli._cloud_api_keys import add_api_keys_parser, api_keys_command
 from cayu.cli._cloud_auth import (
+    CliSignInPaths,
     CloudAuthCredentials,
     CloudAuthError,
     CloudAuthStore,
@@ -56,6 +57,14 @@ from cayu.cli._cloud_auth import (
     forget_organization_credentials,
     fresh_cloud_credentials,
     switch_cloud_organization,
+)
+from cayu.cli._cloud_cli_sign_in import (
+    CLI_SESSION_FILE,
+    CliSession,
+    CliSessionStore,
+    CliToken,
+    CloudCliSignInClient,
+    device_name,
 )
 from cayu.cli._cloud_compass import CompassWriteError, add_compass_parser, compass_command
 from cayu.cli._cloud_compass_grants import WRITES as COMPASS_GRANT_WRITES
@@ -3270,7 +3279,31 @@ def _login(arguments: argparse.Namespace) -> dict[str, Any]:
         api_url=api_url,
         timeout_seconds=arguments.timeout_seconds,
     )
-    client_id, api_hostname = auth.portal_config()
+    sign_in = auth.sign_in()
+    # The portal's sign-in whenever Cloud offers it, whoever signs people in; WorkOS's own device
+    # sign-in only on a WorkOS install that doesn't.
+    if sign_in.cli_sign_in is not None:
+        result = _portal_login(arguments, api_url, sign_in.cli_sign_in)
+        if install is None:
+            # Production's WorkOS login lives in the default login file, which commands fall
+            # back to without a context; the portal sign-in replaces it, so it goes too.
+            store.delete()
+            forget_organization_credentials(store)
+            end_kept_sign_ins(store.path)
+        return result
+    if sign_in.workos is None:
+        if sign_in.authentication in {None, "api_key"}:
+            raise CloudAuthError(
+                "workos_unavailable",
+                "This Cayu Cloud does not offer WorkOS CLI authentication.",
+            )
+        raise CloudAuthError(
+            "cli_sign_in_unavailable",
+            f"This Cayu Cloud signs people in with its own identity provider "
+            f"({terminal_safe(str(sign_in.authentication))}) but doesn't sign the CLI in yet; update "
+            "Cayu Cloud, or use an Organization API key.",
+        )
+    client_id, api_hostname = sign_in.workos
     authorization = auth.authorize_device(
         client_id=client_id,
         api_hostname=api_hostname,
@@ -3301,6 +3334,12 @@ def _login(arguments: argparse.Namespace) -> dict[str, Any]:
     if install is not None:
         _create_install_directory(install)
     store.save(credentials)
+    # A CLI sign-in through the portal kept for this install before is replaced by this login:
+    # ended at Cloud and deleted, so its token doesn't stay live beside it.
+    _, replaced_warning = _end_cli_session(
+        CliSessionStore(_install_directory(api_url) / CLI_SESSION_FILE),
+        timeout_seconds=arguments.timeout_seconds,
+    )
     # The earlier login's Agent sign-ins may be another person's or Organization's.
     end_kept_sign_ins(store.path)
     if install is None:
@@ -3323,7 +3362,7 @@ def _login(arguments: argparse.Namespace) -> dict[str, Any]:
         )
         _activate_context(context_path)
         context_file = context_path
-    return {
+    result: dict[str, Any] = {
         "operation": "login",
         "result": {
             "api_url": api_url,
@@ -3337,6 +3376,157 @@ def _login(arguments: argparse.Namespace) -> dict[str, Any]:
             "user_id": credentials.user_id,
         },
     }
+    if replaced_warning is not None:
+        result["warnings"] = [replaced_warning]
+    return result
+
+
+def _portal_login(
+    arguments: argparse.Namespace, api_url: str, paths: CliSignInPaths
+) -> dict[str, Any]:
+    """`cayu cloud login` where Cloud offers its portal sign-in: the person types the
+    code the CLI shows on the portal's `/cli` page, and the CLI keeps the Cloud token it then
+    gets in the install's own `cli-session.json` (`_cloud_cli_sign_in`)."""
+
+    client = CloudCliSignInClient(api_url=api_url, timeout_seconds=arguments.timeout_seconds)
+    started = client.start(paths, client_name=device_name())
+    print(
+        f"Open {started.verification_uri} and enter code: {started.user_code}",
+        file=sys.stderr,
+    )
+    if not arguments.no_browser:
+        # Never with the code in the address: the person types it, so a link alone signs no one in.
+        webbrowser.open(started.verification_uri)
+    token = client.wait_for_token(paths, started)
+    try:
+        return _keep_cli_session(arguments, api_url, paths, token)
+    except Exception:
+        # Nothing usable is kept, so the token Cloud gave is ended rather than left to idle out.
+        with contextlib.suppress(CloudAuthError):
+            client.logout(access_token=token.access_token, logout_path=paths.logout_path)
+        raise
+
+
+def _keep_cli_session(
+    arguments: argparse.Namespace, api_url: str, paths: CliSignInPaths, token: CliToken
+) -> dict[str, Any]:
+    """Confirm who Cloud signed in with ``token``, then keep it as the install's login."""
+
+    identity = CloudApiClient(
+        api_url=api_url, api_key=token.access_token, timeout_seconds=arguments.timeout_seconds
+    ).request("GET", "/v1/me")
+    try:
+        session = CliSession(
+            api_url=api_url,
+            access_token=token.access_token,
+            session_id=token.session_id,
+            expires_at=time.time() + token.expires_in,
+            logout_path=paths.logout_path,
+            authentication=identity.get("authentication", ""),
+            organization_id=identity.get("organization_id", ""),
+            user_id=identity.get("user_id", ""),
+        )
+    except ValueError:
+        session = None
+    if session is None or session.authentication == "api_key":
+        raise CloudAuthError("login_failed", "Cayu Cloud rejected the CLI sign-in identity.")
+    if arguments.organization not in {None, session.organization_id}:
+        raise CloudAuthError(
+            "organization_unavailable",
+            f"This sign-in acts in Organization {terminal_safe(session.organization_id)}, not "
+            f"{terminal_safe(arguments.organization)}; it was ended.",
+        )
+    install = _install_directory(api_url)
+    _create_install_directory(install)
+    sessions = CliSessionStore(install / CLI_SESSION_FILE)
+    # A sign-in kept here from before is replaced; it is ended rather than left to idle out.
+    _end_cli_session(sessions, timeout_seconds=arguments.timeout_seconds)
+    # A WorkOS login kept here from before would be another person's, or a stale one.
+    login = CloudAuthStore(install / _INSTALL_LOGIN_FILE)
+    login.delete()
+    forget_organization_credentials(login)
+    end_kept_sign_ins(login.path)
+    sessions.save(session)
+    context_path = install / _INSTALL_CONTEXT_FILE
+    try:
+        _write_private_json(
+            context_path,
+            {
+                "api_url": api_url,
+                "cli_session_file": CLI_SESSION_FILE,
+                # The WorkOS login file stays named and absent, so an older CLI, which doesn't
+                # read `cli_session_file`, finds no login instead of failing.
+                "login_file": _INSTALL_LOGIN_FILE,
+                "schema_version": 1,
+                "status": "ready",
+            },
+        )
+        _activate_context(context_path)
+    except Exception:
+        # The token is about to be ended; a file still holding it would only be refused later.
+        with contextlib.suppress(CloudAuthError):
+            sessions.delete()
+        raise
+    return {
+        "operation": "login",
+        "result": {
+            "api_url": api_url,
+            "authentication": session.authentication,
+            "context": str(context_path),
+            "context_file": str(context_path),
+            "organization_id": session.organization_id,
+            "status": "signed_in",
+            "user_id": session.user_id,
+        },
+    }
+
+
+def _context_cli_session(context_path: Path, context: dict[str, Any]) -> CliSessionStore | None:
+    """Where a context keeps its CLI sign-in through the portal, or None when it has none."""
+
+    if "cli_session_file" not in context:
+        return None
+    return CliSessionStore(_context_file_path(context_path, str(context["cli_session_file"])))
+
+
+def _require_cli_session_for(session: CliSession, *, api_url: str) -> CliSession:
+    """The saved CLI sign-in, made for the Cloud at ``api_url`` and not yet ended."""
+
+    login = _login_command(api_url)
+    if session.api_url != api_url:
+        raise CloudAuthError(
+            "login_api_mismatch",
+            f"The saved sign-in belongs to another Cayu Cloud; run `{login}`.",
+        )
+    if session.expires_at <= time.time():
+        raise CloudAuthError("login_expired", f"The Cayu Cloud sign-in ended; run `{login}`.")
+    return session
+
+
+def _end_cli_session(
+    sessions: CliSessionStore, *, timeout_seconds: float
+) -> tuple[bool, str | None]:
+    """End the CLI sign-in kept at ``sessions`` at Cloud and delete it here: whether there was
+    one, and a warning when Cloud couldn't end it."""
+
+    try:
+        session = sessions.load()
+    except CloudAuthError:
+        session = None
+    warning = None
+    if session is not None:
+        try:
+            ended = CloudCliSignInClient(
+                api_url=session.api_url, timeout_seconds=timeout_seconds
+            ).logout(access_token=session.access_token, logout_path=session.logout_path)
+        except CloudAuthError:
+            ended = False
+        if not ended:
+            warning = (
+                f"{session.api_url} couldn't end this CLI sign-in, so it was only removed here; "
+                "it ends after 7 days without use, or revoke it on the portal's /cli page."
+            )
+    return sessions.delete(), warning
 
 
 def _confirm_login_identity(
@@ -3386,7 +3576,18 @@ def _organizations(client: CloudApiClient) -> dict[str, Any]:
 def _use_organization(arguments: argparse.Namespace, organization_id: str) -> dict[str, Any]:
     """Switch the saved login to ``organization_id`` and confirm Cloud sees it there."""
 
-    store, api_url, warning, _ = _selected_login(arguments.context)
+    store, api_url, warning, context_path = _selected_login(arguments.context)
+    sessions = (
+        None
+        if context_path is None
+        else _context_cli_session(context_path, _read_context(context_path))
+    )
+    if sessions is not None and sessions.load() is not None:
+        raise CloudAuthError(
+            "organization_switch_unavailable",
+            "A CLI sign-in through the portal acts in its one Organization; to act in another, "
+            "use an API key of that Organization.",
+        )
     _require_login_for(store.load(), api_url=api_url)
     credentials = switch_cloud_organization(
         store, organization_id, timeout_seconds=arguments.timeout_seconds
@@ -3588,6 +3789,10 @@ def _context_login(context_path: Path, context: dict[str, Any]) -> CloudAuthStor
 def _require_context_credential(context_path: Path, context: dict[str, Any]) -> str:
     """Check that the context's API key or login is there; its kind of authentication."""
 
+    sessions = _context_cli_session(context_path, context)
+    session = None if sessions is None else sessions.load()
+    if session is not None:
+        return _require_cli_session_for(session, api_url=_context_api_url(context)).authentication
     store = _context_login(context_path, context)
     if store is None:
         _read_api_key_file(_context_file_path(context_path, str(context["api_key_file"])))
@@ -3694,6 +3899,22 @@ def _logout(arguments: argparse.Namespace) -> dict[str, Any]:
     """
 
     store, api_url, warning, context_path = _selected_login(arguments.context)
+    sessions = (
+        None
+        if context_path is None
+        else _context_cli_session(context_path, _read_context(context_path))
+    )
+    if sessions is not None:
+        # A CLI sign-in through the portal is ended at Cloud too, then deleted here.
+        session_signed_out, session_warning = _end_cli_session(
+            sessions, timeout_seconds=arguments.timeout_seconds
+        )
+        if session_signed_out:
+            result = _logout_result(api_url, sessions.path, signed_out=True)
+            warnings = [text for text in (warning, session_warning) if text is not None]
+            if warnings:
+                result["warnings"] = warnings
+            return result
     if context_path is not None and not _own_install_login(store.path, context_path):
         try:
             credentials = store.load()
@@ -3713,18 +3934,22 @@ def _logout(arguments: argparse.Namespace) -> dict[str, Any]:
     # Then the Agent sign-ins kept beside it: with the login gone first, a command still running
     # can neither open a new one nor keep one (`_cloud_agent_sign_ins.login_is_current`).
     end_kept_sign_ins(store.path)
-    result: dict[str, Any] = {
+    result = _logout_result(api_url, store.path, signed_out=signed_out)
+    if warning is not None:
+        result["warnings"] = [warning]
+    return result
+
+
+def _logout_result(api_url: str, login: Path, *, signed_out: bool) -> dict[str, Any]:
+    return {
         "operation": "logout",
         "result": {
             "api_url": api_url,
-            "login": str(store.path),
+            "login": str(login),
             "signed_out": signed_out,
             "status": "signed_out",
         },
     }
-    if warning is not None:
-        result["warnings"] = [warning]
-    return result
 
 
 def _activate_context(context_path: Path) -> dict[str, Any]:
@@ -8143,6 +8368,11 @@ def _cloud_client(
                 "an explicit API key for that Cayu Cloud or select a matching context.",
             )
         assert context_path is not None
+        sessions = _context_cli_session(context_path, context)
+        if sessions is not None and (session := sessions.load()) is not None:
+            return _cli_session_client(
+                arguments, sessions, session, api_url=context_api_url, organization=organization
+            )
         install_login = _context_login(context_path, context)
         if install_login is not None:
             return _login_client(
@@ -8195,6 +8425,47 @@ def member_client(*, timeout_seconds: float) -> CloudApiClient | None:
         if exc.category == "login_required":
             return None
         raise
+
+
+def _cli_session_client(
+    arguments: argparse.Namespace,
+    sessions: CliSessionStore,
+    session: CliSession,
+    *,
+    api_url: str,
+    organization: str | None,
+) -> CloudApiClient:
+    """A client signed in with the CLI sign-in ``session``, which acts in its one Organization."""
+
+    _require_cli_session_for(session, api_url=api_url)
+    if organization not in {None, session.organization_id}:
+        raise CloudAuthError(
+            "organization_unavailable",
+            f"This sign-in acts in Organization {terminal_safe(session.organization_id)} only, "
+            f"not {terminal_safe(str(organization))}.",
+        )
+
+    def ended(error: CloudApiError) -> Exception:
+        # Cloud ended the sign-in (revoked, idle, or refused by the identity provider). It can't
+        # be renewed, so its file goes, unless another login has replaced it meanwhile, and the
+        # next command says to sign in.
+        with contextlib.suppress(CloudAuthError):
+            if sessions.holds(session):
+                sessions.delete()
+        reason = "" if error.detail is None else f" {error.detail}"
+        code = "" if error.code is None else f" ({error.code})"
+        return CloudAuthError(
+            "login_required",
+            f"Cayu Cloud ended this CLI sign-in{code}.{reason} Sign in again with "
+            f"`{_login_command(api_url)}`.",
+        )
+
+    return CloudApiClient(
+        api_url=api_url,
+        api_key=session.access_token,
+        timeout_seconds=arguments.timeout_seconds,
+        ended_credential=ended,
+    )
 
 
 def _login_client(
