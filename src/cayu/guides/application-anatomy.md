@@ -281,9 +281,11 @@ PostgreSQL when multiple active processes need sustained write concurrency.
 
 ## Dependency boundary
 
-Generated production dependencies use `cayu[postgres,server]`, so any project can
-switch to PostgreSQL through `CAYU_DATABASE_URL` and run `cayu serve` in its
-deployment. Non-service presets also set `[tool.cayu.serve].auth` to
+Generated production dependencies use `cayu[otel,postgres,server]`, so any project can
+switch to PostgreSQL through `CAYU_DATABASE_URL`, run `cayu serve` in its
+deployment, and export traces and counts over OTLP once `OTEL_EXPORTER_OTLP_ENDPOINT`
+names a collector (`configuration/runtime.py` builds
+`OpenTelemetryEventSink.from_environment()`). Non-service presets also set `[tool.cayu.serve].auth` to
 `cayu.server.environment_auth:OPERATOR_BASIC_AUTH`, so a deployed `cayu serve`
 authenticates operators with `CAYU_OPERATOR_USERNAME` and `CAYU_OPERATOR_PASSWORD`
 and refuses to start without them. Interactive console support

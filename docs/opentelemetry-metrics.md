@@ -29,6 +29,29 @@ SDK reads `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` and
 `OTEL_METRIC_EXPORT_INTERVAL`. To use a provider that `opentelemetry-instrument`
 configured, pass `opentelemetry.metrics.get_meter_provider()`.
 
+## From the environment
+
+`OpenTelemetryEventSink.from_environment()` builds the sink, its tracer and its meter
+provider from the standard variables, with OTLP over HTTP. It returns `None` when
+`OTEL_EXPORTER_OTLP_ENDPOINT` is unset (or `OTEL_SDK_DISABLED` is `true`), so an
+application can call it unconditionally:
+
+```python
+sink = OpenTelemetryEventSink.from_environment()
+sinks = [] if sink is None else [sink]
+app = CayuApp(event_sinks=sinks, owned_resources=sinks)
+```
+
+Projects made with `cayu new` do this in `configuration/runtime.py` and depend on
+`cayu[otel]`, so setting the variables in a deployment turns export on with no code.
+`OTEL_TRACES_EXPORTER=none` or `OTEL_METRICS_EXPORTER=none` turns one signal off;
+another exporter or an OTLP protocol other than `http/protobuf` is refused (each
+signal's own `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` or `..._METRICS_PROTOCOL` wins over
+the general one, and a signal that is off isn't checked). The providers are the sink's
+own, not the global ones. `aclose()` flushes and stops them: hand the sink to the app in
+`owned_resources`, as generated projects do, so a graceful stop sends the last spans and
+counts.
+
 ## Metrics
 
 | Name | Kind | Unit | Labels |

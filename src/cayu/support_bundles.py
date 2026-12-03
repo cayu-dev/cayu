@@ -129,6 +129,7 @@ _OPTIONAL_DISTRIBUTIONS = (
     "ipython",
     "openai-codex",
     "opentelemetry-api",
+    "opentelemetry-exporter-otlp-proto-http",
     "opentelemetry-sdk",
     "pillow",
     "playwright",

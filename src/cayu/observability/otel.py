@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import importlib
+import os
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime
@@ -176,6 +178,38 @@ def _import_otel(module_name: str) -> ModuleType | Any:
         ) from exc
 
 
+# The OTLP transport `from_environment()` builds: the specification's default
+# protocol, and the exporter the `otel` extra installs.
+_OTLP_PROTOCOL = "http/protobuf"
+
+
+def _require_http_protocol(signal: str) -> None:
+    """Refuse a signal whose effective OTLP protocol isn't the one the exporter speaks."""
+
+    for name in (f"OTEL_EXPORTER_OTLP_{signal}_PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL"):
+        protocol = os.environ.get(name, "").strip()
+        if not protocol:
+            continue
+        if protocol != _OTLP_PROTOCOL:
+            raise ValueError(
+                f"{name}={protocol!r} is not supported: "
+                f"OpenTelemetryEventSink.from_environment() exports {_OTLP_PROTOCOL}."
+            )
+        return
+
+
+def _signal_enabled(name: str) -> bool:
+    """Read ``OTEL_TRACES_EXPORTER``/``OTEL_METRICS_EXPORTER``: ``otlp`` (the default) or ``none``."""
+
+    value = os.environ.get(name, "").strip().lower() or "otlp"
+    if value not in {"otlp", "none"}:
+        raise ValueError(
+            f"{name}={value!r} is not supported: "
+            "OpenTelemetryEventSink.from_environment() exports otlp or none."
+        )
+    return value == "otlp"
+
+
 class _SessionSpans:
     """Open spans for one session: the root, the in-flight model step, and tools.
 
@@ -312,11 +346,85 @@ class OpenTelemetryEventSink(EventSink):
         self._timing_contexts: OrderedDict[tuple[str, str | None], Any] = OrderedDict()
         self._pending_timing: deque[tuple[RuntimeTimingRecord, str, tuple[str, ...]]] = deque()
         self._evicted_sessions = 0
+        # Providers from_environment() built for this sink; the app passed none.
+        self._owned_providers: tuple[Any, ...] = ()
         # Metrics are off unless the app passes its own meter provider; the sink
         # never falls back to the global one or picks an exporter.
         self._metrics = (
             None if meter_provider is None else _SinkMetrics(meter_provider.get_meter(tracer_name))
         )
+
+    @classmethod
+    def from_environment(
+        cls, *, redactor: SecretRedactor | None = None
+    ) -> OpenTelemetryEventSink | None:
+        """Build a sink that exports traces and metrics over OTLP, set by ``OTEL_*``.
+
+        Returns ``None`` when ``OTEL_EXPORTER_OTLP_ENDPOINT`` is unset or
+        ``OTEL_SDK_DISABLED`` is ``true``, so an application can call it
+        unconditionally. Otherwise it builds its own tracer and meter providers (it
+        never touches the global ones) with the OTLP over HTTP exporters. The
+        OpenTelemetry SDK reads the rest of the standard variables itself:
+        ``OTEL_SERVICE_NAME`` and ``OTEL_RESOURCE_ATTRIBUTES`` for the resource,
+        ``OTEL_EXPORTER_OTLP_*`` for the exporters, ``OTEL_METRIC_EXPORT_INTERVAL``
+        and ``OTEL_BSP_*`` for batching. ``OTEL_TRACES_EXPORTER`` or
+        ``OTEL_METRICS_EXPORTER`` set to ``none`` turns that signal off. :meth:`aclose`
+        flushes and stops the providers; the app that owns the sink closes it.
+        """
+
+        if not os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip():
+            return None
+        if os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true":
+            return None
+        traces = _signal_enabled("OTEL_TRACES_EXPORTER")
+        metrics = _signal_enabled("OTEL_METRICS_EXPORTER")
+        # Each exported signal's own protocol, else the general one, as the SDK reads them.
+        for signal, enabled in (("TRACES", traces), ("METRICS", metrics)):
+            if enabled:
+                _require_http_protocol(signal)
+        if not traces and not metrics:
+            return None
+        resource = _import_otel("opentelemetry.sdk.resources").Resource.create()
+        if traces:
+            sdk_trace = _import_otel("opentelemetry.sdk.trace")
+            span_export = _import_otel("opentelemetry.sdk.trace.export")
+            span_exporter = _import_otel(
+                "opentelemetry.exporter.otlp.proto.http.trace_exporter"
+            ).OTLPSpanExporter()
+            tracer_provider = sdk_trace.TracerProvider(resource=resource)
+            tracer_provider.add_span_processor(span_export.BatchSpanProcessor(span_exporter))
+            tracer = tracer_provider.get_tracer(DEFAULT_TRACER_NAME)
+        else:
+            tracer = _import_otel("opentelemetry.trace").NoOpTracer()
+        owned: list[Any] = [] if not traces else [tracer_provider]
+        meter_provider = None
+        if metrics:
+            sdk_metrics = _import_otel("opentelemetry.sdk.metrics")
+            metric_export = _import_otel("opentelemetry.sdk.metrics.export")
+            metric_exporter = _import_otel(
+                "opentelemetry.exporter.otlp.proto.http.metric_exporter"
+            ).OTLPMetricExporter()
+            meter_provider = sdk_metrics.MeterProvider(
+                resource=resource,
+                metric_readers=[metric_export.PeriodicExportingMetricReader(metric_exporter)],
+            )
+            owned.append(meter_provider)
+        sink = cls(tracer=tracer, redactor=redactor, meter_provider=meter_provider)
+        sink._owned_providers = tuple(owned)
+        return sink
+
+    async def aclose(self) -> None:
+        """Flush and stop the providers ``from_environment()`` built; nothing otherwise.
+
+        A graceful stop (``cayu serve`` on SIGTERM) ends the process without running
+        the SDK's exit hooks, so an app that owns this sink closes it with the app
+        (``CayuApp(owned_resources=...)``) and the last spans and counts are sent.
+        """
+
+        providers, self._owned_providers = self._owned_providers, ()
+        for provider in providers:
+            # The SDK's shutdown blocks on the export; keep it off the event loop.
+            await asyncio.to_thread(provider.shutdown)
 
     @property
     def evicted_sessions(self) -> int:

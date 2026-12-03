@@ -105,13 +105,16 @@ def build_app(
             knowledge_review_namespace=runtime.knowledge_review_namespace,
             request_footprint=runtime.request_footprint,
             enable_logging=runtime.enable_logging,
+            event_sinks=runtime.event_sinks,
             tool_result_projection_policy=build_tool_result_projection_policy(),
-            # The app closes the stores built here, and whatever the caller
+            # The app closes the stores built here, the event sinks it was
+            # given (which flush their telemetry), and whatever the caller
             # handed over, once aclose() settles; other injected stores stay
             # with their caller.
             owned_resources=(
                 *owned_resources,
                 *(() if stores.configured is None else (stores.configured,)),
+                *runtime.event_sinks,
             ),
         )
         selected_provider = provider if provider is not None else configured_provider()
@@ -738,6 +741,7 @@ from dataclasses import dataclass
 
 from cayu import CayuConfig
 from cayu.context import RequestFootprintConfig
+from cayu.observability import EventSink, OpenTelemetryEventSink
 
 from configuration.settings import (
     configured_memory_evidence_key,
@@ -748,6 +752,7 @@ from configuration.settings import (
 class RuntimeOptions:
     config: CayuConfig
     enable_logging: bool
+    event_sinks: tuple[EventSink, ...]
     knowledge_review_namespace: str | None
     request_footprint: RequestFootprintConfig
 
@@ -758,9 +763,17 @@ def build_runtime_options() -> RuntimeOptions:
     return RuntimeOptions(
         config=CayuConfig(),
         enable_logging=__ENABLE_LOGGING__,
+        event_sinks=_environment_event_sinks(),
         knowledge_review_namespace=__KNOWLEDGE_NAMESPACE_LITERAL__,
         request_footprint=_request_footprint_config(),
     )
+
+
+def _environment_event_sinks() -> tuple[EventSink, ...]:
+    """Export traces and counts over OTLP when OTEL_EXPORTER_OTLP_ENDPOINT is set."""
+
+    sink = OpenTelemetryEventSink.from_environment()
+    return () if sink is None else (sink,)
 
 
 def _request_footprint_config() -> RequestFootprintConfig:

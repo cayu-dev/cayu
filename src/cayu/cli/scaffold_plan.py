@@ -919,7 +919,9 @@ def _plan_environment(plan: ApplicationPlan) -> tuple[str, ...]:
 def _plan_dependencies(plan: ApplicationPlan) -> tuple[str, ...]:
     # Every project can switch to PostgreSQL through CAYU_DATABASE_URL.
     # Every preset is served with `cayu serve`, which needs the server extra.
-    dependencies = {"cayu[postgres,server]"}
+    # The otel extra lets configuration/runtime.py export over OTLP when the
+    # environment names a collector.
+    dependencies = {"cayu[otel,postgres,server]"}
     for kind, name in (
         ("provider", plan.provider),
         ("execution", plan.execution),

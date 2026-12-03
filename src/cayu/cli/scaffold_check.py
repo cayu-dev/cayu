@@ -342,7 +342,13 @@ def check_scaffold_capabilities(
         any(agent.context_policy == "AutomaticRecallContextPolicy" for agent in manifest.agents),
         model_facing=True,
     )
-    compare("observability", "runtime.event_sinks", bool(manifest.runtime.event_sinks))
+    # Every project builds the OTLP sink when OTEL_EXPORTER_OTLP_ENDPOINT is set
+    # (configuration/runtime.py): deployment configuration, not the capability.
+    compare(
+        "observability",
+        "runtime.event_sinks",
+        any(sink != "OpenTelemetryEventSink" for sink in manifest.runtime.event_sinks),
+    )
     # Approval coverage can belong to an independently generated external-tool
     # slice. It does not prove that the starter's approvals capability was
     # restored; preserve that supported extension boundary.

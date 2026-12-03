@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import importlib
 import json
 import sys
@@ -34,6 +35,54 @@ def test_complete_generated_project_has_no_scaffold_findings(
     project = tmp_path / "project"
 
     assert check_declared_scaffold(project, _generated_manifest(project)) == ()
+
+
+@pytest.mark.parametrize("exclusions", ((), ("observability",)))
+def test_a_collector_in_the_environment_adds_its_sink_without_capability_drift(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    exclusions: tuple[str, ...],
+) -> None:
+    pytest.importorskip("opentelemetry.exporter.otlp.proto.http")
+    command = ["new", "project", "--dir", str(tmp_path)]
+    for capability in exclusions:
+        command.extend(("--without", capability))
+    assert main(command) == 0
+    capsys.readouterr()
+    project = tmp_path / "project"
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9")
+    manifest = _generated_manifest(project)
+
+    assert "OpenTelemetryEventSink" in manifest.runtime.event_sinks
+    assert check_declared_scaffold(project, manifest) == ()
+
+
+def test_the_app_closes_the_environments_sink_so_it_flushes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("opentelemetry.exporter.otlp.proto.http")
+    from cayu.observability import OpenTelemetryEventSink
+
+    assert main(["new", "project", "--dir", str(tmp_path)]) == 0
+    capsys.readouterr()
+    project = tmp_path / "project"
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9")
+    closed: list[OpenTelemetryEventSink] = []
+    real_aclose = OpenTelemetryEventSink.aclose
+
+    async def recording_aclose(sink: OpenTelemetryEventSink) -> None:
+        closed.append(sink)
+        await real_aclose(sink)
+
+    monkeypatch.setattr(OpenTelemetryEventSink, "aclose", recording_aclose)
+    with project_context(project):
+        app = importlib.import_module("app").build_app()
+        asyncio.run(app.aclose())
+
+    assert len(closed) == 1
 
 
 @pytest.mark.parametrize(

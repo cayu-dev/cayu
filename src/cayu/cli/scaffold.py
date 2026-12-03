@@ -3095,7 +3095,9 @@ def _rendered_preset_files(
     )
     # Every project can switch to PostgreSQL through CAYU_DATABASE_URL.
     # Every preset is served with `cayu serve`, which needs the server extra at runtime.
-    runtime_extra = "[postgres,server]"
+    # The otel extra lets configuration/runtime.py export over OTLP when the
+    # environment names a collector.
+    runtime_extra = "[otel,postgres,server]"
     dev_dependencies = ["pytest"]
     if plan.preset == "service" or (plan.preset == "coding" and plan.execution == "docker"):
         dev_dependencies.append("ruff>=0.15.15,<0.16")

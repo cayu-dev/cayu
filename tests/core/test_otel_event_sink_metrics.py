@@ -481,3 +481,159 @@ def test_approvals_count_per_call_that_needed_one() -> None:
         _labels(agent="a", tool="send", approval="denied"): 1,
         _labels(agent="a", tool="post", approval="denied"): 1,
     }
+
+
+class _Collector:
+    """A local OTLP/HTTP endpoint that keeps each request body by path."""
+
+    def __init__(self) -> None:
+        import http.server
+        import threading
+
+        received: dict[str, list[bytes]] = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                received.setdefault(self.path, []).append(body)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-protobuf")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args: object) -> None:
+                return None
+
+        self.received = received
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.endpoint = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+_OTEL_VARIABLES = (
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+    "OTEL_SDK_DISABLED",
+    "OTEL_TRACES_EXPORTER",
+    "OTEL_METRICS_EXPORTER",
+    "OTEL_SERVICE_NAME",
+    "OTEL_RESOURCE_ATTRIBUTES",
+)
+
+
+@pytest.fixture
+def otel_environment(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    for name in _OTEL_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
+
+
+def test_from_environment_is_none_without_an_endpoint(
+    otel_environment: pytest.MonkeyPatch,
+) -> None:
+    assert OpenTelemetryEventSink.from_environment() is None
+    otel_environment.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9")
+    otel_environment.setenv("OTEL_SDK_DISABLED", "true")
+    assert OpenTelemetryEventSink.from_environment() is None
+    otel_environment.delenv("OTEL_SDK_DISABLED")
+    otel_environment.setenv("OTEL_TRACES_EXPORTER", "none")
+    otel_environment.setenv("OTEL_METRICS_EXPORTER", "none")
+    assert OpenTelemetryEventSink.from_environment() is None
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
+        ("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "http/json"),
+        ("OTEL_TRACES_EXPORTER", "console"),
+    ],
+)
+def test_from_environment_refuses_a_transport_it_does_not_build(
+    otel_environment: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    otel_environment.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9")
+    otel_environment.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        OpenTelemetryEventSink.from_environment()
+
+
+def test_from_environment_reads_each_enabled_signals_own_protocol(
+    otel_environment: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("opentelemetry.exporter.otlp.proto.http")
+    otel_environment.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9")
+    otel_environment.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+    otel_environment.setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf")
+    otel_environment.setenv("OTEL_METRICS_EXPORTER", "none")
+    # Traces override the general protocol; metrics are off, so their protocol isn't read.
+    sink = OpenTelemetryEventSink.from_environment()
+    assert sink is not None
+    asyncio.run(sink.aclose())
+    otel_environment.delenv("OTEL_METRICS_EXPORTER")
+    with pytest.raises(ValueError, match="OTEL_EXPORTER_OTLP_PROTOCOL"):
+        OpenTelemetryEventSink.from_environment()
+
+
+def test_from_environment_exports_traces_and_counts_with_the_resource(
+    otel_environment: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("opentelemetry.exporter.otlp.proto.http")
+    from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
+        ExportMetricsServiceRequest,
+    )
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+        ExportTraceServiceRequest,
+    )
+
+    collector = _Collector()
+    try:
+        otel_environment.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.endpoint)
+        otel_environment.setenv("OTEL_SERVICE_NAME", "example-agent")
+        otel_environment.setenv("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment=test")
+        sink = OpenTelemetryEventSink.from_environment()
+        assert sink is not None
+        _run_session(sink)
+        # Closing the sink flushes its providers, as the app does when it closes;
+        # a second close does nothing.
+        asyncio.run(sink.aclose())
+        asyncio.run(sink.aclose())
+    finally:
+        collector.close()
+
+    def resource(attributes: Any) -> dict[str, str]:
+        return {item.key: item.value.string_value for item in attributes}
+
+    traces = [
+        ExportTraceServiceRequest.FromString(body) for body in collector.received["/v1/traces"]
+    ]
+    spans = [
+        (resource(spans.resource.attributes), span.name)
+        for request in traces
+        for spans in request.resource_spans
+        for scope in spans.scope_spans
+        for span in scope.spans
+    ]
+    assert spans
+    assert all(
+        found["service.name"] == "example-agent" and found["deployment.environment"] == "test"
+        for found, _ in spans
+    )
+    metrics = [
+        ExportMetricsServiceRequest.FromString(body) for body in collector.received["/v1/metrics"]
+    ]
+    names = {
+        metric.name
+        for request in metrics
+        for resource_metrics in request.resource_metrics
+        if resource(resource_metrics.resource.attributes)["service.name"] == "example-agent"
+        for scope in resource_metrics.scope_metrics
+        for metric in scope.metrics
+    }
+    assert {otel.CAYU_TOOL_CALLS, otel.CAYU_TOOL_APPROVALS, otel.CAYU_TOOL_POLICY_BLOCKS} <= names

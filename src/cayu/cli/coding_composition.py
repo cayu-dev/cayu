@@ -1355,6 +1355,7 @@ def build_coding_app(
         app = CayuApp(
             config=runtime.config,
             enable_logging=runtime.enable_logging,
+            event_sinks=runtime.event_sinks,
             session_store=selected_session_store,
             task_store=selected_task_store,
             knowledge_store=selected_knowledge_store,
@@ -1364,7 +1365,11 @@ def build_coding_app(
             budget_ledger=budget_ledger,
             # The app closes the stores built here once aclose() settles;
             # injected stores stay with their caller.
-            owned_resources=() if stores.configured is None else (stores.configured,),
+            owned_resources=(
+                *(() if stores.configured is None else (stores.configured,)),
+                # The environment's event sinks flush their telemetry on close.
+                *runtime.event_sinks,
+            ),
         )
         selected_provider = provider if provider is not None else configured_provider()
         app.register_provider(selected_provider, default=True)
@@ -4160,6 +4165,7 @@ def build_coding_composition(
         app = CayuApp(
             config=runtime.config,
             enable_logging=runtime.enable_logging,
+            event_sinks=runtime.event_sinks,
             session_store=selected_session_store,
             task_store=selected_task_store,
             knowledge_store=selected_knowledge_store,
@@ -4169,7 +4175,11 @@ def build_coding_composition(
             budget_ledger=budget_ledger,
             # The app closes the stores built here once aclose() settles;
             # injected stores stay with their caller.
-            owned_resources=() if stores.configured is None else (stores.configured,),
+            owned_resources=(
+                *(() if stores.configured is None else (stores.configured,)),
+                # The environment's event sinks flush their telemetry on close.
+                *runtime.event_sinks,
+            ),
         )
         selected_provider = provider if provider is not None else configured_provider()
         app.register_provider(selected_provider, default=True)

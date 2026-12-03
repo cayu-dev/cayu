@@ -260,7 +260,7 @@ def test_cayu_new_creates_a_valid_importable_project(tmp_path: Path, capsys) -> 
     assert "_SCAFFOLDED_PROVIDER = None" in configuration_source
     assert 'os.environ.get("CAYU_PROVIDER", _SCAFFOLDED_PROVIDER)' in configuration_source
     pyproject = (proj / "pyproject.toml").read_text(encoding="utf-8")
-    assert f'dependencies = ["cayu[postgres,server]=={cayu_version}"]' in pyproject
+    assert f'dependencies = ["cayu[otel,postgres,server]=={cayu_version}"]' in pyproject
     assert 'console = ["cayu[console]"]' not in pyproject
     assert 'dev = ["pytest"]' in pyproject
     assert (
@@ -2090,7 +2090,7 @@ def test_cayu_new_service_emits_the_supported_secure_product_shell(
     # The product operation store is Cayu's, selected with the other stores.
     assert not (project / "product_store.py").exists()
     pyproject = (project / "pyproject.toml").read_text(encoding="utf-8")
-    assert f'dependencies = ["cayu[postgres,server]=={cayu_version}"]' in pyproject
+    assert f'dependencies = ["cayu[otel,postgres,server]=={cayu_version}"]' in pyproject
     assert 'dev = ["pytest", "ruff>=0.15.15,<0.16"]' in pyproject
     assert 'service_factory = "service:build_service"' in pyproject
     assert 'factory = "app:build_app"' in pyproject
@@ -3448,7 +3448,7 @@ def test_scaffold_from_a_source_checkout_points_the_project_at_it(
     receipt = capsys.readouterr().out
 
     document = tomllib.loads((tmp_path / "fromsource" / "pyproject.toml").read_text())
-    assert document["project"]["dependencies"] == ["cayu[postgres,server]==9.9.0"]
+    assert document["project"]["dependencies"] == ["cayu[otel,postgres,server]==9.9.0"]
     assert document["tool"]["uv"]["sources"] == {
         "cayu": {"path": str(checkout_root), "editable": True}
     }
@@ -3463,7 +3463,7 @@ def test_scaffold_from_a_source_checkout_points_the_project_at_it(
     )
     coding_document = tomllib.loads(coding["pyproject.toml"])
     assert "sources" not in coding_document["tool"]["uv"]
-    assert coding_document["project"]["dependencies"][0] == "cayu[postgres,server]==9.9.0"
+    assert coding_document["project"]["dependencies"][0] == "cayu[otel,postgres,server]==9.9.0"
 
 
 def test_scaffold_from_a_release_install_keeps_the_pypi_pin(
@@ -3480,7 +3480,7 @@ def test_scaffold_from_a_release_install_keeps_the_pypi_pin(
     receipt = capsys.readouterr().out
 
     document = tomllib.loads((tmp_path / "fromrelease" / "pyproject.toml").read_text())
-    assert document["project"]["dependencies"] == ["cayu[postgres,server]==1.2.3"]
+    assert document["project"]["dependencies"] == ["cayu[otel,postgres,server]==1.2.3"]
     # The test tools are in the dev group, which a plain `uv sync` installs; the
     # empty extra keeps `uv sync --extra dev` working.
     assert document["dependency-groups"]["dev"] == ["pytest"]

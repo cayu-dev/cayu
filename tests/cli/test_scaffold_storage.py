@@ -6,6 +6,7 @@ import asyncio
 import importlib
 import itertools
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -217,7 +218,8 @@ def test_every_scaffold_depends_on_the_postgres_driver(preset: str, execution: s
     if execution == "docker" and preset != "coding":
         pytest.skip("Docker execution is admitted only for the coding preset")
     files = project_files("app", preset=preset, execution=execution)
-    assert '"cayu[postgres' in files["pyproject.toml"].split("\n[", 1)[0]
+    dependencies = files["pyproject.toml"].split("\n[", 1)[0]
+    assert re.search(r'"cayu\[[^\]]*\bpostgres\b', dependencies)
 
 
 def test_generated_project_imports_the_postgres_driver(

@@ -435,7 +435,7 @@ def test_every_plan_selects_its_database_at_runtime(preset: str) -> None:
     ]
     local_database = ".cayu/runtime/cayu.db" if preset == "coding" else "data/cayu.db"
 
-    assert pyproject["project"]["dependencies"][0].startswith("cayu[postgres,server]==")
+    assert pyproject["project"]["dependencies"][0].startswith("cayu[otel,postgres,server]==")
     assert "database" not in pyproject["tool"]["cayu"]["scaffold"]
     assert pyproject["tool"]["cayu"]["session_store"] == {
         "backend": "sqlite",
@@ -446,7 +446,7 @@ def test_every_plan_selects_its_database_at_runtime(preset: str) -> None:
     for fixed in ("SQLiteSessionStore", "PostgresSessionStore", "cayu-unconfigured"):
         assert fixed not in storage
     assert "SCAFFOLDED_DATABASE" not in files["configuration/settings.py"]
-    assert "cayu[postgres,server]" in plan.as_dict()["dependencies"][0]
+    assert "cayu[otel,postgres,server]" in plan.as_dict()["dependencies"][0]
     assert "CAYU_DATABASE_URL" in plan.as_dict()["environment"]
     assert "database" not in plan.as_dict()["adapters"]
     for guidance in (files["README.md"], files["AGENTS.md"]):
@@ -537,7 +537,7 @@ def test_served_plans_protect_cayu_serve_with_environment_operator_auth(preset: 
     assert pyproject["project"]["optional-dependencies"]["dev"] == []
     payload = plan.as_dict()
     assert {"CAYU_OPERATOR_USERNAME", "CAYU_OPERATOR_PASSWORD"} <= set(payload["environment"])
-    assert payload["dependencies"][0] == "cayu[postgres,server]"
+    assert payload["dependencies"][0] == "cayu[otel,postgres,server]"
 
 
 def test_service_plan_keeps_its_own_access_policies_instead_of_serve_auth() -> None:
