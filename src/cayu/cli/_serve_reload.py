@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from uvicorn import Server
 from uvicorn.supervisors.watchfilesreload import WatchFilesReload
 
+from cayu.cli._process_logging import configure_process_logging
 from cayu.cli.project import project_context
 from cayu.cli.serve import (
     _IDENTITY_OPTIONS,
@@ -116,6 +117,7 @@ class _ReloadServer(Server):
 def create_reload_app() -> _ReloadApp:
     """Construct a worker synchronously, transferring cleanup to its lifespan."""
     snapshot = json.loads(os.environ[_RELOAD_ENV])
+    configure_process_logging()
     return _ReloadApp(Path(snapshot["root"]), parse_serve_arguments(snapshot["arguments"]))
 
 

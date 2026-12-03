@@ -20,6 +20,7 @@ from cayu.approvals.authorization_grant_hosting import (
     STARTUP_RECONCILIATION_SECONDS,
     reconcile_hosted_tool_authorization_grants,
 )
+from cayu.cli._process_logging import configure_process_logging
 from cayu.cli._targets import TargetResolutionError, load_target
 from cayu.cli._worker_drain import DrainRequest, drain_notice, watch_cloud_drain
 from cayu.cli.project import (
@@ -254,6 +255,8 @@ def run_worker(args: argparse.Namespace) -> int:
 def _run_worker(args: argparse.Namespace) -> int:
     try:
         project = resolve_worker_project(args.name)
+        # Before the project is imported, so what it logs while starting is kept.
+        configure_process_logging()
         plan = worker_process_plan(args, project, os.environ)
         requested, until_idle = plan.requested, plan.until_idle
         reconcile_after = getattr(args, "reconcile_abandoned_after_seconds", None)

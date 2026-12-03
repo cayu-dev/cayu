@@ -2177,6 +2177,11 @@ $ cayu cloud service logs --application my-agent --process worker --since 2026-1
 2026-10-29T04:06:00.123Z worker dep_6c1f0e2a9b8d4c7e8f0a1b2c3d4e5f60 AttributeError: 'list' object has no attribute 'items'
 ```
 
+The web process and the worker write the Agent's own log records at INFO and above, as
+`LEVEL:logger.name:message`. Set the Agent's `LOG_LEVEL` environment variable to change the
+level (`cayu cloud env set LOG_LEVEL=debug --application AGENT`; `warning` keeps only warnings
+and errors).
+
 - `--process web|worker|migrate|storage-audit|schedule:NAME` keeps one process's lines; all of
   them by default. Lines of a Release deployed before Cloud named each process's logs have no
   process (`-`) and are left out by `--process`; deploying again names them.

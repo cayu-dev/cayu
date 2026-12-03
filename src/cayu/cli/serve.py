@@ -28,6 +28,7 @@ from cayu._operator_credentials import (
     OPERATOR_PASSWORD_VARIABLE,
     OPERATOR_USERNAME_VARIABLE,
 )
+from cayu.cli._process_logging import configure_process_logging
 from cayu.cli._project_evals import load_project_eval_targets
 from cayu.cli._targets import TargetResolutionError, load_target
 from cayu.cli.project import (
@@ -725,6 +726,8 @@ def run_serve(args: argparse.Namespace) -> int:
     exit_code = 0
     try:
         project, settings = _resolve_serve_project(args)
+        # Before the project is imported, so what it logs while starting is kept.
+        configure_process_logging()
         if args.identity_proxy:
             # Before --reload spawns, so every worker keeps the same login.
             _ensure_operator_login()

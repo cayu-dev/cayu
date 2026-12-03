@@ -148,6 +148,14 @@ the check accepts without executing them:
   `cayu check` and the test suite, and `propagate = False` hides the records from
   pytest's `caplog`. Do it in a function that the application factory calls, or in
   the constructor of the class that writes the log.
+
+  Most applications need no setup at all. `cayu serve` and `cayu worker` send log
+  records to stderr as `LEVEL:logger.name:message`, at the level the `LOG_LEVEL`
+  environment variable names (`debug`, `info`, `warning`, `error` or `critical`;
+  `info` when unset), so a `logger.info(...)` progress line shows up in the
+  process's output. At `info` and above, `httpx`'s line per outbound request is left
+  out, because it carries the whole URL. A process whose root logger already has
+  handlers when the command starts is left as it is.
 - Dataclass fields `field(default=<literal>)`,
   `field(default_factory=list|dict|set|tuple|frozenset)` or
   `field(default_factory=lambda: ...)` with literal flags, and empty
