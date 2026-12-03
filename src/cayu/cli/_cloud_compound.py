@@ -36,6 +36,10 @@ WATCH_DEFAULT_POLL_SECONDS = 15.0
 WATCH_DEFAULT_WAIT_SECONDS = 6 * 60 * 60.0
 # A hosted mission's statuses once it has ended for good.
 _HOSTED_ENDED = frozenset({"completed", "failed", "stopped"})
+# Root turns failed in a row after which `watch` takes the mission as needing a person: as
+# many as the CLI rides out brief API outages for, and as many as Compound's default watchdog
+# lets fail with one error before it restarts the root.
+ROOT_FAILURES_NEED_A_PERSON = 5
 # The commands that change a mission, which belongs to one Organization.
 MISSION_WRITES = ("approve-plan", "steer", "pause", "resume", "stop")
 
@@ -170,7 +174,10 @@ def add_compound_parser(
     actions.add_parser(
         "status",
         help="One mission.",
-        description="One mission: Cloud's record of it and Compound's status.",
+        description=(
+            "One mission: Cloud's record of it and Compound's status. A mission whose root "
+            "turns are failing (hosted.root_failure) is also named on standard error."
+        ),
     ).add_argument("mission_id")
 
     watch = actions.add_parser(
@@ -178,8 +185,10 @@ def add_compound_parser(
         help="Wait until a mission completes or waits on a person.",
         description=(
             "Wait on a mission until it ends, or with --until waiting (the default) until it "
-            "waits on a person: an open request, an unreviewed change, or a pause. Prints the "
-            "mission as it is then."
+            "waits on a person: an open request, an unreviewed change, a pause, or a root "
+            f"whose last {ROOT_FAILURES_NEED_A_PERSON} turns failed. Says on standard error "
+            "when the root starts failing and when it works again. Prints the mission as it "
+            "is then."
         ),
     )
     watch.add_argument("mission_id")
@@ -359,7 +368,11 @@ def compound_command(
         return _answer(action, client.request("GET", "/v1/compound/missions", query=query))
     mission = _mission(arguments.mission_id)
     if action == "status":
-        return _answer(action, client.request("GET", mission))
+        detail = client.request("GET", mission)
+        failure = root_failure(detail)
+        if failure is not None:
+            print(_root_failure_line(arguments.mission_id, failure), file=sys.stderr)
+        return _answer(action, detail)
     if action == "watch":
         validate_wait(arguments.poll_seconds, arguments.wait_seconds)
         return _answer(
@@ -440,8 +453,28 @@ def watch_satisfied(detail: dict[str, Any], until: str) -> bool:
         return False
     waiting = detail.get("waiting_on_person")
     counts = waiting.values() if isinstance(waiting, dict) else ()
-    return status == "paused" or any(
-        isinstance(value, int) and not isinstance(value, bool) and value > 0 for value in counts
+    return (
+        status == "paused"
+        or root_failing_too_long(detail)
+        or any(_count(value) > 0 for value in counts)
+    )
+
+
+def root_failure(detail: dict[str, Any]) -> dict[str, Any] | None:
+    """Why the mission's root turns are failing (`hosted.root_failure`), or None while they
+    succeed."""
+
+    failure = _object(detail.get("hosted")).get("root_failure")
+    return cast("dict[str, Any]", failure) if isinstance(failure, dict) else None
+
+
+def root_failing_too_long(detail: dict[str, Any]) -> bool:
+    """Whether the mission's root has failed `ROOT_FAILURES_NEED_A_PERSON` turns in a row."""
+
+    failure = root_failure(detail)
+    return (
+        failure is not None
+        and _count(failure.get("consecutive_failures")) >= ROOT_FAILURES_NEED_A_PERSON
     )
 
 
@@ -460,6 +493,7 @@ def _watch(
     failures = 0
     polls = 0
     said: str | None = None
+    root_failing = False
     while True:
         try:
             # A wait for a starting Compound ends with the watch's own.
@@ -472,8 +506,34 @@ def _watch(
         else:
             failures = 0
             polls += 1
+            failure = root_failure(detail)
+            if failure is not None and not root_failing:
+                print(_root_failure_line(arguments.mission_id, failure), file=sys.stderr)
+            # Compound clears root_failure when a turn succeeds, and for a mission that
+            # stopped running, whose status line says so instead.
+            elif failure is None and root_failing and _statuses(detail)[1] == "running":
+                print(
+                    f"cayu cloud: mission {terminal_safe(arguments.mission_id)}'s root "
+                    "works again: its last turn succeeded.",
+                    file=sys.stderr,
+                )
+            root_failing = failure is not None
             if watch_satisfied(detail, arguments.until):
-                return {"mission": detail, "polls": polls, "until": arguments.until}
+                # Whether the root failing this long is (among) what the mission waits on.
+                needs_person = arguments.until == "waiting" and root_failing_too_long(detail)
+                if needs_person:
+                    print(
+                        f"cayu cloud: mission {terminal_safe(arguments.mission_id)}'s root has "
+                        f"failed {ROOT_FAILURES_NEED_A_PERSON} or more turns in a row; it needs "
+                        "a person.",
+                        file=sys.stderr,
+                    )
+                return {
+                    "mission": detail,
+                    "polls": polls,
+                    "root_failing": needs_person,
+                    "until": arguments.until,
+                }
             status = _status_line(detail)
             if status != said:
                 print(
@@ -491,6 +551,34 @@ def _watch(
                 f"{arguments.wait_seconds:g} seconds; run watch again to keep waiting.",
             )
         _sleep(min(arguments.poll_seconds, remaining))
+
+
+def _root_failure_line(mission_id: str, failure: dict[str, Any]) -> str:
+    """One line saying the root's turns are failing, from Compound's `root_failure`."""
+
+    count = _count(failure.get("consecutive_failures"))
+    turns = "its last turn" if count == 1 else f"{count} turns in a row" if count else "turns"
+    line = f"cayu cloud: mission {terminal_safe(mission_id)}'s root is failing: {turns} failed"
+    failed_at = failure.get("failed_at")
+    if isinstance(failed_at, str):
+        line += f", the last at {terminal_safe(failed_at)}"
+    next_attempt_at = failure.get("next_attempt_at")
+    if isinstance(next_attempt_at, str):
+        line += f"; it tries again at {terminal_safe(next_attempt_at)}"
+    reason = failure.get("provider_protocol_reason")
+    stage = failure.get("provider_protocol_stage")
+    if isinstance(reason, str):
+        where = f" at stage {terminal_safe(stage)}" if isinstance(stage, str) else ""
+        line += f"; provider protocol error {terminal_safe(reason)}{where}"
+    line += "."
+    error = failure.get("error")
+    if isinstance(error, str) and error:
+        line += f" Last error: {terminal_safe(error)}"
+    return line
+
+
+def _count(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 def _status_line(detail: dict[str, Any]) -> str:

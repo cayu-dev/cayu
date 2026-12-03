@@ -42,12 +42,26 @@ def _bodies(fake: Any) -> list[tuple[str, str, object, str | None]]:
     ]
 
 
-def _detail(status: str, **waiting: int) -> dict[str, Any]:
+def _detail(
+    status: str, *, root_failure: dict[str, Any] | None = None, **waiting: int
+) -> dict[str, Any]:
     return {
         "mission_id": "mis_1",
         "compound": {"mission": {"status": status}},
-        "hosted": {"status": "running"},
+        "hosted": {"status": "running", "root_failure": root_failure},
         "waiting_on_person": {"open_requests": 0, "unreviewed_changes": 0, **waiting},
+    }
+
+
+def _failure(consecutive: object, **fields: object) -> dict[str, Any]:
+    return {
+        "error": "ProviderError: the provider failed",
+        "consecutive_failures": consecutive,
+        "failed_at": "2026-12-01T20:00:00Z",
+        "next_attempt_at": "2026-12-01T20:05:00Z",
+        "provider_protocol_reason": None,
+        "provider_protocol_stage": None,
+        **fields,
     }
 
 
@@ -144,6 +158,16 @@ def test_start_resolves_the_agent_and_sends_the_brief_and_budget_under_a_key(
             "review again.",
         ),
         (422, "invalid_compound_record", "A mission improves one of correctness, cost, time."),
+        (
+            422,
+            "over_organization_ceiling",
+            "The mission's cost limit is above this Organization's ceiling for one mission.",
+        ),
+        (
+            422,
+            "mission_unsealable",
+            "Release rel_1 can't be improved on default: it has no held-out split.",
+        ),
         (
             409,
             "compound_setting_up",
@@ -508,6 +532,11 @@ def test_watch_reads_again_at_the_deadline_when_the_wait_is_one_poll_long(
         ({**_detail("running"), "hosted": {"status": "failed"}}, "completed", True),
         ({"hosted": {"status": "stopped"}}, "waiting", True),
         ({"waiting_on_person": {"open_requests": True}}, "waiting", False),
+        (_detail("running", root_failure=_failure(4)), "waiting", False),
+        (_detail("running", root_failure=_failure(5)), "waiting", True),
+        (_detail("running", root_failure=_failure(5)), "completed", False),
+        (_detail("running", root_failure=_failure(True)), "waiting", False),
+        (_detail("running", root_failure=_failure("9")), "waiting", False),
     ],
 )
 def test_watch_satisfied(detail: dict[str, Any], until: str, satisfied: bool) -> None:
@@ -521,3 +550,136 @@ def test_an_empty_application_is_refused_as_json(cloud, capsys: pytest.CaptureFi
 
     assert code == 2
     assert output["error"]["category"] == "application_not_found"
+
+
+def test_status_names_a_failing_root_on_standard_error_and_keeps_the_json(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failure = _failure(
+        14,
+        provider_protocol_reason="background_stream_ended_early",
+        provider_protocol_stage="recovery",
+    )
+    detail = _detail("running", root_failure=failure)
+    cloud({("GET", _MISSION): httpx.Response(200, json=detail)})
+
+    code = main(["cloud", "compound", "status", "mis_1"])
+    captured = capsys.readouterr()
+
+    assert code == 0
+    assert json.loads(captured.out) == {
+        "ok": True,
+        "operation": "compound.status",
+        "result": detail,
+    }
+    assert captured.err == (
+        "cayu cloud: mission mis_1's root is failing: 14 turns in a row failed, the last at "
+        "2026-12-01T20:00:00Z; it tries again at 2026-12-01T20:05:00Z; provider protocol "
+        "error background_stream_ended_early at stage recovery. Last error: ProviderError: "
+        "the provider failed\n"
+    )
+
+
+def test_status_says_nothing_more_while_the_root_succeeds(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud({("GET", _MISSION): httpx.Response(200, json=_detail("running"))})
+
+    code = main(["cloud", "compound", "status", "mis_1"])
+
+    assert code == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_watch_reports_a_failing_root_and_its_recovery(
+    cloud, capsys: pytest.CaptureFixture[str], clock: _Clock
+) -> None:
+    reads = iter(
+        [
+            httpx.Response(200, json=_detail("running", root_failure=_failure(1))),
+            httpx.Response(200, json=_detail("running", root_failure=_failure(2))),
+            httpx.Response(200, json=_detail("running")),
+            httpx.Response(200, json=_detail("running", open_requests=1)),
+        ]
+    )
+    cloud({("GET", _MISSION): lambda _request: next(reads)})
+
+    code = main(["cloud", "compound", "watch", "mis_1", "--poll-seconds", "1"])
+    captured = capsys.readouterr()
+    output = json.loads(captured.out)
+
+    assert code == 0, output
+    assert output["result"]["polls"] == 4
+    assert output["result"]["root_failing"] is False
+    lines = captured.err.splitlines()
+    failing = [line for line in lines if "root is failing" in line]
+    # Said once when the root starts failing, not again on each failed turn.
+    assert failing == [
+        "cayu cloud: mission mis_1's root is failing: its last turn failed, the last at "
+        "2026-12-01T20:00:00Z; it tries again at 2026-12-01T20:05:00Z. Last error: "
+        "ProviderError: the provider failed"
+    ]
+    assert "cayu cloud: mission mis_1's root works again: its last turn succeeded." in lines
+    assert lines.index(failing[0]) < lines.index(
+        "cayu cloud: mission mis_1's root works again: its last turn succeeded."
+    )
+
+
+def test_watch_returns_when_the_root_keeps_failing(
+    cloud, capsys: pytest.CaptureFixture[str], clock: _Clock
+) -> None:
+    reads = iter(
+        [
+            httpx.Response(200, json=_detail("running", root_failure=_failure(2))),
+            httpx.Response(
+                200,
+                json=_detail(
+                    "running",
+                    root_failure=_failure(_cloud_compound.ROOT_FAILURES_NEED_A_PERSON),
+                ),
+            ),
+        ]
+    )
+    cloud({("GET", _MISSION): lambda _request: next(reads)})
+
+    code = main(["cloud", "compound", "watch", "mis_1", "--poll-seconds", "60"])
+    captured = capsys.readouterr()
+    output = json.loads(captured.out)
+
+    assert code == 0, output
+    assert output["result"]["polls"] == 2
+    assert output["result"]["root_failing"] is True
+    assert output["result"]["mission"]["hosted"]["root_failure"]["consecutive_failures"] == 5
+    assert clock.sleeps == [60.0]
+    assert "mis_1's root has failed 5 or more turns in a row; it needs a person." in captured.err
+
+
+def test_watch_until_completed_keeps_waiting_on_a_failing_root(
+    cloud, capsys: pytest.CaptureFixture[str], clock: _Clock
+) -> None:
+    reads = iter(
+        [
+            httpx.Response(200, json=_detail("running", root_failure=_failure(9))),
+            httpx.Response(
+                200,
+                json={
+                    **_detail("completed"),
+                    "hosted": {"status": "completed", "root_failure": None},
+                },
+            ),
+        ]
+    )
+    cloud({("GET", _MISSION): lambda _request: next(reads)})
+
+    code = main(
+        ["cloud", "compound", "watch", "mis_1", "--until", "completed", "--poll-seconds", "1"]
+    )
+    captured = capsys.readouterr()
+    output = json.loads(captured.out)
+
+    assert code == 0, output
+    assert output["result"]["polls"] == 2
+    assert output["result"]["root_failing"] is False
+    assert "root is failing: 9 turns in a row failed" in captured.err
+    # A mission that ended has no root_failure, which isn't its root working again.
+    assert "works again" not in captured.err

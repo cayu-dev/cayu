@@ -4743,12 +4743,24 @@ cayu cloud compound changes pull MISSION_ID CHANGE_ID
   person approves (`compound.approval.plan`, with its `plan_fingerprint`); `approve-plan
   --plan FINGERPRINT` approves that plan, and another fingerprint is refused with
   `plan_mismatch`. `watch` waits, saying on standard error what the mission is doing, until it needs
-  a person (an open request, an unreviewed change or a pause), or with `--until completed`
-  until it ends; it rides out brief API outages and exits `2` with `wait_timeout` at
+  a person (an open request, an unreviewed change, a pause or a root that keeps failing, below),
+  or with `--until completed` until it ends; it rides out brief API outages and exits `2` with `wait_timeout` at
   `--wait-seconds` (6 hours by default), and running it again keeps waiting. `steer` sends a
   directive, `pause` and `resume` take an optional `--reason`, and `stop` ends the mission
   for good. `requests list` and `requests answer` read and answer what it asks; `--message`
   or `--message-file` gives the text.
+- **A failing root.** A running mission whose root's turns fail (its model calls never
+  complete, its provider refuses them, or a limit stops a turn before its first step) stays
+  `running` and tries again after a backoff. Its `hosted.root_failure` says why: the last
+  turn's `error`, `consecutive_failures` since the last turn that succeeded, `failed_at`,
+  `next_attempt_at`, and for a provider protocol error its `provider_protocol_reason` and
+  `provider_protocol_stage`; it is null while turns succeed and for a mission that isn't
+  running. `status` prints the mission's JSON as it is and names a failing root on standard
+  error. `watch` says on standard error when the root starts failing and when it works again,
+  and with `--until waiting` takes a root whose last 5 turns failed in a row as needing a
+  person. Its answer's `root_failing` is true when it returned with the root failing that
+  long, whatever else the mission waits on, so a script can tell it from a request or a
+  change waiting for review.
 - **Reviewing.** `candidates list|show` and `decisions` read what it tried and why it kept
   or dropped each. `changes list|show` reads the changes it kept; `changes approve` makes a
   candidate Release of one, promotable for `--expires-in-seconds` (7 days by default) with
@@ -4804,7 +4816,11 @@ yet is refused with `compound_setting_up` (it is still being set up),
 `compound_run_settings_unavailable` (the install's operator has something to set), and one
 the host has no room for with `too_many_open_missions`; `sealed_cohort_spent` means the
 Release's sealed eval cohort has too few submissions left, and `builtin_agent` that the Agent
-is a built-in one, which no mission changes. Compound's own refusal of a request it couldn't
+is a built-in one, which no mission changes. A start whose cost limit is above the
+Organization's ceiling for one mission, or an unbounded start under one, is refused with
+`over_organization_ceiling`, and one on a Release whose eval target lacks what sealing a hosted
+mission reads (a host scorer and a held-out split) with `mission_unsealable`; each message
+says what to change. Compound's own refusal of a request it couldn't
 take as sent comes as `compound_refused` (or Compound's code, such as `change_too_large`)
 with Cloud's message saying what to check. A Compound that is asleep is waited for as
 [a starting Compass is](#while-compass-or-compound-starts).

@@ -383,6 +383,8 @@ _REPORTED_API_REFUSALS = frozenset(
         (422, "invalid_status"),
         (422, "mission_budget_required"),
         (422, "mission_budget_too_large"),
+        # ... a Release whose eval target lacks what sealing a hosted mission reads.
+        (422, "mission_unsealable"),
         (422, "no_improvement_evals"),
         (502, "invalid_compound_record"),
         (503, "compound_agent_unavailable"),
