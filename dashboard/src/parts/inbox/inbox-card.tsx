@@ -29,6 +29,7 @@ import type {
   RecoveryRequest,
 } from "../types"
 import { isProfileChangedConflict, withProfileAdoption } from "./inbox-adoption"
+import { approvalMarks } from "./inbox-approval"
 import { noticeLines } from "./inbox-notice"
 import { refreshAfterChange } from "./keys"
 
@@ -189,6 +190,7 @@ export function InboxCard({
 
   let body: ReactNode
   let actions: ReactNode
+  const marks = item.kind === "approval" ? approvalMarks(item) : null
   if (item.kind === "approval") {
     body = (
       <>
@@ -196,6 +198,24 @@ export function InboxCard({
           {item.agent_name ?? "The specialist"} wants to run{" "}
           <code className="font-mono text-[13px]">{item.tool_name}</code>.
         </p>
+        {marks && (marks.external || marks.labels.length > 0) && (
+          // An external effect and each taint label that asked are marked on the card itself.
+          <ul aria-label="About this call" className="flex flex-wrap gap-1.5">
+            {marks.external && (
+              <li className="rounded-full bg-warning/15 px-2 py-0.5 text-xs font-medium text-warning">
+                External effect
+              </li>
+            )}
+            {marks.labels.map((label) => (
+              <li
+                key={label}
+                className="rounded-full bg-warning/15 px-2 py-0.5 text-xs font-medium text-warning [overflow-wrap:anywhere]"
+              >
+                Untrusted: {label}
+              </li>
+            ))}
+          </ul>
+        )}
       </>
     )
     actions = (
@@ -467,6 +487,13 @@ export function InboxCard({
             <summary className="cursor-pointer">Why this needs approval</summary>
             <div className="mt-2 space-y-1">
               {item.detail && <p>{item.detail}</p>}
+              {marks?.policy && <p>{marks.policy}</p>}
+              {marks && <p>Tool effect: {marks.effect}.</p>}
+              {marks?.sources.map((source) => (
+                <p key={source} className="[overflow-wrap:anywhere]">
+                  {source}
+                </p>
+              ))}
               {item.arguments_unavailable_reason === "no_review_policy" && (
                 <p>
                   This agent shows no arguments for approvals. To show selected ones, the agent can

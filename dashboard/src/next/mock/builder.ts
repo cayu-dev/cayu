@@ -26,7 +26,7 @@ export type Step =
   | { pending: string; args?: Record<string, unknown> }
 
 export type Waiting =
-  | { kind: "approval"; tool: string; reason: string }
+  | { kind: "approval"; tool: string; reason: string; approval?: InboxItem["approval"] }
   | { kind: "question"; question: string; options?: string[] }
   | { kind: "recovery"; tool: string; detail: string }
 
@@ -519,6 +519,7 @@ function inboxItem(spec: SessionSpec, w: Waiting, at: number): InboxItem {
       title: `Approve ${w.tool}`,
       detail: w.reason,
       tool_name: w.tool,
+      approval: w.approval ?? null,
       decisions: ["approve", "deny"],
     }
   }

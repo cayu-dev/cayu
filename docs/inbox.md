@@ -220,7 +220,9 @@ record on a tool approval as `approval_context`, with `event_sequence` in place 
 }
 ```
 
-`cayu inbox list` and `show` print them.
+`cayu inbox list` and `show` print them, and the Developer dashboard's approval card
+marks an external effect and each matched label, with the rest under "Why this needs
+approval".
 
 ## Notices
 

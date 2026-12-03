@@ -126,6 +126,18 @@ const specs: SessionSpec[] = [
       kind: "approval",
       tool: "hold_payment",
       reason: "Holding a payment over $10,000 needs a person's approval.",
+      approval: {
+        tool_effect: "external",
+        policy: "taint_aware",
+        matched_taint_labels: ["vendor_upload"],
+        taint_sources: [
+          {
+            tool_name: "load_invoice_batch",
+            event_id: "cayu_event_4",
+            taint_labels: ["vendor_upload"],
+          },
+        ],
+      },
     },
     steps: [
       {

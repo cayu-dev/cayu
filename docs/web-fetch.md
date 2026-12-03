@@ -360,8 +360,8 @@ without approval and no taint policy protects it from fetched text.
 When a page has been fetched and the model then calls `send_email`, the approval
 shows the person deciding it the tool's effect (`external`), the matched label (`web`)
 and the `web_fetch` call that added it, by its event id and tool name, never the page's
-content: in the inbox API (`approval` on the item) and `cayu inbox list` and `show`
-([What an approval is for](inbox.md#what-an-approval-is-for)).
+content: in the inbox API (`approval` on the item), `cayu inbox list` and `show`, and the
+Developer dashboard ([What an approval is for](inbox.md#what-an-approval-is-for)).
 
 Taint is origin-based runtime policy, not a prompt-injection detector. The tool
 still participates in Cayu's normal policy, approval, hook, event, transcript,
