@@ -1359,7 +1359,7 @@ test("getAppInfo reads whether deciding needs protected review, and with which p
   const server = new FakeServer()
   const client = await connect({ apiBaseUrl: API, fetch: server.fetch })
   const info = {
-    name: "Shepherd",
+    name: "Keeper",
     runtime_version: "0.19.1",
     role: "member",
     full_access: false,
@@ -1414,7 +1414,7 @@ test("getHumanReview and readHumanReviewLongField read the review a person decid
   await assert.rejects(client.readHumanReviewLongField("s1", reference, ""), TypeError)
 })
 
-function task(id, status, { type = "shepherd_pass", updatedAt = "2026-09-01T00:00:00+00:00", input = {}, metadata = {} } = {}) {
+function task(id, status, { type = "keeper_pass", updatedAt = "2026-09-01T00:00:00+00:00", input = {}, metadata = {} } = {}) {
   return { id, type, status, updated_at: updatedAt, input, metadata }
 }
 
@@ -1432,7 +1432,7 @@ test("watchTasks filters by type, status, input and run, and revalidates with th
   const stops = []
   const stop = client.watchTasks(
     {
-      type: ["shepherd_pass", "recheck"],
+      type: ["keeper_pass", "recheck"],
       status: ["running", "completed"],
       input: { repository: "example/app" },
       run: "r1",
@@ -1445,7 +1445,7 @@ test("watchTasks filters by type, status, input and run, and revalidates with th
   const [first, second] = server.requestsTo("/tasks")
   assert.deepEqual(
     [first.query.get("type"), second.query.get("type")],
-    ["shepherd_pass", "recheck"],
+    ["keeper_pass", "recheck"],
   )
   assert.deepEqual(first.query.getAll("statuses"), ["running", "completed"])
   assert.deepEqual(first.query.getAll("input"), ["repository=example/app"])
@@ -1454,7 +1454,7 @@ test("watchTasks filters by type, status, input and run, and revalidates with th
 
   // Unchanged: every refresh is a 304, and the interval backs off.
   await advance(240_000, 1_000)
-  const passes = server.requestsTo("/tasks").filter((r) => r.query.get("type") === "shepherd_pass")
+  const passes = server.requestsTo("/tasks").filter((r) => r.query.get("type") === "keeper_pass")
   const gaps = passes.slice(1).map((request, index) => request.at - passes[index].at)
   assert.deepEqual(gaps, [15_000, 30_000, 60_000, 120_000])
   assert.ok(passes.slice(1).every((request) => request.headers.get("If-None-Match") !== null))

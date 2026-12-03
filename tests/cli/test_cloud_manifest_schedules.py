@@ -20,10 +20,10 @@ from cayu.cli._cloud_schedules import check_schedule_expression
 
 _BASE = """
 schema_version = 2
-application = "herald-agent"
-name = "Herald Agent"
+application = "courier-agent"
+name = "Courier Agent"
 version = "0.1.0"
-entrypoint = "python -m herald"
+entrypoint = "python -m courier"
 capabilities = ["model.generate"]
 cpu_millis = 1000
 memory_mb = 2048
@@ -33,7 +33,7 @@ compatibility = "cayu>=0.1,<1"
 policy_version = "cayu-egress-v1"
 
 [worker]
-command = "python -m herald"
+command = "python -m courier"
 """
 
 
@@ -43,7 +43,7 @@ def _manifest(schedule: str) -> CloudProjectManifest:
 
 def _schedule(expression: str, extra: str = "") -> str:
     return (
-        f'name = "digest"\ncommand = "python -m herald digest"\nexpression = "{expression}"\n'
+        f'name = "digest"\ncommand = "python -m courier digest"\nexpression = "{expression}"\n'
         + (extra)
     )
 
@@ -56,7 +56,7 @@ def test_a_schedule_with_a_time_zone_is_sent_with_it() -> None:
     assert runtime is not None
     assert runtime["schedules"] == [
         {
-            "command": "python -m herald digest",
+            "command": "python -m courier digest",
             "expression": "cron(0 8 * * ? *)",
             "name": "digest",
             "timezone": "America/Los_Angeles",
@@ -199,7 +199,7 @@ def test_kept_values_are_written_back_unchanged(value: object) -> None:
 
 def _project(root: Path, manifest: str | None = None) -> Path:
     (root / "pyproject.toml").write_text(
-        '[project]\nname = "herald-agent"\nversion = "0.1.0"\ndependencies = []\n'
+        '[project]\nname = "courier-agent"\nversion = "0.1.0"\ndependencies = []\n'
     )
     (root / "uv.lock").write_text("version = 1\n")
     if manifest is not None:
@@ -222,9 +222,9 @@ def test_init_writes_schedules_in_a_time_zone(
             "init",
             str(tmp_path),
             "--schedule",
-            "morning=cron(0 8 ? * MON-FRI *)=python -m herald digest --slot morning",
+            "morning=cron(0 8 ? * MON-FRI *)=python -m courier digest --slot morning",
             "--schedule",
-            "evening=cron(0 17 ? * MON-FRI *)=python -m herald digest --slot evening",
+            "evening=cron(0 17 ? * MON-FRI *)=python -m courier digest --slot evening",
             "--schedule-timezone",
             "America/Los_Angeles",
         ],
@@ -238,13 +238,13 @@ def test_init_writes_schedules_in_a_time_zone(
         {
             "name": "morning",
             "expression": "cron(0 8 ? * MON-FRI *)",
-            "command": "python -m herald digest --slot morning",
+            "command": "python -m courier digest --slot morning",
             "timezone": "America/Los_Angeles",
         },
         {
             "name": "evening",
             "expression": "cron(0 17 ? * MON-FRI *)",
-            "command": "python -m herald digest --slot evening",
+            "command": "python -m courier digest --slot evening",
             "timezone": "America/Los_Angeles",
         },
     ]
@@ -304,12 +304,12 @@ local_files = [{ path = "/data/cache", reason = "Rebuilt from GitHub on start." 
 
 [[schedules]]
 name = "digest"
-command = "python -m herald digest"
+command = "python -m courier digest"
 expression = "cron(0 16 * * ? *)"
 
 [[schedules]]
 name = "weekly"
-command = "python -m herald weekly"
+command = "python -m courier weekly"
 expression = "cron(0 9 ? * MON *)"
 timezone = "Europe/Paris"
 input = { scope = "all", repos = ["cayu", "cayu-cloud"], depth = 2, nested = { on = true } }
@@ -349,7 +349,7 @@ def test_init_force_with_a_schedule_of_a_kept_name_replaces_it(
             str(tmp_path),
             "--force",
             "--schedule",
-            "digest=cron(0 8 * * ? *)=python -m herald digest",
+            "digest=cron(0 8 * * ? *)=python -m courier digest",
             "--schedule-timezone",
             "America/Los_Angeles",
         ],
@@ -363,7 +363,7 @@ def test_init_force_with_a_schedule_of_a_kept_name_replaces_it(
     assert schedules[1] == {
         "name": "digest",
         "expression": "cron(0 8 * * ? *)",
-        "command": "python -m herald digest",
+        "command": "python -m courier digest",
         "timezone": "America/Los_Angeles",
     }
 
@@ -460,7 +460,7 @@ def test_deploy_explains_a_cloud_without_schedule_time_zones() -> None:
     )
 
 
-_APP = "/v1/applications/herald-agent"
+_APP = "/v1/applications/courier-agent"
 
 
 @pytest.fixture
@@ -471,7 +471,7 @@ def cloud(
     monkeypatch.delenv("CAYU_CLOUD_CONTEXT", raising=False)
 
     def install(routes: dict[tuple[str, str], httpx.Response]) -> None:
-        listed = httpx.Response(200, json={"items": [{"id": "herald-agent", "name": "Herald"}]})
+        listed = httpx.Response(200, json={"items": [{"id": "courier-agent", "name": "Courier"}]})
         answers = {("GET", "/v1/applications?lifecycle=all"): listed, **routes}
         real_client = httpx.Client
         monkeypatch.setattr(
@@ -522,12 +522,12 @@ def test_schedule_list_shows_each_schedules_time_zone(
         }
     )
 
-    code, output = _cli(["schedule", "list", "--application", "herald-agent"], capsys)
+    code, output = _cli(["schedule", "list", "--application", "courier-agent"], capsys)
 
     assert code == 0
     assert output["operation"] == "schedule.list"
     assert output["result"] == {
-        "application": "herald-agent",
+        "application": "courier-agent",
         "release": "dep_1",
         "items": [
             {
@@ -552,10 +552,10 @@ def test_schedule_list_without_a_release_is_empty(
 ) -> None:
     cloud({("GET", _APP): httpx.Response(200, json={"current_deployment_id": None})})
 
-    code, output = _cli(["schedule", "list", "--application", "herald-agent"], capsys)
+    code, output = _cli(["schedule", "list", "--application", "courier-agent"], capsys)
 
     assert code == 0
-    assert output["result"] == {"application": "herald-agent", "release": None, "items": []}
+    assert output["result"] == {"application": "courier-agent", "release": None, "items": []}
 
 
 def test_init_force_regenerates_a_manifest_that_declares_no_schedules(
@@ -582,11 +582,11 @@ def test_init_check_never_boots_the_project(
     _project(
         tmp_path,
         _BASE.replace(
-            "[worker]", '[web]\ncommand = "python -m herald.web"\nport = 8000\n\n[worker]'
+            "[worker]", '[web]\ncommand = "python -m courier.web"\nport = 8000\n\n[worker]'
         ),
     )
     with (tmp_path / "pyproject.toml").open("a") as pyproject:
-        pyproject.write('\n[tool.cayu]\nfactory = "herald:app"\nservice_factory = "herald:svc"\n')
+        pyproject.write('\n[tool.cayu]\nfactory = "courier:app"\nservice_factory = "courier:svc"\n')
 
     code, output = _cli(["init", str(tmp_path), "--check"], capsys)
 

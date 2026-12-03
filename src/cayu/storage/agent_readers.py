@@ -1,6 +1,6 @@
 """Read an Agent's tasks and sessions the same way, from its local store or from Cayu Cloud.
 
-A project's own commands (``python -m herald last``) read the Agent's durable state. Run
+A project's own commands (``python -m courier last``) read the Agent's durable state. Run
 locally, that state is in the project's store; for a deployed Agent it is on Cayu Cloud.
 `open_store_agent_readers` and `open_cloud_agent_readers` return the same `AgentReaders`
 for either, so one command serves both without routes or a client of its own:
@@ -9,7 +9,7 @@ for either, so one command serves both without routes or a client of its own:
 from cayu.storage import TaskListRequest, open_cloud_agent_readers
 from cayu.tasks.records import TaskStatus
 
-async with open_cloud_agent_readers("acme-herald") as agent:
+async with open_cloud_agent_readers("acme-courier") as agent:
     rows = await agent.tasks.list_tasks(
         TaskListRequest(type="digest", status=TaskStatus.COMPLETED, limit=1)
     )

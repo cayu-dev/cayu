@@ -78,7 +78,7 @@ def test_a_proposal_envelope_posted_to_the_run_route_cannot_run_a_proposal_only_
         response = client.post(
             "/api/run",
             json={
-                "agent": "shepherd",
+                "agent": "keeper",
                 "session_id": "forged-merge",
                 "prompt": envelope.content[0].text,
                 "max_steps": 2,

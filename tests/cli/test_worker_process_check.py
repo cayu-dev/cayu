@@ -30,7 +30,7 @@ def build_app():
     return app
 
 
-async def run_shepherd(app, stop):
+async def run_keeper(app, stop):
     options = {"reconcile_abandoned_after_s": 120, "restart_abandoned": True, "stop": stop}
     return await run_task_worker(app, app.task_store, None, **options)
 """
@@ -51,7 +51,7 @@ def _project(root: Path, *, source: str = _RECONCILING_WORKER, extra: str = "") 
     (root / "pyproject.toml").write_text(
         '[project]\nname = "worker-check"\nversion = "0.1.0"\ndependencies = ["cayu"]\n\n'
         f'[tool.cayu]\nfactory = "{_MODULE}:build_app"\n\n'
-        f'[tool.cayu.workers]\nshepherd = "{_MODULE}:run_shepherd"\n{extra}',
+        f'[tool.cayu.workers]\nkeeper = "{_MODULE}:run_keeper"\n{extra}',
         encoding="utf-8",
     )
     (root / f"{_MODULE}.py").write_text(source, encoding="utf-8")
@@ -65,7 +65,7 @@ def _codes(root: Path, command: str, environment: dict[str, str] | None = None) 
 def test_the_default_of_one_process_per_cpu_fails_a_single_process_worker(
     tmp_path: Path,
 ) -> None:
-    (finding,) = worker_command_findings(_project(tmp_path), "cayu worker shepherd", {})
+    (finding,) = worker_command_findings(_project(tmp_path), "cayu worker keeper", {})
     assert finding.code == "WORKER_SINGLE_PROCESS_REQUIRED"
     assert finding.severity.value == "error"
     assert finding.path == "cayu-cloud.toml:[worker].command"
@@ -75,20 +75,20 @@ def test_the_default_of_one_process_per_cpu_fails_a_single_process_worker(
     # The rule cayu worker enforces at startup, with both fixes.
     assert single_process_worker_requirement("reconcile_abandoned_after_s") in finding.message
     assert finding.hint is not None
-    assert "cayu worker shepherd --processes 1" in finding.hint
-    assert "shepherd = 1 in [tool.cayu.worker_processes]" in finding.hint
+    assert "cayu worker keeper --processes 1" in finding.hint
+    assert "keeper = 1 in [tool.cayu.worker_processes]" in finding.hint
     assert finding.documentation_anchor == "cayu guide diagnostics#worker-single-process-required"
 
 
 @pytest.mark.parametrize(
     "command,extra,environment",
     [
-        ("cayu worker shepherd --processes 1", "", {}),
-        ("cayu worker shepherd", "\n[tool.cayu.worker_processes]\nshepherd = 1\n", {}),
-        ("cayu worker shepherd", "", {"CAYU_WORKER_PROCESSES": "1"}),
-        ("cayu worker shepherd --reconcile-abandoned-after-seconds 60", "", {}),
-        ("cayu worker shepherd", "", {"CAYU_WORKER_RECONCILE_ABANDONED_AFTER_S": "60"}),
-        ("cayu worker shepherd --until-idle", "", {}),
+        ("cayu worker keeper --processes 1", "", {}),
+        ("cayu worker keeper", "\n[tool.cayu.worker_processes]\nkeeper = 1\n", {}),
+        ("cayu worker keeper", "", {"CAYU_WORKER_PROCESSES": "1"}),
+        ("cayu worker keeper --reconcile-abandoned-after-seconds 60", "", {}),
+        ("cayu worker keeper", "", {"CAYU_WORKER_RECONCILE_ABANDONED_AFTER_S": "60"}),
+        ("cayu worker keeper --until-idle", "", {}),
     ],
 )
 def test_a_command_that_starts_one_process_passes(
@@ -101,32 +101,32 @@ def test_a_command_that_starts_one_process_passes(
     "command,extra,environment,started,fix",
     [
         (
-            "cayu worker shepherd --processes 3",
+            "cayu worker keeper --processes 3",
             "",
             {},
             "3 processes (from --processes)",
-            "Set --processes 1 in the command (`cayu worker shepherd --processes 1`).",
+            "Set --processes 1 in the command (`cayu worker keeper --processes 1`).",
         ),
         (
-            "cayu worker shepherd",
+            "cayu worker keeper",
             "",
             {"CAYU_WORKER_PROCESSES": "4"},
             "4 processes (from CAYU_WORKER_PROCESSES)",
             "or set CAYU_WORKER_PROCESSES to 1.",
         ),
         (
-            "cayu worker shepherd",
-            '\n[tool.cayu.worker_processes]\nshepherd = "auto"\n',
+            "cayu worker keeper",
+            '\n[tool.cayu.worker_processes]\nkeeper = "auto"\n',
             {},
             "one process per CPU",
-            "or set shepherd = 1 in [tool.cayu.worker_processes] in pyproject.toml.",
+            "or set keeper = 1 in [tool.cayu.worker_processes] in pyproject.toml.",
         ),
         (
-            "cayu worker shepherd",
-            "\n[tool.cayu.worker_processes]\nshepherd = 2\n",
+            "cayu worker keeper",
+            "\n[tool.cayu.worker_processes]\nkeeper = 2\n",
             {},
             "2 processes (from [tool.cayu.worker_processes])",
-            "or set shepherd = 1 in [tool.cayu.worker_processes] in pyproject.toml.",
+            "or set keeper = 1 in [tool.cayu.worker_processes] in pyproject.toml.",
         ),
     ],
 )
@@ -153,7 +153,7 @@ def test_the_fix_named_is_the_one_that_takes_effect(
             "def _serve(app, stop):\n"
             "    return run_task_worker(app, app.task_store, None, stop=stop,\n"
             "                           reconcile_abandoned_after_s=30)\n"
-            "async def run_shepherd(app, stop):\n"
+            "async def run_keeper(app, stop):\n"
             "    return await _serve(app, stop)\n",
             ["WORKER_SINGLE_PROCESS_REQUIRED"],
         ),
@@ -162,14 +162,14 @@ def test_the_fix_named_is_the_one_that_takes_effect(
             "from cayu.tasks import run_task_worker\n"
             "_AFTER_MINUTES = 2\n"
             "_AFTER_SECONDS: float = _AFTER_MINUTES * 60\n"
-            "async def run_shepherd(app, stop):\n"
+            "async def run_keeper(app, stop):\n"
             "    options = {'reconcile_abandoned_after_s': _AFTER_SECONDS, 'stop': stop}\n"
             "    return await run_task_worker(app, app.task_store, None, **options)\n",
             ["WORKER_SINGLE_PROCESS_REQUIRED"],
         ),
         (
             "from cayu.tasks import run_task_worker\n"
-            "async def run_shepherd(app, stop):\n"
+            "async def run_keeper(app, stop):\n"
             "    return await run_task_worker(app, app.task_store, None, stop=stop,\n"
             "                                 reconcile_abandoned_after_s=None)\n",
             [],
@@ -180,21 +180,21 @@ def test_the_fix_named_is_the_one_that_takes_effect(
             "def _serve(app, stop, after=None):\n"
             "    return run_task_worker(app, app.task_store, None, stop=stop,\n"
             "                           reconcile_abandoned_after_s=after)\n"
-            "async def run_shepherd(app, stop):\n"
+            "async def run_keeper(app, stop):\n"
             "    return await _serve(app, stop)\n",
             [],
         ),
         (
             "from cayu.tasks import run_task_worker\n"
             "_AFTER = None\n"
-            "async def run_shepherd(app, stop):\n"
+            "async def run_keeper(app, stop):\n"
             "    options = {'reconcile_abandoned_after_s': _AFTER, 'stop': stop}\n"
             "    return await run_task_worker(app, app.task_store, None, **options)\n",
             [],
         ),
         (
             "from cayu.tasks import run_task_worker\n"
-            "async def run_shepherd(app, stop):\n"
+            "async def run_keeper(app, stop):\n"
             "    return await run_task_worker(app, app.task_store, None, stop=stop)\n",
             [],
         ),
@@ -204,7 +204,7 @@ def test_the_fix_named_is_the_one_that_takes_effect(
             "async def run_recovery(app, stop):\n"
             "    return await run_task_worker(app, app.task_store, None, stop=stop,\n"
             "                                 reconcile_abandoned_after_s=30)\n"
-            "async def run_shepherd(app, stop):\n"
+            "async def run_keeper(app, stop):\n"
             "    return await run_task_worker(app, app.task_store, None, stop=stop)\n",
             [],
         ),
@@ -213,18 +213,18 @@ def test_the_fix_named_is_the_one_that_takes_effect(
 def test_only_what_the_entrypoint_runs_counts(
     tmp_path: Path, source: str, expected: list[str]
 ) -> None:
-    assert _codes(_project(tmp_path, source=source), "cayu worker shepherd") == expected
+    assert _codes(_project(tmp_path, source=source), "cayu worker keeper") == expected
 
 
 @pytest.mark.parametrize(
     "command,extra",
     [
         ("cayu worker missing", ""),
-        ("cayu worker shepherd --unknown-option", ""),
-        ("cayu worker shepherd --processes 2 --reconcile-abandoned-after-seconds 60", ""),
-        ("cayu worker shepherd", "\n[tool.cayu.worker_processes]\nshepherd = 0\n"),
-        ("cayu worker shepherd --processes 1 --restart-abandoned", ""),
-        ("cayu worker shepherd --processes 1 --max-abandoned-restarts 3", ""),
+        ("cayu worker keeper --unknown-option", ""),
+        ("cayu worker keeper --processes 2 --reconcile-abandoned-after-seconds 60", ""),
+        ("cayu worker keeper", "\n[tool.cayu.worker_processes]\nkeeper = 0\n"),
+        ("cayu worker keeper --processes 1 --restart-abandoned", ""),
+        ("cayu worker keeper --processes 1 --max-abandoned-restarts 3", ""),
     ],
 )
 def test_a_command_cayu_worker_refuses_is_reported(
@@ -237,7 +237,7 @@ def test_a_command_cayu_worker_refuses_is_reported(
 
 def test_other_commands_are_not_checked(tmp_path: Path) -> None:
     project = _project(tmp_path)
-    assert _codes(project, "python -m shepherd run") == []
+    assert _codes(project, "python -m keeper run") == []
     assert _codes(project, "cayu serve --host 0.0.0.0") == []
 
 
@@ -249,7 +249,7 @@ def _write_manifest(project: Path, worker_command: str) -> None:
                 'application = "worker-check"',
                 'name = "Worker Check"',
                 'version = "0.1.0"',
-                'entrypoint = "cayu worker shepherd"',
+                'entrypoint = "cayu worker keeper"',
                 'capabilities = ["model.generate"]',
                 "cpu_millis = 1000",
                 "memory_mb = 2048",
@@ -275,7 +275,7 @@ def test_check_deploy_fails_on_the_cloud_worker_command(
     pinned: bool,
 ) -> None:
     project = _project(tmp_path / "agent")
-    _write_manifest(project, "cayu worker shepherd" + (" --processes 1" if pinned else ""))
+    _write_manifest(project, "cayu worker keeper" + (" --processes 1" if pinned else ""))
     monkeypatch.chdir(project)
 
     code = main(["check", "--deploy", "--fail-on", "warning", "--json"])

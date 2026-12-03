@@ -110,7 +110,7 @@ def _app(*, settings, policy, cloud: FakeCloud | None = None) -> CayuApp:
     )
     app.declare_settings(settings)
     app.register_agent(
-        AgentSpec(name="shepherd", model="unconfigured-model"),
+        AgentSpec(name="keeper", model="unconfigured-model"),
         tools=[Merge(), Comment()],
         tool_policy=policy(app),
     )
@@ -133,7 +133,7 @@ def _map_policy(app) -> ToolPolicy:
 
 
 async def _propose(app: CayuApp, arguments: dict) -> tuple[ToolCallProposalOutcome, list]:
-    outcome = await app.propose_tool_call("shepherd", "merge_pull_request", arguments)
+    outcome = await app.propose_tool_call("keeper", "merge_pull_request", arguments)
     events = await app.session_store.load_events(outcome.session_id)
     return outcome, events
 
@@ -263,14 +263,14 @@ def _request(arguments: dict, *, metadata: dict | None = None) -> ToolPolicyRequ
     return ToolPolicyRequest(
         session=Session(
             id="s",
-            agent_name="shepherd",
+            agent_name="keeper",
             provider_name="fake",
             model="fake-model",
             invocation=fixture_session_invocation("s"),
             status=SessionStatus.RUNNING,
             metadata=metadata or {},
         ),
-        agent=AgentSpec(name="shepherd", model="fake-model"),
+        agent=AgentSpec(name="keeper", model="fake-model"),
         tool_name="merge_pull_request",
         tool_call_id="call_1",
         arguments=arguments,
@@ -330,7 +330,7 @@ def test_a_next_session_setting_keeps_the_value_the_session_started_with(monkeyp
         second, _ = await _propose(app, {**arguments, "number": 2})
         session = await app.session_store.load(first.session_id)
         assert session is not None
-        policy = app._get_registered_agent("shepherd").tool_policy
+        policy = app._get_registered_agent("keeper").tool_policy
         # The first session authorizes a later call with the value it started with.
         later = await policy.authorize(_request(arguments).model_copy(update={"session": session}))
         await app.aclose()
@@ -385,7 +385,7 @@ def test_a_fork_keeps_or_reads_the_next_session_settings_of_its_agent(
         app.register_provider(ScriptedModelProvider(reply, name="fake"), default=True)
         app.declare_settings([_modes_setting(env="APP_MERGE_MODES")])
         app.register_agent(
-            AgentSpec(name="shepherd", model="fake-model"),
+            AgentSpec(name="keeper", model="fake-model"),
             tools=[Merge(), Comment()],
             tool_policy=_map_policy(app),
         )
@@ -394,7 +394,7 @@ def test_a_fork_keeps_or_reads_the_next_session_settings_of_its_agent(
             tools=[Comment()],
             tool_policy=AllowAllToolPolicy(),
         )
-        source_agent = "shepherd" if same_agent else "helper"
+        source_agent = "keeper" if same_agent else "helper"
         async for _ in app.run(
             RunRequest(
                 agent_name=source_agent,
@@ -408,11 +408,11 @@ def test_a_fork_keeps_or_reads_the_next_session_settings_of_its_agent(
         request = ForkSessionRequest(
             source_session_id="source",
             session_id="fork",
-            agent_name="shepherd",
+            agent_name="keeper",
             execution_profile_selection="current_child",
             profile_adoption=ExecutionProfileAdoptionIntent(
                 idempotency_key="fork",
-                reason="Fork to the shepherd.",
+                reason="Fork to the keeper.",
                 requested_by=ResolutionActor(
                     subject="operator", source=ResolutionActorSource.REQUEST
                 ),
@@ -473,7 +473,7 @@ def test_callers_cannot_supply_session_settings() -> None:
 
     with pytest.raises(ValueError, match="session-settings authority"):
         RunRequest(
-            agent_name="shepherd",
+            agent_name="keeper",
             input="hi",
             metadata={"cayu:session_settings": {"app.merge_modes": {}}},
         )
@@ -639,7 +639,7 @@ def test_check_refuses_a_setting_the_policy_cannot_map(settings, policy, problem
 def test_a_custom_policy_routed_to_one_tool_leaves_only_that_tool_unknown() -> None:
     app = CayuApp(enable_logging=False)
     app.register_agent(
-        AgentSpec(name="shepherd", model="unconfigured-model"),
+        AgentSpec(name="keeper", model="unconfigured-model"),
         tools=[Merge(), Comment()],
         tool_policy=ToolPolicyRouter(
             {"merge_pull_request": Opaque()}, default=AlwaysRequireApprovalToolPolicy()
@@ -660,7 +660,7 @@ def test_a_custom_policy_routed_to_one_tool_leaves_only_that_tool_unknown() -> N
 def test_an_opaque_policy_is_reported_once_for_all_its_tools() -> None:
     app = CayuApp(enable_logging=False)
     app.register_agent(
-        AgentSpec(name="shepherd", model="unconfigured-model"),
+        AgentSpec(name="keeper", model="unconfigured-model"),
         tools=[Merge(), Comment()],
         tool_policy=GuardedToolPolicy(guards=[], then=Opaque()),
     )
@@ -669,6 +669,6 @@ def test_an_opaque_policy_is_reported_once_for_all_its_tools() -> None:
         for item in check_manifest(app.describe()).diagnostics
         if item.code == "EXTERNAL_TOOL_COVERAGE_UNKNOWN"
     ]
-    assert finding.subject == "agent:shepherd"
+    assert finding.subject == "agent:keeper"
     assert finding.parameters["tools"] == ("merge_pull_request", "post_comment")
     assert "merge_pull_request" in finding.message and "post_comment" in finding.message

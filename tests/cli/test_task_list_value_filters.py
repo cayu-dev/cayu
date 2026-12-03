@@ -21,19 +21,19 @@ def _tasks() -> list[TaskCreate]:
     return [
         TaskCreate(
             task_id="pass-cayu",
-            type="shepherd_pass",
+            type="keeper_pass",
             input={"repository": "example/app", "number": 217, "dry_run": False},
             metadata={"run": "round-1"},
         ),
         TaskCreate(
             task_id="pass-design",
-            type="shepherd_pass",
+            type="keeper_pass",
             input={"repository": "example/app-design", "number": 3},
             metadata={"run": "round-1"},
         ),
         TaskCreate(
             task_id="pass-later",
-            type="shepherd_pass",
+            type="keeper_pass",
             input={"repository": "example/app", "number": 218},
             metadata={"run": "round-2"},
         ),
@@ -134,7 +134,7 @@ def test_store_and_server_readers_select_the_same_tasks(database: Path) -> None:
 
     requests = [
         TaskListRequest(input={"repository": "example/app"}),
-        TaskListRequest(metadata={"run": "round-1"}, types=("shepherd_pass",)),
+        TaskListRequest(metadata={"run": "round-1"}, types=("keeper_pass",)),
         TaskListRequest(input={"number": "3"}, metadata={"run": "round-1"}),
         TaskListRequest(input={"repository": "example/app"}, limit=1, offset=1),
     ]
@@ -228,9 +228,9 @@ def test_a_filtered_local_read_is_one_index_snapshot(database: Path) -> None:
                     )
                 ]
                 for page in (
-                    {"type": "shepherd_pass"},
-                    {"type": "shepherd_pass", "limit": 1},
-                    {"type": "shepherd_pass", "limit": 1, "offset": 1},
+                    {"type": "keeper_pass"},
+                    {"type": "keeper_pass", "limit": 1},
+                    {"type": "keeper_pass", "limit": 1, "offset": 1},
                     {"type": "digest"},
                 )
             ]

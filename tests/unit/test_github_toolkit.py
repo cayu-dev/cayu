@@ -33,7 +33,7 @@ from cayu.tools import (
 from cayu.tools.gateway import tool_argument_validation_error
 
 REPO = "acme/widgets"
-BOT = "acme-shepherd[bot]"
+BOT = "acme-keeper[bot]"
 REVIEWER = "acme-reviewer"
 WRITES = (
     "github_comment",

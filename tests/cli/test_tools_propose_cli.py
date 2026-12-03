@@ -73,7 +73,7 @@ class _Policy(ToolPolicy):
 def _build(path) -> CayuApp:
     app = CayuApp(session_store=SQLiteSessionStore(path), enable_logging=False)
     app.register_agent(
-        AgentSpec(name="shepherd", model="unconfigured-model"),
+        AgentSpec(name="keeper", model="unconfigured-model"),
         tools=[
             _tool("look_up", ToolEffect.NONE),
             _tool("label", ToolEffect.EXTERNAL),
@@ -128,7 +128,7 @@ def _session(path, session_id: str):
 def test_a_proposal_only_tool_waits_for_approval_as_the_named_person(project, capsys) -> None:
     code, payload = _propose(
         capsys,
-        "shepherd",
+        "keeper",
         "merge_pull_request",
         "--args",
         '{"repository": "o/a", "number": 12}',
@@ -150,18 +150,18 @@ def test_a_proposal_only_tool_waits_for_approval_as_the_named_person(project, ca
 def test_each_outcome_sets_the_exit_status(project, capsys, tmp_path) -> None:
     arguments = tmp_path / "args.json"
     arguments.write_text('{"repository": "o/a"}')
-    code, payload = _propose(capsys, "shepherd", "look_up", "--args", f"@{arguments}")
+    code, payload = _propose(capsys, "keeper", "look_up", "--args", f"@{arguments}")
     assert (code, payload["outcome"]["status"]) == (0, "completed")
     assert RAN == [("look_up", {"repository": "o/a"})]
-    code, payload = _propose(capsys, "shepherd", "publish", "--yes")
+    code, payload = _propose(capsys, "keeper", "publish", "--yes")
     assert (code, payload["outcome"]["status"]) == (1, "blocked")
     assert payload["outcome"]["reason"] == "Publishing is off."
-    code, payload = _propose(capsys, "shepherd", "flaky")
+    code, payload = _propose(capsys, "keeper", "flaky")
     assert (code, payload["outcome"]["status"]) == (1, "failed")
 
 
 def test_an_ordinary_tool_that_is_not_exposed_is_blocked(project, capsys) -> None:
-    code, payload = _propose(capsys, "shepherd", "hidden", "--yes")
+    code, payload = _propose(capsys, "keeper", "hidden", "--yes")
     assert code == 1
     assert payload["outcome"]["status"] == "blocked"
     assert ("hidden", {}) not in RAN
@@ -169,7 +169,7 @@ def test_an_ordinary_tool_that_is_not_exposed_is_blocked(project, capsys) -> Non
 
 def test_a_dry_run_records_nothing_and_tells_the_policy(project, capsys) -> None:
     code, payload = _propose(
-        capsys, "shepherd", "merge_pull_request", "--dry-run", "--session-id", "dry"
+        capsys, "keeper", "merge_pull_request", "--dry-run", "--session-id", "dry"
     )
     assert code == 0
     assert payload["dry_run"] is True
@@ -177,15 +177,15 @@ def test_a_dry_run_records_nothing_and_tells_the_policy(project, capsys) -> None
     assert payload["preview"]["proposal_only"] is True
     assert SEEN and SEEN[-1]["cayu:dry_run"] is True
     assert _session(project, "dry")[0] is None
-    code, payload = _propose(capsys, "shepherd", "hidden", "--dry-run")
+    code, payload = _propose(capsys, "keeper", "hidden", "--dry-run")
     assert (code, payload["preview"]["blocked_by"]) == (1, "tool_exposure")
-    code, payload = _propose(capsys, "shepherd", "publish", "--dry-run")
+    code, payload = _propose(capsys, "keeper", "publish", "--dry-run")
     assert (code, payload["preview"]["blocked_by"]) == (1, "tool_policy")
 
 
 def test_the_session_id_makes_the_command_idempotent(project, capsys) -> None:
     argv = (
-        "shepherd",
+        "keeper",
         "merge_pull_request",
         "--args",
         '{"number": 1}',
@@ -201,19 +201,19 @@ def test_the_session_id_makes_the_command_idempotent(project, capsys) -> None:
     _session_record, events = _session(project, "m-1")
     assert sum(event.type.value == "tool.call.approval_requested" for event in events) == 1
     code, payload = _propose(
-        capsys, "shepherd", "merge_pull_request", "--args", '{"number": 2}', "--session-id", "m-1"
+        capsys, "keeper", "merge_pull_request", "--args", '{"number": 2}', "--session-id", "m-1"
     )
     assert code == 1
     assert "different call" in payload["error"]["message"]
 
 
 def test_an_allowed_external_call_needs_yes_without_a_terminal(project, capsys) -> None:
-    code, payload = _propose(capsys, "shepherd", "label", "--session-id", "label-1")
+    code, payload = _propose(capsys, "keeper", "label", "--session-id", "label-1")
     assert code == 1
     assert "--yes" in payload["error"]["message"]
     assert RAN == []
     assert _session(project, "label-1")[0] is None
-    code, payload = _propose(capsys, "shepherd", "label", "--yes")
+    code, payload = _propose(capsys, "keeper", "label", "--yes")
     assert (code, payload["outcome"]["status"]) == (0, "completed")
     assert RAN == [("label", {})]
 
@@ -231,14 +231,14 @@ def test_an_external_call_needs_yes_whatever_the_preview_said(project, capsys, m
     def build(_target, **_kwargs) -> CayuApp:
         app = CayuApp(session_store=SQLiteSessionStore(project), enable_logging=False)
         app.register_agent(
-            AgentSpec(name="shepherd", model="unconfigured-model"),
+            AgentSpec(name="keeper", model="unconfigured-model"),
             tools=[_tool("label", ToolEffect.EXTERNAL)],
             tool_policy=_PreviewOnlyApproval(),
         )
         return app
 
     monkeypatch.setattr(tools_cli, "build_project_app", build)
-    code, payload = _propose(capsys, "shepherd", "label", "--session-id", "label-2")
+    code, payload = _propose(capsys, "keeper", "label", "--session-id", "label-2")
     assert code == 1
     assert "--yes" in payload["error"]["message"]
     assert "would wait for approval" in payload["error"]["message"]
@@ -249,7 +249,7 @@ def test_an_external_call_needs_yes_whatever_the_preview_said(project, capsys, m
 def test_only_a_preview_can_tell_the_policy_it_is_a_dry_run(project) -> None:
     for build in (
         lambda: RunRequest(
-            agent_name="shepherd",
+            agent_name="keeper",
             messages=[Message.text("user", "Hi")],
             metadata={TOOL_POLICY_DRY_RUN_METADATA_KEY: True},
         ),
@@ -277,11 +277,11 @@ def test_only_a_preview_can_tell_the_policy_it_is_a_dry_run(project) -> None:
         )
         with pytest.raises(ValueError, match="dry-run authority"):
             await app.propose_tool_call(
-                "shepherd", "look_up", {}, metadata={TOOL_POLICY_DRY_RUN_METADATA_KEY: True}
+                "keeper", "look_up", {}, metadata={TOOL_POLICY_DRY_RUN_METADATA_KEY: True}
             )
         async for _event in app.run(
             RunRequest(
-                agent_name="shepherd", session_id="chat", messages=[Message.text("user", "Hi")]
+                agent_name="keeper", session_id="chat", messages=[Message.text("user", "Hi")]
             )
         ):
             pass
@@ -296,7 +296,7 @@ def test_only_a_preview_can_tell_the_policy_it_is_a_dry_run(project) -> None:
             pass
         seen_by_real_call = dict(SEEN[-1])
         preview = await app.preview_tool_call(
-            "shepherd", "look_up", {}, metadata={TOOL_POLICY_DRY_RUN_METADATA_KEY: False}
+            "keeper", "look_up", {}, metadata={TOOL_POLICY_DRY_RUN_METADATA_KEY: False}
         )
         await app.aclose()
         return seen_by_real_call, preview
@@ -329,12 +329,12 @@ def test_a_preview_sees_a_factory_backed_environment_by_name(project) -> None:
             EnvironmentSpec(name="production"), _UnallocatedFactory(), default=True
         )
         app.register_agent(
-            AgentSpec(name="shepherd", model="unconfigured-model"),
+            AgentSpec(name="keeper", model="unconfigured-model"),
             tools=[_tool("label", ToolEffect.EXTERNAL)],
             tool_policy=_ProductionNeedsApproval(),
         )
         try:
-            return await app.preview_tool_call("shepherd", "label", {})
+            return await app.preview_tool_call("keeper", "label", {})
         finally:
             await app.aclose()
 
@@ -356,12 +356,12 @@ def test_a_preview_redacts_secrets_in_the_policy_reason(project) -> None:
     async def scenario():
         app = CayuApp(secret_redactor=SecretRedactor("hunter2-secret"), enable_logging=False)
         app.register_agent(
-            AgentSpec(name="shepherd", model="unconfigured-model"),
+            AgentSpec(name="keeper", model="unconfigured-model"),
             tools=[_tool("label", ToolEffect.EXTERNAL)],
             tool_policy=_LeakyDenial(),
         )
         try:
-            return await app.preview_tool_call("shepherd", "label", {})
+            return await app.preview_tool_call("keeper", "label", {})
         finally:
             await app.aclose()
 
@@ -381,13 +381,13 @@ def test_read_tool_call_proposal_reads_a_proposal_and_refuses_other_sessions(pro
             default=True,
         )
         pending = await app.propose_tool_call(
-            "shepherd", "merge_pull_request", {"number": 3}, session_id="p-3"
+            "keeper", "merge_pull_request", {"number": 3}, session_id="p-3"
         )
         read = await app.read_tool_call_proposal("p-3")
         missing = await app.read_tool_call_proposal("nobody")
         async for _event in app.run(
             RunRequest(
-                agent_name="shepherd", session_id="chat", messages=[Message.text("user", "Hi")]
+                agent_name="keeper", session_id="chat", messages=[Message.text("user", "Hi")]
             )
         ):
             pass

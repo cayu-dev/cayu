@@ -20,7 +20,7 @@ from cayu.connectors.github import pulls as github_pulls
 from cayu.connectors.github.testing import Call, FakeGitHub, reply
 
 REPO = "acme/widgets"
-BOT = "acme-shepherd[bot]"
+BOT = "acme-keeper[bot]"
 run = asyncio.run
 
 

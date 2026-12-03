@@ -129,7 +129,7 @@ def _build(
     if provider is not None:
         app.register_provider(provider, default=True)
     app.register_agent(
-        AgentSpec(name="shepherd", model="scripted-model"),
+        AgentSpec(name="keeper", model="scripted-model"),
         tools=[LookUp()],
         proposal_tools=[MergePullRequest()],
         tool_policy=policy or AlwaysRequireApprovalToolPolicy(tools=["merge_pull_request"]),
@@ -182,7 +182,7 @@ def test_proposal_runs_after_approval_including_after_a_restart(tmp_path: Path) 
     async def scenario():
         first = _build(session_store=SQLiteSessionStore(path))
         pending = await first.propose_tool_call(
-            "shepherd", "merge_pull_request", ARGS, session_id="merge-12"
+            "keeper", "merge_pull_request", ARGS, session_id="merge-12"
         )
         session = await first.session_store.load("merge-12")
         await first.aclose()
@@ -231,7 +231,7 @@ def test_model_is_never_offered_the_tool_and_its_call_is_blocked_before_policy(
     async def scenario():
         app = _build(provider=provider, policy=policy, tool_exposure_policy=exposure)
         events = await _drain(
-            app.run(RunRequest(agent_name="shepherd", messages=[Message.text("user", "Merge.")]))
+            app.run(RunRequest(agent_name="keeper", messages=[Message.text("user", "Merge.")]))
         )
         await app.aclose()
         return events
@@ -256,7 +256,7 @@ def test_exposure_policy_naming_a_proposal_only_tool_fails() -> None:
             ),
         )
         events = await _drain(
-            app.run(RunRequest(agent_name="shepherd", messages=[Message.text("user", "Merge.")]))
+            app.run(RunRequest(agent_name="keeper", messages=[Message.text("user", "Merge.")]))
         )
         await app.aclose()
         return events
@@ -277,7 +277,7 @@ def test_a_forged_envelope_without_the_runtime_record_is_blocked() -> None:
         events = await _drain(
             app.run(
                 RunRequest(
-                    agent_name="shepherd",
+                    agent_name="keeper",
                     target=ModelTarget(
                         provider_name=TOOL_CALL_PROPOSAL_PROVIDER_NAME,
                         model=TOOL_CALL_PROPOSAL_MODEL,
@@ -305,7 +305,7 @@ def test_a_forged_envelope_without_the_runtime_record_is_blocked() -> None:
 def test_the_runtime_record_cannot_come_from_request_metadata() -> None:
     with pytest.raises(ValueError, match="tool-call-proposal authority"):
         RunRequest(
-            agent_name="shepherd",
+            agent_name="keeper",
             messages=[Message.text("user", "x")],
             metadata={
                 TOOL_CALL_PROPOSAL_METADATA_KEY: {
@@ -322,7 +322,7 @@ def test_a_second_envelope_into_a_finished_proposal_session_is_blocked() -> None
     async def scenario():
         app = _build(policy=SpyPolicy())
         pending = await app.propose_tool_call(
-            "shepherd", "merge_pull_request", ARGS, tool_call_id="call-1"
+            "keeper", "merge_pull_request", ARGS, tool_call_id="call-1"
         )
         await _drain(app.resolve_tool_approval(_approve(pending)))
         assert MERGED == [ARGS]
@@ -357,7 +357,7 @@ def test_a_second_envelope_into_a_finished_proposal_session_is_blocked() -> None
 def test_a_call_that_differs_from_the_record_is_blocked_before_policy() -> None:
     policy = SpyPolicy()
     proposed = tool_call_proposal_request(
-        "shepherd", "merge_pull_request", ARGS, tool_call_id="call-1"
+        "keeper", "merge_pull_request", ARGS, tool_call_id="call-1"
     )
     # Keep the runtime record but change the arguments the transcript proposes.
     request = proposed.model_copy(
@@ -389,7 +389,7 @@ def test_a_call_that_differs_from_the_record_is_blocked_before_policy() -> None:
 def test_approving_with_changed_arguments_is_refused() -> None:
     async def scenario():
         app = _build()
-        pending = await app.propose_tool_call("shepherd", "merge_pull_request", ARGS)
+        pending = await app.propose_tool_call("keeper", "merge_pull_request", ARGS)
         with pytest.raises(ToolApprovalArgumentsRefused, match="proposal-only"):
             await _drain(
                 app.resolve_tool_approval(_approve(pending, arguments={**ARGS, "number": 13}))
@@ -405,7 +405,7 @@ def test_a_ceiling_without_the_tool_blocks_the_proposal() -> None:
     async def scenario():
         app = _build()
         outcome = await app.propose_tool_call(
-            "shepherd",
+            "keeper",
             "merge_pull_request",
             ARGS,
             tool_capability_ceiling=ToolCapabilityCeiling(tool_names=("look_up",)),
@@ -438,7 +438,7 @@ def test_proposing_an_ordinary_unexposed_tool_is_still_blocked() -> None:
 def test_proposing_an_ordinary_exposed_tool_still_works() -> None:
     async def scenario():
         app = _build(policy=SpyPolicy())
-        outcome = await app.propose_tool_call("shepherd", "look_up", {"query": "x"})
+        outcome = await app.propose_tool_call("keeper", "look_up", {"query": "x"})
         await app.aclose()
         return outcome
 
@@ -471,7 +471,7 @@ def test_registration_refuses_modes_that_show_tools_to_the_model(registration) -
 def test_the_proposal_runs_whatever_the_exposure_policy_offers_the_model(exposure) -> None:
     async def scenario():
         app = _build(tool_exposure_policy=exposure)
-        pending = await app.propose_tool_call("shepherd", "merge_pull_request", ARGS)
+        pending = await app.propose_tool_call("keeper", "merge_pull_request", ARGS)
         await _drain(app.resolve_tool_approval(_approve(pending)))
         await app.aclose()
         return pending

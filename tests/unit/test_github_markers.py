@@ -21,7 +21,7 @@ from cayu.connectors.github import markers as markers_module
 from cayu.connectors.github.testing import Call, FakeGitHub, reply
 
 REPO = "acme/widgets"
-HERALD = "acme-herald[bot]"
+COURIER = "acme-courier[bot]"
 BOT = "acme-agent[bot]"
 SOMEONE = "mallory"
 COMMENTS = f"/repos/{REPO}/issues/7/comments"
@@ -60,7 +60,7 @@ def fakes(now: list[datetime]) -> Iterator[Fakes]:
 
     made: list[FakeGitHub] = []
 
-    def make(login: str = HERALD, **settings: Any) -> FakeGitHub:
+    def make(login: str = COURIER, **settings: Any) -> FakeGitHub:
         fake = FakeGitHub(login=login, clock=lambda: now[0], **settings)
         fake.add_issue(REPO, 7, title="Digests", author="octocat")
         made.append(fake)
@@ -75,10 +75,10 @@ def _comments(fake: FakeGitHub) -> list[Any]:
     return fake.repository(REPO).issues[7].comments
 
 
-def _comment_once(fake: FakeGitHub, key: str = "herald/digest/1", **kwargs: Any) -> Any:
+def _comment_once(fake: FakeGitHub, key: str = "courier/digest/1", **kwargs: Any) -> Any:
     gh = kwargs.pop("gh", None) or fake.client(read_retries=0)
     body = kwargs.pop("body", "Today's digest.")
-    login = kwargs.pop("login", HERALD)
+    login = kwargs.pop("login", COURIER)
     return run(github.comment_once(gh, REPO, 7, body, github.Marker(key), login=login, **kwargs))
 
 
@@ -101,10 +101,10 @@ def _filed(fake: FakeGitHub) -> list[Any]:
 
 
 def test_a_marker_is_a_hidden_comment_with_its_key_and_data() -> None:
-    assert github.Marker("herald/digest/1").text == "<!-- cayu-marker v1 herald/digest/1 -->"
-    marker = github.Marker("shepherd/rerun", {"sha": "abc", "runs": [901, -2], "e": 1e-05})
+    assert github.Marker("courier/digest/1").text == "<!-- cayu-marker v1 courier/digest/1 -->"
+    marker = github.Marker("keeper/rerun", {"sha": "abc", "runs": [901, -2], "e": 1e-05})
     assert marker.text == (
-        '<!-- cayu-marker v1 shepherd/rerun {"e":1e-05,"runs":[901,-2],"sha":"abc"} -->'
+        '<!-- cayu-marker v1 keeper/rerun {"e":1e-05,"runs":[901,-2],"sha":"abc"} -->'
     )
     assert github.marker_of(f"Done.\n\n{marker.text}\n") == marker
     # A body edited on GitHub ends with CRLF.
@@ -115,7 +115,7 @@ def test_a_marker_is_a_hidden_comment_with_its_key_and_data() -> None:
     "value", ["x -->", "x --!> y", "<!-- forged -->", "a--b", "-", "->", "&amp; ! <b>", "\n"]
 )
 def test_no_value_can_end_the_marker_early(value: str) -> None:
-    marker = github.Marker("shepherd/needs_fix", {"why": value, value: [value]})
+    marker = github.Marker("keeper/needs_fix", {"why": value, value: [value]})
     inner = marker.text.removeprefix("<!--").removesuffix("-->")
     assert "--" not in inner and ">" not in inner and "\n" not in inner
     assert github.marker_of(github.with_marker("Body", marker)) == marker
@@ -146,7 +146,7 @@ def test_only_the_trailing_marker_of_this_version_is_read() -> None:
 
 
 def test_a_long_body_is_cut_in_utf8_bytes_and_still_ends_with_its_marker() -> None:
-    marker = github.Marker("herald/digest/1", {"n": 1})
+    marker = github.Marker("courier/digest/1", {"n": 1})
     assert len(github.with_marker("x" * 200_000, marker)) > 200_000
     for body in ("x" * 270_000, "😀" * 70_000, "é" * 140_000):
         text = github.with_marker(body, marker)
@@ -177,15 +177,15 @@ def _pull_comment(author: str, body: str, comment_id: int = 1) -> github.PullCom
 
 
 def test_only_the_trusted_logins_markers_are_read() -> None:
-    marker = github.Marker("shepherd/rerun/abc", {"runs": [1]})
+    marker = github.Marker("keeper/rerun/abc", {"runs": [1]})
     comments = [
         _pull_comment(SOMEONE, github.with_marker("Me too", marker), 1),
-        _pull_comment("Acme-Herald[bot]", github.with_marker("Mine", marker), 2),
-        _pull_comment(HERALD, "No marker", 3),
+        _pull_comment("Acme-Courier[bot]", github.with_marker("Mine", marker), 2),
+        _pull_comment(COURIER, "No marker", 3),
         # A user may be named after an App's slug: only the [bot] login is the App.
-        _pull_comment("acme-herald", github.with_marker("Not the App", marker), 4),
+        _pull_comment("acme-courier", github.with_marker("Not the App", marker), 4),
     ]
-    found = github.trusted_markers(comments, login=HERALD)
+    found = github.trusted_markers(comments, login=COURIER)
     assert [(item.marker, item.comment.id) for item in found] == [(marker, 2)]
     with pytest.raises(ValueError, match="login"):
         github.trusted_markers(comments, login=" ")
@@ -193,11 +193,11 @@ def test_only_the_trusted_logins_markers_are_read() -> None:
 
 def test_a_legacy_format_is_read_from_the_trusted_login_only() -> None:
     def legacy(body: str) -> github.Marker | None:
-        return github.Marker("shepherd/introduce") if "<!-- acme-shepherd" in body else None
+        return github.Marker("keeper/introduce") if "<!-- acme-keeper" in body else None
 
-    old = '<!-- acme-shepherd {"action": "introduce"} -->'
-    comments = [_pull_comment(SOMEONE, old, 1), _pull_comment(HERALD, old, 2)]
-    found = github.trusted_markers(comments, login=HERALD, legacy=legacy)
+    old = '<!-- acme-keeper {"action": "introduce"} -->'
+    comments = [_pull_comment(SOMEONE, old, 1), _pull_comment(COURIER, old, 2)]
+    found = github.trusted_markers(comments, login=COURIER, legacy=legacy)
     assert [item.comment.id for item in found] == [2]
 
 
@@ -211,16 +211,16 @@ def test_an_app_connection_trusts_only_its_bot_login() -> None:
     app = github.app_connections("1234", pem, permissions={"issues": "write"})
     gh = github.GitHubClient(app)
     with pytest.raises(ValueError, match=r"await gh\.login\(\)"):
-        run(github.comment_once(gh, REPO, 7, "x", github.Marker("k"), login="acme-herald"))
+        run(github.comment_once(gh, REPO, 7, "x", github.Marker("k"), login="acme-courier"))
 
 
 def _cloud_slot(connector: str) -> FakeBroker:
-    """A Cayu Cloud slot bound to a ``connector`` connection whose account is ``HERALD``, and
+    """A Cayu Cloud slot bound to a ``connector`` connection whose account is ``COURIER``, and
     whose calls it refuses."""
 
     return FakeBroker(
         lambda _: Refusal(422, "path_not_allowed"),
-        slots=[{"slot": "github", "connector": connector, "account": {"id": "1", "name": HERALD}}],
+        slots=[{"slot": "github", "connector": connector, "account": {"id": "1", "name": COURIER}}],
     )
 
 
@@ -233,7 +233,7 @@ def test_a_cloud_github_app_slot_trusts_only_its_own_bot_login() -> None:
     assert broker.sent == []
 
     with pytest.raises(github.GitHubConnectionRefused):
-        run(github.comment_once(gh, REPO, 7, "x", github.Marker("k"), login=HERALD.upper()))
+        run(github.comment_once(gh, REPO, 7, "x", github.Marker("k"), login=COURIER.upper()))
     # The connector and the App's own login come from one read of the listing.
     assert broker.listed == 1
     assert len(broker.sent) == 1
@@ -251,7 +251,7 @@ def test_a_local_app_connection_trusts_only_its_own_bot_login(
     app = github.app_connections("1234", pem, permissions={"issues": "write"})
 
     async def own_login() -> str:
-        return HERALD
+        return COURIER
 
     monkeypatch.setattr(app, "login", own_login)
     gh = github.GitHubClient(app)
@@ -277,7 +277,7 @@ def test_a_comment_is_posted_once_and_found_after(fakes: Fakes) -> None:
     fake = fakes()
     first = _comment_once(fake)
     assert first.outcome is github.WriteOutcome.CREATED
-    assert _comments(fake)[0].body.endswith("\n\n<!-- cayu-marker v1 herald/digest/1 -->")
+    assert _comments(fake)[0].body.endswith("\n\n<!-- cayu-marker v1 courier/digest/1 -->")
     again = _comment_once(fake)
     assert (again.outcome, again.id, again.url) == (
         github.WriteOutcome.FOUND,
@@ -289,23 +289,23 @@ def test_a_comment_is_posted_once_and_found_after(fakes: Fakes) -> None:
 
 def test_a_trusted_comment_ending_in_crlf_is_found(fakes: Fakes) -> None:
     fake = fakes()
-    marked = github.with_marker("Edited on GitHub", github.Marker("herald/digest/1"))
-    fake.add_comment(REPO, 7, marked.replace("\n", "\r\n") + "\r\n", author=HERALD)
+    marked = github.with_marker("Edited on GitHub", github.Marker("courier/digest/1"))
+    fake.add_comment(REPO, 7, marked.replace("\n", "\r\n") + "\r\n", author=COURIER)
     assert _comment_once(fake).outcome is github.WriteOutcome.FOUND
 
 
 def test_another_logins_comment_with_the_marker_doesnt_stop_the_post(fakes: Fakes) -> None:
     fake = fakes()
-    marked = github.with_marker("Copied", github.Marker("herald/digest/1"))
+    marked = github.with_marker("Copied", github.Marker("courier/digest/1"))
     fake.add_comment(REPO, 7, marked, author=SOMEONE)
     assert _comment_once(fake).outcome is github.WriteOutcome.CREATED
 
 
 def test_marker_text_quoted_inside_a_trusted_comment_doesnt_count(fakes: Fakes) -> None:
     fake = fakes()
-    forged = github.Marker("herald/digest/1").text
+    forged = github.Marker("courier/digest/1").text
     body = github.with_marker(f"Model said {forged}", github.Marker("other"))
-    fake.add_comment(REPO, 7, body, author=HERALD)
+    fake.add_comment(REPO, 7, body, author=COURIER)
     assert _comment_once(fake).outcome is github.WriteOutcome.CREATED
 
 
@@ -333,9 +333,9 @@ def test_update_edits_the_found_comment_in_place_only_when_it_differs(fakes: Fak
 
 def test_raced_writers_converge_on_the_earliest_and_see_the_rest(fakes: Fakes) -> None:
     fake = fakes()
-    marker = github.Marker("herald/digest/1")
-    earliest = fake.add_comment(REPO, 7, github.with_marker("One", marker), author=HERALD)
-    later = fake.add_comment(REPO, 7, github.with_marker("Two", marker), author=HERALD)
+    marker = github.Marker("courier/digest/1")
+    earliest = fake.add_comment(REPO, 7, github.with_marker("One", marker), author=COURIER)
+    later = fake.add_comment(REPO, 7, github.with_marker("Two", marker), author=COURIER)
     found = _comment_once(fake)
     assert (found.outcome, found.id, found.duplicates) == (
         github.WriteOutcome.FOUND,
@@ -365,7 +365,7 @@ def test_one_clients_writers_take_turns(fakes: Fakes) -> None:
     async def three() -> list[Any]:
         return await asyncio.gather(
             *(
-                github.comment_once(gh, REPO, 7, "Digest", github.Marker("k"), login=HERALD)
+                github.comment_once(gh, REPO, 7, "Digest", github.Marker("k"), login=COURIER)
                 for _ in range(3)
             )
         )
@@ -386,7 +386,7 @@ def test_a_lookup_cut_short_by_its_page_limit_writes_nothing(fakes: Fakes) -> No
     assert fake.writes() == []
     # Found on the first page, the limit doesn't matter.
     early = fakes(page_size=2)
-    early.add_comment(REPO, 7, github.with_marker("x", github.Marker("k")), author=HERALD)
+    early.add_comment(REPO, 7, github.with_marker("x", github.Marker("k")), author=COURIER)
     for _ in range(3):
         early.add_comment(REPO, 7, "Chatter", author=SOMEONE)
     assert _comment_once(early, "k", max_pages=1).outcome is github.WriteOutcome.FOUND
@@ -585,11 +585,11 @@ def test_a_quick_repeat_on_one_client_finds_its_write_before_the_listing_does(
     first = _file(fake, gh=gh)
     again = _file(fake, gh=gh)
     assert (again.outcome, again.number) == (github.WriteOutcome.FOUND, first.number)
-    herald = fakes(listing_lag=timedelta(seconds=15))
-    comments = herald.client(read_retries=0)
-    posted = _comment_once(herald, gh=comments)
-    assert _comment_once(herald, gh=comments).id == posted.id
-    assert len(fake.writes()) == len(herald.writes()) == 1
+    courier = fakes(listing_lag=timedelta(seconds=15))
+    comments = courier.client(read_retries=0)
+    posted = _comment_once(courier, gh=comments)
+    assert _comment_once(courier, gh=comments).id == posted.id
+    assert len(fake.writes()) == len(courier.writes()) == 1
 
 
 def test_a_new_process_finds_a_just_filed_issue_by_its_known_number(fakes: Fakes) -> None:
@@ -621,9 +621,9 @@ def test_a_recalled_issue_doesnt_hide_an_earlier_one_or_its_duplicates(fakes: Fa
 
 def test_a_recalled_comment_doesnt_hide_an_earlier_one(fakes: Fakes) -> None:
     fake = fakes()
-    marker = github.Marker("herald/digest/1")
-    earliest = fake.add_comment(REPO, 7, github.with_marker("early", marker), author=HERALD)
-    later = fake.add_comment(REPO, 7, github.with_marker("later", marker), author=HERALD)
+    marker = github.Marker("courier/digest/1")
+    earliest = fake.add_comment(REPO, 7, github.with_marker("early", marker), author=COURIER)
+    later = fake.add_comment(REPO, 7, github.with_marker("later", marker), author=COURIER)
     edited = _comment_once(fake, known=later.id, body="replacement", update=True)
     assert (edited.outcome, edited.id, edited.duplicates) == (
         github.WriteOutcome.UPDATED,
@@ -693,8 +693,8 @@ def test_a_known_comment_is_read_directly_and_must_still_be_ours(fakes: Fakes) -
 def test_a_known_id_that_isnt_this_write_is_ignored(fakes: Fakes, case: str) -> None:
     fake = fakes()
     fake.add_issue(REPO, 8)
-    marker = github.Marker("other" if case == "other key" else "herald/digest/1")
-    author = SOMEONE if case == "other author" else HERALD
+    marker = github.Marker("other" if case == "other key" else "courier/digest/1")
+    author = SOMEONE if case == "other author" else COURIER
     comment = fake.add_comment(
         REPO, 8 if case == "other thread" else 7, github.with_marker("x", marker), author=author
     )

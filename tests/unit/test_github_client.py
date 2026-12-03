@@ -974,8 +974,8 @@ def test_login_of_a_revoked_token_raises_githubs_refusal() -> None:
 def test_login_of_a_fake_github_is_whom_it_writes_as() -> None:
     from cayu.connectors.github.testing import FakeGitHub
 
-    assert asyncio.run(github.GitHubClient(FakeGitHub(login="herald[bot]")).login()) == (
-        "herald[bot]"
+    assert asyncio.run(github.GitHubClient(FakeGitHub(login="courier[bot]")).login()) == (
+        "courier[bot]"
     )
 
 

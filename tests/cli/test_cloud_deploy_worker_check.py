@@ -36,7 +36,7 @@ def build_app():
     return app
 
 
-async def run_shepherd(app, stop):
+async def run_keeper(app, stop):
     options = {"reconcile_abandoned_after_s": 120, "restart_abandoned": True, "stop": stop}
     return await run_task_worker(app, app.task_store, None, **options)
 """
@@ -44,38 +44,38 @@ async def run_shepherd(app, stop):
 # Each case `cayu check --deploy` reports as an error, as (command, pyproject addition,
 # manifest [env], code).
 _ERRORS = [
-    ("cayu worker shepherd", "", {}, "WORKER_SINGLE_PROCESS_REQUIRED"),
-    ("cayu worker shepherd --processes 3", "", {}, "WORKER_SINGLE_PROCESS_REQUIRED"),
-    ("cayu worker shepherd", "", {"CAYU_WORKER_PROCESSES": "4"}, "WORKER_SINGLE_PROCESS_REQUIRED"),
+    ("cayu worker keeper", "", {}, "WORKER_SINGLE_PROCESS_REQUIRED"),
+    ("cayu worker keeper --processes 3", "", {}, "WORKER_SINGLE_PROCESS_REQUIRED"),
+    ("cayu worker keeper", "", {"CAYU_WORKER_PROCESSES": "4"}, "WORKER_SINGLE_PROCESS_REQUIRED"),
     (
-        "cayu worker shepherd",
-        '\n[tool.cayu.worker_processes]\nshepherd = "auto"\n',
+        "cayu worker keeper",
+        '\n[tool.cayu.worker_processes]\nkeeper = "auto"\n',
         {},
         "WORKER_SINGLE_PROCESS_REQUIRED",
     ),
     (
-        "cayu worker shepherd",
-        "\n[tool.cayu.worker_processes]\nshepherd = 2\n",
+        "cayu worker keeper",
+        "\n[tool.cayu.worker_processes]\nkeeper = 2\n",
         {},
         "WORKER_SINGLE_PROCESS_REQUIRED",
     ),
     ("cayu worker missing", "", {}, "WORKER_COMMAND_INVALID"),
-    ("cayu worker shepherd --unknown-option", "", {}, "WORKER_COMMAND_INVALID"),
+    ("cayu worker keeper --unknown-option", "", {}, "WORKER_COMMAND_INVALID"),
     (
-        "cayu worker shepherd --processes 2 --reconcile-abandoned-after-seconds 60",
+        "cayu worker keeper --processes 2 --reconcile-abandoned-after-seconds 60",
         "",
         {},
         "WORKER_COMMAND_INVALID",
     ),
     (
-        "cayu worker shepherd",
-        "\n[tool.cayu.worker_processes]\nshepherd = 0\n",
+        "cayu worker keeper",
+        "\n[tool.cayu.worker_processes]\nkeeper = 0\n",
         {},
         "WORKER_COMMAND_INVALID",
     ),
-    ("cayu worker shepherd --processes 1 --restart-abandoned", "", {}, "WORKER_COMMAND_INVALID"),
+    ("cayu worker keeper --processes 1 --restart-abandoned", "", {}, "WORKER_COMMAND_INVALID"),
     (
-        "cayu worker shepherd --processes 1 --max-abandoned-restarts 3",
+        "cayu worker keeper --processes 1 --max-abandoned-restarts 3",
         "",
         {},
         "WORKER_COMMAND_INVALID",
@@ -102,7 +102,7 @@ def _agent(
     (root / "pyproject.toml").write_text(
         '[project]\nname = "worker-check"\nversion = "0.1.0"\ndependencies = ["cayu"]\n\n'
         f'[tool.cayu]\nfactory = "{_MODULE}:build_app"\n\n'
-        f'[tool.cayu.workers]\nshepherd = "{_MODULE}:run_shepherd"\n{extra}',
+        f'[tool.cayu.workers]\nkeeper = "{_MODULE}:run_keeper"\n{extra}',
         encoding="utf-8",
     )
     (root / "uv.lock").write_text("version = 1\n", encoding="utf-8")
@@ -219,9 +219,9 @@ def test_init_check_reports_the_same_refusal(
 @pytest.mark.parametrize(
     "command,extra,environment",
     [
-        ("cayu worker shepherd --processes 1", "", {}),
-        ("cayu worker shepherd", "\n[tool.cayu.worker_processes]\nshepherd = 1\n", {}),
-        ("cayu worker shepherd", "", {"CAYU_WORKER_PROCESSES": "1"}),
+        ("cayu worker keeper --processes 1", "", {}),
+        ("cayu worker keeper", "\n[tool.cayu.worker_processes]\nkeeper = 1\n", {}),
+        ("cayu worker keeper", "", {"CAYU_WORKER_PROCESSES": "1"}),
     ],
 )
 def test_deploy_proceeds_for_a_worker_that_starts(
@@ -247,7 +247,7 @@ def test_deploy_proceeds_for_a_worker_that_starts(
 def test_skip_deploy_check_uploads_anyway(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], cloud: dict[str, Any]
 ) -> None:
-    project = _agent(tmp_path / "agent", "cayu worker shepherd")
+    project = _agent(tmp_path / "agent", "cayu worker keeper")
 
     exit_code, payload = _cloud(["deploy", str(project), "--skip-deploy-check"], capsys)
 
@@ -258,35 +258,35 @@ def test_skip_deploy_check_uploads_anyway(
 
 def test_a_worker_from_a_parent_project_is_not_checked(tmp_path: Path) -> None:
     # Only the uploaded directory reaches Cloud, so a parent's workers say nothing about it.
-    parent = _agent(tmp_path / "parent", "cayu worker shepherd")
+    parent = _agent(tmp_path / "parent", "cayu worker keeper")
     child = parent / "agent"
     child.mkdir()
 
     check = run_cloud_deploy_check(
-        child, serves_web=False, worker_command="cayu worker shepherd", worker_environment={}
+        child, serves_web=False, worker_command="cayu worker keeper", worker_environment={}
     )
 
     assert check.status == "not_applicable"
 
 
 def test_other_worker_commands_are_not_checked(tmp_path: Path) -> None:
-    project = _agent(tmp_path / "agent", "python -m shepherd")
+    project = _agent(tmp_path / "agent", "python -m keeper")
 
     check = run_cloud_deploy_check(
-        project, serves_web=False, worker_command="python -m shepherd", worker_environment={}
+        project, serves_web=False, worker_command="python -m keeper", worker_environment={}
     )
 
     assert check.status == "not_applicable"
 
 
 def test_web_and_worker_findings_are_both_reported(tmp_path: Path) -> None:
-    project = _agent(tmp_path / "agent", "cayu worker shepherd")
+    project = _agent(tmp_path / "agent", "cayu worker keeper")
 
     check = run_cloud_deploy_check(
         project,
         serves_web=True,
         web_command="cayu serve --host 0.0.0.0",
-        worker_command="cayu worker shepherd",
+        worker_command="cayu worker keeper",
         worker_environment={},
     )
 
@@ -302,7 +302,7 @@ def test_web_and_worker_findings_are_both_reported(tmp_path: Path) -> None:
 def test_the_refusal_hint_says_where_the_worker_check_looks(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], cloud: dict[str, Any]
 ) -> None:
-    project = _agent(tmp_path / "agent", "cayu worker shepherd")
+    project = _agent(tmp_path / "agent", "cayu worker keeper")
 
     exit_code, payload = _cloud(["deploy", str(project)], capsys)
 
@@ -312,12 +312,12 @@ def test_the_refusal_hint_says_where_the_worker_check_looks(
 
 
 def test_web_and_worker_refusals_give_both_hints(tmp_path: Path) -> None:
-    project = _agent(tmp_path / "agent", "cayu worker shepherd")
+    project = _agent(tmp_path / "agent", "cayu worker keeper")
     check = run_cloud_deploy_check(
         project,
         serves_web=True,
         web_command="cayu serve --host 0.0.0.0",
-        worker_command="cayu worker shepherd",
+        worker_command="cayu worker keeper",
         worker_environment={},
     )
 

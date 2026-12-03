@@ -1,7 +1,7 @@
 """An Agent's own `integrations/http/auth.py`, the rule `cayu.server.operator_sign_in` replaces.
 
 The generated `Person` is defined below instead of imported, so
-`test_operator_sign_in_shepherd.py` can show the part gives the same people the same access.
+`test_operator_sign_in_keeper.py` can show the part gives the same people the same access.
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ def person_from_context(context: AuthContext, *, may_decide: bool = True) -> Per
     claims = context.claims
     role = claims.get("role", "admin")
     if role not in ROLES:
-        raise HTTPException(status_code=403, detail="Your role can't use the shepherd's pages.")
+        raise HTTPException(status_code=403, detail="Your role can't use the keeper's pages.")
     name, email = claims.get("name"), claims.get("email")
     return Person(
         subject=context.subject,
@@ -66,7 +66,7 @@ def person_dependency(auth: Any, *, decisions_here: bool = True) -> PersonDepend
 
     `auth` is a Cayu server auth dependency, returning an `AuthContext` or a mapping of
     one. A `ProxyIdentityAuth` is asked only who is calling (`authenticate`), so Cayu's
-    route rule doesn't refuse members on the shepherd's routes; any other dependency is
+    route rule doesn't refuse members on the keeper's routes; any other dependency is
     called as Cayu calls it.
 
     ``decisions_here`` is False when the app has a protected human review policy (a

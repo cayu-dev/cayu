@@ -20,7 +20,7 @@ def _passes():
     return [
         TaskCreate(
             task_id="pass-cayu",
-            type="shepherd_pass",
+            type="keeper_pass",
             input={
                 "repository": "example/app",
                 "number": 217,
@@ -32,13 +32,13 @@ def _passes():
         ),
         TaskCreate(
             task_id="pass-design",
-            type="shepherd_pass",
+            type="keeper_pass",
             input={"repository": "example/app-design"},
             metadata={"run": "round-1"},
         ),
         TaskCreate(
             task_id="pass-secret",
-            type="shepherd_pass",
+            type="keeper_pass",
             input={"repository": "private-repository-canary"},
             metadata={"run": "round-2"},
         ),
@@ -86,7 +86,7 @@ def test_input_and_metadata_filters_match_top_level_values(client):
         "digest",
     }
     assert _ids(
-        get("/api/tasks", params={"type": "shepherd_pass", "input": "repository=example/app"})
+        get("/api/tasks", params={"type": "keeper_pass", "input": "repository=example/app"})
     ) == {"pass-cayu"}
     # Numbers and booleans match their JSON text; several filters must all match.
     assert _ids(
@@ -116,7 +116,7 @@ def test_filters_match_keys_as_the_detail_shows_them(client):
         client.store.create_task(
             TaskCreate(
                 task_id="secret-key",
-                type="shepherd_pass",
+                type="keeper_pass",
                 input={"private-repository-canary": "repo"},
             )
         )
@@ -166,7 +166,7 @@ def test_a_cursor_stays_bound_to_its_value_filters(client):
 
 
 def test_an_unchanged_list_answers_304(client):
-    params = {"type": "shepherd_pass", "metadata": "run=round-1"}
+    params = {"type": "keeper_pass", "metadata": "run=round-1"}
     first = client.get("/api/tasks", params=params)
     etag = first.headers["ETag"]
     assert etag.startswith('W/"')
@@ -176,7 +176,7 @@ def test_an_unchanged_list_answers_304(client):
 
     asyncio.run(
         client.store.create_task(
-            TaskCreate(task_id="pass-new", type="shepherd_pass", metadata={"run": "round-1"})
+            TaskCreate(task_id="pass-new", type="keeper_pass", metadata={"run": "round-1"})
         )
     )
     changed = client.get("/api/tasks", params=params, headers={"If-None-Match": etag})

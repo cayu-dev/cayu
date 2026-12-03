@@ -1,7 +1,7 @@
 """An Agent's own route rules, run against `cayu.server.operator_sign_in`: same people, same access.
 
-The Agent (the shepherd here) signs its `/app` routes in with its own `integrations/http/auth.py`,
-kept in `_shepherd_operator_rules.py`. Each route below is served twice, once on the shepherd's
+The Agent (the keeper here) signs its `/app` routes in with its own `integrations/http/auth.py`,
+kept in `_keeper_operator_rules.py`. Each route below is served twice, once on the keeper's
 dependencies and once on the part's, and every request must get the same status and, when
 admitted, the same person. Only the wording of a refusal may differ.
 """
@@ -19,7 +19,7 @@ pytest.importorskip("jwt")
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from tests.server import _shepherd_operator_rules as shepherd
+from tests.server import _keeper_operator_rules as keeper
 
 from cayu.server import AuthContext, BasicAuth, ProxyIdentityAuth
 from cayu.server.development_identity import DevelopmentIdentityProxy
@@ -59,7 +59,7 @@ async def _claims_from_header(request: Any) -> AuthContext:
 
 
 def _routes(person: Any, changer: Any) -> APIRouter:
-    """The shapes of the shepherd's routes: a read, an inbox decision, and a change."""
+    """The shapes of the keeper's routes: a read, an inbox decision, and a change."""
 
     router = APIRouter()
 
@@ -82,10 +82,10 @@ def _routes(person: Any, changer: Any) -> APIRouter:
 
 def _server(auth: Any, *, development: bool, decisions_here: bool) -> FastAPI:
     server = FastAPI()
-    theirs_auth = shepherd.LocalOperator() if development else auth
-    theirs = shepherd.person_dependency(theirs_auth, decisions_here=decisions_here)
-    server.include_router(_routes(theirs, shepherd.change_dependency(theirs)), prefix="/shepherd")
-    rule = OperatorRoles(decide=None if decisions_here else (), person=shepherd.Person)
+    theirs_auth = keeper.LocalOperator() if development else auth
+    theirs = keeper.person_dependency(theirs_auth, decisions_here=decisions_here)
+    server.include_router(_routes(theirs, keeper.change_dependency(theirs)), prefix="/keeper")
+    rule = OperatorRoles(decide=None if decisions_here else (), person=keeper.Person)
     ours = operator_person_dependency(
         None if development else auth, development=development, rule=rule
     )
@@ -164,14 +164,14 @@ def _cases() -> list[Any]:
 
 
 @pytest.mark.parametrize(("auth", "development", "decisions_here", "headers"), _cases())
-def test_the_part_gives_the_shepherds_people_the_same_access(
+def test_the_part_gives_the_keepers_people_the_same_access(
     auth: Any, development: bool, decisions_here: bool, headers: dict[str, str]
 ) -> None:
     server = _server(auth(), development=development, decisions_here=decisions_here)
     # A loopback client addressing the server by a loopback name, as `cayu serve --dev` is.
     with TestClient(server, base_url=_ORIGIN, client=("127.0.0.1", 50000)) as client:
         for method, path in _PATHS:
-            theirs = client.request(method, f"/shepherd{path}", headers=headers)
+            theirs = client.request(method, f"/keeper{path}", headers=headers)
             ours = client.request(method, f"/part{path}", headers=headers)
             assert ours.status_code == theirs.status_code, (method, path, ours.json())
             if theirs.status_code == 200:

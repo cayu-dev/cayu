@@ -335,8 +335,8 @@ entry, and `--schedule-timezone ZONE` sets the time zone of every one given, for
 
 ```bash
 cayu cloud init . \
-  --schedule 'morning=cron(0 8 ? * MON-FRI *)=python -m herald digest --slot morning' \
-  --schedule 'evening=cron(0 17 ? * MON-FRI *)=python -m herald digest --slot evening' \
+  --schedule 'morning=cron(0 8 ? * MON-FRI *)=python -m courier digest --slot morning' \
+  --schedule 'evening=cron(0 17 ? * MON-FRI *)=python -m courier digest --slot evening' \
   --schedule-timezone America/Los_Angeles
 ```
 
@@ -572,7 +572,7 @@ written in UTC:
 ```toml
 [[schedules]]
 name = "morning"
-command = "python -m herald digest --slot morning"
+command = "python -m courier digest --slot morning"
 expression = "cron(0 8 ? * MON-FRI *)"  # 8:00 AM Pacific, winter and summer
 timezone = "America/Los_Angeles"
 ```
@@ -2070,7 +2070,7 @@ The value is printed as JSON; add `--raw` to print a text value as plain text, s
 Markdown brief a task returned:
 
 ```console
-cayu task show TASK_ID --application acme-herald --field result.markdown --raw
+cayu task show TASK_ID --application acme-courier --field result.markdown --raw
 ```
 
 A path the task doesn't have fails and names the first part that is missing.
@@ -2087,7 +2087,7 @@ command reads either. An Agent can read other Agents of its Organization this wa
 from cayu.storage import TaskListRequest, open_cloud_agent_readers
 from cayu.tasks.records import TaskStatus
 
-async with open_cloud_agent_readers("acme-herald") as agent:
+async with open_cloud_agent_readers("acme-courier") as agent:
     rows = await agent.tasks.list_tasks(
         TaskListRequest(type="digest", status=TaskStatus.COMPLETED, limit=1)
     )
