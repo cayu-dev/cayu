@@ -2668,9 +2668,9 @@ cancelled exits `2` with `eval_run_failed` (and the run's `failure_code`) or
 with `eval_run_still_running`, the run id and the `runs show`, `runs cancel` and `continue`
 commands; the run goes on in the Agent.
 
-`runs list` lists one eval target's runs, newest first: the Agent's default target, or
-`--target-key KEY`, filtered by `--status` and limited by `--limit` (20 by default, at most
-200). `runs show` shows a run's status, trial progress and result, how the candidate's run
+`runs list` lists the runs of all the Agent's eval targets, newest first, with each run's
+target, or only `--target-key KEY`'s, filtered by `--status` and limited by `--limit` (20 by
+default, at most 200). `runs show` shows a run's status, trial progress and result, how the candidate's run
 failed in the trials of its first five failing cases, and for a scenario run each trial's phase
 and the approval checkpoint a trial waits on; `runs cancel` asks the Agent to stop it. `compare`
 compares two completed runs of the same suite on the Agent and

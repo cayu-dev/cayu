@@ -34,6 +34,7 @@ import shlex
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -319,8 +320,8 @@ def add_eval_parser(
         "list",
         description=(
             "List the Agent's isolated eval runs (Cayu Cloud's evaluations), newest first; or "
-            "with --on live, the live Agent's own runs of an eval target, its default target "
-            "unless --target-key names another."
+            "with --on live, the live Agent's own runs of all its eval targets, or of the one "
+            "--target-key names."
         ),
     )
     _add_application_argument(listing)
@@ -331,7 +332,9 @@ def add_eval_parser(
         help="isolated (default): Cayu Cloud's evaluations. live: the live Agent's own runs.",
     )
     listing.add_argument(
-        "--target-key", metavar="KEY", help="The eval target (`GET /evals/targets`)."
+        "--target-key",
+        metavar="KEY",
+        help="Only this eval target's runs (`GET /evals/targets`); default: every target's.",
     )
     listing.add_argument("--status", choices=RUN_STATUSES)
     listing.add_argument(
@@ -742,14 +745,20 @@ def _corpus_suite(corpus: EvalCorpusDocument, suite_id: str) -> EvalCorpusSuiteI
     return suite
 
 
-def _published_target(api: CayuApi, target_key: str, *, require_ready: bool) -> dict[str, Any]:
-    """The Agent's catalog entry for ``target_key``, ready to run when ``require_ready``."""
+def _eval_target_items(api: CayuApi) -> list[Any]:
+    """The items of the Agent's eval target catalog (`GET /evals/targets`)."""
 
     catalog = api.get("/evals/targets", resource="eval targets")
     items = catalog.get("items") if isinstance(catalog, dict) else None
     if not isinstance(items, list):
         raise CloudEvalError("api_response_invalid", "The Agent's eval target list is invalid.")
-    entries = [item for item in items if isinstance(item, dict)]
+    return items
+
+
+def _published_target(api: CayuApi, target_key: str, *, require_ready: bool) -> dict[str, Any]:
+    """The Agent's catalog entry for ``target_key``, ready to run when ``require_ready``."""
+
+    entries = [item for item in _eval_target_items(api) if isinstance(item, dict)]
     keys = [str(item.get("target_key")) for item in entries]
     target = next((item for item in entries if item.get("target_key") == target_key), None)
     if target is None:
@@ -1210,19 +1219,69 @@ def _write_report(
 
 
 def _list_runs(api: CayuApi, arguments: argparse.Namespace) -> dict[str, Any]:
-    query = {"limit": str(arguments.limit)}
+    """The newest runs of the eval target ``--target-key`` names, or of every eval target.
+
+    The Agent's `GET /evals/runs` lists one target's runs, its default target's when no key is
+    given, so without a key this reads the Agent's eval targets and lists each one's newest
+    runs, merged newest first. A page is bounded in bytes as well as in count, so each target's
+    pages are read until it gives `--limit` runs or has no more; otherwise a target whose page
+    was cut short could lose its newer runs to another target's older ones.
+    """
+
     if arguments.target_key is not None:
-        query["target_key"] = arguments.target_key
+        return _target_runs(api, arguments.target_key, arguments)
+    pages = [_target_runs(api, key, arguments, fill=True) for key in _eval_target_keys(api)]
+    # A stable sort keeps each target's own order among runs created at the same time.
+    items = sorted(
+        (item for page in pages for item in page["items"]), key=_created_order, reverse=True
+    )
+    return {
+        "items": items[: arguments.limit],
+        "has_more": len(items) > arguments.limit or any(page["has_more"] for page in pages),
+    }
+
+
+def _eval_target_keys(api: CayuApi) -> list[str]:
+    keys = [item.get("target_key") for item in _eval_target_items(api) if isinstance(item, dict)]
+    if not all(isinstance(key, str) and key for key in keys):
+        raise CloudEvalError("api_response_invalid", "The Agent's eval target list is invalid.")
+    return list(dict.fromkeys(keys))
+
+
+def _target_runs(
+    api: CayuApi, target_key: str, arguments: argparse.Namespace, *, fill: bool = False
+) -> dict[str, Any]:
+    """One page of ``target_key``'s newest runs, or with ``fill`` its pages until they hold
+    `--limit` runs or the target has no more."""
+
+    query = {"limit": str(arguments.limit), "target_key": target_key}
     if arguments.status is not None:
         query["status"] = arguments.status
-    page = api.get("/evals/runs", query=query, resource="eval runs")
-    items = page.get("items") if isinstance(page, dict) else None
-    if not isinstance(items, list):
-        raise CloudEvalError("api_response_invalid", "The Agent's eval run list is invalid.")
-    return {
-        "items": [_run_summary(item) for item in items],
-        "has_more": page.get("has_more") is True,
-    }
+    runs: list[dict[str, Any]] = []
+    while True:
+        page = api.get("/evals/runs", query=query, resource="eval runs")
+        items = page.get("items") if isinstance(page, dict) else None
+        if not isinstance(items, list):
+            raise CloudEvalError("api_response_invalid", "The Agent's eval run list is invalid.")
+        runs.extend(_run_summary(item) for item in items)
+        has_more = page.get("has_more") is True
+        cursor = page.get("next_cursor")
+        if not (fill and has_more and items and len(runs) < arguments.limit):
+            break
+        if not isinstance(cursor, str) or not cursor:
+            raise CloudEvalError("api_response_invalid", "The Agent's eval run list is invalid.")
+        query = {**query, "cursor": cursor}
+    return {"items": runs, "has_more": has_more}
+
+
+def _created_order(run: Mapping[str, Any]) -> datetime:
+    """When the run was created, for ordering; a missing or unreadable time sorts oldest."""
+
+    try:
+        moment = datetime.fromisoformat(run.get("created_at", ""))
+    except (TypeError, ValueError):
+        return datetime.min.replace(tzinfo=UTC)
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
 
 
 def _show_run(api: CayuApi, run_id: str) -> dict[str, Any]:
@@ -1782,13 +1841,14 @@ def render_runs(answer: Mapping[str, Any]) -> str:
         (
             _cell(item["id"]),
             _cell(item["status"]),
+            _cell(item["target_key"]),
             _cell(item["suite_id"]),
             _cell(item["created_at"]),
             _result_cell(item),
         )
         for item in items
     ]
-    lines = _table(("RUN", "STATUS", "SUITE", "CREATED", "RESULT"), rows)
+    lines = _table(("RUN", "STATUS", "TARGET", "SUITE", "CREATED", "RESULT"), rows)
     if listed["has_more"]:
         lines.append(f"Showing the newest {len(items)}; pass a larger --limit for more.")
     return "\n".join(lines)

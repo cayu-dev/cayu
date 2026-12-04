@@ -243,6 +243,112 @@ def test_run_waits_for_the_result_and_writes_the_report_eval_compare_reads(
     assert "Cayu Eval Report" in html.read_text()
 
 
+class _TwoTargetAgent:
+    """An Agent's eval API with a default target and a corpus target, serving run pages."""
+
+    def __init__(self) -> None:
+        def run(run_id: str, target_key: str, created_at: str) -> dict:
+            return {
+                "spec": {"run_id": run_id, "target_key": target_key, "suite_id": "smoke"},
+                "status": "completed",
+                "created_at": created_at,
+                "result": {"status": "passed", "score": 1},
+            }
+
+        self.runs = {
+            "default-agent": [run("run-d1", "default-agent", "2026-08-06T10:00:00Z")],
+            "corpus-agent": [
+                run("run-c3", "corpus-agent", "2026-08-06T12:00:00+00:00"),
+                run("run-c2", "corpus-agent", "2026-08-06T11:00:00Z"),
+                run("run-c1", "corpus-agent", "2026-08-06T09:00:00Z"),
+            ],
+        }
+        self.queries: list[dict[str, str]] = []
+        # Runs that fit one page, as when the Agent's byte budget cuts a page short.
+        self.page_fits: int | None = None
+
+    def get(self, path: str, *, query: dict[str, str] | None = None, resource: str) -> dict:
+        if path == "/evals/targets":
+            return {
+                "default_target_key": "default-agent",
+                "items": [{"target_key": key} for key in self.runs],
+            }
+        assert path == "/evals/runs" and query is not None, path
+        self.queries.append(dict(query))
+        # Like the Agent, a request without a key reads only the default target.
+        runs = self.runs[query.get("target_key", "default-agent")]
+        start = int(query.get("cursor", "0"))
+        end = start + min(int(query["limit"]), self.page_fits or len(runs))
+        more = len(runs) > end
+        return {
+            "items": runs[start:end],
+            "has_more": more,
+            "next_cursor": str(end) if more else None,
+        }
+
+
+def test_live_runs_list_shows_every_targets_runs_newest_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    agent = _TwoTargetAgent()
+
+    @contextmanager
+    def agent_api(*_args: object, **_kwargs: object) -> Iterator[_TwoTargetAgent]:
+        yield agent
+
+    monkeypatch.setenv("CAYU_CLOUD_CONFIG", str(tmp_path / "cloud-config.json"))
+    monkeypatch.delenv("CAYU_CLOUD_CONTEXT", raising=False)
+    monkeypatch.setattr(cloud_cli, "_cloud_client", lambda *_args, **_kwargs: _FakeCloud())
+    monkeypatch.setattr(cloud_evals, "_agent_api", agent_api)
+    live = ("runs", "list", "--application", _AGENT, "--on", "live")
+
+    listed = _ok(capsys, *live)
+    assert [(item["id"], item["target_key"]) for item in listed["items"]] == [
+        ("run-c3", "corpus-agent"),
+        ("run-c2", "corpus-agent"),
+        ("run-d1", "default-agent"),
+        ("run-c1", "corpus-agent"),
+    ]
+    assert listed["has_more"] is False
+    assert {query["target_key"] for query in agent.queries} == {"default-agent", "corpus-agent"}
+
+    # --limit bounds the merged list, and says more runs exist.
+    listed = _ok(capsys, *live, "--limit", "2")
+    assert [item["id"] for item in listed["items"]] == ["run-c3", "run-c2"]
+    assert listed["has_more"] is True
+
+    # A page cut short by the Agent's byte budget is followed, so a target's newer runs are
+    # not lost to another target's older ones.
+    agent.page_fits = 1
+    agent.queries.clear()
+    listed = _ok(capsys, *live, "--limit", "2")
+    assert [item["id"] for item in listed["items"]] == ["run-c3", "run-c2"]
+    assert listed["has_more"] is True
+    assert [
+        query.get("cursor") for query in agent.queries if query["target_key"] == "corpus-agent"
+    ] == [
+        None,
+        "1",
+    ]
+    agent.page_fits = None
+
+    # --target-key still filters, and reads only that target.
+    agent.queries.clear()
+    listed = _ok(capsys, *live, "--target-key", "default-agent", "--status", "completed")
+    assert [item["id"] for item in listed["items"]] == ["run-d1"]
+    assert agent.queries == [{"limit": "20", "target_key": "default-agent", "status": "completed"}]
+
+    assert main(["cloud", "eval", *live]) == 0
+    table = capsys.readouterr().out.splitlines()
+    assert table[0].split() == ["RUN", "STATUS", "TARGET", "SUITE", "CREATED", "RESULT"]
+    assert [line.split()[:3] for line in table[1:]] == [
+        ["run-c3", "completed", "corpus-agent"],
+        ["run-c2", "completed", "corpus-agent"],
+        ["run-d1", "completed", "default-agent"],
+        ["run-c1", "completed", "corpus-agent"],
+    ]
+
+
 def test_runs_are_listed_shown_cancelled_and_approved_as_the_baseline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -341,8 +447,8 @@ def test_run_prints_a_summary_and_sends_the_candidate_cost_threshold(
 
         assert main(["cloud", "eval", "runs", "list", "--application", _AGENT, "--on", "live"]) == 0
         table = capsys.readouterr().out.splitlines()
-        assert table[0].split() == ["RUN", "STATUS", "SUITE", "CREATED", "RESULT"]
-        assert table[1].split()[:3] == [run_id, "completed", corpus.suites[0].id]
+        assert table[0].split() == ["RUN", "STATUS", "TARGET", "SUITE", "CREATED", "RESULT"]
+        assert table[1].split()[:4] == [run_id, "completed", "refund-agent", corpus.suites[0].id]
 
 
 @pytest.mark.parametrize(

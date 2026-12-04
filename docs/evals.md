@@ -4336,7 +4336,8 @@ Pass the `id` to `suites show` and to `add-session --suite`. A page's `next_curs
 `runs list|show|cancel` and `baseline approve` are
 [`cayu cloud eval runs` and `cayu cloud eval baseline`](cayu-cloud.md#running-an-agents-evals),
 with the same implementation: with `--application` they give the same answers. `runs list`
-lists the default eval target's runs, or `--target-key KEY`'s, filtered by `--status`.
+lists the runs of every eval target, newest first, or only `--target-key KEY`'s, filtered
+by `--status`.
 `runs show` also returns a scenario run's `scenario_progress`: each trial's `phase`, and for
 a trial awaiting approval the checkpoint it waits on (`pending_event_id`) and its tool
 (`pending_tool_name`). `runs cancel` asks the server to cancel the run; its running trials

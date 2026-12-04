@@ -412,7 +412,7 @@ def test_runs_and_baselines_answer_as_cayu_cloud_eval_does(
         assert main(["eval", "suites", "list", *_LOCAL, "--table"]) == 0
         assert main(["eval", "baseline", "approve", first, *_LOCAL, "--table"]) == 0
         text = capsys.readouterr().out
-        assert f"{second}  completed  {suite_id}" in text
+        assert f"{second}  completed  refund-agent  {suite_id}" in text
         assert f"{suite['name']}  corpus  1      completed  {suite['id']}" in text
         assert f"Run {first} was already the baseline of suite {suite_id} (generation 3)." in text
 

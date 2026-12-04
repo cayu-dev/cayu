@@ -154,21 +154,23 @@ def add_curation_parsers(commands: argparse._SubParsersAction[argparse.ArgumentP
         "runs",
         help="List, show and cancel eval runs, and download a run's report.",
         description=(
-            "List an eval target's runs, show one run's status, progress and result, cancel a "
+            "List eval runs, show one run's status, progress and result, cancel a "
             "run, or download a completed run's report."
         ),
     )
     run_actions = runs.add_subparsers(dest="eval_runs_command", required=True)
     listing = run_actions.add_parser(
         "list",
-        help="List an eval target's runs, newest first.",
+        help="List eval runs, newest first.",
         description=(
-            "List an eval target's runs, newest first: the default target unless --target-key "
-            "names another."
+            "List the eval runs of every eval target, newest first, or only those of the "
+            "target --target-key names."
         ),
     )
     listing.add_argument(
-        "--target-key", metavar="KEY", help="The eval target (`GET /api/evals/targets`)."
+        "--target-key",
+        metavar="KEY",
+        help="Only this eval target's runs (`GET /api/evals/targets`); default: every target's.",
     )
     listing.add_argument("--status", choices=RUN_STATUSES)
     listing.add_argument(
