@@ -1197,24 +1197,216 @@ def test_models_set_narrows_and_sets_defaults_on_an_organization_following_the_c
     assert change["rules"]["allowed_models"] == ["claude-sonnet"]
 
 
-def test_models_set_follow_catalog_is_the_organization_s_alone(
+def test_models_set_follow_catalog_and_a_model_list_are_refused_together(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({("GET", _ME): httpx.Response(200, json=_IDENTITY)})
+
+    code, output = _run(["models", "set", "--follow-catalog", "--model", "claude-haiku"], capsys)
+    assert code == 2
+    assert output["error"]["category"] == "invalid_input"
+    assert all(request.url.path not in {_READ, _EDIT} for request in fake.requests)
+
+
+def _agent_following(**changes: object) -> dict[str, Any]:
+    """An Agent's policy that follows the catalog, naming no models of its own."""
+
+    policy = _policy("agent", "my-agent", "a1", models=[], caps=[("daily", 10_000_000_000)])
+    policy["rules"].update(follows_catalog=True, **changes)
+    return policy
+
+
+def test_models_set_follow_catalog_lets_an_agent_follow_its_organization_s_models(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    listed = _policy(
+        "agent", "my-agent", "a1", models=["claude-haiku"], caps=[("daily", 10_000_000_000)]
+    )
+    fake = cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(
+                200,
+                json=_configuration(
+                    _row("agent", "my-agent", listed), _row("organization", "org_1", _ORG_POLICY)
+                ),
+            ),
+            ("POST", _EDIT): httpx.Response(200, json={"schema_version": 1}),
+        }
+    )
+
+    code, output = _run(["models", "set", "--application", "my-agent", "--follow-catalog"], capsys)
+
+    assert code == 0, output
+    (change,) = _body(fake.requests[-1])["changes"]
+    assert (change["scope"], change["policy_id"]) == ("agent", "a1")
+    # Its cap stays; its own list goes, so the Organization's models are its models.
+    assert change["rules"] == {**listed["rules"], "allowed_models": [], "follows_catalog": True}
+    assert all(request.url.path != _CATALOG for request in fake.requests)
+
+
+def test_models_set_follow_catalog_gives_an_agent_without_a_policy_one_naming_no_models(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
     fake = cloud(
         {
             ("GET", _APPS): httpx.Response(200, json=_AGENTS),
             ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(
+                200,
+                json=_configuration(
+                    _row("agent", "my-agent"), _row("organization", "org_1", _ORG_POLICY)
+                ),
+            ),
+            ("POST", _EDIT): httpx.Response(200, json={"schema_version": 1}),
         }
     )
 
     code, output = _run(["models", "set", "--application", "my-agent", "--follow-catalog"], capsys)
-    assert code == 2
-    assert "Only the Organization's policy follows the catalog" in output["error"]["message"]
 
-    code, output = _run(["models", "set", "--follow-catalog", "--model", "claude-haiku"], capsys)
+    assert code == 0, output
+    (change,) = _body(fake.requests[-1])["changes"]
+    assert change["before"] is None
+    assert change["rules"] == {
+        "schema_version": 1,
+        "allowed_models": [],
+        "default_model": None,
+        "hard_limits": [],
+        "follows_catalog": True,
+    }
+
+
+def test_models_set_follow_catalog_for_an_agent_says_why_an_install_refuses_it(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(
+                200,
+                json=_configuration(
+                    _row("agent", "my-agent"), _row("organization", "org_1", _ORG_POLICY)
+                ),
+            ),
+            ("POST", _EDIT): _refusal(
+                400,
+                "unsupported_request",
+                "Refused: this install doesn't let a policy follow the catalog.",
+            ),
+        }
+    )
+
+    code, output = _run(["models", "set", "--application", "my-agent", "--follow-catalog"], capsys)
+
     assert code == 2
-    assert output["error"]["category"] == "invalid_input"
-    assert all(request.url.path not in {_READ, _EDIT} for request in fake.requests)
+    assert output["error"]["code"] == "unsupported_request"
+    message = output["error"]["message"]
+    # Cloud's reason stays, followed by what it means and what to do instead.
+    assert "this install doesn't let a policy follow the catalog" in message
+    assert "this Agent's models follow its Organization's" in message
+    assert "nothing was changed" in message
+    assert "its operator turns on following the catalog" in message
+    assert "--model" in message
+
+
+def test_models_show_of_an_agent_following_its_organization_s_models(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configuration = _configuration(
+        _row("agent", "my-agent", _agent_following()), _row("organization", "org_1", _ORG_POLICY)
+    )
+    fake = cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(200, json=configuration),
+        }
+    )
+
+    code, output = _run(["models", "show", "--application", "my-agent", "--json"], capsys)
+
+    assert code == 0
+    result = output["result"]
+    assert (result["follows_organization"], result["follows_catalog"]) == (True, False)
+    assert (
+        result["allowed_models"] == result["admitted_models"] == ["claude-sonnet", "claude-haiku"]
+    )
+    # The Organization's list decides, so the catalog isn't read.
+    assert all(request.url.path != _CATALOG for request in fake.requests)
+
+    assert main(["cloud", "gateway", "models", "show", "--application", "my-agent"]) == 0
+    text = capsys.readouterr().out
+    assert "Models it may use: claude-sonnet, claude-haiku" in text
+    assert "The Agent follows the catalog" in text
+    assert "The Organization follows the catalog" not in text
+    assert "(the Organization's)" in text
+
+
+def test_models_show_of_an_agent_following_an_organization_that_follows_the_catalog(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configuration = _configuration(
+        _row("agent", "my-agent", _agent_following()), _row("organization", "org_1", _following())
+    )
+    cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(200, json=configuration),
+            ("GET", _CATALOG): httpx.Response(200, json=_SERVED),
+        }
+    )
+
+    code, output = _run(["models", "show", "--application", "my-agent", "--json"], capsys)
+
+    assert code == 0
+    result = output["result"]
+    assert (result["follows_organization"], result["follows_catalog"]) == (True, True)
+    assert result["allowed_models"] == []
+    assert result["admitted_models"] == ["claude-haiku", "claude-opus", "claude-sonnet"]
+
+
+def test_models_show_of_an_agent_with_another_listed_policy_does_not_follow_its_organization(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    listed = _policy("agent", "my-agent", "a2", models=["claude-haiku"])
+    configuration = _configuration(
+        _row("agent", "my-agent", _agent_following(), listed),
+        _row("organization", "org_1", _ORG_POLICY),
+    )
+    cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(200, json=configuration),
+        }
+    )
+
+    code, output = _run(["models", "show", "--application", "my-agent", "--json"], capsys)
+
+    assert code == 0
+    result = output["result"]
+    assert result["follows_organization"] is False
+    assert result["admitted_models"] == ["claude-haiku"]
+
+
+def test_models_show_of_the_organization_does_not_say_it_follows_its_own_models(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configuration = _configuration(_row("organization", "org_1", _ORG_POLICY))
+    cloud(
+        {
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(200, json=configuration),
+        }
+    )
+
+    code, output = _run(["models", "show", "--json"], capsys)
+
+    assert code == 0
+    assert output["result"]["follows_organization"] is False
 
 
 def test_models_set_follow_catalog_refused_by_cloud_keeps_its_code(

@@ -12,7 +12,9 @@ serves when its operator turns it on (with WorkOS or OIDC sign-in):
   Organization's or an Agent's model policy (`/v1/gateway/policies/{read,edit}`). An
   Organization's policy may follow the catalog (`follows_catalog`) instead of listing models:
   it then admits whatever the catalog serves, so `models show` reads the catalog to say what
-  that is.
+  that is. An Agent's policy may follow it too: it then names no models of its own and the
+  Agent may use whatever its Organization's policies allow, as they change. A Cayu Cloud
+  allows either only once its operator turns following the catalog on.
 - `limits` reads and sets spending caps at Organization, Agent and key scope, and alert
   budgets (`/v1/gateway/alerts/configurations`).
 - `usage` reads an Agent's settled requests and spend (`/v1/gateway/agents/{id}/usage`),
@@ -302,9 +304,9 @@ def _add_models_parser(areas: argparse._SubParsersAction[argparse.ArgumentParser
         description=(
             "Change the Organization's model policy, or an Agent's with --application. "
             "--model replaces the models it allows with a fixed list; --follow-catalog lets "
-            "the Organization's follow the catalog instead; --default and --lock choose its "
-            "default. What isn't given is kept. An Agent's models must be among the "
-            "Organization's."
+            "the Organization's follow the catalog instead, or an Agent's follow the "
+            "Organization's models; --default and --lock choose its default. What isn't given "
+            "is kept. An Agent's models must be among the Organization's."
         ),
     )
     _add_target_arguments(change, key=False)
@@ -314,7 +316,10 @@ def _add_models_parser(areas: argparse._SubParsersAction[argparse.ArgumentParser
     change.add_argument(
         "--follow-catalog",
         action="store_true",
-        help="Allow whatever the catalog serves, now and later (Organization only).",
+        help=(
+            "Allow whatever the catalog serves, now and later; for an Agent, whatever the "
+            "Organization allows."
+        ),
     )
     default = change.add_mutually_exclusive_group()
     default.add_argument("--default", dest="default_model", help="The default model.")
@@ -970,6 +975,14 @@ def _show_models(
     if scope == "key":
         ceilings.append(_key(client, scope_id)["allowed_models"])
     allowed = _intersection(ceilings)
+    own = next(
+        (
+            row.get("policies", [])
+            for row in rows
+            if (row["principal"]["scope"], row["principal"]["scope_id"]) == (scope, scope_id)
+        ),
+        [],
+    )
     locked = next(
         (
             policy["rules"].get("default_model")
@@ -983,7 +996,12 @@ def _show_models(
         "scope": scope,
         "scope_id": scope_id,
         "allowed_models": allowed or [],
-        "follows_catalog": any(_follows(policy) for policy in policies),
+        "follows_catalog": any(_follows(policy) for policy in policies if _organization(policy)),
+        # An Agent whose policies all follow the catalog names no models of its own; one
+        # policy with a list still narrows it to that list.
+        "follows_organization": (
+            scope == "agent" and bool(own) and all(_follows(policy) for policy in own)
+        ),
         "admitted_models": [
             model
             for model in _admitted(client, policies, allowed)
@@ -1021,8 +1039,6 @@ def _set_models(
         raise _error(
             "invalid_input", "Only the Organization's policy locks Agents to its default model."
         )
-    if scope != "organization" and arguments.follow_catalog:
-        raise _error("invalid_input", "Only the Organization's policy follows the catalog.")
     models = None if arguments.models is None else _models(arguments.models)
     if arguments.follow_catalog:
         models = []
@@ -1030,7 +1046,8 @@ def _set_models(
 
     def change(rules: dict[str, Any]) -> dict[str, Any]:
         if models is not None:
-            # A list narrows the policy to it; no list follows the catalog.
+            # A list narrows the policy to it; no list follows the catalog (an Agent's, its
+            # Organization's models).
             rules["allowed_models"] = models
             rules.pop("follows_catalog", None)
             if not models:
@@ -1064,11 +1081,19 @@ def _set_models(
         if not arguments.follow_catalog or exc.code != "unsupported_request":
             raise
         # Cloud's own code and message stay; this says which part it refused.
-        raise _with_message(
-            exc,
-            f"{exc} Cayu Cloud refused letting the Organization's models follow the catalog, "
-            "and nothing was changed; a Cayu Cloud older than that refuses it too.",
-        ) from None
+        if scope == "organization":
+            explanation = (
+                "Cayu Cloud refused letting the Organization's models follow the catalog, "
+                "and nothing was changed; a Cayu Cloud older than that refuses it too."
+            )
+        else:
+            explanation = (
+                "Cayu Cloud refused letting this Agent's models follow its Organization's, "
+                "and nothing was changed. A Cayu Cloud allows that only once its operator "
+                "turns on following the catalog, and an older one refuses it too; until then, "
+                "give the Agent its own list with --model."
+            )
+        raise _with_message(exc, f"{exc} {explanation}") from None
 
 
 def _model_status(
@@ -1412,9 +1437,17 @@ def _inherited_models(
 
 
 def _follows(policy: Mapping[str, Any]) -> bool:
-    """Whether a policy admits whatever the catalog serves (an Organization's only)."""
+    """Whether a policy follows the catalog and names no models.
+
+    An Organization's then admits whatever the catalog serves; an Agent's, whatever its
+    Organization's policies admit.
+    """
 
     return policy["rules"].get("follows_catalog") is True
+
+
+def _organization(policy: Mapping[str, Any]) -> bool:
+    return policy["binding"]["scope"] == "organization"
 
 
 def _listed(policy: Mapping[str, Any]) -> list[str] | None:
@@ -1439,10 +1472,11 @@ def _admitted(
     allowed: list[str] | None,
 ) -> list[str]:
     """The models ``policies`` admit now, given ``allowed``, what every list among them (and a
-    key's own) names (`_intersection`): those, and while one of them follows the catalog, only
-    what the catalog serves (all it serves when nothing else names models)."""
+    key's own) names (`_intersection`): those, and while an Organization's follows the
+    catalog, only what the catalog serves (all it serves when nothing else names models). An
+    Agent's that follows it adds no list, so it leaves the Organization's in force."""
 
-    if not any(_follows(policy) for policy in policies):
+    if not any(_follows(policy) for policy in policies if _organization(policy)):
         return allowed or []
     catalog = _catalog_models(client)
     return catalog if allowed is None else [model for model in allowed if model in catalog]
@@ -1675,6 +1709,14 @@ def render_models(outcome: Mapping[str, Any]) -> str:
             if result["follows_catalog"]
             else []
         ),
+        *(
+            [
+                "The Agent follows the catalog: it names no models of its own and may use "
+                "whatever the Organization allows."
+            ]
+            if result.get("follows_organization")
+            else []
+        ),
         "Default model: "
         + _cell(result["default_model"])
         + (" (every Agent is locked to it)" if result["locked_to"] else ""),
@@ -1688,7 +1730,7 @@ def render_models(outcome: Mapping[str, Any]) -> str:
             (
                 _cell(row["principal"]["scope"]),
                 _cell(policy["binding"]["policy_id"]),
-                "(the catalog)"
+                ("(the catalog)" if _organization(policy) else "(the Organization's)")
                 if _follows(policy)
                 else _cell(", ".join(policy["rules"]["allowed_models"])),
                 _cell(policy["rules"].get("default_model")),

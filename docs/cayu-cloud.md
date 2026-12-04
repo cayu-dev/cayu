@@ -3278,6 +3278,7 @@ cayu cloud gateway models show --application my-agent
 cayu cloud gateway models set --model claude-sonnet --model claude-haiku --default claude-sonnet
 cayu cloud gateway models set --application my-agent --default claude-haiku
 cayu cloud gateway models set --follow-catalog
+cayu cloud gateway models set --application my-agent --follow-catalog
 cayu cloud gateway models status --application my-agent
 ```
 
@@ -3294,9 +3295,15 @@ policy follows it. `set` changes the Organization's policy, or an Agent's with
 catalog no longer changes, `--follow-catalog` lets the Organization's follow the catalog again,
 `--default MODEL` or `--no-default` its default, and `--lock`/`--unlock` the Organization's
 lock. What isn't given is kept. While the Organization follows the catalog, Cloud decides
-which defaults it takes. A Cloud that refuses following the catalog answers
-`unsupported_request`, and nothing changes. A scope with no policy
-gets one; an Agent's new policy allows the Organization's models unless `--model` names fewer.
+which defaults it takes. An Agent's policy follows the catalog with `--application my-agent
+--follow-catalog`: it then names no models of its own, and the Agent may use whatever the
+Organization's policies allow, as they change, while its own caps and default stay. `show`
+reports that as `follows_organization` and lists the policy's models as "(the Organization's)";
+`follows_catalog` stays about the Organization's policy. A Cayu Cloud lets either policy
+follow the catalog only once its operator turns that on; until then, and on a Cloud too old for
+it, the edit is refused with `unsupported_request`, the error says so, and nothing changes. A
+scope with no policy gets one; an Agent's new policy allows the Organization's models unless
+`--model` names fewer, or follows them with `--follow-catalog`.
 When a scope has several policies, `--policy POLICY_ID` names the one to change. A key's models
 are its own (`keys restrict`). `status` shows which model each of the Agent's Runtime replicas
 installed and why it refused a policy, if it did.
