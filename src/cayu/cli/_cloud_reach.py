@@ -1,4 +1,4 @@
-"""`cayu cloud reach list|end`: which of the Organization's Agents may reach which.
+"""`cayu cloud reach list|end|rotate`: which of the Organization's Agents may reach which.
 
 One Agent reaches another only through the reached Agent's fork controller, so each fork
 controller is a grant. `list` reads every grant on the Organization's active Agents in one
@@ -9,6 +9,15 @@ the general fork controller route is ended with `end`, which removes the Agent's
 (`DELETE /v1/applications/{id}/fork-controller`). Cloud refuses `end` on a Compass enrollment
 (`fork_controller_conflict`) and to an API key (`person_required`), and the command reports
 Cloud's own message for each.
+
+`rotate` gives an Agent's fork controller a new token
+(`POST /v1/applications/{id}/fork-controller/rotate`): the grant's generation goes up by one, its
+new digest replaces the old, and the Agent's service rolls. Cloud answers the controller and the
+service, never the token: the calling Agent fetches the new one with its own credential. Cloud
+refuses an API key (`person_required`), an Agent with no grant (`reach_not_granted`), a grant
+whose token Cloud doesn't make (`reach_not_derived`, or `fork_controller_conflict` for the one a
+Compass enrollment's Compass minted), an install that can't make tokens (`reach_unavailable`) and
+a grant that changed meanwhile (`fork_controller_changed`).
 
 Reading needs a developer or an admin, or an API key that can read. Nothing here is a
 credential: Cloud answers no token or digest. The commands print text, or the JSON envelope
@@ -33,8 +42,10 @@ from cayu.cli._cloud_settings import _cell
 from cayu.cli._output import terminal_safe
 
 _PATH = "/v1/organization/reach-grants"
+#: What a fork controller is never printed with: its token and the token's digest.
+_NEVER_SHOWN = frozenset({"token", "token_sha256"})
 #: The `reach` commands that change something.
-WRITES = ("end",)
+WRITES = ("end", "rotate")
 
 LIST_UNSUPPORTED = (
     "This Cayu Cloud doesn't list the grants between its Agents; it may be older than that. "
@@ -48,10 +59,11 @@ def add_reach_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
 
     group = commands.add_parser(
         "reach",
-        help="List which of the Organization's Agents may reach which, and end a grant.",
+        help="List which of the Organization's Agents may reach which, and end or rotate a grant.",
         description=(
             "List the grants by which one of the Organization's Agents may reach another, "
-            "and end one. A Compass enrollment is ended with `cayu cloud compass disable`."
+            "end one, or rotate its token. A Compass enrollment is ended with "
+            "`cayu cloud compass disable`."
         ),
     )
     actions = group.add_subparsers(dest="reach_command", required=True)
@@ -81,6 +93,22 @@ def add_reach_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
     end.add_argument("--application", required=True, help=APPLICATION_HELP)
     add_output_argument(end, render_reach)
 
+    rotate = actions.add_parser(
+        "rotate",
+        help="Give the grant on an Agent a new token.",
+        description=(
+            "Give the grant by which another Agent reaches this Agent a new token: Cayu Cloud "
+            "raises the grant's generation, replaces its token's digest and rolls the Agent's "
+            "service out again, so the old token stops working. The token is never printed: "
+            "the calling Agent fetches the new one from Cayu Cloud with its own credential "
+            "(Compass, for a Compass enrollment, once the Agent refuses the old one). Needs a "
+            "signed-in developer or admin (`cayu cloud login`); Cloud refuses an API key, and "
+            "a grant whose token it doesn't make."
+        ),
+    )
+    rotate.add_argument("--application", required=True, help=APPLICATION_HELP)
+    add_output_argument(rotate, render_reach)
+
 
 def reach_command(
     arguments: argparse.Namespace,
@@ -97,6 +125,9 @@ def reach_command(
     try:
         if action == "list":
             result = _list(client, recovery_arguments)
+        elif action == "rotate":
+            assert application_id is not None
+            result = _rotate(client, application_id)
         else:
             assert application_id is not None
             result = _end(client, application_id)
@@ -153,6 +184,26 @@ def _end(client: CloudApiClient, application_id: str) -> dict[str, Any]:
     }
 
 
+def _rotate(client: CloudApiClient, application_id: str) -> dict[str, Any]:
+    answer = client.request(
+        "POST", f"/v1/applications/{quote(application_id, safe='')}/fork-controller/rotate"
+    )
+    controller = answer.get("fork_controller")
+    service = answer.get("service")
+    if not isinstance(controller, dict):
+        raise CloudApiError(
+            "api_response_invalid", "Cayu Cloud's answer to rotating the grant is invalid."
+        )
+    return {
+        "application_id": application_id,
+        # Cloud answers no token or digest; neither is kept should one ever be sent.
+        "fork_controller": {
+            name: value for name, value in controller.items() if name not in _NEVER_SHOWN
+        },
+        "service": service if isinstance(service, dict) else None,
+    }
+
+
 def _explained(exc: CloudApiError, action: str) -> CloudApiError:
     """A Cloud older than the list in words. Cloud's own refusals keep their code and message:
     a Compass enrollment's (`fork_controller_conflict`) names `cayu cloud compass disable`, and
@@ -160,19 +211,27 @@ def _explained(exc: CloudApiError, action: str) -> CloudApiError:
 
     if action == "list" and _route_missing(exc):
         return _reworded(exc, LIST_UNSUPPORTED, category="reach_grants_unsupported")
-    if action == "end" and exc.status_code == 404 and exc.code is None:
+    if action in WRITES and exc.status_code == 404 and exc.code is None:
         return _reworded(
             exc,
             "Cayu Cloud found no fork controller route for this Agent: the Agent may have "
             "been removed, or this Cayu Cloud may be older than the route.",
         )
+    if action == "rotate" and exc.code == "reach_not_granted":
+        return _reworded(
+            exc,
+            f"{exc} No Agent reaches it through a grant, so there is no token to rotate; "
+            "`cayu cloud reach list` shows the grants there are.",
+        )
     return exc
 
 
 def render_reach(output: Mapping[str, Any]) -> str:
-    """What `list` and `end` print without `--json`."""
+    """What `list`, `end` and `rotate` print without `--json`."""
 
     result = output["result"]
+    if output["operation"] == "reach.rotate":
+        return "\n".join(_rotated_lines(result))
     if output["operation"] == "reach.end":
         lines = [
             f"Ended the grant on {_cell(result.get('application_id'))}: its fork controller "
@@ -186,6 +245,32 @@ def render_reach(output: Mapping[str, Any]) -> str:
     if not items:
         return "No Agent of this Organization may reach another."
     return "\n\n".join("\n".join(_grant_lines(item)) for item in items)
+
+
+def _rotated_lines(result: Mapping[str, Any]) -> list[str]:
+    controller = result["fork_controller"]
+    generation = controller.get("generation")
+    lines = [
+        f"Rotated the grant on {_cell(result.get('application_id'))}"
+        + ("" if generation is None else f": its token is now generation {_cell(generation)}")
+        + ", and the old one stops working once the Agent's service rolls out again."
+    ]
+    caller = controller.get("caller")
+    if controller.get("name") == "compass":
+        lines.append(
+            "Compass fetches the new token from Cayu Cloud once the Agent refuses the old one; "
+            "it is never printed."
+        )
+    else:
+        fetcher = "The calling Agent" if caller is None else _cell(caller)
+        lines.append(
+            f"{fetcher} fetches the new token from Cayu Cloud with its own credential; "
+            "it is never printed."
+        )
+    status = (result.get("service") or {}).get("status")
+    if status is not None:
+        lines.append(f"Its service: {_cell(status)}.")
+    return lines
 
 
 def _grant_lines(grant: Mapping[str, Any]) -> list[str]:

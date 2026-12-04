@@ -143,6 +143,12 @@ _REPORTED_API_REFUSALS = frozenset(
         (409, "disabled"),
         (409, "enrollment_incomplete"),
         (409, "fork_controller_conflict"),
+        # `cayu cloud reach rotate`: no grant on the Agent, one whose token Cloud doesn't make,
+        # an install that can't make one, or a grant that changed while it was being rotated.
+        (404, "reach_not_granted"),
+        (409, "fork_controller_changed"),
+        (409, "reach_not_derived"),
+        (409, "reach_unavailable"),
         (409, "idempotency_key_reused"),
         (409, "no_schedule"),
         (409, "no_selected_release"),
