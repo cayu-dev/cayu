@@ -387,8 +387,36 @@ def test_claude_adapter_runs_the_installed_sdk_through_a_local_launch(
     assert record["cwd"] == str(checkout.resolve())
     assert record["env"]["CLAUDE_AGENT_SDK_VERSION"] == sdk.__version__
     assert "HOST_ONLY_SECRET" not in record["env"]
-    assert "--model" in record["argv"] and "claude-test" in record["argv"]
+    assert _option_values(record["argv"], "--model") == ["claude-test"]
     assert asyncio.run(_wait_gone(record["descendant"]))
+
+
+def _option_values(argv: list[str], flag: str) -> list[str]:
+    """Return each value given for flag, whether as "--flag=value" or as "--flag value".
+
+    Claude Agent SDK releases differ in which of the two forms they send.
+    """
+    values = []
+    for index, argument in enumerate(argv):
+        if argument.startswith(flag + "="):
+            values.append(argument.removeprefix(flag + "="))
+        elif argument == flag and index + 1 < len(argv):
+            values.append(argv[index + 1])
+    return values
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--verbose", "--model", "claude-test", "--tools", "Read"],
+        ["--verbose", "--model=claude-test", "--tools=Read"],
+    ],
+    ids=["two-arguments", "one-argument"],
+)
+def test_option_values_reads_both_forms_the_sdk_sends(argv):
+    assert _option_values(argv, "--model") == ["claude-test"]
+    assert _option_values(argv, "--tools") == ["Read"]
+    assert _option_values(["--model-x=other", "--model"], "--model") == []
 
 
 @pytest.mark.parametrize("relative_path", [True, False])
