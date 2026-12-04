@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Mapping
+import math
+import time
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import suppress
 from functools import partial
 from hashlib import sha256
@@ -18,7 +20,7 @@ from urllib.parse import urlencode, urlsplit
 import httpx
 
 from cayu._validation import copy_json_value, require_clean_nonblank
-from cayu.budgets.pricing import PriceBook
+from cayu.budgets.pricing import PriceBook, default_price_book
 from cayu.providers._credential_boundary import (
     aclosing_provider_stream,
     detach_provider_call_traceback,
@@ -388,6 +390,83 @@ class GatewayProvider(ChatCompletionsProvider):
         if not lookup.cancelled():
             # Retrieved here so a failure every caller abandoned is not logged as unhandled.
             lookup.exception()
+
+
+class GatewayPricesUnavailable(RuntimeError):
+    """The Gateway's prices could not be read, so its models have no local price."""
+
+
+class GatewayPrices:
+    """The Gateway's catalog prices for local budgets, cached for a bounded time.
+
+    The first call to ``price_book()`` reads the catalog through
+    ``GatewayProvider.price_book()``; later calls reuse that book until it is
+    ``refresh_after_s`` old, and the next call after that reads the catalog again.
+    A book is never served past that age: when the catalog can't be read or holds
+    no usable price, the call raises ``GatewayPricesUnavailable`` with the reason,
+    so a budget is never built without the Gateway's prices and never silently
+    priced from an older catalog. The provider is used as is and stays usable on
+    its own.
+    """
+
+    def __init__(
+        self,
+        provider: GatewayProvider,
+        *,
+        refresh_after_s: float = 300.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if not isinstance(provider, GatewayProvider):
+            raise TypeError("GatewayPrices needs a GatewayProvider.")
+        if (
+            isinstance(refresh_after_s, bool)
+            or not isinstance(refresh_after_s, int | float)
+            or not math.isfinite(refresh_after_s)
+            or refresh_after_s <= 0
+        ):
+            raise ValueError("refresh_after_s must be a positive, finite number of seconds.")
+        self.provider = provider
+        self.refresh_after_s = float(refresh_after_s)
+        self._clock = clock
+        self._cached: tuple[float, PriceBook] | None = None
+
+    async def price_book(self) -> PriceBook:
+        """The Gateway's prices, read at most once per ``refresh_after_s``."""
+        cached = self._cached
+        if cached is not None and self._clock() - cached[0] < self.refresh_after_s:
+            return cached[1]
+        url = f"{self.provider.base_url.rstrip('/')}/models"
+        try:
+            book = await self.provider.price_book()
+        except ModelProviderError as exc:
+            # The provider's lookup errors carry fixed messages and never an upstream body.
+            detail = str(exc).rstrip(".")
+            if exc.status_code is not None:
+                detail += f", HTTP {exc.status_code}"
+            raise GatewayPricesUnavailable(
+                f"Gateway prices are unavailable: {url} could not be read ({detail}). "
+                "Models served through the Gateway have no price, so estimated-cost "
+                "budgets refuse them."
+            ) from None
+        except ValueError as exc:
+            raise GatewayPricesUnavailable(
+                f"Gateway prices are unavailable: {url} returned no usable prices ({exc}). "
+                "Models served through the Gateway have no price, so estimated-cost "
+                "budgets refuse them."
+            ) from None
+        self._cached = (self._clock(), book)
+        return book
+
+    async def priced(self, base: PriceBook | None = None) -> PriceBook:
+        """``base`` with the Gateway's prices added for the models it does not price.
+
+        ``base`` defaults to Cayu's bundled ``default_price_book()``. Its entries
+        win wherever both price a model (see ``PriceBook.with_fallback``), so an
+        application's own Gateway prices stay in force. A model the Gateway does not
+        list stays unpriced.
+        """
+        gateway = await self.price_book()
+        return (default_price_book() if base is None else base).with_fallback(gateway)
 
 
 async def _classify_lookup_failure(failure: ModelProviderError, response: httpx.Response) -> None:

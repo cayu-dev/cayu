@@ -83,6 +83,22 @@ regions documented by its AWS model card and public Price List entries. Geograph
 profiles, direct regional invocation, Reserved/Priority/Flex tiers, provisioned throughput,
 negotiated rates, and other models require a complete application-owned `PriceBook`.
 
+The bundled book has no entries under `cayu_gateway`: the Cayu Gateway publishes its
+own route prices in its model list. `GatewayPrices(provider).priced()` reads them
+through the `GatewayProvider` an application already registers, caches them for a
+bounded time, and returns the bundled book with the Gateway's prices added, so a
+budget such as `BudgetLimit.usd(5, pricing=await prices.priced())` prices Gateway
+models without hand-written entries. Pass a book to `priced(book)` to keep your own
+prices: its entries win wherever both price a model. A model the Gateway does not
+list stays unpriced, and a Gateway whose prices can't be read raises
+`GatewayPricesUnavailable` with the reason instead of returning a book without them.
+See [the providers guide](../src/cayu/guides/providers.md#optional-catalog-priced-local-budgets)
+for the refresh bound and how catalog prices map onto a `PriceBook`.
+
+Any two books compose the same way: `book.with_fallback(other)` adds `other`'s prices
+only for models `book` does not already price under the same provider (by model,
+alias or prefix), so every model `book` priced resolves to the same entry afterwards.
+
 Provider names are part of both model and price identity. Model aliases never alias a
 provider name. Account discounts, regional premiums, negotiated rates, taxes, invoice
 rounding, and reconciliation remain application/provider concerns.

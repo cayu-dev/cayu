@@ -480,6 +480,29 @@ app.budget_policy = BudgetPolicy(limits=(BudgetLimit(
 ),))
 ```
 
+To price per-session caps without managing refreshes yourself, compose the same
+provider into `GatewayPrices`. It reads the catalog once and reuses that book for
+`refresh_after_s` (300 seconds unless set); the first call after that reads it again.
+`priced()` returns Cayu's bundled `default_price_book()` with the Gateway's prices
+added; `priced(book)` starts from your own book instead, and its entries win wherever
+both price a model:
+
+```python
+from cayu.budgets import BudgetLimit
+from cayu.providers import GatewayPrices
+
+prices = GatewayPrices(provider)
+cap = BudgetLimit.usd(5, pricing=await prices.priced())
+```
+
+An expired book is never served. When the catalog can't be read, or holds no usable
+price, `price_book()` and `priced()` raise `GatewayPricesUnavailable` with the URL and
+the reason, so the run is not started with a book that lacks the Gateway's prices. A
+model the catalog does not list or price stays unpriced and is refused by the budget
+like any other unpriced model. Unchanged catalog prices keep the same book identity
+across refreshes; a resumed session whose restated cap carries changed prices follows
+the profile-adoption rules described under refresh below.
+
 This uses ordinary Runtime reservations and estimate-based settlement. The helper
 is optional: inference does not fetch prices automatically. It makes an authenticated
 `/v1/models` lookup and returns an independently usable `PriceBook`; applications

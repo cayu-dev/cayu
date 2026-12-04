@@ -601,6 +601,90 @@ class PriceBook(BaseModel):
             resource_mappings=self.resource_mappings,
         )
 
+    def with_fallback(
+        self,
+        fallback: PriceBook,
+        *,
+        price_book_version: str | None = None,
+    ) -> PriceBook:
+        """Return a new book that adds ``fallback``'s prices for models this one leaves out.
+
+        This book wins: a fallback price is added only when none of its model
+        identities (model, aliases, prefixes) could match a model this book already
+        prices under the same provider, so every model this book priced resolves to
+        the same entry afterwards. Contextual requirements and resource mappings are
+        taken from ``fallback`` only for providers and resources this book does not
+        configure or price. Neither book is changed.
+        """
+
+        if type(fallback) is not PriceBook:
+            raise TypeError("with_fallback accepts a PriceBook.")
+        own: dict[str, list[_PriceMatchRule]] = {}
+        for price in self.prices:
+            own.setdefault(_normalize_provider(price.provider_name), []).extend(
+                price._match_rules()
+            )
+
+        def overlaps(left: _PriceMatchRule, right: _PriceMatchRule) -> bool:
+            a, b = left.model.strip(), right.model.strip()
+            if left.match == "exact" and right.match == "exact":
+                return a == b
+            if left.match == "exact":
+                return a.startswith(b)
+            if right.match == "exact":
+                return b.startswith(a)
+            return a.startswith(b) or b.startswith(a)
+
+        added = tuple(
+            price
+            for price in fallback.prices
+            if not any(
+                overlaps(rule, existing)
+                for rule in price._match_rules()
+                for existing in own.get(_normalize_provider(price.provider_name), ())
+            )
+        )
+        requirements = {
+            _normalize_provider(requirement.provider_name)
+            for requirement in self.contextual_pricing_requirements
+        }
+        mappings = {
+            (_normalize_provider(mapping.provider_name), mapping.resource_id)
+            for mapping in self.resource_mappings
+        }
+        return PriceBook(
+            price_book_version=(
+                f"{self.price_book_version}+{fallback.price_book_version}"
+                if price_book_version is None
+                else price_book_version
+            ),
+            generated_at=self.generated_at,
+            prices=(*self.prices, *added),
+            contextual_pricing_requirements=(
+                *self.contextual_pricing_requirements,
+                *(
+                    requirement
+                    for requirement in fallback.contextual_pricing_requirements
+                    if _normalize_provider(requirement.provider_name) not in requirements
+                ),
+            ),
+            resource_mappings=(
+                *self.resource_mappings,
+                *(
+                    mapping
+                    for mapping in fallback.resource_mappings
+                    if (_normalize_provider(mapping.provider_name), mapping.resource_id)
+                    not in mappings
+                    # A mapping applies before prices match, so one for a resource
+                    # this book prices directly would replace that price.
+                    and not any(
+                        overlaps(_PriceMatchRule(mapping.resource_id, "exact"), existing)
+                        for existing in own.get(_normalize_provider(mapping.provider_name), ())
+                    )
+                ),
+            ),
+        )
+
     def input_token_tier_boundaries(self) -> tuple[int, ...]:
         """Input-token counts at which any price in this book changes tier.
 
