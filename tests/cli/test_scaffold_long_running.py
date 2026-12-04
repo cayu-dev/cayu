@@ -226,3 +226,152 @@ asyncio.run(check())
 """,
     )
     assert checked.returncode == 0, checked.stdout + checked.stderr
+
+
+_GATEWAY_SPEND_CAP = """
+import asyncio
+import json
+
+import httpx
+
+from cayu import EventType
+from cayu.providers import GatewayPrices, GatewayProvider
+from cayu.providers.gateway import HttpxGatewayTransport
+
+from app import build_app
+from configuration import configured_model
+from policies.budgets import session_spend_cap
+from workflows.invoices import continue_request, priced_invoice_request, recorded_gateway_prices
+
+MODEL = configured_model()
+CATALOG = {"nano_usd": 1000, "reads": 0}
+
+
+def listed(identity):
+    return {
+        "id": identity,
+        "object": "model",
+        "cayu": {
+            "schema_version": 1,
+            "protocol": "chat_completions",
+            "price_id": f"price-{CATALOG['nano_usd']}",
+            "currency": "USD",
+            "components": [
+                {
+                    "schema_version": 1,
+                    "dimension": dimension,
+                    "nano_usd": CATALOG["nano_usd"],
+                    "per_units": 1,
+                }
+                for dimension in ("input_tokens", "output_tokens")
+            ],
+        },
+    }
+
+
+def handle(request):
+    if request.method == "GET":
+        CATALOG["reads"] += 1
+        body = json.dumps({"data": [listed(MODEL)]})
+        return httpx.Response(200, stream=httpx.ByteStream(body.encode()))
+    chunks = [
+        {"id": "g", "model": MODEL, "choices": [{"index": 0, "delta": {"content": "Done."}}]},
+        {
+            "id": "g",
+            "model": MODEL,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+        },
+    ]
+    body = "".join("data: " + json.dumps(c) + "\\n\\n" for c in chunks) + "data: [DONE]\\n\\n"
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=httpx.ByteStream(body.encode()),
+    )
+
+
+async def last_event(events):
+    return [event async for event in events][-1]
+
+
+async def main():
+    transport = HttpxGatewayTransport()
+    transport._client._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    provider = GatewayProvider(
+        base_url="https://gateway.example/v1", api_key="test-key", transport=transport
+    )
+    app = build_app(provider=provider)
+    try:
+        # The bundled book has no Gateway prices, so the default cap refuses the call.
+        unpriced = await priced_invoice_request(app, "Pay INV-1.", session_id="unpriced")
+        unpriced = unpriced.model_copy(update={"budget_limits": (session_spend_cap(),)})
+        refused = await last_event(app.run(unpriced))
+        assert refused.payload["limit"] == "estimated_cost", refused.payload
+        assert "has no matching pricing" in refused.payload["message"]
+
+        request = await priced_invoice_request(app, "Pay INV-2.", session_id="priced")
+        (cap,) = request.budget_limits
+        assert cap.pricing.prices[-1].provider_name == "cayu_gateway"
+        priced = await last_event(app.run(request))
+        assert priced.type is EventType.SESSION_COMPLETED, priced.payload
+        assert CATALOG["reads"] == 1
+
+        # The Gateway changes its price. A continuation restates the cap the session
+        # started with, from its metadata, without reading the catalog again.
+        CATALOG["nano_usd"] = 3000
+        session = await app.session_store.load("priced")
+        restated = continue_request("priced", gateway_prices=recorded_gateway_prices(session.metadata))
+        assert restated.budget_limits == (cap,)
+        continued = await last_event(app.resume(restated))
+        assert continued.type is EventType.SESSION_COMPLETED, continued.payload
+        assert CATALOG["reads"] == 1
+
+        # A cap priced from the changed catalog isn't the session's cap.
+        current = await GatewayPrices(provider).price_book()
+        try:
+            await last_event(app.resume(continue_request("priced", gateway_prices=current)))
+        except Exception as refused:
+            assert "profile" in str(refused).lower(), refused
+        else:
+            raise AssertionError("a cap with other prices was accepted")
+    finally:
+        await app.aclose()
+        await provider.aclose()
+
+
+asyncio.run(main())
+"""
+
+
+def test_a_gateway_project_prices_its_spend_cap_from_the_gateway_catalog(tmp_path: Path) -> None:
+    assert (
+        main(
+            [
+                "new",
+                "invoices",
+                "--preset",
+                "long-running",
+                "--provider",
+                "cayu-gateway",
+                "--without",
+                "web-app",
+                "--dir",
+                str(tmp_path),
+            ]
+        )
+        == 0
+    )
+    project = tmp_path / "invoices"
+    budgets = (project / "policies/budgets.py").read_text(encoding="utf-8")
+    # The project composes the library's Gateway price source; it doesn't read the catalog itself.
+    assert "GatewayPrices(provider)" in budgets
+    assert "gateway_prices(provider).price_book()" in budgets
+    assert "book.with_fallback(gateway_prices)" in budgets
+    timers = (project / "operations/timers.py").read_text(encoding="utf-8")
+    assert "gateway_prices=recorded_gateway_prices(session.metadata)" in timers
+    (project / "gateway_spend_cap.py").write_text(_GATEWAY_SPEND_CAP, encoding="utf-8")
+
+    checked = _run(project, "gateway_spend_cap.py")
+
+    assert checked.returncode == 0, checked.stdout + checked.stderr

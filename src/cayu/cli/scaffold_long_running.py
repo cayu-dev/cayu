@@ -197,26 +197,62 @@ ran the session.
 """
 
 from decimal import Decimal
+from functools import cache
 
+from cayu import CayuApp, RunRequest
 from cayu.budgets import BudgetLimit, ModelPrice, PriceBook, default_price_book
+from cayu.providers import GatewayPrices, GatewayProvider
 
 from configuration import configured_model
 
 SESSION_SPEND_CAP_USD = "5.00"
 
 
-def session_spend_cap(*, pricing: PriceBook | None = None) -> BudgetLimit:
+def session_spend_cap(
+    *, pricing: PriceBook | None = None, gateway_prices: PriceBook | None = None
+) -> BudgetLimit:
     """Cap one session's estimated model spend, priced by project_price_book().
 
     Models missing from the price book are refused rather than run unpriced.
-    A resumed session must restate the same cap, so use one cap per session.
+    ``gateway_prices`` (see current_gateway_prices()) adds the Cayu Gateway's
+    prices for the models the book leaves out; the book's own entries win.
+    A resumed session must restate the same cap, with the same Gateway prices,
+    so use one cap per session.
     """
 
+    book = project_price_book() if pricing is None else pricing
+    if gateway_prices is not None:
+        book = book.with_fallback(gateway_prices)
     return BudgetLimit(
         scope="session",
         max_estimated_cost=Decimal(SESSION_SPEND_CAP_USD),
-        pricing=project_price_book() if pricing is None else pricing,
+        pricing=book,
     )
+
+
+async def current_gateway_prices(app: CayuApp, *, agent_name: str) -> PriceBook | None:
+    """The Cayu Gateway's prices, when ``agent_name``'s model goes through it.
+
+    project_price_book() has no prices for the Gateway, which publishes its own
+    in its catalog. GatewayPrices reads them, at most every five minutes, and
+    raises GatewayPricesUnavailable when it can't, rather than start a session
+    whose cap refuses every model call. None for any other provider.
+    """
+
+    target = app.resolve_run_model_target(
+        RunRequest(agent_name=agent_name, messages=[])
+    )
+    provider = app.get_provider(target.provider_name)
+    if not isinstance(provider, GatewayProvider):
+        return None
+    return await gateway_prices(provider).price_book()
+
+
+@cache
+def gateway_prices(provider: GatewayProvider) -> GatewayPrices:
+    """One GatewayPrices per Gateway provider, so its sessions share one catalog read."""
+
+    return GatewayPrices(provider)
 
 
 def project_price_book() -> PriceBook:
@@ -255,48 +291,97 @@ def scripted_price_book(usd_per_million_tokens: str = "1") -> PriceBook:
 
 _WORKFLOW_PY = '''"""Start and continue invoice-payment sessions with their spend cap."""
 
-from cayu import Message, ResumeRequest, RunRequest
-from cayu.budgets import BudgetLimit
+from collections.abc import Mapping
+
+from cayu import CayuApp, Message, ResumeRequest, RunRequest
+from cayu.budgets import BudgetLimit, PriceBook
 
 from agents.agent import AGENT
-from policies.budgets import session_spend_cap
+from policies.budgets import current_gateway_prices, session_spend_cap
+
+# The session metadata that keeps the Gateway prices its spend cap started with.
+GATEWAY_PRICES_METADATA = "spend_cap_gateway_prices"
+
+
+async def priced_invoice_request(
+    app: CayuApp, text: str, *, session_id: str
+) -> RunRequest:
+    """invoice_request(), priced for the provider ``app`` runs the agent on.
+
+    On the Cayu Gateway it adds the Gateway's current prices to the spend cap.
+    """
+
+    return invoice_request(
+        text,
+        session_id=session_id,
+        gateway_prices=await current_gateway_prices(app, agent_name=AGENT.name),
+    )
 
 
 def invoice_request(
-    text: str, *, session_id: str, spend_cap: BudgetLimit | None = None
+    text: str,
+    *,
+    session_id: str,
+    spend_cap: BudgetLimit | None = None,
+    gateway_prices: PriceBook | None = None,
 ) -> RunRequest:
     """Build the request that starts one invoice job.
 
     The spend cap stays with the session when it pauses and resumes in
-    another process.
+    another process. ``gateway_prices`` prices it for the Cayu Gateway and is
+    kept in the session's metadata, so a continuation restates the same cap
+    after the Gateway's prices change (see recorded_gateway_prices()).
     """
 
+    if spend_cap is not None and gateway_prices is not None:
+        raise ValueError("Pass spend_cap or gateway_prices, not both.")
     return RunRequest(
         agent_name=AGENT.name,
         session_id=session_id,
         messages=[Message.text("user", text)],
-        budget_limits=(spend_cap if spend_cap is not None else session_spend_cap(),),
+        budget_limits=(
+            spend_cap
+            if spend_cap is not None
+            else session_spend_cap(gateway_prices=gateway_prices),
+        ),
+        metadata=(
+            {}
+            if gateway_prices is None
+            else {GATEWAY_PRICES_METADATA: gateway_prices.model_dump(mode="json")}
+        ),
     )
+
+
+def recorded_gateway_prices(metadata: Mapping[str, object]) -> PriceBook | None:
+    """The Gateway prices a session's spend cap started with, from its metadata."""
+
+    recorded = metadata.get(GATEWAY_PRICES_METADATA)
+    return None if recorded is None else PriceBook.model_validate(recorded)
 
 
 CONTINUE_MESSAGE = "Continue the job from where it stopped."
 
 
 def continue_request(
-    session_id: str, *, expected_run_epoch: int | None = None
+    session_id: str,
+    *,
+    expected_run_epoch: int | None = None,
+    gateway_prices: PriceBook | None = None,
 ) -> ResumeRequest:
     """Continue a session whose process died and that Cayu has since recovered.
 
     Recovery settles the lost model call without running it again, so the
-    session needs a new turn. The request restates the session's spend cap.
-    Pass the run epoch you inspected so the resume is refused with
-    SessionRunFenced if another process continued the session first.
+    session needs a new turn. The request restates the session's spend cap;
+    pass the Gateway prices it started with (recorded_gateway_prices()), not
+    the Gateway's current ones. Pass the run epoch you inspected so the resume
+    is refused with SessionRunFenced if another process continued the session
+    first.
     """
 
     return ResumeRequest(
         session_id=session_id,
         messages=[Message.text("user", CONTINUE_MESSAGE)],
-        budget_limits=(session_spend_cap(),),
+        budget_limits=(session_spend_cap(gateway_prices=gateway_prices),),
         expected_run_epoch=expected_run_epoch,
     )
 '''
@@ -360,7 +445,7 @@ from cayu.tasks import (
 
 from agents.agent import AGENT
 from policies.tools import APPROVAL_EXPIRES_AFTER
-from workflows.invoices import continue_request
+from workflows.invoices import continue_request, recorded_gateway_prices
 
 TIMER_TASK_TYPE = "pending-action-timer"
 REMIND_AFTER = timedelta(hours=24)
@@ -549,7 +634,11 @@ async def _continue_recovered(app: CayuApp, session_id: str) -> bool:
     # Bind the resume to the run epoch inspected above. If another process
     # continued the session since, Cayu refuses this resume instead of
     # starting a second turn.
-    request = continue_request(session_id, expected_run_epoch=session.run_epoch)
+    request = continue_request(
+        session_id,
+        expected_run_epoch=session.run_epoch,
+        gateway_prices=recorded_gateway_prices(session.metadata),
+    )
     try:
         async with aclosing(app.resume(request)) as events:
             async for _ in events:
@@ -1240,7 +1329,7 @@ own module; keep, replace, or delete them separately. The one-page reference is
 | Approval before a side effect | `policies/tools.py`, `tools/payments.py` | `AlwaysRequireApprovalToolPolicy`, `ToolEffect.IDEMPOTENT`, `ToolContext.idempotency_key` | `tests/test_restart.py` |
 | Waiting for an outside reply | `tools/registration.py` | `UserInputTool` (`ask_user`), answered with `resolve_user_input` | `tests/test_restart.py` |
 | Reminders and deadlines | `operations/timers.py` | `TaskCreate` with `available_at` and `TaskSchedulePolicy`, `run_task_worker` | `tests/test_restart.py` |
-| Per-session spend cap | `policies/budgets.py`, `workflows/invoices.py` | `BudgetLimit(scope="session")`, `default_price_book()` | `tests/test_spend_cap.py` |
+| Per-session spend cap | `policies/budgets.py`, `workflows/invoices.py` | `BudgetLimit(scope="session")`, `default_price_book()`, `GatewayPrices` | `tests/test_spend_cap.py` |
 | Restart proof | `tests/test_restart.py` | `cayu.testing.RestartHarness` | the tests themselves |
 
 - Replace `LocalPaymentService` in `integrations/payments.py` with your payment
@@ -1249,6 +1338,13 @@ own module; keep, replace, or delete them separately. The one-page reference is
   carries the spend cap. Sessions started elsewhere (`run.py`, the control
   plane) need the same `budget_limits` on their request, and a resumed session
   must restate the cap it started with.
+- Cayu's bundled prices don't cover models served through the Cayu Gateway,
+  which publishes its own. Start jobs with
+  `await workflows.invoices.priced_invoice_request(app, ...)`: on the Gateway it
+  adds the Gateway's catalog prices (`GatewayPrices`) to `project_price_book()`,
+  whose own entries still win, and keeps them in the session's metadata, so the
+  timer worker restates the same cap when it continues the session even after
+  the Gateway's prices change.
 - Run reminders and deadlines with `uv run --no-sync cayu worker timers`. It
   finds open approvals and questions itself, whichever process paused them, and
   uses `recover_abandoned_sessions` to continue sessions whose process died
