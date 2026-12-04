@@ -6,11 +6,14 @@ against them, each Agent that counts, and, as `ceilings`, the ceilings an admin 
 Organization sets. Reading needs a developer or an admin, or an API key that can read.
 
 `set` replaces the ceilings (`PUT /v1/organization/limits/ceilings`). The one ceiling is
-`compass_mission_budget_usd`, the most an enrollment with Compass may set as its mission budget;
+`compass_mission_budget_usd`, the most one mission on the Organization's Compound may spend, and
+so the most an enrollment with Compass may set as its mission budget;
 `--remove-compass-mission-budget` removes it. Only a signed-in admin of the Organization sets
 them: Cloud refuses anyone else, an API key included, with `admin_required`, and an amount that
-isn't one with `invalid_ceiling`. A ceiling changes no enrollment; Cloud checks it when an
-enrollment or a mission asks for more, and refuses that with `over_organization_ceiling`.
+isn't one with `invalid_ceiling`. A ceiling changes no enrollment; Cloud checks it when
+something asks for more (`CEILING_HOLDS`): it refuses an enrollment, a mission Compass files and
+a person's or an API key's start with `over_organization_ceiling`, and leaves a mission Compass
+made ready waiting.
 
 A Cloud that answers no `ceilings` is older than them: `show` says they aren't offered, and
 `set` says this Cloud can't set them. Both print text, or the JSON envelope with `--json`.
@@ -42,6 +45,14 @@ CEILINGS_UNSUPPORTED = (
     "Nothing changed."
 )
 _NOT_OFFERED = "not offered by this Cayu Cloud"
+#: What Cayu Cloud does with each kind of request above the ceiling; `set` prints it.
+CEILING_HOLDS = (
+    "Cayu Cloud refuses with over_organization_ceiling an enrollment whose mission budget is "
+    "above it, a mission Compass files above it, and a mission a person or an API key starts "
+    "with a cost limit above it or unbounded; a start that names no cost limit runs under it. "
+    "A mission Compass made ready above it isn't started: it waits, and Cloud tries it again on "
+    "its later passes. An enrollment saved above it before stays as it is."
+)
 # How each limit Cloud names reads; one this CLI doesn't know is shown by its own name.
 _DIMENSIONS = {
     "cpu_millis": "CPU (millicores)",
@@ -80,12 +91,12 @@ def add_organization_limits_parser(
 
     change = commands.add_parser(
         "set",
-        help="Set or remove the ceiling for an enrollment's mission budget (admins).",
+        help="Set or remove the ceiling for one mission's spend (admins).",
         description=(
-            "Set the most an enrollment with Compass may set as its mission budget, or remove "
-            "that ceiling. Enrolling above it is refused with over_organization_ceiling; an "
-            "enrollment saved above it stays as it is, and a mission above it waits. Needs a "
-            "signed-in Organization admin (`cayu cloud login`); Cloud refuses an API key."
+            "Set the most one mission on the Organization's Compound may spend, which is also "
+            "the most an enrollment with Compass may set as its mission budget, or remove that "
+            f"ceiling. {CEILING_HOLDS} Needs a signed-in Organization admin (`cayu cloud "
+            "login`); Cloud refuses an API key."
         ),
     )
     budget = change.add_mutually_exclusive_group(required=True)
@@ -202,10 +213,7 @@ def _ceiling_lines(ceilings: Mapping[str, Any], *, changed: bool) -> list[str]:
     if at is not None or by is not None:
         lines.append(f"Set: {_cell(at)} by {_cell(by)}")
     if changed and amount is not None:
-        lines.append(
-            "An enrollment that asks for more is refused; one saved above it stays as it is, "
-            "and its missions above it wait."
-        )
+        lines.append(CEILING_HOLDS)
     return lines
 
 

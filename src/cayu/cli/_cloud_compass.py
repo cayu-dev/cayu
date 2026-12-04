@@ -8,6 +8,10 @@ proposes. Writes take `--idempotency-key`; without one a fresh key is chosen
 and printed, on an error too, so a write whose answer was lost can be repeated
 with it.
 
+`verify` and `pass` on a disabled enrollment are refused by Compass with 409 `disabled`, which
+Cloud passes on with a message about the request's state; the command keeps the code and says
+instead that the enrollment is disabled and that `enroll` enables it again (`_disabled`).
+
 An enrollment lets Compass read the Agent's sessions and prepare findings and missions, never
 run the model: a person starts a fork that does. `enroll` no longer takes `--allow-model-runs`
 or `--fork-budget-usd`, and refuses either one, before anything is sent, saying so. `show` and
@@ -28,6 +32,7 @@ from cayu.cli import _cloud_compass_findings as findings_cli
 from cayu.cli import _cloud_compass_grants as grants_cli
 from cayu.cli import _cloud_compass_passes as passes_cli
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
+from cayu.cli._cloud_features import _reworded
 
 WAIT_DEFAULT_POLL_SECONDS = 5.0
 WAIT_DEFAULT_SECONDS = 30 * 60.0
@@ -359,15 +364,18 @@ def compass_command(
         if arguments.wait:
             validate_wait(arguments.poll_seconds, arguments.wait_seconds)
         route = "verify" if action == "verify" else "passes"
-        answer = _write(
-            client,
-            action,
-            arguments,
-            "POST",
-            f"{path}/{route}",
-            None,
-            query=_query(agent=arguments.agent),
-        )
+        try:
+            answer = _write(
+                client,
+                action,
+                arguments,
+                "POST",
+                f"{path}/{route}",
+                None,
+                query=_query(agent=arguments.agent),
+            )
+        except CompassWriteError as exc:
+            raise _disabled(exc, arguments.application) or exc from None
         if arguments.wait:
             try:
                 answer["result"] = _wait_for_jobs(
@@ -455,6 +463,20 @@ def _grants(client: CloudApiClient, arguments: argparse.Namespace, path: str) ->
             ) from None
 
     return grants_cli.grants_command(client, arguments, path, answer=_answer, write=write)
+
+
+def _disabled(exc: CompassWriteError, application: str) -> CompassWriteError | None:
+    """Compass's refusal of a job on a disabled enrollment (409 `disabled`), which Cloud passes
+    on in words that don't say so, as what it is and the command that enables it again."""
+
+    if exc.status_code != 409 or exc.code != "disabled":
+        return None
+    message = (
+        f"Agent {application}'s Compass enrollment is disabled, so Compass neither checks its "
+        f"consent nor passes over it. Enroll it again to enable it: `cayu cloud compass enroll "
+        f"{application} --agent NAME`, naming each agent Compass should watch."
+    )
+    return CompassWriteError(_reworded(exc, message), idempotency_key=exc.idempotency_key)
 
 
 def _dismiss_by_rule(

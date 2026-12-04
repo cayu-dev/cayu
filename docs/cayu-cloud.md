@@ -1578,10 +1578,23 @@ prints its limits and "Ceilings: not offered by this Cayu Cloud", and `result.ce
 null. A Cloud without the limits route at all gives `organization_limits_unsupported`.
 
 `set` replaces the ceilings (`PUT /v1/organization/limits/ceilings`). The one ceiling is the most
-an enrollment with Compass may set as its mission budget, in US dollars;
-`--remove-compass-mission-budget` removes it, and one of the two options is required. A ceiling
-changes no enrollment: Cloud refuses an enrollment above it with `over_organization_ceiling`,
-leaves one saved above it as it is, and holds a mission above it unstarted. Only a signed-in
+one mission on the Organization's Compound may spend, in US dollars, and so the most an
+enrollment with Compass may set as its mission budget; `--remove-compass-mission-budget` removes
+it, and one of the two options is required. A ceiling changes no enrollment; what Cloud does
+above it depends on what asks:
+
+- an enrollment, or a change to one, with a mission budget above it is refused with 422
+  `over_organization_ceiling`; an enrollment saved above it before stays as it is;
+- a mission a person or an API key starts (`cayu cloud compound start`) is refused with 422
+  `over_organization_ceiling` when its `--budget` names a `max_cost_microunits` above it, or when
+  it is `--unbounded`; one that names no cost limit runs under the ceiling;
+- a mission Compass files is refused with 422 `over_organization_ceiling`, and nothing is
+  recorded or started;
+- a mission Compass made ready, which Cloud starts on its own, isn't started: it waits, and Cloud
+  tries it again on its later passes, so it can start once an admin raises the ceiling to its
+  budget.
+
+Only a signed-in
 admin of the Organization sets it (`cayu cloud login`): anyone else, an Organization API key
 included, is refused with `admin_required`, and an amount that isn't a positive number of
 dollars with `invalid_ceiling`. A Cloud from before ceilings gives
@@ -4729,6 +4742,9 @@ A refusal exits `2` with Cloud's `code` and message, for example
 `agent_not_watched`, `no_alias_keyring`, `compass_disabled` or `compass_unavailable`.
 Compass's own refusal of a request it couldn't take comes as `compass_refused`, with Cloud's
 message saying what to check.
+`verify` or `pass` on a disabled enrollment is refused with `disabled`: the message says the
+enrollment is disabled and that `cayu cloud compass enroll AGENT --agent NAME` enables it again,
+since enrolling a disabled Agent makes a new enrollment.
 
 ### While Compass or Compound starts
 

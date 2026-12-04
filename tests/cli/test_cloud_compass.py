@@ -1886,3 +1886,56 @@ def test_an_older_cloud_says_it_has_no_grant_proposals(
     assert written["error"]["category"] == "compass_grants_unavailable"
     assert written["error"]["idempotency_key"] == "a-1"
     assert kept["error"]["code"] == "not_enrolled"
+
+
+@pytest.mark.parametrize(("command", "route"), [("verify", "verify"), ("pass", "passes")])
+def test_a_job_on_a_disabled_enrollment_says_so_and_how_to_enable_it(
+    command: str, route: str, cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Cloud passes Compass's refusal on with its code and a message about the request's state.
+    vague = (
+        "Compass refused this request because of its current state. Check that state before "
+        "choosing another action."
+    )
+    cloud(
+        {
+            ("POST", f"{_AGENT}/{route}"): [
+                httpx.Response(409, json={"detail": {"code": "disabled", "message": vague}})
+            ]
+        }
+    )
+
+    code, output = _run([command, "acme-agent", "--idempotency-key", "j-1"], capsys)
+
+    assert code == 2
+    assert output["error"] == {
+        "category": "api_request_rejected",
+        "code": "disabled",
+        "idempotency_key": "j-1",
+        "message": (
+            "Agent acme-agent's Compass enrollment is disabled, so Compass neither checks its "
+            "consent nor passes over it. Enroll it again to enable it: `cayu cloud compass "
+            "enroll acme-agent --agent NAME`, naming each agent Compass should watch."
+        ),
+    }
+
+
+def test_another_refused_job_keeps_clouds_message(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    message = "Agent acme-agent's enrollment didn't finish: enroll it again or disable it."
+    cloud(
+        {
+            ("POST", f"{_AGENT}/verify"): [
+                httpx.Response(
+                    409, json={"detail": {"code": "enrollment_incomplete", "message": message}}
+                )
+            ]
+        }
+    )
+
+    code, output = _run(["verify", "acme-agent", "--idempotency-key", "j-2"], capsys)
+
+    assert code == 2
+    assert output["error"]["code"] == "enrollment_incomplete"
+    assert output["error"]["message"] == f"Cayu Cloud API returned HTTP 409: {message}"
