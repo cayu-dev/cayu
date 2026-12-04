@@ -994,7 +994,11 @@ so an archived Agent's reserved display name never makes another Agent's slug am
 Deploys, rollbacks, environment changes and service operations on an archived Agent fail
 with error `code` `application_archived`, and a deploy that is waiting for its service
 stops as soon as archive retires it. The CLI reports a Cloud rejection `code` only for
-these documented codes; other rejections carry just `category` and `message`.
+these documented codes; other rejections carry just `category` and `message`. A refusal
+whose code this CLI doesn't know, such as one a newer Cayu Cloud adds, still names Cloud's
+code and message in `message` (`Cayu Cloud API returned HTTP 422 (some_code): ...`), as
+text: the message is left out when it is over 512 bytes, holds control characters or looks
+like a URL, an assignment or a credential.
 
 A Cayu app hosted elsewhere that still uses the archived Agent's Gateway key gets `403
 forbidden` from Gateway inference. The app sees this as an ordinary provider error.

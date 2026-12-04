@@ -267,7 +267,9 @@ def test_conflict_message_carries_a_structured_reason_with_a_cloud_code(
         {"detail": {"code": "undocumented_conflict", "message": "The exit is not blocking."}},
     )
 
-    assert str(error) == "Cayu Cloud API returned HTTP 409: The exit is not blocking."
+    assert str(error) == (
+        "Cayu Cloud API returned HTTP 409 (undocumented_conflict): The exit is not blocking."
+    )
     assert error.code is None
 
 
@@ -277,7 +279,6 @@ def test_conflict_message_carries_a_structured_reason_with_a_cloud_code(
         (409, {"detail": "token: leaked-value"}),
         (409, {"detail": "x" * 513}),
         (409, {"detail": {"code": "Not-A-Code", "message": "Free text."}}),
-        (409, {"detail": {"code": "some_conflict", "message": "password=hunter2"}}),
         (400, {"detail": "Some other rejection."}),
     ],
 )
@@ -287,6 +288,17 @@ def test_unsafe_or_non_conflict_details_stay_hidden(
     error = _client_response(monkeypatch, status_code, payload)
 
     assert str(error) == f"Cayu Cloud API returned HTTP {status_code}."
+
+
+def test_an_unsafe_message_of_an_unregistered_code_shows_only_the_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    error = _client_response(
+        monkeypatch, 409, {"detail": {"code": "some_conflict", "message": "password=hunter2"}}
+    )
+
+    assert str(error) == "Cayu Cloud API returned HTTP 409 (some_conflict)."
+    assert error.code is None
 
 
 def test_documented_conflict_codes_keep_their_documented_message(

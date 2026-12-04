@@ -3316,9 +3316,10 @@ def test_cloud_api_surfaces_only_allowlisted_validation_detail(
             "lowercase letters, digits, or interior hyphens."
         ),
     }
+    # An unregistered code is shown, but not a message that repeats the request's credential.
     assert json.loads(unsafe_rendered)["error"] == {
         "category": "api_request_rejected",
-        "message": "Cayu Cloud API returned HTTP 422.",
+        "message": "Cayu Cloud API returned HTTP 422 (unknown_validation).",
     }
     assert "customer-secret-material" not in unsafe_rendered
 

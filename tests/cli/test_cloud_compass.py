@@ -357,16 +357,64 @@ def test_enroll_refusal_reports_clouds_code_message_and_the_key(
     }
 
 
-def test_an_undocumented_refusal_keeps_its_message_private(
+def test_an_unregistered_refusal_shows_clouds_code_and_message_as_text(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    message = "Compass can't read this Agent's releases yet."
     cloud(
         {
             ("GET", _AGENT): [
-                httpx.Response(422, json={"detail": {"code": "other", "message": "canary"}})
+                httpx.Response(422, json={"detail": {"code": "newer_refusal", "message": message}})
             ]
         }
     )
+
+    code, output = _run(["show", "acme-agent"], capsys)
+
+    assert code == 2
+    # Only a registered code is the error's `code`; an unregistered one is shown as text.
+    assert output["error"] == {
+        "category": "api_request_rejected",
+        "message": f"Cayu Cloud API returned HTTP 422 (newer_refusal): {message}",
+    }
+
+
+@pytest.mark.parametrize(
+    ("detail", "shown"),
+    [
+        # A message the private-text filter refuses, or one over its bound, is left out.
+        ({"code": "newer_refusal", "message": "password=hunter2"}, " (newer_refusal)."),
+        ({"code": "newer_refusal", "message": "x" * 513}, " (newer_refusal)."),
+        ({"code": "newer_refusal", "message": "Bad \x1b[31mred"}, " (newer_refusal)."),
+        # A message that repeats the request's own credential is left out.
+        ({"code": "newer_refusal", "message": "Key login-token is wrong."}, " (newer_refusal)."),
+        ({"code": "newer_refusal"}, " (newer_refusal)."),
+        # A code that isn't a plain identifier hides the whole refusal.
+        ({"code": "Not-A-Code", "message": "Free text."}, "."),
+        ({"code": "x" * 65, "message": "Free text."}, "."),
+        ({"code": 422, "message": "Free text."}, "."),
+        ({"message": "Free text."}, "."),
+        (["not", "an", "object"], "."),
+    ],
+)
+def test_a_malformed_or_unsafe_refusal_shows_only_what_passes(
+    cloud, capsys: pytest.CaptureFixture[str], detail: object, shown: str
+) -> None:
+    cloud({("GET", _AGENT): [httpx.Response(422, json={"detail": detail})]})
+
+    code, output = _run(["show", "acme-agent"], capsys)
+
+    assert code == 2
+    assert output["error"] == {
+        "category": "api_request_rejected",
+        "message": f"Cayu Cloud API returned HTTP 422{shown}",
+    }
+
+
+def test_a_refusal_body_that_is_not_json_shows_only_the_status(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud({("GET", _AGENT): [httpx.Response(422, content=b"<html>newer_refusal</html>")]})
 
     code, output = _run(["show", "acme-agent"], capsys)
 

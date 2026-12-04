@@ -122,7 +122,9 @@ CANDIDATE_REFUSAL_CODES = frozenset({"candidate_baseline_changed", "candidate_ex
 # settings`), an environment change's (`cayu cloud env set|unset` with several names), a
 # source or SBOM download's (`cayu cloud deployment source|sbom`) and an inbox decision's
 # (`cayu inbox` and `cayu cloud inbox`), whose structured fields (such as a refused settle's
-# `item`) those commands read from `CloudApiError.body`.
+# `item`) those commands read from `CloudApiError.body`. A registered code is a stable contract:
+# it is set as `CloudApiError.code`. Any other well-formed refusal still shows its code and
+# message, in the error's text only (`_unregistered_code`).
 _REPORTED_API_REFUSALS = frozenset(
     {
         *_INBOX_REFUSALS,
@@ -1079,13 +1081,19 @@ def _rejection(response: httpx.Response) -> CloudApiError:
 
     structured = _structured_api_error(response)
     detail = _safe_api_error_detail(response.status_code, structured)
+    code = _safe_api_error_code(response.status_code, structured)
+    unregistered = _unregistered_code(code, structured)
+    if unregistered is not None and structured is not None:
+        detail = _reported_message(structured[1].get("message"))
+        if detail is not None and _echoes_credential(response, detail):
+            detail = None
     if detail is None and structured is None:
         detail = _safe_conflict_detail(response)
     suffix = f": {detail}" if detail is not None else "."
-    code = _safe_api_error_code(response.status_code, structured)
+    named = "" if unregistered is None else f" ({unregistered})"
     return CloudApiError(
         "api_request_rejected",
-        f"Cayu Cloud API returned HTTP {response.status_code}{suffix}",
+        f"Cayu Cloud API returned HTTP {response.status_code}{named}{suffix}",
         status_code=response.status_code,
         # A documented candidate refusal's own message is its plain-text reason.
         detail=detail if code in CANDIDATE_REFUSAL_CODES else _plain_api_error_detail(response),
@@ -1143,10 +1151,15 @@ def _bounded_error_response(response: httpx.Response) -> httpx.Response:
             del content[_ERROR_BODY_LIMIT:]
             break
     content_type = response.headers.get("content-type")
+    try:
+        request = response.request
+    except RuntimeError:
+        request = None
     return httpx.Response(
         response.status_code,
         headers={} if content_type is None else {"content-type": content_type},
         content=bytes(content),
+        request=request,
     )
 
 
@@ -1229,10 +1242,39 @@ def _safe_api_error_detail(
     allowlisted = _SAFE_API_ERROR_DETAILS.get((status_code, code))
     if allowlisted is None and (
         (status_code, code) in _REPORTED_API_REFUSALS
-        or (status_code == 409 and _CLOUD_ERROR_CODE.fullmatch(code))
+        or (status_code == 409 and code in CANDIDATE_REFUSAL_CODES)
     ):
         return _reported_message(detail.get("message"))
     return allowlisted
+
+
+def _echoes_credential(response: httpx.Response, text: str) -> bool:
+    """Whether ``text`` repeats the credential the refused request was sent with."""
+
+    try:
+        authorization = response.request.headers.get("authorization")
+    except RuntimeError:
+        # A response built without its request (a test's fake answer).
+        return False
+    credential = (authorization or "").partition(" ")[2].strip()
+    return bool(credential) and credential in text
+
+
+def _unregistered_code(
+    code: str | None, structured: tuple[str, dict[str, Any]] | None
+) -> str | None:
+    """A structured refusal's own code when this CLI doesn't register it, if well formed.
+
+    A newer Cayu Cloud refuses with codes an older CLI doesn't know. Their code and message
+    are still shown, as text and filtered like a registered refusal's message, so the
+    refusal stays readable; only registered codes are set as `CloudApiError.code`, the stable
+    contract scripts and commands read.
+    """
+
+    if code is not None or structured is None:
+        return None
+    candidate = structured[0]
+    return candidate if _CLOUD_ERROR_CODE.fullmatch(candidate) else None
 
 
 def _reported_message(value: object) -> str | None:
