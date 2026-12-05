@@ -416,11 +416,17 @@ class HttpxChatCompletionsTransport:
             protocol_error=ChatCompletionsProtocolError,
             error_response_text=_safe_error_response_text,
             raise_context_overflow=_raise_chat_context_overflow_if_applicable,
-            api_error_from_response=_chat_api_error_from_response,
+            api_error_from_response=self._api_error_from_response,
         )
         async with aclosing_provider_stream(events):
             async for event in events:
                 yield event
+
+    def _api_error_from_response(
+        self, response: httpx.Response, message: str, retry_after_s: float | None
+    ) -> ChatCompletionsAPIError:
+        """Build the error for a failed response; a service's subclass may read its own signals."""
+        return _chat_api_error_from_response(response, message, retry_after_s)
 
 
 class ChatCompletionsProvider(ModelProvider):

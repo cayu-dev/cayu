@@ -453,15 +453,20 @@ available for lookup.
 A new POST can create a new charge, so retries are narrow. Each model step's
 request carries an `Idempotency-Key` derived from the step and the exact request
 body; a retry of that step sends the same key, and the Gateway treats it as a replay
-of the first request, not a new one. A failure stays retryable when the Gateway's
-error code says nothing was admitted or ran (`rate_limited`, `gateway_unavailable`,
-`upstream_overloaded`), or when no Gateway answer arrived (a dropped connection, a
-proxy error) for a keyed request. Every other Gateway code is final, and no failure
-is retried once response content has started. A replay of a request the Gateway
-already completed fails with `response_unavailable` rather than running it again,
-unless the Gateway can return the stored response. A request sent without a step
-(a direct `provider.stream(...)` call) carries no key, and then only those Gateway
-codes are retryable.
+of the first request, not a new one. For a keyed request, a Gateway error response
+is retried when the Gateway says so, with an `x-should-retry: true` header or
+`"retryable": true` in its error, and is final when either says no. For example,
+`admission_stale` (the request's plan went out of date before admission, so nothing
+ran) is retried with the same key. An error with neither signal stays retryable when
+its code says nothing was admitted or ran (`rate_limited`, `gateway_unavailable`,
+`upstream_overloaded`), and a keyed request also stays retryable when no Gateway
+answer arrived (a timeout, a dropped connection, a proxy error). Every other Gateway
+code is final. Retries stay within the run's `RetryPolicy` attempts and backoff, and
+no failure is retried once response content has started. A replay of a request the
+Gateway already completed returns its stored response, or fails with
+`response_unavailable` rather than running it again. A request sent without a step
+(a direct `provider.stream(...)` call) carries no key, and then only those three
+codes are retryable, never when the Gateway says not to retry.
 
 ### Optional catalog-priced local budgets
 

@@ -227,6 +227,21 @@ def connection_reset(request):
     raise httpx.ReadError("connection reset", request=request)
 
 
+def read_timeout(request):
+    raise httpx.ReadTimeout("no answer in time", request=request)
+
+
+def gateway_error(code, status, *, retryable=None, should_retry=None):
+    error = {"code": code, "message": "Gateway error.", "request_id": "req_example"}
+    if retryable is not None:
+        error["retryable"] = retryable
+    headers = {} if should_retry is None else {"x-should-retry": should_retry}
+    return lambda request: response(json.dumps({"error": error}).encode(), status=status, **headers)
+
+
+ADMISSION_STALE = gateway_error("admission_stale", 409, retryable=True, should_retry="true")
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "first",
@@ -235,8 +250,21 @@ def connection_reset(request):
         lambda r: response(b'{"error":{"code":"rate_limited"}}', status=429),
         lambda r: response(b"bad gateway", status=502, content_type="text/plain"),
         connection_reset,
+        read_timeout,
+        ADMISSION_STALE,
+        gateway_error("admission_stale", 409, should_retry="true"),
+        gateway_error("capacity_exhausted", 503, retryable=True),
     ],
-    ids=["gateway_unavailable", "rate_limited", "proxy_502", "connection_reset"],
+    ids=[
+        "gateway_unavailable",
+        "rate_limited",
+        "proxy_502",
+        "connection_reset",
+        "read_timeout",
+        "admission_stale",
+        "should_retry_header_only",
+        "retryable_body_only",
+    ],
 )
 async def test_gateway_retries_a_safe_failure_as_a_replay_of_the_same_key(tmp_path, first):
     calls, events = await run_failing_then_ok(tmp_path, first)
@@ -245,6 +273,41 @@ async def test_gateway_retries_a_safe_failure_as_a_replay_of_the_same_key(tmp_pa
     keys = [call.headers["idempotency-key"] for call in calls]
     assert keys[0] == keys[1] and keys[0].startswith("cayu-") and len(keys[0]) <= 128
     assert calls[0].content == calls[1].content
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "first",
+    [
+        gateway_error("gateway_unavailable", 503, should_retry="false"),
+        gateway_error("admission_stale", 409, retryable=True, should_retry="false"),
+        gateway_error("admission_stale", 409, retryable=False, should_retry="true"),
+        lambda r: response(
+            b"bad gateway", status=502, content_type="text/plain", **{"x-should-retry": "false"}
+        ),
+        # A Gateway that gives neither verdict keeps today's code rule: final.
+        gateway_error("admission_stale", 409),
+    ],
+    ids=["code_retryable", "header_no", "body_no", "proxy_502", "no_verdict"],
+)
+async def test_gateway_verdict_against_retrying_is_final(tmp_path, first):
+    calls, events = await run_failing_then_ok(tmp_path, first)
+    assert len(calls) == 1
+    assert not any(e.type is EventType.MODEL_RETRY for e in events)
+    assert events[-1].type is EventType.SESSION_FAILED
+
+
+@pytest.mark.anyio
+async def test_retry_after_an_unanswered_request_takes_the_gateway_replay(tmp_path):
+    # The Gateway may have run the first request: the same key replays its stored answer.
+    calls, events = await run_failing_then_ok(tmp_path, read_timeout)
+    assert events[-1].type is EventType.SESSION_COMPLETED
+    assert calls[0].headers["idempotency-key"] == calls[1].headers["idempotency-key"]
+    # The failed attempt produced no content, so the replay is the only answer.
+    assert [e.type for e in events].count(EventType.MODEL_COMPLETED) == 1
+    assert "".join(e.payload["delta"] for e in events if e.type is EventType.MODEL_TEXT_DELTA) == (
+        "Hello"
+    )
 
 
 @pytest.mark.anyio
@@ -297,6 +360,52 @@ async def test_unkeyed_request_retries_only_gateway_codes_that_admitted_nothing(
     assert events[-1].payload["retryable"] is False
     events = await stream_once(lambda r: response(b'{"error":{"code":"rate_limited"}}', status=429))
     assert events[-1].payload["retryable"] is True
+    # Without a key the Gateway's yes is not enough, and its no is final.
+    events = await stream_once(ADMISSION_STALE)
+    assert events[-1].payload["retryable"] is False
+    events = await stream_once(gateway_error("rate_limited", 429, should_retry="false"))
+    assert events[-1].payload["retryable"] is False
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "error,retryable",
+    [
+        ({"code": "outcome_unknown", "type": "server_error", "message": "x"}, False),
+        ({"code": "internal_error", "message": "x"}, False),
+        ({"code": "upstream_unavailable", "retryable": False, "type": "server_error"}, False),
+        ({"code": "upstream_overloaded", "retryable": True}, True),
+        ({"code": "capacity_exhausted", "retryable": True}, True),
+    ],
+)
+async def test_keyed_stream_error_event_follows_the_gateway_not_generic_tables(error, retryable):
+    # An error event before any content: the Gateway's retryable or code decides, never
+    # what a generic Chat Completions type or code would imply.
+    def handle(request):
+        return response(wire({"error": error}), content_type="text/event-stream")
+
+    events = await stream_once(handle, step_key="step-a")
+    assert events[-1].type is ModelStreamEventType.ERROR
+    assert events[-1].payload["retryable"] is retryable
+
+
+@pytest.mark.anyio
+async def test_gateway_error_after_the_finish_fails_the_stream_without_a_completion():
+    def handle(request):
+        return response(
+            wire(
+                chunk({"content": "Hello"}),
+                chunk(finish="stop"),
+                {"error": {"code": "outcome_unknown", "message": "x", "retryable": False}},
+            ),
+            content_type="text/event-stream",
+        )
+
+    events = await stream_once(handle, step_key="step-a")
+    assert not any(e.type is ModelStreamEventType.COMPLETED for e in events)
+    assert events[-1].type is ModelStreamEventType.ERROR
+    assert events[-1].payload["error_type"] == "ChatCompletionsProtocolError"
+    assert events[-1].payload["retryable"] is False
 
 
 @pytest.mark.anyio

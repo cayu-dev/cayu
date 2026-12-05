@@ -549,17 +549,20 @@ async def test_explicit_free_prices_and_absent_cache_prices_remain_distinct():
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "status,code,retried",
+    "status,code,retryable,should_retry,retried",
     [
-        (401, None, False),
-        (502, "upstream_unavailable", False),
-        (429, None, True),
-        (503, None, True),
-        (503, "gateway_unavailable", True),
+        (401, None, None, None, False),
+        (502, "upstream_unavailable", None, None, False),
+        (429, None, None, None, True),
+        (503, None, None, None, True),
+        (503, "gateway_unavailable", None, None, True),
+        (503, "gateway_unavailable", None, "false", False),
+        (503, "capacity_exhausted", True, None, True),
+        (503, None, None, "false", False),
     ],
 )
 async def test_catalog_failure_never_returns_free_book_and_retries_like_model_calls(
-    status, code, retried, capsys, caplog, monkeypatch
+    status, code, retryable, should_retry, retried, capsys, caplog, monkeypatch
 ):
     from cayu.providers import gateway
     from cayu.providers.base import ModelProviderError
@@ -580,21 +583,28 @@ async def test_catalog_failure_never_returns_free_book_and_retries_like_model_ca
 
     calls = []
     canary = "private-catalog-response-canary"
-    body = json.dumps({"error": {"code": code, "message": canary}}) if code else canary
+    error = {"code": code, "message": canary}
+    if retryable is not None:
+        error["retryable"] = retryable
+    body = json.dumps({"error": error}) if code else canary
+    headers = {"retry-after": "0"}
+    if should_retry is not None:
+        headers["x-should-retry"] = should_retry
 
     def handle(request):
         calls.append(request)
-        return httpx.Response(
-            status, headers={"retry-after": "0"}, stream=httpx.ByteStream(body.encode())
-        )
+        return httpx.Response(status, headers=headers, stream=httpx.ByteStream(body.encode()))
 
     provider = provider_for(handle)
     try:
         with pytest.raises(ModelProviderError) as caught:
             await provider.price_book()
         assert caught.value.status_code == status
-        # A Gateway code decides; without one the status does, under the retry policy.
-        assert caught.value.retryable is (None if code is None else retried)
+        # The Gateway's verdict or code decides; without either the status does, under
+        # the retry policy.
+        assert caught.value.retryable is (
+            None if code is None and should_retry is None else retried
+        )
         assert len(calls) == (policy.max_attempts if retried else 1)
         # Each failure reaches the model calls' retry decision with its Retry-After.
         assert [kwargs["retry_after_s"] for kwargs in decided] == [0.0] * len(calls)
