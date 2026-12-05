@@ -6053,6 +6053,13 @@ discovers the same durable receipt through bounded store pages. Direct
 enclosing worker-loop context disables that duplicate entrance.
 Role election is an application deployment responsibility, and disabling every
 owner can strand acknowledgement recovery or expired queue leases.
+Terminal-receipt reconciliation reads every receipt in the session store, so
+dispatchers with different task types can share one session and task store: a
+dispatcher skips a receipt whose queue task has another dispatcher's task type
+and leaves it for a worker of that type. A receipt it can never settle, because
+its queue task is missing or carries another operation, is logged once at error
+level and skipped by that dispatcher's later sweeps. The receipt stays in the
+session checkpoint, where it still blocks deleting that session.
 If stalled-session recovery finds runtime-authenticated, deterministic corruption
 in a durable workspace-observation authority tuple, the dispatcher terminally
 fails the claimed queue task. It does not release that task for an unbounded

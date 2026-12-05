@@ -5512,6 +5512,117 @@ def test_restart_retains_terminal_receipt_when_invocation_profile_is_missing(
     assert len(h.provider.requests) == 2
 
 
+def test_receipt_reconciliation_leaves_another_task_types_receipt_to_its_owner(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Dispatchers with their own task types may share one session and task store.
+    h = _build([_batch("first answer"), _batch("dispatch answer")], task_type="tenant-a.dispatch")
+    session_id = "sess_shared_store_receipt"
+    _create_resumable_session(h.app, session_id)
+    submitted = asyncio.run(h.app.dispatch(_dispatch_request(session_id, "d_shared_store_receipt")))
+
+    async def scenario() -> None:
+        original_acknowledge = h.app._acknowledge_queued_dispatch
+
+        async def lose_acknowledgement(
+            envelope: _QueuedDispatchEnvelope,
+            *,
+            dispatch_status: DispatchStatus,
+            receipt: QueuedDispatchTerminalReceipt | None = None,
+        ) -> None:
+            del envelope, dispatch_status, receipt
+            raise ConnectionError("terminal acknowledgement lost")
+
+        monkeypatch.setattr(h.app, "_acknowledge_queued_dispatch", lose_acknowledgement)
+        with pytest.raises(ConnectionError, match="terminal acknowledgement lost"):
+            await h.dispatcher.process_next(h.app, worker_id="worker_tenant_a")
+        monkeypatch.setattr(h.app, "_acknowledge_queued_dispatch", original_acknowledge)
+        task = await h.tasks.load_task(submitted.metadata["queue_task_id"])
+        assert task is not None
+        assert task.status is TaskStatus.COMPLETED
+
+        other = TaskStoreDispatcher(h.tasks, task_type="tenant-b.dispatch")
+        with caplog.at_level("WARNING", logger="cayu.tasks.dispatch"):
+            for attempt in range(3):
+                assert await other.process_next(h.app, worker_id=f"worker_b_{attempt}") is None
+        assert [record.getMessage() for record in caplog.records] == []
+        retained = await h.store.load_checkpoint(session_id)
+        assert retained is not None
+        assert "queued_dispatch_terminal_receipts" in retained
+
+        owner = TaskStoreDispatcher(h.tasks, task_type="tenant-a.dispatch")
+        assert await owner.process_next(h.app, worker_id="worker_tenant_a_restarted") is None
+        settled = await h.store.load_checkpoint(session_id)
+        assert settled is None or "queued_dispatch_terminal_receipts" not in settled
+
+    asyncio.run(scenario())
+
+
+def test_receipt_reconciliation_reports_an_unsettleable_receipt_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    tasks = InMemoryTaskStore()
+    dispatcher = TaskStoreDispatcher(tasks, task_type=_DISPATCH_TASK_TYPE)
+
+    class UnsettleableReceiptRuntime(_SecretFreeDispatchRuntime):
+        def __init__(self) -> None:
+            self.receipts: list[QueuedDispatchTerminalReceipt] = []
+            self.listed = 0
+
+        async def _list_queued_dispatch_terminal_receipts(self, query):
+            del query
+            self.listed += 1
+            return list(self.receipts)
+
+    runtime = UnsettleableReceiptRuntime()
+    request = _dispatch_request("sess_unsettleable_receipt", "d_unsettleable_receipt")
+
+    async def scenario() -> list[bool]:
+        submitted = await dispatcher.submit(runtime, request)
+        task_id = submitted.metadata["queue_task_id"]
+        claimed = await tasks.claim_task(
+            "worker_unsettleable_receipt",
+            TaskQuery(type=_DISPATCH_TASK_TYPE),
+            lease_seconds=300,
+        )
+        assert claimed is not None
+        await tasks.fail_task(
+            task_id,
+            {"error": "dispatch failed"},
+            worker_id=claimed.worker_id,
+            lease_expires_at=claimed.lease_expires_at,
+        )
+        runtime.receipts = [
+            # The task under this id carries another operation.
+            QueuedDispatchTerminalReceipt(
+                session_id=request.session_id,
+                queue_task_id=task_id,
+                operation_id="a" * 64,
+                terminal_event_id="terminal_conflicting_receipt",
+            ),
+            QueuedDispatchTerminalReceipt(
+                session_id=request.session_id,
+                queue_task_id="cayu-dispatch-missing",
+                operation_id="b" * 64,
+                terminal_event_id="terminal_missing_task",
+            ),
+        ]
+        return [await dispatcher._reconcile_terminal_acknowledgements(runtime) for _ in range(3)]
+
+    with caplog.at_level("WARNING", logger="cayu.tasks.dispatch"):
+        settled = asyncio.run(scenario())
+
+    assert settled == [True, True, True]
+    assert runtime.listed == 3
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 2
+    assert sum("conflicts with its session receipt" in message for message in messages) == 1
+    assert (
+        sum("disappeared before terminal acknowledgement" in message for message in messages) == 1
+    )
+
+
 def test_paginated_reconciliation_remembers_unresolved_earlier_page() -> None:
     tasks = InMemoryTaskStore()
     dispatcher = TaskStoreDispatcher(tasks)

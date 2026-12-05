@@ -865,6 +865,9 @@ class TaskStoreDispatcher(Dispatcher):
         self._terminal_receipt_reconciliation_generation = 0
         self._terminal_receipt_reconciliation_settled_count = 0
         self._startup_terminal_receipt_reconciliation_pending = True
+        # Receipts (session, operation) this dispatcher can never settle: reported
+        # once, then skipped by later sweeps.
+        self._unsettleable_terminal_receipts: set[tuple[str, str]] = set()
         from cayu.tasks._group_maintenance import TaskGroupMaintenance
 
         self._group_maintenance = TaskGroupMaintenance.for_store(self._tasks)
@@ -907,6 +910,14 @@ class TaskStoreDispatcher(Dispatcher):
             self._exact_fork_task_type,
             self._invocation_control_task_type,
             self._task_type,
+        )
+
+    def _receipt_task_types(self) -> tuple[str, ...]:
+        """Return every task type whose session receipts this dispatcher settles."""
+
+        return (
+            *self._claim_task_types(),
+            self._task_type + LEGACY_PREPARED_SUBAGENT_DISPATCH_TASK_TYPE_SUFFIX,
         )
 
     def _task_type_for_envelope(self, envelope: _QueuedDispatchEnvelope) -> str:
@@ -3193,13 +3204,22 @@ class TaskStoreDispatcher(Dispatcher):
                 receipts.append(receipt)
                 previous_key = key
             for receipt in receipts:
+                receipt_key = (receipt.session_id, receipt.operation_id)
+                if receipt_key in self._unsettleable_terminal_receipts:
+                    continue
                 task = await self._tasks.load_task(receipt.queue_task_id)
                 if task is None:
-                    all_receipts_settled = False
+                    self._unsettleable_terminal_receipts.add(receipt_key)
                     logger.error(
-                        "queued dispatch task %s disappeared before terminal acknowledgement",
+                        "queued dispatch task %s disappeared before terminal acknowledgement; "
+                        "this worker leaves its session receipt in place and does not retry it",
                         receipt.queue_task_id,
                     )
+                    continue
+                if task.type not in self._receipt_task_types():
+                    # Receipt discovery spans the whole session store, which other
+                    # dispatchers with their own task types may share. The worker
+                    # owning that task type acknowledges it.
                     continue
                 if task.status not in {
                     TaskStatus.COMPLETED,
@@ -3226,9 +3246,12 @@ class TaskStoreDispatcher(Dispatcher):
                         or receipt.terminal_event_id != envelope.terminal_event_id
                     )
                 ):
-                    all_receipts_settled = False
+                    # The task is terminal and its envelope is immutable, so no
+                    # later sweep can settle this receipt.
+                    self._unsettleable_terminal_receipts.add(receipt_key)
                     logger.error(
-                        "queued dispatch task %s conflicts with its session receipt",
+                        "queued dispatch task %s conflicts with its session receipt; "
+                        "this worker leaves the receipt in place and does not retry it",
                         receipt.queue_task_id,
                     )
                     continue
