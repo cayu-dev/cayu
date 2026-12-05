@@ -17,11 +17,9 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    SerializerFunctionWrapHandler,
     StrictInt,
     StrictStr,
     field_validator,
-    model_serializer,
     model_validator,
 )
 
@@ -223,8 +221,12 @@ class ToolEffectRecord(BaseModel):
     state: EffectState
     dispatch_id: StrictStr | None = None
     # When this runtime's clock read the call as consumed, just before the
-    # implementation started; the external system's own clock may differ.
-    dispatched_at: AwareDatetime | None = None
+    # implementation started; the external system's own clock may differ. A record
+    # without one dumps, stores and hashes without the key, exactly as the previous
+    # minor line writes and reads it.
+    dispatched_at: AwareDatetime | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     terminal: ToolEffectTerminal | None = None
     observation: ToolEffectObservation | None = None
     reconciliation_attempt: ToolEffectReconciliationAttempt | None = None
@@ -250,15 +252,6 @@ class ToolEffectRecord(BaseModel):
         if value is None:
             return None
         return copy_durable_json_object(value, "child_recovery_arguments")
-
-    @model_serializer(mode="wrap")
-    def _leave_out_unrecorded_dispatch_time(self, handler: SerializerFunctionWrapHandler) -> Any:
-        # A record without a dispatch time dumps, stores and hashes without the key,
-        # exactly as the previous minor line writes and reads it.
-        dumped = handler(self)
-        if type(dumped) is dict and dumped.get("dispatched_at", False) is None:
-            del dumped["dispatched_at"]
-        return dumped
 
     @field_validator("resource_versions", mode="before")
     @classmethod
