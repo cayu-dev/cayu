@@ -364,7 +364,8 @@ ceiling yields no fabricated partial ranking or continuation; coverage is
 reported incomplete so a caller can deliberately raise the bound and retry.
 The index version includes the runtime Unicode database used by Python's word
 matching and case folding. Durable SQLite and PostgreSQL stores persist that
-tokenizer identity and fail startup on a mismatch; operators must use a clean
+tokenizer identity and fail startup on a mismatch, naming both Unicode database
+versions and the running Python version; operators must use a clean
 revision-46 database rather than mixing index writers with different Unicode
 semantics. Cayu does not rewrite existing transcript rows or repair this
 mismatch.

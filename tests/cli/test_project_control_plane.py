@@ -478,6 +478,28 @@ def test_project_context_reports_a_store_from_a_newer_schema(tmp_path: Path) -> 
     assert "move data/cayu.db" in message
 
 
+def test_project_context_explains_a_store_from_another_python(tmp_path: Path) -> None:
+    _project(tmp_path, store=_SQLITE_STORE)
+    context = build_project_control_plane_context(tmp_path, mode="production", environ={})
+    asyncio.run(context.close())
+    with closing(sqlite3.connect(tmp_path / "data" / "cayu.db")) as connection:
+        connection.execute(
+            "UPDATE cayu_transcript_search_configuration "
+            "SET tokenizer_version = 'cayu.transcript.tokenizer.v1+unicode-1.0.0'"
+        )
+        connection.commit()
+
+    with pytest.raises(ProjectError) as excinfo:
+        build_project_control_plane_context(tmp_path, mode="production", environ={})
+
+    message = str(excinfo.value)
+    assert "(SchemaError: SQLite transcript search tokenizer identity conflicts" in message
+    assert "built by a Python whose Unicode database is 1.0.0" in message
+    assert "Run Cayu with the Python that created the database" in message
+    assert "another Python" in message
+    assert "move data/cayu.db and any data/cayu.db-wal and data/cayu.db-shm files" in message
+
+
 def test_project_context_gives_no_reset_hint_for_a_locked_store(
     tmp_path: Path,
     monkeypatch,

@@ -1185,7 +1185,9 @@ producer cleanup receipts and retirement fences are checked by `storage/_sqlite_
 Recall and model-context evidence checks live in
 `storage/_sqlite_memory_evidence_schema.py`.
 Transcript-search checks live in `storage/_sqlite_transcript_schema.py`,
-with the expected tokenizer identity supplied by schema composition.
+with the expected tokenizer identity supplied by schema composition; a mismatch
+raises the `SchemaError` that `storage/_schema_errors.py` builds, so the SQLite and
+PostgreSQL checks need not import migrations.
 Closure DDL and checks share `storage/_sqlite_closure_schema.py`;
 `storage/_sqlite_catalog.py` also owns the shared SQL statement and definition utilities.
 These owners inspect existing tables, indexes, views and constraints.

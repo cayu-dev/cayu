@@ -32,7 +32,7 @@ from cayu.storage import _session_store_sql as session_store_sql
 from cayu.storage import migrations as schema
 from cayu.storage import postgres as postgres_storage
 from cayu.storage import tasks_postgres as tasks_postgres
-from cayu.storage.migrations import SchemaMode
+from cayu.storage.migrations import SchemaError, SchemaMode
 from cayu.storage.postgres import PostgresSessionStore
 from cayu.storage.tasks_postgres import PostgresTaskStore
 from cayu.tasks.creation import TaskCreate
@@ -829,10 +829,16 @@ def test_postgres_transcript_tokenizer_identity_mismatch_fails_closed(
 
         validator = PostgresSessionStore(postgres_dsn, schema_mode=SchemaMode.MIGRATE)
         try:
-            with pytest.raises(RuntimeError, match="tokenizer identity conflicts"):
+            with pytest.raises(SchemaError) as excinfo:
                 await validator.ensure_schema()
         finally:
             await validator.close()
+        message = str(excinfo.value)
+        assert message.startswith(
+            "Postgres transcript search tokenizer identity conflicts with this runtime. "
+        )
+        assert "The database records an unrecognized tokenizer identity" in message
+        assert "incompatible-tokenizer" not in message
 
         async with (
             await psycopg.AsyncConnection.connect(postgres_dsn) as conn,

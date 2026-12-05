@@ -38,6 +38,7 @@ from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
 from cayu.storage._knowledge_lookup_schema import KNOWLEDGE_LOOKUP_TOTALS_REVISION
 from cayu.storage._notice_schema import NOTICE_REVISION
 from cayu.storage._redundant_index_schema import REDUNDANT_INDEX_REVISION
+from cayu.storage._schema_errors import SchemaError
 from cayu.storage._session_list_index_schema import (
     ENVIRONMENT_ACTIVITY_INDEX_REVISION,
     SESSION_LIST_INDEX_REVISION,
@@ -798,10 +799,6 @@ MIN_SUPPORTED_REVISION = REVISIONS[-1].compatible_from
 
 #: Sentinel revision for an empty / uninitialized database.
 UNINITIALIZED = 0
-
-
-class SchemaError(RuntimeError):
-    """Base class for schema-compatibility failures."""
 
 
 class SchemaUninitialized(SchemaError):

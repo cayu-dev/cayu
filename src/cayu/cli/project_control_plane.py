@@ -217,7 +217,8 @@ def _eval_store_open_failure(
         return message
     return (
         f"{message} The local store {shown} exists but could not be opened; it may have "
-        "been written by another Cayu version or another setup of this project. If you "
+        "been written by another Cayu version, another Python or another setup of this "
+        "project. If you "
         f"don't need what it holds, move {shown} and any {shown}-wal and {shown}-shm "
         "files aside (or delete them) and rerun; that discards its local sessions and "
         "Evals results."

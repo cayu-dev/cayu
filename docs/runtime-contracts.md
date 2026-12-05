@@ -817,7 +817,10 @@ Long terms, underscores, Unicode folds, and term boundaries therefore have
 identical meaning in every backend using the same recorded tokenizer identity.
 The public index version includes Python's Unicode database version. SQLite and
 PostgreSQL persist that identity in a singleton revision-46 configuration row
-and fail startup if it differs from the running process. This is a clean-break
+and fail startup if it differs from the running process, with a `SchemaError`
+that names the Unicode database the stored index was built with (when the
+stored identity has Cayu's form), the running Python version and its Unicode
+database, and, for SQLite, the database file. This is a clean-break
 contract: Cayu does not rewrite transcript rows, rebuild the index, or provide a
 compatibility mode for an identity mismatch. Ranking gives phrase adjacency
 priority, then distinct query coverage, then bounded occurrence frequency, so

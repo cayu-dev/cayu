@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from cayu.storage._schema_errors import transcript_tokenizer_mismatch
+
 
 async def _validate_transcript_search_document_column(cur: Any, *, tokenizer_version: str) -> None:
     await cur.execute(
@@ -88,11 +90,14 @@ async def _validate_transcript_search_document_column(cur: Any, *, tokenizer_ver
         "SELECT singleton, tokenizer_version "
         "FROM cayu_transcript_search_configuration ORDER BY singleton"
     )
-    if tuple(await cur.fetchall()) != ((True, tokenizer_version),):
+    configuration = tuple(await cur.fetchall())
+    if len(configuration) != 1 or configuration[0][0] is not True:
         raise RuntimeError(
             "Postgres transcript search tokenizer identity conflicts with this runtime. "
             "Recreate a revision-46 Cayu database with this runtime."
         )
+    if configuration[0][1] != tokenizer_version:
+        raise transcript_tokenizer_mismatch("Postgres", configuration[0][1])
 
 
 async def _validate_transcript_message_bytes(

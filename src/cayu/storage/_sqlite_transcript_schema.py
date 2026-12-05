@@ -5,6 +5,15 @@ from __future__ import annotations
 import json
 import sqlite3
 
+from cayu.storage._schema_errors import transcript_tokenizer_mismatch
+
+
+def _database_file(connection: sqlite3.Connection) -> str | None:
+    for row in connection.execute("PRAGMA database_list"):
+        if row[1] == "main":
+            return str(row[2]) or None
+    return None
+
 
 def _validate_revision_46_transcript_search_schema(
     connection: sqlite3.Connection,
@@ -50,13 +59,16 @@ def _validate_revision_46_transcript_search_schema(
         "SELECT singleton, tokenizer_version "
         "FROM cayu_transcript_search_configuration ORDER BY singleton"
     ).fetchall()
-    if len(configuration) != 1 or tuple(configuration[0]) != (
-        1,
-        expected_tokenizer_version,
-    ):
+    if len(configuration) != 1 or configuration[0][0] != 1:
         raise RuntimeError(
             "SQLite transcript search tokenizer identity conflicts with this runtime. "
             "Recreate a revision-46 Cayu database with this runtime."
+        )
+    if configuration[0][1] != expected_tokenizer_version:
+        raise transcript_tokenizer_mismatch(
+            "SQLite",
+            configuration[0][1],
+            location=_database_file(connection),
         )
     expected = {
         "cayu_transcript_messages_fts": "table",

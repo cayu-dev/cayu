@@ -4,9 +4,11 @@ import asyncio
 import base64
 import contextvars
 import json
+import platform
 import re
 import sqlite3
 import threading
+import unicodedata
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -3276,7 +3278,19 @@ def test_sqlite_revision_forty_six_migrates_empty_transcript_database(tmp_path) 
     assert tokenizer_configuration == (1, TRANSCRIPT_SEARCH_TOKENIZER_VERSION)
 
 
-def test_sqlite_transcript_tokenizer_identity_mismatch_fails_closed(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("stored", "explanation"),
+    [
+        ("incompatible-tokenizer", "The database records an unrecognized tokenizer identity"),
+        (
+            "cayu.transcript.tokenizer.v1+unicode-1.0.0",
+            "built by a Python whose Unicode database is 1.0.0",
+        ),
+    ],
+)
+def test_sqlite_transcript_tokenizer_identity_mismatch_fails_closed(
+    tmp_path, stored: str, explanation: str
+) -> None:
     db_path = tmp_path / "transcript-tokenizer-mismatch.sqlite"
     store = SQLiteSessionStore(db_path)
     asyncio.run(_close(store))
@@ -3284,18 +3298,30 @@ def test_sqlite_transcript_tokenizer_identity_mismatch_fails_closed(tmp_path) ->
     connection = sqlite3.connect(db_path)
     try:
         connection.execute(
-            "UPDATE cayu_transcript_search_configuration "
-            "SET tokenizer_version = 'incompatible-tokenizer'"
+            "UPDATE cayu_transcript_search_configuration SET tokenizer_version = ?",
+            (stored,),
         )
         connection.commit()
     finally:
         connection.close()
 
-    with pytest.raises(RuntimeError, match="tokenizer identity conflicts"):
+    with pytest.raises(schema_migrations.SchemaError) as excinfo:
         SQLiteSessionStore(
             db_path,
             schema_mode=schema_migrations.SchemaMode.MIGRATE,
         )
+
+    message = str(excinfo.value)
+    assert message.startswith(
+        f"SQLite transcript search tokenizer identity conflicts with this runtime in {db_path}. "
+    )
+    assert explanation in message
+    assert (
+        f"this process runs Python {platform.python_version()}, whose Unicode database is "
+        f"{unicodedata.unidata_version}"
+    ) in message
+    assert "Cayu does not rebuild the transcript search index in place." in message
+    assert "incompatible-tokenizer" not in message
 
     connection = sqlite3.connect(db_path)
     try:
@@ -3304,7 +3330,7 @@ def test_sqlite_transcript_tokenizer_identity_mismatch_fails_closed(tmp_path) ->
         ).fetchone()
     finally:
         connection.close()
-    assert marker == ("incompatible-tokenizer",)
+    assert marker == (stored,)
 
 
 def test_sqlite_auxiliary_accounting_migration_rebuilds_indexes_and_invalidates(tmp_path):

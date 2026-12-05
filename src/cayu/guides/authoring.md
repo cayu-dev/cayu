@@ -301,7 +301,9 @@ Run schema creation and validation with the same pinned Python runtime as the
 API and workers, preferably from their deployment image. Matching Cayu versions
 alone is insufficient: durable transcript indexes also bind Python's Unicode
 tokenizer identity. A host-created database can therefore reject a container
-using a different Python runtime. Preserve an incompatible database and its
+using a different Python runtime; the startup error names the Unicode database
+the database was built with and the running Python and its Unicode database.
+Preserve an incompatible database and its
 evidence; do not rewrite its tokenizer metadata or erase accounting to pass
 startup. Choose the matching runtime or separately initialize a new disposable
 database with the intended runtime before a fresh trial.
