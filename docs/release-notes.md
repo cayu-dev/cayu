@@ -1,5 +1,194 @@
 # Release notes
 
+## v0.25.0
+
+Upgrade: Run `cayu storage migrate`: storage goes from revision 163 to 165,
+both revisions additive, and the compatibility floor stays 161, so a deploy
+can be rolled back to 0.24 by redeploying it. Server contract stays 94 and
+app manifest schema stays 19. No CLI JSON `schema_version` changed;
+`cayu version --json` is new at schema version 1. Generated projects that run their verified task
+with `build_verified_task_worker` or `run_verified_tasks` must register its
+handler instead (see Breaking changes).
+
+### Breaking changes
+
+- Generated projects no longer have `build_verified_task_worker` or
+  `run_verified_tasks`: the ordinary task worker now runs tasks bound to a
+  work contract. A project generated with them registers the handler in
+  `register_verified_work` with
+  `app.register_verified_task_handler(contract.contract_id, CitedReplyHandler(app))`,
+  moves `CitedReplyHandler` beside it in `operations/completion.py`, and runs
+  its tasks with any `run_task_worker` entry.
+- `snowflake_execute` calls that carry an idempotency key append
+  ` cayu.call:<digest>` to the statement's `QUERY_TAG`, after a space, so a
+  restart can find the statement. A tool or dashboard that parses
+  `QUERY_TAG` (for example as JSON) must strip that suffix. A tag with no room
+  left under Snowflake's 2,000-character limit is sent unchanged. Each such
+  call also reads the session's `QUERY_TAG` first, and fails before running
+  if that read fails.
+- `cayu session start` and `cayu session send` with `--application` on a Cayu
+  Cloud Agent now sign in as the signed-in person through the Agent's Cloud
+  sign-in instead of the shared operator login, so the session records that
+  person. A person with the Agent's `member` role is refused
+  (`role_forbidden`); only developers and admins start or continue sessions
+  this way. Agents on their own sign-in, API keys and older Clouds keep the
+  operator login, and the command says the session names no person. JSON
+  output adds `signed_in_as` and `role`, and `subject` is what the Agent
+  recorded.
+- `cayu cloud connections bind` exits 3, not 0, when Cayu Cloud keeps the
+  binding waiting for an admin's approval; `--json` prints the request with
+  `"status": "pending_approval"` and `"bound": false`.
+- `cayu cloud deploy` no longer stops with `release_not_selected` when the
+  source was already built as a Release the Agent doesn't select: it selects
+  and publishes that Release. The `release_not_selected` error `deploy` can
+  still return no longer carries `commands.rollback`;
+  `cayu cloud deployment wait --live` keeps it.
+- `cayu serve` and `cayu worker` now log at the level `LOG_LEVEL` names, INFO
+  when it is unset, unless the process configured logging itself. Logs grow by
+  the application's INFO lines and one line per runtime event; use
+  `LOG_LEVEL=warning` for the old output, or pass
+  `CayuApp(enable_logging=False)` to drop only the event lines.
+- A CLI command that prints JSON now writes one `{"cayu_notice": ...}` line to
+  standard error, at most once a day, when a newer release is out. Standard
+  output is unchanged; a script that treats any standard error output as a
+  failure turns the check off with `CAYU_NO_VERSION_CHECK`. CI and JSONL
+  output never get it.
+- In `cayu cloud gateway models show --json`, `follows_catalog` now describes
+  only the Organization's policy. An Agent that names no models of its own
+  reports `follows_organization: true`.
+
+### Added
+
+- `MessageWindowContextPolicy(keep_first_user_message=True)` keeps the
+  message that states the task when the window would drop it, and
+  `max_messages=None` sizes the window from the run's `max_steps`, or sends
+  the whole transcript when the run has none. Context policies read the step
+  limit from `ContextRequest.max_steps`.
+- `cayu.tools.SaveItemsTool` saves many items in one call: it checks each one,
+  keeps the accepted ones through the caller's `keep`, and returns only the
+  refused ones with their problems so the model resends just those.
+- `ToolContext.max_terminal_payload_bytes` gives a tool the exact output bound
+  the runtime enforces on the call, and `cayu.tools.fit_items` lists as many
+  whole items as fit in it and counts the rest. `terminal_payload_limit` and
+  `tool_result_payload_bytes` are public too.
+- `CayuApp.application_stores` exposes the `ApplicationStores` the app was
+  handed for its session store, so workers, routers and tools can call
+  `knowledge_store_for` on the same database and pool. It is `None`
+  otherwise.
+- `CayuApp.register_verified_task_handler(contract_id, handler)` lets the
+  ordinary task worker run tasks bound to that work contract, including
+  taking over unfinished attempts. Tasks whose contract has no handler stay
+  parked as before.
+- `cayu new` projects with tasks include a task bound to a work contract whose
+  deterministic verifier must accept the reply, with a test that shows a
+  rejected reply going back to the agent with its gaps.
+- Each stored session event carries a SHA-256 chain hash over the previous
+  event's hash and its own content, in both stores. `cayu session
+  verify-chain`, the stores' `verify_event_chain` and
+  `GET /api/sessions/{session_id}/chain` name the first sequence where the
+  chain breaks. `cayu session chain-head` and `chain-heads`, the stores'
+  `read_event_chain_head` and `list_event_chain_heads`, and the matching
+  routes read a session's latest hash and page through the sessions whose
+  latest hash changed. Session exports name the chain hash they were taken at.
+- Tools declare `untrusted_content_source`; Cayu's web, browser, GitHub and
+  Slack reading tools do. `cayu check` warns with
+  `UNTRUSTED_SOURCE_UNTAINTED` when such a tool can steer an external action
+  that no taint policy protects, and its JSON lists the diagnostic codes it
+  can report.
+- An approval records the tool's declared effect, which policy asked for it,
+  the matched taint labels and the calls whose results added them. The inbox
+  API, `cayu inbox list` and `show`, and the Developer dashboard's approval
+  card show them.
+- `OpenTelemetryEventSink(meter_provider=...)` records counters for tool
+  calls, approvals, policy blocks and limit refusals, plus the GenAI token and
+  duration histograms. `OpenTelemetryEventSink.from_environment()` builds the
+  sink with OTLP over HTTP from the standard `OTEL_*` variables, or returns
+  `None` without an endpoint. The `otel` extra now includes the OTLP/HTTP
+  exporter, and generated projects use it when a collector is configured.
+- `cayu.providers.GatewayPrices` prices Cayu Gateway models from the
+  Gateway's own model list, cached for a bounded time, and
+  `PriceBook.with_fallback` adds one book's prices only where another has
+  none. The long-running preset prices its spend cap this way for
+  Gateway-routed agents.
+- `github_comment` ends each comment with a hidden marker naming its call,
+  and the GitHub merge, branch update, rerun and comment tools and
+  `snowflake_execute` bring reconcilers, so a call a restart left unknown is
+  settled from GitHub or Snowflake instead of waiting for a person.
+  Reconcilers get the call's arguments in their context. The call's dispatch
+  time is recorded from the next minor release, so 0.24 can still read the
+  records this release writes; until then the rerun reconciler answers
+  `unsupported` and leaves a lost rerun to a person.
+- `cayu session rollover --application` rolls over a deployed Agent's
+  session.
+- `cayu version --json` reports the installed version and any newer release.
+- `cayu cloud service quarantine --application AGENT --reason TEXT` asks Cayu
+  Cloud to stop an Agent and refuse its connections, Gateway key, reach and
+  sandboxes; `quarantine lift` restores them, and `service status` warns
+  while a quarantine holds.
+- `cayu cloud service pause --reason TEXT` records why an Agent is paused;
+  `service health` shows the reason and who paused it.
+- `cayu cloud connections requests`, `approve` and `decline` handle bindings
+  waiting for an admin; `connections add --binding`, `connections binding`
+  and `connectors personal --asker-binding` choose who may bind a connection.
+- `cayu cloud admin connections checks` shows whether background connection
+  checks keep up.
+- `cayu cloud compound changes pull MISSION_ID CHANGE_ID` records a change a
+  Compound mission kept as one commit on its own local branch, without
+  touching the working tree. `cayu cloud deploy --acknowledge-dropped-change
+  CHANGE_ID` deploys source that drops a promoted change on purpose, and the
+  refusal names both commands.
+- `cayu cloud deploy` from a git checkout sends the commit, branch, push
+  remote URL without credentials and whether the upload has uncommitted
+  changes, so Cayu Cloud can record them with the Release.
+  `--no-git-provenance` leaves them out.
+- `cayu cloud agent routes` lists an Agent's own routes, which a Cayu server
+  now describes at `GET /api/project-routes`. `cayu cloud agent call` keeps
+  the Agent sign-in between runs, and `--batch` sends many requests over one
+  connection.
+- `cayu cloud hosts` lists the hosts a proxy or sandbox allowlist needs for a
+  Cloud login and Agent calls.
+- `cayu cloud reach rotate` gives a grant between Agents a new token.
+- `cayu cloud gateway models set --application AGENT --follow-catalog` lets
+  an Agent follow its Organization's models.
+- `cayu cloud login` signs in through the install's portal when Cayu Cloud
+  offers it, as installs with their own identity provider do.
+
+### Changed
+
+- Every release can be rolled back to the previous minor release by
+  redeploying it: the storage floor rises only to a revision that release
+  shipped, and each release's upgrade summary names it.
+- Storage revision 164 drops seven indexes on events, sessions and tasks that
+  other indexes already cover, checking the database first so older schemas
+  keep the ones they still need. Opening a store no longer requires three
+  indexes that repeat a unique constraint.
+- `cayu cloud compound status` names a mission root that keeps failing on
+  standard error, and `compound watch` reports it and returns after five
+  failed root turns in a row.
+- A Cloud login that can't connect names the host and the kind of failure,
+  and says to allow that host.
+- `cayu cloud` shows the code and message of a Cayu Cloud refusal it doesn't
+  know yet, instead of only the HTTP status.
+- `cayu cloud connections remove` says when the provider still lists the app
+  and links the page where the person removes it.
+- The help for `organizations limits set` says what Cayu Cloud does above the
+  ceiling, and Compass `verify` and `pass` on a disabled enrollment say so.
+
+### Fixed
+
+- Closing a session whose recorded provider is no longer registered now
+  finishes it instead of failing; resuming it still refuses.
+- `cayu eval runs list` and `cayu cloud eval runs list --on live` list every
+  eval target's runs when no `--target-key` is given.
+- The Gateway price-book lookup retries and bounds its waits like a Gateway
+  model call, so one 502 or 503 no longer fails every waiting caller.
+- Inbox cards keep an unsent answer, reason or edited arguments through a
+  sign-in reload.
+- The self-approval check finds approval types imported inside a function.
+- The import check accepts classes built on inert standard-library bases such
+  as `ast.NodeTransformer`.
+- Image builds retry their source downloads within a bound.
+
 ## v0.24.3
 
 Upgrade: No migration or configuration change is needed; scripts that pass

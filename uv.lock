@@ -237,7 +237,7 @@ wheels = [
 
 [[package]]
 name = "cayu"
-version = "0.24.3"
+version = "0.25.0"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
