@@ -302,6 +302,7 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
     ("gateway", "models", "set"): "agent",
     ("gateway", "limits", "set"): "agent",
     ("gateway", "limits", "alerts"): "agent",
+    ("gateway", "timezone", "set"): "organization",
     **{
         ("connections", action): "organization"
         for action in (

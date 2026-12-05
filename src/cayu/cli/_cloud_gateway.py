@@ -44,6 +44,12 @@ from urllib.parse import quote
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_api_keys import new_private_file, write_private_file
 from cayu.cli._cloud_gateway_month import add_month_parser, month_usage
+from cayu.cli._cloud_gateway_timezone import (
+    TimezoneRefused,
+    add_timezone_parser,
+    summary,
+    transition,
+)
 from cayu.cli._cloud_reference import APPLICATION_HELP
 from cayu.cli._cloud_settings import _table
 from cayu.cli._output import terminal_safe
@@ -53,13 +59,15 @@ _CATALOG = "/v1/gateway/catalog"
 _ALLOWANCE = "/v1/gateway/delegations/mine"
 _POLICY_READ = "/v1/gateway/policies/read"
 _POLICY_EDIT = "/v1/gateway/policies/edit"
+_POLICY_SCHEDULE = "/v1/gateway/policies/schedule"
 _ALERTS_READ = "/v1/gateway/alerts/configurations/read"
 _ALERTS_EDIT = "/v1/gateway/alerts/configurations"
 _REQUESTS = "/v1/gateway/requests"
 _AGENTS = "/v1/gateway/agents"
 
 KEY_SCOPES = ("inference", "receipts")
-#: The periods an admin caps or budgets; a `lifetime` cap is the Gateway's own (an evaluation's).
+#: The periods an admin caps or budgets; a key's `lifetime` cap is set once (`limits set
+#: --lifetime-cap`) and never changed or removed by an edit.
 PERIODS = ("daily", "weekly", "monthly")
 _LIFETIME = "lifetime"
 _DEFAULT_THRESHOLDS_BASIS_POINTS = (5000, 8000, 10000)
@@ -152,6 +160,7 @@ def add_gateway_parser(commands: argparse._SubParsersAction[argparse.ArgumentPar
     _add_keys_parser(areas)
     _add_models_parser(areas)
     _add_limits_parser(areas)
+    add_timezone_parser(areas)
     _add_usage_parser(areas)
 
 
@@ -373,11 +382,19 @@ def _add_limits_parser(areas: argparse._SubParsersAction[argparse.ArgumentParser
         help="Set or remove spending caps.",
         description=(
             "Set caps (--cap monthly=100) or remove them (--remove-cap weekly) at the scope. "
-            "Other periods' caps are kept; zero forbids spend."
+            "Other periods' caps are kept; zero forbids spend. A key without a lifetime cap can "
+            "be given its first with --lifetime-cap."
         ),
     )
     _add_target_arguments(change, key=True)
     _add_period_arguments(change, "cap", "A spending cap, such as monthly=100 (USD).")
+    change.add_argument(
+        "--lifetime-cap",
+        type=dollars_to_nano,
+        metavar="USD",
+        help="A key's first lifetime cap, in USD, counting what the key has spent so far. "
+        "Only with --key, once: a lifetime cap can't be changed or removed afterwards.",
+    )
     _add_policy_argument(change)
 
     alerts = actions.add_parser(
@@ -1135,13 +1152,68 @@ def _show_limits(
     }
 
 
+def _show_timezone(
+    _arguments: argparse.Namespace, client: CloudApiClient, _: str | None
+) -> dict[str, Any]:
+    organization = _organization_id(client)
+    configuration = _enrolled_schedule(client, organization)
+    return summary(organization, configuration["schedule"]["expected"])
+
+
+def _set_timezone(
+    arguments: argparse.Namespace, client: CloudApiClient, _: str | None
+) -> dict[str, Any]:
+    organization = _organization_id(client)
+    configuration = _enrolled_schedule(client, organization)
+    expected = configuration["schedule"]["expected"]
+    try:
+        scheduled = transition(expected, arguments.timezone, datetime.now(UTC))
+    except TimezoneRefused as refused:
+        raise _error("gateway_timezone_refused", str(refused)) from None
+    if scheduled is None:
+        return summary(organization, expected, changed=False)
+    payload: dict[str, object] = {
+        "schema_version": 1,
+        "operation_id": str(uuid.uuid4()),
+        "before": {
+            "schema_version": 1,
+            "schedule": configuration["schedule"],
+            "scopes": configuration["rows"],
+        },
+        "transition": scheduled,
+    }
+    after = _with_operation(
+        client, _POLICY_SCHEDULE, payload, readback="`cayu cloud gateway timezone show`"
+    )
+    try:
+        return summary(organization, after["change"]["after"]["schedule"]["expected"], changed=True)
+    except (KeyError, TypeError):
+        raise CloudApiError(
+            "api_response_invalid", "Cayu Cloud didn't confirm the scheduled timezone."
+        ) from None
+
+
+def _enrolled_schedule(client: CloudApiClient, organization: str) -> dict[str, Any]:
+    configuration = _read_policy(client, organization, "organization", organization)
+    if configuration.get("schedule") is None or configuration["rows"][0] is None:
+        raise _not_enrolled(configuration, "organization")
+    return configuration
+
+
 def _set_limits(
     arguments: argparse.Namespace, client: CloudApiClient, agent: str | None
 ) -> dict[str, Any]:
     caps = _period_amounts(arguments.amounts)
     removed = _removed(arguments.removed, caps)
-    if not caps and not removed:
-        raise _error("invalid_input", "Give --cap PERIOD=USD or --remove-cap PERIOD.")
+    lifetime = arguments.lifetime_cap
+    if not caps and not removed and lifetime is None:
+        raise _error(
+            "invalid_input", "Give --cap PERIOD=USD, --remove-cap PERIOD or --lifetime-cap USD."
+        )
+    if lifetime is not None and arguments.key_id is None:
+        raise _error("invalid_input", "--lifetime-cap is for a key's scope; give --key.")
+    if lifetime is not None:
+        caps[_LIFETIME] = lifetime
     organization = _organization_id(client)
     scope, scope_id = _target(arguments, organization, agent)
     return _set_caps(
@@ -1277,14 +1349,16 @@ def _edit_policy(
         }
         new_id = f"cli-{operation}"
     else:
-        if any(cap["period"] == _LIFETIME for cap in policy["rules"].get("hard_limits", [])):
-            raise _error(
-                "invalid_input",
-                f"Policy {policy['binding']['policy_id']} has a lifetime cap, which only the "
-                "Gateway sets; it can't be changed here.",
-            )
         rules = dict(policy["rules"])
         new_id = policy["binding"]["policy_id"]
+    edited = change(rules)
+    held = _lifetime_caps(policy["rules"]) if policy is not None else []
+    if held and _lifetime_caps(edited) != held:
+        raise _error(
+            "invalid_input",
+            f"Policy {new_id} has a lifetime cap, which is set once; "
+            "it can't be changed or removed here.",
+        )
     changes = [
         {
             "schema_version": 1,
@@ -1292,7 +1366,7 @@ def _edit_policy(
             "scope_id": scope_id,
             "policy_id": new_id,
             "before": policy,
-            "rules": change(rules),
+            "rules": edited,
         }
     ]
     if siblings_default is not _UNCHANGED:
@@ -1319,7 +1393,17 @@ def _edit_policy(
     return _with_operation(client, _POLICY_EDIT, payload)
 
 
-def _with_operation(client: CloudApiClient, path: str, payload: dict[str, object]) -> Any:
+def _lifetime_caps(rules: Mapping[str, Any]) -> list[dict[str, Any]]:
+    return [cap for cap in rules.get("hard_limits", []) if cap["period"] == _LIFETIME]
+
+
+def _with_operation(
+    client: CloudApiClient,
+    path: str,
+    payload: dict[str, object],
+    *,
+    readback: str = "`cayu cloud gateway limits show` or `models show`",
+) -> Any:
     """Send one edit; when its outcome is unknown, say how to find out."""
 
     try:
@@ -1330,8 +1414,7 @@ def _with_operation(client: CloudApiClient, path: str, payload: dict[str, object
         raise _with_message(
             exc,
             f"{exc} The change (operation {payload['operation_id']}) may have been applied: "
-            "read it back with `cayu cloud gateway limits show` or `models show` before "
-            "changing it again.",
+            f"read it back with {readback} before changing it again.",
         ) from None
 
 
@@ -1671,6 +1754,8 @@ _ACTIONS: dict[tuple[str, str], tuple[_Action, str]] = {
     ("limits", "show"): (_show_limits, _POLICY_FLAG),
     ("limits", "set"): (_set_limits, _POLICY_FLAG),
     ("limits", "alerts"): (_set_alerts, _POLICY_FLAG),
+    ("timezone", "show"): (_show_timezone, _POLICY_FLAG),
+    ("timezone", "set"): (_set_timezone, _POLICY_FLAG),
     ("usage", "agent"): (_agent_usage, _USAGE_FLAG),
     ("usage", "request"): (_request, _KEYS_FLAG),
 }

@@ -1494,7 +1494,7 @@ def test_limits_set_keeps_other_periods_and_creates_an_agent_policy(
     ]
 
 
-def test_limits_set_removes_a_cap_and_refuses_a_lifetime_policy(
+def test_limits_set_removes_a_cap_and_keeps_a_held_lifetime_cap(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
     lifetime = _policy("key", "key1", "eval", models=["m"], caps=[("lifetime", 5)])
@@ -1517,8 +1517,43 @@ def test_limits_set_removes_a_cap_and_refuses_a_lifetime_policy(
         json=_configuration(_row("key", "key1", lifetime), _row("organization", "org_1")),
     )
     code, output = _run(["limits", "set", "--key", "key1", "--cap", "daily=1"], capsys)
+    assert code == 0, output
+    (change,) = _body(fake.requests[-1])["changes"]
+    assert change["rules"]["hard_limits"] == [
+        {"schema_version": 1, "period": "daily", "ceiling_nano_usd": 1_000_000_000},
+        {"schema_version": 1, "period": "lifetime", "ceiling_nano_usd": 5},
+    ]
+    code, output = _run(["limits", "set", "--key", "key1", "--lifetime-cap", "9"], capsys)
     assert code == 2
-    assert "lifetime cap" in output["error"]["message"]
+    assert "set once" in output["error"]["message"]
+
+
+def test_limits_set_gives_a_key_its_first_lifetime_cap(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    daily = _policy("key", "key1", "daily", models=["m"], caps=[("daily", 1)])
+    fake = cloud(
+        {
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(
+                200,
+                json=_configuration(_row("key", "key1", daily), _row("organization", "org_1")),
+            ),
+            ("POST", _EDIT): httpx.Response(200, json={"schema_version": 1}),
+        }
+    )
+
+    code, output = _run(["limits", "set", "--key", "key1", "--lifetime-cap", "2.5"], capsys)
+
+    assert code == 0, output
+    (change,) = _body(fake.requests[-1])["changes"]
+    assert change["rules"]["hard_limits"] == [
+        {"schema_version": 1, "period": "daily", "ceiling_nano_usd": 1},
+        {"schema_version": 1, "period": "lifetime", "ceiling_nano_usd": 2_500_000_000},
+    ]
+    code, output = _run(["limits", "set", "--lifetime-cap", "5"], capsys)
+    assert code == 2
+    assert "--key" in output["error"]["message"]
 
 
 def test_an_unknown_policy_outcome_names_the_operation(

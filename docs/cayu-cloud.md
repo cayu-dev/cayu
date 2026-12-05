@@ -69,7 +69,7 @@ top-level commands are:
   read its eval runs;
 - `api-keys create|list|revoke` for the Organization's
   [API keys](#organization-api-keys), as a signed-in admin;
-- `gateway keys|models|limits|usage` for the Organization's
+- `gateway keys|models|limits|timezone|usage` for the Organization's
   [Gateway keys, model policy, limits and usage](#gateway-keys-models-limits-and-usage);
 - `ai-connections list|connect|complete|default|disconnect|usage|settings|use|use-cayu` for the
   Organization's [AI connections](#ai-connections) and what its AI runs on;
@@ -3245,7 +3245,7 @@ and people sign in through WorkOS or OIDC). Every command needs a signed-in pers
 | | Admin | Developer | Member |
 |---|---|---|---|
 | Keys for the Organization and its Agents: create, list, show, audit, rotate, restrict, revoke | yes | no | no |
-| Organization, Agent and key models and limits; alert budgets | yes | no | no |
+| Organization, Agent and key models and limits; alert budgets; the policy timezone | yes | no | no |
 | Catalog, usage, requests, Runtime model status | yes | no | no |
 | Personal keys, within an admin's allowance, where the install offers them | yes | yes | no |
 
@@ -3345,6 +3345,7 @@ cayu cloud gateway limits show
 cayu cloud gateway limits set --cap monthly=500 --cap daily=50
 cayu cloud gateway limits set --application my-agent --cap weekly=100 --remove-cap daily
 cayu cloud gateway limits set --key KEY_ID --cap monthly=25
+cayu cloud gateway limits set --key KEY_ID --lifetime-cap 200
 cayu cloud gateway limits alerts --budget monthly=400 --thresholds 50,80,100
 ```
 
@@ -3354,12 +3355,35 @@ apply to everything in the Organization, an Agent's to the Agent and a key's to 
 `limits alerts` sets alert budgets (`--budget PERIOD=USD`, `--remove-budget PERIOD`): admins
 are alerted as spend crosses each `--thresholds` percentage, which defaults to 50, 80 and 100
 for a new budget. `limits show` lists the scope's caps beside the Organization's, and its alert
-budgets. A `lifetime` cap is the Gateway's own (an evaluation's spend limit) and can't be
-changed here.
+budgets. A key that has no lifetime cap can be given its first with `--key KEY_ID
+--lifetime-cap USD`: it counts what the key has already spent, so one below that refuses the key's
+next request. A key's lifetime cap is set once, whoever sets it (an evaluation's spend limit is
+the Gateway's own): `limits set` never changes, lowers or removes one, and sets one on no other
+scope. On a key issued before keys kept a lifetime total, Cloud refuses it and says to issue a new
+key.
 
 Each change reads the policy first and names what it read, so Cloud refuses it if the policy
 changed in between; run the command again. If Cloud can't say whether a change was applied,
 the error names its operation and says to read the policy back before changing it again.
+
+### Timezone
+
+```console
+cayu cloud gateway timezone show
+cayu cloud gateway timezone set Europe/London
+```
+
+The Organization's policy timezone decides when its daily, weekly and monthly caps and alert
+budgets begin and end. `show` prints the timezone in force and any change waiting to take
+effect; `set` takes an IANA name (checked before Cloud is asked) and schedules it for the next
+midnight in the timezone in force, not at once: until then the current timezone's windows stay
+in force, and `show` and the `pending` field of `--json` name the new timezone and the instant
+it takes effect (`effective_at`). Setting another timezone while one is pending replaces it; a
+pending change can't be cancelled, so setting the timezone in force then is refused, and setting
+the one already in force, or already pending, changes nothing (`changed` is false). Only an
+Organization admin signed in with `cayu cloud login` reads or sets it. If Cloud can't say
+whether the change was scheduled, the error names its operation and says to read it back with
+`timezone show`.
 
 ### Usage
 
