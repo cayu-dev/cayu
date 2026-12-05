@@ -1528,10 +1528,16 @@ def _serve_setup_report(setup: ServeSetupPlan, *, created_auth_module: bool) -> 
 def _application_slug(value: str) -> str:
     slug = _SLUG_SEPARATOR.sub("-", value.strip().lower()).strip("-")[:63].rstrip("-")
     if not is_application_slug(slug):
+        example = f"{slug}-agent" if slug else "my-agent"
+        suggestion = f', for example "{example}"' if is_application_slug(example) else ""
         raise CloudApiError(
             "project_invalid",
-            "The project name must produce an 8-63 character lowercase Cayu Cloud "
-            "application slug containing only letters, numbers, and interior hyphens.",
+            "Cayu Cloud names the Agent after [project].name in pyproject.toml, "
+            f"{json.dumps(value)}, which gives the application slug {json.dumps(slug)}. "
+            "A slug is 8 to 63 characters: lowercase letters, digits and interior "
+            "hyphens (other characters become hyphens). Rename the project in "
+            f"pyproject.toml so it gives such a slug{suggestion}, then run `uv lock` so "
+            "uv.lock names the new project too, and run `cayu cloud init` again.",
         )
     return slug
 

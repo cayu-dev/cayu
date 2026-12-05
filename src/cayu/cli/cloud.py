@@ -1270,6 +1270,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     )
     application_list = application_commands.add_parser(
         "list",
+        help="List Agent applications and their selected releases.",
         description="List Agent applications and their selected releases.",
     )
     application_list.add_argument(
@@ -1280,6 +1281,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     )
     archive = application_commands.add_parser(
         "archive",
+        help="Archive an Agent for good, keeping its data and history.",
         description=(
             "Archive an Agent: stop its service, schedules and ingress for good and keep its "
             "Releases, configuration, data and history. Requires an organization "
@@ -1302,6 +1304,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     archive.add_argument("--wait-seconds", type=_positive_finite_seconds, default=900.0)
     archive_status = application_commands.add_parser(
         "archive-status",
+        help="Show an Agent's lifecycle, revision and archive progress.",
         description="Show an Agent's lifecycle, revision and archive progress.",
     )
     archive_status.add_argument("application", type=_application_slug)
@@ -1310,6 +1313,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     )
     application_show = application_commands.add_parser(
         "show",
+        help="Show an Agent's selected release and when it last served a request.",
         description=(
             "Show an Agent's selected release (when it was selected, its source revision and "
             "the Cayu runtime its image is built with), when it last served a request, and any "
@@ -1730,7 +1734,9 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
         "wake": "Start only the Agent web service.",
     }
     for action, description in service_descriptions.items():
-        operation = service_commands.add_parser(action, description=description)
+        operation = service_commands.add_parser(
+            action, help=_SERVICE_HELP[action], description=description
+        )
         operation.add_argument("--application", required=True, help=APPLICATION_HELP)
         if action == "logs":
             add_service_logs_arguments(operation)
@@ -8743,6 +8749,25 @@ def _correlation_id(operation: str) -> str:
 
 def _slug(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+
+
+# One line per `cayu cloud service` command for its --help listing; descriptions say more.
+_SERVICE_HELP = {
+    "check": "Run the Agent's own post-deploy check.",
+    "database": "Show where the Agent's database time goes.",
+    "credentials": "Show the Agent's Developer dashboard login.",
+    "destroy": "Remove the Agent's services and schedules, keeping its releases.",
+    "health": "Show the Agent's task, inbox and service health.",
+    "logs": "Read the Agent's process output.",
+    "pause": "Stop the worker and schedules; the web process keeps serving.",
+    "redeploy": "Publish the selected Release again with current bindings.",
+    "restart": "Restart the service on its selected Release.",
+    "quarantine": "Cut the Agent off at once and keep it for review, or lift that.",
+    "resume": "Start a paused worker and schedules again.",
+    "sleep": "Scale the web service to zero.",
+    "status": "Show the web, worker, schedule and endpoint state.",
+    "wake": "Start the web service.",
+}
 
 
 def _application_slug(value: str) -> str:

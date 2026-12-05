@@ -28,6 +28,7 @@ from cayu.cli._serve_readiness import (
     environment_auth_upgrade_edits,
     is_cayu_serve_command,
     lock_installs_server_extra,
+    lock_out_of_date_reason,
     serve_auth_state,
     server_extra_edit,
     server_extra_state,
@@ -72,6 +73,7 @@ DEPLOY_CHECK_WORKER_ENVIRONMENT_HINT = (
 )
 
 _AUTH_PATH = "pyproject.toml:[tool.cayu.serve].auth"
+LOCK_OUT_OF_DATE = "DEPLOY_LOCK_OUT_OF_DATE"
 _WEB_COMMAND_PATH = "cayu-cloud.toml:[web].command"
 
 CloudDeployCheckStatus = Literal["failed", "not_applicable", "passed", "skipped", "unavailable"]
@@ -148,6 +150,30 @@ def run_cloud_deploy_check(
     """
 
     root = root.resolve()
+    check = _process_check(
+        root,
+        serves_web=serves_web,
+        web_command=web_command,
+        boot_service=boot_service,
+        worker_command=worker_command,
+        worker_environment=worker_environment,
+    )
+    # Cloud builds every Agent's image from uv.lock, whatever processes it runs.
+    lock = lock_out_of_date_findings(root)
+    if lock:
+        return CloudDeployCheck(status="failed", blocking=lock + check.blocking)
+    return check
+
+
+def _process_check(
+    root: Path,
+    *,
+    serves_web: bool,
+    web_command: str | None,
+    boot_service: bool,
+    worker_command: str | None,
+    worker_environment: Mapping[str, str] | None,
+) -> CloudDeployCheck:
     web = _web_check(
         root, serves_web=serves_web, web_command=web_command, boot_service=boot_service
     )
@@ -160,6 +186,39 @@ def run_cloud_deploy_check(
     if web.status == "not_applicable":
         return CloudDeployCheck(status="passed")
     return web
+
+
+def lock_out_of_date_findings(root: Path) -> tuple[ProjectDiagnostic, ...]:
+    """Find a `uv.lock` that Cayu Cloud's image build (`uv sync --frozen`) would reject or
+    install too little from, because `pyproject.toml` changed after it was written.
+
+    Reads files only. A project without `uv.lock`, or whose lock doesn't show it, passes.
+    """
+
+    try:
+        document = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+        lock_text = (root / "uv.lock").read_text(encoding="utf-8")
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+        return ()
+    reason = lock_out_of_date_reason(lock_text, document)
+    if reason is None:
+        return ()
+    return (
+        ProjectDiagnostic(
+            code=LOCK_OUT_OF_DATE,
+            severity=DiagnosticSeverity.ERROR,
+            subject="uv.lock",
+            path="uv.lock",
+            message=(
+                f"uv.lock is out of date with pyproject.toml: {reason}. Cayu Cloud builds "
+                "the Agent with `uv sync --frozen`, which installs from uv.lock as it is."
+            ),
+            hint="Run `uv lock` and commit uv.lock, then check again.",
+            tags=("deploy",),
+            documentation_anchor="cayu guide references#server",
+            verification_command="uv lock --check",
+        ),
+    )
 
 
 def _is_own_project(root: Path) -> bool:
@@ -551,6 +610,12 @@ def deploy_check_refusal(check: CloudDeployCheck) -> str:
 
     serve, worker, service = _split_blocking(check)
     reasons: list[str] = []
+    lock = _lock_blocking(check)
+    if lock:
+        reasons.append(
+            "its image build would fail: "
+            + " ".join(f"{item.message} {item.hint}" for item in lock)
+        )
     if serve:
         reasons.append(
             "its `cayu serve` web process could not start: "
@@ -583,6 +648,8 @@ def _split_blocking(
     worker: list[ProjectDiagnostic] = []
     service: list[ProjectDiagnostic] = []
     for item in check.blocking:
+        if item.code == LOCK_OUT_OF_DATE:
+            continue
         if item.code.startswith("SERVE_"):
             serve.append(item)
         elif item.code.startswith("WORKER_"):
@@ -592,11 +659,20 @@ def _split_blocking(
     return serve, worker, service
 
 
+def _lock_blocking(check: CloudDeployCheck) -> list[ProjectDiagnostic]:
+    """The blocking findings for `uv.lock`, which the image build installs from."""
+
+    return [item for item in check.blocking if item.code == LOCK_OUT_OF_DATE]
+
+
 def deploy_check_hint(check: CloudDeployCheck) -> str:
     """Where the failed check's findings looked for the environment, and how to change it."""
 
     serve, worker, service = _split_blocking(check)
     hints = []
+    if not (serve or worker or service):
+        # Only uv.lock is out of date, which this shell's environment doesn't change.
+        return "Run `uv lock` and commit uv.lock."
     if serve or service or not worker:
         hints.append(DEPLOY_CHECK_ENVIRONMENT_HINT)
     if worker:
@@ -610,7 +686,10 @@ def init_deploy_check_notice(check: CloudDeployCheck) -> str | None:
     if check.status == "failed":
         # Plain `cayu cloud init` doesn't run the worker check, so there are no worker findings.
         serve, _, service = _split_blocking(check)
-        parts: list[str] = []
+        parts: list[str] = [
+            "Its image build would fail on Cayu Cloud: " + f"{item.message} {item.hint}"
+            for item in _lock_blocking(check)
+        ]
         if serve:
             parts.append(
                 "Its `cayu serve` web process can't start yet: "

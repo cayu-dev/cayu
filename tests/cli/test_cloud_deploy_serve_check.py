@@ -1146,3 +1146,111 @@ def test_reload_mode_blocks_a_cloud_web_process(tmp_path: Path, dev: bool) -> No
     finding = next(item for item in check.blocking if item.code == "SERVE_RELOAD_MODE")
     assert finding.path == "cayu-cloud.toml:[web].command"
     assert "Remove --reload" in finding.hint
+
+
+def _locked_project(root: Path) -> Path:
+    """A checkable project whose uv.lock records its requirements as uv writes them."""
+
+    project = _checkable_project(root)
+    (project / "uv.lock").write_text(
+        'version = 1\nrevision = 3\nrequires-python = ">=3.11"\n\n'
+        '[[package]]\nname = "serve-check-agent"\nversion = "0.1.0"\n'
+        'source = { virtual = "." }\n'
+        'dependencies = [{ name = "cayu", extra = ["server"] }]\n\n'
+        "[package.metadata]\n"
+        'requires-dist = [{ name = "cayu", extras = ["server"], specifier = ">=0.16.3" }]\n',
+        encoding="utf-8",
+    )
+    return project
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (
+            ('name = "serve-check-agent"', 'name = "renamed-check-agent"'),
+            'uv.lock was written for the project "serve-check-agent", but [project].name in '
+            'pyproject.toml is "renamed-check-agent"',
+        ),
+        (
+            ('["cayu[server]>=0.16.3"]', '["cayu[server]>=0.16.3", "Rich>=13"]'),
+            "[project].dependencies in pyproject.toml names rich, which uv.lock doesn't",
+        ),
+    ],
+)
+def test_a_lock_out_of_date_with_pyproject_blocks_init_check_deploy_and_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    change: tuple[str, str],
+    reason: str,
+) -> None:
+    project = _locked_project(tmp_path / "agent")
+    _write_manifest(project)
+    monkeypatch.chdir(project)
+    assert run_cloud_deploy_check(project, serves_web=True, web_command=_SERVE).codes == ()
+    assert main(["check", "--deploy", "--json"]) == 0
+    capsys.readouterr()
+
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(pyproject.read_text().replace(*change), encoding="utf-8")
+
+    check = run_cloud_deploy_check(project, serves_web=True, web_command=_SERVE)
+    assert check.status == "failed"
+    (finding,) = check.blocking
+    assert finding.code == "DEPLOY_LOCK_OUT_OF_DATE"
+    assert reason in finding.message
+    assert "uv sync --frozen" in finding.message
+    assert finding.hint == "Run `uv lock` and commit uv.lock, then check again."
+    refusal = cloud_deploy_check.deploy_check_refusal(check)
+    assert refusal.startswith(
+        "This Agent would not start on Cayu Cloud: its image build would fail"
+    )
+    assert cloud_deploy_check.deploy_check_hint(check) == "Run `uv lock` and commit uv.lock."
+
+    assert main(["check", "--deploy", "--json"]) == 1
+    diagnostics = json.loads(capsys.readouterr().out)["diagnostics"]
+    assert [item["code"] for item in diagnostics] == ["DEPLOY_LOCK_OUT_OF_DATE"]
+    assert reason in diagnostics[0]["message"]
+
+    code, payload = _cloud(["init", ".", "--check"], capsys)
+    assert code == 2
+    assert payload["error"]["category"] == "deploy_check_failed"
+    assert "DEPLOY_LOCK_OUT_OF_DATE" in payload["error"]["message"]
+
+
+def test_a_lock_that_does_not_show_the_project_is_not_judged(tmp_path: Path) -> None:
+    project = _checkable_project(tmp_path / "agent")
+    # The lock names the project without the requirements uv records for it.
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(pyproject.read_text().replace('"]', '", "rich"]', 1), encoding="utf-8")
+
+    assert cloud_deploy_check.lock_out_of_date_findings(project) == ()
+
+
+def test_init_of_a_worker_only_project_reports_a_lock_out_of_date(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "renamed-worker-agent"\nversion = "0.1.0"\n'
+        'dependencies = ["cayu>=0.16.3"]\n\n'
+        '[tool.cayu.workers]\nsync = "operations.sync:run"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "uv.lock").write_text(
+        'version = 1\n\n[[package]]\nname = "worker-agent"\nversion = "0.1.0"\n'
+        'source = { virtual = "." }\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    code, payload = _cloud(["init", "."], capsys)
+
+    assert code == 0
+    result = payload["result"]
+    assert result["runtime"] == "worker"
+    assert [item["code"] for item in result["deploy_check"]["blocking"]] == [
+        "DEPLOY_LOCK_OUT_OF_DATE"
+    ]
+    (warning,) = result["warnings"]
+    assert warning.startswith("Its image build would fail on Cayu Cloud: uv.lock is out of date")

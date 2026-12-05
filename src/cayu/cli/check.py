@@ -293,15 +293,16 @@ def serve_inbox_access_findings(root: Path) -> tuple[ProjectDiagnostic, ...]:
 
 
 def _cloud_manifest_findings(root: Path) -> tuple[ProjectDiagnostic, ...]:
-    """Check the same local web command and upload inputs as Cloud init/deploy, and
-    that the `[worker]` command starts as many processes as its worker accepts.
+    """Check the same local web command and upload inputs as Cloud init/deploy, that
+    `uv.lock` matches `pyproject.toml`, and that the `[worker]` command starts as many
+    processes as its worker accepts.
 
     Keep this at the CLI entrance: Cloud's service check itself calls
     ``check_project``, and Doctor/non-deploy checks do not check a Cloud manifest.
     """
 
     from cayu.cli._cloud_api import CloudApiError
-    from cayu.cli._cloud_deploy_check import check_serve_can_start
+    from cayu.cli._cloud_deploy_check import check_serve_can_start, lock_out_of_date_findings
     from cayu.cli._cloud_project import CloudProjectManifest
     from cayu.cli._serve_readiness import is_cayu_serve_command
     from cayu.cli._worker_process_check import worker_command_findings
@@ -313,7 +314,8 @@ def _cloud_manifest_findings(root: Path) -> tuple[ProjectDiagnostic, ...]:
         manifest = CloudProjectManifest.load(path)
     except CloudApiError as exc:
         raise ProjectError(str(exc)) from exc
-    findings: tuple[ProjectDiagnostic, ...] = ()
+    # Cayu Cloud builds every Agent from uv.lock, whatever its processes are.
+    findings: tuple[ProjectDiagnostic, ...] = lock_out_of_date_findings(root)
     if manifest.worker is not None:
         findings += worker_command_findings(
             root, manifest.worker.command, manifest.runtime_environment or {}

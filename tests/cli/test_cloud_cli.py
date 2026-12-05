@@ -905,10 +905,32 @@ def test_cloud_init_rejects_a_project_name_shorter_than_the_agent_slug_minimum(
     assert output["error"] == {
         "category": "project_invalid",
         "message": (
-            "The project name must produce an 8-63 character lowercase Cayu Cloud "
-            "application slug containing only letters, numbers, and interior hyphens."
+            'Cayu Cloud names the Agent after [project].name in pyproject.toml, "agent", '
+            'which gives the application slug "agent". A slug is 8 to 63 characters: '
+            "lowercase letters, digits and interior hyphens (other characters become "
+            "hyphens). Rename the project in pyproject.toml so it gives such a slug, for "
+            'example "agent-agent", then run `uv lock` so uv.lock names the new project '
+            "too, and run `cayu cloud init` again."
         ),
     }
+    assert not (tmp_path / "cayu-cloud.toml").exists()
+
+
+@pytest.mark.parametrize(
+    ("name", "example"),
+    [("myagent", "myagent-agent"), ("My_Bot", "my-bot-agent"), ("__", "my-agent")],
+)
+def test_cloud_init_refusal_names_the_field_and_a_name_that_works(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str, example: str
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(f'[project]\nname = "{name}"\nversion = "0.1.0"\n')
+
+    assert main(["cloud", "init", str(tmp_path)]) == 2
+
+    message = json.loads(capsys.readouterr().out)["error"]["message"]
+    assert f"[project].name in pyproject.toml, {json.dumps(name)}" in message
+    assert f'for example "{example}"' in message
+    assert "`uv lock`" in message
     assert not (tmp_path / "cayu-cloud.toml").exists()
 
 

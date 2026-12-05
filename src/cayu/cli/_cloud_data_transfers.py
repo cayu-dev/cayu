@@ -110,9 +110,15 @@ def add_data_transfer_parsers(
     )
     agent(export)
     waits(export)
-    listed = commands.add_parser("exports", description="List an Agent's exports, newest first.")
+    listed = commands.add_parser(
+        "exports",
+        help="List an Agent's exports.",
+        description="List an Agent's exports, newest first.",
+    )
     agent(listed)
-    status = commands.add_parser("export-status", description="Show one export of an Agent.")
+    status = commands.add_parser(
+        "export-status", help="Show one export.", description="Show one export of an Agent."
+    )
     agent(status)
     status.add_argument("transfer_id", metavar="EXPORT_ID")
 
@@ -139,9 +145,15 @@ def add_data_transfer_parsers(
         help="Replace whatever the Agent's database and /data hold.",
     )
     waits(restore)
-    imports = commands.add_parser("imports", description="List an Agent's imports, newest first.")
+    imports = commands.add_parser(
+        "imports",
+        help="List an Agent's imports.",
+        description="List an Agent's imports, newest first.",
+    )
     agent(imports)
-    import_status = commands.add_parser("import-status", description="Show one import.")
+    import_status = commands.add_parser(
+        "import-status", help="Show one import.", description="Show one import."
+    )
     agent(import_status)
     import_status.add_argument("transfer_id", metavar="IMPORT_ID")
 

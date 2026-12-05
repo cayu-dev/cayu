@@ -563,6 +563,68 @@ def lock_installs_server_extra(lock_text: str, project_name: str) -> bool | None
     return None
 
 
+def lock_out_of_date_reason(lock_text: str, document: Mapping[str, Any]) -> str | None:
+    """Why `uv.lock` no longer matches `pyproject.toml` for an install from the lock, or None.
+
+    Cayu Cloud builds with `uv sync --frozen`, which fails when the lock's own project
+    (`source = { virtual = "." }` or `{ editable = "." }`) has another name, and leaves out
+    a dependency the lock doesn't name. Returns ``None`` when the lock doesn't show it.
+    """
+
+    try:
+        lock = tomllib.loads(lock_text)
+    except tomllib.TOMLDecodeError:
+        return None
+    project = document.get("project")
+    packages = lock.get("package")
+    if not isinstance(project, Mapping) or not isinstance(packages, list):
+        return None
+    name = project.get("name")
+    if not isinstance(name, str):
+        return None
+    roots = [
+        package
+        for package in packages
+        if isinstance(package, Mapping)
+        and isinstance(package.get("source"), Mapping)
+        and "." in (package["source"].get("editable"), package["source"].get("virtual"))
+    ]
+    if not roots:
+        return None
+    normalized = _normalize_name(name)
+    root = next((item for item in roots if _normalize_name(item.get("name")) == normalized), None)
+    if root is None:
+        locked = ", ".join(sorted(json.dumps(str(item.get("name"))) for item in roots))
+        return (
+            f"uv.lock was written for the project {locked}, but [project].name in "
+            f"pyproject.toml is {json.dumps(name)}"
+        )
+    dependencies = project.get("dependencies")
+    metadata = root.get("metadata")
+    requires = metadata.get("requires-dist") if isinstance(metadata, Mapping) else None
+    if not isinstance(dependencies, list) or not isinstance(requires, list):
+        return None
+    locked_names = {
+        _normalize_name(item.get("name")) for item in requires if isinstance(item, Mapping)
+    }
+    missing = sorted(
+        {
+            requirement
+            for item in dependencies
+            if isinstance(item, str)
+            and (requirement := _requirement_name(item)) is not None
+            and requirement not in locked_names
+        }
+    )
+    if missing:
+        return (
+            "[project].dependencies in pyproject.toml names "
+            + ", ".join(missing)
+            + ", which uv.lock doesn't"
+        )
+    return None
+
+
 def _normalize_name(value: object) -> str | None:
     if not isinstance(value, str):
         return None
