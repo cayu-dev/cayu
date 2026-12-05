@@ -362,8 +362,11 @@ _REPORTED_API_REFUSALS = frozenset(
         (409, "start_in_progress"),
         # ... a start the Organization's own Compound can't take yet (still setting up, no
         # Gateway, no evaluation grants or no run settings), a Release whose sealed eval
-        # cohort is spent, or as many open missions as the host allows.
+        # cohort is spent, or as many open missions as the host allows; or an Organization whose
+        # Compound may hold fewer sandboxes at once than a mission needs, which the CLI explains
+        # in its own words (`_sandbox_limit_detail`).
         (409, "compound_setting_up"),
+        (409, "sandbox_limit_below_mission"),
         (409, "sealed_cohort_spent"),
         (409, "too_many_open_missions"),
         (503, "compound_gateway_required"),
@@ -1245,6 +1248,8 @@ def _safe_api_error_detail(
                 for pair in pairs
             )
             return "Agent resources exceed supported sizes. Valid manifest pairs: " + options + "."
+    if status_code == 409 and code == "sandbox_limit_below_mission":
+        return _sandbox_limit_detail(detail.get("refused_by"))
     allowlisted = _SAFE_API_ERROR_DETAILS.get((status_code, code))
     if allowlisted is None and (
         (status_code, code) in _REPORTED_API_REFUSALS
@@ -1252,6 +1257,44 @@ def _safe_api_error_detail(
     ):
         return _reported_message(detail.get("message"))
     return allowlisted
+
+
+# A limit's name as Cloud gives it in a refusal's `refused_by`: a setting such as `a.b_c`.
+_LIMIT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.]{0,63}")
+
+
+def _sandbox_limit_detail(refused_by: Any) -> str:
+    """What `sandbox_limit_below_mission` means and who can lift it, in plain words.
+
+    Cloud refuses every Compound start of an Organization whose Compound may hold fewer
+    sandboxes at once than one mission needs, before anything is recorded. Its `refused_by`
+    names the limit and who changes it: an Organization admin (the Compound Agent's own
+    setting) or the install's operator (the Organization's or the install's limit).
+    """
+
+    what = (
+        "This Organization's Compound may hold fewer sandboxes at once than a mission needs, "
+        "so the mission wasn't started. A mission needs at least 2 at once: one its builder "
+        "keeps for its whole session, and one for each check or trial the builder waits on."
+    )
+    limit: str | None = None
+    changed_by: object = None
+    if isinstance(refused_by, dict):
+        name = refused_by.get("limit")
+        if isinstance(name, str) and _LIMIT_NAME.fullmatch(name):
+            limit = name
+        changed_by = refused_by.get("changed_by")
+    named = "" if limit is None else f" (`{limit}`)"
+    if changed_by == "organization_admin":
+        lift = f"An Organization admin can raise the Compound Agent's sandbox limit{named}"
+    elif changed_by == "operator":
+        lift = f"Ask the install's operator to raise the sandbox limit{named}"
+    else:
+        lift = (
+            "Raise the Organization's or the Compound Agent's sandbox limit, or ask the "
+            "install's operator to"
+        )
+    return f"{what} {lift}, then start the mission again."
 
 
 def _echoes_credential(response: httpx.Response, text: str) -> bool:

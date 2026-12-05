@@ -4884,7 +4884,12 @@ Cloud's `code` and message, for example `compound_disabled`, `no_selected_releas
 yet is refused with `compound_setting_up` (it is still being set up),
 `compound_gateway_required`, `compound_grants_required` or
 `compound_run_settings_unavailable` (the install's operator has something to set), and one
-the host has no room for with `too_many_open_missions`; `sealed_cohort_spent` means the
+the host has no room for with `too_many_open_missions`. Where the install brokers sandboxes,
+a start is refused with `sandbox_limit_below_mission` when the Organization's Compound may
+hold fewer sandboxes at once than a mission needs (at least 2: one its builder keeps for its
+whole session, and one for each check or trial it waits on); nothing is started, and the
+message says whether an Organization admin raises the Compound Agent's sandbox limit or the
+install's operator raises the limit. `sealed_cohort_spent` means the
 Release's sealed eval cohort has too few submissions left, and `builtin_agent` that the Agent
 is a built-in one, which no mission changes. A start whose cost limit is above the
 Organization's ceiling for one mission, or an unbounded start under one, is refused with

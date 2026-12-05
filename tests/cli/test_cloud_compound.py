@@ -249,6 +249,72 @@ def test_a_refused_start_reports_clouds_code_and_message(
     assert output["error"]["idempotency_key"] == "start-1"
 
 
+_TOO_FEW_SANDBOXES = (
+    "This Organization's Compound may hold fewer sandboxes at once than a mission needs, so "
+    "the mission wasn't started. A mission needs at least 2 at once: one its builder keeps for "
+    "its whole session, and one for each check or trial the builder waits on."
+)
+
+
+@pytest.mark.parametrize(
+    ("refused_by", "lift"),
+    [
+        (
+            {"limit": "agent_sandbox_limit", "changed_by": "organization_admin"},
+            "An Organization admin can raise the Compound Agent's sandbox limit (`agent_sandbox_limit`)",
+        ),
+        (
+            {"limit": "install.organization_sandbox_limit", "changed_by": "operator"},
+            "Ask the install's operator to raise the sandbox limit "
+            "(`install.organization_sandbox_limit`)",
+        ),
+        (
+            {"limit": "https://example.com/?token=x", "changed_by": "operator"},
+            "Ask the install's operator to raise the sandbox limit",
+        ),
+        (
+            None,
+            "Raise the Organization's or the Compound Agent's sandbox limit, or ask the install's "
+            "operator to",
+        ),
+    ],
+)
+def test_a_start_refused_for_too_few_sandboxes_says_who_can_raise_the_limit(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    refused_by: dict[str, str] | None,
+    lift: str,
+) -> None:
+    brief = tmp_path / "brief.json"
+    brief.write_text(json.dumps({"goal": "Fewer manual accruals."}))
+    detail: dict[str, object] = {
+        "code": "sandbox_limit_below_mission",
+        "message": "Cloud's own wording, which the CLI replaces.",
+    }
+    if refused_by is not None:
+        detail["refused_by"] = refused_by
+    cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("POST", _MISSIONS): httpx.Response(409, json={"detail": detail}),
+        }
+    )
+
+    exit_code, output = _run(
+        ["start", "--application", "Month-end close", "--brief", str(brief)], capsys
+    )
+
+    assert exit_code == 2
+    assert output["error"]["code"] == "sandbox_limit_below_mission"
+    assert output["error"]["message"] == (
+        f"Cayu Cloud API returned HTTP 409: {_TOO_FEW_SANDBOXES} {lift}, then start the "
+        "mission again."
+    )
+
+
 def test_a_brief_that_is_not_a_json_object_is_refused_before_anything_is_sent(
     cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
