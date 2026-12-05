@@ -1,7 +1,7 @@
 {
   "contextual_pricing_requirements": [],
-  "generated_at": "2026-11-30",
-  "price_book_version": "2026-11-30",
+  "generated_at": "2026-12-05",
+  "price_book_version": "2026-12-05",
   "prices": [
     {
       "aliases": [],
@@ -497,20 +497,20 @@
             "standard": [
               {
                 "cache_read_input_per_million": "0.5",
-                "input_per_million": "5",
+                "input_per_million": "5.0",
                 "max_input_tokens": 272000,
-                "output_per_million": "30"
+                "output_per_million": "30.0"
               },
               {
-                "cache_read_input_per_million": "1",
-                "input_per_million": "10",
+                "cache_read_input_per_million": "1.0",
+                "input_per_million": "10.0",
                 "max_input_tokens": null,
-                "output_per_million": "45"
+                "output_per_million": "45.0"
               }
             ]
           },
           "provenance": {
-            "as_of": "2026-11-20",
+            "as_of": "2026-12-05",
             "source": "official",
             "url": "https://prices.azure.com/api/retail/prices"
           }
