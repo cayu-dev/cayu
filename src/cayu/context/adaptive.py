@@ -168,6 +168,16 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
     The catalog key for a provider is ``catalog_provider_names[registered name]``
     when given, else the provider's ``billing_provider_name`` (as pricing uses
     it), else its registered name.
+
+    Without ``model_catalog``, when the compactor's provider serves its models' limits
+    (``ModelProvider.serves_model_limits``, as the Gateway does), the first request for a
+    model the bundled catalog doesn't list awaits ``provider.served_model_catalog()``,
+    and the served entries replace the bundled ones for their provider. Nothing is read
+    when the policy is built, so ``resolve_agent_budget`` before that request treats
+    such a model as unlisted. A failed read, or a model the service doesn't list, is
+    an unknown model as above, and a later request reads again until a read succeeds.
+    Served limits are not part of ``configuration_material``: a service that changes
+    them changes the budget of later requests, not the identity of stored sessions.
     """
 
     def __init__(
@@ -187,12 +197,20 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
     ) -> None:
         if not isinstance(compactor, ContextCompactor):
             raise TypeError("compactor must be a ContextCompactor.")
+        # The provider whose served limits this policy reads on first need, if any.
+        self._served_limits_provider: ModelProvider | None = None
         if model_catalog is None:
             model_catalog = default_model_catalog()
+            provider = getattr(compactor, "provider", None)
+            if isinstance(provider, ModelProvider) and provider.serves_model_limits:
+                self._served_limits_provider = provider
         elif type(model_catalog) is not ModelCatalog:
             raise TypeError("model_catalog must be a ModelCatalog.")
         self.compactor = compactor
         self.model_catalog = ModelCatalog.model_validate(model_catalog.model_dump(mode="python"))
+        # What budgets resolve against: model_catalog, with the served limits in place of
+        # their provider's entries once they are read. Only model_catalog is identity.
+        self._budget_catalog = self.model_catalog
         self.model_catalog_sha256 = hashlib.sha256(
             dump_model_catalog(self.model_catalog).encode("utf-8")
         ).hexdigest()
@@ -226,31 +244,67 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
             fallback_max_output_tokens, "fallback_max_output_tokens"
         )
         self.max_attachment_results = _validate_max_attachment_results(max_attachment_results)
+        # None only while the compactor's output limit waits for served limits; that
+        # reserve is then set on first need and, like them, stays out of the identity.
+        self.summary_reserve_tokens: int | None = self._summary_reserve(
+            defer=self._served_limits_provider is not None
+        )
+        self._configured_summary_reserve_tokens = self.summary_reserve_tokens
+
+    def _summary_reserve(self, *, defer: bool) -> int | None:
+        compactor = self.compactor
         bound = self._compactor_summary_bound(compactor)
-        if self.reserved_summary_tokens is None:
-            if bound is None and type(compactor) is ModelCompactor:
-                catalog_name = self.catalog_provider_name(
-                    compactor.provider.name, compactor.provider.billing_provider_name
-                )
-                raise UnknownModelCapacityError(
-                    f"The model catalog has no output limit for {catalog_name}/"
-                    f"{compactor.model}, and the ModelCompactor's options set no output cap. "
-                    "Add its ModelInfo to model_catalog, cap the compactor's output, or pass "
-                    "reserved_summary_tokens."
-                )
-            if bound is None:
-                raise ValueError(
-                    f"Cayu cannot tell how long a {type(compactor).__name__} summary can be; "
-                    "pass reserved_summary_tokens with the most tokens one summary can take."
-                )
-            self.summary_reserve_tokens: int = bound
-        else:
+        if self.reserved_summary_tokens is not None:
             if bound is not None and self.reserved_summary_tokens < bound:
                 raise ValueError(
                     f"reserved_summary_tokens={self.reserved_summary_tokens} is less than the "
                     f"compactor's own summary bound ({bound}), so the reserve would not hold."
                 )
-            self.summary_reserve_tokens = self.reserved_summary_tokens
+            return self.reserved_summary_tokens
+        if bound is not None:
+            return bound
+        if type(compactor) is ModelCompactor:
+            if defer:
+                return None
+            catalog_name = self.catalog_provider_name(
+                compactor.provider.name, compactor.provider.billing_provider_name
+            )
+            raise UnknownModelCapacityError(
+                f"The model catalog has no output limit for {catalog_name}/"
+                f"{compactor.model}, and the ModelCompactor's options set no output cap. "
+                "Add its ModelInfo to model_catalog, cap the compactor's output, or pass "
+                "reserved_summary_tokens."
+            )
+        raise ValueError(
+            f"Cayu cannot tell how long a {type(compactor).__name__} summary can be; "
+            "pass reserved_summary_tokens with the most tokens one summary can take."
+        )
+
+    async def _read_served_limits(self, *, catalog_name: str, model: str) -> None:
+        """Read the served limits, once one read succeeds, when a budget needs them."""
+
+        provider = self._served_limits_provider
+        if provider is None or self._budget_catalog is not self.model_catalog:
+            return
+        if (
+            self.summary_reserve_tokens is not None
+            and self.model_catalog.resolve(provider_name=catalog_name, model=model) is not None
+        ):
+            return
+        served = await provider.served_model_catalog()
+        if served is None or self._budget_catalog is not self.model_catalog:
+            return
+        names = {info.provider_name for info in served.models}
+        self._budget_catalog = ModelCatalog(
+            catalog_version=f"{self.model_catalog.catalog_version}+{served.catalog_version}",
+            generated_at=self.model_catalog.generated_at,
+            models=(
+                *(info for info in self.model_catalog.models if info.provider_name not in names),
+                *served.models,
+            ),
+        )
+        if self.summary_reserve_tokens is None:
+            self.summary_reserve_tokens = self._summary_reserve(defer=True)
 
     def _compactor_summary_bound(self, compactor: ContextCompactor) -> int | None:
         provider = getattr(compactor, "provider", None)
@@ -259,7 +313,7 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
             if provider is None
             else self.catalog_provider_name(provider.name, provider.billing_provider_name)
         )
-        return _summary_bound(compactor, self.model_catalog, catalog_name)
+        return _summary_bound(compactor, self._budget_catalog, catalog_name)
 
     def catalog_provider_name(self, provider_name: str, billing_provider_name: str | None) -> str:
         """The model-catalog provider key for a registered provider."""
@@ -269,7 +323,11 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
         )
 
     def resolve_budget(self, request: ContextRequest) -> ContextWindowBudget:
-        """Divide this request's context window; raises when it cannot be sized."""
+        """Divide this request's context window; raises when it cannot be sized.
+
+        It uses the served limits only once they have been read; ``aresolve_budget``
+        reads them first when they are needed.
+        """
 
         if type(request) is not ContextRequest:
             raise TypeError("request must be a ContextRequest.")
@@ -279,6 +337,18 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
             model=request.agent.model,
             cap=request.max_output_tokens,
         )
+
+    async def aresolve_budget(self, request: ContextRequest) -> ContextWindowBudget:
+        """``resolve_budget``, after reading the served limits if the budget needs them."""
+
+        if type(request) is not ContextRequest:
+            raise TypeError("request must be a ContextRequest.")
+        provider_name = request.agent.provider_name or request.session.provider_name
+        await self._read_served_limits(
+            catalog_name=self.catalog_provider_name(provider_name, request.billing_provider_name),
+            model=request.agent.model,
+        )
+        return self.resolve_budget(request)
 
     def resolve_agent_budget(
         self, agent: AgentSpec, provider: ModelProvider
@@ -308,7 +378,7 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
         cap: int | None,
     ) -> ContextWindowBudget:
         catalog_name = self.catalog_provider_name(provider_name, billing_provider_name)
-        info = self.model_catalog.resolve(provider_name=catalog_name, model=model)
+        info = self._budget_catalog.resolve(provider_name=catalog_name, model=model)
         window = None if info is None else info.context_window
         model_output_limit = None if info is None else info.max_output_tokens
         if window is not None:
@@ -347,6 +417,11 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
         if self.max_context_ratio is not None:
             effective = min(effective, math.floor(window * self.max_context_ratio))
         summary = self.summary_reserve_tokens
+        if summary is None:
+            # The compactor's output limit was to come from served limits not read yet.
+            summary = self._summary_reserve(defer=False)
+            if summary is None:
+                raise AssertionError("An undeferred summary reserve is never None.")
         trigger = effective - reply - summary - self.estimation_margin_tokens
         # Keep at most half the trigger verbatim: each compaction then frees at
         # least as much as it keeps, so the next one needs that much new context.
@@ -455,7 +530,7 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
         """
 
         if budget is None:
-            budget = self.resolve_budget(request)
+            budget = await self.aresolve_budget(request)
         projection = await self.checkpoint_policy(budget).projected_messages(
             request, checkpoint=checkpoint
         )
@@ -522,7 +597,7 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
         *,
         checkpoint: dict[str, Any] | None,
     ) -> ContextBuildResult:
-        budget = self.resolve_budget(request)
+        budget = await self.aresolve_budget(request)
         if budget.uses_fallback:
             warnings.warn(
                 f"{budget.provider_name}/{budget.model} was budgeted with the fallback "
@@ -596,7 +671,7 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
                 "sha256": self.model_catalog_sha256,
             },
             "catalog_provider_names": dict(sorted(self.catalog_provider_names.items())),
-            "summary_reserve_tokens": self.summary_reserve_tokens,
+            "summary_reserve_tokens": self._configured_summary_reserve_tokens,
             "estimation_margin_tokens": self.estimation_margin_tokens,
             "max_context_tokens": self.max_context_tokens,
             "max_context_ratio": self.max_context_ratio,

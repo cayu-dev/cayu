@@ -165,7 +165,7 @@ async def successor_context_fit(
     """
 
     if isinstance(policy, AdaptiveCompactionContextPolicy):
-        budget = policy.resolve_budget(request)
+        budget = await policy.aresolve_budget(request)
         projected = await policy.checkpoint_policy(budget).projected_messages(
             request, checkpoint=seed.checkpoint
         )

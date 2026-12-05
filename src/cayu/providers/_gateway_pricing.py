@@ -1,4 +1,4 @@
-"""Projection of Gateway catalog prices into ordinary local execution estimates."""
+"""Projection of the Gateway catalog into local price estimates and model limits."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import re
 from decimal import ROUND_CEILING, Decimal, localcontext
 from typing import Any, TypeGuard
 
-from cayu.budgets.pricing import ModelPrice, PriceBook, Provenance
+from cayu.budgets.pricing import ModelCatalog, ModelInfo, ModelPrice, PriceBook, Provenance
 
 _TOKEN_FIELDS = {
     "input_tokens": "input_per_million",
@@ -86,19 +86,24 @@ def _price(row: dict[str, Any], *, url: str) -> ModelPrice | None:
     )
 
 
-def catalog_price_book(models: list[dict[str, Any]], *, url: str) -> PriceBook:
-    """Build one detached snapshot; unsupported rows never become zero prices."""
+def _checked_rows(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if len(models) > 256:
         raise ValueError("Gateway catalog exceeds its model bound.")
-    # The catalog supplies no authoritative timestamp. Local fetch time would
-    # change ordinary budget/profile identities even when prices are unchanged.
     seen: set[str] = set()
-    prices = []
     for row in models:
         model = row.get("id")
         if not _identity(model) or model in seen:
             raise ValueError("Gateway catalog has invalid or duplicate model identities.")
         seen.add(model)
+    return models
+
+
+def catalog_price_book(models: list[dict[str, Any]], *, url: str) -> PriceBook:
+    """Build one detached snapshot; unsupported rows never become zero prices."""
+    # The catalog supplies no authoritative timestamp. Local fetch time would
+    # change ordinary budget/profile identities even when prices are unchanged.
+    prices = []
+    for row in _checked_rows(models):
         price = _price(row, url=url)
         if price is not None:
             prices.append(price)
@@ -107,3 +112,50 @@ def catalog_price_book(models: list[dict[str, Any]], *, url: str) -> PriceBook:
     prices.sort(key=lambda price: price.model)
     digest = hashlib.sha256("\n".join(p.model_dump_json() for p in prices).encode()).hexdigest()
     return PriceBook(price_book_version=f"gateway-catalog:{digest}", prices=tuple(prices))
+
+
+def _limit(value: Any) -> int | None:
+    return value if type(value) is int and 0 < value <= _MAX_QUANTITY else None
+
+
+# Where served limits come from, named by the Gateway's logical target rather than its URL:
+# the URL is operational, and it would otherwise change the policy identity across restarts.
+_LIMITS_SOURCE_URL = "cayu-gateway:/v1/models"
+
+
+def _model_info(row: dict[str, Any]) -> ModelInfo | None:
+    metadata = row.get("cayu")
+    if not _version(row) or type(metadata) is not dict or not _version(metadata):
+        return None
+    # The Gateway refuses a request whose input exceeds max_input_tokens, so that is the
+    # window a budget can rely on; the budget reserves the reply inside it.
+    window = _limit(metadata.get("max_input_tokens"))
+    output = _limit(metadata.get("max_output_tokens"))
+    if window is None or output is None:
+        return None
+    capability = metadata.get("capability_id")
+    source = "Gateway catalog" + (f" capability_id={capability}" if _identity(capability) else "")
+    return ModelInfo(
+        provider_name="cayu_gateway",
+        model=row["id"],
+        match="exact",
+        context_window=window,
+        max_output_tokens=output,
+        provenance=Provenance(source=source, url=_LIMITS_SOURCE_URL, as_of="unspecified"),
+    )
+
+
+def catalog_model_limits(models: list[dict[str, Any]]) -> ModelCatalog | None:
+    """The input and output limits the Gateway serves each model with, as a catalog.
+
+    A row without both limits is left out; a catalog with none gives None.
+    """
+    infos = [info for row in _checked_rows(models) if (info := _model_info(row))]
+    if not infos:
+        return None
+    infos.sort(key=lambda info: info.model)
+    digest = hashlib.sha256("\n".join(i.model_dump_json() for i in infos).encode()).hexdigest()
+    # No fetch time and no URL: unchanged limits keep the same identity.
+    return ModelCatalog(
+        catalog_version=f"gateway-models:{digest}", generated_at="unspecified", models=tuple(infos)
+    )

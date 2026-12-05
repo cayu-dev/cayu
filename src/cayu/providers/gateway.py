@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
@@ -20,7 +21,7 @@ from urllib.parse import urlencode, urlsplit
 import httpx
 
 from cayu._validation import copy_json_value, require_clean_nonblank
-from cayu.budgets.pricing import PriceBook, default_price_book
+from cayu.budgets.pricing import ModelCatalog, PriceBook, default_price_book
 from cayu.providers._credential_boundary import (
     aclosing_provider_stream,
     detach_provider_call_traceback,
@@ -57,6 +58,8 @@ from cayu.providers.chat_completions import (
 from cayu.providers.deadlines import ProviderStreamDeadlines
 from cayu.providers.retry_policy import RetryPolicy
 
+logger = logging.getLogger(__name__)
+
 _MAX_LOOKUP_BYTES = 1_048_576
 # The Gateway's request-body extension (``cayu``): cost restrictions and the model slot.
 _EXTENSION = "cayu"
@@ -70,8 +73,9 @@ _IDEMPOTENCY_KEY_PREFIX = "cayu-"
 _RETRYABLE_GATEWAY_CODES = frozenset({"rate_limited", "gateway_unavailable", "upstream_overloaded"})
 # The Gateway's own retry verdict on an error response, beside the error's ``retryable``.
 _SHOULD_RETRY_HEADER = "x-should-retry"
-# The price-book lookup has no run, so it retries under the policy a model step gets when
-# its run sets none: the same attempts, backoff and time budget (`max_retry_elapsed_s`).
+# The catalog lookup (prices and served limits) has no run, so it retries under the policy
+# a model step gets when its run sets none: the same attempts, backoff and time budget
+# (`max_retry_elapsed_s`).
 _LOOKUP_RETRY_POLICY = RetryPolicy()
 _RESPONSE_UNAVAILABLE_MESSAGE = (
     "Gateway already ran this request under the same Idempotency-Key and cannot return "
@@ -270,6 +274,7 @@ class GatewayProvider(ChatCompletionsProvider):
     """
 
     supports_native_structured_output = True
+    serves_model_limits = True
 
     def __init__(
         self,
@@ -304,8 +309,13 @@ class GatewayProvider(ChatCompletionsProvider):
             raise ValueError(
                 "Gateway base_url must not contain credentials, a query, or a fragment."
             )
-        # The price-book lookup in flight for each Gateway URL and credential.
-        self._price_lookups: dict[tuple[str, str], asyncio.Future[PriceBook]] = {}
+        # The catalog lookup in flight for each Gateway URL and credential, shared by the
+        # price book and the served model limits.
+        self._catalog_lookups: dict[tuple[str, str], asyncio.Future[list[dict[str, Any]]]] = {}
+        # The served model limits, kept once a lookup has read them (None if it found none).
+        self._served_limits: ModelCatalog | None = None
+        self._served_limits_read = False
+        self._served_limits_failure_logged = False
 
     def preflight_native_structured_output_schema(self, json_schema: dict[str, Any]) -> None:
         from cayu.providers.openai import preflight_openai_native_structured_output_schema
@@ -458,17 +468,67 @@ class GatewayProvider(ChatCompletionsProvider):
         lookup, attempts and waits included. A shared lookup retries once for all
         of its callers.
         """
+        from cayu.providers._gateway_pricing import catalog_price_book
+
+        models = await self._catalog_models()
+        return catalog_price_book(models, url=f"{self.base_url.rstrip('/')}/models")
+
+    @detach_provider_call_traceback
+    async def served_model_catalog(self) -> ModelCatalog | None:
+        """The input and output limits the Gateway serves each model with.
+
+        Read on first call, through the same catalog lookup as ``price_book()`` (shared
+        with a lookup already in flight, retried and bounded the same way), and kept for
+        the provider's lifetime once read. Any earlier successful lookup, a price-book
+        read included, has already kept them, so this reads nothing new. Constructing the provider reads nothing. Each
+        served model's window is its ``max_input_tokens`` and its output limit its
+        ``max_output_tokens``; a model without both is left out, and a catalog with none
+        gives None. A failed lookup returns None and is not kept, so the next call looks
+        up again; the first failure is logged.
+        """
+        if self._served_limits_read:
+            return self._served_limits
+        from cayu.providers._gateway_pricing import catalog_model_limits
+
+        try:
+            models = await self._catalog_models()
+            # The lookup kept them unless its rows have none usable or are invalid.
+            if not self._served_limits_read:
+                self._keep_served_limits(catalog_model_limits(models))
+        except (ModelProviderError, ValueError) as exc:
+            if not self._served_limits_failure_logged:
+                self._served_limits_failure_logged = True
+                # Never credentials, response bodies or URLs.
+                logger.warning(
+                    "The Gateway's model limits could not be read (%s); context policies "
+                    "treat its models as unlisted until a later read succeeds.",
+                    type(exc).__name__,
+                )
+            return None
+        return self._served_limits
+
+    def _keep_served_limits(self, served: ModelCatalog | None) -> None:
+        if not self._served_limits_read:
+            self._served_limits, self._served_limits_read = served, True
+
+    async def _catalog_models(self) -> list[dict[str, Any]]:
+        """The Gateway's ``/v1/models`` rows, from a lookup shared with concurrent callers.
+
+        One caller's cancellation leaves the lookup running for the others. A finished
+        lookup is never reused, because the Gateway serves its catalog with
+        ``Cache-Control: no-store``; a failure reaches every current caller.
+        """
         key = (self.base_url, self.api_key)
-        lookup = self._price_lookups.get(key)
+        lookup = self._catalog_lookups.get(key)
         # A done lookup awaits its removal callback; it is finished, so it is not joined.
         if lookup is None or lookup.done() or lookup.get_loop() is not asyncio.get_running_loop():
-            lookup = asyncio.ensure_future(self._lookup_price_book())
-            self._price_lookups[key] = lookup
-            lookup.add_done_callback(partial(self._end_price_lookup, key))
+            lookup = asyncio.ensure_future(self._lookup_catalog())
+            self._catalog_lookups[key] = lookup
+            lookup.add_done_callback(partial(self._end_catalog_lookup, key))
         return await asyncio.shield(lookup)
 
-    async def _lookup_price_book(self) -> PriceBook:
-        from cayu.providers._gateway_pricing import catalog_price_book
+    async def _lookup_catalog(self) -> list[dict[str, Any]]:
+        from cayu.providers._gateway_pricing import catalog_model_limits
         from cayu.runtime.retry_policy import retry_decision
 
         policy = _LOOKUP_RETRY_POLICY
@@ -499,13 +559,19 @@ class GatewayProvider(ChatCompletionsProvider):
                 ):
                     raise
             else:
-                return catalog_price_book(models, url=f"{self.base_url.rstrip('/')}/models")
+                # Every successful lookup keeps the served limits, so a price-book read
+                # also serves the first context policy that needs them.
+                with suppress(ValueError):
+                    self._keep_served_limits(catalog_model_limits(models))
+                return models
             await asyncio.sleep(decision.delay_seconds)
             attempt += 1
 
-    def _end_price_lookup(self, key: tuple[str, str], lookup: asyncio.Future[PriceBook]) -> None:
-        if self._price_lookups.get(key) is lookup:
-            del self._price_lookups[key]
+    def _end_catalog_lookup(
+        self, key: tuple[str, str], lookup: asyncio.Future[list[dict[str, Any]]]
+    ) -> None:
+        if self._catalog_lookups.get(key) is lookup:
+            del self._catalog_lookups[key]
         if not lookup.cancelled():
             # Retrieved here so a failure every caller abandoned is not logged as unhandled.
             lookup.exception()

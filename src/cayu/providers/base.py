@@ -6,7 +6,7 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from enum import StrEnum
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import (
     BaseModel,
@@ -73,6 +73,9 @@ from cayu.providers.operations import (
 )
 from cayu.providers.request_controls import ModelRequestControls
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
+
+if TYPE_CHECKING:
+    from cayu.budgets.pricing import ModelCatalog
 
 _REQUEST_FOOTPRINT_SAFE_PROVIDER_OPTION_KEYS = frozenset(
     {
@@ -1521,6 +1524,11 @@ class ModelProvider(ABC):
     ``json_schema`` response format). The runtime rejects ``NATIVE`` specs
     before running when the resolved provider does not set this.
     """
+    serves_model_limits: bool = False
+    """Whether ``served_model_catalog()`` can give model limits. A context policy that
+    finds no bundled limits for this provider's model waits for that read, on the
+    model's first request, rather than refusing the model when it is built.
+    """
 
     def output_token_option_path(self) -> tuple[str, ...] | None:
         """Where this adapter reads a request's output-token cap in ``options``.
@@ -1690,6 +1698,17 @@ class ModelProvider(ABC):
         """
 
         del request
+        return None
+
+    async def served_model_catalog(self) -> ModelCatalog | None:
+        """The context window and output limit this provider's service gives each model.
+
+        A context policy whose compactor runs on this provider awaits it on the first
+        request for a model the bundled catalog doesn't list, never when it is built.
+        It must not block the event loop. ``None``, the default, means the service
+        publishes none, or they could not be read.
+        """
+
         return None
 
     def preflight_model_target(self, *, model: str) -> None:

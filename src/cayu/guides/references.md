@@ -242,6 +242,11 @@ input-token count, or on a byte upper bound when the provider has none.
 `resolve_agent_budget(agent, provider)` checks at registration that an agent's
 model can be budgeted. Unknown models need a catalog entry,
 `catalog_provider_names=` for a renamed provider, or `fallback_context_window=`.
+Without `model_catalog=`, when a `ModelCompactor`'s provider serves its models'
+limits (`GatewayProvider` does), the first request for a model the bundled catalog
+doesn't list reads them (`await provider.served_model_catalog()`); a failed read or
+an unlisted model is an unknown model. `resolve_agent_budget` reads nothing, so it
+can't budget such a model before that request.
 
 ## knowledge
 

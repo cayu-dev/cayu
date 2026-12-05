@@ -419,6 +419,24 @@ answer, reasoning tokens included, so set it only when you want a lower ceiling
 than the model's: an answer that reaches it is cut off. Leave it out and the
 Gateway applies the route's own output bound. `await provider.get_models()`
 reads the models visible to the key; it does not change an agent's model or limits.
+
+`AdaptiveCompactionContextPolicy` sizes Gateway models from the limits the Gateway
+serves. Built with a `ModelCompactor` on the provider and no `model_catalog=`, it
+reads nothing when it is built; the first request for a model the bundled catalog
+doesn't list awaits `provider.served_model_catalog()`, which reads `/v1/models`
+through the same retried, time-bounded lookup as `price_book()`, shared with any
+lookup in flight, and keeps the result for the provider's lifetime; a `price_book()`
+read made earlier has already kept it, so the first request reads nothing new. Each model's
+window is its `max_input_tokens`, the most input the Gateway accepts, and its output
+limit its `max_output_tokens`. A model the Gateway doesn't list with both, or a
+failed read (logged once), is an unknown model: the policy uses
+`fallback_context_window=` if set and otherwise refuses the request with
+`UnknownModelCapacityError`; a failed read is tried again on the next request. Since
+nothing is read at startup, `resolve_agent_budget(agent, provider)` can't budget a
+Gateway model, so a generated project, which checks its model that way when the app
+is built, still leaves compaction off for it. The served limits are not part of the
+policy's identity, so a Gateway that changes them changes later budgets without
+stopping paused sessions from resuming.
 `GatewayProvider(..., prompt_cache_key=True)` sends the conversation's cache key as
 `prompt_cache_key`; leave it off unless the Gateway's Chat Completions accepts that
 field, because a Gateway that refuses unknown fields refuses the whole request.
