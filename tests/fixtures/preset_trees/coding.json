@@ -51,7 +51,7 @@
     "configuration/storage.py": "54e0b2bab79342d491f131455e75bc08223e2190cc1857aded73c56b52721497",
     "configuration/runtime.py": "55c84ca6969d30def428a1c7d5351f80b560c70062cd0302ed7ba2260e6e42cb",
     "agents/agent.py": "66548f4a25970370145884efc859433c186518be45e161495e1cf23e22d1edd2",
-    "agents/registration.py": "a2c7bf6de9a5d6665ec6cb04ec0db1f8702d897f165dacee2862491ac00aba5e",
+    "agents/registration.py": "5bee303cc6e4d656c6c57ad0536557ff5c044b3d1786ff8844b0a9fc56215d9e",
     "prompts/agent.py": "116803eba1d3edf3a994ecd05ff9c29dd3dc8327cd0dceefe1dc34772a0807de",
     "tools/registration.py": "4fb01e92b4d5c1e256a346eda5b97735cf677f7d8248ab71716a462de125e0c1",
     "policies/tools.py": "051e48aed4e314e440ab12f076800c4bc20f0e54a160e19441585090b8062946",

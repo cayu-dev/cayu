@@ -794,10 +794,11 @@ _AGENT_REGISTRATION_PY = '''"""Explicit agent, tool, policy, and runtime registr
 from cayu import AgentSpec, CayuApp
 from cayu.providers import ModelProvider
 from cayu.context import (
-    CheckpointCompactionContextPolicy,
+    AdaptiveCompactionContextPolicy,
     ContextPolicy,
     ModelCompactor,
 )
+from cayu.evals import ScriptedModelProvider
 from cayu.connections import ModelSlot
 import warnings
 
@@ -840,24 +841,46 @@ def _primary_model_slot(app: CayuApp, model: str) -> str | None:
     return "primary"
 
 
-def build_context_overflow_policy(app: CayuApp, agent: AgentSpec) -> ContextPolicy:
+def build_context_overflow_policy(
+    app: CayuApp, agent: AgentSpec
+) -> ContextPolicy | None:
     """How a step's request is rebuilt when the model says it is too long.
 
     Without this policy a context-window overflow fails the session. With it,
     Cayu rebuilds that request once: the agent's own model summarizes the older
-    messages, and the newest messages that fit in about 48,000 tokens follow the
-    summary. The summary is kept in the session checkpoint; the transcript itself
-    is not changed. The summary is one extra model call, made only on overflow.
-    For a model with a smaller context window, lower both token figures.
+    messages, and the newest messages that fit follow the summary. The summary is
+    kept in the session checkpoint; the transcript itself is not changed. The
+    summary is one extra model call, made only on overflow.
+
+    How much recent context is kept comes from the model's context window and
+    output limit in Cayu's model catalog, budgeted the way policies/context.py
+    budgets compaction: the window less room for the reply and the summary, and
+    at most half of that kept verbatim. A model the catalog doesn't list, or one
+    whose window can't hold the reply, the summary and recent context, can't be
+    budgeted, so this returns None (with a warning for a live provider) and an
+    overflow fails the session. To recover for an unlisted model, pass
+    model_catalog= with a ModelInfo for it to AdaptiveCompactionContextPolicy
+    below; for a large output limit, cap the reply in the agent's provider
+    options. Return None to turn recovery off.
     """
 
-    return CheckpointCompactionContextPolicy(
-        compactor=ModelCompactor(
-            provider=app.get_provider(agent.provider_name), model=agent.model
-        ),
-        compact_after_estimated_context_tokens=96_000,
-        max_recent_context_tokens=48_000,
-    )
+    provider = app.get_provider(agent.provider_name)
+    try:
+        budgeting = AdaptiveCompactionContextPolicy(
+            compactor=ModelCompactor(provider=provider, model=agent.model)
+        )
+        budget = budgeting.resolve_agent_budget(agent, provider)
+    except ValueError as error:
+        # A scripted provider (in tests, or before a provider is set up) runs no
+        # real model, so only a live one is worth a warning.
+        if not isinstance(provider, ScriptedModelProvider):
+            warnings.warn(
+                "This agent does not recover from a context overflow "
+                f"(see build_context_overflow_policy): {error}",
+                stacklevel=2,
+            )
+        return None
+    return budgeting.checkpoint_policy(budget)
 
 
 def register_agents(
