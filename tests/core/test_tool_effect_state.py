@@ -5,16 +5,19 @@ from datetime import UTC, datetime
 from hashlib import sha256
 
 import pytest
+from pydantic import ConfigDict, create_model
 
 from cayu._validation import canonical_durable_json_bytes
 from cayu.events import Event, EventType
 from cayu.messages import Message
+from cayu.runtime import _tool_effect_state
 from cayu.runtime._tool_effect_state import (
     ToolEffectConflict,
     ToolEffectObservation,
     ToolEffectRecord,
     ToolEffectStateOwner,
     ToolEffectTerminal,
+    effect_storage_key,
     validate_tool_effect_uncertainty_event,
 )
 from cayu.runtime.tool_effects import ToolEffectReceipt, ToolEffectReconciliationResult
@@ -26,6 +29,7 @@ from cayu.sessions._tool_effect_intent import ToolEffectIntent
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import SessionIdentity
 from cayu.sessions.requests import RunRequest
+from cayu.storage import migrations
 from cayu.storage.sqlite import SQLiteSessionStore
 
 
@@ -869,8 +873,36 @@ def test_stable_call_identity_does_not_hide_conflicting_intent(field, value, bac
     asyncio.run(scenario())
 
 
+async def _settle_one_call(owner, intent):
+    prepared = await owner.prepare(intent, run_epoch=0)
+    executing = await owner.transition(prepared, state="executing", run_epoch=0)
+    unknown = await owner.transition(executing, state="outcome_unknown", run_epoch=0)
+    event = _event(intent)
+    settled = await owner.transition(
+        unknown,
+        state="reconciled_completed",
+        terminal=_terminal(event, _receipt(intent)),
+        run_epoch=0,
+        events=(event,),
+    )
+    return prepared, executing, unknown, settled
+
+
+# The 0.24 line's ToolEffectRecord: the same fields without dispatched_at, refusing
+# any key it doesn't know.
+_ROLLBACK_LINE_RECORD = create_model(
+    "RollbackLineToolEffectRecord",
+    __config__=ConfigDict(extra="forbid"),
+    **{
+        name: (field.annotation, field)
+        for name, field in ToolEffectRecord.model_fields.items()
+        if name != "dispatched_at"
+    },
+)
+
+
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
-def test_dispatch_time_is_stamped_once_and_kept_through_settlement(backend, tmp_path):
+def test_records_written_now_load_on_the_rollback_line(backend, tmp_path):
     async def scenario():
         store = (
             InMemorySessionStore()
@@ -879,22 +911,47 @@ def test_dispatch_time_is_stamped_once_and_kept_through_settlement(backend, tmp_
         )
         intent = await _intent(store)
         owner = ToolEffectStateOwner(store)
-        prepared = await owner.prepare(intent, run_epoch=0)
-        assert prepared.dispatched_at is None
-        before = datetime.now(UTC)
-        executing = await owner.transition(prepared, state="executing", run_epoch=0)
-        after = datetime.now(UTC)
-        assert executing.dispatched_at is not None
-        assert before <= executing.dispatched_at <= after
-        unknown = await owner.transition(executing, state="outcome_unknown", run_epoch=0)
-        event = _event(intent)
-        settled = await owner.transition(
-            unknown,
-            state="reconciled_completed",
-            terminal=_terminal(event, _receipt(intent)),
-            run_epoch=0,
-            events=(event,),
+        for record in await _settle_one_call(owner, intent):
+            assert record.dispatched_at is None
+            assert "dispatched_at" not in record.model_dump(mode="json")
+        raw = await store.load_session_operation(intent.session_id, effect_storage_key(intent))
+        assert "dispatched_at" not in raw
+        _ROLLBACK_LINE_RECORD.model_validate(raw)
+        assert ToolEffectRecord.model_validate(raw) == await owner.load(intent)
+        if backend == "sqlite":
+            await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_dispatch_time_waits_for_a_rollback_line_that_reads_it():
+    # Basis: docs/stability.md, a deploy rolls back to ROLLBACK_RELEASE, and the
+    # 0.24 line refuses a record carrying dispatched_at.
+    rollback_line = tuple(int(part) for part in migrations.ROLLBACK_RELEASE.split("."))
+    assert rollback_line < (0, 25), (
+        "ROLLBACK_RELEASE reads dispatched_at now: set _RECORD_DISPATCH_TIME to True in "
+        "cayu/runtime/_tool_effect_state.py, then remove it and this test."
+    )
+    assert _tool_effect_state._RECORD_DISPATCH_TIME is False
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_dispatch_time_is_stamped_once_and_kept_through_settlement(backend, tmp_path, monkeypatch):
+    monkeypatch.setattr(_tool_effect_state, "_RECORD_DISPATCH_TIME", True)
+
+    async def scenario():
+        store = (
+            InMemorySessionStore()
+            if backend == "memory"
+            else SQLiteSessionStore(str(tmp_path / "effects.db"))
         )
+        intent = await _intent(store)
+        owner = ToolEffectStateOwner(store)
+        before = datetime.now(UTC)
+        prepared, executing, unknown, settled = await _settle_one_call(owner, intent)
+        assert prepared.dispatched_at is None
+        assert executing.dispatched_at is not None
+        assert before <= executing.dispatched_at <= datetime.now(UTC)
         assert unknown.dispatched_at == settled.dispatched_at == executing.dispatched_at
         assert await owner.load(intent) == settled
         if backend == "sqlite":

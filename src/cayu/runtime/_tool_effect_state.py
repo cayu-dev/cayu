@@ -17,9 +17,11 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     StrictInt,
     StrictStr,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -70,6 +72,14 @@ EffectState = Literal[
     "reconciled_completed",
     "reconciled_failed",
 ]
+
+#: Whether a call moving to ``executing`` records ``dispatched_at``. A deploy must
+#: roll back to the previous minor line (``ROLLBACK_RELEASE``, docs/stability.md),
+#: and the 0.24 line's ToolEffectRecord forbids unknown keys and has no
+#: ``dispatched_at``, so records leave the key out until that line reads it. A
+#: test fails once ``ROLLBACK_RELEASE`` is 0.25 or later, to turn this on.
+_RECORD_DISPATCH_TIME = False
+
 _TERMINAL = frozenset({"completed", "failed", "reconciled_completed", "reconciled_failed"})
 _NEXT = {
     "prepared": frozenset({"executing", "failed"}),
@@ -240,6 +250,15 @@ class ToolEffectRecord(BaseModel):
         if value is None:
             return None
         return copy_durable_json_object(value, "child_recovery_arguments")
+
+    @model_serializer(mode="wrap")
+    def _leave_out_unrecorded_dispatch_time(self, handler: SerializerFunctionWrapHandler) -> Any:
+        # A record without a dispatch time dumps, stores and hashes without the key,
+        # exactly as the previous minor line writes and reads it.
+        dumped = handler(self)
+        if type(dumped) is dict and dumped.get("dispatched_at", False) is None:
+            del dumped["dispatched_at"]
+        return dumped
 
     @field_validator("resource_versions", mode="before")
     @classmethod
@@ -673,7 +692,11 @@ class ToolEffectStateOwner:
             expected=expected,
             state=state,
             dispatch_id=str(uuid4()) if state == "executing" else expected.dispatch_id,
-            dispatched_at=datetime.now(UTC) if state == "executing" else expected.dispatched_at,
+            dispatched_at=(
+                (datetime.now(UTC) if _RECORD_DISPATCH_TIME else None)
+                if state == "executing"
+                else expected.dispatched_at
+            ),
             terminal=terminal,
             observation=observation,
             run_epoch=run_epoch,
@@ -798,7 +821,7 @@ class ToolEffectStateOwner:
             "intent": intent.model_dump(mode="json"),
             "state": state,
             "dispatch_id": dispatch_id,
-            "dispatched_at": None if dispatched_at is None else dispatched_at.isoformat(),
+            **({} if dispatched_at is None else {"dispatched_at": dispatched_at.isoformat()}),
             # Argument content is already bound by intent.arguments_digest.
             # Do not duplicate potentially large private inputs in the bounded
             # publication material on every state transition.

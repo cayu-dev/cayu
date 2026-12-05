@@ -318,7 +318,8 @@ def test_a_rerun_before_the_dispatch_or_by_someone_else_isnt_the_calls() -> None
     # The attempt before the dispatch ended the reads: earlier ones were never asked for.
     asked = [call.path.rsplit("/", 1)[-1] for call in fake.requests if "attempts" in call.path]
     assert asked == ["3", "2"]
-    # Without a dispatch time nothing tells this call's attempt from an earlier one.
+    # Without a dispatch time nothing tells this call's attempt from an earlier one. Records
+    # carry none until the next minor release, so every rerun lookup answers this until then.
     undated = _reconcile(fake, "github_rerun_failed_jobs", arguments, dispatched_at=None)
     assert _unknown(undated) == "unsupported"
 

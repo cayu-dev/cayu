@@ -319,8 +319,9 @@ async def _rerun(
     one. The two clocks may differ, but GitHub refuses to rerun a run that hasn't finished, so
     an earlier rerun by the same login ended before this call could rerun it: mistaking it for
     this one would take GitHub's clock running ahead of ours by that attempt's whole run.
-    Without a dispatch time (a call recorded before the runtime kept one) nothing tells them
-    apart, and the lookup is ``unsupported``.
+    Without a dispatch time nothing tells them apart, and the lookup is ``unsupported``. The
+    runtime records the dispatch time from the next minor release on, so until then every
+    rerun lookup is ``unsupported``.
     """
 
     dispatched_at = context.dispatched_at
