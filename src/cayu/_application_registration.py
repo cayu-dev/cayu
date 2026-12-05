@@ -311,6 +311,7 @@ def _snapshot_context_behavior_execution_profile_identities(
     from cayu.context.adaptive import AdaptiveCompactionContextPolicy
     from cayu.context.base import (
         CheckpointCompactionContextPolicy,
+        MessageWindowContextPolicy,
         ModelCompactor,
         PromptCacheCompactor,
         UsageTriggeredContextPolicy,
@@ -336,6 +337,10 @@ def _snapshot_context_behavior_execution_profile_identities(
             visit(policy.base_policy, field_name=f"{field_name}.base_policy")
             visit(policy.triggered_policy, field_name=f"{field_name}.triggered_policy")
             return
+        if type(policy) is MessageWindowContextPolicy:
+            if policy.keep is not None:
+                snapshot_declared(policy.keep, field_name=f"{field_name}.keep")
+            return
         if (
             type(policy) is not CheckpointCompactionContextPolicy
             and type(policy) is not AdaptiveCompactionContextPolicy
@@ -347,15 +352,21 @@ def _snapshot_context_behavior_execution_profile_identities(
             field_name=f"{field_name}.compactor",
         )
 
-    def visit_compactor(compactor: object, *, field_name: str) -> None:
-        compactor_id = id(compactor)
-        if compactor_id in snapshots:
-            return
-        snapshots[compactor_id] = copy_secret_free_execution_profile_behavior_identity(
-            getattr(compactor, "execution_profile_identity", None),
+    def snapshot_declared(value: object, *, field_name: str) -> bool:
+        """Copy ``value``'s declared identity once; False when it was already copied."""
+
+        if id(value) in snapshots:
+            return False
+        snapshots[id(value)] = copy_secret_free_execution_profile_behavior_identity(
+            getattr(value, "execution_profile_identity", None),
             redactor=redactor,
             field_name=f"{field_name}.execution_profile_identity",
         )
+        return True
+
+    def visit_compactor(compactor: object, *, field_name: str) -> None:
+        if not snapshot_declared(compactor, field_name=field_name):
+            return
         if type(compactor) is ModelCompactor:
             provider = compactor.provider
             snapshots[id(provider)] = copy_secret_free_execution_profile_behavior_identity(

@@ -2034,6 +2034,14 @@ class MessageWindowContextPolicy(ContextPolicy):
     ``keep_first_user_message=True`` keeps the session's first user message
     (usually the task statement) ahead of the window when the window would drop
     it. It counts toward ``max_messages``.
+
+    ``keep`` is a predicate over transcript messages; every message it accepts
+    stays ahead of the window the same way, with the rest of its tool round. It
+    changes only what is sent: stored messages are untouched. Declare its
+    behavior with an ``execution_profile_identity`` attribute on the callable,
+    as for a compactor or a process-isolated tool factory; without one the
+    execution profile treats it as process-local. See ``trim_context_messages``
+    for what happens when kept messages alone fill the window.
     """
 
     def __init__(
@@ -2043,6 +2051,7 @@ class MessageWindowContextPolicy(ContextPolicy):
         preserve_system: bool = True,
         max_attachment_results: int = 1,
         keep_first_user_message: bool = False,
+        keep: Callable[[Message], bool] | None = None,
     ) -> None:
         if max_messages is not None and type(max_messages) is not int:
             raise TypeError("max_messages must be an integer or None.")
@@ -2050,6 +2059,8 @@ class MessageWindowContextPolicy(ContextPolicy):
             raise TypeError("preserve_system must be a bool.")
         if type(keep_first_user_message) is not bool:
             raise TypeError("keep_first_user_message must be a bool.")
+        if keep is not None and not callable(keep):
+            raise TypeError("keep must be a callable or None.")
         if max_messages is not None and max_messages < 1:
             raise ValueError("max_messages must be greater than zero.")
         if (
@@ -2064,6 +2075,7 @@ class MessageWindowContextPolicy(ContextPolicy):
         self.max_messages = max_messages
         self.preserve_system = preserve_system
         self.keep_first_user_message = keep_first_user_message
+        self.keep = keep
         self.max_attachment_results = _validate_max_attachment_results(max_attachment_results)
 
     async def build(self, request: ContextRequest) -> list[Message]:
@@ -2072,25 +2084,26 @@ class MessageWindowContextPolicy(ContextPolicy):
             # One opening message, plus an assistant message and its one tool message per step.
             max_messages = 1 + 2 * request.max_steps
         messages = request.messages
-        if self.keep_first_user_message:
-            # Expire prompt files against the whole transcript first: trimming removes the later
-            # user turns that mark the pinned message's files as answered.
-            messages = strip_old_file_attachments(
-                messages,
-                max_attachment_results=self.max_attachment_results,
-            )
-        trimmed = (
-            messages
-            if max_messages is None
-            else trim_context_messages(
+        if max_messages is not None:
+            # Choose what to keep from the transcript as stored, so a predicate still sees files
+            # that the projection below expires.
+            positions = _trimmed_message_positions(
                 messages,
                 max_messages=max_messages,
                 preserve_system=self.preserve_system,
                 keep_first_user_message=self.keep_first_user_message,
+                keep=self.keep,
             )
-        )
+            if self.keep_first_user_message or self.keep is not None:
+                # Expire prompt files against the whole transcript first: trimming removes the
+                # later user turns that mark a kept message's files as answered.
+                messages = strip_old_file_attachments(
+                    messages,
+                    max_attachment_results=self.max_attachment_results,
+                )
+            messages = [messages[position] for position in positions]
         return strip_old_file_attachments(
-            trimmed,
+            messages,
             max_attachment_results=self.max_attachment_results,
         )
 
@@ -6851,12 +6864,22 @@ def trim_context_messages(
     max_messages: int,
     preserve_system: bool = True,
     keep_first_user_message: bool = False,
+    keep: Callable[[Message], bool] | None = None,
 ) -> list[Message]:
     """Return a recent valid suffix without cutting through a tool round.
 
     With ``keep_first_user_message`` the first non-system user message stays
-    ahead of the suffix when the suffix would not include it, and counts toward
-    ``max_messages``.
+    ahead of the suffix when the suffix would not include it. ``keep`` names
+    more messages to keep the same way. A kept message brings the rest of its
+    tool round (the assistant tool call and the tool message answering it), so
+    no round is split. Kept messages ahead of the suffix count toward
+    ``max_messages`` and the suffix gets what is left.
+
+    Kept messages are never dropped. When they leave too little room, the
+    suffix is still the smallest one that can follow them: the newest message,
+    or the newest tool round when the transcript ends on a tool result. The
+    result then runs past ``max_messages``, as it does when preserved system
+    messages fill it.
     """
 
     if type(max_messages) is not int:
@@ -6865,6 +6888,8 @@ def trim_context_messages(
         raise TypeError("preserve_system must be a bool.")
     if type(keep_first_user_message) is not bool:
         raise TypeError("keep_first_user_message must be a bool.")
+    if keep is not None and not callable(keep):
+        raise TypeError("keep must be a callable or None.")
     if max_messages < 1:
         raise ValueError("max_messages must be greater than zero.")
     if keep_first_user_message and max_messages < _MIN_MESSAGES_KEEPING_FIRST_USER:
@@ -6873,33 +6898,98 @@ def trim_context_messages(
             "(it, plus one tool call and its result)."
         )
     copied_messages = [copy_message(message) for message in messages]
-    system_prefix, body = _split_system_prefix(copied_messages, preserve_system)
-    candidate = system_prefix + body
-    if len(candidate) <= max_messages:
-        validate_context_messages(candidate)
-        return [copy_message(message) for message in candidate]
+    positions = _trimmed_message_positions(
+        copied_messages,
+        max_messages=max_messages,
+        preserve_system=preserve_system,
+        keep_first_user_message=keep_first_user_message,
+        keep=keep,
+    )
+    return [copy_message(copied_messages[position]) for position in positions]
 
-    pinned: list[Message] = []
-    body_limit = max(1, max_messages - len(system_prefix))
+
+def _trimmed_message_positions(
+    messages: list[Message],
+    *,
+    max_messages: int,
+    preserve_system: bool,
+    keep_first_user_message: bool,
+    keep: Callable[[Message], bool] | None,
+) -> list[int]:
+    """Positions in ``messages`` of the window ``trim_context_messages`` returns."""
+
+    system_messages, _ = _split_system_prefix(messages, True)
+    offset = len(system_messages)
+    prefix = list(range(offset)) if preserve_system else []
+    body = messages[offset:]
+    if len(prefix) + len(body) <= max_messages:
+        positions = prefix + list(range(offset, len(messages)))
+        validate_context_messages([messages[position] for position in positions])
+        return positions
+
+    kept = _kept_body_indices(body, keep_first_user_message=keep_first_user_message, keep=keep)
+    # kept_before[i]: how many kept messages sit ahead of a suffix that starts at body[i].
+    kept_before = [0]
+    for index in range(len(body)):
+        kept_before.append(kept_before[-1] + (index in kept))
+    last = max(0, len(body) - 1)
+    start = next(
+        (
+            index
+            for index in range(len(body))
+            if len(prefix) + kept_before[index] + len(body) - index <= max_messages
+        ),
+        last,
+    )
+    if kept_before[start] and body[-1].role == MessageRole.TOOL:
+        # Leave room for the newest tool result and the assistant call it answers.
+        start = min(start, max(0, last - 1))
+    for index in range(start, len(body)):
+        pinned = [position for position in sorted(kept) if position < index]
+        positions = prefix + [offset + position for position in pinned]
+        positions += list(range(offset + index, len(messages)))
+        try:
+            validate_context_messages([messages[position] for position in positions])
+        except ValueError:
+            continue
+        return positions
+    raise ValueError("Cannot trim context without cutting through a tool round.")
+
+
+def _kept_body_indices(
+    body: list[Message],
+    *,
+    keep_first_user_message: bool,
+    keep: Callable[[Message], bool] | None,
+) -> set[int]:
+    kept: set[int] = set()
     if keep_first_user_message:
         first_user = next(
             (index for index, message in enumerate(body) if message.role == MessageRole.USER),
             None,
         )
-        if first_user is not None and first_user < len(body) - body_limit:
-            # The last two messages always hold a valid suffix: a tool message follows its call.
-            body_limit = max(2, body_limit - 1)
-            if first_user < len(body) - body_limit:
-                pinned = [body[first_user]]
-    start = max(0, len(body) - body_limit)
-    for index in range(start, len(body)):
-        candidate = system_prefix + pinned + body[index:]
-        try:
-            validate_context_messages(candidate)
-        except ValueError:
-            continue
-        return [copy_message(message) for message in candidate]
-    raise ValueError("Cannot trim context without cutting through a tool round.")
+        if first_user is not None:
+            kept.add(first_user)
+    if keep is not None:
+        for index, message in enumerate(body):
+            decision = keep(copy_message(message))
+            if type(decision) is not bool:
+                raise TypeError("keep must return a bool.")
+            if decision:
+                kept.add(index)
+    # Keep whole tool rounds: an assistant tool call and the tool message that answers it.
+    for index in sorted(kept):
+        message = body[index]
+        if message.role == MessageRole.TOOL and index > 0:
+            kept.add(index - 1)
+        elif (
+            message.role == MessageRole.ASSISTANT
+            and any(type(part) is ToolCallPart for part in message.content)
+            and index + 1 < len(body)
+            and body[index + 1].role == MessageRole.TOOL
+        ):
+            kept.add(index + 1)
+    return kept
 
 
 def trim_context_turns(

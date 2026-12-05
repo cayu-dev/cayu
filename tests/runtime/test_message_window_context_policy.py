@@ -227,3 +227,191 @@ def test_pinned_first_user_message_does_not_bring_back_an_answered_prompt_file()
     assert [message.role for message in kept] == ["user", "assistant", "tool"]
     assert kept[0].content[0].text == "the task"
     assert not any(type(part) is FilePart for part in kept[0].content)
+
+
+def _marked(message: Message) -> bool:
+    part = message.content[0]
+    return (getattr(part, "text", None) or getattr(part, "content", None) or "").startswith("PIN:")
+
+
+def test_window_always_keeps_messages_the_keep_predicate_accepts():
+    messages = [Message.text("user", "the task"), Message.text("user", "PIN: evidence")]
+    messages += [*_round(0), *_round(1), *_round(2)]
+
+    kept = trim_context_messages(messages, max_messages=3, keep=_marked)
+
+    # The kept message counts toward max_messages; the newest round fills the rest.
+    assert _labels(kept) == ["PIN: evidence", "call:call_2", "r2"]
+    # It is not repeated once the recent suffix reaches it.
+    wide = trim_context_messages(messages, max_messages=7, keep=_marked)
+    assert _labels(wide) == _labels(messages[1:])
+
+
+def test_keep_predicate_combines_with_the_first_user_message():
+    messages = [*_transcript(3)[:2], Message.text("user", "PIN: evidence"), *_round(9)]
+    messages += [*_round(0), *_round(1)]
+
+    kept = _build(
+        MessageWindowContextPolicy(max_messages=6, keep_first_user_message=True, keep=_marked),
+        messages,
+    )
+
+    assert _labels(kept) == ["Be careful.", "the task", "PIN: evidence", "call:call_1", "r1"]
+
+
+def test_keeping_a_tool_message_keeps_its_whole_round():
+    messages = [Message.text("user", "the task")]
+    messages += [
+        Message.tool_call(tool_call_id="call_pin", tool_name="echo", arguments={}),
+        Message.tool_result(tool_call_id="call_pin", tool_name="echo", content="PIN: result"),
+    ]
+    messages += [*_round(0), *_round(1)]
+
+    kept = trim_context_messages(messages, max_messages=4, keep=_marked)
+
+    assert _labels(kept) == ["call:call_pin", "PIN: result", "call:call_1", "r1"]
+    # The same holds when the predicate accepts the call rather than its result.
+    by_call = trim_context_messages(
+        messages,
+        max_messages=4,
+        keep=lambda message: (
+            message.role == "assistant" and message.content[0].tool_call_id == "call_pin"
+        ),
+    )
+    assert _labels(by_call) == _labels(kept)
+
+
+def test_kept_messages_that_fill_the_window_still_get_the_newest_round():
+    messages = [Message.text("user", f"PIN: {index}") for index in range(4)]
+    messages += [*_round(0), *_round(1)]
+
+    kept = trim_context_messages(messages, max_messages=3, keep=_marked)
+
+    # No kept message is dropped and no round is split, so the window runs past max_messages.
+    assert _labels(kept) == ["PIN: 0", "PIN: 1", "PIN: 2", "PIN: 3", "call:call_1", "r1"]
+    ends_on_text = [*messages, Message.text("assistant", "done")]
+    assert _labels(trim_context_messages(ends_on_text, max_messages=3, keep=_marked)) == [
+        "PIN: 0",
+        "PIN: 1",
+        "PIN: 2",
+        "PIN: 3",
+        "done",
+    ]
+
+
+def test_keep_predicate_must_return_a_bool():
+    with pytest.raises(TypeError, match="keep must return a bool"):
+        trim_context_messages(_transcript(3), max_messages=3, keep=lambda message: 1)
+    with pytest.raises(TypeError, match="keep must be a callable"):
+        MessageWindowContextPolicy(max_messages=3, keep="PIN:")
+
+
+def test_keep_predicate_does_not_change_stored_messages():
+    messages = [Message.text("user", "PIN: evidence"), *_round(0), *_round(1)]
+    before = [message.model_dump() for message in messages]
+
+    _build(MessageWindowContextPolicy(max_messages=3, keep=_marked), messages)
+
+    assert [message.model_dump() for message in messages] == before
+
+
+def test_profile_identity_names_the_keep_predicate_only_when_set():
+    from cayu.runtime import ExecutionProfileBehaviorIdentity
+
+    def keep_pinned(message: Message) -> bool:
+        return _marked(message)
+
+    def selection(policy: MessageWindowContextPolicy, identities: dict) -> dict:
+        materials = _cayu_context_policy_material(
+            policy, behavior_identities=identities, process_identity="test"
+        )
+        assert materials is not None
+        return materials.selection
+
+    plain = selection(MessageWindowContextPolicy(max_messages=4), {})
+    assert "keep" not in plain
+
+    window = MessageWindowContextPolicy(max_messages=4, keep=keep_pinned)
+    v1 = ExecutionProfileBehaviorIdentity(
+        name="my-agent:pinned", behavior_version="1", implementation_version="1"
+    )
+    v2 = v1.model_copy(update={"behavior_version": "2"})
+    declared = selection(window, {id(keep_pinned): v1})
+    assert declared == {**plain, "keep": {"kind": "application_versioned", **v1.model_dump()}}
+    assert selection(window, {id(keep_pinned): v2}) != declared
+    # Undeclared, the predicate is process-local, like any undeclared behavior.
+    assert selection(window, {})["keep"]["kind"] == "process_local_unverifiable"
+
+
+def test_registration_reads_the_keep_predicates_declared_identity():
+    from cayu._application_registration import (
+        _snapshot_context_behavior_execution_profile_identities,
+    )
+    from cayu.runtime import ExecutionProfileBehaviorIdentity
+    from cayu.vaults.redaction import SecretRedactor
+
+    def keep_pinned(message: Message) -> bool:
+        return _marked(message)
+
+    keep_pinned.execution_profile_identity = ExecutionProfileBehaviorIdentity(  # type: ignore[attr-defined]
+        name="my-agent:pinned", behavior_version="1", implementation_version="1"
+    )
+    window = MessageWindowContextPolicy(max_messages=4, keep=keep_pinned)
+
+    snapshots = _snapshot_context_behavior_execution_profile_identities(
+        window, None, redactor=SecretRedactor()
+    )
+
+    assert snapshots[id(keep_pinned)] == keep_pinned.execution_profile_identity
+
+
+def test_keep_predicate_sees_files_the_window_later_expires():
+    from cayu.artifacts.attachments import file_attachment
+    from cayu.messages import FilePart, TextPart
+
+    evidence = Message(
+        role="user",
+        content=[
+            TextPart(text="evidence"),
+            FilePart(
+                attachment=file_attachment(
+                    artifact_id="doc_evidence",
+                    kind="document",
+                    filename="evidence.pdf",
+                    content_type="application/pdf",
+                    size_bytes=120,
+                )
+            ),
+        ],
+    )
+    messages = [
+        Message.text("user", "the task"),
+        evidence,
+        Message.text("assistant", "read it"),
+        Message.text("user", "next"),
+        *_round(0),
+        *_round(1),
+    ]
+
+    def has_file(message: Message) -> bool:
+        return any(type(part) is FilePart for part in message.content)
+
+    kept = _build(MessageWindowContextPolicy(max_messages=3, keep=has_file), messages)
+
+    # The predicate matched the stored message; what is sent has its answered file expired.
+    assert kept[0].content[0].text == "evidence"
+    assert not has_file(kept[0])
+    assert _labels(kept[1:]) == ["call:call_1", "r1"]
+
+
+def test_kept_messages_take_a_one_message_suffix_when_it_fits():
+    messages = [
+        Message.text("user", "PIN: 1"),
+        Message.text("user", "PIN: 2"),
+        Message.text("assistant", "old answer"),
+        Message.text("user", "current"),
+    ]
+
+    kept = trim_context_messages(messages, max_messages=3, keep=_marked)
+
+    assert _labels(kept) == ["PIN: 1", "PIN: 2", "current"]

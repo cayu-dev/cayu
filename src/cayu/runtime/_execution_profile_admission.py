@@ -1577,18 +1577,34 @@ def _cayu_context_policy_material(
             compaction={"kind": "none", "version": 1},
         )
     if type(policy) is MessageWindowContextPolicy:
+        window_selection: dict[str, Any] = {
+            "kind": "message_window",
+            "version": 1,
+            "max_messages": policy.max_messages,
+            "preserve_system": policy.preserve_system,
+            "max_attachment_results": policy.max_attachment_results,
+            # Named only when set, so windows without it keep their profile identity.
+            **({"keep_first_user_message": True} if policy.keep_first_user_message else {}),
+        }
+        keep_process_local = False
+        keep_application_versioned = False
+        if policy.keep is not None:
+            # Named only when set, like keep_first_user_message.
+            keep_identity = behavior_identities.get(id(policy.keep))
+            window_selection["keep"], keep_process_local = _behavior_identity_material(
+                identity=keep_identity,
+                value=policy.keep,
+                runtime_version=None,
+                process_identity=process_identity,
+                slot="context-window-keep",
+            )
+            keep_application_versioned = keep_identity is not None
         return _ContextComponentMaterials(
-            selection={
-                "kind": "message_window",
-                "version": 1,
-                "max_messages": policy.max_messages,
-                "preserve_system": policy.preserve_system,
-                "max_attachment_results": policy.max_attachment_results,
-                # Named only when set, so windows without it keep their profile identity.
-                **({"keep_first_user_message": True} if policy.keep_first_user_message else {}),
-            },
+            selection=window_selection,
             recall={"kind": "none", "version": 1},
             compaction={"kind": "none", "version": 1},
+            selection_process_local=keep_process_local,
+            selection_application_versioned=keep_application_versioned,
         )
     if type(policy) is RecentTurnsContextPolicy:
         return _ContextComponentMaterials(
