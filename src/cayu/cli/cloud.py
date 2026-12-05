@@ -3221,6 +3221,7 @@ def _client_command(
         return compass_command(
             arguments,
             client=client,
+            recovery_arguments=_cloud_recovery_arguments(arguments),
             is_transient=_transient_api_error,
             transient_limit=_SERVICE_POLL_TRANSIENT_LIMIT,
             validate_wait=_validate_wait,

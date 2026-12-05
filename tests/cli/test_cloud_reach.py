@@ -202,7 +202,11 @@ def test_list_json_is_the_envelope_with_clouds_items(
     assert output["operation"] == "reach.list"
     assert output["result"] == {
         "items": [
-            {**items[0], "end_command": "cayu cloud compass disable month-end-close"},
+            {
+                **items[0],
+                "end_command": "cayu cloud compass disable month-end-close",
+                "resume_command": None,
+            },
         ]
     }
 
@@ -227,6 +231,123 @@ def test_a_grant_from_before_cloud_recorded_it_says_so(
     assert code == 0
     assert "  Caller:     not known to Cayu Cloud" in out.splitlines()
     assert "  Granted:    not recorded" in out.splitlines()
+
+
+# A Compass enrollment's grant while continuous improvement is turned off.
+_PAUSE = {
+    "reason": "feature_off",
+    "feature": "improvement",
+    "changed_by": "user:user_admin",
+    "changed_at": "2026-12-01T09:00:00Z",
+}
+
+
+def test_a_paused_grant_is_listed_as_paused_with_how_it_comes_back(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    grant = {**_compass_grant(), "paused": _PAUSE}
+    cloud({("GET", _GRANTS): httpx.Response(200, json={"items": [grant, _general_grant()]})})
+
+    code, out, _ = _text(["list"], capsys)
+
+    assert code == 0
+    lines = out.splitlines()
+    assert lines[:3] == [
+        "month-end-close (Month-end close): Compass enrollment, paused",
+        "  Paused:     since 2026-12-01T09:00:00Z, because the improvement feature is turned off "
+        "(changed by user:user_admin); it works again, as it was, once an Organization admin "
+        "turns the feature on again (`cayu cloud features enable improvement`)",
+        "  Caller:     example-compass (Compass)",
+    ]
+    # Only the paused grant says so.
+    assert "example-agent (Example agent): grant" in lines
+    assert sum("Paused" in line or "paused" in line for line in lines) == 2
+
+
+def test_a_grant_paused_at_a_level_without_its_caller_says_so(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    grant = {**_compass_grant(), "paused": {"reason": "not_in_level", "feature": "improvement"}}
+    cloud({("GET", _GRANTS): httpx.Response(200, json={"items": [grant]})})
+
+    code, out, _ = _text(["list"], capsys)
+
+    assert code == 0
+    assert out.splitlines()[1] == (
+        "  Paused:     because the improvement feature is at a level without the calling Agent; "
+        "it works again, as it was, once an Organization admin sets the feature to a level that "
+        "includes it (`cayu cloud features enable improvement --level LEVEL`)"
+    )
+
+
+def test_list_json_passes_a_grants_pause_through(cloud, capsys: pytest.CaptureFixture[str]) -> None:
+    grant = {**_compass_grant(), "paused": _PAUSE}
+    cloud({("GET", _GRANTS): httpx.Response(200, json={"items": [grant]})})
+
+    code, output = _json(["list"], capsys)
+
+    assert code == 0
+    assert output["result"]["items"][0]["paused"] == _PAUSE
+    assert output["result"]["items"][0]["resume_command"] == (
+        "cayu cloud features enable improvement"
+    )
+
+
+@pytest.mark.parametrize("scope", ["organization", "context"])
+def test_a_paused_grants_resume_command_acts_where_the_list_was_read(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path, scope: str
+) -> None:
+    grant = {**_compass_grant(), "paused": _PAUSE}
+    cloud({("GET", _GRANTS): httpx.Response(200, json={"items": [grant]})})
+    before = (
+        ["--organization", "org_test"]
+        if scope == "organization"
+        else ["--context", _context(tmp_path)]
+    )
+
+    code = main(["cloud", *before, "reach", "list"])
+    out = capsys.readouterr().out
+
+    assert code == 0, out
+    command = shlex.join(["cayu", "cloud", *before, "features", "enable", "improvement"])
+    assert out.splitlines()[1].endswith(f"(`{command}`)")
+
+
+@pytest.mark.parametrize(
+    "grant",
+    [
+        # A Cloud from before pausing sends no `paused`; one that pauses sends null.
+        _compass_grant(),
+        {**_compass_grant(), "paused": None},
+    ],
+)
+def test_a_grant_that_isnt_paused_is_listed_as_before(
+    cloud, capsys: pytest.CaptureFixture[str], grant: dict[str, Any]
+) -> None:
+    cloud({("GET", _GRANTS): httpx.Response(200, json={"items": [grant]})})
+
+    code, out, _ = _text(["list"], capsys)
+
+    assert code == 0
+    assert out.splitlines()[:2] == [
+        "month-end-close (Month-end close): Compass enrollment",
+        "  Caller:     example-compass (Compass)",
+    ]
+    assert "aused" not in out
+
+
+def test_a_paused_grants_token_refusal_keeps_clouds_code_and_message() -> None:
+    message = (
+        "Agent example-compass is a built-in Agent that is paused because its Organization "
+        "turned the improvement feature off, so its grants are paused too. Nothing about them "
+        "is lost: each works again, as it was, once an Organization admin turns the feature on "
+        "again (`cayu cloud features enable improvement`)."
+    )
+
+    refusal = _cloud_api._rejection(_refusal(409, "reach_paused", message))
+
+    assert refusal.code == "reach_paused"
+    assert str(refusal) == f"Cayu Cloud API returned HTTP 409: {message}"
 
 
 def test_a_cloud_without_the_list_says_so(cloud, capsys: pytest.CaptureFixture[str]) -> None:

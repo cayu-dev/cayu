@@ -18,6 +18,8 @@ refusal of a feature or level it doesn't have, so it keeps working as Cloud adds
 from __future__ import annotations
 
 import argparse
+import re
+import shlex
 from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import quote
@@ -29,6 +31,32 @@ from cayu.cli._cloud_settings import _cell, _table
 _PATH = "/v1/organization/builtin-features"
 #: The `features` commands that change what the Organization asked for.
 WRITES = ("enable", "disable")
+#: A feature's name as Cloud gives it (such as a paused Compass's), put into a command only
+#: when it is one.
+FEATURE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+
+
+def resume_command(
+    feature: object, reason: object, recovery_arguments: Sequence[str] = ()
+) -> str | None:
+    """The whole command that turns ``feature`` on again for what it paused, in the Cloud and
+    Organization the pause was read in (``recovery_arguments``): with ``--level LEVEL`` when
+    the feature is on at a level without the paused Agent (``not_in_level``), since enabling
+    without one keeps that level. Never with ``--api-key-file``: only a signed-in Organization
+    admin changes a feature, and an explicit key would take precedence over their login. None
+    for a feature name that isn't one."""
+
+    if not isinstance(feature, str) or not FEATURE_NAME.fullmatch(feature):
+        return None
+    scope = list(recovery_arguments)
+    if "--api-key-file" in scope:
+        index = scope.index("--api-key-file")
+        del scope[index : index + 2]
+    command = ["cayu", "cloud", *scope, "features", "enable", feature]
+    if reason == "not_in_level":
+        command += ["--level", "LEVEL"]
+    return shlex.join(command)
+
 
 UNSUPPORTED = "This Cayu Cloud doesn't support built-in features; it may be older than them."
 _ERROR_LIMIT = 500
@@ -91,8 +119,11 @@ def add_features_parser(commands: argparse._SubParsersAction[argparse.ArgumentPa
         help="Turn a built-in feature off.",
         description=(
             "Ask Cayu Cloud to turn a built-in feature off. Its built-in Agents are stopped, "
-            "and their data is kept, so turning it on again resumes them. Turning off a "
-            "feature never asked for changes nothing."
+            "and their data is kept, so turning it on again resumes them. Turning continuous "
+            "improvement off pauses the Agents enrolled in its Compass and their grants, and "
+            "turning it on brings them back as they were; an older Cayu Cloud refuses instead "
+            "while Agents are enrolled (compass_enrollments_active). Turning off a feature "
+            "never asked for changes nothing."
         ),
     )
     _add_feature_argument(disable)

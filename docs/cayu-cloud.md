@@ -3446,17 +3446,26 @@ N` makes the change only if the feature is still at revision `N` (0 for one neve
 otherwise Cloud refuses with `builtin_feature_conflict` and the error says the revision it is at
 now.
 
+Turning continuous improvement off pauses the Agents enrolled in the Organization's Compass and
+their grants, and turning it on again brings them back as they were, with nothing to enroll
+again. Meanwhile Cloud refuses every Compass call, enrolling included, with `compass_paused`;
+`compass agents` and `compass show` answer from Cloud's own records and say that each enrollment
+is paused and since when ([Compass](#compass)), and `reach list` shows its grant as paused
+([Reach between Agents](#reach-between-agents)). An older Cayu Cloud doesn't pause them: it
+refuses `disable` with `compass_enrollments_active` while Agents are enrolled, and the Agents have
+to be disabled in Compass first (`cayu cloud compass disable AGENT`). On `enable`,
+`compass_enrollments_active` means Agents are enrolled in the install's shared Compass, which
+turning the feature on would move the Organization away from; disable those enrollments first.
+
 The commands send the feature and level names as given, and report Cloud's refusal of one it
 doesn't have (`builtin_feature_unknown`, `builtin_feature_level_invalid`,
 `builtin_feature_level_required`), so they work with features a newer Cloud adds. Cloud's other
 refusals of a change come through with their code and message too, such as
 `builtin_feature_unavailable` for a feature this Cloud can't run yet, or
-`compass_enrollments_active` while Agents are enrolled in the Compass the change would move the
-Organization away from. Reading needs a
-developer or an admin, or an API key that can read; `enable` and `disable` need a signed-in
-Organization admin and take `--organization` like every change, since Cloud refuses an API key
-there. A Cayu Cloud older than built-in features answers that it doesn't support them
-(`builtin_features_unsupported`).
+`compass_enrollments_active` as above. Reading needs a developer or an admin, or an API key that
+can read; `enable` and `disable` need a signed-in Organization admin and take `--organization`
+like every change, since Cloud refuses an API key there. A Cayu Cloud older than built-in
+features answers that it doesn't support them (`builtin_features_unsupported`).
 
 ## Reach between Agents
 
@@ -3479,6 +3488,18 @@ list was read with, so a copied command acts in the same Cloud and Organization;
 the JSON envelope with Cloud's entries as they are, each with that command as `end_command`.
 Reading needs a developer or an admin, or an API key that can read; Cloud refuses a member
 (`developer_required`). Cloud answers no token or digest.
+
+A grant whose calling Agent is a built-in paused with its feature, such as a Compass enrollment
+while continuous improvement is turned off ([Built-in features](#built-in-features)), is listed
+as paused: why, since when and who changed the feature. It is kept as it is, and works again
+once an Organization admin turns the feature on, or, for one paused because the feature is at a
+level without the calling Agent, sets a level that includes it. The list prints that command
+with the same `--context` and `--organization` as `end_command`, but never `--api-key-file`,
+since only a signed-in Organization admin changes a feature, and `--json` gives it as
+`resume_command` (null for a grant that isn't paused). Meanwhile Cloud refuses the
+calling Agent's fetch of its token with `reach_paused`. `--json` passes each grant's `paused`
+through as Cloud gives it; a Cayu Cloud older than pausing sends none, and the grant is listed as
+before.
 
 `end` removes the Agent's fork controller and its token's digest, and Cloud rolls the Agent's
 service out again without them, so no Agent reaches it through the controller any more. It needs
@@ -4742,11 +4763,28 @@ member is refused with `code` `developer_required`. They mirror Cloud's operator
 - **Missions.** `missions` lists the Compound missions Compass made ready and
   why Cloud starts none now, if it doesn't. Cloud starts them on its own, and
   each waits for a person to approve its plan before it spends anything.
+- **While continuous improvement is off.** Turning the feature off pauses the
+  Organization's Compass and its enrollments ([Built-in features](#built-in-features)).
+  Cloud then refuses every Compass call, enrolling included, with `compass_paused`;
+  an enrollment can still be disabled. `agents` and `show` answer from Cloud's own
+  records, with `compass_error` `paused` and each enrollment's `paused` (`reason`,
+  `feature`, `changed_by`, `changed_at`), which the JSON on standard output keeps as
+  Cloud gives them. The commands also say on standard error, in plain words, that
+  Compass is paused because the feature is off, since when each enrollment is
+  paused, and that it comes back as it was when an Organization admin runs `cayu
+  cloud features enable improvement` (with `--level LEVEL` for an enrollment paused
+  because the feature is at a level without Compass), printed with the same
+  `--context` and `--organization` the command was given (never `--api-key-file`:
+  only a signed-in Organization admin changes a feature). A `compass_paused` refusal
+  of a command given either of them names that command too. A Cayu
+  Cloud older than pausing sends neither field, and the commands print what they
+  printed before.
 
 A refusal exits `2` with Cloud's `code` and message, for example
 `no_objectives`, `invalid_settings`, `not_enrolled`, `fork_controller_conflict`,
 `enrollment_incomplete` (repeat the same enroll, or disable), `agents_required`,
-`agent_not_watched`, `no_alias_keyring`, `compass_disabled` or `compass_unavailable`.
+`agent_not_watched`, `no_alias_keyring`, `compass_disabled`, `compass_paused` or
+`compass_unavailable`.
 Compass's own refusal of a request it couldn't take comes as `compass_refused`, with Cloud's
 message saying what to check.
 `verify` or `pass` on a disabled enrollment is refused with `disabled`: the message says the

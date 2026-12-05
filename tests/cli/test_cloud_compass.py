@@ -265,6 +265,282 @@ def test_show_prints_an_enrollment_that_still_allows_model_runs_as_cloud_answers
     assert output["result"] == enrollment
 
 
+# An enrollment's `paused` while continuous improvement is turned off.
+_PAUSE = {
+    "reason": "feature_off",
+    "feature": "improvement",
+    "changed_by": "user:user_admin",
+    "changed_at": "2026-12-01T09:00:00Z",
+}
+_COMPASS_PAUSED_NOTE = (
+    "cayu cloud: Compass is paused because continuous improvement is turned off for this "
+    "Organization, so this is Cayu Cloud's own record of each enrollment, without Compass's "
+    "counts and passes. Nothing about an enrollment is lost: each comes back as it was when an "
+    "Organization admin turns the feature on again (`cayu cloud features enable improvement`)."
+)
+
+
+def _paused_note(
+    application: str,
+    why: str,
+    back: str = "turns the feature on again",
+    command: str = "cayu cloud features enable improvement",
+) -> str:
+    return (
+        f"cayu cloud: {application}'s Compass enrollment is paused since 2026-12-01T09:00:00Z, "
+        f"because {why}. It comes back as it was when an Organization admin {back} "
+        f"(`{command}`)."
+    )
+
+
+def _run_with_err(
+    arguments: list[str], capsys: pytest.CaptureFixture[str]
+) -> tuple[int, dict[str, Any], str]:
+    code = main(["cloud", "compass", *arguments])
+    captured = capsys.readouterr()
+    return code, json.loads(captured.out), captured.err
+
+
+def test_show_of_a_paused_enrollment_says_why_and_how_it_comes_back(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    detail = {
+        "application_id": "acme-agent",
+        "name": "Acme agent",
+        "lifecycle": "active",
+        "enrollment": {"state": "enrolled", "agents": ["finder"], "paused": _PAUSE},
+        "schedule": None,
+        "passes": [],
+        "counts": None,
+        "compass_error": "paused",
+    }
+    cloud({("GET", _AGENT): [httpx.Response(200, json=detail)]})
+
+    code, output, err = _run_with_err(["show", "acme-agent"], capsys)
+
+    assert code == 0
+    assert output["result"] == detail
+    assert err.splitlines() == [
+        _COMPASS_PAUSED_NOTE,
+        _paused_note("acme-agent", "the improvement feature was turned off by user:user_admin"),
+    ]
+
+
+def test_agents_say_once_that_compass_is_paused_and_which_enrollments_are(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rows = [
+        {
+            "application_id": "acme-agent",
+            "enrollment": {"state": "enrolled", "paused": _PAUSE},
+            "compass_error": "paused",
+        },
+        {
+            "application_id": "beta-agent",
+            "enrollment": {
+                "state": "enrolled",
+                "paused": {**_PAUSE, "reason": "not_in_level"},
+            },
+            "compass_error": "paused",
+        },
+        # Disabled before the feature went off: Cloud gives it no `paused`.
+        {
+            "application_id": "gamma-agent",
+            "enrollment": {"state": "disabled", "paused": None},
+            "compass_error": "paused",
+        },
+        {"application_id": "never-enrolled", "enrollment": None, "compass_error": None},
+    ]
+    cloud({("GET", "/v1/compass/agents"): [httpx.Response(200, json={"items": rows})]})
+
+    code, output, err = _run_with_err(["agents"], capsys)
+
+    assert code == 0
+    assert output["result"] == {"items": rows}
+    assert err.splitlines() == [
+        _COMPASS_PAUSED_NOTE,
+        _paused_note("acme-agent", "the improvement feature was turned off by user:user_admin"),
+        _paused_note(
+            "beta-agent",
+            "the improvement feature was set to a level without Compass by user:user_admin",
+            "sets the feature to a level that includes Compass",
+            "cayu cloud features enable improvement --level LEVEL",
+        ),
+    ]
+
+
+def test_the_commands_a_pause_names_act_in_the_organization_it_was_read_in(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    detail = {
+        "application_id": "acme-agent",
+        "enrollment": {"state": "enrolled", "paused": _PAUSE},
+        "compass_error": "paused",
+    }
+    cloud({("GET", _AGENT): [httpx.Response(200, json=detail)]})
+
+    code = main(["cloud", "--organization", "org_test", "compass", "show", "acme-agent"])
+    err = capsys.readouterr().err
+
+    assert code == 0
+    command = "cayu cloud --organization org_test features enable improvement"
+    notes = [line for line in err.splitlines() if "paused" in line]
+    assert len(notes) == 2
+    assert all(f"(`{command}`)" in note for note in notes)
+
+
+def test_a_pause_names_no_command_for_a_feature_name_that_isnt_one(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    detail = {
+        "application_id": "acme-agent",
+        "enrollment": {"paused": {"reason": "feature_off", "feature": "rm -rf; x"}},
+        "compass_error": "paused",
+    }
+    cloud({("GET", _AGENT): [httpx.Response(200, json=detail)]})
+
+    code, _, err = _run_with_err(["show", "acme-agent"], capsys)
+
+    assert code == 0
+    assert err.splitlines()[1] == (
+        "cayu cloud: acme-agent's Compass enrollment is paused, because the feature was "
+        "turned off. It comes back as it was when an Organization admin turns the feature on "
+        "again."
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "path", "answer"),
+    [
+        # A Cloud from before pausing: Compass off on the install, or an enrollment Compass
+        # holds no record of, and no `paused` anywhere.
+        (
+            ["show", "acme-agent"],
+            _AGENT,
+            {
+                "application_id": "acme-agent",
+                "enrollment": {"state": "enrolled"},
+                "compass_error": "disabled",
+            },
+        ),
+        (
+            ["agents"],
+            "/v1/compass/agents",
+            {
+                "items": [
+                    {
+                        "application_id": "acme-agent",
+                        "enrollment": {"state": "enrolled"},
+                        "compass_error": "unreadable",
+                    }
+                ]
+            },
+        ),
+        # A Cloud that pauses, with the feature on.
+        (
+            ["show", "acme-agent"],
+            _AGENT,
+            {
+                "application_id": "acme-agent",
+                "enrollment": {"state": "enrolled", "paused": None},
+                "compass_error": None,
+            },
+        ),
+    ],
+)
+def test_an_answer_without_a_pause_says_nothing_more(
+    cloud, capsys: pytest.CaptureFixture[str], command: list[str], path: str, answer: object
+) -> None:
+    cloud({("GET", path): [httpx.Response(200, json=answer)]})
+
+    code, output, err = _run_with_err(command, capsys)
+
+    assert code == 0
+    assert output["result"] == answer
+    assert err == ""
+
+
+def test_enroll_while_compass_is_paused_reports_clouds_code_and_message(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    message = (
+        "This Organization turned continuous improvement off, so its Compass and every Agent's "
+        "enrollment in it are paused. An Organization admin turning the feature on again "
+        "(`cayu cloud features enable improvement`) brings each one back as it was."
+    )
+    detail = {"code": "compass_paused", "message": message}
+    cloud({("PUT", _AGENT): [httpx.Response(409, json={"detail": detail})]})
+
+    exit_code, output = _run(
+        ["enroll", "acme-agent", "--agent", "finder", "--idempotency-key", "enroll-1"], capsys
+    )
+
+    assert exit_code == 2
+    assert output["error"]["code"] == "compass_paused"
+    assert output["error"]["message"] == f"Cayu Cloud API returned HTTP 409: {message}"
+
+
+@pytest.mark.parametrize("code", ["compass_paused", "reach_paused"])
+def test_a_paused_refusal_without_a_message_still_says_how_it_ends(code: str) -> None:
+    refusal = _cloud_api._rejection(httpx.Response(409, json={"detail": {"code": code}}))
+
+    assert refusal.code == code
+    assert "Organization admin" in str(refusal)
+    assert "cayu cloud features enable" in str(refusal)
+    assert "--organization" in str(refusal)
+
+
+_PAUSED_MESSAGE = (
+    "This Organization turned continuous improvement off. An Organization admin turning the "
+    "feature on again (`cayu cloud features enable improvement`) brings each one back."
+)
+
+
+def test_a_paused_refusal_names_the_command_for_the_organization_it_acted_in(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    detail = {"code": "compass_paused", "message": _PAUSED_MESSAGE}
+    cloud({("PUT", _AGENT): [httpx.Response(409, json={"detail": detail})]})
+
+    exit_code = main(
+        [
+            "cloud",
+            "--organization",
+            "org_test",
+            "compass",
+            "enroll",
+            "acme-agent",
+            "--agent",
+            "finder",
+            "--idempotency-key",
+            "enroll-1",
+        ]
+    )
+    output = json.loads(capsys.readouterr().out)
+
+    assert exit_code == 2
+    assert output["error"]["code"] == "compass_paused"
+    assert output["error"]["message"] == (
+        f"Cayu Cloud API returned HTTP 409: {_PAUSED_MESSAGE} Where this command acted, that is "
+        "`cayu cloud --organization org_test features enable improvement`."
+    )
+    # The write's key is still given, so the enroll can be repeated under it.
+    assert output["error"]["idempotency_key"] == "enroll-1"
+
+
+def test_a_paused_refusal_of_a_read_in_the_saved_organization_is_clouds_alone(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    detail = {"code": "compass_paused", "message": _PAUSED_MESSAGE}
+    cloud({("GET", f"{_AGENT}/missions"): [httpx.Response(409, json={"detail": detail})]})
+
+    exit_code, output = _run(["missions", "acme-agent"], capsys)
+
+    assert exit_code == 2
+    assert output["error"]["code"] == "compass_paused"
+    assert output["error"]["message"] == f"Cayu Cloud API returned HTTP 409: {_PAUSED_MESSAGE}"
+
+
 # What a Cloud that predates several agents answers for `agents`: FastAPI's validation.
 _SINGLE_AGENT_CLOUD_REFUSAL = httpx.Response(
     422,

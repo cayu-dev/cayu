@@ -19,6 +19,13 @@ whose token Cloud doesn't make (`reach_not_derived`, or `fork_controller_conflic
 Compass enrollment's Compass minted), an install that can't make tokens (`reach_unavailable`) and
 a grant that changed meanwhile (`fork_controller_changed`).
 
+A grant whose calling Agent is a built-in paused with its feature (a Compass while continuous
+improvement is turned off) carries `paused`: why, the feature, who changed it and when. `list`
+shows such a grant as paused, kept as it is until the feature is on again, with the command that
+brings it back (`resume_command`, in the same Cloud and Organization like `end_command`, never
+with the API key file); a Cloud from before pausing sends no `paused`, and a grant shows as
+before.
+
 Reading needs a developer or an admin, or an API key that can read. Nothing here is a
 credential: Cloud answers no token or digest. The commands print text, or the JSON envelope
 with `--json`.
@@ -33,7 +40,7 @@ from typing import Any
 from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
-from cayu.cli._cloud_features import _reworded
+from cayu.cli._cloud_features import _reworded, resume_command
 from cayu.cli._cloud_gateway import _route_missing
 from cayu.cli._cloud_project import is_application_slug
 from cayu.cli._cloud_reference import APPLICATION_HELP
@@ -150,10 +157,20 @@ def _list(client: CloudApiClient, recovery_arguments: Sequence[str]) -> dict[str
                 "end_command": end_command(
                     item.get("kind"), item.get("application_id"), recovery_arguments
                 ),
+                "resume_command": _resume_command(item.get("paused"), recovery_arguments),
             }
             for item in items
         ]
     }
+
+
+def _resume_command(pause: Any, recovery_arguments: Sequence[str]) -> str | None:
+    """The command that brings a paused grant back, where the list was read; None for a grant
+    that isn't paused (or a Cloud from before pausing)."""
+
+    if not isinstance(pause, dict):
+        return None
+    return resume_command(pause.get("feature"), pause.get("reason"), recovery_arguments)
 
 
 def end_command(kind: object, agent: object, recovery_arguments: Sequence[str] = ()) -> str | None:
@@ -285,6 +302,9 @@ def _grant_lines(grant: Mapping[str, Any]) -> list[str]:
     heading += ": " + (
         "Compass enrollment" if kind == "compass" else "grant" if kind == "general" else _cell(kind)
     )
+    pause = grant.get("paused")
+    if isinstance(pause, dict):
+        heading += ", paused"
     caller = controller.get("caller")
     if caller is None:
         calling = "not known to Cayu Cloud"
@@ -303,7 +323,34 @@ def _grant_lines(grant: Mapping[str, Any]) -> list[str]:
         ("Granted", _granted(controller)),
         ("End with", _end_with(grant.get("end_command"))),
     ]
+    if isinstance(pause, dict):
+        fields.insert(0, ("Paused", _paused(pause, grant.get("resume_command"))))
     return [heading] + [f"  {(label + ':').ljust(_LABEL_WIDTH)} {value}" for label, value in fields]
+
+
+def _paused(pause: Mapping[str, Any], command: object) -> str:
+    """Why a grant is paused and how it comes back, from its ``paused`` and the command that
+    brings it back (`_resume_command`)."""
+
+    feature = pause.get("feature")
+    named = "its feature" if not isinstance(command, str) else f"the {_cell(feature)} feature"
+    reason = pause.get("reason")
+    back = "turns the feature on again"
+    if reason == "feature_off":
+        why = f"{named} is turned off"
+    elif reason == "not_in_level":
+        why = f"{named} is at a level without the calling Agent"
+        back = "sets the feature to a level that includes it"
+    else:
+        why = f"of {named} ({_cell(reason)})"
+    by, at = pause.get("changed_by"), pause.get("changed_at")
+    since = "" if at is None else f"since {_cell(at)}, "
+    who = "" if by is None else f" (changed by {_cell(by)})"
+    shown = f" (`{terminal_safe(command)}`)" if isinstance(command, str) else ""
+    return (
+        f"{since}because {why}{who}; it works again, as it was, once an Organization admin "
+        f"{back}{shown}"
+    )
 
 
 def _list_cell(value: object) -> str:

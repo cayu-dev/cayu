@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from cayu.cli import _cloud_api, main
+from cayu.cli import _cloud_features as features_cli
 from cayu.cli import cloud as cloud_cli
 from cayu.cli._cloud_api import CloudApiClient
 
@@ -327,6 +328,41 @@ def test_clouds_refusal_of_a_change_keeps_its_code(
     assert output["error"]["message"] == f"Cayu Cloud API returned HTTP {status}: {message}"
 
 
+def test_an_older_clouds_refusal_to_turn_improvement_off_keeps_its_code(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A Cloud from before pausing refuses `disable` while Agents are enrolled in Compass; a
+    # newer one pauses them instead and answers the feature.
+    message = "Disable the Agents enrolled in this Organization's Compass first."
+    cloud(
+        {("PUT", f"{_FEATURES}/improvement"): _refusal(409, "compass_enrollments_active", message)}
+    )
+
+    exit_code, output = _json(["disable", "improvement"], capsys)
+
+    assert exit_code == 2
+    assert output["error"]["code"] == "compass_enrollments_active"
+    assert output["error"]["message"] == f"Cayu Cloud API returned HTTP 409: {message}"
+
+
+def test_turning_improvement_off_on_a_cloud_that_pauses_prints_the_feature(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud(
+        {
+            ("PUT", f"{_FEATURES}/improvement"): httpx.Response(
+                200, json=_feature(desired="disabled", status="pending", revision=3)
+            )
+        }
+    )
+
+    exit_code, output = _json(["disable", "improvement"], capsys)
+
+    assert exit_code == 0
+    assert output["operation"] == "features.disable"
+    assert output["result"]["desired"] == "disabled"
+
+
 def test_a_conflict_says_the_revision_it_is_at_now(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -424,3 +460,32 @@ def test_text_is_made_safe_for_the_terminal(cloud, capsys: pytest.CaptureFixture
     assert code == 0
     assert "\x1b" not in out
     assert "bad?[2Jthing" in out
+
+
+@pytest.mark.parametrize(
+    ("recovery", "reason", "expected"),
+    [
+        ((), "feature_off", "cayu cloud features enable improvement"),
+        (
+            ("--context", "staging.json", "--api-key-file", "read-key", "--organization", "org_b"),
+            "feature_off",
+            "cayu cloud --context staging.json --organization org_b features enable improvement",
+        ),
+        (
+            ("--api-key-file", "read-key"),
+            "not_in_level",
+            "cayu cloud features enable improvement --level LEVEL",
+        ),
+    ],
+)
+def test_a_resume_command_keeps_the_scope_but_never_an_api_key(
+    recovery: tuple[str, ...], reason: str, expected: str
+) -> None:
+    # Only a signed-in Organization admin changes a feature; an explicit key would win over
+    # their login, so the command it would print could never succeed.
+    assert features_cli.resume_command("improvement", reason, recovery) == expected
+
+
+def test_a_resume_command_names_no_feature_that_isnt_one() -> None:
+    assert features_cli.resume_command("rm -rf; x", "feature_off") is None
+    assert features_cli.resume_command(None, "feature_off") is None

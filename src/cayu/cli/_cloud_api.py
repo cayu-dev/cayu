@@ -112,6 +112,24 @@ _INBOX_REFUSALS = frozenset(
     }
 )
 
+# What a paused Compass's refusals mean and how they end, for when Cloud's own message, which
+# says the same, can't be shown.
+_PAUSED_REFUSALS = {
+    (409, "compass_paused"): (
+        "This Organization turned continuous improvement off, so its Compass and every Agent's "
+        "enrollment in it are paused, and an Agent can't be enrolled now; nothing about an "
+        "enrollment is lost. An Organization admin brings them back as they were with "
+        "`cayu cloud features enable improvement` (with `--organization` for an Organization "
+        "other than the saved login's)."
+    ),
+    (409, "reach_paused"): (
+        "The calling Agent is a built-in Agent paused with its feature, so its grants are "
+        "paused too; nothing about them is lost. Each works again, as it was, once an "
+        "Organization admin turns the feature on again in that Organization "
+        "(`cayu cloud features enable FEATURE --organization ORGANIZATION`)."
+    ),
+}
+
 # Cloud's documented refusals of a candidate release, whose own message names the releases.
 CANDIDATE_REFUSAL_CODES = frozenset({"candidate_baseline_changed", "candidate_expired"})
 
@@ -324,6 +342,12 @@ _REPORTED_API_REFUSALS = frozenset(
         (409, "builtin_feature_unavailable"),
         (409, "compass_busy"),
         (409, "compass_enrollments_active"),
+        # ... or, with continuous improvement turned off after the Organization's own Compass
+        # served, a Compass call (enrolling too) while that Compass and its enrollments are
+        # paused, or a paused built-in's fetch of a grant's token. Both end when an
+        # Organization admin turns the feature on again (`_PAUSED_REFUSALS`).
+        (409, "compass_paused"),
+        (409, "reach_paused"),
         (409, "compound_busy"),
         (409, "compound_missions_active"),
         (503, "compound_missions_unknown"),
@@ -1255,7 +1279,7 @@ def _safe_api_error_detail(
         (status_code, code) in _REPORTED_API_REFUSALS
         or (status_code == 409 and code in CANDIDATE_REFUSAL_CODES)
     ):
-        return _reported_message(detail.get("message"))
+        return _reported_message(detail.get("message")) or _PAUSED_REFUSALS.get((status_code, code))
     return allowlisted
 
 
