@@ -456,8 +456,9 @@ def configured_public_authority_alias_codec() -> PublicAuthorityAliasCodec | Non
 def configured_memory_evidence_key() -> str:
     """Resolve private memory-key material at the configuration boundary.
 
-    Deployments must set CAYU_MEMORY_EVIDENCE_KEY: the local key file is
-    git-ignored and never reaches a deployed copy of the project.
+    A deployment needs CAYU_MEMORY_EVIDENCE_KEY, because the local key file is
+    git-ignored and never reaches a deployed copy of the project. Cayu Cloud sets it
+    for each deployed Agent; any other deployment must set it to a stable secret.
     """
 
     key = os.environ.get("CAYU_MEMORY_EVIDENCE_KEY")
@@ -2380,8 +2381,10 @@ __APPLICATION_TABLES__- `data/` locally and `/data` in a deployment hold files: 
   to a direct server address for the task-admission `LISTEN` connection.
 """
 
-_MEMORY_KEY_GUIDANCE = """- Deployments must set `CAYU_MEMORY_EVIDENCE_KEY`. The local
+_MEMORY_KEY_GUIDANCE = """- A deployment needs `CAYU_MEMORY_EVIDENCE_KEY`, because the local
   `data/memory-evidence.key` is git-ignored and never reaches a deployment.
+  Cayu Cloud sets it for each deployed Agent, from a stable key of the Agent's
+  own; any other deployment must set it to a stable secret.
   Where neither exists, such as a CI checkout, the root `conftest.py` gives the
   tests a throwaway key, and `cayu check` and `cayu inspect` borrow one and say
   so, so all of them run without setup.

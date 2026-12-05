@@ -1226,7 +1226,8 @@ The CLI asks Cayu Cloud where the Agent serves Cayu and for its
 [Developer dashboard login](cayu-cloud.md#agent-operator-credentials), which only
 developers and admins may read, then reads the Agent's own `/api/sessions/...`
 endpoints. The login stays in memory and is never printed. A request to a sleeping Agent
-wakes it; the CLI waits up to 90 seconds while it starts. The Agent's Cayu API is found at
+wakes it; the CLI waits for it to start, up to 180 seconds by default
+(`--wake-timeout-seconds`; `--no-wait` fails at once instead). The Agent's Cayu API is found at
 `/cayu/api` (an application that mounts Cayu under `/cayu`) or `/api` (`cayu serve`).
 
 The commands print the same rows as for a local store, with what the Agent's public API

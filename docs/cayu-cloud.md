@@ -44,9 +44,10 @@ top-level commands are:
   [downloading a release's source](#downloading-a-releases-source) and
   [cancelling, resuming and destroying a release](#cancelling-resuming-and-destroying-a-release);
 - `runtimes list|status` for retained runtime artifacts;
-- `service check|credentials|destroy|health|logs|pause|redeploy|restart|resume|sleep|status|wake`
+- `service check|credentials|database|destroy|health|logs|pause|quarantine|redeploy|restart|resume|sleep|status|wake`
   for Agent infrastructure, [publishing its Release again](#redeploying-an-agents-service),
-  [its own post-deploy check](#operator-check) and [its health](#an-agents-health), and
+  [its own post-deploy check](#operator-check), [its health](#an-agents-health) and
+  [its database's time](#checking-an-agents-database), and
   `schedule run` to run a schedule now;
 - `env list|set|unset` for Agent-owned configuration, and `settings list|set|unset`
   for the Agent's [managed settings](#agent-settings);
@@ -407,8 +408,8 @@ them unchanged. See [Project server process](project-server.md#serve-the-develop
 for custom authentication.
 
 Init also writes `[sign_in]` and reports its mode as `result.sign_in`. It writes
-`mode = "cloud"`, so Cayu Cloud signs people in to the Agent's pages once its router
-sign-in ships, when `[tool.cayu.serve].auth` is (or init sets it to)
+`mode = "cloud"`, so Cayu Cloud signs people in to the Agent's pages, when
+`[tool.cayu.serve].auth` is (or init sets it to)
 `cayu.server.environment_auth:OPERATOR_BASIC_AUTH` or `OPERATOR_ONLY_AUTH` (the
 organizations capability's, as in the b2b preset, which keeps people signed in as Cloud
 members off the Developer dashboard), both of which accept Cloud's sign-in, and for a
@@ -444,12 +445,40 @@ and schedules share the Release image, the Agent's environment variables
 (`cayu cloud env`), and `/data`. When Cloud provisions the Agent's PostgreSQL
 database, every process gets it as `CAYU_DATABASE_URL` together with
 `CAYU_REQUIRE_POSTGRES=1`, so Cayu's SQLite stores refuse to open; keep durable
-state in that database.
+state in that database. With the database, every process also gets
+`CAYU_MEMORY_EVIDENCE_KEY`, the Agent's own stable key for automatic memory's recall
+evidence, which Cloud generates once and keeps in the Agent's secrets. A project
+made by `cayu new` reads it in place of its git-ignored `data/memory-evidence.key`,
+which a deploy doesn't upload. Cloud sets these names itself, and `cayu cloud env set`
+refuses them.
 
 Cloud runs each `command` without a shell. It splits the string the way a POSIX
 shell splits words (quotes group, nothing is expanded) and starts the program
 directly, so pipes, `&&`, redirects and `$VARIABLE` don't work. Wrap such a
 command in `sh -c '...'`; the image has the BusyBox `sh`, not `bash`.
+
+### The Agent's model provider
+
+Where the install runs its Gateway, every Agent process gets the Gateway's address as
+`CAYU_GATEWAY_BASE_URL` and the Agent's own Gateway key as `CAYU_GATEWAY_API_KEY`.
+An Agent that chooses no model provider of its own also gets `CAYU_PROVIDER=cayu-gateway`,
+so a project made by `cayu new` calls models through the Gateway with nothing set. Its
+model is its `primary` [model slot](#model-slots)'s: the slot's default until someone
+binds another approved model. An Agent chooses its own provider by setting
+`CAYU_PROVIDER` or a provider key (such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`) with
+`cayu cloud env set` or in the manifest's `[env]`; the Gateway's address and key are
+still set beside them, so `CAYU_PROVIDER=cayu-gateway` alone moves it back.
+`cayu cloud deployment timeline` notes which provider each publication gave the Agent.
+
+Each Organization starts with a model policy the install's Gateway gives it: every model
+the install's catalog serves, under the install's default spending caps.
+`cayu cloud models list --application AGENT` shows the models the Agent may use and
+whether each slot's model is among them, and an admin changes them with
+[`cayu cloud gateway models set`](#models). A slot whose model isn't approved refuses
+new sessions with `model_not_approved`.
+
+On an install without a Gateway, Cloud sets none of these: set `CAYU_PROVIDER` and the
+provider's key yourself, the key as a secret (`cayu cloud env set NAME --secret`).
 
 ### What keeps running
 
@@ -2716,7 +2745,7 @@ header is a JWT of at most two minutes, signed by Cloud, naming the person (`sub
 their Organization (`org`), their role for this Agent (`role`: `admin`, `developer`
 or `member`) and the Agent's public `origin`, which the Agent compares with the
 browser's `Origin` on writes. The token may also carry the person's `name` and
-`email`; Cayu Cloud doesn't send them yet. The router must remove any
+`email`; Cayu Cloud sends them when the person's identity provider supplies them. The router must remove any
 `X-Cayu-Identity` a client supplied. Public routes must not receive a signed
 identity; their access policy belongs to the Agent and proxy configuration.
 
@@ -5186,8 +5215,9 @@ root's file: a custom `--manifest` path that declares them is rejected with
 `manifest_invalid` before upload. A custom `--manifest` deploy is also rejected when the
 uploaded root `cayu-cloud.toml` declares `home` or a `[sign_in]` other than
 `mode = "own"`, or cannot be read as TOML, because that deploy would get the root file's
-settings rather than the ones in the selected manifest. Cayu Cloud acts on them once its router sign-in ships;
-until then they are accepted and have no effect.
+settings rather than the ones in the selected manifest. Cayu Cloud's Agent router acts on
+them where the install signs people in to Agents. On an install that doesn't, they are
+accepted and the router passes every request through, as for `mode = "own"`.
 
 `cayu cloud init` writes `[sign_in]` with `mode = "cloud"` when `cayu serve` uses the
 ready-made `cayu.server.environment_auth:OPERATOR_BASIC_AUTH` or `OPERATOR_ONLY_AUTH`

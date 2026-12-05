@@ -263,8 +263,9 @@ tables, so an application's own tables never collide with them. `data/` locally
 and `/data` in a deployment hold files such as artifacts, uploads, and fixtures. Do not open SQLite files there for durable
 application state: a deployment's `/data` may be a network filesystem, where
 SQLite is slow and its WAL mode is unsupported. Deployments of applications with
-automatic memory must set `CAYU_MEMORY_EVIDENCE_KEY`, because the local
-`data/memory-evidence.key` is git-ignored and never reaches a deployment.
+automatic memory need `CAYU_MEMORY_EVIDENCE_KEY`, because the local
+`data/memory-evidence.key` is git-ignored and never reaches a deployment. Cayu Cloud
+sets it for each deployed Agent; any other deployment must set it to a stable secret.
 
 ## Console contract
 

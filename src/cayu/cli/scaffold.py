@@ -1007,7 +1007,10 @@ For production, use the OpenAI Platform API or another officially supported
 provider. Run `uv run --no-sync cayu guide providers#openai-subscription` for the local
 support boundary.
 
-Deployed to Cayu Cloud, the starter agent's model comes from its `primary` model
+Deployed to a Cayu Cloud that runs its Gateway, the project needs none of these
+settings: for an Agent that sets no provider of its own, Cloud sets
+`CAYU_PROVIDER=cayu-gateway` and the Gateway's address and key. The starter agent's
+model comes from its `primary` model
 slot (declared with `app.require_model` in `agents/registration.py`): bind it with
 `cayu cloud connections bind --application AGENT primary --model MODEL` and new
 sessions use that model. Run limits and retries are Agent settings: change them on

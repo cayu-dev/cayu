@@ -459,7 +459,7 @@ def test_every_plan_selects_its_database_at_runtime(preset: str) -> None:
         assert f"`{local_database}`" in guidance
         assert "--database" not in guidance
     if "memory" in plan.capabilities:
-        assert "Deployments must set `CAYU_MEMORY_EVIDENCE_KEY`" in files["AGENTS.md"]
+        assert "Cayu Cloud sets it for each deployed Agent" in files["AGENTS.md"]
 
 
 @pytest.mark.parametrize("database", ("sqlite", "postgres"))
