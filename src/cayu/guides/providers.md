@@ -431,10 +431,14 @@ window is its `max_input_tokens`, the most input the Gateway accepts, and its ou
 limit its `max_output_tokens`. A model the Gateway doesn't list with both, or a
 failed read (logged once), is an unknown model: the policy uses
 `fallback_context_window=` if set and otherwise refuses the request with
-`UnknownModelCapacityError`; a failed read is tried again on the next request. Since
-nothing is read at startup, `resolve_agent_budget(agent, provider)` can't budget a
-Gateway model, so a generated project, which checks its model that way when the app
-is built, still leaves compaction off for it. The served limits are not part of the
+`UnknownModelCapacityError`; a failed read is tried again on the next request.
+`uncompacted_if_unsized=True` instead runs such a request, or one whose window is too
+small for the reply, the summary and recent context, without compacting, and logs
+one warning per model. A generated project's `policies/context.py` builds the policy
+that way for the Gateway, so a model the Gateway sizes compacts from its first
+request and one it can't runs uncompacted rather than failing. Since nothing is read
+at startup, `resolve_agent_budget(agent, provider)` can't budget a Gateway model
+before then. The served limits are not part of the
 policy's identity, so a Gateway that changes them changes later budgets without
 stopping paused sessions from resuming.
 `GatewayProvider(..., prompt_cache_key=True)` sends the conversation's cache key as

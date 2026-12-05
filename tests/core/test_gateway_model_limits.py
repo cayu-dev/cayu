@@ -19,6 +19,10 @@ import pytest
 from cayu import AgentSpec, Message
 from cayu.context import (
     AdaptiveCompactionContextPolicy,
+    CheckpointCompactionContextPolicy,
+    CompactionRequest,
+    CompactionResult,
+    ContextCompactor,
     ContextRequest,
     ContextWindowFallbackWarning,
     ContextWindowSource,
@@ -238,6 +242,100 @@ async def test_served_limits_are_not_part_of_the_policy_identity():
 
     assert [budget.context_window for budget in budgets] == [1_000_000, 500_000]
     assert before[0] == before[1] == after[0] == after[1]
+
+
+class FixedSummaryCompactor(ContextCompactor):
+    """Summarizes whatever it is given as one fixed sentence."""
+
+    def provider_budget_identity(self, session):
+        del session
+        return None
+
+    async def compact(self, request: CompactionRequest) -> CompactionResult:
+        return CompactionResult(
+            summary="Summary of the earlier turns.", covered_message_count=len(request.messages)
+        )
+
+
+@pytest.mark.anyio
+async def test_uncompacted_if_unsized_runs_an_unsized_model_without_compacting(caplog):
+    gateway = Gateway([row(), row("example/small", max_input_tokens=200_000)])
+    provider = gateway.provider()
+    policy = policy_for(provider, uncompacted_if_unsized=True)
+    try:
+        with caplog.at_level(logging.WARNING, logger="cayu.context.adaptive"):
+            for _ in range(2):
+                # Unlisted, and a window that can't hold two 64,000-token output limits
+                # (reply and summary) plus recent context.
+                for model in ("example/unserved", "example/small"):
+                    request = await request_for(model)
+                    result = await policy.build_with_checkpoint(request, checkpoint=None)
+                    assert result.messages == request.messages
+                    assert (result.checkpoint, result.compaction_telemetry) == (None, [])
+        # A model the Gateway sizes still compacts by its budget.
+        assert (await policy.aresolve_budget(await request_for())).context_window == 1_000_000
+        # An explicit compaction still says why it can't run.
+        forced = (await request_for("example/unserved")).model_copy(
+            update={"force_compaction": True}
+        )
+        with pytest.raises(UnknownModelCapacityError):
+            await policy.build_with_checkpoint(forced, checkpoint=None)
+    finally:
+        await provider.aclose()
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 2
+    assert "cayu_gateway/example/unserved runs without compaction" in messages[0]
+    assert "cayu_gateway/example/small runs without compaction" in messages[1]
+    assert "too small" in messages[1]
+
+
+@pytest.mark.anyio
+async def test_an_uncompacted_request_keeps_an_earlier_compaction_summary():
+    provider = Gateway([row()]).provider()
+    request = (await request_for("example/unserved")).model_copy(
+        update={
+            "messages": [
+                Message.text("user", "The task."),
+                *(
+                    Message.text(role, f"Turn {turn}.")
+                    for turn in range(6)
+                    for role in ("assistant", "user")
+                ),
+            ]
+        }
+    )
+    earlier = await CheckpointCompactionContextPolicy(
+        compactor=FixedSummaryCompactor(),
+        # Room for the summary and the last turns; forced, so the trigger isn't reached.
+        compact_after_estimated_context_tokens=1_000,
+        max_recent_context_tokens=10,
+    ).build_with_checkpoint(request.model_copy(update={"force_compaction": True}), checkpoint=None)
+    assert earlier.checkpoint is not None
+    assert len(earlier.messages) < len(request.messages)
+    try:
+        result = await policy_for(provider, uncompacted_if_unsized=True).build_with_checkpoint(
+            request, checkpoint=earlier.checkpoint
+        )
+    finally:
+        await provider.aclose()
+
+    assert [message.model_dump() for message in result.messages] == [
+        message.model_dump() for message in earlier.messages
+    ]
+    assert "Summary of the earlier turns." in json.dumps(
+        [m.model_dump(mode="json") for m in result.messages]
+    )
+    assert result.checkpoint is None
+
+
+def test_uncompacted_if_unsized_is_not_part_of_the_policy_identity():
+    provider = Gateway([row()]).provider()
+
+    assert (
+        policy_for(provider, uncompacted_if_unsized=True).configuration_material()
+        == policy_for(provider).configuration_material()
+    )
 
 
 @pytest.mark.anyio

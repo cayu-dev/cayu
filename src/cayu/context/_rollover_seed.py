@@ -157,7 +157,9 @@ async def successor_context_fit(
     the reply reserve (``resolve_budget``), and the reading is the policy's own: an
     upper bound on the provider's count, or the count itself when the bound reaches
     the trigger and ``request`` can count. A model the policy can't size raises
-    ``UnknownModelCapacityError``, as its requests would. Under size-based
+    ``UnknownModelCapacityError``, as its requests would, unless the policy runs such a
+    model uncompacted (``uncompacted_if_unsized``): it then sets no size bound and this
+    returns ``None``. Under size-based
     ``CheckpointCompactionContextPolicy`` the bound is the policy's fixed trigger less
     its output reserve, read on the local estimate as the policy reads it. Under
     turn-based selection the policy sets no size bound and knows no window, so this
@@ -165,7 +167,10 @@ async def successor_context_fit(
     """
 
     if isinstance(policy, AdaptiveCompactionContextPolicy):
-        budget = await policy.aresolve_budget(request)
+        budget = await policy._budget_unless_uncompacted(request)
+        if budget is None:
+            # The policy runs this model uncompacted, so it sets no size bound.
+            return None
         projected = await policy.checkpoint_policy(budget).projected_messages(
             request, checkpoint=seed.checkpoint
         )

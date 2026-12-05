@@ -178,6 +178,13 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
     an unknown model as above, and a later request reads again until a read succeeds.
     Served limits are not part of ``configuration_material``: a service that changes
     them changes the budget of later requests, not the identity of stored sessions.
+
+    ``uncompacted_if_unsized=True`` builds a request whose model can't be sized (an
+    unknown model with no fallback, or a window too small for the reply, the summary
+    and recent context) without compacting, as if the policy were off but keeping an
+    earlier compaction's summary, and logs one warning per model instead of raising.
+    An explicit compaction (``force_compaction``) still raises. A sized model is
+    compacted exactly as without it, so it is not part of ``configuration_material``.
     """
 
     def __init__(
@@ -194,9 +201,15 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
         fallback_context_window: int | None = None,
         fallback_max_output_tokens: int | None = None,
         max_attachment_results: int = 1,
+        uncompacted_if_unsized: bool = False,
     ) -> None:
         if not isinstance(compactor, ContextCompactor):
             raise TypeError("compactor must be a ContextCompactor.")
+        if type(uncompacted_if_unsized) is not bool:
+            raise TypeError("uncompacted_if_unsized must be a bool.")
+        self.uncompacted_if_unsized = uncompacted_if_unsized
+        # The (catalog provider, model) pairs already warned about running uncompacted.
+        self._warned_unsized: set[tuple[str, str]] = set()
         # The provider whose served limits this policy reads on first need, if any.
         self._served_limits_provider: ModelProvider | None = None
         if model_catalog is None:
@@ -349,6 +362,46 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
             model=request.agent.model,
         )
         return self.resolve_budget(request)
+
+    async def _budget_unless_uncompacted(
+        self, request: ContextRequest
+    ) -> ContextWindowBudget | None:
+        """``aresolve_budget``, or None for a model ``uncompacted_if_unsized`` lets through.
+
+        None means the request is built without compacting; the first one for each
+        model logs why. Without the option, or for an explicit compaction, it raises.
+        """
+
+        try:
+            return await self.aresolve_budget(request)
+        except ValueError as error:
+            # UnknownModelCapacityError, or a window too small for this policy.
+            if not self.uncompacted_if_unsized or request.force_compaction:
+                raise
+            provider_name = request.agent.provider_name or request.session.provider_name
+            key = (
+                self.catalog_provider_name(provider_name, request.billing_provider_name),
+                request.agent.model,
+            )
+            if key not in self._warned_unsized:
+                self._warned_unsized.add(key)
+                logger.warning("%s/%s runs without compaction: %s", provider_name, key[1], error)
+            return None
+
+    async def _uncompacted_messages(
+        self, request: ContextRequest, *, checkpoint: dict[str, Any] | None
+    ) -> list[Message]:
+        # Projection compacts nothing and reads no size, so the sizes below only select
+        # size-based mode, the one this policy's checkpoints are written in: the
+        # smallest pair the policy accepts (recent context under the trigger).
+        projection = CheckpointCompactionContextPolicy(
+            compactor=self.compactor,
+            compact_after_estimated_context_tokens=2,
+            max_recent_context_tokens=1,
+            enforce_recent_context_target=False,
+            max_attachment_results=self.max_attachment_results,
+        )
+        return await projection.projected_messages(request, checkpoint=checkpoint)
 
     def resolve_agent_budget(
         self, agent: AgentSpec, provider: ModelProvider
@@ -597,7 +650,11 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
         *,
         checkpoint: dict[str, Any] | None,
     ) -> ContextBuildResult:
-        budget = await self.aresolve_budget(request)
+        budget = await self._budget_unless_uncompacted(request)
+        if budget is None:
+            return ContextBuildResult(
+                messages=await self._uncompacted_messages(request, checkpoint=checkpoint)
+            )
         if budget.uses_fallback:
             warnings.warn(
                 f"{budget.provider_name}/{budget.model} was budgeted with the fallback "

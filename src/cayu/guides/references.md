@@ -247,6 +247,8 @@ limits (`GatewayProvider` does), the first request for a model the bundled catal
 doesn't list reads them (`await provider.served_model_catalog()`); a failed read or
 an unlisted model is an unknown model. `resolve_agent_budget` reads nothing, so it
 can't budget such a model before that request.
+`uncompacted_if_unsized=True` runs a request the policy can't size without
+compacting, with one logged warning per model, instead of raising.
 
 ## knowledge
 

@@ -922,9 +922,20 @@ def build_compaction_policy(app: CayuApp, agent: AgentSpec) -> ContextPolicy | N
     compact for an unlisted model, pass model_catalog= with a ModelInfo for it; for
     a large output limit, cap the reply in the agent's provider options. Return
     None to turn compaction off.
+
+    A provider that serves its models' limits (the Cayu Gateway does) is sized from
+    them instead, read on the agent's first request rather than here. If they
+    can't size the model then, the agent runs without compaction and the worker
+    logs one warning saying why (uncompacted_if_unsized=True), rather than failing
+    its requests.
     """
 
     provider = app.get_provider(agent.provider_name)
+    if provider.serves_model_limits:
+        return AdaptiveCompactionContextPolicy(
+            compactor=ModelCompactor(provider=provider, model=agent.model),
+            uncompacted_if_unsized=True,
+        )
     try:
         # Keep ModelCompactor's default prompt: a custom prompt makes the compaction's
         # identity local to this process, so a paused session can't resume after a

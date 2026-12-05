@@ -55,7 +55,7 @@
     "prompts/agent.py": "116803eba1d3edf3a994ecd05ff9c29dd3dc8327cd0dceefe1dc34772a0807de",
     "tools/registration.py": "4fb01e92b4d5c1e256a346eda5b97735cf677f7d8248ab71716a462de125e0c1",
     "policies/tools.py": "051e48aed4e314e440ab12f076800c4bc20f0e54a160e19441585090b8062946",
-    "policies/context.py": "72d3cefac9bb5e71eaabb466884519ed08b7f4a99a5bad64b8283f60a489b110",
+    "policies/context.py": "f4f97474dc1469f231f5d8977ded07c8510156381f53ed2deb6cfcb9b0df0aa5",
     "tests/test_application.py": "3812795b491b9e310b66c0abec817096382dc05693a287dab1474246f6c0e487",
     "tests/test_architecture.py": "87b8fc2f25d35aaa1b4b6163a44c40ffcfbd872bd998d6e8d63b2993a42de05b",
     "CLAUDE.md": "336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49",

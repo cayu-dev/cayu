@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import inspect
+import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -233,3 +234,110 @@ def test_a_long_session_compacts_before_the_request_and_completes(
     sent = "\n".join(_text(message) for message in provider.requests[0].messages)
     assert SUMMARY in sent and "Answer the new question." in sent
     assert len(sent.encode("utf-8")) < 59_000
+
+
+UNLISTED = "model-the-catalog-does-not-list"
+
+
+class _ServingProvider(_Provider):
+    """A provider that serves its models' limits, as the Gateway does."""
+
+    serves_model_limits = True
+
+    def __init__(self, name: str, served: ModelCatalog | None) -> None:
+        super().__init__(name)
+        self.served = served
+        self.reads = 0
+
+    async def served_model_catalog(self) -> ModelCatalog | None:
+        self.reads += 1
+        return self.served
+
+
+def _served(window: int, output: int) -> ModelCatalog:
+    return ModelCatalog(
+        catalog_version="served",
+        generated_at="unspecified",
+        models=(
+            KNOWN.model_copy(
+                update={"model": UNLISTED, "context_window": window, "max_output_tokens": output}
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize("preset", ["agent", "coding"])
+@pytest.mark.parametrize(
+    ("case", "served", "reason"),
+    [
+        # As in the long-session test: a 59,000-token trigger the history passes.
+        ("sized", _served(60_000, 500), None),
+        ("unlisted", None, "no context window"),
+        # The window can't hold the output limit twice (reply and summary) plus
+        # recent context.
+        ("too-small", _served(200_000, 64_000), "too small"),
+    ],
+)
+def test_a_provider_serving_limits_is_sized_on_the_first_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    preset: str,
+    case: str,
+    served: ModelCatalog | None,
+    reason: str | None,
+) -> None:
+    monkeypatch.setenv("CAYU_MODEL", UNLISTED)
+    history = [
+        message
+        for turn in range(20)
+        for message in (
+            Message.text("user", f"Earlier question {turn}."),
+            Message.text("assistant", f"Earlier answer {turn}: " + "word " * 1_200),
+        )
+    ]
+    name = f"served-{preset}"
+    project = _write_project(tmp_path / "consumer", project_files(name, preset=preset))
+    provider = _ServingProvider("anthropic", served)
+    with project_context(project):
+        app = _build(preset, provider, tmp_path, monkeypatch)
+        compaction = _compaction(app._agents[name].context_policy)
+        # Built for the provider without reading its limits.
+        assert isinstance(compaction, AdaptiveCompactionContextPolicy)
+        assert compaction.uncompacted_if_unsized and provider.reads == 0
+
+        async def run(session_id: str, messages: list[Message]):
+            return [
+                event
+                async for event in app.run(
+                    RunRequest(agent_name=name, session_id=session_id, messages=messages)
+                )
+            ]
+
+        async def runs():
+            try:
+                first = await run(
+                    "first", [*history, Message.text("user", "Answer the new question.")]
+                )
+                second = await run("second", [Message.text("user", "Another question.")])
+                return first, second
+            finally:
+                await app.aclose()
+
+        with caplog.at_level(logging.WARNING, logger="cayu.context.adaptive"):
+            first, second = asyncio.run(runs())
+
+    for events in (first, second):
+        assert events[-1].type is EventType.SESSION_COMPLETED, events[-1].payload
+    compacted = EventType.CONTEXT_COMPACTION_COMPLETED in [event.type for event in first]
+    warnings_logged = [
+        record.getMessage() for record in caplog.records if "without compaction" in record.message
+    ]
+    if reason is None:
+        assert compacted and warnings_logged == []
+    else:
+        # The whole history went to the model, and one warning covers both sessions.
+        assert not compacted and provider.summaries == 0
+        assert len(provider.requests[0].messages) > len(history)
+        [warning] = warnings_logged
+        assert f"anthropic/{UNLISTED} runs without compaction" in warning and reason in warning
