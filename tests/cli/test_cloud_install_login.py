@@ -528,6 +528,69 @@ def test_an_api_key_given_with_an_install_context_signs_in_to_that_install(
     assert json.loads(capsys.readouterr().out)["error"]["category"] == "context_api_mismatch"
 
 
+def test_the_production_login_refuses_an_address_naming_another_cloud(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    config: Path,
+    cloud: list[tuple[str, str]],
+) -> None:
+    monkeypatch.setenv("CAYU_CLOUD_API_URL", f"{_INSTALL}/")
+
+    assert main(["cloud", "whoami"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"] == {
+        "category": "context_api_mismatch",
+        "message": (
+            f"CAYU_CLOUD_API_URL names {_INSTALL}, but the saved login is for {_PRODUCTION}. "
+            f"Sign in to {_INSTALL} with `cayu cloud login --api-url {_INSTALL}`, or select "
+            "its context, and run this again."
+        ),
+    }
+    assert main(["cloud", "organizations", "use", "org_demo"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["category"] == "context_api_mismatch"
+    # Refused before anything was asked of either Cloud, and the login is unchanged.
+    assert cloud == []
+    saved = CloudAuthStore().load()
+    assert saved is not None
+    assert (saved.api_url, saved.workos_client_id) == (_PRODUCTION, "client_production")
+
+
+@pytest.mark.parametrize("address", [None, _PRODUCTION, f"{_PRODUCTION}/", _PRODUCTION.upper()])
+def test_the_production_login_acts_on_production_when_the_address_names_it(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    config: Path,
+    cloud: list[tuple[str, str]],
+    address: str | None,
+) -> None:
+    if address is not None:
+        monkeypatch.setenv("CAYU_CLOUD_API_URL", address)
+
+    assert main(["cloud", "whoami"]) == 0
+
+    capsys.readouterr()
+    assert cloud == [(_PRODUCTION, "production")]
+
+
+def test_an_api_key_acts_on_the_address_beside_a_production_login(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    config: Path,
+) -> None:
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        CloudApiClient,
+        "request",
+        lambda client, *_args, **_kwargs: calls.append((client.api_url, client.api_key)) or {},
+    )
+    monkeypatch.setenv("CAYU_CLOUD_API_URL", _INSTALL)
+    monkeypatch.setenv("CAYU_CLOUD_API_KEY", "key-from-environment")
+
+    assert main(["cloud", "whoami"]) == 0
+
+    capsys.readouterr()
+    assert calls == [(_INSTALL, "key-from-environment")]
+
+
 def test_eval_commands_protect_an_install_context_s_login(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],

@@ -335,7 +335,7 @@ def test_cloud_deploy_does_not_follow_saved_nonproduction_url(
     }
 
 
-def test_cloud_deploy_uses_production_despite_environment_endpoint(
+def test_cloud_deploy_refuses_an_environment_endpoint_the_login_is_not_for(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -388,11 +388,16 @@ def test_cloud_deploy_uses_production_despite_environment_endpoint(
                 "--no-wait",
             ]
         )
-        == 0
+        == 2
     )
 
-    assert deployments == ["https://cloud.cayu.dev"]
-    assert json.loads(capsys.readouterr().out)["operation"] == "deploy"
+    assert deployments == []
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert error["category"] == "context_api_mismatch"
+    assert error["message"].startswith(
+        "CAYU_CLOUD_API_URL names https://staging-cloud.example.test, but the saved login is "
+        f"for {cloud_cli._PRODUCTION_API_URL}."
+    )
 
 
 def test_workos_login_refresh_and_logout_power_normal_cloud_commands(

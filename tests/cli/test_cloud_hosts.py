@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ import pytest
 from cayu.cli import cloud as cloud_cli
 from cayu.cli import main
 from cayu.cli._cloud_api import CloudApiClient
+from cayu.cli._cloud_auth import CloudAuthCredentials, CloudAuthStore
 from cayu.cli._cloud_hosts import _shared_wildcard
 
 _Answer = httpx.Response | Callable[[httpx.Request], httpx.Response]
@@ -56,6 +58,7 @@ def network(
     # No login, context or key: the command must work before anyone signs in.
     monkeypatch.setenv("CAYU_CLOUD_CONFIG", str(tmp_path / "config" / "config.json"))
     for name in (
+        "CAYU_CLOUD_AUTH",
         "CAYU_CLOUD_CONTEXT",
         "CAYU_CLOUD_API_URL",
         "CAYU_CLOUD_API_KEY",
@@ -348,15 +351,20 @@ def test_the_login_help_points_at_the_hosts_command(capsys: pytest.CaptureFixtur
 def test_an_agent_lookup_on_another_cloud_than_the_listed_one_is_refused(
     network, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A saved production login stays on production whatever CAYU_CLOUD_API_URL names.
-    monkeypatch.setenv("CAYU_CLOUD_API_URL", "https://cloud.example.com")
-    monkeypatch.setattr(
-        cloud_cli,
-        "_cloud_client",
-        lambda *_args, **_kwargs: CloudApiClient(
-            api_url="https://cloud.cayu.dev", api_key="login-token"
-        ),
+    # The saved login is for the default Cloud URL, and CAYU_CLOUD_API_URL names another.
+    CloudAuthStore().save(
+        CloudAuthCredentials(
+            api_url=cloud_cli._PRODUCTION_API_URL,
+            workos_api_hostname="auth.example.com",
+            workos_client_id="client_test",
+            access_token="access-token",
+            refresh_token="refresh-token",
+            expires_at=time.time() + 3600,
+            organization_id="org_test",
+            user_id="user_test",
+        )
     )
+    monkeypatch.setenv("CAYU_CLOUD_API_URL", "https://cloud.example.com")
     fake = network(_portal("cloud.example.com"))
 
     code = main(["cloud", "hosts", "--application", "my-agent", "--json"])
@@ -369,6 +377,9 @@ def test_an_agent_lookup_on_another_cloud_than_the_listed_one_is_refused(
     ]
     (agents,) = output["result"]["not_listed"]
     assert agents["category"] == "context_api_mismatch"
-    assert "https://cloud.cayu.dev, not to https://cloud.example.com" in agents["reason"]
-    # Nothing was asked of the other Cloud.
+    assert (
+        "names https://cloud.example.com, but the saved login is for "
+        f"{cloud_cli._PRODUCTION_API_URL}" in agents["reason"]
+    )
+    # Nothing was asked of the default Cloud.
     assert [request.url.host for request in fake.requests] == ["cloud.example.com"]

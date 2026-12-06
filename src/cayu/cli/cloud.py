@@ -3597,6 +3597,10 @@ def _use_organization(arguments: argparse.Namespace, organization_id: str) -> di
             "use an API key of that Organization.",
         )
     _require_login_for(store.load(), api_url=api_url)
+    if context_path is None:
+        _require_default_cloud_address(
+            _configured_cloud_api_url(arguments, context=None, context_path=None)
+        )
     credentials = switch_cloud_organization(
         store, organization_id, timeout_seconds=arguments.timeout_seconds
     )
@@ -3642,22 +3646,14 @@ def _hosts(arguments: argparse.Namespace) -> dict[str, Any]:
     if arguments.application is not None:
 
         def lookup() -> str:
+            # `_cloud_client` acts on the Cloud this lists or refuses (`context_api_mismatch`),
+            # so the Agent's hosts are never another install's.
             client = _cloud_client(
                 arguments,
                 context=context,
                 context_path=context_path,
                 organization=arguments._cloud_organization,
             )
-            # A saved login acts on the Cloud it was made for, which CAYU_CLOUD_API_URL doesn't
-            # change; an Agent looked up there would mix two installs' hosts in one list.
-            signed_in_at = _normalized_api_url(client.api_url)
-            if signed_in_at != api_url:
-                raise CloudCommandError(
-                    "context_api_mismatch",
-                    f"Looking up the Agent would sign in to {signed_in_at}, not to {api_url}, "
-                    f"whose hosts this lists. Sign in to {api_url} with `cayu cloud login "
-                    "--api-url URL`, or select its context, and run this again.",
-                )
             return agent_address(client, _application_id(client, arguments.application))
 
     return hosts_command(
@@ -3824,6 +3820,21 @@ def _require_login_for(
             + (" to sign in to production." if api_url == _PRODUCTION_API_URL else "."),
         )
     return credentials
+
+
+def _require_default_cloud_address(configured_api_url: str | None) -> None:
+    """Refuse a `CAYU_CLOUD_API_URL` other than `_PRODUCTION_API_URL`, the default Cloud URL
+    that the saved login without a context is for; ``configured_api_url`` is in its one
+    spelling (`_normalized_api_url`)."""
+
+    if configured_api_url is None or configured_api_url == _PRODUCTION_API_URL:
+        return
+    raise CloudAuthError(
+        "context_api_mismatch",
+        f"CAYU_CLOUD_API_URL names {configured_api_url}, but the saved login is for "
+        f"{_PRODUCTION_API_URL}. Sign in to {configured_api_url} with "
+        f"`{_login_command(configured_api_url)}`, or select its context, and run this again.",
+    )
 
 
 def _login_command(api_url: str) -> str:
@@ -8408,7 +8419,12 @@ def _cloud_client(
         )
 
     auth_store = CloudAuthStore()
-    if auth_store.load() is not None:
+    saved = auth_store.load()
+    if saved is not None:
+        # The saved login without a context is for the default Cloud URL: one made for another
+        # Cloud is refused first, so the address refusal below names the Cloud it is really for.
+        _require_login_for(saved, api_url=_PRODUCTION_API_URL)
+        _require_default_cloud_address(configured_api_url)
         return _login_client(
             arguments, auth_store, api_url=_PRODUCTION_API_URL, organization=organization
         )
