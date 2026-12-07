@@ -200,6 +200,9 @@ from cayu.cli._cloud_team import (
     organization_changes_command,
     team_command,
 )
+from cayu.cli._cloud_tool_guards import AGENT_WRITES as TOOL_GUARD_AGENT_WRITES
+from cayu.cli._cloud_tool_guards import WRITES as TOOL_GUARD_WRITES
+from cayu.cli._cloud_tool_guards import add_tool_guards_parser, tool_guards_command
 from cayu.cli._cloud_writes import CloudWriteError
 from cayu.cli._output import terminal_safe
 
@@ -294,6 +297,13 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
     **{("ai-connections", action): "organization" for action in AI_CONNECTION_WRITES},
     **{("features", action): "organization" for action in FEATURE_WRITES},
     **{("organizations", "limits", action): "organization" for action in ORGANIZATION_LIMIT_WRITES},
+    # An exemption changes one Agent's, so its recorded home is checked like other Agent writes.
+    **{
+        ("organizations", "tool-guards", action): (
+            "agent" if action in TOOL_GUARD_AGENT_WRITES else "organization"
+        )
+        for action in TOOL_GUARD_WRITES
+    },
     # Ending a grant removes one Agent's fork controller.
     **{("reach", action): "agent" for action in REACH_WRITES},
     # An optional --application names the Agent a Gateway change acts on.
@@ -1236,6 +1246,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     use.add_argument("organization_id", metavar="ORG_ID")
     add_organization_changes_parsers(organization_commands)
     add_organization_limits_parser(organization_commands)
+    add_tool_guards_parser(organization_commands)
     commands.add_parser(
         "logout",
         help="Delete the local login.",
@@ -2728,8 +2739,8 @@ def _requested_storage_acknowledgement(publication_error: dict[str, Any]) -> tup
 
 
 # Commands that don't act in one Organization of Cayu Cloud: `--organization` is refused there,
-# and CAYU_CLOUD_ORGANIZATION ignored. `organizations limits` is the exception among
-# `organizations`: it reads and sets the acting Organization's own limits.
+# and CAYU_CLOUD_ORGANIZATION ignored. `organizations limits` and `organizations tool-guards` are
+# the exceptions among `organizations`: they read and set the acting Organization's own.
 _COMMANDS_OUTSIDE_AN_ORGANIZATION = frozenset(
     {"access-requests", "context", "evidence", "init", "login", "logout", "organizations"}
 )
@@ -2738,7 +2749,7 @@ _COMMANDS_OUTSIDE_AN_ORGANIZATION = frozenset(
 def _acts_outside_an_organization(arguments: argparse.Namespace) -> bool:
     return arguments.command in _COMMANDS_OUTSIDE_AN_ORGANIZATION and not (
         arguments.command == "organizations"
-        and getattr(arguments, "organization_command", None) == "limits"
+        and getattr(arguments, "organization_command", None) in {"limits", "tool-guards"}
     )
 
 
@@ -3073,6 +3084,12 @@ def _client_command(
     if arguments.command == "organizations":
         if arguments.organization_command == "limits":
             return organization_limits_command(arguments, client=client)
+        if arguments.organization_command == "tool-guards":
+            return tool_guards_command(
+                arguments,
+                client=client,
+                application_id=lambda reference: _application_id(client, reference),
+            )
         if arguments.organization_command in ORGANIZATION_CHANGES:
             return organization_changes_command(arguments, client=client)
         return {"operation": "organizations", "result": _organizations(client)}

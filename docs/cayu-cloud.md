@@ -29,6 +29,8 @@ top-level commands are:
   `organizations create|rename|add-member` to [create and staff them](#creating-organizations);
 - `organizations limits show|set` for the Organization's
   [limits, what its Agents use against them, and its ceilings](#limits-and-ceilings);
+- `organizations tool-guards show|set|exempt|unexempt|dry-run` for the
+  [tool guards its Releases must keep](#tool-guards);
 - `team members|roles|invitations|invite|revoke|set-role|remove` for
   [the Organization's members and invitations](#members-and-invitations), and
   `team people|agent-people|set-agent-people` for [who works with each Agent](#an-agents-people);
@@ -1486,8 +1488,8 @@ refresh token) is kept beside the login until it is about to expire, so the next
 need no exchange; `logout` deletes it. An empty or malformed `CAYU_CLOUD_ORGANIZATION` is
 refused (`invalid_input`) rather than ignored. Commands about the login itself (`login`,
 `logout`, `organizations`, `context`) and `access-requests`, which acts in no one Organization,
-ignore the variable and refuse the flag; `organizations limits` acts in an
-Organization like any other command and takes them. An Organization
+ignore the variable and refuse the flag; `organizations limits` and `organizations tool-guards`
+act in an Organization like any other command and take them. An Organization
 API key can't act in another Organization: naming another one is refused with
 `organization_mismatch`. The variable applies to `cayu cloud` only; `cayu inbox`, `cayu session`
 and `cayu task` act where the login or context does.
@@ -1630,6 +1632,44 @@ dollars with `invalid_ceiling`. A Cloud from before ceilings gives
 `organization_ceilings_unsupported`, and nothing changes. Like every change, `set` first says
 which Organization it acts in.
 
+### Tool guards
+
+An admin of the Organization can have Cayu Cloud refuse a Release that leaves a tool unguarded:
+
+```console
+cayu cloud organizations tool-guards show
+cayu cloud organizations tool-guards dry-run
+cayu cloud organizations tool-guards set --external-tools-guarded on --untrusted-sources-tainted on
+cayu cloud organizations tool-guards exempt --application billing --tool send_email --reason "Sends only to the team's inbox."
+cayu cloud organizations tool-guards unexempt --application billing --tool send_email
+```
+
+There are two guards. `external_tools_guarded` refuses a Release while a tool with an external
+effect could run without a person's approval (`cayu check` reports `EXTERNAL_TOOL_UNGUARDED`, and a
+tool decided by a custom policy counts too). `untrusted_sources_tainted` refuses one while a tool
+that brings outside content into a session is not a taint source protecting those tools
+(`UNTRUSTED_SOURCE_UNTAINTED`). Cloud runs `cayu check --tag security --json` in each Release's
+image and decides from what it reports. A refusal fails the Release with `tool_guard_refused`,
+naming each tool, its agent, the guard and who turned it on. A Release Cloud can't check for a
+guard that is on (its check couldn't run, or its `cayu` can't report the guard's diagnostic) is
+admitted with a warning instead, recorded as `admitted_unchecked` with the reason, on the
+Release's activity and in the `tool_guard` field of its read by id.
+
+`show` reads `GET /v1/organization/tool-guards`: which guards are on and who turned each on (an
+admin, or the install's operator for every Organization), and each exemption with its reason and
+who made it. It needs a developer or an admin, or an API key that can read. `set` turns guards on
+or off (`PUT /v1/organization/tool-guards`); a guard it doesn't name keeps its setting, and one
+the operator requires can't be turned off (`tool_guard_required_by_install`). Releases already
+running keep running; each Agent's next Release is checked. `exempt` exempts one tool of one Agent,
+with a reason, replacing an earlier exemption of that tool, and `unexempt` removes it
+(`exemption_not_found` when there is none); an exemption doesn't lift a guard the operator
+requires. `dry-run` changes nothing: it lists each Agent's selected Release and what the guards it
+names (both, when it names neither) would do with it, from what Cloud kept when it admitted the
+Release: `refused`, with each tool behind the refusal; `admitted unchecked`, with each guard Cloud
+couldn't check and why; or `admitted`. One admitted before Cloud ran the check is `not checked`.
+Everything but `show` needs a signed-in admin of the Organization (`cayu cloud login`). A Cloud
+from before tool guards gives `tool_guards_unsupported`, and nothing changes.
+
 ### Where an Agent deploys
 
 A command that changes something first says, on standard error, which Organization it acts in
@@ -1645,7 +1685,8 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `eval run|baseline`, `eval runs cancel`,
 `api-keys create|revoke`, `team invite|revoke|set-role|remove|set-agent-people`, `reach end|rotate`,
 `gateway keys create|rotate|restrict|revoke`,
-`gateway models set`, `gateway limits set|alerts`, `organizations limits set` and
+`gateway models set`, `gateway limits set|alerts`, `organizations limits set`,
+`organizations tool-guards set|exempt|unexempt` and
 `connections add|connect|authorize|agents|binding|rotate|remove|bind|unbind|approve|decline` and
 `connectors personal`. Commands that
 only read say nothing.
