@@ -5584,6 +5584,8 @@ class RecoveryCoordinator:
                 metadata=self._secret_redactor.redact_json_values(request.metadata),
             )
             if gate_continuation is not None:
+                target_checkpoint.pop("foreground_child_wait", None)
+                target_checkpoint.pop("foreground_child_terminal", None)
                 target_checkpoint["foreground_parent_continuation"] = gate_continuation
             from cayu.sessions._foreground_child_checkpoint import (
                 FOREGROUND_CHILD_POST_ACTION_CONTINUATION_KEY,
