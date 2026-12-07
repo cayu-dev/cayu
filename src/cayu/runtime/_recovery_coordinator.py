@@ -9642,9 +9642,7 @@ class RecoveryCoordinator:
             )
             if result is None:
                 continue
-            tool_call = runtime_records.ToolCallRequest(
-                id=call.tool_call_id, name=call.tool_name, arguments=arguments
-            )
+            tool_call = approval_support.tool_call_request_from_pending(call, arguments=arguments)
             event = Event(
                 type=EventType.TOOL_CALL_FAILED
                 if result.is_error
