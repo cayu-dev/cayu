@@ -177,6 +177,9 @@ _REPORTED_API_REFUSALS = frozenset(
         (422, "over_organization_ceiling"),
         # `cayu cloud organizations limits set`: an amount that isn't a ceiling.
         (422, "invalid_ceiling"),
+        # `cayu cloud organizations telemetry enable` where the install runs no collector; the
+        # message names the install's setting.
+        (409, "telemetry_not_offered"),
         # `cayu cloud organizations tool-guards`: a guard the install's operator requires, which
         # its message names, and an exemption that isn't there.
         (409, "tool_guard_required_by_install"),

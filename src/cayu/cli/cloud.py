@@ -129,6 +129,11 @@ from cayu.cli._cloud_organization_limits import (
     add_organization_limits_parser,
     organization_limits_command,
 )
+from cayu.cli._cloud_organization_telemetry import WRITES as ORGANIZATION_TELEMETRY_WRITES
+from cayu.cli._cloud_organization_telemetry import (
+    add_organization_telemetry_parser,
+    organization_telemetry_command,
+)
 from cayu.cli._cloud_private_state import write_private_json as _write_private_json
 from cayu.cli._cloud_project import (
     CloudSourceInputsError,
@@ -298,6 +303,10 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
     **{("ai-connections", action): "organization" for action in AI_CONNECTION_WRITES},
     **{("features", action): "organization" for action in FEATURE_WRITES},
     **{("organizations", "limits", action): "organization" for action in ORGANIZATION_LIMIT_WRITES},
+    **{
+        ("organizations", "telemetry", action): "organization"
+        for action in ORGANIZATION_TELEMETRY_WRITES
+    },
     # An exemption changes one Agent's, so its recorded home is checked like other Agent writes.
     **{
         ("organizations", "tool-guards", action): (
@@ -1247,6 +1256,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     use.add_argument("organization_id", metavar="ORG_ID")
     add_organization_changes_parsers(organization_commands)
     add_organization_limits_parser(organization_commands)
+    add_organization_telemetry_parser(organization_commands)
     add_tool_guards_parser(organization_commands)
     commands.add_parser(
         "logout",
@@ -2741,8 +2751,9 @@ def _requested_storage_acknowledgement(publication_error: dict[str, Any]) -> tup
 
 
 # Commands that don't act in one Organization of Cayu Cloud: `--organization` is refused there,
-# and CAYU_CLOUD_ORGANIZATION ignored. `organizations limits` and `organizations tool-guards` are
-# the exceptions among `organizations`: they read and set the acting Organization's own.
+# and CAYU_CLOUD_ORGANIZATION ignored. `organizations limits`, `organizations telemetry` and
+# `organizations tool-guards` are the exceptions among `organizations`: they read and set the
+# acting Organization's own.
 _COMMANDS_OUTSIDE_AN_ORGANIZATION = frozenset(
     {"access-requests", "context", "evidence", "init", "login", "logout", "organizations"}
 )
@@ -2751,7 +2762,8 @@ _COMMANDS_OUTSIDE_AN_ORGANIZATION = frozenset(
 def _acts_outside_an_organization(arguments: argparse.Namespace) -> bool:
     return arguments.command in _COMMANDS_OUTSIDE_AN_ORGANIZATION and not (
         arguments.command == "organizations"
-        and getattr(arguments, "organization_command", None) in {"limits", "tool-guards"}
+        and getattr(arguments, "organization_command", None)
+        in {"limits", "telemetry", "tool-guards"}
     )
 
 
@@ -3086,6 +3098,8 @@ def _client_command(
     if arguments.command == "organizations":
         if arguments.organization_command == "limits":
             return organization_limits_command(arguments, client=client)
+        if arguments.organization_command == "telemetry":
+            return organization_telemetry_command(arguments, client=client)
         if arguments.organization_command == "tool-guards":
             return tool_guards_command(
                 arguments,

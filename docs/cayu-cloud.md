@@ -29,6 +29,8 @@ top-level commands are:
   `organizations create|rename|add-member` to [create and staff them](#creating-organizations);
 - `organizations limits show|set` for the Organization's
   [limits, what its Agents use against them, and its ceilings](#limits-and-ceilings);
+- `organizations telemetry show|enable|disable` for whether its Agents
+  [send their traces and counts to the install](#agent-telemetry);
 - `organizations tool-guards show|set|exempt|unexempt|dry-run` for the
   [tool guards its Releases must keep](#tool-guards);
 - `team members|roles|invitations|invite|revoke|set-role|remove` for
@@ -1501,7 +1503,8 @@ refresh token) is kept beside the login until it is about to expire, so the next
 need no exchange; `logout` deletes it. An empty or malformed `CAYU_CLOUD_ORGANIZATION` is
 refused (`invalid_input`) rather than ignored. Commands about the login itself (`login`,
 `logout`, `organizations`, `context`) and `access-requests`, which acts in no one Organization,
-ignore the variable and refuse the flag; `organizations limits` and `organizations tool-guards`
+ignore the variable and refuse the flag; `organizations limits`, `organizations telemetry` and
+`organizations tool-guards`
 act in an Organization like any other command and take them. An Organization
 API key can't act in another Organization: naming another one is refused with
 `organization_mismatch`. The variable applies to `cayu cloud` only; `cayu inbox`, `cayu session`
@@ -1645,6 +1648,33 @@ dollars with `invalid_ceiling`. A Cloud from before ceilings gives
 `organization_ceilings_unsupported`, and nothing changes. Like every change, `set` first says
 which Organization it acts in.
 
+### Agent telemetry
+
+Where the Cayu Cloud install runs a telemetry collector, an admin of the Organization can have its
+Agents send their traces and counts (tool calls, approvals, policy blocks, limit refusals, model
+tokens and time) to it; the install forwards them to its monitoring:
+
+```console
+cayu cloud organizations telemetry show
+cayu cloud organizations telemetry enable
+cayu cloud organizations telemetry disable
+```
+
+`show` reads `GET /v1/organization/telemetry`: whether an admin turned it on, whether the install
+offers it, whether the Agents send (both), and who changed it last. It needs a developer or an
+admin, or an API key that can read. `enable` and `disable` set it (`PUT
+/v1/organization/telemetry`) and need a signed-in admin of the Organization (`cayu cloud login`);
+an API key is refused. Turning it on where the install runs no collector is refused with
+`telemetry_not_offered`. Each Agent takes the change at its next publication (a deploy, a
+rollback or an environment rollout): its web, worker and schedule processes get
+`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` naming the
+Organization, the Agent and the Release. Nothing is sent unless the Agent's app builds an
+OpenTelemetry sink and its exporters from those variables
+([OpenTelemetry metrics](opentelemetry-metrics.md) shows the sink and the exporter); the install's
+collector names the Organization, Agent and Release itself, whatever the Agent sends. A Cloud
+from before the setting gives `organization_telemetry_unsupported`, and nothing changes. Like
+every change, `enable` and `disable` first say which Organization they act in.
+
 ### Tool guards
 
 An admin of the Organization can have Cayu Cloud refuse a Release that leaves a tool unguarded:
@@ -1699,6 +1729,7 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `api-keys create|revoke`, `team invite|revoke|set-role|remove|set-agent-people`, `reach end|rotate`,
 `gateway keys create|rotate|restrict|revoke`,
 `gateway models set`, `gateway limits set|alerts`, `organizations limits set`,
+`organizations telemetry enable|disable`,
 `organizations tool-guards set|exempt|unexempt` and
 `connections add|connect|authorize|agents|binding|rotate|remove|bind|unbind|approve|decline` and
 `connectors personal`. Commands that
