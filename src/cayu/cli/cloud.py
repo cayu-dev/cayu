@@ -5032,6 +5032,13 @@ def _deploy(
         result["deploy_check"] = deploy_check
     if running_tasks is not None:
         result["running_tasks"] = running_tasks
+    if not arguments.no_wait:
+        # Followed past its admission, the Release has the tool guards' decision, if any.
+        tool_guard = _release_tool_guard(
+            client, application_id=str(application["id"]), release=deployment
+        )
+        if tool_guard is not None:
+            result["tool_guard"] = tool_guard
     safe_result = recorder.redact(result)
     response: dict[str, Any] = {
         "evidence_id": None,
@@ -5049,6 +5056,7 @@ def _deploy(
         # A rerun that found the release already selected replaced no worker.
         replaced=selected_before != deployment.get("id"),
     )
+    warnings.extend(_tool_guard_warnings(result))
     if warnings:
         response["warnings"] = warnings
     try:
@@ -5167,6 +5175,41 @@ def _deploy_handoff_warnings(
             warnings.append(notice)
     warnings.extend(drain_warnings(service, replaced_by=str(deployment.get("id"))))
     return warnings
+
+
+def _release_tool_guard(
+    client: CloudApiClient, *, application_id: str, release: dict[str, Any]
+) -> dict[str, Any] | None:
+    """The Organization's tool guards' decision at the Release's admission, as its read by id
+    answers it (`tool_guard`): the one ``release`` carries, else read once, best effort, since
+    Cloud's other Release answers carry null. None when no guard was on, or Cloud predates tool
+    guards, whose answers have no such field and so are never read again for it."""
+
+    if "tool_guard" not in release:
+        return None
+    decision = release.get("tool_guard")
+    if isinstance(decision, dict):
+        return decision
+    try:
+        read = client.request(
+            "GET", f"/v1/applications/{application_id}/deployments/{release['id']}"
+        )
+    except (CloudApiError, CloudAuthError):
+        # The deploy has already succeeded; only the warning is lost.
+        return None
+    decision = read.get("tool_guard") if isinstance(read, dict) else None
+    return decision if isinstance(decision, dict) else None
+
+
+def _tool_guard_warnings(release: dict[str, Any]) -> list[str]:
+    """Cloud's warning for each tool guard it couldn't check the Release for, so admitted it
+    unchecked (`tool_guard.warnings`); none for a Cloud without the field."""
+
+    decision = release.get("tool_guard")
+    warnings = decision.get("warnings") if isinstance(decision, dict) else None
+    if not isinstance(warnings, list):
+        return []
+    return [item for item in warnings if isinstance(item, str) and item]
 
 
 def _release_handoff_warnings(
@@ -6040,7 +6083,10 @@ def _deployment(
     if arguments.deployment_command == "status":
         result = client.request("GET", base)
         _deployment_status(result)
-        warnings = _release_handoff_warnings(client, application_id=application_id, release=result)
+        warnings = [
+            *_tool_guard_warnings(result),
+            *_release_handoff_warnings(client, application_id=application_id, release=result),
+        ]
         if warnings:
             return {"operation": "deployment.status", "result": result, "warnings": warnings}
     elif arguments.deployment_command == "discard":

@@ -570,6 +570,17 @@ worker. A candidate release (`--no-promote`) lists the tasks for its later promo
 (`result.running_tasks.candidate`). An Agent with no selected release skips the check.
 Reading an asleep Agent wakes its web process.
 
+### A release the tool guards couldn't check
+
+When the Organization keeps tool guards, Cayu Cloud decides each release against them when it
+admits it, and keeps the decision in the `tool_guard` field of the release's read by id. A
+release it couldn't check for a guard that is on (its check couldn't run, or its `cayu` can't
+report the guard's diagnostic) is admitted with one warning per guard, saying why. Once it has
+followed the release past its admission, `cayu cloud deploy` reads that decision and adds its
+warnings to the JSON `warnings`, with the decision in `result.tool_guard`; `cayu cloud
+deployment status` does the same from the release it reads. A Cayu Cloud without tool guards
+answers no field, and nothing is added; `--no-wait` doesn't read it.
+
 ### Schedules
 
 `expression` uses Amazon EventBridge Scheduler's syntax and is evaluated in UTC, or in
