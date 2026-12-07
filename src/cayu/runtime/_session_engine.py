@@ -6395,10 +6395,11 @@ class SessionEngine(BeforeStopPolicies):
             raise ValueError(
                 "Initial model-step identity and step number must be supplied together."
             )
+        # Consumed steps may exceed a tighter limit adopted at approval resolution.
+        # The model loop enforces that limit without granting another model step.
         if completed_tool_round_model_step is not None and (
             type(completed_tool_round_model_step) is not int
             or completed_tool_round_model_step < 1
-            or (max_steps is not None and completed_tool_round_model_step > max_steps)
             or initial_model_step_identity is not None
         ):
             raise ValueError("Completed tool-round step conflicts with continuation bounds.")

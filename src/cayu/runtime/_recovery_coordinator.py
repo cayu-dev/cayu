@@ -3818,9 +3818,7 @@ class RecoveryCoordinator:
                 start_task_on_enter=False,
                 release_run_fence_on_exit=False,
                 run_limit_accounting=run_limit_accounting,
-                completed_tool_round_model_step=_completed_tool_round_model_step(
-                    model_step, max_steps=semantics.max_steps
-                ),
+                completed_tool_round_model_step=_completed_tool_round_model_step(model_step),
                 previous_tool_exposure_profile_id=_continued_tool_exposure_profile_id(
                     tool_exposure
                 ),
@@ -3914,7 +3912,6 @@ class RecoveryCoordinator:
             effective_retry_policy=self._effective_retry_policy,
             ceiling=ceiling,
         )
-        effective_max_steps = invocation_semantics.max_steps
         effective_limits = invocation_semantics.limits
         effective_budget_limits = invocation_semantics.budget_limits
         effective_retry_policy = invocation_semantics.retry_policy
@@ -4509,9 +4506,7 @@ class RecoveryCoordinator:
                 ),
                 close_publication_id=f"user-input-close:{pending.input_id}",
                 request_metadata=self._secret_redactor.redact_json_values(response.metadata),
-                completed_model_step=_completed_tool_round_model_step(
-                    pending.model_step, max_steps=effective_max_steps
-                ),
+                completed_model_step=_completed_tool_round_model_step(pending.model_step),
             )
             if marker is not None:
                 target_checkpoint[FOREGROUND_CHILD_POST_ACTION_CONTINUATION_KEY] = marker
@@ -4820,7 +4815,6 @@ class RecoveryCoordinator:
             effective_retry_policy=self._effective_retry_policy,
             ceiling=ceiling,
         )
-        effective_max_steps = invocation_semantics.max_steps
         effective_limits = invocation_semantics.limits
         effective_budget_limits = invocation_semantics.budget_limits
         effective_retry_policy = invocation_semantics.retry_policy
@@ -5606,9 +5600,7 @@ class RecoveryCoordinator:
                 ),
                 close_publication_id=f"approval-close:{pending_approval.approval_id}",
                 request_metadata=self._secret_redactor.redact_json_values(request.metadata),
-                completed_model_step=_completed_tool_round_model_step(
-                    durable_round.model_step, max_steps=effective_max_steps
-                ),
+                completed_model_step=_completed_tool_round_model_step(durable_round.model_step),
             )
             if marker is not None:
                 target_checkpoint[FOREGROUND_CHILD_POST_ACTION_CONTINUATION_KEY] = marker

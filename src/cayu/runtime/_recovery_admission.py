@@ -105,9 +105,10 @@ if TYPE_CHECKING:
     from cayu.runtime._pending_profile_adoption import PendingProfileAdoption
 
 
-def _completed_tool_round_model_step(step: int | None, *, max_steps: int | None) -> int:
+def _completed_tool_round_model_step(step: int | None) -> int:
     """Retain consumed allowance from the authenticated pending round."""
-    if type(step) is not int or step < 1 or (max_steps is not None and step > max_steps):
+    # An adopted step limit bounds future work, not already-consumed evidence.
+    if type(step) is not int or step < 1:
         raise RuntimeError("Tool-round continuation has no valid consumed model-step evidence.")
     return step
 
@@ -800,8 +801,7 @@ class RecoveryAdmission:
             release_run_fence_on_exit=False,
             run_limit_accounting=continued_run_limit_accounting,
             completed_tool_round_model_step=_completed_tool_round_model_step(
-                pending_round.model_step if completed_model_step is None else completed_model_step,
-                max_steps=invocation_semantics.max_steps,
+                pending_round.model_step if completed_model_step is None else completed_model_step
             ),
             previous_tool_exposure_profile_id=(
                 _continued_tool_exposure_profile_id(pending_round.tool_exposure)
