@@ -6367,6 +6367,7 @@ class SessionEngine(BeforeStopPolicies):
             raise RuntimeError("Routed invocation requires its resolved candidate configuration.")
         budget_policy = invocation_context.budget_policy
         request_loop_policies = invocation_context.request_loop_policies
+        self._foreground_gate_policy_owner.retain_invocation(invocation_context)
         # Deep defense for internal recovery callers. Public entry points
         # validate before claiming mutable session ownership.
         require_secret_free_structured_output_spec(

@@ -6,7 +6,7 @@ Only the private child-terminal entrance may use those digests with this project
 """
 
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from cayu._validation import canonical_durable_json_bytes
 from cayu.approvals.tools import ToolApprovalRequest
@@ -33,6 +33,10 @@ from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.records import Session
 from cayu.sessions.store import SessionStore
 
+if TYPE_CHECKING:
+    from cayu.runtime._invocation_lifecycle import InvocationContext
+    from cayu.sessions._execution_profile_checkpoint import ActiveInvocationExecutionProfile
+
 
 def _key(kind: str, action_id: str, resolution_digest: str) -> str:
     return f"foreground-gate:{kind}:{action_id}:{resolution_digest}"
@@ -48,7 +52,26 @@ class ForegroundGatePolicyOwner:
 
     def __init__(self) -> None:
         self._policies: dict[tuple[str, ...], tuple[LoopPolicy, ...]] = {}
+        self._invocation_policies: dict[tuple[str, str, str], tuple[LoopPolicy, ...]] = {}
         self._wait_policies: dict[tuple[str, str, str], tuple[LoopPolicy, ...]] = {}
+
+    def retain_invocation(self, context: "InvocationContext") -> None:
+        """Keep validated executable policies across unresolved recovery attempts."""
+        if context.request_loop_policies:
+            self._invocation_policies[
+                (
+                    context.binding.session_instance_id,
+                    context.active_profile.interaction_id,
+                    context.profile.fingerprint,
+                )
+            ] = context.request_loop_policies
+
+    def for_invocation(
+        self, session: Session, profile: "ActiveInvocationExecutionProfile"
+    ) -> tuple[LoopPolicy, ...]:
+        return self._invocation_policies.get(
+            (session.instance_id, profile.interaction_id, profile.profile.fingerprint), ()
+        )
 
     @staticmethod
     def _wait_identity(session: Session, wait: ForegroundChildWait) -> tuple[str, str, str]:
@@ -103,6 +126,9 @@ class ForegroundGatePolicyOwner:
                 del self._policies[identity]
 
     def release_interaction(self, *, session: Session, interaction_id: str) -> None:
+        for identity in tuple(self._invocation_policies):
+            if identity[:2] == (session.instance_id, interaction_id):
+                del self._invocation_policies[identity]
         for identity in tuple(self._wait_policies):
             if identity[:2] == (session.instance_id, interaction_id):
                 del self._wait_policies[identity]

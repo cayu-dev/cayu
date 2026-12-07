@@ -18,6 +18,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema  # noqa: TC002 - Pydantic needs this at runtime.
 
 from cayu._validation import (
     DURABLE_EVENT_LIMITS,
@@ -35,6 +36,7 @@ from cayu.runtime.execution_identity import (
     ExecutionProfileBehaviorIdentity,
     copy_execution_profile_behavior_identity,
 )
+from cayu.runtime.loop_policies import LoopPolicy, validate_loop_policies
 
 # A validated receipt becomes the reconciled call's terminal ToolResult, which
 # is published like a live result in one durable event. Its message, structured
@@ -458,9 +460,18 @@ class ToolEffectReconciliationRequest(BaseModel):
     hints. Continuation retains the existing invocation's limits unless a
     smaller step bound is supplied. Worker/handoff identities remain subject
     to the runtime's existing task-continuation admission.
+
+    For ordinary and approval-owned calls, omitted/None ``loop_policies`` reuse
+    policies retained for the live invocation; after restart, supply matching
+    policy objects explicitly. An empty tuple explicitly supplies no policies.
+    User-input-owned calls always use ``user_input_response.loop_policies``;
+    if top-level policies are also supplied, they must be the same objects in
+    the same order.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, hide_input_in_errors=True, arbitrary_types_allowed=True
+    )
 
     review_reference: HumanReviewReference | None = Field(default=None, repr=False)
     session_id: StrictStr
@@ -477,7 +488,16 @@ class ToolEffectReconciliationRequest(BaseModel):
     task_worker_id: StrictStr | None = None
     task_handoff_id: StrictStr | None = None
 
+    # Live collaborators are not serialized; see the ownership rules above.
+    loop_policies: SkipJsonSchema[tuple[LoopPolicy, ...] | None] = Field(
+        default=None, exclude=True, repr=False
+    )
     user_input_response: UserInputResponse | None = Field(default=None, repr=False)
+
+    @field_validator("loop_policies", mode="before")
+    @classmethod
+    def copy_loop_policies(cls, value) -> tuple[LoopPolicy, ...] | None:
+        return None if value is None else validate_loop_policies(value, field_name="loop_policies")
 
     @field_validator("user_input_response", mode="before")
     @classmethod
@@ -548,4 +568,14 @@ class ToolEffectReconciliationRequest(BaseModel):
             for name in ("tool_call_id", "tool_name", "idempotency_key")
         ):
             raise ValueError("Supplied receipt conflicts with the requested call.")
+        if self.user_input_response is not None and self.loop_policies is not None:
+            response_policies = self.user_input_response.loop_policies
+            if len(self.loop_policies) != len(response_policies) or any(
+                supplied is not expected
+                for supplied, expected in zip(self.loop_policies, response_policies, strict=True)
+            ):
+                raise ValueError(
+                    "User-input receipt recovery requires loop_policies to match "
+                    "user_input_response.loop_policies by object identity and order."
+                )
         return self

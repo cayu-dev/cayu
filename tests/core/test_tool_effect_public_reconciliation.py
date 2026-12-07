@@ -2044,3 +2044,217 @@ def test_public_reconciliation_cancellation_survives_cleanup_authority_read_fail
         caplog,
         capsys,
     )
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("approval", [False, True], ids=["ordinary", "approval"])
+def test_fresh_lookup_retains_restored_request_policies_after_not_found(
+    backend, approval, sqlite_resources
+):
+    from cayu.runtime import BeforeStopDecision, LoopPolicy
+    from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
+    from cayu.sessions.memory import InMemorySessionStore
+    from cayu.sessions.records import SessionStatus
+
+    async def scenario():
+        codec = PublicAuthorityAliasCodec(
+            PublicAuthorityAliasKeyring(active_key_id="test", keys={"test": SecretStr("A" * 43)})
+        )
+
+        def open_store():
+            return (
+                InMemorySessionStore(public_authority_alias_codec=codec)
+                if backend == "memory"
+                else sqlite_resources.own(
+                    SQLiteSessionStore(
+                        sqlite_resources.path("request-policies.db"),
+                        public_authority_alias_codec=codec,
+                    )
+                )
+            )
+
+        dispatches = []
+        lookups = []
+
+        class CompletionPolicy(LoopPolicy):
+            def __init__(self, version="1"):
+                self.version = version
+                self.calls = 0
+
+            @property
+            def execution_profile_identity(self):
+                return ExecutionProfileBehaviorIdentity(
+                    name="tests:lookup-completion-policy",
+                    behavior_version=self.version,
+                    implementation_version="1",
+                )
+
+            async def before_stop(self, context):
+                self.calls += 1
+                return BeforeStopDecision.complete()
+
+        class External(Tool):
+            spec = ToolSpec(
+                name="record",
+                effect=ToolEffect.EXTERNAL,
+                execution_profile_identity=ExecutionProfileBehaviorIdentity(
+                    name="tests:lookup-external-tool",
+                    behavior_version="1",
+                    implementation_version="1",
+                ),
+            )
+
+            async def run(self, ctx, args):
+                dispatches.append(ctx.idempotency_key)
+                raise ConnectionError("external acknowledgement lost")
+
+        class Reconciler:
+            async def reconcile(self, *, context, receipt):
+                lookups.append(context.tool_call_id)
+                if len(lookups) == 1:
+                    return ToolEffectReconciliationResult(
+                        outcome="not_found", observation="outcome_unknown"
+                    )
+                return ToolEffectReconciliationResult(
+                    outcome="completed",
+                    observation="sent",
+                    receipt=ToolEffectReceipt(
+                        receipt_id="lookup-receipt",
+                        receipt_schema="deployment",
+                        receipt_schema_version=1,
+                        tool_call_id=context.tool_call_id,
+                        tool_name=context.tool_name,
+                        idempotency_key=context.idempotency_key,
+                        outcome="completed",
+                        message="external operation confirmed",
+                        source="reconciler",
+                        observed_at=datetime(2026, 9, 9, tzinfo=UTC),
+                    ),
+                )
+
+        class Provider(_SequencedProvider):
+            @property
+            def execution_profile_identity(self):
+                return ExecutionProfileBehaviorIdentity(
+                    name="tests:lookup-provider",
+                    behavior_version="1",
+                    implementation_version="1",
+                )
+
+        provider = Provider(
+            [
+                _tool_call_response(7),
+                [
+                    ModelStreamEvent.text_delta("done"),
+                    ModelStreamEvent.completed({"finish_reason": "stop"}),
+                ],
+            ]
+        )
+        tool = External()
+        tool_policy = RequireApprovalPolicy() if approval else None
+        reconciler = Reconciler()
+
+        def app_for(store):
+            app = CayuApp(session_store=store, enable_logging=False)
+            app.register_provider(provider, default=True)
+            app.register_agent(
+                AgentSpec(name="assistant", model="fake-model"),
+                tools=[tool],
+                tool_policy=tool_policy,
+                tool_effect_reconcilers={
+                    "record": ToolEffectReconciliationRegistration(
+                        reconciler=reconciler, spec=_spec(supports_lookup=True)
+                    )
+                },
+            )
+            return app
+
+        store = open_store()
+        app = app_for(store)
+        policy = CompletionPolicy()
+        session_id = "lookup-request-policy"
+        try:
+            initial = [
+                event
+                async for event in app.run(
+                    RunRequest(
+                        session_id=session_id,
+                        agent_name="assistant",
+                        messages=[Message.text("user", "record the value")],
+                        loop_policies=(policy,),
+                    )
+                )
+            ]
+            if approval:
+                pending = (await store.load_checkpoint(session_id))["pending_tool_approval"]
+                initial = [
+                    event
+                    async for event in app.resolve_tool_approval(
+                        ToolApprovalRequest(
+                            session_id=session_id,
+                            approval_id=pending["approval_id"],
+                            tool_round_id=pending["tool_round_id"],
+                            tool_call_id=pending["tool_call_id"],
+                            decision=ToolApprovalDecision.APPROVE,
+                            loop_policies=(policy,),
+                        )
+                    )
+                ]
+            started = next(e for e in initial if e.type.value == "tool.call.started")
+            await app.aclose()
+            if backend == "sqlite":
+                store = open_store()
+            app = app_for(store)
+
+            async def target():
+                return await app.inspect_tool_effect(
+                    session_id,
+                    tool_round_id=started.payload["tool_round_id"],
+                    tool_call_id=started.payload["tool_call_id"],
+                )
+
+            inspected = await target()
+            for policies in (None, (), (CompletionPolicy("2"),)):
+                with pytest.raises(ExecutionProfileMismatchError, match="invocation_policies"):
+                    _ = [
+                        event
+                        async for event in app.reconcile_tool_effect(
+                            ToolEffectReconciliationRequest(
+                                **inspected.model_dump(), lookup=True, loop_policies=policies
+                            )
+                        )
+                    ]
+            assert not lookups
+            restored = CompletionPolicy()
+            _ = [
+                event
+                async for event in app.reconcile_tool_effect(
+                    ToolEffectReconciliationRequest(
+                        **inspected.model_dump(), lookup=True, loop_policies=(restored,)
+                    )
+                )
+            ]
+            assert len(lookups) == 1
+            assert (await store.load(session_id)).status is SessionStatus.INTERRUPTED
+            # A new optimistic-concurrency target is a fresh attempt, not observation replay.
+            fresh = await target()
+            assert fresh.expected_revision > inspected.expected_revision
+            _ = [
+                event
+                async for event in app.reconcile_tool_effect(
+                    ToolEffectReconciliationRequest(**fresh.model_dump(), lookup=True)
+                )
+            ]
+            assert len(lookups) == 2
+            assert len(dispatches) == 1
+            assert restored.calls == 1
+            assert policy.calls == 0
+            assert (await store.load(session_id)).status is SessionStatus.COMPLETED
+        finally:
+            await app.aclose()
+
+    async def run():
+        async with sqlite_resources:
+            await scenario()
+
+    asyncio.run(run())

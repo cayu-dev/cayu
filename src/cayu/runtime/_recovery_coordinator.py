@@ -1335,6 +1335,7 @@ class RecoveryCoordinator:
             budget_policy=budget_policy_snapshot,
             request_loop_policies=request_loop_policies,
         )
+        self._foreground_gate_policy_owner.retain_invocation(invocation_context)
         return execution_profile_snapshot, invocation_context, adoption, model_continuation_check
 
     async def resolve_user_input(
@@ -2856,6 +2857,17 @@ class RecoveryCoordinator:
             expected_revision=record.revision,
         )
 
+    async def _receipt_recovery_loop_policies(
+        self, session: Session, request: ToolEffectReconciliationRequest
+    ) -> tuple[LoopPolicy, ...]:
+        if request.loop_policies is not None:
+            return request.loop_policies
+        checkpoint = await self._session_store.load_checkpoint(session.id)
+        profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
+        if profile is None:
+            return ()
+        return self._foreground_gate_policy_owner.for_invocation(session, profile)
+
     async def recover_tool_approval_request(
         self,
         request: ToolApprovalRecoveryRequest | ToolEffectReconciliationRequest,
@@ -2900,7 +2912,9 @@ class RecoveryCoordinator:
                 return
             if replay is None and request.expected_run_epoch != loaded_session.run_epoch:
                 raise ToolEffectConflict("Receipt recovery has stale session authority.")
-            request_loop_policies = ()
+            request_loop_policies = await self._receipt_recovery_loop_policies(
+                loaded_session, request
+            )
             requested_structured_output = None
         elif type(request) is ToolApprovalRecoveryRequest:
             approval_id = request.approval_id
@@ -3360,7 +3374,9 @@ class RecoveryCoordinator:
                 raise ToolEffectConflict("Receipt recovery has stale session authority.")
             requested_round_id = request.tool_round_id
             requested_structured_output = None
-            request_loop_policies = ()
+            request_loop_policies = await self._receipt_recovery_loop_policies(
+                loaded_session, request
+            )
         elif type(request) is ToolRoundRecoveryRequest:
             requested_round_id = request.round_id
             requested_structured_output = request.structured_output
@@ -3547,6 +3563,7 @@ class RecoveryCoordinator:
                 invocation_semantics=invocation_semantics,
                 execution_profile_snapshot=execution_profile_snapshot,
                 budget_policy=budget_policy_snapshot,
+                request_loop_policies=request_loop_policies,
                 after_admission=after_admission,
             )
             async for event in recovery_stream:
@@ -7306,7 +7323,7 @@ class RecoveryCoordinator:
             authority: _IncompleteRecoveryClaimAuthority,
         ) -> InvocationContext:
             try:
-                return reconstruct_invocation_context(
+                context = reconstruct_invocation_context(
                     runtime_hooks=self._runtime_hooks,
                     loop_policies=self._loop_policies,
                     session=claimed_session,
@@ -7318,6 +7335,8 @@ class RecoveryCoordinator:
                     request_loop_policies=request_loop_policies,
                     recovery_claim_id=authority.claim_id,
                 )
+                self._foreground_gate_policy_owner.retain_invocation(context)
+                return context
             except BaseException as reconstruction_failure:
                 failure = reconstruction_failure
                 # Claiming is durable before invocation reconstruction. If
@@ -7969,6 +7988,7 @@ class RecoveryCoordinator:
         invocation_semantics: _RecoveryInvocationSemantics,
         execution_profile_snapshot: ActiveInvocationExecutionProfile,
         budget_policy: BudgetPolicy | None,
+        request_loop_policies: tuple[LoopPolicy, ...],
         after_admission: RecoveryMutationHook | None = None,
         participant_context: CollaborationAccessContext | None = None,
     ) -> AsyncGenerator[Event, None]:
@@ -7987,9 +8007,7 @@ class RecoveryCoordinator:
             registered_environment=registered_environment,
             execution_profile_snapshot=execution_profile_snapshot,
             budget_policy=budget_policy,
-            request_loop_policies=(
-                request.loop_policies if type(request) is ToolRoundRecoveryRequest else ()
-            ),
+            request_loop_policies=request_loop_policies,
             after_admission=after_admission,
         )
         if isinstance(claim, _ManualRecoveryInterruptionReplay):

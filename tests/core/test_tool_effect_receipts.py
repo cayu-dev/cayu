@@ -139,6 +139,67 @@ def test_user_input_receipt_request_rejects_hostile_review_without_diagnostics(c
     assert not caplog.records
 
 
+@pytest.mark.parametrize(
+    "request_indices,response_indices,valid",
+    [
+        (None, (), True),
+        (None, (0,), True),
+        ((), (), True),
+        ((), (0,), False),
+        ((0,), (), False),
+        ((0,), (0,), True),
+        ((0,), (1,), False),
+        ((0, 1), (1, 0), False),
+        ((0, 1), (0,), False),
+    ],
+)
+def test_user_input_receipt_request_requires_consistent_loop_policies(
+    request_indices, response_indices, valid
+) -> None:
+    from cayu.approvals.user_input import UserInputResponse
+    from cayu.runtime.loop_policies import LoopPolicy
+    from cayu.runtime.tool_effects import ToolEffectReconciliationRequest
+
+    class Policy(LoopPolicy):
+        def __eq__(self, other):
+            pytest.fail("Loop policies must be compared by object identity.")
+
+    policies = (Policy(), Policy())
+    response = UserInputResponse(
+        session_id="session",
+        input_id="input",
+        answer="yes",
+        loop_policies=tuple(policies[index] for index in response_indices),
+    )
+    fields = dict(
+        session_id="session",
+        session_instance_id="instance",
+        tool_round_id="round",
+        tool_call_id="call",
+        tool_name="deploy",
+        idempotency_key="key",
+        expected_run_epoch=1,
+        expected_revision=1,
+        lookup=True,
+        user_input_response=response,
+        loop_policies=None
+        if request_indices is None
+        else tuple(policies[index] for index in request_indices),
+    )
+    if not valid:
+        with pytest.raises(ValueError, match="user_input_response.loop_policies"):
+            ToolEffectReconciliationRequest(**fields)
+        return
+    request = ToolEffectReconciliationRequest(**fields)
+    assert request.user_input_response is not response
+    assert all(
+        actual is expected
+        for actual, expected in zip(
+            request.user_input_response.loop_policies, response.loop_policies, strict=True
+        )
+    )
+
+
 def test_mutated_valid_sibling_is_checked_even_when_another_field_is_invalid() -> None:
     unsafe = _receipt().model_copy(update={"schema_version": True, "integrity": {"bad": object()}})
     with pytest.raises(ValueError):
