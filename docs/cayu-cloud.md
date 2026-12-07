@@ -1607,12 +1607,14 @@ it. Like `organizations` and `organizations use`, they refuse `--organization` a
 ### Limits and ceilings
 
 The Cayu Cloud install may limit what each Organization's Agents use at once, and an admin of the
-Organization may set ceilings over what its enrollments ask for:
+Organization may set ceilings over what its enrollments and its Agents' runs ask for:
 
 ```console
 cayu cloud organizations limits show
 cayu cloud organizations limits set --compass-mission-budget-usd 50
 cayu cloud organizations limits set --remove-compass-mission-budget
+cayu cloud organizations limits set --run-max-steps 40
+cayu cloud organizations limits set --remove-run-max-steps
 ```
 
 `show` reads `GET /v1/organization/limits` in the Organization the command acts in: each limit
@@ -1622,13 +1624,17 @@ runs, and the ceilings with who set them last and when. `--json` prints Cloud's 
 JSON envelope. It needs a developer or an admin, or an API key that can read; a member is
 refused with `developer_required`. A Cloud from before ceilings answers no `ceilings`: `show`
 prints its limits and "Ceilings: not offered by this Cayu Cloud", and `result.ceilings` is
-null. A Cloud without the limits route at all gives `organization_limits_unsupported`.
+null; one from before the ceiling on a run's steps prints "Steps per run: not offered by this
+Cayu Cloud". A Cloud without the limits route at all gives `organization_limits_unsupported`.
 
-`set` replaces the ceilings (`PUT /v1/organization/limits/ceilings`). The one ceiling is the most
-one mission on the Organization's Compound may spend, in US dollars, and so the most an
-enrollment with Compass may set as its mission budget; `--remove-compass-mission-budget` removes
-it, and one of the two options is required. A ceiling changes no enrollment; what Cloud does
-above it depends on what asks:
+`set` sets the ceilings it names (`PUT /v1/organization/limits/ceilings`) and leaves the others
+as they are; it needs at least one option. `--compass-mission-budget-usd` is the most one mission
+on the Organization's Compound may spend, in US dollars, and so the most an enrollment with
+Compass may set as its mission budget; `--remove-compass-mission-budget` removes it.
+`--run-max-steps` is the most model steps one run of any of the Organization's Agents may take;
+`--remove-run-max-steps` removes it. The JSON envelope's `changed` lists the ceilings `set`
+named. A ceiling changes no enrollment and no setting; what Cloud does above the mission budget
+depends on what asks:
 
 - an enrollment, or a change to one, with a mission budget above it is refused with 422
   `over_organization_ceiling`; an enrollment saved above it before stays as it is;
@@ -1641,11 +1647,24 @@ above it depends on what asks:
   tries it again on its later passes, so it can start once an admin raises the ceiling to its
   budget.
 
+Above the ceiling on a run's steps:
+
+- a settings change (`cayu cloud settings set`) asking an Agent for more steps per run
+  (`config.run.max_steps`) or a higher run ceiling of its own (`config.run.ceiling.max_steps`)
+  is refused with 422 `over_organization_ceiling`, and nothing changes;
+- an Agent whose Release runs Cayu 0.24.0 or later reads its run ceiling
+  (`config.run.ceiling.max_steps`, see [managed settings](managed-settings.md)) as the lower of
+  its own and the Organization's, so a run that asks for more steps, or names none, runs under
+  it; values saved above it before stay as they are and are held under it the same way;
+- a Release on an older Cayu can't hold it: `cayu cloud settings list` prints a note from Cayu
+  Cloud saying so under "Notes from Cayu Cloud", and nothing else changes.
+
 Only a signed-in
 admin of the Organization sets it (`cayu cloud login`): anyone else, an Organization API key
 included, is refused with `admin_required`, and an amount that isn't a positive number of
-dollars with `invalid_ceiling`. A Cloud from before ceilings gives
-`organization_ceilings_unsupported`, and nothing changes. Like every change, `set` first says
+dollars or a number of steps Cloud doesn't take with `invalid_ceiling`. A Cloud from before
+ceilings gives `organization_ceilings_unsupported`, one from before the ceiling on a run's steps
+`organization_run_ceiling_unsupported`, and nothing changes. Like every change, `set` first says
 which Organization it acts in.
 
 ### Agent telemetry
@@ -4490,13 +4509,16 @@ Agent's processes as `CAYU_CLOUD_APPLICATION_ID`, so an app that shows the comma
 one of its settings can print `--application` with that value and the command works as
 shown.
 
-`list` shows each setting's effective value, its source (`release` or `cloud`) and
+`list` shows each setting's effective value, its source (`release`, `cloud`, or
+`organization_ceiling` where an Organization admin's ceiling is lower than the Agent's own) and
 its status (`applied`, `applying`, `conflict` or `refused`). A value too long for the
 table is shortened between items (`owner/a, ... (+38 more)`) and printed whole
 below it. For an Agent setting it
 also shows how many of the Agent's processes adopted it, and lists the reasons a
 process refused one. Values Cloud keeps but can't apply to the selected Release, for
-example a setting the Release no longer declares, are listed as conflicts.
+example a setting the Release no longer declares, are listed as conflicts. What Cloud says
+about the Release that isn't a value, such as an Organization ceiling its Cayu can't hold (see
+[Limits and ceilings](#limits-and-ceilings)), is listed under "Notes from Cayu Cloud".
 
 `set` takes one or more `KEY=VALUE` assignments and sends them as one change: either
 all of them apply or none does. A value is read as JSON when it parses as JSON and as

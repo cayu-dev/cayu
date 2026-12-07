@@ -5,18 +5,21 @@ Organization (CPU, memory and running Agents, each null where none is set), what
 against them, each Agent that counts, and, as `ceilings`, the ceilings an admin of the
 Organization sets. Reading needs a developer or an admin, or an API key that can read.
 
-`set` replaces the ceilings (`PUT /v1/organization/limits/ceilings`). The one ceiling is
-`compass_mission_budget_usd`, the most one mission on the Organization's Compound may spend, and
-so the most an enrollment with Compass may set as its mission budget;
-`--remove-compass-mission-budget` removes it. Only a signed-in admin of the Organization sets
-them: Cloud refuses anyone else, an API key included, with `admin_required`, and an amount that
-isn't one with `invalid_ceiling`. A ceiling changes no enrollment; Cloud checks it when
-something asks for more (`CEILING_HOLDS`): it refuses an enrollment, a mission Compass files and
-a person's or an API key's start with `over_organization_ceiling`, and leaves a mission Compass
-made ready waiting.
+`set` sets the ceilings it names (`PUT /v1/organization/limits/ceilings`) and leaves the others
+as they are. `compass_mission_budget_usd` is the most one mission on the Organization's Compound
+may spend, and so the most an enrollment with Compass may set as its mission budget;
+`--remove-compass-mission-budget` removes it. `run_max_steps` is the most model steps one run of
+the Organization's Agents may take; `--remove-run-max-steps` removes it. Only a signed-in admin
+of the Organization sets them: Cloud refuses anyone else, an API key included, with
+`admin_required`, and a value that isn't one with `invalid_ceiling`. A ceiling changes no
+enrollment or setting; Cloud checks it when something asks for more (`CEILING_HOLDS`,
+`RUN_CEILING_HOLDS`): it refuses an enrollment, a mission Compass files, a person's or an API
+key's start, and a settings change asking for more steps with `over_organization_ceiling`, leaves
+a mission Compass made ready waiting, and gives each Agent's runs the lower run ceiling.
 
 A Cloud that answers no `ceilings` is older than them: `show` says they aren't offered, and
-`set` says this Cloud can't set them. Both print text, or the JSON envelope with `--json`.
+`set` says this Cloud can't set them; one that answers no `run_max_steps` is older than that
+ceiling, and the same holds for it. Both print text, or the JSON envelope with `--json`.
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ from cayu.cli._cloud_settings import _cell, _table
 _PATH = "/v1/organization/limits"
 _CEILINGS_PATH = f"{_PATH}/ceilings"
 _MISSION_BUDGET = "compass_mission_budget_usd"
+_RUN_STEPS = "run_max_steps"
 #: The `organizations limits` commands that change something.
 WRITES = ("set",)
 
@@ -44,6 +48,7 @@ CEILINGS_UNSUPPORTED = (
     "This Cayu Cloud doesn't offer ceilings for the Organization; it may be older than them. "
     "Nothing changed."
 )
+RUN_CEILING_UNSUPPORTED = "This Cayu Cloud can't set a ceiling on a run's steps; it may be older than it. Nothing changed."
 _NOT_OFFERED = "not offered by this Cayu Cloud"
 #: What Cayu Cloud does with each kind of request above the ceiling; `set` prints it.
 CEILING_HOLDS = (
@@ -52,6 +57,14 @@ CEILING_HOLDS = (
     "with a cost limit above it or unbounded; a start that names no cost limit runs under it. "
     "A mission Compass made ready above it isn't started: it waits, and Cloud tries it again on "
     "its later passes. An enrollment saved above it before stays as it is."
+)
+#: What Cayu Cloud does with a request for more steps per run than the ceiling.
+RUN_CEILING_HOLDS = (
+    "Cayu Cloud refuses with over_organization_ceiling a settings change that asks an Agent for "
+    "more steps per run (config.run.max_steps) or a higher run ceiling of its own "
+    "(config.run.ceiling.max_steps). An Agent whose Release runs Cayu 0.24.0 or later gets the "
+    "lower of its own run ceiling and this one, and its runs take no more steps; an older one "
+    "can't hold it, and its settings say so."
 )
 # How each limit Cloud names reads; one this CLI doesn't know is shown by its own name.
 _DIMENSIONS = {
@@ -91,15 +104,16 @@ def add_organization_limits_parser(
 
     change = commands.add_parser(
         "set",
-        help="Set or remove the ceiling for one mission's spend (admins).",
+        help="Set or remove the ceilings on one mission's spend and one run's steps (admins).",
         description=(
-            "Set the most one mission on the Organization's Compound may spend, which is also "
-            "the most an enrollment with Compass may set as its mission budget, or remove that "
-            f"ceiling. {CEILING_HOLDS} Needs a signed-in Organization admin (`cayu cloud "
-            "login`); Cloud refuses an API key."
+            "Set or remove the ceilings it names, leaving the others as they are. The most one "
+            "mission on the Organization's Compound may spend is also the most an enrollment "
+            f"with Compass may set as its mission budget. {CEILING_HOLDS} The most model steps "
+            f"one run of the Organization's Agents may take: {RUN_CEILING_HOLDS} Needs a "
+            "signed-in Organization admin (`cayu cloud login`); Cloud refuses an API key."
         ),
     )
-    budget = change.add_mutually_exclusive_group(required=True)
+    budget = change.add_mutually_exclusive_group()
     budget.add_argument(
         "--compass-mission-budget-usd",
         metavar="USD",
@@ -110,7 +124,29 @@ def add_organization_limits_parser(
         action="store_true",
         help="Remove the ceiling, so an enrollment's mission budget is bounded only by Compass.",
     )
+    steps = change.add_mutually_exclusive_group()
+    steps.add_argument(
+        "--run-max-steps",
+        metavar="STEPS",
+        type=_whole_steps,
+        help="The most model steps one run of the Organization's Agents may take, such as 40.",
+    )
+    steps.add_argument(
+        "--remove-run-max-steps",
+        action="store_true",
+        help="Remove the ceiling, so each Agent's runs are bounded only by its own settings.",
+    )
     add_output_argument(change, render_organization_limits)
+
+
+def _whole_steps(value: str) -> int:
+    try:
+        steps = int(value)
+    except ValueError:
+        steps = 0
+    if steps < 1:
+        raise argparse.ArgumentTypeError(f"must be a whole number of steps from 1, not {value!r}")
+    return steps
 
 
 def organization_limits_command(
@@ -119,19 +155,38 @@ def organization_limits_command(
     """Run one `cayu cloud organizations limits` command and return its JSON answer."""
 
     action = arguments.organization_limits_command
+    if action == "show":
+        try:
+            return {"operation": "organizations.limits.show", "result": _show(client)}
+        except CloudApiError as exc:
+            raise _explained(exc, action) from None
+    payload = _named_ceilings(arguments)
     try:
-        if action == "show":
-            result = _show(client)
-        else:
-            amount = (
-                None
-                if arguments.remove_compass_mission_budget
-                else arguments.compass_mission_budget_usd
-            )
-            result = client.request("PUT", _CEILINGS_PATH, payload={_MISSION_BUDGET: amount})
+        result = client.request("PUT", _CEILINGS_PATH, payload=payload)
     except CloudApiError as exc:
-        raise _explained(exc, action) from None
-    return {"operation": f"organizations.limits.{action}", "result": result}
+        raise _explained(exc, action, sent=payload) from None
+    return {"operation": "organizations.limits.set", "changed": sorted(payload), "result": result}
+
+
+def _named_ceilings(arguments: argparse.Namespace) -> dict[str, Any]:
+    """The ceilings `set` names, each its value or None to remove it; Cloud leaves the rest."""
+
+    payload: dict[str, Any] = {}
+    if arguments.remove_compass_mission_budget:
+        payload[_MISSION_BUDGET] = None
+    elif arguments.compass_mission_budget_usd is not None:
+        payload[_MISSION_BUDGET] = arguments.compass_mission_budget_usd
+    if arguments.remove_run_max_steps:
+        payload[_RUN_STEPS] = None
+    elif arguments.run_max_steps is not None:
+        payload[_RUN_STEPS] = arguments.run_max_steps
+    if not payload:
+        raise CloudApiError(
+            "invalid_input",
+            "Name a ceiling to set or remove: --compass-mission-budget-usd, "
+            "--remove-compass-mission-budget, --run-max-steps or --remove-run-max-steps.",
+        )
+    return payload
 
 
 def _show(client: CloudApiClient) -> dict[str, Any]:
@@ -147,10 +202,22 @@ def _show(client: CloudApiClient) -> dict[str, Any]:
     return answer
 
 
-def _explained(exc: CloudApiError, action: str) -> CloudApiError:
-    """A Cloud older than the route in words, and who may set a ceiling. Cloud's other
-    refusals keep their code and message (`invalid_ceiling`, `developer_required`)."""
+def _explained(
+    exc: CloudApiError, action: str, *, sent: Mapping[str, Any] | None = None
+) -> CloudApiError:
+    """A Cloud older than the route or the run ceiling in words, and who may set a ceiling.
+    Cloud's other refusals keep their code and message (`invalid_ceiling`,
+    `developer_required`)."""
 
+    if (
+        sent is not None
+        and _RUN_STEPS in sent
+        and exc.status_code == 422
+        and (f"body.{_RUN_STEPS}", "extra_forbidden") in exc.rejected_fields
+    ):
+        return _reworded(
+            exc, RUN_CEILING_UNSUPPORTED, category="organization_run_ceiling_unsupported"
+        )
     if _route_missing(exc):
         if action == "show":
             return _reworded(exc, LIMITS_UNSUPPORTED, category="organization_limits_unsupported")
@@ -171,7 +238,8 @@ def render_organization_limits(output: Mapping[str, Any]) -> str:
 
     result = output["result"]
     if output["operation"] == "organizations.limits.set":
-        return "\n".join(_ceiling_lines(result, changed=True))
+        # `organization_limits_command` names at least one ceiling `set` sent.
+        return "\n".join(_ceiling_lines(result, changed=set(output["changed"])))
     lines = [f"Organization {_cell(result.get('organization_id'))}"]
     limits, used = result["limits"], result["used"]
     rows = [
@@ -197,23 +265,37 @@ def render_organization_limits(output: Mapping[str, Any]) -> str:
         lines.append(f"  Ceilings: {_NOT_OFFERED}")
     else:
         lines.append("  Ceilings its admin sets:")
-        lines += [f"    {line}" for line in _ceiling_lines(ceilings, changed=False)]
+        lines += [f"    {line}" for line in _ceiling_lines(ceilings, changed=None)]
     return "\n".join(lines)
 
 
-def _ceiling_lines(ceilings: Mapping[str, Any], *, changed: bool) -> list[str]:
-    amount = ceilings.get(_MISSION_BUDGET)
+def _ceiling_lines(ceilings: Mapping[str, Any], *, changed: set[str] | None) -> list[str]:
+    """Each ceiling, or with ``changed`` (`set`) only the ones it named, then who set them and,
+    for each one set, what Cloud does above it."""
+
     currency = _cell(ceilings.get("currency") or "USD")
-    if amount is not None:
-        value = f"{_cell(amount)} {currency}"
-    else:
-        value = "removed" if changed else "none"
-    lines = [f"Compass mission budget: {value}"]
+    shown = {
+        _MISSION_BUDGET: ("Compass mission budget", lambda value: f"{_cell(value)} {currency}"),
+        _RUN_STEPS: ("Steps per run", _cell),
+    }
+    lines: list[str] = []
+    holds: list[str] = []
+    for name, (label, text) in shown.items():
+        if changed is not None and name not in changed:
+            continue
+        if name not in ceilings:
+            value = _NOT_OFFERED
+        elif ceilings[name] is not None:
+            value = text(ceilings[name])
+            holds.append(CEILING_HOLDS if name == _MISSION_BUDGET else RUN_CEILING_HOLDS)
+        else:
+            value = "none" if changed is None else "removed"
+        lines.append(f"{label}: {value}")
     at, by = ceilings.get("set_at"), ceilings.get("set_by")
     if at is not None or by is not None:
         lines.append(f"Set: {_cell(at)} by {_cell(by)}")
-    if changed and amount is not None:
-        lines.append(CEILING_HOLDS)
+    if changed is not None:
+        lines += holds
     return lines
 
 

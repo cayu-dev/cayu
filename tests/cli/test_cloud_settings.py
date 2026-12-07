@@ -148,6 +148,31 @@ def test_list_prints_each_settings_value_source_and_status(
     assert "  agent:agent.old.flag  unknown_key" in lines
 
 
+def test_list_prints_what_cloud_notes_about_the_release(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    message = (
+        "This Organization's admin set a ceiling of 40 steps per run (run_max_steps), but the "
+        "selected Release can't hold it."
+    )
+    notice = {
+        "namespace": "agent",
+        "key": "config.run.ceiling.max_steps",
+        "reason": "organization_ceiling_not_held",
+        "message": message,
+    }
+    cloud({("GET", _SETTINGS): httpx.Response(200, json=_document(notices=[notice]))})
+
+    code, out, _ = _text(["list"], capsys)
+
+    assert code == 0
+    lines = out.splitlines()
+    assert lines[-2:] == [
+        "Notes from Cayu Cloud:",
+        f"  agent:config.run.ceiling.max_steps  {message}",
+    ]
+
+
 def test_list_says_when_the_release_hasnt_published_its_settings(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:

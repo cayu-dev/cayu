@@ -43,10 +43,11 @@ def _limits(**changes: object) -> dict[str, Any]:
     }
 
 
-def _ceilings(amount: str | None = "50") -> dict[str, Any]:
+def _ceilings(amount: str | None = "50", steps: int | None = 40) -> dict[str, Any]:
     return {
         "compass_mission_budget_usd": amount,
         "currency": "USD",
+        "run_max_steps": steps,
         "set_by": "user:ada",
         "set_at": "2026-11-30T12:00:00+00:00",
     }
@@ -99,6 +100,7 @@ def test_show_prints_the_limits_use_agents_and_ceilings(
         "    example-reports  web          1     500               1024",
         "  Ceilings its admin sets:",
         "    Compass mission budget: 50 USD",
+        "    Steps per run: 40",
         "    Set: 2026-11-30T12:00:00+00:00 by user:ada",
     ]
     # A read says nothing about where it acts.
@@ -130,6 +132,7 @@ def test_show_with_no_limits_no_agents_and_no_ceiling_set(
         ceilings={
             "compass_mission_budget_usd": None,
             "currency": "USD",
+            "run_max_steps": None,
             "set_by": None,
             "set_at": None,
         },
@@ -141,7 +144,24 @@ def test_show_with_no_limits_no_agents_and_no_ceiling_set(
     assert code == 0
     assert "    CPU (millicores)  0     none" in out
     assert "  Agents that count: none" in out
-    assert out.splitlines()[-1] == "    Compass mission budget: none"
+    assert out.splitlines()[-2:] == [
+        "    Compass mission budget: none",
+        "    Steps per run: none",
+    ]
+
+
+def test_a_cloud_without_the_run_ceiling_says_it_isnt_offered(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    older = _ceilings()
+    del older["run_max_steps"]
+    cloud({("GET", _LIMITS): httpx.Response(200, json=_limits(ceilings=older))})
+
+    code, out, _ = _text(["show"], capsys)
+
+    assert code == 0
+    assert "    Compass mission budget: 50 USD" in out
+    assert "    Steps per run: not offered by this Cayu Cloud" in out
 
 
 def test_a_cloud_without_ceilings_shows_its_limits_and_says_they_arent_offered(
@@ -377,3 +397,107 @@ def test_text_is_made_safe_for_the_terminal(cloud, capsys: pytest.CaptureFixture
     assert code == 0
     assert "\x1b" not in out
     assert "Compass mission budget: 5?[2J USD" in out
+
+
+def test_set_sends_only_the_ceilings_it_names(cloud, capsys: pytest.CaptureFixture[str]) -> None:
+    fake = cloud({("PUT", _CEILINGS): httpx.Response(200, json=_ceilings(steps=25))})
+
+    code, out, err = _text(["set", "--run-max-steps", "25"], capsys)
+
+    assert code == 0
+    # The mission budget isn't named, so Cloud leaves it as it is.
+    assert json.loads(fake.requests[0].content) == {"run_max_steps": 25}
+    assert out.splitlines() == [
+        "Steps per run: 25",
+        "Set: 2026-11-30T12:00:00+00:00 by user:ada",
+        "Cayu Cloud refuses with over_organization_ceiling a settings change that asks an "
+        "Agent for more steps per run (config.run.max_steps) or a higher run ceiling of its own "
+        "(config.run.ceiling.max_steps). An Agent whose Release runs Cayu 0.24.0 or later gets "
+        "the lower of its own run ceiling and this one, and its runs take no more steps; an "
+        "older one can't hold it, and its settings say so.",
+    ]
+    assert "acting in Organization Test Organization (org_test)" in err
+
+    code, _, _ = _text(
+        ["set", "--compass-mission-budget-usd", "50", "--run-max-steps", "25"], capsys
+    )
+    assert code == 0
+    assert json.loads(fake.requests[1].content) == {
+        "compass_mission_budget_usd": "50",
+        "run_max_steps": 25,
+    }
+
+
+def test_set_removes_the_run_ceiling_with_null(cloud, capsys: pytest.CaptureFixture[str]) -> None:
+    fake = cloud({("PUT", _CEILINGS): httpx.Response(200, json=_ceilings(steps=None))})
+
+    code, output = _json(["set", "--remove-run-max-steps"], capsys)
+
+    assert code == 0
+    assert json.loads(fake.requests[0].content) == {"run_max_steps": None}
+    assert output["result"]["run_max_steps"] is None
+
+    code, out, _ = _text(["set", "--remove-run-max-steps"], capsys)
+    assert code == 0
+    assert out.splitlines()[0] == "Steps per run: removed"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--run-max-steps", "25", "--remove-run-max-steps"],
+        ["--run-max-steps", "0"],
+        ["--run-max-steps", "many"],
+    ],
+)
+def test_set_takes_a_whole_number_of_steps_or_the_removal(
+    cloud, capsys: pytest.CaptureFixture[str], options: list[str]
+) -> None:
+    fake = cloud({})
+
+    code, output = _json(["set", *options], capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == "invalid_input"
+    assert fake.requests == []
+
+
+def test_set_help_says_what_cloud_does_above_the_run_ceiling(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exit_:
+        main(["cloud", "organizations", "limits", "set", "--help"])
+
+    assert exit_.value.code == 0
+    text = " ".join(capsys.readouterr().out.split())
+    assert "--run-max-steps" in text
+    assert "--remove-run-max-steps" in text
+    assert "its runs take no more steps" in text
+
+
+def test_a_cloud_without_the_run_ceiling_says_it_cant_set_it(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    older = httpx.Response(
+        422,
+        json={
+            "detail": [
+                {
+                    "type": "extra_forbidden",
+                    "loc": ["body", "run_max_steps"],
+                    "msg": "Extra inputs are not permitted",
+                    "input": 25,
+                }
+            ]
+        },
+    )
+    cloud({("PUT", _CEILINGS): older})
+
+    code, output = _json(["set", "--run-max-steps", "25"], capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == "organization_run_ceiling_unsupported"
+    assert output["error"]["message"] == (
+        "This Cayu Cloud can't set a ceiling on a run's steps; it may be older than it. "
+        "Nothing changed."
+    )

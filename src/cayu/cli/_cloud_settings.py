@@ -43,6 +43,8 @@ _REASON_LIMIT = 500
 _ALLOWED_LIMIT = 2048
 _ERRORS_LIMIT = 100
 _CELL_LIMIT = 60
+# A note from Cloud about the Release, such as a ceiling it can't hold: one sentence or two.
+_NOTICE_LIMIT = 500
 # The most of a value `list` prints below the table; Cloud's string settings hold 4096.
 _FULL_VALUE_LIMIT = 8192
 
@@ -476,6 +478,18 @@ def render_settings(output: Mapping[str, Any]) -> str:
             f"  {_cell(item.get('namespace'))}:{_cell(item.get('key'))}  "
             f"{_cell(item.get('reason'))}"
             for item in conflicts
+        )
+    # What Cloud says about the Release that isn't a value, such as a ceiling it can't hold.
+    notices = document.get("notices")
+    notices = [
+        item for item in (notices if isinstance(notices, list) else []) if isinstance(item, dict)
+    ]
+    if notices:
+        lines.extend(["", "Notes from Cayu Cloud:"])
+        lines.extend(
+            f"  {_cell(item.get('namespace'))}:{_cell(item.get('key'))}  "
+            f"{_cell(item.get('message') or item.get('reason'), limit=_NOTICE_LIMIT)}"
+            for item in notices
         )
     return "\n".join(lines)
 
