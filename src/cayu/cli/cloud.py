@@ -185,6 +185,7 @@ from cayu.cli._cloud_service_health import (
 )
 from cayu.cli._cloud_service_logs import add_service_logs_arguments, service_logs
 from cayu.cli._cloud_service_switch import ServiceStillSwitchingError, send_when_not_switching
+from cayu.cli._cloud_session_chains import add_sessions_parser, sessions_command
 from cayu.cli._cloud_settings import CloudSettingsError, add_settings_parser, settings_command
 from cayu.cli._cloud_system_agents import (
     add_admin_parser,
@@ -1878,6 +1879,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     add_settings_parser(commands)
     add_sandboxes_parser(commands)
     add_activity_parser(commands)
+    add_sessions_parser(commands)
 
     add_data_parser(commands)
     add_database_parser(commands, seconds=_positive_finite_seconds)
@@ -3237,6 +3239,12 @@ def _client_command(
         )
     if arguments.command == "activity":
         return activity_command(
+            arguments,
+            client=client,
+            application_id=_application_id(client, arguments.application),
+        )
+    if arguments.command == "sessions":
+        return sessions_command(
             arguments,
             client=client,
             application_id=_application_id(client, arguments.application),

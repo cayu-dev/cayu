@@ -58,6 +58,8 @@ top-level commands are:
   [snapshot, dump, restore and query an Agent's database](#snapshots-dumps-and-queries-of-an-agents-database);
 - `sandboxes list|show|archives|logs` to [read an Agent's brokered sandboxes](#reading-an-agents-sandboxes);
 - `activity status` to [read how Cloud reads an Agent's activity](#clouds-activity-reader);
+- `sessions chains|chain-check` to [read the event-chain hashes Cloud keeps for an Agent's
+  sessions and check the Agent against them](#session-chain-hashes-kept-by-cloud);
 - `compass agents|show|enroll|disable|verify|pass|passes|job|missions|findings|grants` for
   [Compass](#compass);
 - `compound start|readiness|evaluation|approve-plan|list|status|watch|steer|pause|resume|stop|requests|candidates|decisions|changes`
@@ -3059,6 +3061,32 @@ and only the cursor's event position, never the cursor. A Cloud without the rout
 with category `activity_status_unsupported`. The command reads
 `GET /v1/applications/{id}/activity/reader`; `cayu.cli._cloud_activity.read_activity_reader_status`
 reads it with any signed-in `CloudApiClient`.
+
+### Session chain hashes kept by Cloud
+
+Each session's events are chained by hash in the Agent's own database (`cayu session
+verify-chain`). A Cayu Cloud that keeps the hashes reads each session's latest one from the
+Agent and keeps it where the Agent's credentials can't write, so a rewrite of events up to a
+hash Cloud recorded no longer matches it, even with the chain recomputed after it. An
+Organization admin reads and checks them:
+
+```bash
+cayu cloud sessions chains --application my-agent                  # what Cloud recorded
+cayu cloud sessions chains --application my-agent --session SESSION_ID
+cayu cloud sessions chain-check --application my-agent              # check every point
+```
+
+`chains` lists each recorded session, sequence and hash, in the order Cloud recorded them, and
+when Cloud last read the Agent. `chain-check` has Cloud ask the Agent to recompute its chain
+through each recorded point, and names each session where one no longer matches: the hash
+differs (rewritten and recomputed), the chain breaks, the event or the session is gone, or the
+chain no longer reaches back to it. It checks every point, not only each session's latest,
+since a point Cloud read after a rewrite matches the rewritten chain. It wakes the Agent, and
+exits `0` when every point matches, `5` when a session doesn't, as `verify-chain` does, and `1`
+when the Agent's Cayu keeps no chain. Events written since Cloud last read the Agent are covered
+only by the chain in its database until Cloud reads it again. `--json` prints the JSON envelope;
+a Cloud without the routes answers with category `session_chains_unsupported`. The commands
+read `GET /v1/applications/{id}/session-chains` and `.../session-chains/check`.
 
 ## Local deploy check
 
