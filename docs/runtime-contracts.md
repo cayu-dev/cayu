@@ -12433,7 +12433,14 @@ an in-band error carried by a successful HTTP stream. This delay comes only
 from the trusted response header, never an event JSON field; the runtime uses
 it in preference to exponential backoff, capped by `RetryPolicy.max_delay_s`
 (60 seconds by default; set it up to 3,600 seconds to honor a long rate-limit
-window). `max_attempts` and `max_unknown_attempts` accept up to 50.
+window). A server's explicit "do not retry" is final whatever the status: an
+`x-should-retry: false` header on an OpenAI, Chat Completions or Anthropic error
+response, or `"retryable": false` in an OpenAI or Chat Completions error object,
+sets `retryable` to false. A server's yes never makes an error retryable. The limit
+such an error names is kept as the untrusted `provider_limit_scope`,
+`provider_limit_reset_at`, `provider_limit_name` and `provider_limit_changed_by`
+fields (see [provider-error diagnostics](provider-error-diagnostics.md#limit-refusals)),
+which never decide a retry. `max_attempts` and `max_unknown_attempts` accept up to 50.
 `max_retry_elapsed_s` (300 seconds by default, up to 86,400 seconds) is a time budget
 for rate-limit and overload failures: HTTP 429, 503 and 529, or the
 `rate_limit` reason. It counts from the start of the model step's first

@@ -58,6 +58,7 @@ from cayu.providers._http import (
     validate_base_url,
     validate_url,
 )
+from cayu.providers._limit_refusals import should_retry_header
 from cayu.providers._output_caps import model_default_max_tokens
 from cayu.providers._reasoning_state import (
     ANTHROPIC_REASONING_PROTOCOL,
@@ -2145,6 +2146,10 @@ def _anthropic_api_error_from_response(
     )
 
     failure.rejection_diagnostic = project_rejection_response(response)
+    # Anthropic's error object has no field for a limit, so only the header is read;
+    # the message text is never parsed for one.
+    if should_retry_header(response) == "false":
+        failure.retryable = False
     return failure
 
 

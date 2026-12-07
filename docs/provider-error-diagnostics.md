@@ -185,6 +185,48 @@ non-retryable 400 still stops after one dispatch. They cannot recover explanatio
 from historical events that were already sanitized, and a recognized claim does
 not establish whether the provider or a gateway caused the rejection.
 
+## Limit refusals
+
+An OpenAI-compatible service may refuse a request because a limit (a spending or
+rate limit) would be exceeded, and name that limit in its error object:
+
+```json
+{
+  "error": {
+    "code": "budget_exceeded",
+    "message": "A spending limit prevents this request.",
+    "retryable": false,
+    "scope": "organization",
+    "reset_at": "2026-01-01T00:00:00Z",
+    "refused_by": {"limit": "daily-spend", "changed_by": "organization_admin"}
+  }
+}
+```
+
+The OpenAI and Chat Completions adapters read those fields from an HTTP error body
+or a stream's error event, keep them on `ModelProviderError.limit_refusal`, and
+add them to the `model.error` and `model.retry` events:
+
+| Field | From | Kept when |
+| --- | --- | --- |
+| `provider_limit_scope` | `error.scope` | a lowercase word of at most 64 characters (`organization`, `key`) |
+| `provider_limit_reset_at` | `error.reset_at` | an ISO 8601 time with a UTC offset; written in UTC with `Z` |
+| `provider_limit_name` | `error.refused_by.limit` | at most 128 letters, digits and `_ . : / -` |
+| `provider_limit_changed_by` | `error.refused_by.changed_by` | a lowercase word of at most 64 characters (`operator`, `organization_admin`) |
+
+Each field is checked on its own: a missing, malformed or oversized value is left
+out and never fails the call. All of them are dropped when a known credential
+appears in any of them, and none are kept before the request's credentials are
+known. The message text is never parsed for them, so an Anthropic-shaped error,
+whose error object has no such fields, carries none.
+
+These fields are the server's claims, for people and applications to read ("a limit
+an organization admin sets refused this; it resets at 00:00 UTC"). They never decide
+a retry. What does is the server's verdict: `"retryable": false` in the error object
+or an `x-should-retry: false` header makes the failure final, so the step fails after
+one attempt instead of retrying a refusal that will repeat until the limit resets.
+`retry_after_s` still carries the response's `Retry-After`.
+
 ## Runner, isolated-tool and Docker setup failures
 
 The same rule applies outside model providers: show the failure's own text after

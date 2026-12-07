@@ -38,6 +38,7 @@ from cayu.providers._http import (
     sanitize_provider_cancellation,
     validate_url,
 )
+from cayu.providers._limit_refusals import server_retry_verdict, should_retry_header
 from cayu.providers.base import (
     ModelContextOverflowError,
     ModelProviderError,
@@ -71,8 +72,6 @@ _IDEMPOTENCY_KEY_PREFIX = "cayu-"
 # Gateway error codes that prove the request was not admitted or ran nothing, so a
 # retry is safe even without an Idempotency-Key. Every other Gateway code is final.
 _RETRYABLE_GATEWAY_CODES = frozenset({"rate_limited", "gateway_unavailable", "upstream_overloaded"})
-# The Gateway's own retry verdict on an error response, beside the error's ``retryable``.
-_SHOULD_RETRY_HEADER = "x-should-retry"
 # The catalog lookup (prices and served limits) has no run, so it retries under the policy
 # a model step gets when its run sets none: the same attempts, backoff and time budget
 # (`max_retry_elapsed_s`).
@@ -100,18 +99,6 @@ def _gateway_idempotency_key(step_key: str, payload: Mapping[str, Any]) -> str:
     return _IDEMPOTENCY_KEY_PREFIX + digest
 
 
-def _gateway_verdict(should_retry: str, retryable: object) -> bool | None:
-    """The Gateway's retry verdict from ``x-should-retry`` and the error's ``retryable``.
-
-    Either one saying no is final; None means the Gateway gave neither.
-    """
-    if should_retry == "false" or retryable is False:
-        return False
-    if should_retry == "true" or retryable is True:
-        return True
-    return None
-
-
 # The fields of a Gateway error event in a stream; the Chat Completions parser does nothing
 # with such an event but raise its error.
 _BARE_STREAM_ERROR_FIELDS = frozenset({"schema_version", "error", "request_id"})
@@ -136,7 +123,7 @@ def _apply_gateway_verdict(failure: ModelProviderError, error: Any, should_retry
     """
     coded = failure.error_code is not None
     retryable = error.get("retryable") if coded and isinstance(error, Mapping) else None
-    verdict = _gateway_verdict(should_retry, retryable)
+    verdict = server_retry_verdict(should_retry, retryable)
     if verdict is not None or coded:
         failure.retryable = verdict
 
@@ -158,7 +145,7 @@ class HttpxGatewayTransport(HttpxChatCompletionsTransport):
         _apply_gateway_verdict(
             failure,
             decoded.get("error") if decoded is not None else None,
-            response.headers.get(_SHOULD_RETRY_HEADER, "").strip().lower(),
+            should_retry_header(response),
         )
         return failure
 
@@ -678,9 +665,7 @@ async def _classify_lookup_failure(failure: ModelProviderError, response: httpx.
         code = _chat_error_identity(decoded["error"])[1]
         if code is not None:
             retryable = decoded["error"].get("retryable")
-    verdict = _gateway_verdict(
-        response.headers.get(_SHOULD_RETRY_HEADER, "").strip().lower(), retryable
-    )
+    verdict = server_retry_verdict(should_retry_header(response), retryable)
     if verdict is not None:
         failure.retryable = verdict
     elif code is not None:

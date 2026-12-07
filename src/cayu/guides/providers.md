@@ -233,6 +233,16 @@ budget is spent, and `max_attempts` still bounds the attempts:
 waits out a limit of about a quarter of an hour. `max_retry_elapsed_s=None`
 turns the budget off, and a zero `initial_delay_s` never waits.
 
+A server can say an error is not worth retrying. The OpenAI, Chat Completions and
+Anthropic adapters treat an `x-should-retry: false` response header as final, and
+the OpenAI and Chat Completions adapters also treat `"retryable": false` in an error
+object (an HTTP error body or a stream's error event) as final, even for an HTTP 429:
+the step fails after one attempt with `retry_disposition` `explicit_nonretryable`.
+A server saying yes does not make an error retryable that Cayu would not retry. When
+the error also names the limit that refused the request, its scope, reset time, name
+and who can change it are kept as `provider_limit_*` fields (the "Limit refusals"
+section of `docs/provider-error-diagnostics.md`).
+
 The default budget never shortens a policy's own backoff. If you don't set
 `max_retry_elapsed_s` and the policy's delays (each plus `jitter_s`, at most
 `max_delay_s`) can add up to more than 300 seconds across its attempts, the

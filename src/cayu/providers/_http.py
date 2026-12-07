@@ -41,6 +41,7 @@ from cayu.providers._credential_boundary import (
     provider_cancellation_failures,
     stream_cleanup_cancelled_after_provider_failure,
 )
+from cayu.providers._limit_refusals import limit_fields
 from cayu.providers._openai_search_trace import ResponseStructureDiagnostic, ResponseStructureTrace
 from cayu.providers._rejection_diagnostics import (
     project_rejection_response,
@@ -1495,6 +1496,7 @@ def credential_safe_post_completion_failure(
             retryable=False,
             retry_after_s=safe.retry_after_s,
             response_body=None,
+            limit_refusal=safe.limit_refusal,
         ),
         safe.rejection_diagnostic,
     )
@@ -1575,6 +1577,13 @@ def credential_safe_provider_exception(
         rejection_diagnostic=rejection_fields(
             getattr(exc, "rejection_diagnostic", None),
             credential_values=tuple(credential_values),
+        ),
+        # Like the error code, a limit's fields are kept only when known credentials
+        # can be checked against them.
+        limit_refusal=(
+            limit_fields(source.limit_refusal, credential_values=tuple(credential_values))
+            if source is not None and credentials_known
+            else None
         ),
         retryable=source.retryable if source is not None else None,
         retry_after_s=source.retry_after_s if source is not None else None,

@@ -85,6 +85,11 @@ from cayu.providers._http import (
     validate_base_url,
     validate_url,
 )
+from cayu.providers._limit_refusals import (
+    apply_server_refusal,
+    retain_limit_refusal,
+    should_retry_header,
+)
 from cayu.providers._openai_citation_offsets import CitationOffsetDiagnostic
 from cayu.providers._openai_protocol import (
     OpenAIProtocolDiagnosticError,
@@ -1187,15 +1192,18 @@ class _OpenAIBackgroundOperationAdapter(ProviderOperationAdapter):
         if isinstance(exc, ProviderOperationMalformedError):
             return ProviderOperationMalformedError(str(safe))
         return retain_rejection_diagnostic(
-            OpenAIAPIError(
-                str(safe),
-                status_code=safe.status_code,
-                error_type=safe.error_type,
-                error_code=safe.error_code,
-                request_id=safe.request_id,
-                retryable=safe.retryable,
-                retry_after_s=safe.retry_after_s,
-                response_body=None,
+            retain_limit_refusal(
+                OpenAIAPIError(
+                    str(safe),
+                    status_code=safe.status_code,
+                    error_type=safe.error_type,
+                    error_code=safe.error_code,
+                    request_id=safe.request_id,
+                    retryable=safe.retryable,
+                    retry_after_s=safe.retry_after_s,
+                    response_body=None,
+                ),
+                safe.limit_refusal,
             ),
             safe.rejection_diagnostic,
         )
@@ -1813,15 +1821,18 @@ class OpenAIProvider(ModelProvider, TextEmbeddingProvider):
                 )
             else:
                 failure = retain_rejection_diagnostic(
-                    OpenAIAPIError(
-                        str(safe),
-                        status_code=safe.status_code,
-                        error_type=safe.error_type,
-                        error_code=safe.error_code,
-                        request_id=safe.request_id,
-                        retryable=safe.retryable,
-                        retry_after_s=safe.retry_after_s,
-                        response_body=None,
+                    retain_limit_refusal(
+                        OpenAIAPIError(
+                            str(safe),
+                            status_code=safe.status_code,
+                            error_type=safe.error_type,
+                            error_code=safe.error_code,
+                            request_id=safe.request_id,
+                            retryable=safe.retryable,
+                            retry_after_s=safe.retry_after_s,
+                            response_body=None,
+                        ),
+                        safe.limit_refusal,
                     ),
                     safe.rejection_diagnostic,
                 )
@@ -5835,6 +5846,7 @@ def _openai_error_value_exception(
     )
 
     failure.rejection_diagnostic = project_rejection_error(error_mapping)
+    apply_server_refusal(failure, error_mapping)
     attach_provider_error_text(failure, error_mapping.get("message"))
     return failure
 
@@ -7746,6 +7758,7 @@ def _openai_api_error_from_response(
     )
 
     failure.rejection_diagnostic = project_rejection_response(response)
+    apply_server_refusal(failure, error, should_retry_header(response))
     return failure
 
 
