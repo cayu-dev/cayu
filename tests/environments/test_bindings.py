@@ -2859,6 +2859,60 @@ def test_sync_binding_keeps_state_when_finalize_fails(tmp_path) -> None:
     assert not (source_root / "removed.txt").exists()
 
 
+@pytest.mark.parametrize("preserve_modes", [False, True], ids=["bytes", "git-modes"])
+def test_sync_binding_recovered_delete_rejects_unrelated_directory(
+    tmp_path, preserve_modes: bool
+) -> None:
+    source_root = tmp_path / "source"
+    target_root = tmp_path / "target"
+    source_root.mkdir()
+    target_root.mkdir()
+    (source_root / "package").write_bytes(b"before")
+    source = LocalWorkspace(source_root, workspace_id="source")
+    target = LocalWorkspace(target_root, workspace_id="target")
+
+    def make_binding() -> SyncBinding:
+        return SyncBinding(
+            target_workspace=target,
+            source_conflict_policy="require_revision",
+            preserve_git_modes=preserve_modes,
+            max_file_bytes=1024,
+            max_total_bytes=4096,
+        )
+
+    async def run() -> None:
+        original = make_binding()
+        bound = await original.bind(source, None, session_id="directory-conflict")
+        await target.delete("package")
+        # A common name prefix is not a descendant of the deleted file.
+        await target.write_bytes("package-other/__init__.py", b"output")
+        saved = original._completion_finalization_recovery_state(bound)
+        assert saved is not None
+        original.abandon(bound)
+        await source.delete("package")
+        await source.write_bytes("package/owned.txt", b"concurrent source change")
+
+        binding = make_binding()
+        recovered = await binding._recover_completion_finalization(
+            source,
+            None,
+            session_id="directory-conflict",
+            agent_name=None,
+            environment_name=None,
+            recovery_state=saved,
+        )
+        try:
+            with pytest.raises(SyncBindingSourceConflictError) as conflict:
+                await binding.finalize(recovered, outcome="completed")
+            assert conflict.value.applied_paths == ()
+            assert (source_root / "package/owned.txt").read_bytes() == b"concurrent source change"
+            assert not (source_root / "package-other").exists()
+        finally:
+            binding.abandon(recovered)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("created_content", [b"created", b""], ids=["nonempty", "empty"])
 @pytest.mark.parametrize("source_grew", [False, True], ids=["already-applied", "conflict"])
 def test_sync_binding_stale_recovery_replays_an_already_applied_create(

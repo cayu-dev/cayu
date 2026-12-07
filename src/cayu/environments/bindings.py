@@ -2865,6 +2865,13 @@ class SyncBinding(WorkspaceBinding):
                             except FileNotFoundError:
                                 if not allow_idempotent_replay:
                                     raise
+                            except IsADirectoryError:
+                                if not allow_idempotent_replay or not any(
+                                    name.startswith(f"{path}/") for name in members
+                                ):
+                                    raise
+                                # A prior publication deleted this file and created
+                                # descendants. Leave its directory for their replay.
                             del revision_map[path]
                         applied.append(path)
                         self._update_conflict_state(
