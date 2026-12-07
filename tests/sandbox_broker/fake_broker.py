@@ -220,6 +220,8 @@ class FakeBroker:
         self.archive_encodings: tuple[str, ...] = ()
         # Whether creates may name their provenance; Cloud before it refuses the field.
         self.provenance = True
+        # Whether creates may ask places to stay free; Cloud before it refuses the field.
+        self.keeps_free = True
         # Staged objects by key, and every request the storage received.
         self.objects: dict[str, bytes] = {}
         self.storage_requests: list[httpx.Request] = []
@@ -531,6 +533,9 @@ class FakeBroker:
             status, code = self.refuse_create
             detail = {"scope": "agent", "limit": 8} if code == "sandbox_quota_exceeded" else {}
             return _error(status, code, detail)
+        # Cloud names the first unknown field in sorted order, so keep_free before provenance.
+        if "keep_free" in body and not self.keeps_free:
+            return _error(422, "sandbox_invalid", message="Unknown field: keep_free.")
         if "provenance" in body and not self.provenance:
             return _error(422, "sandbox_invalid", message="Unknown field: provenance.")
         if body["image"] not in self.catalog:
@@ -571,6 +576,15 @@ class FakeBroker:
             if existing.body != body:
                 return _error(409, "sandbox_idempotency_conflict")
             return httpx.Response(200, json=existing.record())
+        # A replay above returns its sandbox whatever is free now; a new create keeps its places.
+        keep_free = body.get("keep_free", 0)
+        available = self.agent_limit - self._in_use()
+        if keep_free and available - 1 < keep_free:
+            return _error(
+                409,
+                "sandbox_places_kept_free",
+                {"keep_free": keep_free, "available": available, "limited_by": "agent"},
+            )
         queue_seconds = body.get("queue_seconds", 0)
         queued_until = (
             datetime.now(UTC) + timedelta(seconds=queue_seconds)

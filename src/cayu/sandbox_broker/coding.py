@@ -95,6 +95,7 @@ from cayu.sandbox_broker.client import (
     validate_egress,
     validate_git_egress,
     validate_git_repositories,
+    validate_keep_free,
     validate_labels,
     validate_lease_seconds,
     validate_queue_seconds,
@@ -646,6 +647,12 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
     under (see ``report_sandbox_queue_position``), and that phase's deadline
     still applies.
 
+    With ``keep_free`` (default 0, up to ``MAX_KEEP_FREE``) Cloud admits each
+    create only if that many places stay free beside it, for work the caller
+    keeps them for; otherwise the session fails with
+    ``SandboxPlacesKeptFreeError`` and nothing is allocated (see the client's
+    ``create``). It can't be combined with ``queue_seconds``.
+
     ``setup_commands`` run in the fresh sandbox before the workspace is copied
     in. ``workspace_setup_commands`` run after copy-in (and after the Git
     baseline) in ``/workspace``, for example to install the project's locked
@@ -719,6 +726,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         staging_capacity: SyncBindingStagingCapacity | None = None,
         ready_timeout_s: float = DEFAULT_READY_TIMEOUT_SECONDS,
         queue_seconds: int = 0,
+        keep_free: int = 0,
         renew_every_s: float | None = None,
         git_baseline: bool = True,
         workspace_setup_commands: Sequence[str] = (),
@@ -827,6 +835,8 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         self.ready_timeout_s = float(ready_timeout_s)
         #: How long a create may wait in Cloud's queue; 0 fails it at once when over a limit.
         self.queue_seconds = validate_queue_seconds(queue_seconds)
+        #: How many places each create keeps free beside it; 0 keeps none.
+        self.keep_free = validate_keep_free(keep_free, queue_seconds=self.queue_seconds)
         self.renew_every_s = renew_every_s
         self.git_baseline = git_baseline
         self.setup_command_timeout_s = validate_setup_command_timeout(setup_command_timeout_s)
@@ -883,6 +893,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             "staging_capacity": self.staging_capacity,
             "ready_timeout_s": self.ready_timeout_s,
             "queue_seconds": self.queue_seconds,
+            "keep_free": self.keep_free,
             "renew_every_s": self.renew_every_s,
             "git_baseline": self.git_baseline,
             "workspace_setup_commands": self.workspace_setup_commands,
@@ -1410,6 +1421,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             lease_seconds=self.lease_seconds,
             labels=labels,
             queue_seconds=self.queue_seconds,
+            keep_free=self.keep_free,
             # What Cloud records the sandbox was for; the client adds the process's Release.
             provenance=SandboxProvenance(session_id=request.session_id, task_id=current_task_id()),
         )

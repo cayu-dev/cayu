@@ -24,7 +24,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from math import isfinite
-from typing import Annotated, Any, BinaryIO, Literal
+from typing import Annotated, Any, BinaryIO, Literal, get_args
 from urllib.parse import quote, unquote, urlencode, urlsplit
 
 import certifi
@@ -83,11 +83,13 @@ __all__ = [
     "SandboxGit",
     "SandboxGuarantees",
     "SandboxImage",
+    "SandboxKeepFreeUnsupportedError",
     "SandboxLeaseLostError",
     "SandboxLimitCapacity",
     "SandboxNotFoundError",
     "SandboxNotReadyError",
     "SandboxOrganizationCapacity",
+    "SandboxPlacesKeptFreeError",
     "SandboxProvenance",
     "SandboxQueueCapacity",
     "SandboxQueuedRequest",
@@ -119,6 +121,8 @@ MIN_LEASE_SECONDS = 60
 MAX_LEASE_SECONDS = 3_600
 #: The longest a create may wait in Cloud's queue for capacity (``queue_seconds``).
 MAX_QUEUE_SECONDS = 3_600
+#: The most places a create may ask Cloud to keep free beside it (``keep_free``).
+MAX_KEEP_FREE = 100
 MAX_WAIT_SECONDS = 20
 MAX_COMMAND_STDIN_BYTES = 1024 * 1024
 MIN_COMMAND_OUTPUT_BYTES = 1024
@@ -197,6 +201,7 @@ _KNOWN_CODES = frozenset(
         "image_unknown",
         "egress_mode_unsupported",
         "sandbox_quota_exceeded",
+        "sandbox_places_kept_free",
         "on_behalf_of_not_allowed",
         "sandboxes_unavailable",
         "sandbox_not_ready",
@@ -267,6 +272,37 @@ class SandboxQuotaExceededError(SandboxBrokerRefusedError):
     def limit(self) -> int | None:
         value = self.detail.get("limit")
         return value if type(value) is int else None
+
+
+class SandboxPlacesKeptFreeError(SandboxBrokerRefusedError):
+    """The create fits, but fewer than its ``keep_free`` places would stay free beside it.
+
+    Nothing was created. Ask again once a sandbox ends. ``available`` is the fewest places
+    free under any limit before the create, and ``limited_by`` names that limit.
+    """
+
+    @property
+    def keep_free(self) -> int | None:
+        value = self.detail.get("keep_free")
+        return value if type(value) is int else None
+
+    @property
+    def available(self) -> int | None:
+        value = self.detail.get("available")
+        return value if type(value) is int else None
+
+    @property
+    def limited_by(self) -> SandboxCapacityScope | None:
+        value = self.detail.get("limited_by")
+        return value if value in get_args(SandboxCapacityScope) else None
+
+
+class SandboxKeepFreeUnsupportedError(SandboxBrokerRefusedError):
+    """The Cloud predates ``keep_free`` and refused the create for naming it; nothing was created.
+
+    The client doesn't send the create again without it, since that would give up the places
+    the caller asked to keep. A caller that can do without them sends it with ``keep_free=0``.
+    """
 
 
 class SandboxArchiveTooLargeError(SandboxBrokerRefusedError):
@@ -1141,6 +1177,22 @@ def validate_queue_seconds(queue_seconds: int) -> int:
     return queue_seconds
 
 
+def validate_keep_free(keep_free: int, *, queue_seconds: int = 0) -> int:
+    """Check how many places a create keeps free: 0 (none) to ``MAX_KEEP_FREE``.
+
+    It can't be combined with ``queue_seconds``: a queued create takes the first place that frees.
+    """
+
+    if type(keep_free) is not int or not 0 <= keep_free <= MAX_KEEP_FREE:
+        raise ValueError(f"Sandbox keep_free must be an integer from 0 to {MAX_KEEP_FREE}.")
+    if keep_free and queue_seconds:
+        raise ValueError(
+            "Sandbox keep_free and queue_seconds can't be combined: a queued create takes the "
+            "first place that frees."
+        )
+    return keep_free
+
+
 def validate_command_shape(
     argv: Sequence[str], env: Mapping[str, str] | None, stdin: str | None
 ) -> None:
@@ -1266,6 +1318,7 @@ class SandboxBrokerClient:
         labels: Mapping[str, str] | None = None,
         egress_hosts: Sequence[str] | None = None,
         queue_seconds: int = 0,
+        keep_free: int = 0,
         git_repositories: Sequence[str] | None = None,
         provenance: SandboxProvenance | None = None,
         agent_broker: SandboxAgentBrokerListener | None = None,
@@ -1281,6 +1334,15 @@ class SandboxBrokerClient:
         refused: the record is ``provisioning`` with ``queued_until`` set, and
         ``queue_position`` says where it stands. Wait for it with
         ``wait_until_ready`` and a timeout of ``queue_seconds`` plus 330.
+
+        With ``keep_free`` (up to ``MAX_KEEP_FREE``), Cloud admits the create only if
+        at least that many places stay free beside it under every limit, deciding it
+        atomically with every other create; otherwise it raises
+        ``SandboxPlacesKeptFreeError`` and nothing is created. It can't be combined with
+        ``queue_seconds``. Like ``queue_seconds`` it is part of the request, so a replay
+        under the same key needs the same value. A Cloud that predates it refuses the
+        create with ``SandboxKeepFreeUnsupportedError``; the client doesn't drop it and
+        send the create again, since that would give up the places it keeps.
 
         ``git_repositories`` asks Cayu Cloud to authenticate the sandbox's git
         fetches of those repositories with the Agent's bound git credential,
@@ -1333,6 +1395,7 @@ class SandboxBrokerClient:
                 validate_git_egress(repositories, mode, hosts)
                 git = {"repositories": list(repositories)}
         validate_queue_seconds(queue_seconds)
+        validate_keep_free(keep_free, queue_seconds=queue_seconds)
         payload: dict[str, Any] = {
             "idempotency_key": idempotency_key,
             "image": image,
@@ -1344,6 +1407,9 @@ class SandboxBrokerClient:
         # and their idempotency keys still match.
         if queue_seconds:
             payload["queue_seconds"] = queue_seconds
+        # Likewise left out when 0, so a Cloud that predates it sees the same body.
+        if keep_free:
+            payload["keep_free"] = keep_free
         if git is not None:
             payload["git"] = git
         if provenance is not None and type(provenance) is not SandboxProvenance:
@@ -1356,7 +1422,11 @@ class SandboxBrokerClient:
         try:
             body, _ = await self._json("POST", self._base, payload=payload)
         except SandboxBrokerRefusedError as error:
-            if "provenance" not in payload or not _refuses_provenance(error):
+            if "keep_free" in payload and _refuses_unknown_field(error, "keep_free"):
+                raise SandboxKeepFreeUnsupportedError(
+                    str(error), status=error.status, code=error.code, detail=error.detail
+                ) from error
+            if "provenance" not in payload or not _refuses_unknown_field(error, "provenance"):
                 raise
             # Nothing was created: the broker refused the body before looking at the key.
             self._provenance_unsupported = True
@@ -2266,13 +2336,15 @@ def _retry_after_seconds(headers: httpx.Headers) -> float:
     return min(max(seconds, low), high)
 
 
-def _refuses_provenance(error: SandboxBrokerRefusedError) -> bool:
-    """Whether the broker refused a create's ``provenance`` as a field it doesn't know."""
+def _refuses_unknown_field(error: SandboxBrokerRefusedError, field: str) -> bool:
+    """Whether the broker refused a create's ``field`` as a field it doesn't know."""
 
+    # The broker contract's Create section names this answer for a field a Cloud predates:
+    # 422 ``sandbox_invalid`` with the message "Unknown field: <name>.", nothing stored.
     return (
         error.status == 422
         and error.code == "sandbox_invalid"
-        and str(error).endswith("Unknown field: provenance.")
+        and str(error).endswith(f"Unknown field: {field}.")
     )
 
 
@@ -2314,6 +2386,7 @@ def _broker_error(status: int, body: bytes, headers: httpx.Headers) -> SandboxBr
         return SandboxHandoverError(text, retry_after_s=_retry_after_seconds(headers), **kwargs)
     error_type = {
         "sandbox_quota_exceeded": SandboxQuotaExceededError,
+        "sandbox_places_kept_free": SandboxPlacesKeptFreeError,
         "archive_too_large": SandboxArchiveTooLargeError,
         "copy_too_large": SandboxArchiveTooLargeError,
         "sandbox_not_ready": SandboxNotReadyError,

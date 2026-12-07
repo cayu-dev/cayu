@@ -848,6 +848,27 @@ all (930 seconds here with the default 330). A sandbox still queued when its
 destroys anything a failed wait leaves. `BrokeredCodingBackendOptions` takes
 `queue_seconds` too, for the `cayu-cloud` coding backend.
 
+`create(..., keep_free=1)` (up to `MAX_KEEP_FREE`, 100) asks Cloud to admit
+the create only if at least that many places stay free beside it under every
+limit, for work the caller keeps them for (a scorer beside its builders, say).
+Cloud decides it atomically with every other create, so two processes of one
+Agent can't both take the last place, which reading `capacity()` first can't
+promise. Otherwise the create raises `SandboxPlacesKeptFreeError` and nothing
+is created: its `keep_free` echoes the request, `available` is the fewest
+places free under any limit before the create and `limited_by` names that
+limit. Ask again once a sandbox ends. A create over a limit still raises
+`SandboxQuotaExceededError`. It can't be combined with `queue_seconds` (the
+client refuses that with `ValueError`), and like `queue_seconds` it is part of
+the request: a replay under the same key needs the same value, and returns its
+sandbox whatever is free now. It is sent only when not 0, so other creates
+send the body older Runtimes did. A Cloud that predates it refuses the create
+with `SandboxKeepFreeUnsupportedError` (a `SandboxBrokerRefusedError`, nothing
+created); the client doesn't drop the field and send it again, since that
+would give up the places it keeps, so a caller that can do without them
+creates again with `keep_free=0`.
+`BrokeredSandboxCodingEnvironmentFactory(..., keep_free=1)` asks it for each
+session's create.
+
 While a session's sandbox waits in the queue, and its environment has a
 `lifecycle_policy` (see [bounded lifecycle progress](#bounded-lifecycle-progress)),
 the factory reports where it stands as `environment.lifecycle.progress` events:
