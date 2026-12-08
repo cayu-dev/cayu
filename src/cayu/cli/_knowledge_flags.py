@@ -1,0 +1,737 @@
+"""`cayu knowledge flags`, `confirm` and `edit`: review knowledge flags and settle them.
+
+A knowledge flag says one exact revision of an entry may be out of date, and why
+(``cayu.knowledge.flags``). These commands read flags beside the entries they name, from a
+local store (``--sqlite``/``--postgres``, read-only) or a running agent's or Cayu Cloud
+Agent's API, and settle them through the agent:
+
+- ``cayu knowledge flags list`` lists the flags that still need a person, oldest first;
+- ``cayu knowledge flags show ENTRY_ID`` shows an entry's flags with the flagged revision's
+  text beside the current one;
+- ``cayu knowledge flags summary`` counts them in one call, for a status digest;
+- ``cayu knowledge confirm ENTRY_ID`` says the current revision is still correct;
+- ``cayu knowledge edit ENTRY_ID --revision N`` publishes a new revision;
+- ``cayu knowledge archive ENTRY_ID --reason TEXT`` retires the entry.
+
+A flag on a revision that was edited or archived reads as settled at once; its notice stays
+until whoever raised it resolves it, since each check owns its reason codes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Protocol
+from urllib.parse import quote
+
+from cayu.cli._knowledge_readers import _NO_KNOWLEDGE_STORE
+from cayu.cli._output import add_output_options, output_destination, print_table, terminal_safe
+from cayu.cli._read_targets import ReadTarget, add_read_target_options, run_read_command
+from cayu.cli.knowledge import _bounded_int, _revision
+from cayu.cli.session import _redact_sensitive
+from cayu.knowledge._flag_views import (
+    MAX_LISTED_KNOWLEDGE_FLAGS,
+    NO_KNOWLEDGE_FLAGS,
+    knowledge_flag_detail,
+    list_reviewed_knowledge_flags,
+    summarize_knowledge_flags,
+)
+
+SCHEMA_VERSION = "1"
+_OLDER_CAYU = "runs a Cayu without knowledge flags; deploy it with a newer Cayu."
+
+
+def add_knowledge_flag_parsers(commands: Any) -> None:
+    """Register ``flags``, ``confirm`` and ``edit`` under ``cayu knowledge``."""
+
+    from cayu.cli._control_plane_actions import add_action_target_options
+
+    flags = commands.add_parser(
+        "flags",
+        help="List, count and show knowledge flags: revisions that may be out of date.",
+        description=(
+            "A flag says one revision of a knowledge entry may be out of date, and why. "
+            "Read flags from a local store (--sqlite, --postgres, or the project's store) or "
+            "an agent (--server-url, --application NAME). Settle one with `cayu knowledge "
+            "confirm` (still correct), `cayu knowledge edit` (a new revision) or `cayu "
+            "knowledge archive` (retired). A flag on a revision that was edited or archived "
+            "reads as settled at once."
+        ),
+    )
+    flag_commands = flags.add_subparsers(dest="flags_command", required=True)
+
+    listing = flag_commands.add_parser(
+        "list",
+        help="List the flags that still need a person, oldest first.",
+        description=(
+            "List open flags, oldest first: the entry and revision, the reason code, the "
+            "flag's title and when it was raised. --include-confirmed adds the ones people "
+            "confirmed, --include-settled every settled one (confirmed, about an edited, "
+            "archived or removed entry, or resolved by whoever raised it)."
+        ),
+    )
+    listing.add_argument("--namespace", help="Only flags on entries in this namespace.")
+    listing.add_argument(
+        "--entry",
+        action="append",
+        default=[],
+        metavar="ENTRY_ID",
+        help="Only flags on this entry; repeat for several.",
+    )
+    listing.add_argument(
+        "--reason-code",
+        action="append",
+        default=[],
+        metavar="CODE",
+        help="Only flags with this reason code; repeat for several.",
+    )
+    listing.add_argument(
+        "--include-confirmed", action="store_true", help="Also list confirmed flags."
+    )
+    listing.add_argument(
+        "--include-settled", action="store_true", help="Also list every settled flag."
+    )
+    listing.add_argument(
+        "--limit",
+        type=_limit,
+        default=100,
+        help=f"Most flags to list, 1-{MAX_LISTED_KNOWLEDGE_FLAGS} (default: 100).",
+    )
+    add_read_target_options(listing)
+    add_output_options(listing, formats=("table", "json"), default="table")
+
+    show = flag_commands.add_parser(
+        "show",
+        help="Show an entry's flags, with the flagged revision's text beside the current one.",
+        description=(
+            "Show every flag on one entry, settled ones too: its reason, title and text, "
+            "when it was raised and who confirmed it, then the text of each flagged revision "
+            "beside the current revision's. A flag about a revision that is no longer "
+            "current says so."
+        ),
+    )
+    show.add_argument("entry_id")
+    show.add_argument("--revision", type=_revision, help="Only flags on this revision.")
+    show.add_argument(
+        "--reason-code",
+        action="append",
+        default=[],
+        metavar="CODE",
+        help="Only flags with this reason code; repeat for several.",
+    )
+    add_read_target_options(show)
+    add_output_options(show, formats=("table", "json"), default="table")
+
+    summary = flag_commands.add_parser(
+        "summary",
+        help="Count open flags and give the oldest one's age, in one call.",
+        description=(
+            "Count the flags that need a person and say when the oldest was raised and how "
+            "long ago, with the confirmed ones and those settled by an edit or archive whose "
+            "notice is not resolved yet. --json gives one document for a status digest."
+        ),
+    )
+    summary.add_argument("--namespace", help="Only flags on entries in this namespace.")
+    add_read_target_options(summary)
+    add_output_options(summary, formats=("table", "json"), default="table")
+
+    confirm = commands.add_parser(
+        "confirm",
+        help="Confirm a flagged knowledge entry is still correct.",
+        description=(
+            "Confirm the entry's current revision is still correct: acknowledge its open "
+            "flags (or only those of --reason-code), recording who confirmed and --reason. "
+            "A confirmed flag stays confirmed when its check raises it again. Inspect it "
+            "first with `cayu knowledge flags show ENTRY_ID`. Uses the running agent's "
+            "review permissions."
+        ),
+    )
+    confirm.add_argument("entry_id")
+    confirm.add_argument(
+        "--reason-code",
+        action="append",
+        default=[],
+        metavar="CODE",
+        help="Confirm only the flag with this reason code; repeat for several.",
+    )
+    confirm.add_argument(
+        "--revision",
+        type=_revision,
+        help="Confirm only if the entry is still at this revision.",
+    )
+    confirm.add_argument("--reason", help="Why it is still correct, recorded with it.")
+    add_action_target_options(confirm)
+
+    edit = commands.add_parser(
+        "edit",
+        help="Publish a new revision of a kept knowledge entry.",
+        description=(
+            "Replace a kept entry's text (and optionally its title) with a new revision. "
+            "--revision is the revision you read (`cayu knowledge show`): the edit applies "
+            "only while the entry is still at it, and running the same edit again after it "
+            "applied replays it. Every other field carries over. Flags on the old revision "
+            "then read as settled. Needs full access. Prints the result as JSON."
+        ),
+    )
+    edit.add_argument("entry_id")
+    text_source = edit.add_mutually_exclusive_group(required=True)
+    text_source.add_argument("text", nargs="?", help="The entry's new text.")
+    text_source.add_argument(
+        "--file",
+        type=Path,
+        metavar="PATH",
+        help="Read the new text from this UTF-8 file; - reads standard input.",
+    )
+    edit.add_argument(
+        "--revision", type=_revision, required=True, help="The revision you are editing."
+    )
+    edit.add_argument("--title", help="A new title.")
+    add_action_target_options(edit, output_format="json")
+
+
+def run_knowledge_flags(args: argparse.Namespace) -> int:
+    if args.knowledge_command in {"confirm", "edit"}:
+        return _run_mutation(args)
+    return run_read_command(
+        args, _run_read, error_code="KNOWLEDGE_FLAGS_FAILED", schema_version=SCHEMA_VERSION
+    )
+
+
+# Reads --------------------------------------------------------------------------------
+
+
+class _FlagReader(Protocol):
+    source: dict[str, Any]
+
+    async def list_flags(self, args: argparse.Namespace) -> dict[str, Any]: ...
+
+    async def summary(self, namespace: str | None) -> dict[str, Any]: ...
+
+    async def show(
+        self, entry_id: str, revision: int | None, reasons: list[str]
+    ) -> dict[str, Any] | None: ...
+
+    async def close(self) -> None: ...
+
+
+class _StoreFlagReader:
+    """Flags and entries read from one local database, read-only, seeing every entry."""
+
+    def __init__(self, knowledge: Any, notices: Any, *, scope: Any, source: dict[str, Any]):
+        self._knowledge = knowledge
+        self._notices = notices
+        self._scope = scope
+        self.source = source
+
+    async def _load(self, entry_id: str, revision: int | None):
+        return await self._knowledge.get_entry(
+            entry_id, revision=revision, access_scope=self._scope
+        )
+
+    async def list_flags(self, args: argparse.Namespace) -> dict[str, Any]:
+        return await list_reviewed_knowledge_flags(
+            self._notices,
+            self._load,
+            entry_ids=args.entry or None,
+            reasons=args.reason_code or None,
+            namespace=_namespace(args.namespace),
+            include_confirmed=args.include_confirmed,
+            include_settled=args.include_settled,
+            limit=args.limit,
+            redact=_redact_sensitive,
+        )
+
+    async def summary(self, namespace: str | None) -> dict[str, Any]:
+        return await summarize_knowledge_flags(self._notices, self._load, namespace=namespace)
+
+    async def show(
+        self, entry_id: str, revision: int | None, reasons: list[str]
+    ) -> dict[str, Any] | None:
+        return await knowledge_flag_detail(
+            self._notices,
+            self._load,
+            entry_id,
+            revision=revision,
+            reasons=reasons or None,
+            redact=_redact_sensitive,
+        )
+
+    async def close(self) -> None:
+        for store in (self._notices, self._knowledge):
+            close = getattr(store, "close", None)
+            if close is not None:
+                await close()
+
+
+class _ApiFlagReader:
+    """Flags read through a Cayu server's knowledge flag routes."""
+
+    def __init__(self, api: Any, *, source: dict[str, Any]) -> None:
+        self._api = api
+        self.source = source
+
+    def _get(self, path: str, query: dict[str, Any] | None = None) -> Any:
+        from cayu.cli._cloud_agent_api import CayuApiError, CayuApiNotFound
+
+        try:
+            body = self._api.get(path, query=query, resource="knowledge flags")
+        except CayuApiNotFound as exc:
+            if str(exc) == _NO_KNOWLEDGE_STORE:
+                raise CayuApiError(
+                    "unsupported", f"{self._api.description} has no knowledge store."
+                ) from None
+            if str(exc) == NO_KNOWLEDGE_FLAGS:
+                raise CayuApiError(
+                    "unsupported",
+                    f"{self._api.description} keeps no knowledge flags: it has no notice store.",
+                ) from None
+            if str(exc) == "Not Found":
+                raise CayuApiError(
+                    "unsupported", f"{self._api.description} {_OLDER_CAYU}"
+                ) from None
+            raise
+        if not isinstance(body, dict):
+            raise _invalid(self._api)
+        return body
+
+    async def list_flags(self, args: argparse.Namespace) -> dict[str, Any]:
+        query: dict[str, Any] = {"limit": str(args.limit)}
+        namespace = _namespace(args.namespace)
+        if namespace is not None:
+            query["namespace"] = namespace
+        if args.entry:
+            query["entry_id"] = list(args.entry)
+        if args.reason_code:
+            query["reason"] = list(args.reason_code)
+        if args.include_confirmed:
+            query["include_confirmed"] = "true"
+        if args.include_settled:
+            query["include_settled"] = "true"
+        body = self._get("/knowledge/flags", query)
+        if not isinstance(body.get("flags"), list):
+            raise _invalid(self._api)
+        return body
+
+    async def summary(self, namespace: str | None) -> dict[str, Any]:
+        body = self._get(
+            "/knowledge/flags/summary", None if namespace is None else {"namespace": namespace}
+        )
+        if type(body.get("open")) is not int:
+            raise _invalid(self._api)
+        return body
+
+    async def show(
+        self, entry_id: str, revision: int | None, reasons: list[str]
+    ) -> dict[str, Any] | None:
+        from cayu.cli._cloud_agent_api import CayuApiNotFound
+
+        query: dict[str, Any] = {}
+        if revision is not None:
+            query["revision"] = str(revision)
+        if reasons:
+            query["reason"] = list(reasons)
+        try:
+            body = self._get(f"/knowledge/{quote(entry_id, safe='')}/flags", query or None)
+        except CayuApiNotFound:
+            return None
+        if not isinstance(body.get("flags"), list) or not isinstance(body.get("revisions"), list):
+            raise _invalid(self._api)
+        return body
+
+    async def close(self) -> None:
+        self._api.close()
+
+
+def _invalid(api: Any) -> Exception:
+    from cayu.cli._cloud_agent_api import CayuApiError
+
+    return CayuApiError("not_cayu", f"{api.description} returned an invalid knowledge flag answer.")
+
+
+async def _open_reader(target: ReadTarget) -> _FlagReader:
+    if target.store is not None:
+        return await _open_store_reader(target)
+    if target.server_url is not None:
+        from cayu.cli._cloud_agent_api import CayuApi
+        from cayu.cli.diagnostics import read_authorization
+
+        api = CayuApi(
+            target.server_url,
+            authorization=read_authorization(target.authorization_env),
+            timeout_seconds=target.timeout_seconds,
+        )
+        return _ApiFlagReader(api, source={"kind": "server", "url": target.server_url})
+    assert target.application is not None
+    from cayu.cli._cloud_agent_api import open_cloud_agent_api
+
+    api = open_cloud_agent_api(
+        target.application,
+        context=target.context,
+        timeout_seconds=target.timeout_seconds,
+        wake_timeout_seconds=target.wake_timeout_seconds,
+        offers_wake_option=True,
+    )
+    return _ApiFlagReader(api, source={"kind": "cayu_cloud", "application": target.application})
+
+
+async def _open_store_reader(target: ReadTarget) -> _StoreFlagReader:
+    from cayu.cli.store_targets import SessionStoreBackend
+    from cayu.knowledge.scopes import KnowledgeAccessScope
+    from cayu.storage import migrations as schema
+
+    store_target = target.store
+    assert store_target is not None
+    scope = KnowledgeAccessScope.privileged()
+    if store_target.backend is SessionStoreBackend.SQLITE:
+        path = store_target.sqlite_path
+        if path is None:
+            raise AssertionError("Resolved SQLite target has no path.")
+        if not path.is_file():
+            raise ValueError(f"No SQLite database exists at {path}.")
+        from cayu.storage import SQLiteKnowledgeStore
+        from cayu.storage.notices_sqlite import SQLiteNoticeStore
+
+        knowledge = SQLiteKnowledgeStore(
+            path, schema_mode=schema.SchemaMode.VALIDATE, access_scope=scope, read_only=True
+        )
+        try:
+            notices = SQLiteNoticeStore(path, schema_mode=schema.SchemaMode.VALIDATE)
+        except BaseException:
+            await knowledge.close()
+            raise
+        return _StoreFlagReader(
+            knowledge, notices, scope=scope, source={"kind": "sqlite", "path": str(path)}
+        )
+    if store_target.postgres_dsn is None:
+        raise AssertionError("Resolved Postgres target has no DSN.")
+    from cayu.storage import PostgresKnowledgeStore
+    from cayu.storage.notices_postgres import PostgresNoticeStore
+
+    knowledge = PostgresKnowledgeStore(
+        store_target.postgres_dsn,
+        schema_mode=schema.SchemaMode.VALIDATE,
+        read_only=True,
+        access_scope=scope,
+    )
+    notices = PostgresNoticeStore(
+        store_target.postgres_dsn, schema_mode=schema.SchemaMode.VALIDATE, read_only=True
+    )
+    return _StoreFlagReader(knowledge, notices, scope=scope, source={"kind": "postgres"})
+
+
+async def _run_read(args: argparse.Namespace, target: ReadTarget) -> int:
+    reader = await _open_reader(target)
+    try:
+        if args.flags_command == "list":
+            return _print_list(args, reader.source, await reader.list_flags(args))
+        if args.flags_command == "summary":
+            return _print_summary(
+                args, reader.source, await reader.summary(_namespace(args.namespace))
+            )
+        detail = await reader.show(args.entry_id, args.revision, list(args.reason_code))
+        if detail is None:
+            raise ValueError(f"Knowledge entry not found: {args.entry_id}")
+        return _print_detail(args, reader.source, detail)
+    finally:
+        await reader.close()
+
+
+def _payload(source: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    return {"schema_version": SCHEMA_VERSION, "source": source, **body}
+
+
+def _print_json(payload: dict[str, Any]) -> None:
+    print(json.dumps(_redact_sensitive(payload), ensure_ascii=False, sort_keys=True))
+
+
+def _print_list(args: argparse.Namespace, source: dict[str, Any], body: dict[str, Any]) -> int:
+    if args.output_format == "json":
+        _print_json(_payload(source, body))
+        return 0
+    rows = body.get("flags") or []
+    if rows:
+        print_table(
+            ("entry_id", "revision", "reason", "state", "raised_at", "title"),
+            [
+                {
+                    "entry_id": row.get("entry_id"),
+                    "revision": row.get("revision"),
+                    "reason": row.get("reason"),
+                    "state": _state_label(row),
+                    "raised_at": row.get("raised_at"),
+                    "title": row.get("title"),
+                }
+                for row in rows
+            ],
+        )
+    else:
+        print(
+            "No knowledge flags." if args.include_settled else "No knowledge flags need a person."
+        )
+    if body.get("truncated"):
+        print("More flags exist than this listing shows; raise --limit or narrow the filters.")
+    return 0
+
+
+def _state_label(row: dict[str, Any]) -> str:
+    state = str(row.get("state"))
+    current = row.get("current_revision")
+    if state == "edited" and current is not None:
+        return f"edited (now r{current})"
+    return state
+
+
+def _print_summary(args: argparse.Namespace, source: dict[str, Any], body: dict[str, Any]) -> int:
+    if args.output_format == "json":
+        _print_json(_payload(source, body))
+        return 0
+    oldest = body.get("oldest_open_raised_at")
+    rows = [
+        {"field": "open", "value": body.get("open")},
+        {
+            "field": "oldest_open",
+            "value": (
+                None
+                if oldest is None
+                else f"{oldest} ({_age(body.get('oldest_open_age_seconds'))} ago)"
+            ),
+        },
+        {"field": "confirmed", "value": body.get("confirmed")},
+        {"field": "settled_unresolved", "value": body.get("settled_unresolved")},
+    ]
+    print_table(("field", "value"), rows)
+    if body.get("complete") is False:
+        print("More flags exist than one summary reads; the counts are a lower bound.")
+    return 0
+
+
+def _age(seconds: object) -> str:
+    if type(seconds) is not int:
+        return "?"
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds >= size:
+            return f"{seconds // size}{unit}"
+    return f"{seconds}s"
+
+
+def _print_detail(args: argparse.Namespace, source: dict[str, Any], body: dict[str, Any]) -> int:
+    if args.output_format == "json":
+        _print_json(_payload(source, body))
+        return 0
+    body = _redact_sensitive(body)
+    current = body.get("current_revision")
+    print_table(
+        ("field", "value"),
+        [
+            {"field": name, "value": body.get(key)}
+            for name, key in (
+                ("entry_id", "entry_id"),
+                ("current_revision", "current_revision"),
+                ("status", "entry_status"),
+                ("namespace", "namespace"),
+                ("title", "entry_title"),
+            )
+            if body.get(key) is not None
+        ],
+    )
+    flags = body.get("flags") or []
+    if not flags:
+        print("\nNo flags on this entry.")
+    for flag in flags:
+        revision = flag.get("revision")
+        print(f"\nFlag {flag.get('reason')} on revision {revision}: {_state_label(flag)}")
+        details = [
+            ("title", flag.get("title")),
+            ("severity", flag.get("severity")),
+            ("raised_at", flag.get("raised_at")),
+            ("confirmed_by", flag.get("confirmed_by")),
+            ("confirmed_at", flag.get("confirmed_at")),
+            ("confirmed_reason", flag.get("confirmed_reason")),
+            ("resolved_at", flag.get("resolved_at")),
+        ]
+        print_table(
+            ("field", "value"),
+            [{"field": name, "value": value} for name, value in details if value is not None],
+        )
+        if flag.get("text"):
+            print(terminal_safe(str(flag["text"]), keep_lines=True))
+        if current is None:
+            print("The entry is gone; this flag is about a revision that no longer exists.")
+        elif revision != current:
+            print(
+                f"This flag is about revision {revision}; the entry is now at revision "
+                f"{current}, so the flag no longer applies to what search finds."
+            )
+    for view in body.get("revisions") or []:
+        marks = [
+            mark
+            for mark, applies in (
+                ("current", view.get("current")),
+                ("flagged", any(flag.get("revision") == view.get("revision") for flag in flags)),
+            )
+            if applies
+        ]
+        label = f" ({', '.join(marks)})" if marks else ""
+        print(f"\nRevision {view.get('revision')}{label}, {view.get('status') or 'unavailable'}")
+        if view.get("text"):
+            print(terminal_safe(str(view["text"]), keep_lines=True))
+            if view.get("text_truncated"):
+                print("[Text cut; `cayu knowledge show` prints the current revision whole.]")
+        elif view.get("status") == "archived":
+            print("[An archived revision retires the one before it.]")
+        elif not view.get("available"):
+            print("[This revision can't be read.]")
+    return 0
+
+
+# Mutations ----------------------------------------------------------------------------
+
+
+def _confirm_body(args: argparse.Namespace) -> dict[str, Any]:
+    from cayu._validation import require_durable_nonblank
+    from cayu.knowledge.flags import knowledge_flag_reason
+
+    body: dict[str, Any] = {}
+    if args.reason_code:
+        body["reasons"] = [knowledge_flag_reason(code) for code in dict.fromkeys(args.reason_code)]
+    if args.revision is not None:
+        body["expected_revision"] = args.revision
+    if args.reason is not None:
+        body["reason"] = require_durable_nonblank(args.reason, "--reason")
+    return body
+
+
+def _edit_body(args: argparse.Namespace) -> dict[str, Any]:
+    from cayu._validation import require_durable_clean_nonblank
+    from cayu.cli._control_plane_actions import read_knowledge_text
+
+    body: dict[str, Any] = {
+        "text": read_knowledge_text(args.file, args.text),
+        "expected_revision": args.revision,
+    }
+    if args.title is not None:
+        body["title"] = require_durable_clean_nonblank(args.title, "--title")
+    return body
+
+
+def _checked_result(args: argparse.Namespace, result: Any) -> dict[str, Any]:
+    from cayu.cli._cloud_agent_api import CayuApiError
+
+    invalid = CayuApiError("outcome_unknown", "The mutation returned an unusable receipt.")
+    if (
+        not isinstance(result, dict)
+        or result.get("entry_id") != args.entry_id
+        or type(result.get("revision")) is not int
+        or result["revision"] < 1
+        or type(result.get("replayed")) is not bool
+    ):
+        raise invalid
+    if args.knowledge_command == "confirm" and (
+        result.get("status") != "confirmed" or not isinstance(result.get("flags"), list)
+    ):
+        raise invalid
+    if args.knowledge_command == "edit" and type(result.get("previous_revision")) is not int:
+        raise invalid
+    return _redact_sensitive(result)
+
+
+def _run_mutation(args: argparse.Namespace) -> int:
+    from cayu.cli._cloud_agent_api import CayuApiError
+    from cayu.cli._control_plane_actions import _output_aliases_input, open_action_api
+
+    api = None
+    try:
+        # Before the destination is opened, which would empty an input it names.
+        if _output_aliases_input(args):
+            print("error: output must not refer to an input file.", file=sys.stderr)
+            return 1
+        with output_destination(args.output):
+            try:
+                if args.knowledge_command == "confirm":
+                    action, body = "confirm", _confirm_body(args)
+                else:
+                    action, body = "revise", _edit_body(args)
+                api = open_action_api(args)
+                path = f"/knowledge/{quote(args.entry_id, safe='')}/{action}"
+                try:
+                    result = api.mutate(path, body, resource="knowledge")
+                except CayuApiError as exc:
+                    if exc.status_code == 404 and exc.detail == "Not Found":
+                        raise CayuApiError(
+                            "unsupported", f"{api.description} {_OLDER_CAYU}"
+                        ) from None
+                    raise
+                payload = {
+                    "schema_version": SCHEMA_VERSION,
+                    "result": _checked_result(args, result),
+                }
+                try:
+                    api.ensure_safe_output(payload)
+                except CayuApiError:
+                    raise CayuApiError(
+                        "outcome_unknown", "The mutation returned an unsafe receipt."
+                    ) from None
+                text = json.dumps(
+                    payload,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    indent=None if args.output_format == "json" else 2,
+                )
+                print(
+                    text if args.output_format == "json" else terminal_safe(text, keep_lines=True)
+                )
+                return 0
+            except (CayuApiError, ValueError, TypeError, OSError) as exc:
+                error: dict[str, Any] = {}
+                if not isinstance(exc, CayuApiError):
+                    message = str(exc)
+                elif exc.category == "outcome_unknown":
+                    message = (
+                        "Mutation outcome is unknown; inspect the entry with `cayu knowledge "
+                        "flags show` before retrying."
+                    )
+                else:
+                    message = (
+                        f"Server refused the request ({exc.category}, HTTP {exc.status_code})"
+                        + (f": {exc.detail}" if exc.detail else ".")
+                        + (f" ({exc.code})" if exc.code else "")
+                    )
+                    error = {
+                        "category": exc.category,
+                        "status_code": exc.status_code,
+                        **({"detail": exc.detail} if exc.detail else {}),
+                        **({"code": exc.code} if exc.code else {}),
+                    }
+                if args.output_format == "json":
+                    print(
+                        json.dumps(
+                            {
+                                "schema_version": SCHEMA_VERSION,
+                                "error": {"message": message, **error},
+                            }
+                        )
+                    )
+                else:
+                    print(f"error: {terminal_safe(message)}", file=sys.stderr)
+                return 1
+    except OSError:
+        print(
+            "error: could not write command output; inspect the entry before retrying.",
+            file=sys.stderr,
+        )
+        return 1
+    finally:
+        if api is not None:
+            api.close()
+
+
+# Arguments ----------------------------------------------------------------------------
+
+
+def _namespace(value: str | None) -> str | None:
+    return None if value is None else value.strip() or None
+
+
+_limit = _bounded_int(MAX_LISTED_KNOWLEDGE_FLAGS)

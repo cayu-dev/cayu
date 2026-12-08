@@ -6167,6 +6167,30 @@ export type ConfigurationFieldProvenanceManifest = {
 };
 
 /**
+ * ConfirmKnowledgeRequest
+ *
+ * Confirm that an entry's current revision is still correct.
+ *
+ * ``reasons`` names the flags' reason codes to confirm (default: every open flag on the
+ * current revision). ``expected_revision`` fences the confirmation to the revision the
+ * caller read. ``reason`` is the person's note, recorded with each acknowledgement.
+ */
+export type ConfirmKnowledgeRequest = {
+    /**
+     * Expected Revision
+     */
+    expected_revision?: number | null;
+    /**
+     * Reason
+     */
+    reason?: string | null;
+    /**
+     * Reasons
+     */
+    reasons?: Array<string> | null;
+};
+
+/**
  * ConnectionSlotManifest
  *
  * One declared connection slot: the connectors it expects and the scopes it needs.
@@ -20989,6 +21013,29 @@ export type RetryPolicy = {
 };
 
 /**
+ * ReviseKnowledgeRequest
+ *
+ * A new revision of a kept entry: its text, and optionally a new title.
+ *
+ * ``expected_revision`` is the revision the caller read; the edit applies only while the
+ * entry is still at it. Every other field of the entry carries over.
+ */
+export type ReviseKnowledgeRequest = {
+    /**
+     * Expected Revision
+     */
+    expected_revision: number;
+    /**
+     * Text
+     */
+    text: string;
+    /**
+     * Title
+     */
+    title?: string | null;
+};
+
+/**
  * RoleForbiddenDetail
  */
 export type RoleForbiddenDetail = {
@@ -31973,6 +32020,82 @@ export type ArchivedKnowledgeEntryApiKnowledgeArchivedEntryIdGetResponses = {
 
 export type ArchivedKnowledgeEntryApiKnowledgeArchivedEntryIdGetResponse = ArchivedKnowledgeEntryApiKnowledgeArchivedEntryIdGetResponses[keyof ArchivedKnowledgeEntryApiKnowledgeArchivedEntryIdGetResponses];
 
+export type ListKnowledgeFlagsRouteApiKnowledgeFlagsGetData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Namespace
+         */
+        namespace?: string | null;
+        /**
+         * Entry Id
+         */
+        entry_id?: Array<string> | null;
+        /**
+         * Reason
+         */
+        reason?: Array<string> | null;
+        /**
+         * Include Confirmed
+         */
+        include_confirmed?: boolean;
+        /**
+         * Include Settled
+         */
+        include_settled?: boolean;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/knowledge/flags';
+};
+
+export type ListKnowledgeFlagsRouteApiKnowledgeFlagsGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListKnowledgeFlagsRouteApiKnowledgeFlagsGetError = ListKnowledgeFlagsRouteApiKnowledgeFlagsGetErrors[keyof ListKnowledgeFlagsRouteApiKnowledgeFlagsGetErrors];
+
+export type ListKnowledgeFlagsRouteApiKnowledgeFlagsGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: unknown;
+};
+
+export type KnowledgeFlagsSummaryApiKnowledgeFlagsSummaryGetData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Namespace
+         */
+        namespace?: string | null;
+    };
+    url: '/api/knowledge/flags/summary';
+};
+
+export type KnowledgeFlagsSummaryApiKnowledgeFlagsSummaryGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type KnowledgeFlagsSummaryApiKnowledgeFlagsSummaryGetError = KnowledgeFlagsSummaryApiKnowledgeFlagsSummaryGetErrors[keyof KnowledgeFlagsSummaryApiKnowledgeFlagsSummaryGetErrors];
+
+export type KnowledgeFlagsSummaryApiKnowledgeFlagsSummaryGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: unknown;
+};
+
 export type KeptKnowledgeEntryApiKnowledgeKeptEntryIdGetData = {
     body?: never;
     path: {
@@ -32223,6 +32346,71 @@ export type ApproveKnowledgeApiKnowledgeEntryIdApprovePostResponses = {
 
 export type ApproveKnowledgeApiKnowledgeEntryIdApprovePostResponse = ApproveKnowledgeApiKnowledgeEntryIdApprovePostResponses[keyof ApproveKnowledgeApiKnowledgeEntryIdApprovePostResponses];
 
+export type ConfirmKnowledgeApiKnowledgeEntryIdConfirmPostData = {
+    body: ConfirmKnowledgeRequest;
+    path: {
+        /**
+         * Entry Id
+         */
+        entry_id: string;
+    };
+    query?: never;
+    url: '/api/knowledge/{entry_id}/confirm';
+};
+
+export type ConfirmKnowledgeApiKnowledgeEntryIdConfirmPostErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ConfirmKnowledgeApiKnowledgeEntryIdConfirmPostError = ConfirmKnowledgeApiKnowledgeEntryIdConfirmPostErrors[keyof ConfirmKnowledgeApiKnowledgeEntryIdConfirmPostErrors];
+
+export type ConfirmKnowledgeApiKnowledgeEntryIdConfirmPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: unknown;
+};
+
+export type KnowledgeEntryFlagsApiKnowledgeEntryIdFlagsGetData = {
+    body?: never;
+    path: {
+        /**
+         * Entry Id
+         */
+        entry_id: string;
+    };
+    query?: {
+        /**
+         * Revision
+         */
+        revision?: number | null;
+        /**
+         * Reason
+         */
+        reason?: Array<string> | null;
+    };
+    url: '/api/knowledge/{entry_id}/flags';
+};
+
+export type KnowledgeEntryFlagsApiKnowledgeEntryIdFlagsGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type KnowledgeEntryFlagsApiKnowledgeEntryIdFlagsGetError = KnowledgeEntryFlagsApiKnowledgeEntryIdFlagsGetErrors[keyof KnowledgeEntryFlagsApiKnowledgeEntryIdFlagsGetErrors];
+
+export type KnowledgeEntryFlagsApiKnowledgeEntryIdFlagsGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: unknown;
+};
+
 export type RejectKnowledgeApiKnowledgeEntryIdRejectPostData = {
     /**
      * Body
@@ -32297,6 +32485,34 @@ export type RetireKnowledgeApiKnowledgeEntryIdRetirePostResponses = {
 };
 
 export type RetireKnowledgeApiKnowledgeEntryIdRetirePostResponse = RetireKnowledgeApiKnowledgeEntryIdRetirePostResponses[keyof RetireKnowledgeApiKnowledgeEntryIdRetirePostResponses];
+
+export type ReviseKnowledgeApiKnowledgeEntryIdRevisePostData = {
+    body: ReviseKnowledgeRequest;
+    path: {
+        /**
+         * Entry Id
+         */
+        entry_id: string;
+    };
+    query?: never;
+    url: '/api/knowledge/{entry_id}/revise';
+};
+
+export type ReviseKnowledgeApiKnowledgeEntryIdRevisePostErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ReviseKnowledgeApiKnowledgeEntryIdRevisePostError = ReviseKnowledgeApiKnowledgeEntryIdRevisePostErrors[keyof ReviseKnowledgeApiKnowledgeEntryIdRevisePostErrors];
+
+export type ReviseKnowledgeApiKnowledgeEntryIdRevisePostResponses = {
+    /**
+     * Successful Response
+     */
+    200: unknown;
+};
 
 export type GetOperationalSnapshotApiOperationsSnapshotPostData = {
     body: OperationalSnapshotRequest;

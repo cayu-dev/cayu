@@ -9922,6 +9922,54 @@
       "title": "ConfigurationFieldProvenanceManifest",
       "type": "object"
     },
+    "ConfirmKnowledgeRequest": {
+      "additionalProperties": false,
+      "description": "Confirm that an entry's current revision is still correct.\n\n``reasons`` names the flags' reason codes to confirm (default: every open flag on the\ncurrent revision). ``expected_revision`` fences the confirmation to the revision the\ncaller read. ``reason`` is the person's note, recorded with each acknowledgement.",
+      "properties": {
+        "expected_revision": {
+          "anyOf": [
+            {
+              "maximum": 2147483647.0,
+              "minimum": 1.0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Expected Revision"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Reason"
+        },
+        "reasons": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 64,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Reasons"
+        }
+      },
+      "title": "ConfirmKnowledgeRequest",
+      "type": "object"
+    },
     "ConnectionSlotManifest": {
       "additionalProperties": false,
       "description": "One declared connection slot: the connectors it expects and the scopes it needs.",
@@ -27662,6 +27710,40 @@
       "title": "RetryPolicy",
       "type": "object"
     },
+    "ReviseKnowledgeRequest": {
+      "additionalProperties": false,
+      "description": "A new revision of a kept entry: its text, and optionally a new title.\n\n``expected_revision`` is the revision the caller read; the edit applies only while the\nentry is still at it. Every other field of the entry carries over.",
+      "properties": {
+        "expected_revision": {
+          "maximum": 2147483647.0,
+          "minimum": 1.0,
+          "title": "Expected Revision",
+          "type": "integer"
+        },
+        "text": {
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Title"
+        }
+      },
+      "required": [
+        "text",
+        "expected_revision"
+      ],
+      "title": "ReviseKnowledgeRequest",
+      "type": "object"
+    },
     "RoleForbiddenDetail": {
       "additionalProperties": false,
       "properties": {
@@ -41227,6 +41309,156 @@
         }
       }
     },
+    "/api/knowledge/flags": {
+      "get": {
+        "operation_id": "list_knowledge_flags_route_api_knowledge_flags_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "entry_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Entry Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_confirmed",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Confirmed",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_settled",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Settled",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Namespace"
+            }
+          },
+          {
+            "in": "query",
+            "name": "reason",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Reason"
+            }
+          }
+        ],
+        "request_body": {
+          "content": {}
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {}
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/knowledge/flags/summary": {
+      "get": {
+        "operation_id": "knowledge_flags_summary_api_knowledge_flags_summary_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Namespace"
+            }
+          }
+        ],
+        "request_body": {
+          "content": {}
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {}
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/knowledge/kept/{entry_id}": {
       "get": {
         "operation_id": "kept_knowledge_entry_api_knowledge_kept__entry_id__get",
@@ -41720,6 +41952,116 @@
         }
       }
     },
+    "/api/knowledge/{entry_id}/confirm": {
+      "post": {
+        "operation_id": "confirm_knowledge_api_knowledge__entry_id__confirm_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Entry Id",
+              "type": "string"
+            }
+          }
+        ],
+        "request_body": {
+          "content": {
+            "application/json": {
+              "$ref": "#/components/schemas/ConfirmKnowledgeRequest"
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {}
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/knowledge/{entry_id}/flags": {
+      "get": {
+        "operation_id": "knowledge_entry_flags_api_knowledge__entry_id__flags_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Entry Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "reason",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Reason"
+            }
+          },
+          {
+            "in": "query",
+            "name": "revision",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 2147483647,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Revision"
+            }
+          }
+        ],
+        "request_body": {
+          "content": {}
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {}
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/knowledge/{entry_id}/reject": {
       "post": {
         "operation_id": "reject_knowledge_api_knowledge__entry_id__reject_post",
@@ -41833,6 +42175,45 @@
               "application/json": {
                 "$ref": "#/components/schemas/RetireKnowledgeResponse"
               }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/knowledge/{entry_id}/revise": {
+      "post": {
+        "operation_id": "revise_knowledge_api_knowledge__entry_id__revise_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Entry Id",
+              "type": "string"
+            }
+          }
+        ],
+        "request_body": {
+          "content": {
+            "application/json": {
+              "$ref": "#/components/schemas/ReviseKnowledgeRequest"
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {}
             }
           },
           "422": {

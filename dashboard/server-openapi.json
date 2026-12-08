@@ -12301,6 +12301,54 @@
         "title": "ConfigurationFieldProvenanceManifest",
         "type": "object"
       },
+      "ConfirmKnowledgeRequest": {
+        "additionalProperties": false,
+        "description": "Confirm that an entry's current revision is still correct.\n\n``reasons`` names the flags' reason codes to confirm (default: every open flag on the\ncurrent revision). ``expected_revision`` fences the confirmation to the revision the\ncaller read. ``reason`` is the person's note, recorded with each acknowledgement.",
+        "properties": {
+          "expected_revision": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Revision"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "reasons": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reasons"
+          }
+        },
+        "title": "ConfirmKnowledgeRequest",
+        "type": "object"
+      },
       "ConnectionSlotManifest": {
         "additionalProperties": false,
         "description": "One declared connection slot: the connectors it expects and the scopes it needs.",
@@ -42203,6 +42251,40 @@
         "title": "RetryPolicy",
         "type": "object"
       },
+      "ReviseKnowledgeRequest": {
+        "additionalProperties": false,
+        "description": "A new revision of a kept entry: its text, and optionally a new title.\n\n``expected_revision`` is the revision the caller read; the edit applies only while the\nentry is still at it. Every other field of the entry carries over.",
+        "properties": {
+          "expected_revision": {
+            "maximum": 2147483647.0,
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "text": {
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "required": [
+          "text",
+          "expected_revision"
+        ],
+        "title": "ReviseKnowledgeRequest",
+        "type": "object"
+      },
       "RoleForbiddenDetail": {
         "additionalProperties": false,
         "properties": {
@@ -61036,6 +61118,166 @@
         "summary": "Archived Knowledge Entry"
       }
     },
+    "/api/knowledge/flags": {
+      "get": {
+        "description": "Flags that still need a person, oldest first, each beside its entry's current\nrevision; ``include_confirmed`` and ``include_settled`` add the answered ones.",
+        "operationId": "list_knowledge_flags_route_api_knowledge_flags_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Namespace"
+            }
+          },
+          {
+            "in": "query",
+            "name": "entry_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Entry Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "reason",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Reason"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_confirmed",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Confirmed",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_settled",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Settled",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Knowledge Flags Route"
+      }
+    },
+    "/api/knowledge/flags/summary": {
+      "get": {
+        "description": "How many flags need a person, and when the oldest was raised, in one read.",
+        "operationId": "knowledge_flags_summary_api_knowledge_flags_summary_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Namespace"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Knowledge Flags Summary"
+      }
+    },
     "/api/knowledge/kept/{entry_id}": {
       "get": {
         "description": "One kept (active) entry with its text and chunks; 404 for anything else.",
@@ -61565,6 +61807,131 @@
         "summary": "Approve Knowledge"
       }
     },
+    "/api/knowledge/{entry_id}/confirm": {
+      "post": {
+        "description": "Confirm the entry's current revision is still correct: acknowledge its open flags.\n\nConfirming flags that are already confirmed replays. Raising a confirmed flag again\nkeeps it confirmed, so the revision isn't flagged again for the same reason.",
+        "operationId": "confirm_knowledge_api_knowledge__entry_id__confirm_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Entry Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmKnowledgeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Confirm Knowledge"
+      }
+    },
+    "/api/knowledge/{entry_id}/flags": {
+      "get": {
+        "description": "Every flag on one entry with the flagged revisions' text beside the current one.",
+        "operationId": "knowledge_entry_flags_api_knowledge__entry_id__flags_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Entry Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "revision",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 2147483647,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Revision"
+            }
+          },
+          {
+            "in": "query",
+            "name": "reason",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Reason"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Knowledge Entry Flags"
+      }
+    },
     "/api/knowledge/{entry_id}/reject": {
       "post": {
         "operationId": "reject_knowledge_api_knowledge__entry_id__reject_post",
@@ -61707,6 +62074,55 @@
           }
         },
         "summary": "Retire Knowledge"
+      }
+    },
+    "/api/knowledge/{entry_id}/revise": {
+      "post": {
+        "description": "Publish a new revision of a kept entry with new text, fenced to\n``expected_revision``. Sending the same edit again after it applied replays it.",
+        "operationId": "revise_knowledge_api_knowledge__entry_id__revise_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Entry Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviseKnowledgeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Revise Knowledge"
       }
     },
     "/api/operations/snapshot": {

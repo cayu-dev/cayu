@@ -1316,6 +1316,34 @@ cayu knowledge prune --dry-run --application acme-agent
 cayu knowledge prune --apply --application acme-agent
 ```
 
+[Knowledge flags](memory-foundation.md#knowledge-flags) have routes of their own, next to
+these: `GET /api/knowledge/flags` lists the flags that still need a person, oldest first
+(`namespace`, repeated `entry_id` and `reason`, `include_confirmed`, `include_settled`,
+`limit` up to 500); `GET /api/knowledge/flags/summary` counts them and gives the oldest
+one's age; `GET /api/knowledge/{entry_id}/flags` shows every flag on one entry with the
+flagged revisions' text beside the current one. `POST /api/knowledge/{entry_id}/confirm`
+with `{"reasons"?: [...], "expected_revision"?: N, "reason"?: "..."}` acknowledges the open
+flags on the current revision, recording the caller as for Keep; repeating it replays.
+`POST /api/knowledge/{entry_id}/revise` with `{"text": "...", "expected_revision": N,
+"title"?: "..."}` publishes the next revision of a kept entry, carrying every other field
+over and recording the editor under `cayu:revision_edit` in its metadata; the same edit
+again replays, and an edit of a revision that is no longer current returns 409. The reads
+and confirm are open to members, as reading and keeping are; revise needs full access. All
+of them read through the review scope and the inbox access rule, and answer 404 when the
+application has no notice store. A flag whose entry the server can't read, because the
+knowledge scope leaves it out or it is gone, is neither listed, shown nor counted. Members
+read what they could read before: flags on archived entries are left out for them, as
+archived entries are, and the detail gives them the current revision's text only, with
+`text_withheld` on the revisions an edit replaced.
+
+```bash
+cayu knowledge flags list --application acme-agent
+cayu knowledge flags summary --json
+cayu knowledge flags show ENTRY_ID --sqlite app.db
+cayu knowledge confirm ENTRY_ID --reason-code sku_discontinued --reason "Checked the catalog"
+cayu knowledge edit ENTRY_ID --revision 3 --file returns.md
+```
+
 Prune removes the entries whose `expires_at` has passed, through `POST /api/knowledge/prune`.
 It needs `--dry-run`, which prints how many it would remove and changes nothing, or
 `--apply`. To prune on a schedule instead, see the `knowledge` field of

@@ -1,0 +1,317 @@
+"""Knowledge flags over HTTP: list, count, show, confirm, and settle by editing or archiving."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("sse_starlette")
+from fastapi.testclient import TestClient
+
+from cayu import CayuApp
+from cayu.knowledge.flags import raise_knowledge_flag, resolve_knowledge_flag
+from cayu.knowledge.records import KnowledgeRevisionRef
+from cayu.notices import InMemoryNoticeStore
+from cayu.server import ServerConfig, create_server
+from cayu.storage.memory import InMemoryKnowledgeStore, KnowledgeAccessScope
+
+_SCOPE = KnowledgeAccessScope.privileged()
+
+
+def _client(notices: InMemoryNoticeStore | None) -> TestClient:
+    store = InMemoryKnowledgeStore(access_scope=_SCOPE)
+    app = CayuApp(
+        knowledge_store=store,
+        knowledge_access_scope=_SCOPE,
+        notice_store=notices,
+        enable_logging=False,
+    )
+    return TestClient(create_server(app, config=ServerConfig.local_development()))
+
+
+def _flag(notices, entry_id: str, revision: int, reason: str, title: str) -> None:
+    asyncio.run(
+        raise_knowledge_flag(
+            notices,
+            KnowledgeRevisionRef(entry_id=entry_id, revision=revision),
+            reason,
+            title,
+            text=f"{entry_id} may be out of date.",
+        )
+    )
+
+
+def _add(client: TestClient, text: str, title: str) -> str:
+    added = client.post("/api/knowledge", json={"text": text, "title": title})
+    assert added.status_code == 200, added.text
+    return added.json()["entry_id"]
+
+
+def _states(client: TestClient, **params) -> list[tuple[str, int, str, str]]:
+    listed = client.get("/api/knowledge/flags", params=params)
+    assert listed.status_code == 200, listed.text
+    return [
+        (row["entry_id"], row["revision"], row["reason"], row["state"])
+        for row in listed.json()["flags"]
+    ]
+
+
+def test_confirming_a_flag_records_who_and_keeps_it_out_of_the_open_list():
+    notices = InMemoryNoticeStore()
+    with _client(notices) as client:
+        entry = _add(client, "Returns are accepted within 30 days.", "Returns policy")
+        _flag(notices, entry, 1, "sku_discontinued", "Returns policy names a retired product")
+
+        listed = client.get("/api/knowledge/flags").json()
+        (row,) = listed["flags"]
+        assert row["state"] == "open"
+        assert row["title"] == "Returns policy names a retired product"
+        assert row["entry_title"] == "Returns policy"
+        assert row["current_revision"] == 1
+        summary = client.get("/api/knowledge/flags/summary").json()
+        assert summary["open"] == 1
+        assert summary["oldest_open_raised_at"] == row["raised_at"]
+        assert summary["oldest_open_age_seconds"] >= 0
+
+        missing = client.post(f"/api/knowledge/{entry}/confirm", json={"reasons": ["unused"]})
+        assert missing.status_code == 404
+        assert "unused" in missing.json()["detail"]
+        stale = client.post(f"/api/knowledge/{entry}/confirm", json={"expected_revision": 2})
+        assert stale.status_code == 409
+
+        confirmed = client.post(
+            f"/api/knowledge/{entry}/confirm", json={"reason": "Checked with the catalog team."}
+        )
+        assert confirmed.status_code == 200, confirmed.text
+        body = confirmed.json()
+        assert body["replayed"] is False
+        (flag,) = body["flags"]
+        assert flag["state"] == "confirmed"
+        assert flag["confirmed_by"] == "cayu:trusted-local-development"
+        assert flag["confirmed_reason"] == "Checked with the catalog team."
+
+        assert _states(client) == []
+        assert _states(client, include_confirmed="true") == [
+            (entry, 1, "sku_discontinued", "confirmed")
+        ]
+        assert client.get("/api/knowledge/flags/summary").json()["confirmed"] == 1
+        again = client.post(f"/api/knowledge/{entry}/confirm", json={})
+        assert again.status_code == 200
+        assert again.json()["replayed"] is True
+
+        # Raising it again keeps the confirmation.
+        _flag(notices, entry, 1, "sku_discontinued", "Returns policy names a retired product")
+        assert _states(client) == []
+
+
+def test_editing_settles_the_flags_on_the_old_revision_at_once():
+    notices = InMemoryNoticeStore()
+    with _client(notices) as client:
+        entry = _add(client, "Returns are accepted within 30 days.", "Returns policy")
+        _flag(notices, entry, 1, "sku_discontinued", "Names a retired product")
+        _flag(notices, entry, 1, "unused", "Not used lately")
+
+        edit = {"text": "Returns are accepted within 60 days.", "expected_revision": 1}
+        revised = client.post(f"/api/knowledge/{entry}/revise", json=edit)
+        assert revised.status_code == 200, revised.text
+        assert revised.json()["revision"] == 2
+        assert revised.json()["replayed"] is False
+        assert revised.json()["title"] == "Returns policy"
+        # The same edit again replays; another edit of revision 1 conflicts.
+        replay = client.post(f"/api/knowledge/{entry}/revise", json=edit)
+        assert replay.status_code == 200 and replay.json()["replayed"] is True
+        conflict = client.post(
+            f"/api/knowledge/{entry}/revise",
+            json={"text": "Returns are never accepted.", "expected_revision": 1},
+        )
+        assert conflict.status_code == 409
+
+        kept = client.get(f"/api/knowledge/kept/{entry}").json()
+        assert kept["revision"] == 2
+        assert kept["text"] == "Returns are accepted within 60 days."
+
+        # The flags' notices are still open, but they are about revision 1.
+        assert _states(client) == []
+        assert sorted(_states(client, include_settled="true")) == [
+            (entry, 1, "sku_discontinued", "edited"),
+            (entry, 1, "unused", "edited"),
+        ]
+        summary = client.get("/api/knowledge/flags/summary").json()
+        assert (summary["open"], summary["settled_unresolved"]) == (0, 2)
+        assert summary["oldest_open_raised_at"] is None
+        nothing = client.post(f"/api/knowledge/{entry}/confirm", json={})
+        assert nothing.status_code == 404
+
+        detail = client.get(f"/api/knowledge/{entry}/flags").json()
+        assert detail["current_revision"] == 2
+        assert {row["state"] for row in detail["flags"]} == {"edited"}
+        revisions = {view["revision"]: view for view in detail["revisions"]}
+        assert revisions[1]["text"] == "Returns are accepted within 30 days."
+        assert revisions[1]["current"] is False
+        assert revisions[2]["text"] == "Returns are accepted within 60 days."
+        assert revisions[2]["current"] is True
+
+        # Whoever raised them resolves them later; they then read as resolved.
+        asyncio.run(
+            resolve_knowledge_flag(
+                notices, KnowledgeRevisionRef(entry_id=entry, revision=1), "unused"
+            )
+        )
+        assert ("unused", "resolved") in {
+            (reason, state) for _, _, reason, state in _states(client, include_settled="true")
+        }
+
+
+def test_archiving_settles_a_flag_and_filters_narrow_the_list():
+    notices = InMemoryNoticeStore()
+    with _client(notices) as client:
+        retired = _add(client, "Winter sale ends January 31.", "Winter sale")
+        current = _add(client, "Shipping is free over 50.", "Shipping")
+        _flag(notices, retired, 1, "expired", "Sale has ended")
+        _flag(notices, current, 1, "unused", "Not used lately")
+
+        assert {row[0] for row in _states(client)} == {retired, current}
+        assert _states(client, reason="expired") == [(retired, 1, "expired", "open")]
+        assert _states(client, entry_id=current) == [(current, 1, "unused", "open")]
+        assert _states(client, namespace="default", limit=1)[0][3] == "open"
+
+        archived = client.post(
+            f"/api/knowledge/{retired}/retire", json={"reason": "The sale is over."}
+        )
+        assert archived.status_code == 200, archived.text
+        assert _states(client) == [(current, 1, "unused", "open")]
+        assert (retired, 1, "expired", "archived") in _states(client, include_settled="true")
+        refused = client.post(f"/api/knowledge/{retired}/confirm", json={})
+        assert refused.status_code == 409
+        detail = client.get(f"/api/knowledge/{retired}/flags").json()
+        assert detail["entry_status"] == "archived"
+        archived_view = next(view for view in detail["revisions"] if view["current"])
+        assert archived_view["status"] == "archived" and archived_view["text"] is None
+
+        assert client.get("/api/knowledge/absent/flags").status_code == 404
+        assert (
+            client.get("/api/knowledge/flags", params={"reason": "Not A Code"}).status_code == 422
+        )
+
+
+def test_without_a_notice_store_the_routes_say_so():
+    with _client(None) as client:
+        response = client.get("/api/knowledge/flags/summary")
+        assert response.status_code == 404
+        assert "notice store" in response.json()["detail"]
+
+
+@pytest.fixture
+def people():
+    """A server behind a sign-in proxy: headers for an admin and for a member."""
+
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from tests.server.test_proxy_identity import FakeJwks, _as, _auth, _token
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    return (
+        _auth(FakeJwks(key)),
+        _as(_token(key, sub="ada", role="admin")),
+        _as(_token(key, sub="grace", role="member")),
+    )
+
+
+def test_members_read_no_replaced_or_retired_text(people):
+    auth, admin, member = people
+    notices = InMemoryNoticeStore()
+    store = InMemoryKnowledgeStore(access_scope=_SCOPE)
+    app = CayuApp(
+        knowledge_store=store,
+        knowledge_access_scope=_SCOPE,
+        notice_store=notices,
+        enable_logging=False,
+    )
+    with TestClient(create_server(app, config=ServerConfig.protected(auth))) as client:
+
+        def add(text: str, title: str) -> str:
+            added = client.post(
+                "/api/knowledge", headers=admin, json={"text": text, "title": title}
+            )
+            assert added.status_code == 200, added.text
+            return added.json()["entry_id"]
+
+        edited = add("Old returns window: 30 days.", "Returns")
+        _flag(notices, edited, 1, "sku_discontinued", "Names a retired product")
+        revised = client.post(
+            f"/api/knowledge/{edited}/revise",
+            headers=admin,
+            json={"text": "Returns window: 60 days.", "expected_revision": 1},
+        )
+        assert revised.status_code == 200, revised.text
+        assert (
+            client.post(
+                f"/api/knowledge/{edited}/revise",
+                headers=member,
+                json={"text": "Anything.", "expected_revision": 2},
+            ).status_code
+            == 403
+        )
+
+        retired = add("Secret retired text.", "Retired")
+        _flag(notices, retired, 1, "expired", "Out of date")
+        assert (
+            client.post(
+                f"/api/knowledge/{retired}/retire", headers=admin, json={"reason": "Gone."}
+            ).status_code
+            == 200
+        )
+
+        # A member reads the current text only: the replaced revision's text is withheld.
+        shown = client.get(f"/api/knowledge/{edited}/flags", headers=member)
+        assert shown.status_code == 200, shown.text
+        views = {view["revision"]: view for view in shown.json()["revisions"]}
+        assert views[1]["text"] is None and views[1]["text_withheld"] is True
+        assert views[2]["text"] == "Returns window: 60 days."
+        full = client.get(f"/api/knowledge/{edited}/flags", headers=admin).json()
+        assert full["revisions"][0]["text"] == "Old returns window: 30 days."
+
+        # A retired entry and its flags are hidden from a member, as archived entries are.
+        assert client.get(f"/api/knowledge/{retired}/flags", headers=member).status_code == 404
+        settled = client.get(
+            "/api/knowledge/flags", headers=member, params={"include_settled": "true"}
+        ).json()
+        assert {row["entry_id"] for row in settled["flags"]} == {edited}
+        summary = client.get("/api/knowledge/flags/summary", headers=member).json()
+        assert summary["settled_unresolved"] == 1
+        assert (
+            client.get("/api/knowledge/flags/summary", headers=admin).json()["settled_unresolved"]
+            == 2
+        )
+        admin_shown = client.get(f"/api/knowledge/{retired}/flags", headers=admin).json()
+        assert admin_shown["revisions"][0]["text"] == "Secret retired text."
+
+
+def test_flags_on_entries_outside_the_knowledge_scope_are_hidden():
+    from cayu.knowledge.records import KnowledgeEntry
+
+    notices = InMemoryNoticeStore()
+    store = InMemoryKnowledgeStore()
+    for entry_id, namespace in (("billing-terms", "billing"), ("returns", "support")):
+        asyncio.run(
+            store.create_entry(
+                KnowledgeEntry(id=entry_id, namespace=namespace, text=f"{entry_id} text."),
+                access_scope=_SCOPE,
+            )
+        )
+        _flag(notices, entry_id, 1, "unused", f"{entry_id} flag")
+    # And one on an entry no scope holds.
+    _flag(notices, "never-written", 1, "unused", "No entry")
+    app = CayuApp(
+        knowledge_store=store,
+        knowledge_access_scope=KnowledgeAccessScope.for_namespace("support"),
+        notice_store=notices,
+        enable_logging=False,
+    )
+    with TestClient(create_server(app, config=ServerConfig.local_development())) as client:
+        assert _states(client, include_settled="true") == [("returns", 1, "unused", "open")]
+        summary = client.get("/api/knowledge/flags/summary").json()
+        assert (summary["open"], summary["settled_unresolved"]) == (1, 0)
+        assert client.get("/api/knowledge/billing-terms/flags").status_code == 404
+        assert client.get("/api/knowledge/never-written/flags").status_code == 404

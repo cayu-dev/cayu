@@ -1080,14 +1080,44 @@ await raise_knowledge_flag(
 flags = await current_knowledge_flags(app.notice_store, [ref])  # open flags by revision
 ```
 
-A person answers a flag in one of two ways, and each is an existing operation:
+A person answers a flag in one of three ways:
 
-- keeping the entry as it is acknowledges the flag's notice (`cayu inbox acknowledge`).
-  Raising the same flag again then keeps it acknowledged, so a confirmed revision isn't
-  flagged again for the same reason;
-- editing the entry publishes a new revision, and retiring it archives the revision. The
-  flag is then about a revision that is no longer current, and whoever raised it resolves
-  it with `resolve_knowledge_flag`.
+- confirming the entry is still correct acknowledges the flag's notice, recording who
+  (`cayu knowledge confirm ENTRY_ID`, or `cayu inbox acknowledge` on the notice). Raising
+  the same flag again then keeps it acknowledged, so a confirmed revision isn't flagged
+  again for the same reason;
+- editing the entry publishes a new revision (`cayu knowledge edit ENTRY_ID --revision N`),
+  and retiring it archives the revision (`cayu knowledge archive ENTRY_ID --reason ...`).
+  The flag is then about a revision that is no longer current, and whoever raised it
+  resolves it with `resolve_knowledge_flag`.
+
+The knowledge commands read a flag beside its entry, so a flag on an edited or archived
+revision reads as settled at once, while its notice waits for whoever raised it; nothing
+but its producer resolves it, so each check keeps owning its reason codes. They work on a
+local store (`--sqlite`, `--postgres`, or the project's store) and on a running agent or
+Cloud Agent (`--server-url`, `--application NAME`); confirm and edit go through the agent,
+as keep and archive do:
+
+```bash
+cayu knowledge flags list                       # open flags, oldest first
+cayu knowledge flags list --include-settled --reason-code sku_discontinued
+cayu knowledge flags show returns-policy        # flagged revision's text beside the current one
+cayu knowledge flags summary --json             # open count and the oldest one's age
+cayu knowledge confirm returns-policy --reason "Checked with the catalog team"
+cayu knowledge edit returns-policy --revision 3 --file returns-policy.md
+```
+
+Each listed flag has a `state`: `open` needs a person; `confirmed`; `edited` or `archived`
+when the entry moved past the flagged revision; `removed` when the entry is gone (read from
+a local store, which sees every entry; a server leaves out flags on entries it can't read);
+and `resolved` once whoever raised it resolved it. `flags list` shows open flags,
+`--include-confirmed` adds confirmed ones and `--include-settled` every state; it also takes
+`--namespace`, repeated `--entry` and `--reason-code`, and `--limit`. `flags summary` counts
+`open`, `confirmed` and `settled_unresolved` (settled by an edit, archive or removal, with
+the notice not yet resolved), and gives `oldest_open_raised_at` and
+`oldest_open_age_seconds`. A flag records no producer of its own, so `flags show` names the
+reason code, which tells checks apart. The server routes behind these commands are in
+[the control plane](control-plane.md).
 
 Raising is idempotent, so a check can raise its flags on every run. Reason codes are
 lowercase letters, digits, `_`, `.` and `-`, and each check should use its own, since the

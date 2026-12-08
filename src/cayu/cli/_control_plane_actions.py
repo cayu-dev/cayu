@@ -178,20 +178,20 @@ def _mutation_result(args: argparse.Namespace, body: dict[str, Any], result: Any
 KNOWLEDGE_ADD_TEXT_MAX_BYTES = 512 * 1024
 
 
-def knowledge_addition_body(args: argparse.Namespace) -> dict[str, Any]:
-    """The `POST /knowledge` body for `cayu knowledge add`: its text, fields and labels."""
+def read_knowledge_text(file: Path | None, text: str | None) -> str:
+    """An entry's text from ``file`` (``-`` reads standard input) or ``text``, bounded to
+    one entry, as `cayu knowledge add` and `cayu knowledge edit` read it."""
 
-    from cayu.cli.session import _parse_labels
-
-    if args.file is not None:
-        if str(args.file) == "-":
+    if file is not None:
+        if str(file) == "-":
             raw = sys.stdin.buffer.read(KNOWLEDGE_ADD_TEXT_MAX_BYTES + 1)
         else:
-            with args.file.open("rb") as handle:
+            with file.open("rb") as handle:
                 raw = handle.read(KNOWLEDGE_ADD_TEXT_MAX_BYTES + 1)
     else:
         # argparse requires the text or --file.
-        raw = args.text.encode("utf-8")
+        assert text is not None
+        raw = text.encode("utf-8")
     if len(raw) > KNOWLEDGE_ADD_TEXT_MAX_BYTES:
         raise ValueError(
             f"The text is longer than one entry holds ({KNOWLEDGE_ADD_TEXT_MAX_BYTES} bytes)."
@@ -201,9 +201,16 @@ def knowledge_addition_body(args: argparse.Namespace) -> dict[str, Any]:
     except UnicodeDecodeError:
         # Only a file's bytes can fail: the text came from a string.
         raise ValueError("--file must hold UTF-8 text.") from None
-    text = require_durable_nonblank(text, "text")
+    return require_durable_nonblank(text, "text")
+
+
+def knowledge_addition_body(args: argparse.Namespace) -> dict[str, Any]:
+    """The `POST /knowledge` body for `cayu knowledge add`: its text, fields and labels."""
+
+    from cayu.cli.session import _parse_labels
+
     body: dict[str, Any] = {
-        "text": text,
+        "text": read_knowledge_text(args.file, args.text),
         "labels": _parse_labels(args.label),
         "status": "pending" if args.pending else "active",
     }

@@ -219,6 +219,7 @@ from cayu.server._kept_knowledge import (
     reviewed_decision_revision,
 )
 from cayu.server._knowledge_additions import register_knowledge_addition
+from cayu.server._knowledge_flags import register_knowledge_flags
 from cayu.server._knowledge_preview import knowledge_preview
 from cayu.server._memory_report_routes import register_memory_report_routes
 from cayu.server._model_check_routes import register_model_check_route
@@ -9956,6 +9957,15 @@ def create_router(
         gate=inbox_gate,
         optional_auth_context=optional_auth_context,
         serialize_entry=_serialize_knowledge_entry_base,
+    )
+    register_knowledge_flags(
+        bounded_control_plane_router,
+        app=cayu_app,
+        protected=protected,
+        workflow=_knowledge_review_workflow,
+        gate=inbox_gate,
+        optional_auth_context=optional_auth_context,
+        control_plane_roles=role_policy if isinstance(role_policy, ControlPlaneRoles) else None,
     )
 
     register_inbox_routes(

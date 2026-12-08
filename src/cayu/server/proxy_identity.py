@@ -170,6 +170,9 @@ _READ_AND_DECIDE_ROUTES: Final = frozenset(
             "/knowledge/pending/clusters",
             "/knowledge/pending/{entry_id}",
             "/knowledge/kept/{entry_id}",
+            "/knowledge/flags",
+            "/knowledge/flags/summary",
+            "/knowledge/{entry_id}/flags",
             "/pending-actions",
             "/project-routes",
             "/task-series",
@@ -215,6 +218,7 @@ _READ_AND_DECIDE_ROUTES: Final = frozenset(
             "/inbox/{item_id}/settle",
             "/knowledge/{entry_id}/approve",
             "/knowledge/{entry_id}/reject",
+            "/knowledge/{entry_id}/confirm",
             "/tool-approvals/resolve",
             "/user-input/resolve",
             # Reads that take their query as a body.

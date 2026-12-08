@@ -304,8 +304,16 @@ def add_knowledge_parser(subparsers: Any) -> None:
     )
     add_output_options(check_parser, formats=("table", "json"), default="table")
 
+    from cayu.cli._knowledge_flags import add_knowledge_flag_parsers
+
+    add_knowledge_flag_parsers(commands)
+
 
 def run_knowledge(args: argparse.Namespace) -> int:
+    if args.knowledge_command in {"flags", "confirm", "edit"}:
+        from cayu.cli._knowledge_flags import run_knowledge_flags
+
+        return run_knowledge_flags(args)
     if args.knowledge_command == "drop-duplicates":
         from cayu.cli._knowledge_duplicates import run_drop_duplicates
 
