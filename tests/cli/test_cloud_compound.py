@@ -279,19 +279,29 @@ _TOO_FEW_SANDBOXES = (
         ),
     ],
 )
-def test_a_start_refused_for_too_few_sandboxes_says_who_can_raise_the_limit(
+@pytest.mark.parametrize(
+    "message",
+    [
+        None,
+        "",
+        "Raise the limit described at https://example.com/limits.",
+        "Line one\x07 with a control character.",
+    ],
+    ids=["missing", "empty", "filtered", "control"],
+)
+def test_a_start_refused_for_too_few_sandboxes_without_a_usable_message_says_who_can_raise_it(
     cloud,
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
     refused_by: dict[str, str] | None,
     lift: str,
+    message: str | None,
 ) -> None:
     brief = tmp_path / "brief.json"
     brief.write_text(json.dumps({"goal": "Fewer manual accruals."}))
-    detail: dict[str, object] = {
-        "code": "sandbox_limit_below_mission",
-        "message": "Cloud's own wording, which the CLI replaces.",
-    }
+    detail: dict[str, object] = {"code": "sandbox_limit_below_mission"}
+    if message is not None:
+        detail["message"] = message
     if refused_by is not None:
         detail["refused_by"] = refused_by
     cloud(
@@ -313,6 +323,127 @@ def test_a_start_refused_for_too_few_sandboxes_says_who_can_raise_the_limit(
         f"Cayu Cloud API returned HTTP 409: {_TOO_FEW_SANDBOXES} {lift}, then start the "
         "mission again."
     )
+
+
+# Cloud's refusal of a start beside a mission already open on the Organization's Compound: it
+# names the open mission and ends with what to do, past the length most refusals are cut to.
+_ANOTHER_MISSION_OPEN = (
+    "Another mission is open on this Organization's Compound (mis_open), and it can run "
+    "1 mission at a time: it may hold at most 2 sandboxes at once, and each mission needs 2 "
+    "(at the least), one its builder holds and one for the scoring the builder waits on. A "
+    "mission is open from its start until it ends: waiting for its plan's approval, running "
+    "or paused. One run beside it would take the sandboxes the open one scores with, and "
+    "neither could finish. This one can start once an open mission ends; `cayu cloud "
+    "compound stop MISSION` ends one for good. To run more at once, raise "
+    "sandboxBroker.organizationLimit to 4 or more (sandboxBroker.organizationLimit: the "
+    "install's operator sets it)."
+)
+
+
+def test_a_start_refused_beside_an_open_mission_shows_clouds_own_message(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    brief = tmp_path / "brief.json"
+    brief.write_text(json.dumps({"goal": "Fewer manual accruals."}))
+    cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("POST", _MISSIONS): httpx.Response(
+                409,
+                json={
+                    "detail": {
+                        "code": "sandbox_limit_below_mission",
+                        "message": _ANOTHER_MISSION_OPEN,
+                        "refused_by": {
+                            "limit": "sandboxBroker.organizationLimit",
+                            "changed_by": "operator",
+                        },
+                    }
+                },
+            ),
+        }
+    )
+
+    exit_code, output = _run(
+        ["start", "--application", "Month-end close", "--brief", str(brief)], capsys
+    )
+
+    assert exit_code == 2
+    assert output["error"]["code"] == "sandbox_limit_below_mission"
+    assert output["error"]["message"] == (
+        f"Cayu Cloud API returned HTTP 409: {_ANOTHER_MISSION_OPEN}"
+    )
+
+
+_GRANT_ENDED = (
+    "Mission mis_1's evaluation grant expired, so it can no longer score its candidates or "
+    "finish, and {doing} isn't possible. It may still be on its Compound, where Cloud no "
+    "longer counts it among the Organization's open missions. Stop it first with `cayu cloud "
+    "compound stop mis_1`, then start the mission again."
+)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "path", "doing"),
+    [
+        (
+            ["approve-plan", "mis_1", "--plan", _FINGERPRINT, "--idempotency-key", "plan-1"],
+            "approve-plan",
+            "approving its plan",
+        ),
+        (["resume", "mis_1", "--idempotency-key", "resume-1"], "resume", "resuming it"),
+        (
+            ["requests", "answer", "mis_1", "req/1", "--message", "EU", "--idempotency-key", "a"],
+            "requests/req%2F1/answer",
+            "answering its request",
+        ),
+    ],
+)
+def test_a_mission_write_refused_for_an_ended_grant_shows_clouds_own_message(
+    cloud, capsys: pytest.CaptureFixture[str], arguments: list[str], path: str, doing: str
+) -> None:
+    message = _GRANT_ENDED.format(doing=doing)
+    cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("POST", f"{_MISSION}/{path}"): httpx.Response(
+                409, json={"detail": {"code": "mission_grant_ended", "message": message}}
+            ),
+        }
+    )
+
+    exit_code, output = _run(arguments, capsys)
+
+    assert exit_code == 2
+    assert output["error"]["message"] == (
+        f"Cayu Cloud API returned HTTP 409 (mission_grant_ended): {message}"
+    )
+
+
+def test_a_plan_approval_refused_beside_an_open_mission_shows_clouds_own_message(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    message = _ANOTHER_MISSION_OPEN.replace("This one can start", "This one's plan can be approved")
+    cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("POST", f"{_MISSION}/approve-plan"): httpx.Response(
+                409, json={"detail": {"code": "sandbox_limit_below_mission", "message": message}}
+            ),
+        }
+    )
+
+    exit_code, output = _run(
+        ["approve-plan", "mis_1", "--plan", _FINGERPRINT, "--idempotency-key", "plan-1"], capsys
+    )
+
+    assert exit_code == 2
+    assert output["error"]["code"] == "sandbox_limit_below_mission"
+    assert output["error"]["message"] == f"Cayu Cloud API returned HTTP 409: {message}"
 
 
 def test_a_brief_that_is_not_a_json_object_is_refused_before_anything_is_sent(

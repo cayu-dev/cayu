@@ -393,9 +393,11 @@ _REPORTED_API_REFUSALS = frozenset(
         (409, "start_in_progress"),
         # ... a start the Organization's own Compound can't take yet (still setting up, no
         # Gateway, no evaluation grants or no run settings), a Release whose sealed eval
-        # cohort is spent, or as many open missions as the host allows; or an Organization whose
-        # Compound may hold fewer sandboxes at once than a mission needs, which the CLI explains
-        # in its own words (`_sandbox_limit_detail`).
+        # cohort is spent, or as many open missions as the host allows; or a start or plan
+        # approval the Organization's Compound has no sandboxes for, because it may hold fewer
+        # than a mission needs or because other missions are open on it. Cloud's message says
+        # which, and the CLI words it itself only when that message can't be shown
+        # (`_sandbox_limit_detail`).
         (409, "compound_setting_up"),
         (409, "sandbox_limit_below_mission"),
         (409, "sealed_cohort_spent"),
@@ -1280,7 +1282,9 @@ def _safe_api_error_detail(
             )
             return "Agent resources exceed supported sizes. Valid manifest pairs: " + options + "."
     if status_code == 409 and code == "sandbox_limit_below_mission":
-        return _sandbox_limit_detail(detail.get("refused_by"))
+        return _reported_message(
+            detail.get("message"), _ROOM_REFUSAL_LIMIT
+        ) or _sandbox_limit_detail(detail.get("refused_by"))
     allowlisted = _SAFE_API_ERROR_DETAILS.get((status_code, code))
     if allowlisted is None and (
         (status_code, code) in _REPORTED_API_REFUSALS
@@ -1294,11 +1298,19 @@ def _safe_api_error_detail(
 _LIMIT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.]{0,63}")
 
 
-def _sandbox_limit_detail(refused_by: Any) -> str:
-    """What `sandbox_limit_below_mission` means and who can lift it, in plain words.
+# Cloud's `sandbox_limit_below_mission` message names each mission open on the Compound and
+# ends with what to do (wait for one to end, or stop it), so it may run past
+# `_CONFLICT_DETAIL_LIMIT`, which would cut exactly that ending.
+_ROOM_REFUSAL_LIMIT = 2048
 
-    Cloud refuses every Compound start of an Organization whose Compound may hold fewer
-    sandboxes at once than one mission needs, before anything is recorded. Its `refused_by`
+
+def _sandbox_limit_detail(refused_by: Any) -> str:
+    """What `sandbox_limit_below_mission` means and who can lift it, in plain words, for when
+    Cloud's own message can't be shown (missing, or refused by the filter).
+
+    Cloud refuses a Compound start (or a plan's approval) its Organization's Compound has no
+    sandboxes for: one it may never hold, or one beside the missions open on it. Its message
+    says which and what to do; without it the CLI can describe only the first. Its `refused_by`
     names the limit and who changes it: an Organization admin (the Compound Agent's own
     setting) or the install's operator (the Organization's or the install's limit).
     """
@@ -1357,7 +1369,7 @@ def _unregistered_code(
     return candidate if _CLOUD_ERROR_CODE.fullmatch(candidate) else None
 
 
-def _reported_message(value: object) -> str | None:
+def _reported_message(value: object, limit: int = _CONFLICT_DETAIL_LIMIT) -> str | None:
     """A refusal's message, or its first line when the whole message can't be shown.
 
     An Agent's refusal that Cloud passes on can run to many lines of guidance (an
@@ -1366,16 +1378,16 @@ def _reported_message(value: object) -> str | None:
     to whole sentences that fit, rather than leaving the caller with a bare "HTTP 409".
     """
 
-    whole = safe_text(value, _CONFLICT_DETAIL_LIMIT)
+    whole = safe_text(value, limit)
     if whole is not None or not isinstance(value, str):
         return whole
     first = value.split("\n", 1)[0].strip()
     try:
-        while len(first.encode()) > _CONFLICT_DETAIL_LIMIT and ". " in first:
+        while len(first.encode()) > limit and ". " in first:
             first = first.rsplit(". ", 1)[0] + "."
     except UnicodeError:
         return None
-    return safe_text(first, _CONFLICT_DETAIL_LIMIT)
+    return safe_text(first, limit)
 
 
 def _safe_conflict_detail(response: httpx.Response) -> str | None:

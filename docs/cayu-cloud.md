@@ -5112,11 +5112,17 @@ yet is refused with `compound_setting_up` (it is still being set up),
 `compound_gateway_required`, `compound_grants_required` or
 `compound_run_settings_unavailable` (the install's operator has something to set), and one
 the host has no room for with `too_many_open_missions`. Where the install brokers sandboxes,
-a start is refused with `sandbox_limit_below_mission` when the Organization's Compound may
-hold fewer sandboxes at once than a mission needs (at least 2: one its builder keeps for its
-whole session, and one for each check or trial it waits on); nothing is started, and the
-message says whether an Organization admin raises the Compound Agent's sandbox limit or the
-install's operator raises the limit. `sealed_cohort_spent` means the
+a start, or a plan's approval, is refused with `sandbox_limit_below_mission` when the
+Organization's Compound has no sandboxes for the mission: most often because another mission
+is already open on it (waiting for its plan's approval, running or paused), and otherwise
+because it may hold fewer sandboxes at once than a mission needs (at least 2: one its builder
+keeps for its whole session, and one for each check or trial it waits on). Nothing is
+started, and the CLI shows Cloud's message, which names the open missions and says to wait
+for one to end or stop it with `cayu cloud compound stop MISSION`, or says who raises the
+sandbox limit. When Cloud sends no message the CLI can show, it says in its own words who
+raises the limit. Approving the plan of, resuming or answering a mission whose evaluation
+grant has ended is refused with `mission_grant_ended`; its message says to stop the mission
+and start it again. `sealed_cohort_spent` means the
 Release's sealed eval cohort has too few submissions left, and `builtin_agent` that the Agent
 is a built-in one, which no mission changes. A start whose cost limit is above the
 Organization's ceiling for one mission, or an unbounded start under one, is refused with
