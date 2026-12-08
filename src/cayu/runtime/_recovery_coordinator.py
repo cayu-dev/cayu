@@ -372,6 +372,7 @@ from cayu.sessions.cleanup import (
     RecoveryCleanupStep,
 )
 from cayu.sessions.event_queries import EventOrder, EventQuery
+from cayu.sessions.fork_overlays import carries_fork_overlay
 from cayu.sessions.interactions import (
     INTERACTION_LIFECYCLE_EVENT_TYPES,
     INTERACTION_TERMINAL_EVENT_TYPES,
@@ -863,6 +864,7 @@ class RecoveryCoordinator:
         session = await self._session_store.load(session_id)
         if session is None:
             raise HumanReviewDenied()
+        _refuse_controller_fork(session)
         policy = require_review_authority(
             self._human_review_policy,
             context,
@@ -916,6 +918,7 @@ class RecoveryCoordinator:
         session = await self._session_store.load(session_id)
         if session is None:
             raise HumanReviewDenied()
+        _refuse_controller_fork(session)
         for action in ("inspect", "decide"):
             require_review_authority(
                 self._human_review_policy,
@@ -958,12 +961,12 @@ class RecoveryCoordinator:
         session_id: str,
         reference: HumanReviewReference | None,
     ) -> None:
+        session = await self._session_store.load(session_id)
+        if session is not None:
+            _refuse_controller_fork(session)
         if self._human_review_policy is None and reference is None:
             return
-        if reference is None:
-            raise HumanReviewDenied()
-        session = await self._session_store.load(session_id)
-        if session is None:
+        if reference is None or session is None:
             raise HumanReviewDenied()
         require_review_authority(
             self._human_review_policy,
@@ -9770,3 +9773,15 @@ def _require_wake_authority(
 
 def _has_run_budget_limit(limits: tuple[BudgetLimit, ...]) -> bool:
     return any(limit.scope == "run" for limit in limits)
+
+
+def _refuse_controller_fork(session: Session) -> None:
+    """No person reviews or decides a fork controller's overlay fork.
+
+    Its gates wait for the controller that owns it, and deciding one would run
+    the tool or continue the fork outside that controller. A malformed overlay
+    record is refused the same way.
+    """
+
+    if carries_fork_overlay(session.metadata):
+        raise HumanReviewDenied()

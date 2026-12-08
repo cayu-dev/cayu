@@ -113,6 +113,7 @@ from cayu.sessions._pending_approval_reader import approval_resolution_intent_fr
 from cayu.sessions._terminal_evidence import _INTERRUPTION_TYPE_USER_INPUT_REQUIRED
 from cayu.sessions.checkpoints import CheckpointCompatibilityError
 from cayu.sessions.event_queries import EventOrder, EventQuery
+from cayu.sessions.fork_overlays import carries_fork_overlay
 from cayu.sessions.pending_action_contracts import (
     PendingActionQuery,
     PendingActionRecord,
@@ -800,7 +801,8 @@ def inbox_operations(
         except ValueError:
             return None
         session = await session_store.load(session_id)
-        if session is None or session.instance_id is None:
+        if session is None or session.instance_id is None or carries_fork_overlay(session.metadata):
+            # A controller's fork waits for its controller: none of its items is a person's.
             return None
         try:
             page = await session_store.query_pending_actions(
@@ -1900,6 +1902,7 @@ def inbox_operations(
             kind=next(
                 (pending for pending, listed in PENDING_KINDS.items() if listed == kind), None
             ),
+            exclude_controller_forks=True,
             limit=limit,
         )
         issues: list[InboxIssue] = []
@@ -1970,7 +1973,11 @@ def inbox_operations(
                 return InboxCounts(counts=dict(_ZERO_COUNTS), total_count=0, complete=True)
         try:
             pending = await session_store.count_pending_actions(
-                PendingActionQuery(session_id=private_session, agent_name=agent_name)
+                PendingActionQuery(
+                    session_id=private_session,
+                    agent_name=agent_name,
+                    exclude_controller_forks=True,
+                )
             )
         except NotImplementedError:
             return None

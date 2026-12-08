@@ -251,6 +251,16 @@ def fork_overlay_record_from_metadata(metadata: Mapping[str, Any]) -> ForkOverla
         raise ValueError("Fork overlay metadata is malformed; the fork fails closed.") from None
 
 
+def carries_fork_overlay(metadata: Mapping[str, Any]) -> bool:
+    """Whether a session is a fork controller's fork: its overlay record is present.
+
+    A malformed record counts too, so callers that keep people away from such a
+    fork fail closed. ``not_controller_fork_sql`` is the same test in SQL.
+    """
+
+    return metadata.get(FORK_OVERLAY_METADATA_KEY) is not None
+
+
 def _fork_lineage_marker(controller: str | None, *, forked: bool = True) -> dict[str, Any]:
     return {"controller": controller, "forked": forked}
 
@@ -545,6 +555,7 @@ __all__ = [
     "ForkOverlayMemoryItem",
     "ForkOverlayRecord",
     "ForkOverlayToolGrant",
+    "carries_fork_overlay",
     "fork_controller_agent_name",
     "fork_lineage_for_child",
     "fork_lineage_for_fork",

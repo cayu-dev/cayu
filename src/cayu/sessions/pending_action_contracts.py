@@ -107,6 +107,9 @@ class PendingActionQuery(BaseModel):
     kind: PendingActionKind | None = None
     agent_name: str | None = None
     environment_name: str | None = None
+    # Leave out fork controllers' overlay forks: their gates wait for the
+    # controller that owns the fork, never for a person (the inbox sets this).
+    exclude_controller_forks: StrictBool = False
     q: str | None = None
     cursor: str | None = None
     limit: StrictInt = Field(default=50, ge=1, le=200)

@@ -17,7 +17,8 @@ A session whose metadata sets ``cayu:attention_handoff`` to ``False`` is never h
 nor is an eval trial (runtime-owned metadata ``cayu:eval_trial``, which only the eval
 runner causes), nor any session created under either as a child or fork: the runtime
 copies both marks to such a session when it creates it. Trials run in the deployed
-application but have nobody to answer them.
+application but have nobody to answer them. A fork controller's fork isn't handed off
+either: its gates wait for its controller, not for a person.
 
 When the application keeps notices (``CayuApp(notice_store=...)``, ``cayu.notices``) and the
 receiver's state says it takes them (``"notices": true``), each repair pass also hands it

@@ -129,9 +129,18 @@ def is_eval_trial(session: Session) -> bool:
 
 
 def attention_withheld(session: Session) -> bool:
-    """Whether the session, or a session it was created under, opted out or is an eval."""
+    """Whether the session, or a session it was created under, opted out or is an eval.
 
-    return session.metadata.get(ATTENTION_HANDOFF_METADATA_KEY) is False or is_eval_trial(session)
+    A fork controller's fork is withheld too: its gates wait for its controller.
+    """
+
+    from cayu.sessions.fork_overlays import carries_fork_overlay
+
+    return (
+        session.metadata.get(ATTENTION_HANDOFF_METADATA_KEY) is False
+        or is_eval_trial(session)
+        or carries_fork_overlay(session.metadata)
+    )
 
 
 _NO_SUPPLIED_SCOPE = object()

@@ -7525,6 +7525,10 @@ class PostgresSessionStore(
         if query.environment_name is not None:
             filters.append("cayu_sessions.environment_name = %s")
             params.append(query.environment_name)
+        if query.exclude_controller_forks:
+            from cayu.storage._pending_action_counts_sql import not_controller_fork_sql
+
+            filters.append(not_controller_fork_sql("postgres"))
         if query.kind == PendingActionKind.TOOL_APPROVAL:
             filters.append("(cayu_checkpoints.pending_action_flags & 1) <> 0")
         elif query.kind == PendingActionKind.USER_INPUT:

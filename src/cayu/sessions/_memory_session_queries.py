@@ -49,6 +49,7 @@ from cayu.sessions.environment_activity import (
     copy_environment_activity_query,
     environment_activity_snapshot,
 )
+from cayu.sessions.fork_overlays import carries_fork_overlay
 from cayu.sessions.lineage import (
     SESSION_LINEAGE_MAX_ORIGIN_EVENTS,
     SessionLineageNode,
@@ -505,6 +506,7 @@ async def query_pending_actions(
             and (
                 query.environment_name is None or session.environment_name == query.environment_name
             )
+            and not (query.exclude_controller_forks and carries_fork_overlay(session.metadata))
         ]
         candidates = session_query_rules._sort_sessions(candidates, SessionOrder.UPDATED_AT_DESC)
         if query.cursor is not None:

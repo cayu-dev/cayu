@@ -673,7 +673,9 @@ rejected unless a configured `ExecutionProfilePolicy` adopts it.
 - Controller tools are never inherited. A fork of an overlay fork keeps only
   the tools its own overlay grants.
 - Host tool policy, approvals and runtime hooks apply to controller tools as to
-  any tool. Tool policies see the host agent's name.
+  any tool. Tool policies see the host agent's name. A fork that reaches an
+  approval or a question stops there for its controller, not for a person (see
+  [Gates in a controller's fork](#gates-in-a-controllers-fork)).
 - Without an `ExecutionProfilePolicy`, Cayu adopts an overlay fork's profile
   only when the change is limited to the tool set (`direct_tools`,
   `tool_implementations`, `tool_view_grants`, `effect_authority`), the first
@@ -729,6 +731,32 @@ use. The controller's `tool_capability_ceiling` can only narrow that further.
   default allowance, a turn completes with the model's answer instead of
   being reminded and interrupted. Allow the final tool in `host_tools` and name it in the fork's
   ceiling to keep the requirement in the fork.
+
+## Gates in a controller's fork
+
+A fork runs under the host agent's tool policy, so a host tool in `host_tools`
+or a controller tool that the policy sends for approval stops the fork at a
+gate, and so does a question (`ask_user`). The fork is then `interrupted`, and the controller
+reads the proposed call from the fork's events (`tool.call.approval_requested`,
+`session.interrupted`).
+
+The gate is the controller's, not a person's:
+
+- The host's inbox doesn't list or count it (`GET /api/inbox`,
+  `GET /api/inbox/counts`), and the inbox routes answer 404 for its items, so
+  no one can approve, deny, answer or dismiss it there. The human-attention
+  handoff doesn't pass it to a receiver either.
+- Every other way to decide it is refused as well: `resolve_tool_approval`,
+  `resolve_user_input`, their recovery forms and human review raise
+  `HumanReviewDenied` (403 over HTTP) for a controller's fork. No decision runs
+  the tool, and none continues the fork with another model call.
+- The controller entrance has no way to decide a gate either, and `resume`
+  refuses a session that waits on one. A fork at a gate stays there; the
+  controller can fork the same source again with a different overlay.
+
+So give a fork a gated tool only to see what the agent would propose. A tool
+whose call should run in the fork must be one the host's policy allows without
+approval.
 
 ## Operating mode
 

@@ -77,7 +77,7 @@ def pending_action_counts_sql(
     waits = f"NOT {_stopped_for_recovery(dialect)}"
 
     where_sql, filter_params = _session_filters(
-        query, placeholder, f"({_FLAGS} & {_DELEGATED | _WAKE}) = 0"
+        query, placeholder, dialect, f"({_FLAGS} & {_DELEGATED | _WAKE}) = 0"
     )
     flags = _FLAGS
     params: list[Any] = [_INTERRUPTED, _INTERRUPTED, _COMPLETED, *filter_params]
@@ -121,6 +121,7 @@ def event_recovery_sessions_sql(
     where_sql, params = _session_filters(
         query.model_copy(update={"statuses": frozenset({SessionStatus.INTERRUPTED})}),
         placeholder,
+        dialect,
         f"{paused} = {_WAKE} OR ({paused} = 0 AND ({_FLAGS} & {_APPROVAL | _QUESTION}) <> 0)",
     )
     sql = f"""
@@ -186,7 +187,10 @@ _REBUILD_PAGE = 200
 
 
 def _session_filters(
-    query: PendingActionQuery, placeholder: str, flag_filter: str
+    query: PendingActionQuery,
+    placeholder: str,
+    dialect: Literal["sqlite", "postgres"],
+    flag_filter: str,
 ) -> tuple[str, list[Any]]:
     statuses = sorted(status.value for status in query.statuses)
     params: list[Any] = list(statuses)
@@ -204,7 +208,25 @@ def _session_filters(
         if value is not None:
             filters.append(f"cayu_sessions.{column} = {placeholder}")
             params.append(value)
+    if query.exclude_controller_forks:
+        filters.append(not_controller_fork_sql(dialect))
     return " AND ".join(f"({clause})" for clause in filters), params
+
+
+def not_controller_fork_sql(dialect: Literal["sqlite", "postgres"]) -> str:
+    """True for a ``cayu_sessions`` row that carries no fork overlay record.
+
+    Mirrors ``metadata.get(FORK_OVERLAY_METADATA_KEY) is None``: an absent key
+    or JSON null. A present record, even a malformed one, is a controller's fork.
+    """
+
+    from cayu.sessions.fork_overlays import FORK_OVERLAY_METADATA_KEY
+
+    if dialect == "sqlite":
+        kind = f"json_type(cayu_sessions.metadata_json, '$.\"{FORK_OVERLAY_METADATA_KEY}\"')"
+    else:
+        kind = f"jsonb_typeof(cayu_sessions.metadata -> '{FORK_OVERLAY_METADATA_KEY}')"
+    return f"{kind} IS NULL OR {kind} = 'null'"
 
 
 def pending_action_counts(row: Any) -> dict[PendingActionKind, int]:

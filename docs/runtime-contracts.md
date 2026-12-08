@@ -6619,6 +6619,10 @@ ids, plus the latest lifecycle barrier. Implementations must not list candidate
 sessions and issue a history query per session. Results use updated-session
 keyset pagination, stable action ids derived from the source event sequence, and
 an optional total because an exact count is not efficient for every backend.
+`exclude_controller_forks=True` leaves out sessions whose metadata carries a
+fork controller's overlay record (`cayu:fork_overlay`), in the store's own
+filter so paging and totals stay exact; `count_pending_actions` honors it too.
+The inbox sets it, because a controller's fork waits for its controller.
 Each result embeds `PendingActionSession`, an explicit list-view projection that
 does not contain session metadata; callers must load the session detail when
 metadata is required. The embedded source `EventRecord` preserves stable event

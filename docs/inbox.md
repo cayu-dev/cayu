@@ -40,6 +40,11 @@ alias), `agent_name` and `attention_id`, the same human-attention identity that
 [attention handoff](runtime-contracts.md#human-attention-handoff-receiver-protocol)
 use. A delegated parent waiting on its child is not listed; the child's own item is.
 
+A fork controller's fork is never listed or counted, and its items can't be read
+or settled here (404, like an unknown id). Its gates wait for the controller
+that owns the fork; see
+[Gates in a controller's fork](fork-overlays.md#gates-in-a-controllers-fork).
+
 They also carry `execution_deadline`, the paused session's stored execution
 deadline, or `null` when it has none. `expires_at` and `source` say when and who
 set it; `origin` says how the session got it: `explicit` (the request set
