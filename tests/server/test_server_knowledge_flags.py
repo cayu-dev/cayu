@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 
 import pytest
 
@@ -315,3 +316,70 @@ def test_flags_on_entries_outside_the_knowledge_scope_are_hidden():
         assert (summary["open"], summary["settled_unresolved"]) == (1, 0)
         assert client.get("/api/knowledge/billing-terms/flags").status_code == 404
         assert client.get("/api/knowledge/never-written/flags").status_code == 404
+
+
+def test_an_edit_keeps_the_sources_but_not_the_fingerprints_or_confirmation():
+    from cayu.knowledge.records import KnowledgeBasisItem
+
+    notices = InMemoryNoticeStore()
+    store = InMemoryKnowledgeStore(access_scope=_SCOPE)
+    app = CayuApp(
+        knowledge_store=store,
+        knowledge_access_scope=_SCOPE,
+        notice_store=notices,
+        enable_logging=False,
+    )
+    with TestClient(create_server(app, config=ServerConfig.local_development())) as client:
+        added = client.post(
+            "/api/knowledge",
+            json={
+                "text": "Orders over 500 ship free on the standard plan.",
+                "basis": [
+                    {
+                        "kind": "reference_row",
+                        "reference": "shipping_rates/free_threshold",
+                        "fingerprint": "updated_at=2026-02-27T08:00:00Z",
+                    }
+                ],
+                "valid_until": "2026-12-31T00:00:00Z",
+            },
+        )
+        assert added.status_code == 200, added.text
+        entry = added.json()["entry_id"]
+        client.portal.call(
+            lambda: store.confirm_entry(
+                entry,
+                expected_revision=1,
+                basis=[
+                    KnowledgeBasisItem(
+                        kind="reference_row",
+                        reference="shipping_rates/free_threshold",
+                        fingerprint="updated_at=2026-03-02T08:00:00Z",
+                        observed_at=datetime.now(UTC),
+                    )
+                ],
+            )
+        )
+        _flag(notices, entry, 1, "rate_changed", "The free-shipping threshold changed")
+
+        edit = {"text": "Orders over 750 ship free on the standard plan.", "expected_revision": 1}
+        revised = client.post(f"/api/knowledge/{entry}/revise", json=edit)
+        assert revised.status_code == 200, revised.text
+        replay = client.post(f"/api/knowledge/{entry}/revise", json=edit)
+        assert replay.status_code == 200 and replay.json()["replayed"] is True
+
+        kept = client.get(f"/api/knowledge/kept/{entry}").json()
+        assert kept["revision"] == 2
+        # The same source until the same date; nobody has checked the new text against it.
+        assert [(item["reference"], item["fingerprint"]) for item in kept["basis"]] == [
+            ("shipping_rates/free_threshold", None)
+        ]
+        assert kept["valid_until"].startswith("2026-12-31T00:00:00")
+        assert kept["last_confirmed_at"] is None
+        assert client.portal.call(lambda: store.read_confirmation(entry)) is None
+        # The old revision keeps its confirmation, and the flag views read both revisions.
+        old = client.portal.call(lambda: store.read_confirmation(entry, revision=1))
+        assert old is not None
+        detail = client.get(f"/api/knowledge/{entry}/flags")
+        assert detail.status_code == 200, detail.text
+        assert {row["state"] for row in detail.json()["flags"]} == {"edited"}

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -22,11 +23,14 @@ from cayu.knowledge.records import (
     DEFAULT_KNOWLEDGE_KIND,
     DEFAULT_KNOWLEDGE_NAMESPACE,
     KnowledgeActorType,
+    KnowledgeBasisItem,
     KnowledgeChunk,
     KnowledgeEntry,
     KnowledgeStatus,
     KnowledgeVisibility,
     _next_knowledge_revision,
+    _require_validity_not_future,
+    copy_knowledge_basis,
     copy_knowledge_chunk,
     copy_knowledge_entry,
 )
@@ -71,6 +75,11 @@ class KnowledgeIndexRequest(BaseModel):
     expires_at: datetime | None = None
     title: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    #: What the entry rests on, until when it holds and when it was last checked; see
+    #: ``KnowledgeEntry``.
+    basis: list[KnowledgeBasisItem] = Field(default_factory=list)
+    valid_until: datetime | None = None
+    last_confirmed_at: datetime | None = None
     chunk_metadata: dict[str, Any] = Field(default_factory=dict)
     entry_text_max_bytes: int = DEFAULT_KNOWLEDGE_INDEX_ENTRY_TEXT_MAX_BYTES
     chunk_target_bytes: int = DEFAULT_KNOWLEDGE_CHUNK_TARGET_BYTES
@@ -153,7 +162,12 @@ class KnowledgeIndexRequest(BaseModel):
             raise ValueError(f"`{info.field_name}` must be between 0.0 and 1.0.")
         return value
 
-    @field_validator("expires_at")
+    @field_validator("basis", mode="before")
+    @classmethod
+    def copy_basis(cls, value) -> list[KnowledgeBasisItem]:
+        return copy_knowledge_basis(value)
+
+    @field_validator("expires_at", "valid_until", "last_confirmed_at")
     @classmethod
     def validate_expires_at(cls, value: datetime | None, info) -> datetime | None:
         if value is None:
@@ -192,6 +206,12 @@ class KnowledgeIndexRequest(BaseModel):
             raise ValueError("`chunk_overlap_bytes` must be less than `chunk_target_bytes`.")
         if self.chunk_overlap_bytes > self.chunk_target_bytes // 2:
             raise ValueError("`chunk_overlap_bytes` must be at most half of `chunk_target_bytes`.")
+        return self
+
+    @model_validator(mode="after")
+    def validate_times_not_future(self) -> KnowledgeIndexRequest:
+        # Only `valid_until` may be in the future.
+        _require_validity_not_future(self.basis, last_confirmed_at=self.last_confirmed_at)
         return self
 
 
@@ -310,6 +330,9 @@ class KnowledgeIndexer:
             expires_at=request.expires_at,
             title=request.title,
             metadata=request.metadata,
+            basis=request.basis,
+            valid_until=request.valid_until,
+            last_confirmed_at=request.last_confirmed_at,
         )
         chunks, truncated = _build_chunks(
             entry_id,
@@ -352,6 +375,7 @@ class KnowledgeIndexer:
                 max_bytes=_chunk_comparison_max_bytes(result.chunks),
             )
             if _same_indexed_chunks(current_chunks, result.chunks):
+                existing = await self._confirm_unchanged(existing, result.entry)
                 return result.model_copy(
                     update={
                         "entry": existing,
@@ -375,6 +399,34 @@ class KnowledgeIndexer:
             access_scope=self.access_scope,
         )
         return revised.model_copy(update={"written": True})
+
+    async def _confirm_unchanged(
+        self,
+        existing: KnowledgeEntry,
+        indexed: KnowledgeEntry,
+    ) -> KnowledgeEntry:
+        """Record an unchanged re-index that read the same sources as a confirmation.
+
+        The fingerprints matched, so what the entry rests on hasn't changed since it
+        was written; the confirmation carries the new observed times. Stores without
+        confirmations leave the entry as it is.
+        """
+
+        if (
+            not indexed.basis
+            or existing.status not in {KnowledgeStatus.ACTIVE, KnowledgeStatus.PENDING}
+            or self.store is None
+        ):
+            return existing
+        with contextlib.suppress(NotImplementedError):
+            await self.store.confirm_entry(
+                existing.id,
+                expected_revision=existing.revision,
+                confirmed_at=indexed.last_confirmed_at,
+                basis=list(indexed.basis),
+                access_scope=self.access_scope,
+            )
+        return existing
 
 
 def copy_knowledge_index_request(request: KnowledgeIndexRequest) -> KnowledgeIndexRequest:
@@ -401,6 +453,9 @@ def copy_knowledge_index_request(request: KnowledgeIndexRequest) -> KnowledgeInd
         expires_at=request.expires_at,
         title=request.title,
         metadata=copy_durable_metadata(request.metadata, "metadata"),
+        basis=list(request.basis),
+        valid_until=request.valid_until,
+        last_confirmed_at=request.last_confirmed_at,
         chunk_metadata=copy_durable_metadata(request.chunk_metadata, "chunk_metadata"),
         entry_text_max_bytes=request.entry_text_max_bytes,
         chunk_target_bytes=request.chunk_target_bytes,
@@ -717,7 +772,15 @@ def _same_indexed_entry(existing: KnowledgeEntry, indexed: KnowledgeEntry) -> bo
         and existing.expires_at == indexed.expires_at
         and existing.title == indexed.title
         and existing.metadata == indexed.metadata
+        and existing.valid_until == indexed.valid_until
+        # Reading the same sources again (a later `observed_at` or confirmation) is not
+        # a change to the entry; another source or fingerprint is.
+        and _basis_identity(existing) == _basis_identity(indexed)
     )
+
+
+def _basis_identity(entry: KnowledgeEntry) -> list[tuple[str, str, str | None]]:
+    return [(item.kind, item.reference, item.fingerprint) for item in entry.basis]
 
 
 def _index_result_for_successor(

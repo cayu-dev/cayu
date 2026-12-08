@@ -37,6 +37,9 @@ from tests.core.knowledge_store_conformance import (
     KnowledgeStoreConformanceRegistration,
     verify_access_scope,
 )
+from tests.core.knowledge_validity_conformance import (
+    assert_knowledge_validity_conformance,
+)
 
 from cayu.knowledge.search import encode_knowledge_list_cursor
 from cayu.storage import (
@@ -2621,5 +2624,29 @@ def test_knowledge_store_durable_reopen_preserves_revisions(knowledge_store_case
         finally:
             await _close_store(reopened)
             await _reset_case(knowledge_store_case)
+
+    asyncio.run(run())
+
+
+def test_knowledge_store_shared_validity_contract(knowledge_store_case) -> None:
+    async def run() -> None:
+        await _reset_case(knowledge_store_case)
+        store = await _open_store(knowledge_store_case)
+        try:
+            await assert_knowledge_validity_conformance(store)
+        finally:
+            await _close_store(store)
+        if knowledge_store_case.durable:
+            # What a revision rests on and its confirmation survive a reopen.
+            reopened = await _open_store(knowledge_store_case)
+            try:
+                entry = await reopened.get_entry("validity-code", revision=1)
+                assert entry is not None and len(entry.basis) == 3
+                confirmation = await reopened.read_confirmation("validity-code", revision=1)
+                assert confirmation is not None
+                assert confirmation.basis[0].fingerprint == "9b8e7a6f"
+            finally:
+                await _close_store(reopened)
+        await _reset_case(knowledge_store_case)
 
     asyncio.run(run())

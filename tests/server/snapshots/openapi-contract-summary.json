@@ -22,6 +22,15 @@
       "additionalProperties": false,
       "description": "One knowledge entry an operator adds (`POST /api/knowledge`).\n\nThe entry goes through the same store rules as the library's own writes: the\napplication's knowledge scope decides the namespaces and labels it may have, and a\nscope with ``session_label_keys`` refuses an entry without each of those labels.\n``status`` is ``active`` (kept, so knowledge search finds it now) or ``pending`` (a\nproposal that waits for someone else to keep or drop it).",
       "properties": {
+        "basis": {
+          "description": "What the entry rests on, so it can be rechecked when those change.",
+          "items": {
+            "$ref": "#/components/schemas/ApiKnowledgeBasisItem"
+          },
+          "maxItems": 64,
+          "title": "Basis",
+          "type": "array"
+        },
         "kind": {
           "anyOf": [
             {
@@ -86,6 +95,19 @@
             }
           ],
           "title": "Title"
+        },
+        "valid_until": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Until when the entry is expected to hold. Unlike an expiry it isn't hidden after it; it is only rechecked.",
+          "title": "Valid Until"
         }
       },
       "required": [
@@ -2711,6 +2733,53 @@
         "last_used_at"
       ],
       "title": "ApiKeptKnowledgeItem",
+      "type": "object"
+    },
+    "ApiKnowledgeBasisItem": {
+      "additionalProperties": false,
+      "description": "One thing a knowledge entry rests on, as it was when observed.",
+      "properties": {
+        "fingerprint": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The version observed (a commit, content hash, ETag or updated-at value); null when the source has none.",
+          "title": "Fingerprint"
+        },
+        "kind": {
+          "description": "The application's word for the source, such as file, symbol or reference_row.",
+          "title": "Kind",
+          "type": "string"
+        },
+        "observed_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When it was observed, not in the future; on an added entry, defaults to when it is added.",
+          "title": "Observed At"
+        },
+        "reference": {
+          "description": "Which one: a path, name, key or URL.",
+          "title": "Reference",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "reference"
+      ],
+      "title": "ApiKnowledgeBasisItem",
       "type": "object"
     },
     "ApiKnowledgeChunk": {
@@ -8480,6 +8549,14 @@
           "title": "Aspects",
           "type": "array"
         },
+        "basis": {
+          "description": "What the revision rests on, with the fingerprints its latest confirmation refreshed; empty when it doesn't say.",
+          "items": {
+            "$ref": "#/components/schemas/ApiKnowledgeBasisItem"
+          },
+          "title": "Basis",
+          "type": "array"
+        },
         "chunk_limit": {
           "minimum": 1.0,
           "title": "Chunk Limit",
@@ -8587,6 +8664,18 @@
           "title": "Labels",
           "type": "object"
         },
+        "last_confirmed_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the revision was last confirmed to hold, written or since.",
+          "title": "Last Confirmed At"
+        },
         "metadata": {
           "additionalProperties": true,
           "title": "Metadata",
@@ -8657,6 +8746,17 @@
         "updated_at": {
           "title": "Updated At",
           "type": "string"
+        },
+        "valid_until": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Valid Until"
         },
         "visibility": {
           "title": "Visibility",
@@ -20437,6 +20537,14 @@
           "title": "Aspects",
           "type": "array"
         },
+        "basis": {
+          "description": "What the revision rests on, with the fingerprints its latest confirmation refreshed; empty when it doesn't say.",
+          "items": {
+            "$ref": "#/components/schemas/ApiKnowledgeBasisItem"
+          },
+          "title": "Basis",
+          "type": "array"
+        },
         "chunk_limit": {
           "minimum": 1.0,
           "title": "Chunk Limit",
@@ -20544,6 +20652,18 @@
           "title": "Labels",
           "type": "object"
         },
+        "last_confirmed_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the revision was last confirmed to hold, written or since.",
+          "title": "Last Confirmed At"
+        },
         "metadata": {
           "additionalProperties": true,
           "title": "Metadata",
@@ -20614,6 +20734,17 @@
         "updated_at": {
           "title": "Updated At",
           "type": "string"
+        },
+        "valid_until": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Valid Until"
         },
         "visibility": {
           "title": "Visibility",
@@ -23305,6 +23436,14 @@
           "title": "Aspects",
           "type": "array"
         },
+        "basis": {
+          "description": "What the revision rests on, with the fingerprints its latest confirmation refreshed; empty when it doesn't say.",
+          "items": {
+            "$ref": "#/components/schemas/ApiKnowledgeBasisItem"
+          },
+          "title": "Basis",
+          "type": "array"
+        },
         "chunk_limit": {
           "minimum": 1.0,
           "title": "Chunk Limit",
@@ -23412,6 +23551,18 @@
           "title": "Labels",
           "type": "object"
         },
+        "last_confirmed_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the revision was last confirmed to hold, written or since.",
+          "title": "Last Confirmed At"
+        },
         "metadata": {
           "additionalProperties": true,
           "title": "Metadata",
@@ -23482,6 +23633,17 @@
         "updated_at": {
           "title": "Updated At",
           "type": "string"
+        },
+        "valid_until": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Valid Until"
         },
         "visibility": {
           "title": "Visibility",

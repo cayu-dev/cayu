@@ -36,6 +36,7 @@ from cayu.storage._artifact_index_schema import ARTIFACT_INDEX_REVISION
 from cayu.storage._eval_view_summary_schema import EVAL_VIEW_SUMMARIES_REVISION
 from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
 from cayu.storage._knowledge_lookup_schema import KNOWLEDGE_LOOKUP_TOTALS_REVISION
+from cayu.storage._knowledge_validity_schema import KNOWLEDGE_VALIDITY_REVISION
 from cayu.storage._notice_schema import NOTICE_REVISION
 from cayu.storage._redundant_index_schema import REDUNDANT_INDEX_REVISION
 from cayu.storage._schema_errors import SchemaError
@@ -774,6 +775,20 @@ REVISIONS: tuple[Revision, ...] = (
     # require it.
     Revision(
         revision=EVENT_CHAIN_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # Knowledge revisions may say what they rest on and until when they hold, in
+    # cayu_knowledge_revision_validity, and a revision's latest confirmation is a
+    # row in cayu_knowledge_confirmations. Tables of their own, because older
+    # binaries check the knowledge tables' exact shape. Older binaries also validate
+    # activation receipts strictly, so the entry an activation request (and its
+    # receipt) carries never includes these fields; the revision's publication
+    # digest binds them instead. With both, older binaries keep working and ignore
+    # the new data; an entry they rewrite loses its basis. The floor stays at
+    # revision 161's. Knowledge stores require it.
+    Revision(
+        revision=KNOWLEDGE_VALIDITY_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

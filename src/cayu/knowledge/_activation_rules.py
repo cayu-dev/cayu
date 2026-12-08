@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from hashlib import sha256
+from typing import Any
 
 from cayu._validation import canonical_durable_json_bytes
 from cayu.knowledge import _revision_rules
@@ -29,6 +30,7 @@ from cayu.knowledge.records import (
     copy_knowledge_chunk,
     copy_knowledge_entry,
     copy_knowledge_evidence,
+    knowledge_entry_without_validity,
 )
 from cayu.knowledge.scopes import KnowledgeAccessScope, knowledge_access_scope_sha256
 
@@ -97,8 +99,10 @@ def _review_approval_publication_request_sha256(
         canonical_durable_json_bytes(
             {
                 "contract": "cayu-knowledge-reviewed-activation-v1",
-                "before": before.model_dump(mode="json"),
-                "after": after.model_dump(mode="json"),
+                # An approval activates the pending revision's validity unchanged, and
+                # replay rebuilds `before` from the receipt's request, which omits it.
+                "before": knowledge_entry_without_validity(before).model_dump(mode="json"),
+                "after": knowledge_entry_without_validity(after).model_dump(mode="json"),
                 "chunks": [chunk.model_dump(mode="json") for chunk in chunks],
                 "evidence": [item.model_dump(mode="json") for item in evidence],
                 "activation_authority": authority.model_dump(mode="json"),
@@ -174,6 +178,22 @@ def _review_approval_receipts_match(
         )
     except (TypeError, ValueError):
         return False
+
+
+def _approval_with_validity(
+    approval: KnowledgeReviewApproval,
+    validity: dict[str, Any] | None,
+) -> KnowledgeReviewApproval:
+    """A replayed approval with the stored validity of the revision it activated.
+
+    Receipts keep the candidate without its validity, so replay rebuilds the activated
+    entry without it; the store reads it back from beside the revision.
+    """
+
+    if not validity:
+        return approval
+    entry = KnowledgeEntry.model_validate({**approval.entry.model_dump(), **validity})
+    return KnowledgeReviewApproval(entry=entry, receipt=approval.receipt)
 
 
 def _replay_review_approval_from_receipts(

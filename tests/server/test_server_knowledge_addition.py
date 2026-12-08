@@ -242,3 +242,109 @@ def test_added_entry_reports_no_store():
         response = client.post("/api/knowledge", json={"text": "Some fact"})
         assert response.status_code == 404
         assert response.json()["detail"] == "Knowledge store is not configured."
+
+
+def test_added_entry_records_its_basis_and_the_detail_shows_its_confirmation():
+    scope = KnowledgeAccessScope.privileged()
+    store = InMemoryKnowledgeStore(access_scope=scope)
+    request = {
+        "text": "Orders over 500 ship free on the standard plan.",
+        "kind": "policy",
+        "basis": [
+            {"kind": "reference_row", "reference": "plans/standard"},
+            {
+                "kind": "reference_row",
+                "reference": "shipping_rates/free_threshold",
+                "fingerprint": "updated_at=2026-02-27T08:00:00Z",
+                "observed_at": "2026-03-01T00:00:00Z",
+            },
+        ],
+        "valid_until": "2026-12-31T00:00:00Z",
+    }
+    with _client(store, scope) as client:
+        added = client.post("/api/knowledge", json=request)
+        assert added.status_code == 200, added.text
+        entry_id = added.json()["entry_id"]
+        # A repeat whose basis leaves out observed_at is the same entry.
+        assert client.post("/api/knowledge", json=request).json()["created"] is False
+        # Another fingerprint is another request for the same entry.
+        changed = {
+            **request,
+            "basis": [
+                request["basis"][0],
+                {**request["basis"][1], "fingerprint": "updated_at=2026-03-02T08:00:00Z"},
+            ],
+        }
+        assert client.post("/api/knowledge", json=changed).status_code == 409
+        # So is a basis without one of its items.
+        fewer = {**request, "basis": request["basis"][:1]}
+        assert client.post("/api/knowledge", json=fewer).status_code == 409
+
+        detail = client.get(f"/api/knowledge/kept/{entry_id}").json()
+        assert [item["reference"] for item in detail["basis"]] == [
+            "plans/standard",
+            "shipping_rates/free_threshold",
+        ]
+        assert detail["valid_until"].startswith("2026-12-31T00:00:00")
+        assert detail["last_confirmed_at"] is None
+
+        from datetime import UTC, datetime
+
+        from cayu.knowledge.records import KnowledgeBasisItem
+
+        confirmed_at = datetime(2026, 4, 1, tzinfo=UTC)
+        asyncio.run(
+            store.confirm_entry(
+                entry_id,
+                expected_revision=1,
+                confirmed_at=confirmed_at,
+                basis=[
+                    KnowledgeBasisItem(
+                        kind="reference_row",
+                        reference="shipping_rates/free_threshold",
+                        fingerprint="updated_at=2026-03-30T08:00:00Z",
+                        observed_at=confirmed_at,
+                    )
+                ],
+            )
+        )
+        detail = client.get(f"/api/knowledge/kept/{entry_id}").json()
+        assert detail["last_confirmed_at"] == confirmed_at.isoformat()
+        assert detail["basis"][1]["fingerprint"] == "updated_at=2026-03-30T08:00:00Z"
+
+        refused = client.post(
+            "/api/knowledge",
+            json={**request, "text": "Other.", "valid_until": "2026-12-31T00:00:00"},
+        )
+        assert refused.status_code == 422
+
+
+def test_an_added_basis_cannot_be_observed_in_the_future():
+    scope = KnowledgeAccessScope.privileged()
+    store = InMemoryKnowledgeStore(access_scope=scope)
+    request = {
+        "text": "Orders over 500 ship free on the standard plan.",
+        "basis": [
+            {
+                "kind": "reference_row",
+                "reference": "plans/standard",
+                "observed_at": "9999-01-01T00:00:00Z",
+            }
+        ],
+    }
+    with _client(store, scope) as client:
+        refused = client.post("/api/knowledge", json=request)
+        assert refused.status_code == 422, refused.text
+        from pydantic import ValidationError
+
+        from cayu.server.contracts import ApiKnowledgeBasisItem
+
+        with pytest.raises(ValidationError, match="future"):
+            ApiKnowledgeBasisItem.model_validate(request["basis"][0])
+        # An end date in the future is what `valid_until` is for.
+        allowed = {
+            "text": request["text"],
+            "basis": [{"kind": "reference_row", "reference": "plans/standard"}],
+            "valid_until": "9999-01-01T00:00:00Z",
+        }
+        assert client.post("/api/knowledge", json=allowed).status_code == 200

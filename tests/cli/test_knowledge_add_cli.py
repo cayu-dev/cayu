@@ -224,3 +224,69 @@ def test_file_that_is_not_utf8_is_refused(tmp_path):
     path.write_bytes(b"caf\xe9")
     with pytest.raises(ValueError, match=r"^--file must hold UTF-8 text\.$"):
         _addition_body("--file", str(path))
+
+
+def test_add_records_what_the_entry_rests_on_and_show_prints_it(agent, capsys):
+    code, added = _run(
+        capsys,
+        "add",
+        "Invoices are finalized once, by finalize_invoice.",
+        "--label",
+        "organization=acme",
+        "--basis",
+        "repository",
+        "github.com/example/app.git",
+        "3f2a9c1d",
+        "--basis",
+        "symbol",
+        "src/billing/invoice.py::finalize_invoice",
+        "--valid-until",
+        "2026-12-31T00:00:00Z",
+    )
+    assert code == 0, added
+    entry_id = added["result"]["entry_id"]
+    entry = asyncio.run(agent.get_entry(entry_id, access_scope=KnowledgeAccessScope.privileged()))
+    assert entry is not None
+    assert [(item.kind, item.fingerprint) for item in entry.basis] == [
+        ("repository", "3f2a9c1d"),
+        ("symbol", None),
+    ]
+    assert entry.valid_until is not None and entry.valid_until.year == 2026
+
+    code, shown = _run(capsys, "show", entry_id, "--server-url", "http://localhost", "--json")
+    assert code == 0
+    assert [item["kind"] for item in shown["entry"]["basis"]] == ["repository", "symbol"]
+    assert shown["entry"]["valid_until"].startswith("2026-12-31")
+
+    assert main(["knowledge", "show", entry_id, "--server-url", "http://localhost"]) == 0
+    table = capsys.readouterr().out
+    assert "rests_on" in table and "github.com/example/app.git 3f2a9c1d" in table
+    assert "valid_until" in table
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--basis", "file"], "--basis takes a kind"),
+        (["--valid-until", "2026-12-31"], "timezone"),
+    ],
+)
+def test_add_refuses_a_malformed_basis_or_end_date(extra, message):
+    import argparse
+
+    from cayu.cli._control_plane_actions import knowledge_addition_body
+
+    args = argparse.Namespace(
+        file=None,
+        text="A fact.",
+        label=[],
+        pending=False,
+        kind=None,
+        title=None,
+        namespace=None,
+        source_uri=None,
+        basis=[extra[1:]] if extra[0] == "--basis" else [],
+        valid_until=extra[1] if extra[0] == "--valid-until" else None,
+    )
+    with pytest.raises(ValueError, match=message):
+        knowledge_addition_body(args)

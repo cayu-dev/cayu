@@ -44,6 +44,7 @@ from cayu.knowledge.records import (
     KnowledgeRevisionConflict,
     KnowledgeStatus,
     KnowledgeVisibility,
+    knowledge_entry_without_validity,
 )
 from cayu.knowledge.review_clusters import (
     KnowledgeProposalCluster,
@@ -635,7 +636,11 @@ class KnowledgeReviewWorkflow:
             )
         except (TypeError, ValueError):
             raise KnowledgeActivationConflict("operation_mismatch") from None
-        if durable_receipt != returned_receipt or expected_approval.entry != approval.entry:
+        # Receipts rebuild the entry without its validity, which the store keeps with the
+        # revision; the rest of the entry must match exactly.
+        if durable_receipt != returned_receipt or knowledge_entry_without_validity(
+            expected_approval.entry
+        ) != knowledge_entry_without_validity(approval.entry):
             raise KnowledgeActivationConflict("operation_mismatch")
         return approval
 

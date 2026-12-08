@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import APIRouter, HTTPException
@@ -23,6 +24,7 @@ from cayu.knowledge.records import (
     DEFAULT_KNOWLEDGE_KIND,
     DEFAULT_KNOWLEDGE_NAMESPACE,
     KnowledgeActorType,
+    KnowledgeBasisItem,
     KnowledgeChunk,
     KnowledgeEntry,
     KnowledgeRevisionConflict,
@@ -83,6 +85,7 @@ def register_knowledge_addition(
                 )
         kind = DEFAULT_KNOWLEDGE_KIND if body.kind is None else body.kind
         identity, _ = _knowledge_reviewer_attribution(auth_context)
+        added_at = datetime.now(UTC)
         try:
             built = KnowledgeIndexer().build(
                 KnowledgeIndexRequest(
@@ -96,6 +99,16 @@ def register_knowledge_addition(
                     created_by=identity,
                     source_uri=body.source_uri,
                     title=body.title,
+                    basis=[
+                        KnowledgeBasisItem(
+                            kind=item.kind,
+                            reference=item.reference,
+                            fingerprint=item.fingerprint,
+                            observed_at=item.observed_at or added_at,
+                        )
+                        for item in body.basis
+                    ],
+                    valid_until=body.valid_until,
                 )
             )
         except ValueError as exc:
@@ -260,6 +273,10 @@ def _same_entry(existing: KnowledgeEntry, entry: KnowledgeEntry) -> bool:
         and existing.labels == entry.labels
         and existing.title == entry.title
         and existing.source_uri == entry.source_uri
+        and existing.valid_until == entry.valid_until
+        # A repeat that leaves out when the basis was observed is still the same entry.
+        and [(item.kind, item.reference, item.fingerprint) for item in existing.basis]
+        == [(item.kind, item.reference, item.fingerprint) for item in entry.basis]
     )
 
 

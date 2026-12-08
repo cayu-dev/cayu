@@ -24,9 +24,12 @@ from cayu.knowledge.publication_contracts import (
 )
 from cayu.knowledge.records import (
     KnowledgeActorType,
+    KnowledgeConfirmation,
     KnowledgeEntry,
     KnowledgeRevisionConflict,
     KnowledgeStatus,
+    current_knowledge_validity,
+    knowledge_validity_json,
 )
 from cayu.knowledge.scopes import KnowledgeAccessScope
 from cayu.knowledge.search import KnowledgeListQuery, encode_knowledge_list_cursor
@@ -383,7 +386,15 @@ def register_kept_knowledge(
             serialized = {
                 key: value
                 for key, value in detail.items()
-                if key not in {"text", "metadata", "expires_at"}
+                if key
+                not in {
+                    "text",
+                    "metadata",
+                    "expires_at",
+                    "basis",
+                    "valid_until",
+                    "last_confirmed_at",
+                }
             }
             if entry.source_type == "tool":
                 # Like the kept list and details: the verified, exposed source session, or
@@ -622,6 +633,14 @@ def register_kept_knowledge(
             row["text"] = text
             chunks.append(row)
         detail = serialize_detail(entry)
+        try:
+            confirmation = await store.read_confirmation(
+                entry.id, revision=entry.revision, access_scope=scope
+            )
+        except (NotImplementedError, PermissionError):
+            confirmation = None
+        # What it rests on, with the latest confirmation's time and refreshed fingerprints.
+        detail.update(serialize_knowledge_validity(entry, confirmation))
         if entry.source_type == "tool":
             # Like the list: the verified, exposed source session, or nothing.
             detail["source_id"] = await tool_source_session(
@@ -770,6 +789,14 @@ def register_kept_knowledge(
             raise HTTPException(
                 409, "Knowledge retirement conflicts with its current revision or scope."
             ) from None
+
+
+def serialize_knowledge_validity(
+    entry: KnowledgeEntry, confirmation: KnowledgeConfirmation | None = None
+) -> dict[str, Any]:
+    """What ``entry`` rests on and until when it holds, counting its latest confirmation."""
+
+    return knowledge_validity_json(current_knowledge_validity(entry, confirmation))
 
 
 async def reviewed_decision_entry(

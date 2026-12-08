@@ -36,7 +36,9 @@ from cayu.knowledge.publication_contracts import KnowledgePublicationReceipt
 from cayu.knowledge.records import (
     DEFAULT_KNOWLEDGE_LIMIT,
     DEFAULT_KNOWLEDGE_MAX_BYTES,
+    KnowledgeBasisItem,
     KnowledgeChunk,
+    KnowledgeConfirmation,
     KnowledgeEntry,
     KnowledgeEvidence,
     KnowledgeEvidenceResult,
@@ -609,6 +611,41 @@ class KnowledgeStore(ABC):
         max_bytes: int = DEFAULT_KNOWLEDGE_MAX_BYTES,
     ) -> KnowledgeEvidenceResult | None:
         """Read evidence for the current or one exact authorized revision."""
+
+    async def confirm_entry(
+        self,
+        entry_id: str,
+        *,
+        expected_revision: int,
+        confirmed_at: datetime | None = None,
+        basis: Sequence[KnowledgeBasisItem] | None = None,
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> KnowledgeConfirmation:
+        """Record that the current revision still holds, without writing a revision.
+
+        ``expected_revision`` must be the current revision (compare-and-swap), and the
+        entry active or pending. ``confirmed_at`` defaults to the store's clock. ``basis``
+        refreshes fingerprints and observed times of items the revision already rests
+        on, by ``kind`` and ``reference``; the rest keep their last confirmed values.
+        The confirmation replaces the revision's previous one.
+        """
+
+        raise NotImplementedError("This KnowledgeStore does not record confirmations.")
+
+    async def read_confirmation(
+        self,
+        entry_id: str,
+        *,
+        revision: int | None = None,
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> KnowledgeConfirmation | None:
+        """The latest confirmation of the current or one exact authorized revision.
+
+        ``None`` when the revision was never confirmed, isn't visible, or the store
+        doesn't record confirmations.
+        """
+
+        return None
 
     @abstractmethod
     async def read_chunks(

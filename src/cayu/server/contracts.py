@@ -127,7 +127,11 @@ from cayu.evals.suite_authoring import (
 )
 from cayu.evals.trial_policy import EvalSuiteRunExposureV1
 from cayu.events import EVENT_ID_MAX_CHARS
-from cayu.knowledge.records import MAX_KNOWLEDGE_REVISION
+from cayu.knowledge.records import (
+    MAX_KNOWLEDGE_BASIS_ITEMS,
+    MAX_KNOWLEDGE_REVISION,
+    _require_not_future,
+)
 from cayu.observability.timing import RuntimePhaseTiming
 from cayu.releases import RELEASE_ID_MAX_CHARS
 from cayu.runtime.build_provenance import RuntimeBuildProvenance
@@ -3957,6 +3961,37 @@ class PruneExpiredKnowledgeResponse(ApiBaseModel):
 ADD_KNOWLEDGE_TEXT_MAX_BYTES = 512 * 1024
 
 
+class ApiKnowledgeBasisItem(ApiBaseModel):
+    """One thing a knowledge entry rests on, as it was when observed."""
+
+    kind: StrictStr = Field(
+        description="The application's word for the source, such as file, symbol or reference_row."
+    )
+    reference: StrictStr = Field(description="Which one: a path, name, key or URL.")
+    fingerprint: StrictStr | None = Field(
+        default=None,
+        description=(
+            "The version observed (a commit, content hash, ETag or updated-at value); null "
+            "when the source has none."
+        ),
+    )
+    observed_at: datetime | None = Field(
+        default=None,
+        description=(
+            "When it was observed, not in the future; on an added entry, defaults to when "
+            "it is added."
+        ),
+    )
+
+    @field_validator("observed_at")
+    @classmethod
+    def validate_observed_at(cls, value: datetime | None) -> datetime | None:
+        # A future time would outrank every real recheck of the source until it passed.
+        if value is not None and value.tzinfo is not None:
+            _require_not_future(value, "observed_at")
+        return value
+
+
 class AddKnowledgeRequest(ApiBaseModel):
     """One knowledge entry an operator adds (`POST /api/knowledge`).
 
@@ -3974,6 +4009,18 @@ class AddKnowledgeRequest(ApiBaseModel):
     labels: dict[StrictStr, StrictStr] = Field(default_factory=dict)
     source_uri: StrictStr | None = None
     status: Literal["active", "pending"] = "active"
+    basis: list[ApiKnowledgeBasisItem] = Field(
+        default_factory=list,
+        max_length=MAX_KNOWLEDGE_BASIS_ITEMS,
+        description="What the entry rests on, so it can be rechecked when those change.",
+    )
+    valid_until: datetime | None = Field(
+        default=None,
+        description=(
+            "Until when the entry is expected to hold. Unlike an expiry it isn't hidden "
+            "after it; it is only rechecked."
+        ),
+    )
 
     @field_validator("text")
     @classmethod
@@ -4047,6 +4094,18 @@ class PendingKnowledgeDetailResponse(ApiKnowledgeEntryBase):
     text: str
     metadata: dict[str, Any]
     expires_at: str | None
+    basis: list[ApiKnowledgeBasisItem] = Field(
+        default_factory=list,
+        description=(
+            "What the revision rests on, with the fingerprints its latest confirmation "
+            "refreshed; empty when it doesn't say."
+        ),
+    )
+    valid_until: str | None = None
+    last_confirmed_at: str | None = Field(
+        default=None,
+        description="When the revision was last confirmed to hold, written or since.",
+    )
     chunks: list[ApiKnowledgeChunk]
     chunk_limit: StrictInt = Field(ge=1)
     chunk_max_bytes: StrictInt = Field(ge=1)

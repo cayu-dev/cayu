@@ -40,6 +40,7 @@ from cayu.knowledge._access_rules import (
     _require_knowledge_successor_access,
     _require_session_label_keys,
 )
+from cayu.knowledge._confirmation_rules import _confirmation_arguments, _knowledge_confirmation
 from cayu.knowledge.access import runtime_knowledge_operation
 from cayu.knowledge.activation_contracts import (
     KnowledgeActivationAuthority,
@@ -121,8 +122,10 @@ from cayu.knowledge.publication_contracts import (
 from cayu.knowledge.records import (
     DEFAULT_KNOWLEDGE_LIMIT,
     DEFAULT_KNOWLEDGE_MAX_BYTES,
+    KnowledgeBasisItem,
     KnowledgeChunk,
     KnowledgeChunkConflict,
+    KnowledgeConfirmation,
     KnowledgeEntry,
     KnowledgeEntryReadLimitExceeded,
     KnowledgeEvidence,
@@ -137,12 +140,14 @@ from cayu.knowledge.records import (
     _knowledge_publication_operation_id,
     _knowledge_semantic_watch_identity,
     _next_knowledge_revision,
+    _require_entry_validity_not_future,
     _validate_knowledge_revision,
     _validate_nonnegative_int,
     _validate_positive_int,
     copy_knowledge_entry,
     copy_knowledge_revision_refs,
     knowledge_entry_payload_bytes,
+    knowledge_entry_without_validity,
 )
 from cayu.knowledge.relations import (
     KnowledgeLineageLink,
@@ -305,6 +310,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         self._current_revisions: dict[str, int] = {}
         self._chunks: dict[tuple[str, int], list[KnowledgeChunk]] = {}
         self._evidence: dict[tuple[str, int], list[KnowledgeEvidence]] = {}
+        self._confirmations: dict[tuple[str, int], KnowledgeConfirmation] = {}
         self._publication_receipts: dict[str, KnowledgePublicationReceipt] = {}
         self._publication_access: dict[str, _KnowledgeAccessSnapshot] = {}
         self._activation_receipts: dict[str, KnowledgeActivationReceipt] = {}
@@ -368,6 +374,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                     raise ValueError("Initial knowledge entries must be revision 1.")
                 if copied.id in self._entries:
                     raise ValueError(f"Duplicate knowledge entry id {copied.id!r}.")
+                _require_entry_validity_not_future(copied)
                 payload_bytes = knowledge_entry_payload_bytes(copied)
                 self._entries[copied.id] = {1: copied}
                 self._entry_payload_bytes[(copied.id, 1)] = payload_bytes
@@ -424,6 +431,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             access_scope=scope,
             operation="create_entry",
         )
+        _require_entry_validity_not_future(entry)
         payload_bytes = knowledge_entry_payload_bytes(entry)
         change = self._prepare_change(entry, kind=KnowledgeChangeKind.CREATED)
         self._entries[entry.id] = {1: entry}
@@ -635,6 +643,8 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 self._chunks.pop(key, None)
             for key in [key for key in self._evidence if key[0] == clean_id]:
                 self._evidence.pop(key, None)
+            for key in [key for key in self._confirmations if key[0] == clean_id]:
+                self._confirmations.pop(key, None)
             self._record_change(change, before_entry=entry, after_entry=None)
             return copy_knowledge_entry(entry)
         # The nested operation narrows the presented scope itself; handing it the narrowed
@@ -698,6 +708,8 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 self._chunks.pop(key, None)
             for key in [key for key in self._evidence if key[0] == entry_id]:
                 self._evidence.pop(key, None)
+            for key in [key for key in self._confirmations if key[0] == entry_id]:
+                self._confirmations.pop(key, None)
             retirement = prepared_retirements.get(entry_id)
             if retirement is not None:
                 self._activation_retirements[entry_id] = retirement
@@ -839,6 +851,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             access_scope=scope,
             operation="publish_entry_revision",
         )
+        _require_entry_validity_not_future(copied_entry)
         payload_bytes = knowledge_entry_payload_bytes(copied_entry)
         committed_at = datetime.now(UTC)
         receipt = KnowledgePublicationReceipt(
@@ -999,6 +1012,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             access_scope=scope,
             operation=operation,
         )
+        _require_entry_validity_not_future(copied_entry)
         payload_bytes = knowledge_entry_payload_bytes(copied_entry)
         committed_at = max(self._clock(), copied_proposal.created_at)
         receipt = KnowledgeMaintenanceProposalPublicationReceipt(
@@ -1222,6 +1236,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             access_scope=access_scope,
             operation=operation,
         )
+        _require_entry_validity_not_future(entry)
         payload_bytes = knowledge_entry_payload_bytes(entry)
         change = self._prepare_change(entry, kind=change_kind)
         self._entries[entry.id][entry.revision] = entry
@@ -1591,6 +1606,16 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             )
             if approval is None:
                 raise KnowledgeActivationConflict("operation_mismatch")
+            stored = self._entry_revision(approval.entry.id, approval.entry.revision)
+            if stored is not None:
+                approval = _activation_rules._approval_with_validity(
+                    approval,
+                    {
+                        "basis": stored.basis,
+                        "valid_until": stored.valid_until,
+                        "last_confirmed_at": stored.last_confirmed_at,
+                    },
+                )
             _activation_rules._validate_review_approval_scope(
                 approval.entry,
                 expected_namespace=expected_namespace,
@@ -1609,7 +1634,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 expected_revision=request.expected_revision,
                 actual_revision=current.revision,
             )
-        if current != request.candidate_entry:
+        if knowledge_entry_without_validity(current) != request.candidate_entry:
             raise KnowledgeActivationConflict("candidate_material_mismatch")
         if current.status is not KnowledgeStatus.PENDING:
             raise ValueError("Reviewed approval requires a pending entry.")
@@ -2828,6 +2853,61 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             max_bytes=max_bytes,
             total_evidence_known=len(stored),
         )
+
+    @runtime_knowledge_operation("modify")
+    async def confirm_entry(
+        self,
+        entry_id: str,
+        *,
+        expected_revision: int,
+        confirmed_at: datetime | None = None,
+        basis: Sequence[KnowledgeBasisItem] | None = None,
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> KnowledgeConfirmation:
+        scope = self._operation_access_scope(access_scope)
+        clean_id, confirmed_at, refreshed = _confirmation_arguments(
+            entry_id,
+            expected_revision=expected_revision,
+            confirmed_at=confirmed_at,
+            basis=basis,
+        )
+        current = self._current_entry(clean_id)
+        confirmation = _knowledge_confirmation(
+            scope,
+            clean_id,
+            current,
+            expected_revision=expected_revision,
+            confirmed_at=confirmed_at or self._clock(),
+            basis=refreshed,
+            previous=(
+                None if current is None else self._confirmations.get((clean_id, current.revision))
+            ),
+        )
+        self._confirmations[(confirmation.entry_id, confirmation.entry_revision)] = confirmation
+        return confirmation.model_copy(deep=True)
+
+    @runtime_knowledge_operation("read")
+    async def read_confirmation(
+        self,
+        entry_id: str,
+        *,
+        revision: int | None = None,
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> KnowledgeConfirmation | None:
+        scope = self._review_read_access_scope(access_scope)
+        clean_id = _knowledge_entry_id(entry_id)
+        if revision is not None:
+            _validate_knowledge_revision(revision, "revision")
+        access_now = datetime.now(UTC)
+        if revision is not None:
+            current = self._current_entry(clean_id)
+            if current is None or not _knowledge_scope_allows_entry(scope, current, now=access_now):
+                return None
+        entry = self._entry_revision(clean_id, revision)
+        if entry is None or not _knowledge_scope_allows_entry(scope, entry, now=access_now):
+            return None
+        confirmation = self._confirmations.get((entry.id, entry.revision))
+        return None if confirmation is None else confirmation.model_copy(deep=True)
 
     @runtime_knowledge_operation("read")
     async def read_changes(

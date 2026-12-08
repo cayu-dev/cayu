@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
@@ -88,21 +88,27 @@ from cayu.knowledge.records import (
     DEFAULT_KNOWLEDGE_MAX_BYTES,
     DEFAULT_KNOWLEDGE_NAMESPACE,
     MAX_KNOWLEDGE_ACTIVATION_IDENTITY_BYTES,
+    MAX_KNOWLEDGE_BASIS_ITEMS,
     MAX_KNOWLEDGE_REVISION,
     KnowledgeActorType,
     KnowledgeChunk,
     KnowledgeChunkConflict,
+    KnowledgeConfirmation,
     KnowledgeEntry,
     KnowledgeEvidenceResult,
     KnowledgeRevisionConflict,
     KnowledgeRevisionRef,
     KnowledgeStatus,
+    KnowledgeValidity,
     KnowledgeVisibility,
     _knowledge_entry_id,
     _knowledge_publication_operation_id,
     _next_knowledge_revision,
+    copy_knowledge_basis,
     copy_knowledge_chunk,
     copy_knowledge_entry,
+    current_knowledge_validity,
+    knowledge_validity_json,
 )
 from cayu.knowledge.scopes import (
     KnowledgeAccessDenied,
@@ -300,8 +306,12 @@ class RememberKnowledgePolicy(BaseModel):
     copy_session_labels: tuple[str, ...] = ()
     #: Whether ``same_as`` may name a kept (active) entry. A pending entry can always be
     #: corroborated; a kept one only when this is set, since recording a source appends a
-    #: revision to kept knowledge (with the same text and status).
+    #: revision to kept knowledge (with the same text and status). It also decides whether
+    #: remembering a kept entry's text over the same ``basis`` records a confirmation.
     corroborate_kept: StrictBool = False
+    #: Whether every new note must say what it rests on (``basis``), so it can be
+    #: rechecked later. Corroborating an entry with ``same_as`` writes no new note.
+    require_basis: StrictBool = False
 
     @field_validator("default_namespace", "default_kind")
     @classmethod
@@ -472,6 +482,7 @@ def _copy_remember_knowledge_policy(
             require_labels=policy.require_labels,
             copy_session_labels=policy.copy_session_labels,
             corroborate_kept=policy.corroborate_kept,
+            require_basis=policy.require_basis,
         )
     if type(policy) is not dict:
         raise TypeError("policy must be a RememberKnowledgePolicy or dictionary.")
@@ -634,6 +645,8 @@ class SearchKnowledgeTool(Tool):
         }
         if isinstance(self._flags, NoticeStore):
             material["knowledge_flags"] = True
+        if self._mark_unrecheckable:
+            material["mark_unrecheckable"] = True
         return material
 
     def __init__(
@@ -645,13 +658,17 @@ class SearchKnowledgeTool(Tool):
         default_namespace: str = DEFAULT_KNOWLEDGE_NAMESPACE,
         max_terminal_payload_bytes: int | None = None,
         flags: NoticeStore | Literal[False] | None = None,
+        mark_unrecheckable: bool = False,
     ) -> None:
         """``flags`` is where knowledge flags are kept (``cayu.knowledge.flags``): each hit
         on a flagged revision then says so, with the flag, and the model is told to check
         it before relying on it. ``None`` uses the application's notice store when the
-        runtime binds one (``cayu.knowledge.at_use``); ``False`` shows no flags."""
+        runtime binds one (``cayu.knowledge.at_use``); ``False`` shows no flags.
+        ``mark_unrecheckable`` tells the model which hits don't say what they rest on (no
+        ``basis``), so nothing can recheck them."""
 
         self._flags = _checked_flag_store(flags)
+        self._mark_unrecheckable = _require_bool(mark_unrecheckable, "mark_unrecheckable")
         super().__init__(
             spec=spec_with_terminal_payload_bound(
                 type(self).spec if spec is None else spec,
@@ -785,6 +802,10 @@ class SearchKnowledgeTool(Tool):
                 notes=notes,
             )
         )
+        if self._mark_unrecheckable:
+            for hit, payload in zip(filtered_hits, hits, strict=True):
+                payload["recheckable"] = bool(hit.entry.basis)
+            content += _unrecheckable_note([hit.entry for hit in filtered_hits])
         if min_score_applied is False:
             content += (
                 f"\nNote: min_score {effective_min_score} was not applied because the "
@@ -893,6 +914,55 @@ class RememberKnowledgeTool(Tool):
                     "description": (
                         "Optional short reason this session corroborates the `same_as` "
                         "entry, such as what it checked. Only with `same_as`."
+                    ),
+                },
+                "basis": {
+                    "type": "array",
+                    "maxItems": MAX_KNOWLEDGE_BASIS_ITEMS,
+                    "description": (
+                        "Optional list of what this knowledge rests on, so it can be "
+                        "rechecked when those change: the files, symbols, records or "
+                        "documents you checked it against. Not with `same_as`."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "kind": {
+                                "type": "string",
+                                "minLength": 1,
+                                "pattern": "\\S",
+                                "description": (
+                                    "What sort of source: such as repository, file, symbol, "
+                                    "reference_row, api_record or document."
+                                ),
+                            },
+                            "reference": {
+                                "type": "string",
+                                "minLength": 1,
+                                "pattern": "\\S",
+                                "description": "Which one: a path, a name, a key or a URL.",
+                            },
+                            "fingerprint": {
+                                "type": "string",
+                                "minLength": 1,
+                                "pattern": "\\S",
+                                "description": (
+                                    "Optional version you saw: a commit, content hash, ETag "
+                                    "or updated-at value. Leave it out when there is none."
+                                ),
+                            },
+                        },
+                        "required": ["kind", "reference"],
+                    },
+                },
+                "valid_until": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": (
+                        "Optional time, with a timezone, until which this is expected to "
+                        "hold, such as the end date of a rule. It isn't hidden after it; it "
+                        "is rechecked. Not with `same_as`."
                     ),
                 },
             },
@@ -1034,6 +1104,18 @@ class RememberKnowledgeTool(Tool):
             title = _optional_arg_string(args, "title")
             metadata = _remember_metadata(ctx)
             labels, copied_labels = policy.labels_for(ctx.session_labels)
+            basis = _optional_basis_args(args, "basis")
+            valid_until = _optional_datetime_arg(args, "valid_until")
+            if same_as is not None and (basis or valid_until is not None):
+                raise ValueError(
+                    "Tool arguments `basis` and `valid_until` describe a new note; leave them "
+                    "out with `same_as`."
+                )
+            if same_as is None and policy.require_basis and not basis:
+                raise ValueError(
+                    "This application requires `basis`: say what this knowledge rests on "
+                    "(the files, symbols, records or documents you checked it against)."
+                )
             corroboration = (
                 None
                 if same_as is None
@@ -1072,6 +1154,8 @@ class RememberKnowledgeTool(Tool):
                 metadata=metadata,
                 chunk_target_bytes=self._chunk_target_bytes,
                 max_chunks=self._max_chunks,
+                basis=basis,
+                valid_until=valid_until,
             )
         scope = ctx._runtime_knowledge_publication_scope
         reads: _InvocationOperationRegistry = (
@@ -1159,7 +1243,24 @@ class RememberKnowledgeTool(Tool):
                     required_labels=labels,
                 ):
                     if _remember_existing_entry_is_live(existing_entry):
-                        return _remember_knowledge_already_known_result(existing_entry)
+                        if not basis and valid_until is None:
+                            return _remember_knowledge_already_known_result(existing_entry)
+                        if _remember_validity_matches(existing_entry, basis, valid_until):
+                            return await _remember_confirm_known_entry(
+                                store,
+                                existing_entry,
+                                basis,
+                                corroborate_kept=policy.corroborate_kept,
+                            )
+                        if existing_entry.status is not KnowledgeStatus.PENDING:
+                            return _remember_knowledge_already_known_result(
+                                existing_entry,
+                                basis_note=_REMEMBER_KEPT_BASIS_NOT_RECORDED,
+                            )
+                        # A pending note may say what it rests on in its next revision,
+                        # which goes through the same activation rule as a new note. The
+                        # revision rests on what this call gives, nothing carried over, so
+                        # a retry that replays the receipt builds the same entry.
                     revision_parent = existing_entry
                 elif existing_entry.source_hash == source_hash:
                     return _knowledge_write_failed_result(
@@ -1204,6 +1305,9 @@ class RememberKnowledgeTool(Tool):
                 raise ValueError("`text` exceeds the configured remember_knowledge chunk capacity.")
         if prior_receipt is not None:
             result = _remember_result_with_receipt_identity(result, prior_receipt)
+        with tool_argument_validation():
+            result = _remember_result_with_validity(result, basis, valid_until)
+        if prior_receipt is not None:
             try:
                 activation_receipt = await _remember_load_activation_receipt(
                     store,
@@ -1463,10 +1567,12 @@ def _remember_request_intent_sha256(
     metadata: dict[str, Any],
     chunk_target_bytes: int,
     max_chunks: int,
+    basis: list[dict[str, Any]] | None = None,
+    valid_until: datetime | None = None,
 ) -> str:
     """Fingerprint caller authority before any retry-side store operation."""
 
-    material = {
+    material: dict[str, Any] = {
         "contract": "cayu.remember_knowledge.request_intent.v1",
         "text": text,
         "namespace": namespace,
@@ -1486,6 +1592,11 @@ def _remember_request_intent_sha256(
         "chunk_target_bytes": chunk_target_bytes,
         "max_chunks": max_chunks,
     }
+    # Only when given, so a note without them keeps the intent it had before they existed.
+    if basis:
+        material["basis"] = basis
+    if valid_until is not None:
+        material["valid_until"] = valid_until.isoformat()
     return sha256(
         canonical_durable_json_bytes(material, "remember knowledge publication intent")
     ).hexdigest()
@@ -2161,6 +2272,28 @@ def _remember_result_with_receipt_identity(
     )
 
 
+def _remember_result_with_validity(
+    result: Any,
+    basis: list[dict[str, Any]],
+    valid_until: datetime | None,
+) -> Any:
+    """``result`` whose entry rests on ``basis`` and holds until ``valid_until``.
+
+    Every item was observed when the revision is written: its ``updated_at``, which a
+    replay takes from the receipt, so a retry builds the same entry.
+    """
+
+    if not basis and valid_until is None:
+        return result
+    entry = result.entry
+    items = [{"observed_at": entry.updated_at, **item} for item in basis]
+    return copy_knowledge_index_result(
+        result.model_copy(
+            update={"entry": entry.model_copy(update={"basis": items, "valid_until": valid_until})}
+        )
+    )
+
+
 def _remember_result_for_successor(result: Any, parent: KnowledgeEntry) -> Any:
     result = copy_knowledge_index_result(result)
     if result.entry.id != parent.id or result.entry.namespace != parent.namespace:
@@ -2345,7 +2478,12 @@ def _remember_entry_matches_material_and_scope(
     )
 
 
-def _remember_knowledge_already_known_result(entry: KnowledgeEntry) -> ToolResult:
+def _remember_knowledge_already_known_result(
+    entry: KnowledgeEntry,
+    *,
+    basis_note: str | None = None,
+    confirmation: KnowledgeConfirmation | None = None,
+) -> ToolResult:
     status_note = (
         "It is active for normal retrieval."
         if entry.status is KnowledgeStatus.ACTIVE
@@ -2355,16 +2493,101 @@ def _remember_knowledge_already_known_result(entry: KnowledgeEntry) -> ToolResul
         f"Knowledge already known as {entry.status.value}: {entry.id}. "
         f"{status_note} No new entry was written."
     )
-    return ToolResult(
-        content=content,
-        structured={
-            "entry": _remembered_entry_payload(entry),
-            "written": False,
-            "already_known": True,
-            "source_hash": entry.source_hash,
-            "status": entry.status.value,
-        },
-    )
+    structured: dict[str, Any] = {
+        "entry": _remembered_entry_payload(entry),
+        "written": False,
+        "already_known": True,
+        "source_hash": entry.source_hash,
+        "status": entry.status.value,
+    }
+    if confirmation is not None:
+        content += (
+            " Its basis matched what you gave, so this was recorded as a confirmation "
+            "that it still holds."
+        )
+        structured["confirmed"] = True
+        structured["confirmed_at"] = confirmation.confirmed_at.isoformat()
+    elif basis_note is not None:
+        content += f" {basis_note}"
+        structured["confirmed"] = False
+        structured["basis_recorded"] = False
+    return ToolResult(content=content, structured=structured)
+
+
+_REMEMBER_KEPT_BASIS_NOT_RECORDED = (
+    "The basis and end date you gave were NOT recorded: they differ from what this kept "
+    "entry rests on, and changing that is a new revision, which this tool doesn't write "
+    "for kept knowledge. Use the entry as it stands, and tell the user if it should be "
+    "revised to rest on these sources."
+)
+
+
+def _remember_validity_matches(
+    entry: KnowledgeEntry,
+    basis: list[dict[str, Any]],
+    valid_until: datetime | None,
+) -> bool:
+    """Whether ``basis`` and ``valid_until`` restate what ``entry`` already rests on."""
+
+    if not basis or (valid_until is not None and valid_until != entry.valid_until):
+        return False
+    given = {(item["kind"], item["reference"]) for item in basis}
+    return given == {(item.kind, item.reference) for item in entry.basis}
+
+
+async def _remember_confirm_known_entry(
+    store: Any,
+    entry: KnowledgeEntry,
+    basis: list[dict[str, Any]],
+    *,
+    corroborate_kept: bool,
+) -> ToolResult:
+    """Record a remember of known text over the same sources as a confirmation.
+
+    A kept entry is confirmed only where the policy lets the tool corroborate kept
+    knowledge (``corroborate_kept``), the same rule as ``same_as``.
+    """
+
+    def refused(reason: str) -> ToolResult:
+        return _remember_knowledge_already_known_result(
+            entry,
+            basis_note=(
+                f"The basis you gave was NOT recorded as a confirmation: {reason} The "
+                "entry rests on the same sources as before."
+            ),
+        )
+
+    if entry.status is KnowledgeStatus.ACTIVE and not corroborate_kept:
+        return refused("this application doesn't let notes confirm kept knowledge.")
+    if await knowledge_not_admitted("modify"):
+        return refused("this run may not change knowledge.")
+    observed_at = datetime.now(UTC)
+    items = copy_knowledge_basis([{"observed_at": observed_at, **item} for item in basis])
+
+    async def confirm() -> KnowledgeConfirmation:
+        return await store.confirm_entry(
+            entry.id,
+            expected_revision=entry.revision,
+            confirmed_at=observed_at,
+            basis=items,
+        )
+
+    outcome = await await_invocation_operation(confirm, request_child_cancellation=True)
+    uncontainable_failure = _remember_uncontainable_store_failure(outcome.error)
+    if uncontainable_failure is not None:
+        raise uncontainable_failure
+    if outcome.cancellation is not None:
+        raise outcome.cancellation from _remember_cancellation_cause(outcome.error, settled=False)
+    failure = outcome.error
+    if failure is None and type(outcome.result) is KnowledgeConfirmation:
+        return _remember_knowledge_already_known_result(entry, confirmation=outcome.result)
+    if type(failure) is NotImplementedError:
+        return refused("this application's knowledge store doesn't keep confirmations.")
+    if type(failure) is KnowledgeAccessDenied:
+        return refused("this run may not confirm that entry.")
+    if type(failure) is KnowledgeRevisionConflict:
+        return refused("the entry changed meanwhile; read it again before relying on it.")
+    return refused("the store refused it.")
 
 
 # A corroboration that keeps losing its compare-and-swap to concurrent writers gives up
@@ -3066,7 +3289,12 @@ class ReadKnowledgeTool(Tool):
     )
 
     def _execution_profile_material(self) -> dict[str, object]:
-        return {"knowledge_flags": True} if isinstance(self._flags, NoticeStore) else {}
+        material: dict[str, object] = (
+            {"knowledge_flags": True} if isinstance(self._flags, NoticeStore) else {}
+        )
+        if self._mark_unrecheckable:
+            material["mark_unrecheckable"] = True
+        return material
 
     def __init__(
         self,
@@ -3074,12 +3302,16 @@ class ReadKnowledgeTool(Tool):
         *,
         max_terminal_payload_bytes: int | None = None,
         flags: NoticeStore | Literal[False] | None = None,
+        mark_unrecheckable: bool = False,
     ) -> None:
         """``flags`` is where knowledge flags are kept (``cayu.knowledge.flags``): reading
         a flagged revision then says so, with the flag. ``None`` uses the application's
-        notice store when the runtime binds one; ``False`` shows no flags."""
+        notice store when the runtime binds one; ``False`` shows no flags. The entry's
+        basis, ``valid_until`` and last confirmation are shown when it has them;
+        ``mark_unrecheckable`` also says when it has no basis, so nothing can recheck it."""
 
         self._flags = _checked_flag_store(flags)
+        self._mark_unrecheckable = _require_bool(mark_unrecheckable, "mark_unrecheckable")
         super().__init__(
             spec_with_terminal_payload_bound(
                 type(self).spec if spec is None else spec,
@@ -3170,6 +3402,16 @@ class ReadKnowledgeTool(Tool):
         if isinstance(self._flags, NoticeStore) or flags:
             structured["flags"] = _flag_payloads(flags, redactor)
         structured.update(_flags_unavailable_payload(notes))
+        validity = None if read_ref is None else await _read_validity(store, read_ref)
+        if validity is not None and (
+            self._mark_unrecheckable
+            or validity.recheckable
+            or validity.valid_until is not None
+            or validity.last_confirmed_at is not None
+        ):
+            structured["validity"] = _validity_payload(validity, redactor)
+            lines = _validity_lines(validity, redactor, mark_unrecheckable=self._mark_unrecheckable)
+            content = "\n".join([content, *lines])
         return ToolResult(content=content, structured=structured)
 
 
@@ -3251,6 +3493,22 @@ class _ScopedKnowledgeStoreHandle:
             access_scope=self._access_scope,
             **kwargs,
         )
+
+    async def confirm_entry(self, entry_id, **kwargs):
+        confirm = getattr(self._store, "confirm_entry", None)
+        if not callable(confirm):
+            raise NotImplementedError("This knowledge store doesn't record confirmations.")
+        if self._scope_is_store_bound:
+            return await confirm(entry_id, **kwargs)
+        return await confirm(entry_id, access_scope=self._access_scope, **kwargs)
+
+    async def read_confirmation(self, entry_id, **kwargs):
+        read = getattr(self._store, "read_confirmation", None)
+        if not callable(read):
+            return None
+        if self._scope_is_store_bound:
+            return await read(entry_id, **kwargs)
+        return await read(entry_id, access_scope=self._access_scope, **kwargs)
 
     async def read_evidence(self, entry_id, **kwargs):
         if self._scope_is_store_bound:
@@ -3367,6 +3625,52 @@ def _optional_arg_string(args: dict, key: str) -> str | None:
     if type(value) is not str:
         raise ValueError(f"Tool argument `{key}` must be a string.")
     return require_clean_nonblank(value, key)
+
+
+def _optional_datetime_arg(args: dict, key: str) -> datetime | None:
+    value = args.get(key)
+    if value is None:
+        return None
+    if type(value) is not str:
+        raise ValueError(f"Tool argument `{key}` must be a date-time string.")
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except ValueError:
+        raise ValueError(f"Tool argument `{key}` must be an ISO 8601 date-time.") from None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"Tool argument `{key}` must include a timezone.")
+    return parsed.astimezone(UTC)
+
+
+def _optional_basis_args(args: dict, key: str) -> list[dict[str, Any]]:
+    """The model's basis items, checked.
+
+    The model doesn't say when it looked: the tool dates every item itself (when the note
+    is written, or when a confirmation is recorded), so no item carries a time the model
+    chose, such as one in the future that would outrank every later recheck.
+    """
+
+    value = args.get(key)
+    if value is None:
+        return []
+    if type(value) is not list:
+        raise ValueError(f"Tool argument `{key}` must be a list.")
+    items: list[dict[str, Any]] = []
+    for index, raw in enumerate(value):
+        if not isinstance(raw, dict):
+            raise ValueError(f"Tool argument `{key}[{index}]` must be an object.")
+        raw = cast("dict[str, Any]", raw)
+        unknown = set(raw) - {"kind", "reference", "fingerprint"}
+        if unknown:
+            raise ValueError(f"Tool argument `{key}[{index}]` has unknown field {min(unknown)!r}.")
+        items.append(
+            {name: raw[name] for name in ("kind", "reference", "fingerprint") if name in raw}
+        )
+    # Check every bound now, with a placeholder time for items that leave it out.
+    copy_knowledge_basis(
+        [{"observed_at": datetime(2000, 1, 1, tzinfo=UTC), **item} for item in items], key
+    )
+    return items
 
 
 def _optional_labels(args: dict, key: str) -> dict[str, str]:
@@ -3996,3 +4300,74 @@ def _bounded_preview(
         source_complete=source_complete,
     )
     return (preview.rstrip() if truncated else preview), truncated
+
+
+def _require_bool(value: object, name: str) -> bool:
+    if type(value) is not bool:
+        raise TypeError(f"{name} must be a bool.")
+    return value
+
+
+#: What the model reads about an entry that doesn't say what it rests on.
+KNOWLEDGE_UNRECHECKABLE_NOTE = (
+    "Not recheckable: it doesn't say what it rests on, so nothing notices if it stops being true."
+)
+
+
+def _unrecheckable_note(entries: list[KnowledgeEntry]) -> str:
+    unmarked = list(dict.fromkeys(entry.id for entry in entries if not entry.basis))
+    if not unmarked:
+        return ""
+    return "\n" + KNOWLEDGE_UNRECHECKABLE_NOTE + " Entries: " + ", ".join(unmarked) + "."
+
+
+async def _read_validity(store: Any, ref: KnowledgeRevisionRef) -> KnowledgeValidity | None:
+    """``ref``'s basis, end date and latest confirmation, or ``None`` when unreadable."""
+
+    get_entry = getattr(store, "get_entry", None)
+    if not callable(get_entry):
+        return None
+    try:
+        entry = await get_entry(ref.entry_id, revision=ref.revision)
+        if entry is None:
+            return None
+        read = getattr(store, "read_confirmation", None)
+        confirmation = await read(ref.entry_id, revision=ref.revision) if callable(read) else None
+        return current_knowledge_validity(entry, confirmation)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        # The chunks were read; what they rest on is extra and never fails the read.
+        return None
+
+
+def _validity_payload(validity: KnowledgeValidity, redactor: SecretRedactor) -> dict[str, Any]:
+    payload = knowledge_validity_json(validity)
+    for item in payload["basis"]:
+        item["reference"] = redactor.redact_text(item["reference"])
+        if item["fingerprint"] is not None:
+            item["fingerprint"] = redactor.redact_text(item["fingerprint"])
+    return {"recheckable": validity.recheckable, **payload}
+
+
+def _validity_lines(
+    validity: KnowledgeValidity, redactor: SecretRedactor, *, mark_unrecheckable: bool
+) -> list[str]:
+    lines = []
+    if validity.basis:
+        lines.append("Rests on:")
+        for item in validity.basis:
+            version = (
+                "" if item.fingerprint is None else f" at {redactor.redact_text(item.fingerprint)}"
+            )
+            lines.append(
+                f"- {item.kind} {redactor.redact_text(item.reference)}{version} "
+                f"(observed {item.observed_at.isoformat()})"
+            )
+    elif mark_unrecheckable:
+        lines.append(KNOWLEDGE_UNRECHECKABLE_NOTE)
+    if validity.valid_until is not None:
+        lines.append(f"Expected to hold until {validity.valid_until.isoformat()}.")
+    if validity.last_confirmed_at is not None:
+        lines.append(f"Last confirmed {validity.last_confirmed_at.isoformat()}.")
+    return lines

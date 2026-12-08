@@ -1256,6 +1256,181 @@ and skips entries created or revised within the window. Lookups older than the s
 store's retention aren't counted, so keep `unused_for` within it. Past `max_entries`
 active entries its check is incomplete.
 
+## What knowledge rests on
+
+To recheck an entry, something has to know what it was checked against and until when it
+is expected to hold. A revision can say both, in fields of `KnowledgeEntry`
+(`cayu.knowledge.records`):
+
+- `basis` lists what the revision rests on. Each `KnowledgeBasisItem` has a `kind` the
+  application chooses (`repository`, `file`, `symbol`, `reference_row`, `api_record`,
+  `document`, ...), a `reference` naming the source within that kind, an optional
+  `fingerprint` for the version observed (a commit, content hash, ETag or updated-at
+  value) and `observed_at`. Many sources have no version; an item without a fingerprint
+  tells a check to look at the source again instead of comparing. A basis holds at most
+  64 items, one per `kind` and `reference`, within 16 KiB.
+- `valid_until` is when the writer expects the entry to stop holding, such as the end
+  date of a rule. Past it the entry is still recalled and shown: it is data for a check,
+  not a filter. `expires_at` is retention: past it search hides the entry and
+  `cayu knowledge prune` removes it.
+- `last_confirmed_at` is when the writer last checked the entry against its basis.
+
+`impact_targets` keeps its own meaning, a retrieval filter. A code fact and a rule that
+relies on reference rows look like this:
+
+```python
+from datetime import UTC, datetime
+
+from cayu.knowledge.records import KnowledgeBasisItem
+from cayu.storage.knowledge_indexer import KnowledgeIndexer, KnowledgeIndexRequest
+
+now = datetime.now(UTC)
+commit = "3f2a9c1d"
+await KnowledgeIndexer(store).index_text(
+    KnowledgeIndexRequest(
+        text="Invoices are finalized once, by finalize_invoice.",
+        basis=[
+            KnowledgeBasisItem(
+                kind="repository",
+                reference="github.com/example/app.git",
+                fingerprint=commit,
+                observed_at=now,
+            ),
+            KnowledgeBasisItem(
+                kind="file",
+                reference="src/billing/invoice.py",
+                fingerprint=commit,
+                observed_at=now,
+            ),
+            KnowledgeBasisItem(
+                kind="symbol",
+                reference="src/billing/invoice.py::finalize_invoice",
+                fingerprint=commit,
+                observed_at=now,
+            ),
+        ],
+        last_confirmed_at=now,
+    )
+)
+await KnowledgeIndexer(store).index_text(
+    KnowledgeIndexRequest(
+        text="Orders over 500 ship free on the standard plan.",
+        basis=[
+            KnowledgeBasisItem(kind="reference_row", reference="plans/standard", observed_at=now),
+            KnowledgeBasisItem(
+                kind="reference_row",
+                reference="shipping_rates/free_threshold",
+                fingerprint="updated_at=2026-02-27T08:00:00Z",
+                observed_at=now,
+            ),
+        ],
+        valid_until=datetime(2026, 12, 31, tzinfo=UTC),
+    )
+)
+```
+
+`create_entry`, `append_entry_revision` and `publish_entry_revision` take the same fields
+on the entry. An entry written without them is used exactly as before; existing entries
+are not backfilled. `KnowledgeIndexer` treats a re-index that reads the same sources
+(same `kind`, `reference` and `fingerprint`, same `valid_until`) as unchanged even when
+`observed_at` moved on, and records it as a confirmation; another source or fingerprint
+writes a new revision.
+
+The stores keep these fields beside each revision, and the entry inside an activation
+request (and so in its receipt) never carries them: receipts and the tables a binary
+from before these fields reads keep the shape it validates, so such a binary can still
+read the database. The revision's publication digest binds its validity, so two
+otherwise equal writes with a different basis or `valid_until` are different requests.
+A binary from before these fields that rewrites an entry drops its basis.
+
+### Confirming an entry
+
+Revisions are immutable, so confirming that an entry still holds doesn't write a
+revision, which would also move its flags, chunks and evidence on. The store keeps the
+latest confirmation of each revision beside it, the way evidence sits beside a revision,
+and replaces it on the next:
+
+```python
+from cayu.knowledge.records import current_knowledge_validity
+
+confirmation = await store.confirm_entry(
+    entry.id,
+    expected_revision=entry.revision,  # compare-and-swap on the current revision
+    basis=[  # optional: refreshed fingerprints and observed times
+        KnowledgeBasisItem(
+            kind="file",
+            reference="src/billing/invoice.py",
+            fingerprint="9b8e7a6f",
+            observed_at=now,
+        )
+    ],
+)
+validity = current_knowledge_validity(entry, await store.read_confirmation(entry.id))
+validity.basis, validity.valid_until, validity.last_confirmed_at, validity.recheckable
+```
+
+`confirm_entry` refuses a revision that is no longer current (`KnowledgeRevisionConflict`),
+an entry that isn't active or pending, and a basis item the revision doesn't already rest
+on: adding to what an entry rests on changes its claim, so that is a new revision.
+Items it leaves out keep their last confirmed values, and `confirmed_at` defaults to the
+store's clock. A confirmation never moves back: a late or racing one keeps the later
+`confirmed_at` already recorded, and an item observed before the one recorded for it is
+ignored (an item observed at the same time replaces it).
+
+No observation or confirmation time may be in the future, since it would outrank every
+real recheck until it passed: `confirm_entry` on every store, the stores' revision writes,
+`KnowledgeIndexRequest` and `POST /api/knowledge` refuse an `observed_at`, `confirmed_at`
+or `last_confirmed_at` later than now plus `KNOWLEDGE_CLOCK_SKEW_TOLERANCE` (five minutes,
+for clocks that differ a little between hosts). `valid_until` is the one time that may be
+ahead. Stored times are not rechecked on read, so a host whose clock is behind still reads
+them. A new revision starts without a confirmation; `read_confirmation(...,
+revision=N)` still reads an older revision's. The confirmation goes with its revision when
+the entry is erased or pruned. `current_knowledge_validity` combines a revision's fields
+with its confirmation. The memory, SQLite and PostgreSQL stores implement both methods;
+another store's `read_confirmation` returns `None` and its `confirm_entry` raises
+`NotImplementedError`.
+
+### Writing them from tools, the CLI and the server
+
+`remember_knowledge` takes optional `basis` (items of `kind`, `reference` and
+`fingerprint`) and `valid_until`. The model doesn't say when it looked: the tool dates each
+item itself, when the note is written or the confirmation recorded. An
+application that wants every model-written note to be recheckable sets
+`RememberKnowledgePolicy(require_basis=True)`; notes without a basis are then refused.
+`cayu knowledge add` takes `--basis KIND REFERENCE [FINGERPRINT]` (repeatable) and
+`--valid-until`, and `POST /api/knowledge` takes `basis` and `valid_until`; an item added
+without `observed_at` was observed when it is added.
+
+When `remember_knowledge` is given text the store already knows, with a basis:
+
+- the same sources (and the same or no `valid_until`) record a confirmation of the known
+  entry with the fingerprints given, if the store keeps confirmations and the run may
+  change that entry, and on a kept entry only when the policy sets `corroborate_kept`, the
+  setting that also lets `same_as` corroborate kept knowledge. The answer says whether it
+  was recorded as a confirmation;
+- other sources, or another `valid_until`, on a pending entry write its next revision,
+  through the same activation rule as a new note; the revision rests on what the call
+  gives (a field it leaves out is not carried over from the earlier revision), so a
+  retried call builds the same revision;
+- other sources on a kept entry are not written, since the tool doesn't revise kept
+  knowledge; the answer says plainly that the basis was not recorded
+  (`basis_recorded: false`).
+
+A revision that replaces an entry's text keeps the sources it rests on and its
+`valid_until`, but not the old fingerprints or `last_confirmed_at`, and starts without a
+confirmation: nobody has checked the new text against those versions yet.
+`validity_for_new_text(entry)` (`cayu.knowledge.records`) gives those fields.
+`cayu knowledge edit` (`POST /api/knowledge/{entry_id}/revise`) and the correction in a
+generated app's Knowledge area both use it; an edit that only changes the title keeps
+them as they were.
+
+`cayu knowledge show`, the knowledge detail routes and `read_knowledge` show the basis
+(with the latest confirmation's fingerprints), `valid_until` and the last confirmation.
+Entries without a basis are recalled normally. With
+`SearchKnowledgeTool(mark_unrecheckable=True)` and `ReadKnowledgeTool(mark_unrecheckable=True)`
+the tools also tell the model which entries don't say what they rest on, so nothing
+notices when they stop being true (`recheckable: false` in the structured result).
+
 ## Bounded maintenance planning and independent evaluation
 
 `KnowledgeMaintenancePlanningWorkflow` is the read-only semantic boundary after

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
@@ -33,6 +33,21 @@ MAX_KNOWLEDGE_REVISION_SEARCH_REFS = 250
 MAX_KNOWLEDGE_EVIDENCE_BYTES = DEFAULT_KNOWLEDGE_MAX_BYTES
 MAX_KNOWLEDGE_EVIDENCE_JSON_BYTES = 16_384
 MAX_KNOWLEDGE_ACTIVATION_IDENTITY_BYTES = 256
+#: Bounds on what one revision says it rests on (its ``basis``).
+MAX_KNOWLEDGE_BASIS_ITEMS = 64
+MAX_KNOWLEDGE_BASIS_KIND_BYTES = 128
+MAX_KNOWLEDGE_BASIS_REFERENCE_BYTES = 2048
+MAX_KNOWLEDGE_BASIS_FINGERPRINT_BYTES = 512
+MAX_KNOWLEDGE_BASIS_JSON_BYTES = 16_384
+#: How far ahead of this host's clock an observation or confirmation time may be, for
+#: clocks that differ a little between hosts. Anything later is refused: a time in the
+#: future would outrank every real recheck until it passes.
+KNOWLEDGE_CLOCK_SKEW_TOLERANCE = timedelta(minutes=5)
+#: Entry fields that say when an entry can be rechecked. They are left out of the
+#: entry's serialized form while unset, so entries written without them keep the
+#: canonical bytes and digests they had before these fields existed, and they are
+#: never counted in the entry's payload size.
+KNOWLEDGE_VALIDITY_FIELDS = frozenset({"basis", "valid_until", "last_confirmed_at"})
 BUILTIN_KNOWLEDGE_KINDS = (
     "fact",
     "preference",
@@ -156,6 +171,130 @@ class KnowledgeRevisionConflict(RuntimeError):
         )
 
 
+def _aware_utc(value: datetime | None, field_name: str) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"`{field_name}` must be timezone-aware.")
+    return value.astimezone(UTC)
+
+
+def _require_not_future(value: datetime | None, field_name: str) -> None:
+    """Refuse a time later than now, beyond ``KNOWLEDGE_CLOCK_SKEW_TOLERANCE``."""
+
+    if value is not None and value > datetime.now(UTC) + KNOWLEDGE_CLOCK_SKEW_TOLERANCE:
+        raise ValueError(f"`{field_name}` must not be in the future.")
+
+
+def _require_validity_not_future(
+    basis: Sequence[KnowledgeBasisItem],
+    *,
+    last_confirmed_at: datetime | None = None,
+    field_name: str = "basis",
+) -> None:
+    """Refuse future observation and confirmation times where they are written.
+
+    Only ``valid_until`` may be in the future. Reads don't check this, so a stored time
+    stays readable whatever the reader's clock says.
+    """
+
+    for index, item in enumerate(basis):
+        _require_not_future(item.observed_at, f"{field_name}[{index}].observed_at")
+    _require_not_future(last_confirmed_at, "last_confirmed_at")
+
+
+def _require_entry_validity_not_future(entry: KnowledgeEntry) -> None:
+    """Refuse an entry being written with a future observation or confirmation time."""
+
+    _require_validity_not_future(entry.basis, last_confirmed_at=entry.last_confirmed_at)
+
+
+class KnowledgeBasisItem(BaseModel):
+    """One thing a knowledge revision rests on, as it was when observed.
+
+    ``kind`` is the application's own word for the source (``file``, ``symbol``,
+    ``reference_row``, ``api_record``, ``document``); ``reference`` names it within that
+    kind (a path, ``path::name``, a table and key, a URL). ``fingerprint`` is the version
+    observed (a commit, content hash, ETag or updated-at value), when the source has one;
+    without one, a check looks at the source again instead of comparing.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    kind: str
+    reference: str
+    fingerprint: str | None = None
+    observed_at: datetime
+
+    @field_validator("kind", "reference", "fingerprint")
+    @classmethod
+    def validate_bounded_text(cls, value: str | None, info) -> str | None:
+        if value is None:
+            return None
+        if type(value) is not str:
+            raise ValueError(f"`{info.field_name}` must be a string.")
+        value = require_clean_nonblank(value, info.field_name)
+        limit = {
+            "kind": MAX_KNOWLEDGE_BASIS_KIND_BYTES,
+            "reference": MAX_KNOWLEDGE_BASIS_REFERENCE_BYTES,
+            "fingerprint": MAX_KNOWLEDGE_BASIS_FINGERPRINT_BYTES,
+        }[info.field_name]
+        if len(value.encode("utf-8")) > limit:
+            raise ValueError(f"`{info.field_name}` must be at most {limit} UTF-8 bytes.")
+        return value
+
+    @field_validator("observed_at")
+    @classmethod
+    def validate_observed_at(cls, value: datetime) -> datetime:
+        result = _aware_utc(value, "observed_at")
+        assert result is not None
+        return result
+
+
+def copy_knowledge_basis(value: object, field_name: str = "basis") -> list[KnowledgeBasisItem]:
+    """Validate, copy and bound one revision's basis, keeping its order.
+
+    Items are ``KnowledgeBasisItem`` instances or mappings of their fields. Two items
+    with the same ``kind`` and ``reference`` are refused.
+    """
+
+    if value is None:
+        return []
+    if isinstance(value, str | bytes) or not isinstance(value, Sequence):
+        raise ValueError(f"`{field_name}` must be a list.")
+    if len(value) > MAX_KNOWLEDGE_BASIS_ITEMS:
+        raise ValueError(f"`{field_name}` must have at most {MAX_KNOWLEDGE_BASIS_ITEMS} items.")
+    items: list[KnowledgeBasisItem] = []
+    seen: set[tuple[str, str]] = set()
+    for index, item in enumerate(value):
+        if type(item) is KnowledgeBasisItem:
+            copied = KnowledgeBasisItem.model_validate(item.model_dump())
+        elif isinstance(item, dict):
+            copied = KnowledgeBasisItem.model_validate(item)
+        else:
+            raise ValueError(f"`{field_name}[{index}]` must be a KnowledgeBasisItem.")
+        key = (copied.kind, copied.reference)
+        if key in seen:
+            raise ValueError(
+                f"`{field_name}` names {copied.kind} {copied.reference!r} more than once."
+            )
+        seen.add(key)
+        items.append(copied)
+    if (
+        len(
+            canonical_durable_json_bytes(
+                [item.model_dump(mode="json") for item in items], field_name
+            )
+        )
+        > MAX_KNOWLEDGE_BASIS_JSON_BYTES
+    ):
+        raise ValueError(
+            f"`{field_name}` must be at most {MAX_KNOWLEDGE_BASIS_JSON_BYTES} canonical "
+            "UTF-8 bytes."
+        )
+    return items
+
+
 class KnowledgeEntry(BaseModel):
     """Immutable snapshot of one exact logical knowledge revision."""
 
@@ -186,6 +325,17 @@ class KnowledgeEntry(BaseModel):
     expires_at: datetime | None = None
     title: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    #: What this revision rests on; empty when it doesn't say. Not a retrieval filter
+    #: (``impact_targets`` is that).
+    basis: list[KnowledgeBasisItem] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
+    #: Until when the writer expects this to hold. Past it the entry is still used and
+    #: shown; it is only data for a later check. ``expires_at`` is retention.
+    valid_until: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: When the writer last checked this against its basis, as written with the
+    #: revision. Later confirmations are ``KnowledgeConfirmation`` records.
+    last_confirmed_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("metadata", mode="before")
     @classmethod
@@ -196,6 +346,16 @@ class KnowledgeEntry(BaseModel):
     @classmethod
     def copy_labels(cls, value) -> dict[str, str]:
         return copy_label_map(value, "labels")
+
+    @field_validator("basis", mode="before")
+    @classmethod
+    def copy_basis(cls, value) -> list[KnowledgeBasisItem]:
+        return copy_knowledge_basis(value)
+
+    @field_validator("valid_until", "last_confirmed_at")
+    @classmethod
+    def validate_validity_datetime(cls, value: datetime | None, info) -> datetime | None:
+        return _aware_utc(value, info.field_name)
 
     @field_validator("id")
     @classmethod
@@ -527,6 +687,160 @@ class KnowledgeRevisionRef(BaseModel):
         return value
 
 
+class KnowledgeConfirmation(BaseModel):
+    """The latest confirmation that one exact revision still holds.
+
+    Revisions are immutable, so confirming an entry doesn't write a revision: the store
+    keeps one confirmation per revision beside it, replaced by the next. ``basis`` is the
+    revision's whole basis as of the confirmation, with the fingerprints and observed
+    times the confirmation refreshed. A new revision starts without one.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    entry_id: str
+    entry_revision: int
+    confirmed_at: datetime
+    basis: list[KnowledgeBasisItem] = Field(default_factory=list)
+
+    @field_validator("entry_id")
+    @classmethod
+    def validate_entry_id(cls, value: str) -> str:
+        return _knowledge_entry_id(value)
+
+    @field_validator("entry_revision")
+    @classmethod
+    def validate_entry_revision(cls, value: int) -> int:
+        _validate_knowledge_revision(value, "entry_revision")
+        return value
+
+    @field_validator("confirmed_at")
+    @classmethod
+    def validate_confirmed_at(cls, value: datetime) -> datetime:
+        result = _aware_utc(value, "confirmed_at")
+        assert result is not None
+        return result
+
+    @field_validator("basis", mode="before")
+    @classmethod
+    def copy_basis(cls, value) -> list[KnowledgeBasisItem]:
+        return copy_knowledge_basis(value)
+
+
+class KnowledgeValidity(BaseModel):
+    """What one revision rests on and until when it holds, with its latest confirmation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    entry_id: str
+    entry_revision: int
+    basis: list[KnowledgeBasisItem] = Field(default_factory=list)
+    valid_until: datetime | None = None
+    last_confirmed_at: datetime | None = None
+
+    @property
+    def recheckable(self) -> bool:
+        """Whether the revision says what it rests on, so a check can look at it again."""
+
+        return bool(self.basis)
+
+
+def current_knowledge_validity(
+    entry: KnowledgeEntry,
+    confirmation: KnowledgeConfirmation | None = None,
+) -> KnowledgeValidity:
+    """``entry``'s basis, end date and last confirmation, counting ``confirmation``.
+
+    ``confirmation`` must belong to the same revision; when it does, its basis and time
+    replace the ones written with the revision.
+    """
+
+    if confirmation is not None and (
+        confirmation.entry_id != entry.id or confirmation.entry_revision != entry.revision
+    ):
+        raise ValueError("The confirmation belongs to another entry revision.")
+    basis = entry.basis
+    last_confirmed_at = entry.last_confirmed_at
+    if confirmation is not None:
+        basis = confirmation.basis
+        if last_confirmed_at is None or confirmation.confirmed_at > last_confirmed_at:
+            last_confirmed_at = confirmation.confirmed_at
+    return KnowledgeValidity(
+        entry_id=entry.id,
+        entry_revision=entry.revision,
+        basis=list(basis),
+        valid_until=entry.valid_until,
+        last_confirmed_at=last_confirmed_at,
+    )
+
+
+def knowledge_validity_json(validity: KnowledgeValidity) -> dict[str, Any]:
+    """``validity``'s basis, ``valid_until`` and ``last_confirmed_at`` as JSON values."""
+
+    return {
+        "basis": [item.model_dump(mode="json") for item in validity.basis],
+        "valid_until": None if validity.valid_until is None else validity.valid_until.isoformat(),
+        "last_confirmed_at": (
+            None if validity.last_confirmed_at is None else validity.last_confirmed_at.isoformat()
+        ),
+    }
+
+
+def refreshed_knowledge_basis(
+    current: Sequence[KnowledgeBasisItem],
+    refreshed: Sequence[KnowledgeBasisItem] | None,
+) -> list[KnowledgeBasisItem]:
+    """``current`` with the fingerprints and observed times ``refreshed`` gives.
+
+    Each refreshed item must name a ``kind`` and ``reference`` already in ``current``: a
+    confirmation refreshes what the revision rests on, it doesn't add to it (that is a
+    new revision).
+    """
+
+    items = copy_knowledge_basis(list(current))
+    if not refreshed:
+        return items
+    updates = {(item.kind, item.reference): item for item in copy_knowledge_basis(refreshed)}
+    known = {(item.kind, item.reference) for item in items}
+    unknown = [key for key in updates if key not in known]
+    if unknown:
+        kind, reference = unknown[0]
+        raise ValueError(
+            f"The entry's basis has no {kind} {reference!r}; a confirmation can only "
+            "refresh what the revision already rests on."
+        )
+    return [updates.get((item.kind, item.reference), item) for item in items]
+
+
+def knowledge_entry_without_validity(entry: KnowledgeEntry) -> KnowledgeEntry:
+    """A copy of ``entry`` without ``KNOWLEDGE_VALIDITY_FIELDS``.
+
+    Durable records that a binary before these fields validates strictly (activation
+    requests and their receipts) keep entries in this shape. The validity of a stored
+    revision is kept beside it and is bound by the revision's publication digest.
+    """
+
+    copied = copy_knowledge_entry(entry)
+    if not copied.basis and copied.valid_until is None and copied.last_confirmed_at is None:
+        return copied
+    return copied.model_copy(update={"basis": [], "valid_until": None, "last_confirmed_at": None})
+
+
+def validity_for_new_text(entry: KnowledgeEntry) -> dict[str, Any]:
+    """The validity fields a revision that replaces ``entry``'s text carries.
+
+    The new text rests on the same sources until the same date, but nobody has checked
+    it against the versions the old text was: every fingerprint is cleared and the
+    revision starts unconfirmed, so a check looks at each source again.
+    """
+
+    return {
+        "basis": [item.model_copy(update={"fingerprint": None}) for item in entry.basis],
+        "valid_until": entry.valid_until,
+        "last_confirmed_at": None,
+    }
+
+
 def copy_knowledge_revision_refs(
     value: Sequence[KnowledgeRevisionRef],
 ) -> tuple[KnowledgeRevisionRef, ...]:
@@ -577,17 +891,24 @@ def copy_knowledge_entry(entry: KnowledgeEntry) -> KnowledgeEntry:
         expires_at=entry.expires_at,
         title=entry.title,
         metadata=copy_durable_metadata(entry.metadata, "metadata"),
+        basis=list(entry.basis),
+        valid_until=entry.valid_until,
+        last_confirmed_at=entry.last_confirmed_at,
     )
 
 
 def knowledge_entry_payload_bytes(entry: KnowledgeEntry) -> int:
-    """Return the backend-stable canonical byte size of one entry payload."""
+    """Return the backend-stable canonical byte size of one entry payload.
+
+    The size leaves out ``KNOWLEDGE_VALIDITY_FIELDS``: they have their own bound, and
+    a binary that predates them reads the same size for the same row.
+    """
 
     if type(entry) is not KnowledgeEntry:
         raise TypeError("KnowledgeEntry instances must not be subclasses.")
     payload_bytes = len(
         canonical_durable_json_bytes(
-            entry.model_dump(mode="json"),
+            entry.model_dump(mode="json", exclude=set(KNOWLEDGE_VALIDITY_FIELDS)),
             "knowledge entry payload",
         )
     )

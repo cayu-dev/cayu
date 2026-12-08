@@ -29,6 +29,7 @@ from cayu.knowledge.records import (
     _next_knowledge_revision,
     _validate_knowledge_revision,
     copy_knowledge_entry,
+    knowledge_entry_without_validity,
 )
 from cayu.knowledge.scopes import KnowledgeAccessScope, knowledge_access_scope_sha256
 
@@ -258,7 +259,9 @@ def _validate_activation_publication_material(
         or request.target_revision != entry.revision
     ):
         raise ValueError("Activation authority does not bind the publication operation.")
-    candidate_entry = entry.model_copy(update={"status": KnowledgeStatus.PENDING})
+    candidate_entry = knowledge_entry_without_validity(
+        entry.model_copy(update={"status": KnowledgeStatus.PENDING})
+    )
     if request.candidate_entry != candidate_entry:
         raise ValueError("Activation authority does not bind the publication entry material.")
     if list(request.chunks) != chunks or list(request.evidence) != evidence:

@@ -171,6 +171,27 @@ def add_knowledge_parser(subparsers: Any) -> None:
     )
     add_parser.add_argument("--source-uri", help="Where the text comes from, recorded with it.")
     add_parser.add_argument(
+        "--basis",
+        action="append",
+        nargs="+",
+        default=[],
+        metavar=("KIND REFERENCE", "FINGERPRINT"),
+        help=(
+            "Something the entry rests on, so it can be rechecked: a kind (such as file, "
+            "symbol or reference_row), a reference, and optionally the version seen (a "
+            "commit, hash or updated-at value). Repeat for several, e.g. --basis file "
+            "src/billing/invoice.py 3f2a9c1d."
+        ),
+    )
+    add_parser.add_argument(
+        "--valid-until",
+        metavar="TIME",
+        help=(
+            "Until when the entry is expected to hold (ISO 8601 with a timezone). It isn't "
+            "hidden after it; it is rechecked."
+        ),
+    )
+    add_parser.add_argument(
         "--pending",
         action="store_true",
         help="Add it as a proposal for review instead of keeping it at once.",
@@ -496,6 +517,8 @@ async def _show_entry(args: argparse.Namespace, reader: KnowledgeReader) -> int:
         "created_at",
         "updated_at",
         "expires_at",
+        "valid_until",
+        "last_confirmed_at",
         "source_count",
     )
     rows = [
@@ -517,6 +540,23 @@ async def _show_entry(args: argparse.Namespace, reader: KnowledgeReader) -> int:
             ),
         }
         for source in entry.get("corroborations") or ()
+    )
+    rows.extend(
+        {
+            "field": "rests_on",
+            "value": " ".join(
+                part
+                for part in (
+                    _display(item.get("kind")),
+                    _display(item.get("reference")),
+                    _display(item.get("fingerprint")),
+                    _display(item.get("observed_at")),
+                )
+                if part
+            ),
+        }
+        for item in entry.get("basis") or ()
+        if isinstance(item, dict)
     )
     rows.extend(_review_rows(entry.get("metadata")))
     print_table(("field", "value"), rows)

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -218,6 +219,27 @@ def knowledge_addition_body(args: argparse.Namespace) -> dict[str, Any]:
         value = getattr(args, name)
         if value is not None:
             body[name] = require_durable_clean_nonblank(value, f"--{name.replace('_', '-')}")
+    basis = []
+    for values in getattr(args, "basis", None) or ():
+        if len(values) not in {2, 3}:
+            raise ValueError("--basis takes a kind, a reference and optionally a fingerprint.")
+        item = {"kind": values[0], "reference": values[1]}
+        if len(values) == 3:
+            item["fingerprint"] = values[2]
+        basis.append(
+            {key: require_durable_clean_nonblank(value, "--basis") for key, value in item.items()}
+        )
+    if basis:
+        body["basis"] = basis
+    valid_until = getattr(args, "valid_until", None)
+    if valid_until is not None:
+        try:
+            parsed = datetime.fromisoformat(valid_until.strip())
+        except ValueError:
+            raise ValueError("--valid-until must be an ISO 8601 time.") from None
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValueError("--valid-until must include a timezone, such as Z or +00:00.")
+        body["valid_until"] = parsed.isoformat()
     return body
 
 

@@ -40,6 +40,10 @@ from cayu.storage._knowledge_lookup_schema import (
     SQLITE_KNOWLEDGE_LOOKUP_DDL,
 )
 from cayu.storage._knowledge_order_schema import SQLITE_KNOWLEDGE_ORDER_DDL
+from cayu.storage._knowledge_validity_schema import (
+    KNOWLEDGE_VALIDITY_REVISION,
+    SQLITE_KNOWLEDGE_VALIDITY_DDL,
+)
 from cayu.storage._model_policy_schema import SQLITE_MODEL_POLICY_DDL
 from cayu.storage._notice_schema import NOTICE_REVISION, SQLITE_NOTICE_DDL
 from cayu.storage._participant_bindings_schema import SQLITE_PARTICIPANT_BINDINGS_DDL
@@ -871,6 +875,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     REDUNDANT_INDEX_REVISION: "",
     # Each session's event chain: its start and, by trigger, its latest hash.
     EVENT_CHAIN_REVISION: SQLITE_EVENT_CHAIN_DDL,
+    # What knowledge revisions rest on, and their latest confirmations.
+    KNOWLEDGE_VALIDITY_REVISION: SQLITE_KNOWLEDGE_VALIDITY_DDL,
     128: """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE BINARY PRIMARY KEY,
         state_json TEXT NOT NULL

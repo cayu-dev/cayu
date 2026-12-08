@@ -43,6 +43,7 @@ from cayu.knowledge.records import (
     KnowledgeRevisionConflict,
     KnowledgeRevisionRef,
     KnowledgeStatus,
+    validity_for_new_text,
 )
 from cayu.notices import NoticeConflict, NoticeStore
 from cayu.server._inbox_access import InboxAccessGate
@@ -446,7 +447,8 @@ def _is_replay(entry: KnowledgeEntry, built: Any, body: ReviseKnowledgeRequest, 
 
 def _successor(entry: KnowledgeEntry, built: Any, identity: str):
     """The next revision of ``entry`` with the edit's text and title; every other field,
-    labels and metadata included, carries over."""
+    labels and metadata included, carries over. When the text changes, the revision keeps
+    the sources it rests on and `valid_until`, without fingerprints or a confirmation."""
 
     revision = entry.revision + 1
     now = max(datetime.now(UTC), entry.updated_at)
@@ -468,6 +470,7 @@ def _successor(entry: KnowledgeEntry, built: Any, identity: str):
             "status": KnowledgeStatus.ACTIVE,
             "updated_at": now,
             "metadata": metadata,
+            **({} if built.source_hash == entry.source_hash else validity_for_new_text(entry)),
         }
     )
     chunks = [

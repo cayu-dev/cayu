@@ -288,7 +288,9 @@ through the scope (or the store's bound scope) as reads do, so a scope that leav
 `include_expired` off prunes nothing. Host maintenance passes `admit_expired=True`,
 which admits that scope's expired entries and nothing else: only entries in the scope's
 namespaces and labels go. It is refused inside an agent run. There is no age or budget:
-expiry is the entry's own.
+expiry is the entry's own. An entry's `valid_until` is not expiry: past it the entry is
+still shown and kept, for a check to look at again (see
+[what knowledge rests on](memory-foundation.md#what-knowledge-rests-on)).
 
 `StorageRetentionPolicy(knowledge=True)` (or `for_targets(..., knowledge=True)`) adds it
 to an application-level policy, on its own or beside other targets, and

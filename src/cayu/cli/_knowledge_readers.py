@@ -22,7 +22,13 @@ from urllib.parse import quote
 from cayu.cli._cloud_agent_api import CayuApi, CayuApiError, CayuApiNotFound
 from cayu.cli.store_targets import SessionStoreBackend, SessionStoreTarget
 from cayu.knowledge.base import KnowledgeStore
-from cayu.knowledge.records import KnowledgeChunk, KnowledgeEntry, KnowledgeStatus
+from cayu.knowledge.records import (
+    KnowledgeChunk,
+    KnowledgeEntry,
+    KnowledgeStatus,
+    current_knowledge_validity,
+    knowledge_validity_json,
+)
 from cayu.knowledge.scopes import KnowledgeAccessScope
 from cayu.knowledge.search import (
     KnowledgeListQuery,
@@ -196,6 +202,14 @@ class StoreKnowledgeReader:
             "text": entry.text,
             "metadata": entry.metadata,
             "expires_at": None if entry.expires_at is None else entry.expires_at.isoformat(),
+            **knowledge_validity_json(
+                current_knowledge_validity(
+                    entry,
+                    await self._store.read_confirmation(
+                        entry.id, revision=entry.revision, access_scope=self._scope
+                    ),
+                )
+            ),
             "chunks": _redacted_chunks(chunks),
             "chunk_limit": _DETAIL_MAX_CHUNKS,
             "chunk_max_bytes": _DETAIL_MAX_BYTES,

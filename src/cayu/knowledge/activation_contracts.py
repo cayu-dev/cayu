@@ -27,6 +27,7 @@ from cayu.knowledge.records import (
     copy_knowledge_chunk,
     copy_knowledge_entry,
     copy_knowledge_evidence,
+    knowledge_entry_without_validity,
 )
 from cayu.knowledge.scopes import (
     KnowledgeAccessScope,
@@ -179,6 +180,14 @@ class KnowledgeActivationRequest(BaseModel):
         if type(value) is KnowledgeEntry:
             return copy_knowledge_entry(value)
         return value
+
+    @field_validator("candidate_entry")
+    @classmethod
+    def omit_validity(cls, value: KnowledgeEntry) -> KnowledgeEntry:
+        # Receipts keep this request, and a binary that predates the validity fields
+        # refuses an entry that carries them. The revision's own validity is bound by
+        # its publication digest instead.
+        return knowledge_entry_without_validity(value)
 
     @field_validator("chunks", mode="before")
     @classmethod

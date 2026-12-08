@@ -58,6 +58,7 @@ from urllib.parse import urlencode
 from uuid import uuid4
 
 from cayu import CayuApp
+from cayu.knowledge.records import validity_for_new_text
 from cayu.resource_access import ResourceAccessDenied
 from cayu.server.etag import tagged_json
 from cayu.storage import (
@@ -546,7 +547,9 @@ def _corrected(
     entry: KnowledgeEntry, text: str, person: Person
 ) -> tuple[KnowledgeEntry, list[KnowledgeChunk]]:
     """The entry's next revision with ``text``, indexed afresh, kept, and saying who
-    corrected it; where it came from and when it was learned stay as they were."""
+    corrected it; where it came from and when it was learned stay as they were. It
+    keeps what the entry rests on and its end date, without the old fingerprints or
+    confirmation."""
 
     now = datetime.now(UTC)
     built = KnowledgeIndexer().build(
@@ -574,6 +577,9 @@ def _corrected(
                 **entry.metadata,
                 CORRECTION: {"by": person.subject, "at": now.isoformat()},
             },
+            # The corrected text rests on the same sources until the same date, but no
+            # one has checked it against the versions the old text was checked against.
+            **validity_for_new_text(entry),
         )
     )
     if built.truncated or built.entry_text_truncated:
@@ -720,6 +726,15 @@ def _remember(client: TestClient, app: CayuApp) -> None:
             source_id="a-conversation",
             created_by_type=KnowledgeActorType.MODEL,
             created_by="agent",
+            basis=[
+                {
+                    "kind": "document",
+                    "reference": "handbook/billing.md",
+                    "fingerprint": "v3",
+                    "observed_at": "2026-01-05T00:00:00+00:00",
+                }
+            ],
+            valid_until="2027-01-01T00:00:00+00:00",
         ),
         KnowledgeEntry(
             id="tone",
@@ -820,8 +835,14 @@ def test_only_admins_and_developers_correct_and_forget() -> None:
         paid = _statements(client)["paid"]
         assert paid["text"] == "Invoices are paid on the 20th."
         assert paid["corrected"]["by"] == "ada"
-        # Where it was learned stays as it was.
+        # Where it was learned stays as it was, and so do the sources it rests on and its
+        # end date; the old fingerprint doesn't vouch for the new text.
         assert paid["source"]["kind"] == "conversation"
+        stored = client.portal.call(app.knowledge_store.get_entry, "paid")
+        assert [(item.reference, item.fingerprint) for item in stored.basis] == [
+            ("handbook/billing.md", None)
+        ]
+        assert stored.valid_until.year == 2027
         assert set(_statements(client, q="20th")) == {"paid"}
         assert _statements(client, q="15th") == {}
         # A change to what someone saw before it changed is refused: a correction or a

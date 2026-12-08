@@ -30,6 +30,12 @@ export type AccountingContract = {
  */
 export type AddKnowledgeRequest = {
     /**
+     * Basis
+     *
+     * What the entry rests on, so it can be rechecked when those change.
+     */
+    basis?: Array<ApiKnowledgeBasisItem>;
+    /**
      * Kind
      */
     kind?: string | null;
@@ -59,6 +65,12 @@ export type AddKnowledgeRequest = {
      * Title
      */
     title?: string | null;
+    /**
+     * Valid Until
+     *
+     * Until when the entry is expected to hold. Unlike an expiry it isn't hidden after it; it is only rechecked.
+     */
+    valid_until?: string | null;
 };
 
 /**
@@ -1521,6 +1533,38 @@ export type ApiKeptKnowledgeItem = {
      * Visibility
      */
     visibility: string;
+};
+
+/**
+ * ApiKnowledgeBasisItem
+ *
+ * One thing a knowledge entry rests on, as it was when observed.
+ */
+export type ApiKnowledgeBasisItem = {
+    /**
+     * Fingerprint
+     *
+     * The version observed (a commit, content hash, ETag or updated-at value); null when the source has none.
+     */
+    fingerprint?: string | null;
+    /**
+     * Kind
+     *
+     * The application's word for the source, such as file, symbol or reference_row.
+     */
+    kind: string;
+    /**
+     * Observed At
+     *
+     * When it was observed, not in the future; on an added entry, defaults to when it is added.
+     */
+    observed_at?: string | null;
+    /**
+     * Reference
+     *
+     * Which one: a path, name, key or URL.
+     */
+    reference: string;
 };
 
 /**
@@ -4394,6 +4438,12 @@ export type ArchivedKnowledgeDetailResponse = {
      */
     aspects: Array<string>;
     /**
+     * Basis
+     *
+     * What the revision rests on, with the fingerprints its latest confirmation refreshed; empty when it doesn't say.
+     */
+    basis?: Array<ApiKnowledgeBasisItem>;
+    /**
      * Chunk Limit
      */
     chunk_limit: number;
@@ -4456,6 +4506,12 @@ export type ArchivedKnowledgeDetailResponse = {
         [key: string]: string;
     };
     /**
+     * Last Confirmed At
+     *
+     * When the revision was last confirmed to hold, written or since.
+     */
+    last_confirmed_at?: string | null;
+    /**
      * Metadata
      */
     metadata: {
@@ -4497,6 +4553,10 @@ export type ArchivedKnowledgeDetailResponse = {
      * Updated At
      */
     updated_at: string;
+    /**
+     * Valid Until
+     */
+    valid_until?: string | null;
     /**
      * Visibility
      */
@@ -15008,6 +15068,12 @@ export type KeptKnowledgeDetailResponse = {
      */
     aspects: Array<string>;
     /**
+     * Basis
+     *
+     * What the revision rests on, with the fingerprints its latest confirmation refreshed; empty when it doesn't say.
+     */
+    basis?: Array<ApiKnowledgeBasisItem>;
+    /**
      * Chunk Limit
      */
     chunk_limit: number;
@@ -15070,6 +15136,12 @@ export type KeptKnowledgeDetailResponse = {
         [key: string]: string;
     };
     /**
+     * Last Confirmed At
+     *
+     * When the revision was last confirmed to hold, written or since.
+     */
+    last_confirmed_at?: string | null;
+    /**
      * Metadata
      */
     metadata: {
@@ -15111,6 +15183,10 @@ export type KeptKnowledgeDetailResponse = {
      * Updated At
      */
     updated_at: string;
+    /**
+     * Valid Until
+     */
+    valid_until?: string | null;
     /**
      * Visibility
      */
@@ -18441,6 +18517,12 @@ export type PendingKnowledgeDetailResponse = {
      */
     aspects: Array<string>;
     /**
+     * Basis
+     *
+     * What the revision rests on, with the fingerprints its latest confirmation refreshed; empty when it doesn't say.
+     */
+    basis?: Array<ApiKnowledgeBasisItem>;
+    /**
      * Chunk Limit
      */
     chunk_limit: number;
@@ -18503,6 +18585,12 @@ export type PendingKnowledgeDetailResponse = {
         [key: string]: string;
     };
     /**
+     * Last Confirmed At
+     *
+     * When the revision was last confirmed to hold, written or since.
+     */
+    last_confirmed_at?: string | null;
+    /**
      * Metadata
      */
     metadata: {
@@ -18544,6 +18632,10 @@ export type PendingKnowledgeDetailResponse = {
      * Updated At
      */
     updated_at: string;
+    /**
+     * Valid Until
+     */
+    valid_until?: string | null;
     /**
      * Visibility
      */
