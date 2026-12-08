@@ -43,7 +43,11 @@ from cayu.fork_controllers import (
     ForkControllerEnrollment,
     ForkControllerMode,
 )
-from cayu.runtime.execution_profiles import ExecutionProfileAdoptionRejected
+from cayu.runtime.execution_profiles import (
+    ExecutionProfileAdoptionRejected,
+    ExecutionProfileMigrationRequired,
+    ExecutionProfileMismatchError,
+)
 from cayu.server._bearer_digests import (
     BEARER_CREDENTIAL,
     TOKEN_SHA256_HEX,
@@ -71,7 +75,7 @@ from cayu.server.routes import (
 from cayu.sessions._correlation import CORRELATION_FIELDS
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.event_queries import EventOrder, EventQuery, EventQueryResultTooLarge
-from cayu.sessions.forks import ForkRequestConflict
+from cayu.sessions.forks import ForkRefusalReason, ForkRefused, ForkRequestConflict
 from cayu.sessions.queries import SessionOrder, SessionQuery
 from cayu.sessions.records import EventRecord, SessionStatus
 from cayu.sessions.requests import ForkSessionRequest, ResumeRequest
@@ -230,6 +234,85 @@ def _token_mapping(raw: str, source_name: str) -> dict[str, str]:
     return value
 
 
+# Each refusal's status and message are fixed here, never taken from the
+# exception, whose text may name private ids. 409: the source's state stops the
+# request and may change. 422: the request cannot work as asked.
+_FORK_REFUSALS: dict[ForkRefusalReason, tuple[int, str]] = {
+    ForkRefusalReason.SOURCE_NOT_SETTLED: (
+        409,
+        "The source is still running; fork it once it is completed, failed or interrupted.",
+    ),
+    ForkRefusalReason.SOURCE_AWAITING_APPROVAL: (
+        409,
+        "The source is waiting on a tool approval; it can be forked once that is resolved.",
+    ),
+    ForkRefusalReason.SOURCE_AWAITING_USER_INPUT: (
+        409,
+        "The source is waiting on user input; it can be forked once that is answered.",
+    ),
+    ForkRefusalReason.SOURCE_PENDING_TOOL_ROUND: (
+        409,
+        "The source has a pending tool round; it can be forked once it is resumed or recovered.",
+    ),
+    ForkRefusalReason.SOURCE_OPERATION_IN_PROGRESS: (
+        409,
+        "An operation is still in progress on the source; retry once it finishes.",
+    ),
+    ForkRefusalReason.SOURCE_NEEDS_RECOVERY: (
+        409,
+        "The source has an incomplete interruption; it can be forked once it is recovered.",
+    ),
+    ForkRefusalReason.SOURCE_CHECKPOINT_MISSING: (
+        409,
+        "The interrupted source has no checkpoint state to fork from.",
+    ),
+    ForkRefusalReason.SOURCE_INTERRUPTED_NEEDS_CHECKPOINT: (
+        422,
+        "An interrupted source keeps its checkpoint unless the fork starts at a transcript_cursor.",
+    ),
+    ForkRefusalReason.CURSOR_REQUIRES_NO_CHECKPOINT: (
+        422,
+        "A fork with transcript_cursor needs copy_checkpoint set to false.",
+    ),
+    ForkRefusalReason.CURSOR_OUT_OF_RANGE: (
+        422,
+        "transcript_cursor is past the end of the source transcript.",
+    ),
+}
+
+
+def _refused(error: ForkRefused) -> HTTPException:
+    status_code, message = _FORK_REFUSALS[error.reason]
+    return HTTPException(
+        status_code=status_code,
+        detail={"code": error.reason.value, "message": message},
+    )
+
+
+def _profile_mismatch(error: ExecutionProfileMismatchError) -> HTTPException:
+    # Only the component classes are published: the exception's text names the
+    # private session id and the host's code.
+    if isinstance(error, ExecutionProfileMigrationRequired):
+        code = "execution_profile_migration_required"
+        message = "The host requires an execution-profile migration before this session runs."
+    else:
+        code = "execution_profile_mismatch"
+        message = (
+            "The host's execution profile changed since this session last ran, in the "
+            "listed component classes. No work was admitted."
+        )
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": code,
+            "message": message,
+            "changed_component_classes": [
+                component.value for component in error.changed_component_classes
+            ],
+        },
+    )
+
+
 async def _stream(events):
     # Admission failures surface before any successful HTTP headers are sent.
     # Details are fixed: an absent session and a foreign one look the same.
@@ -245,6 +328,12 @@ async def _stream(events):
         raise HTTPException(
             status_code=409, detail="The fork's execution profile was not adopted."
         ) from None
+    except ExecutionProfileMismatchError as exc:
+        await events.aclose()
+        raise _profile_mismatch(exc) from None
+    except ForkRefused as exc:
+        await events.aclose()
+        raise _refused(exc) from None
     except ForkRequestConflict:
         await events.aclose()
         raise HTTPException(
@@ -474,6 +563,9 @@ def create_fork_controller_router(
     async def snapshot(session_id: str, handle: ForkControllerAccess = access_dependency):
         try:
             return await handle.snapshot_source(session_id)
+        except ForkRefused as exc:
+            # Raised only after the source was found in this controller's scope.
+            raise _refused(exc) from None
         except (ForkControllerDenied, KeyError, ValueError):
             # A malformed id is refused exactly like an absent or foreign one.
             raise HTTPException(status_code=403, detail=_DENIED) from None

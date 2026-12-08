@@ -11,7 +11,7 @@ text and ordinary fork requests never introduce controller tools or authority.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterable, Mapping
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from dataclasses import KW_ONLY, dataclass
 from decimal import Decimal
 from enum import StrEnum
@@ -477,6 +477,16 @@ class ForkControllerAccess:
                 or existing_record.overlay.controller != self.controller_name
             ):
                 raise ForkControllerDenied("The fork destination is not available.")
+        # Scope the source first: refusals about its state carry a reason, which
+        # must never describe a session this controller may not fork. A missing
+        # source is left to the fork, which may still replay an existing child.
+        source = None
+        with suppress(KeyError, ValueError):
+            source = await self.__app.session_store.load(
+                await self.__app._resolve_public_session_id(request.source_session_id)
+            )
+        if source is not None:
+            await self._require_source_in_scope(source)
         request = request.model_copy(
             update={"profile_adoption": self._verified_adoption(request.profile_adoption)}
         )
@@ -512,19 +522,24 @@ class ForkControllerAccess:
 
         private_id = await self.__app._resolve_public_session_id(source_session_id)
         source = await self.__app.session_store.load(private_id)
+        if source is None:
+            raise ForkControllerDenied("The source is not an agent this controller may fork.")
+        await self._require_source_in_scope(source)
+        return await self.__app.snapshot_fork_source(source_session_id)
+
+    async def _require_source_in_scope(self, source: Session) -> None:
+        """Deny a source this controller may not fork, before any of its state is judged."""
+
         enrolled = self.__verified.controller.agents
-        if source is None or (
-            source.agent_name not in enrolled
-            and source.agent_name
-            not in {fork_controller_agent_name(agent, self.controller_name) for agent in enrolled}
-        ):
+        if source.agent_name not in enrolled and source.agent_name not in {
+            fork_controller_agent_name(agent, self.controller_name) for agent in enrolled
+        }:
             raise ForkControllerDenied("The source is not an agent this controller may fork.")
         lineage = await resolve_fork_lineage_async(source, self.__app.session_store.load)
         if not fork_lineage_admits(lineage, self.controller_name):
             # Another controller's fork, and every session created under it, is
             # private to that controller even without its own body.
             raise ForkControllerDenied("The source is not an agent this controller may fork.")
-        return await self.__app.snapshot_fork_source(source_session_id)
 
     def event_correlation_ids(self, record: EventRecord) -> dict[str, str]:
         """Keyed correlation values for one event this controller read.

@@ -662,7 +662,7 @@ from cayu.sessions.execution import (
     SessionExecutionState,
     execution_owned_by,
 )
-from cayu.sessions.forks import ForkSourceSnapshot
+from cayu.sessions.forks import ForkSourceSnapshot, _fork_active_model_stage
 from cayu.sessions.invocation import (
     SessionInvocationBinding,
     copy_session_invocation_binding,
@@ -8573,7 +8573,7 @@ class CayuApp(
         except session_request_boundary.ForkSourceNotFoundError:
             failure = KeyError("Fork source session was not found.")
         except session_request_boundary.ForkActiveModelStageError:
-            failure = ValueError("Fork source session has an active model-completion stage.")
+            failure = _fork_active_model_stage()
         except session_request_boundary.ForkAuthorityError as exc:
             failure = ValueError(str(exc))
         finally:

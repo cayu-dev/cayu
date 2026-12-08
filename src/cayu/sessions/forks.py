@@ -874,6 +874,82 @@ class ForkRequestConflict(RuntimeError):
     """A fork destination already exists for a different exact request."""
 
 
+class ForkRefusalReason(StrEnum):
+    """Stable codes for expected fork refusals a caller can act on."""
+
+    #: The source is not completed, failed or interrupted yet.
+    SOURCE_NOT_SETTLED = "source_not_settled"
+    #: The source waits on a tool approval; resolve it first.
+    SOURCE_AWAITING_APPROVAL = "source_awaiting_approval"
+    #: The source waits on user input; answer it first.
+    SOURCE_AWAITING_USER_INPUT = "source_awaiting_user_input"
+    #: The source has a pending tool round; resume or recover it first.
+    SOURCE_PENDING_TOOL_ROUND = "source_pending_tool_round"
+    #: A durable operation, recovery or model stage is still running on the source.
+    SOURCE_OPERATION_IN_PROGRESS = "source_operation_in_progress"
+    #: The source holds incomplete interruption evidence; recover it first.
+    SOURCE_NEEDS_RECOVERY = "source_needs_recovery"
+    #: An interrupted source has no checkpoint state to copy.
+    SOURCE_CHECKPOINT_MISSING = "source_checkpoint_missing"
+    #: An interrupted source can be forked only with ``copy_checkpoint=True``.
+    SOURCE_INTERRUPTED_NEEDS_CHECKPOINT = "source_interrupted_needs_checkpoint"
+    #: ``transcript_cursor`` needs ``copy_checkpoint=False``.
+    CURSOR_REQUIRES_NO_CHECKPOINT = "cursor_requires_no_checkpoint"
+    #: ``transcript_cursor`` is past the end of the source transcript.
+    CURSOR_OUT_OF_RANGE = "cursor_out_of_range"
+
+
+class ForkRefused(Exception):
+    """An expected fork refusal; ``reason`` says what to change.
+
+    Catch ``ForkRefused`` and read ``reason``. Each refusal is also the
+    ``RuntimeError`` or ``ValueError`` it was before reasons existed, so older
+    handlers keep working. The message may name private session details; show
+    callers the reason, not the message.
+    """
+
+    def __init__(self, reason: ForkRefusalReason, message: str) -> None:
+        self.reason = ForkRefusalReason(reason)
+        super().__init__(message)
+
+    def __reduce__(self):
+        return type(self), (self.reason, str(self))
+
+
+class _ForkRefusedRuntimeError(ForkRefused, RuntimeError):
+    pass
+
+
+class _ForkRefusedValueError(ForkRefused, ValueError):
+    pass
+
+
+def _fork_refused(
+    reason: ForkRefusalReason, message: str, *, base: type[Exception] = RuntimeError
+) -> ForkRefused:
+    if base is ValueError:
+        return _ForkRefusedValueError(reason, message)
+    if base is RuntimeError:
+        return _ForkRefusedRuntimeError(reason, message)
+    raise TypeError("A fork refusal is a RuntimeError or a ValueError.")
+
+
+def _fork_active_model_stage() -> ForkRefused:
+    return _fork_refused(
+        ForkRefusalReason.SOURCE_OPERATION_IN_PROGRESS,
+        "Fork source session has an active model-completion stage.",
+        base=ValueError,
+    )
+
+
+def _fork_cursor_out_of_range() -> ForkRefused:
+    return _fork_refused(
+        ForkRefusalReason.CURSOR_OUT_OF_RANGE,
+        "transcript_cursor is greater than source transcript length.",
+        base=ValueError,
+    )
+
+
 class SessionForkActiveModelStageConflict(ValueError):
     """A fork was rejected because its source still owns an active model stage."""
 

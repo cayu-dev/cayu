@@ -41,6 +41,7 @@ from cayu.sessions.forks import (
     ForkSystemPromptReplacement,
     SessionForkActiveModelStageConflict,
     SessionForkProfileRelationship,
+    _fork_cursor_out_of_range,
     apply_fork_system_prompt_replacement,
     transform_fork_checkpoint,
 )
@@ -779,7 +780,7 @@ async def create_fork(
         else:
             if transcript_cursor > source_transcript_length:
                 source_transcript = []
-                raise ValueError("transcript_cursor is greater than source transcript length.")
+                raise _fork_cursor_out_of_range()
             copied_transcript = [
                 copy_message(message) for message in source_transcript[:transcript_cursor]
             ]

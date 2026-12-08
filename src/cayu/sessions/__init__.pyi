@@ -338,6 +338,8 @@ from cayu.sessions.forks import (
 )
 from cayu.sessions.forks import ForkExecutionProfileSelection as ForkExecutionProfileSelection
 from cayu.sessions.forks import ForkExecutionProfileSource as ForkExecutionProfileSource
+from cayu.sessions.forks import ForkRefusalReason as ForkRefusalReason
+from cayu.sessions.forks import ForkRefused as ForkRefused
 from cayu.sessions.forks import ForkSourceSnapshot as ForkSourceSnapshot
 from cayu.sessions.forks import ForkSystemPromptPolicy as ForkSystemPromptPolicy
 from cayu.sessions.forks import ForkSystemPromptReplacement as ForkSystemPromptReplacement
@@ -709,6 +711,8 @@ __all__ = [
     "ForkOverlay",
     "ForkOverlayMemoryItem",
     "ForkOverlayToolGrant",
+    "ForkRefusalReason",
+    "ForkRefused",
     "ForkSessionRequest",
     "ForkSourceSnapshot",
     "ForkSystemPromptPolicy",

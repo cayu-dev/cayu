@@ -44,6 +44,7 @@ from cayu.sessions.forks import (
     ForkSystemPromptReplacement,
     SessionForkActiveModelStageConflict,
     SessionForkProfileRelationship,
+    _fork_cursor_out_of_range,
     _prepare_profiled_fork_checkpoint_result,
     _prepare_session_fork_request,
     _profiled_fork_authority_validation_error,
@@ -604,7 +605,7 @@ async def create_fork(
                 source_session_id,
             )
             if transcript_cursor is not None and transcript_cursor > source_transcript_cursor:
-                raise ValueError("transcript_cursor is greater than source transcript length.")
+                raise _fork_cursor_out_of_range()
             selected_transcript_rows = connection.execute(
                 """
                     SELECT session_order, message_json, interaction_id

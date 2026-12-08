@@ -27,6 +27,11 @@ evidence or a pending wake. `snapshot_fork_source(...)` refuses only what no for
 from, so it succeeds for a session waiting on an approval; the fork itself then refuses
 what its own request may not copy.
 
+These refusals raise `ForkRefused` (`cayu.sessions.forks`), whose `reason` is a
+`ForkRefusalReason` such as `source_awaiting_approval` or `cursor_requires_no_checkpoint`.
+Each is still the `RuntimeError` or `ValueError` it was before, so existing handlers keep
+working. Show a caller the reason rather than the message, which may name private ids.
+
 ## What a fork copies
 
 - **Transcript.** The whole transcript, or with `transcript_cursor` the messages before

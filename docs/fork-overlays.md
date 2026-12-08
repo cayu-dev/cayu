@@ -211,6 +211,33 @@ are dropped. A missing or empty subject returns 401. Denials, unknown sessions
 and foreign sessions all return the same 403; a conflicting fork, a rejected
 profile, or a source that changed after its exact snapshot returns 409.
 
+The snapshot, fork and resume routes answer an expected refusal of a session the
+controller may fork with a reason it can act on: `{"detail": {"code": ...,
+"message": ...}}`. The message is fixed per code and never echoes the
+session, its tools or the host's code. A source outside the controller's scope
+is checked first and still answers the bare 403, so a code never describes a
+session the controller may not read. Anything else unexpected stays a 500.
+
+| Code | Status | Meaning |
+| --- | --- | --- |
+| `source_not_settled` | 409 | The source is still running; fork it once it is completed, failed or interrupted. |
+| `source_awaiting_approval` | 409 | The source waits on a tool approval. |
+| `source_awaiting_user_input` | 409 | The source waits on a person's answer. |
+| `source_pending_tool_round` | 409 | The source has an unsettled tool round; resume or recover it. |
+| `source_operation_in_progress` | 409 | An operation, recovery or model step is still running on the source; retry later. |
+| `source_needs_recovery` | 409 | The source has an incomplete interruption; recover it first. |
+| `source_checkpoint_missing` | 409 | The interrupted source has no checkpoint to fork from. |
+| `source_interrupted_needs_checkpoint` | 422 | An interrupted source keeps its checkpoint unless the fork starts at a `transcript_cursor`. |
+| `cursor_requires_no_checkpoint` | 422 | A `transcript_cursor` fork needs `copy_checkpoint=false`. |
+| `cursor_out_of_range` | 422 | `transcript_cursor` is past the end of the source transcript. |
+| `execution_profile_mismatch` | 409 | The host's execution profile changed since the session last ran; `changed_component_classes` lists where. |
+| `execution_profile_migration_required` | 409 | The host's policy requires a migration first; `changed_component_classes` lists where. |
+
+Other malformed fork and resume requests still answer 422 with
+`Invalid fork-controller request.`. In Python the first ten codes are
+`ForkRefusalReason` values on a `ForkRefused` error, and the last two are
+`ExecutionProfileMismatchError` and `ExecutionProfileMigrationRequired`.
+
 ### Running forks
 
 A fork runs the host's model, and possibly the controller's tools, at the

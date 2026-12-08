@@ -12,7 +12,12 @@ from cayu.runtime._fork_source_snapshot import (
     fork_source_checkpoint_sha256,
 )
 from cayu.sessions.authority import SessionRunFenced
-from cayu.sessions.forks import ForkSourceSnapshot
+from cayu.sessions.forks import (
+    ForkRefused,
+    ForkSourceSnapshot,
+    _fork_active_model_stage,
+    _fork_refused,
+)
 from cayu.sessions.records import Session, _fork_source_session_instance_fingerprint
 from cayu.sessions.transcript_queries import TranscriptSnapshot, fork_source_transcript_sha256
 from cayu.vaults.redaction import SecretRedactor
@@ -73,6 +78,15 @@ def _detached_fork_source_snapshot_failure(
     message = _render_fork_source_snapshot_failure(error, redactor=redactor)
     if isinstance(error, SessionRunFenced):
         return SessionRunFenced(message or "Fork source changed during exact snapshot capture.")
+    if isinstance(error, session_request_boundary.ForkActiveModelStageError):
+        return _fork_active_model_stage()
+    if isinstance(error, ForkRefused):
+        # Keep the reason and the base class; drop the original frames.
+        return _fork_refused(
+            error.reason,
+            message or "Fork source snapshot was refused.",
+            base=ValueError if isinstance(error, ValueError) else RuntimeError,
+        )
     if isinstance(error, KeyError):
         key_message = _render_fork_source_snapshot_key_failure(
             error,
