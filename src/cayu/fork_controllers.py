@@ -10,9 +10,9 @@ text and ordinary fork requests never introduce controller tools or authority.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import aclosing, suppress
-from dataclasses import KW_ONLY, dataclass
+from dataclasses import KW_ONLY, dataclass, replace
 from decimal import Decimal
 from enum import StrEnum
 from typing import TYPE_CHECKING, Literal
@@ -31,11 +31,13 @@ from cayu.approvals.actors import ResolutionActor, ResolutionActorSource
 from cayu.budgets.base import (
     BudgetLimit,
     _copy_budget_limit,
+    _copy_budget_limit_fields,
     _effective_budget_limits,
     _EffectiveBudgetLimit,
     budget_pricing_preflight_error,
     fork_controller_total_namespace,
 )
+from cayu.budgets.pricing import PriceBook, default_price_book
 from cayu.mcp.tools import McpToolset
 from cayu.sessions._fork_controller_bounds import fork_lineage_admits
 from cayu.sessions.event_queries import EventOrder, EventQuery
@@ -62,10 +64,15 @@ if TYPE_CHECKING:
     from cayu.applications import CayuApp
     from cayu.events import Event
     from cayu.execution_profiles import ExecutionProfileAdoptionIntent
+    from cayu.providers.gateway import GatewayPrices
     from cayu.runtime._runtime_records import RegisteredAgentState
     from cayu.sessions.forks import ForkSourceSnapshot
     from cayu.sessions.records import EventRecord, Session
     from cayu.sessions.requests import ForkSessionRequest, ResumeRequest
+
+#: Prices a controller's caps: returns the price book for its per-fork cap and total.
+#: The runtime awaits it before each model step of the controller's forks.
+ForkCapPricing = Callable[[], Awaitable[PriceBook]]
 
 _FORK_CONTROLLER_MAX_SUBJECTS = 64
 _FORK_CONTROLLER_MAX_AGENTS = 256
@@ -418,13 +425,16 @@ class ForkControllerAccess:
         """Whether the controller's caps cannot price the agent's model, checked as a step is.
 
         The model is the agent's own provider and model, priced under the
-        provider's billing name as model steps are. An agent whose model cannot
-        be resolved here is left to the checks that run with the fork.
+        provider's billing name as model steps are, with the caps as last
+        priced for a controller enrolled with ``cap_pricing``. An agent whose
+        model cannot be resolved here is left to the checks that run with the fork.
         """
 
         from cayu.sessions.requests import RunRequest
 
-        controller = self.__verified.controller
+        controller = self.__app._agent_registry.priced_fork_controller(
+            self.__verified.controller.name
+        )
         limits = tuple(
             limit
             for limit in (controller.fork_budget_limit, controller.total_budget_limit)
@@ -835,6 +845,66 @@ def fork_lineage_budget_limits(
     )
 
 
+def priced_fork_controller(controller: ForkController, pricing: PriceBook) -> ForkController:
+    """``controller`` with its per-fork cap and total priced by ``pricing``.
+
+    The amounts and reservation are kept, and so are the caps' ledger
+    identities, which never depend on the price book.
+    """
+
+    if type(controller) is not ForkController:
+        raise TypeError("controller must be a ForkController.")
+    if type(pricing) is not PriceBook:
+        raise TypeError("pricing must be a PriceBook.")
+
+    def repriced(limit: BudgetLimit | None) -> BudgetLimit | None:
+        if limit is None:
+            return None
+        fields = _copy_budget_limit_fields(limit)
+        fields["pricing"] = pricing
+        return BudgetLimit(**fields)
+
+    return replace(
+        controller,
+        fork_budget_limit=repriced(controller.fork_budget_limit),
+        total_budget_limit=repriced(controller.total_budget_limit),
+    )
+
+
+def gateway_fork_cap_pricing(
+    prices: Iterable[GatewayPrices], *, base: PriceBook | None = None
+) -> ForkCapPricing:
+    """Price a controller's caps from Cayu Gateway catalogs as they refresh.
+
+    Each call reads every ``GatewayPrices`` (each reads its catalog at most once
+    per ``refresh_after_s``) and adds their prices to ``base``, which defaults to
+    Cayu's bundled book and wins wherever both price a model. It returns the same
+    book until a catalog is read again, and raises ``GatewayPricesUnavailable``
+    when one can't be read. Pass it to ``CayuApp.enroll_fork_controller`` as
+    ``cap_pricing``.
+    """
+
+    sources = tuple(prices)
+    if not sources:
+        raise ValueError("gateway_fork_cap_pricing needs at least one GatewayPrices.")
+    base_book = default_price_book() if base is None else base
+    if type(base_book) is not PriceBook:
+        raise TypeError("base must be a PriceBook.")
+    last: list[tuple[tuple[PriceBook, ...], PriceBook]] = []
+
+    async def pricing() -> PriceBook:
+        catalogs = tuple([await source.price_book() for source in sources])
+        if last and all(a is b for a, b in zip(last[0][0], catalogs, strict=True)):
+            return last[0][1]
+        book = base_book
+        for catalog in catalogs:
+            book = book.with_fallback(catalog)
+        last[:] = [(catalogs, book)]
+        return book
+
+    return pricing
+
+
 def require_fork_controller_hosted_tools(
     controller: ForkController,
     registered_agent: RegisteredAgentState,
@@ -910,6 +980,7 @@ __all__ = [
     "FORK_CONTROLLER_READ_DEFAULT_BYTES",
     "FORK_CONTROLLER_READ_MAX_BYTES",
     "ForkBudgetLimitView",
+    "ForkCapPricing",
     "ForkController",
     "ForkControllerAccess",
     "ForkControllerDenied",
@@ -917,4 +988,6 @@ __all__ = [
     "ForkControllerMode",
     "VerifiedForkController",
     "fork_controller_access",
+    "gateway_fork_cap_pricing",
+    "priced_fork_controller",
 ]

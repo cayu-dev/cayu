@@ -1424,10 +1424,13 @@ class RunLimitController:
         common_root_budget_binding_enabled: bool = False,
         fork_caps: Callable[[str | None, str, str], tuple[_EffectiveBudgetLimit, ...]]
         | None = None,
+        fork_cap_pricing: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self._session_store = session_store
         # The gate and per-fork cap for a session's lineage owner, id and instance id.
         self._fork_lineage_budget_limits = fork_caps
+        # Prices an owner's caps before ``fork_caps`` reads them on the async path.
+        self._fork_cap_pricing = fork_cap_pricing
         # Lineage owners of unmarked sessions, settled through their parents, by
         # session id and instance id, so each incarnation walks its parents once.
         self._fork_lineage_owners: OrderedDict[tuple[str, str], str | None] = OrderedDict()
@@ -1454,7 +1457,9 @@ class RunLimitController:
         and kept out of execution-profile identity: the host can change a cap
         without making existing forks fail profile checks. A session without a
         lineage marker settles its owner through its parents; a malformed or
-        unsettled lineage fails closed.
+        unsettled lineage fails closed. The owner's caps are priced first, so
+        a controller whose caps follow live prices is checked, and its total's
+        unreserved spend counted, at the current prices.
         """
 
         if self._fork_lineage_budget_limits is None:
@@ -1472,6 +1477,8 @@ class RunLimitController:
             raise ForkControllerDenied(
                 "The session's fork lineage cannot be resolved; it cannot run."
             ) from None
+        if owner is not None and self._fork_cap_pricing is not None:
+            await self._fork_cap_pricing(cast("str", owner))
         limits = self._fork_lineage_budget_limits(
             cast("str | None", owner), session.id, session.instance_id
         )
@@ -1521,7 +1528,8 @@ class RunLimitController:
         """The limits ``fork_lineage_budget_limits`` admitted for this session, without I/O.
 
         For synchronous configuration such as provider pricing selection. It
-        never refuses: the asynchronous check before each step does.
+        never refuses: the asynchronous check before each step does. Caps that
+        follow live prices are read as that check last priced them.
         """
 
         if self._fork_lineage_budget_limits is None:

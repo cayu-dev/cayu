@@ -26,12 +26,19 @@ from cayu._knowledge_tool_supply import (
 from cayu._validation import require_clean_nonblank
 from cayu.agents import AgentSpec
 from cayu.budgets.base import BudgetLedger, InMemoryBudgetLedger, _EffectiveBudgetLimit
+from cayu.budgets.pricing import PriceBook
 from cayu.configuration import CayuConfigSource
 from cayu.context.base import ContextPolicy, DefaultContextPolicy
 from cayu.context.thinking import ThinkingConfig
 from cayu.environments.admission import ExecutionRequirements
 from cayu.environments.base import NO_ENVIRONMENT, NoEnvironment
-from cayu.fork_controllers import ForkController, fork_lineage_budget_limits
+from cayu.fork_controllers import (
+    ForkCapPricing,
+    ForkController,
+    ForkControllerDenied,
+    fork_lineage_budget_limits,
+    priced_fork_controller,
+)
 from cayu.knowledge.scopes import AgentKnowledgeScope, copy_agent_knowledge_scope
 from cayu.mcp.tools import (
     McpToolAdapter,
@@ -143,6 +150,10 @@ class ApplicationAgentRegistry:
         self._mcp_publication_lock = asyncio.Lock()
         self._refreshable_mcp_toolsets: dict[int, McpToolset] = {}
         self._fork_controllers: dict[str, ForkController] = {}
+        # Enrolled controllers whose caps a hook prices, and each one as last
+        # priced with the book that priced it.
+        self._fork_cap_pricing: dict[str, ForkCapPricing] = {}
+        self._priced_fork_controllers: dict[str, tuple[PriceBook, ForkController]] = {}
         self._notification_refresh = (
             self._refresh_after_notification
             if notification_refresh is None
@@ -825,25 +836,72 @@ class ApplicationAgentRegistry:
         except KeyError:
             raise KeyError(f"Fork controller not enrolled: {name}") from None
 
+    def priced_fork_controller(self, name: str) -> ForkController:
+        """The enrolled controller with its caps as last priced, or as enrolled."""
+        priced = self._priced_fork_controllers.get(name)
+        return self.fork_controller(name) if priced is None else priced[1]
+
     def fork_lineage_budget_limits(
         self, owner: str | None, session_id: str, instance_id: str
     ) -> tuple[_EffectiveBudgetLimit, ...]:
-        """Gate and cap model steps of a session whose fork lineage ``owner`` owns."""
-        return fork_lineage_budget_limits(owner, session_id, instance_id, self._fork_controllers)
+        """Gate and cap model steps of a session whose fork lineage ``owner`` owns.
+
+        A controller enrolled with ``cap_pricing`` is capped as last priced by
+        ``price_fork_controller_caps``.
+        """
+        controllers = self._fork_controllers
+        if owner in self._priced_fork_controllers:
+            controllers = {**controllers, owner: self._priced_fork_controllers[owner][1]}
+        return fork_lineage_budget_limits(owner, session_id, instance_id, controllers)
+
+    async def price_fork_controller_caps(self, name: str) -> None:
+        """Price the caps of a controller enrolled with ``cap_pricing`` from its hook.
+
+        Nothing happens for any other controller. A book the hook returned
+        before is not priced again. A hook that fails refuses the step that
+        asked, so caps are never priced from a book the hook would not return;
+        the last priced caps stay for synchronous readers, which never refuse.
+        """
+        pricing = self._fork_cap_pricing.get(name)
+        if pricing is None:
+            return
+        try:
+            book = await pricing()
+            last = self._priced_fork_controllers.get(name)
+            if last is not None and last[0] is book:
+                return
+            priced = priced_fork_controller(self._fork_controllers[name], book)
+        except Exception as exc:
+            raise ForkControllerDenied(
+                "The prices for the controller's caps cannot be read, so its forks cannot "
+                "run until they can."
+            ) from exc
+        self._priced_fork_controllers[name] = (book, priced)
 
     def enroll_fork_controller(
-        self, controller: ForkController, *, budget_ledger: BudgetLedger | None = None
+        self,
+        controller: ForkController,
+        *,
+        budget_ledger: BudgetLedger | None = None,
+        cap_pricing: ForkCapPricing | None = None,
     ) -> None:
         """Enroll one outside controller and register its tool-carrying bodies.
 
         Each named host agent must already be registered. When the controller
         serves tools, one additional body per agent combines the host agent's
         exact registration with those tools. Host sessions never see that body;
-        only an overlay fork from this controller selects it.
+        only an overlay fork from this controller selects it. ``cap_pricing``
+        optionally prices the controller's caps before each model step of its
+        forks, in place of the caps' own price book.
         """
 
         if type(controller) is not ForkController:
             raise TypeError("controller must be a ForkController.")
+        if cap_pricing is not None:
+            if not callable(cap_pricing):
+                raise TypeError("cap_pricing must be an async callable returning a PriceBook.")
+            if controller.fork_budget_limit is None:
+                raise ValueError("cap_pricing needs fork_budget_limit, the cap it prices.")
         if (
             controller.allow_model_runs
             and type(budget_ledger) is InMemoryBudgetLedger
@@ -930,6 +988,8 @@ class ApplicationAgentRegistry:
         for toolset in claimed:
             self._static_mcp_toolsets[_mcp_refresh_source_key(toolset)] = toolset
         self._fork_controllers[controller.name] = controller
+        if cap_pricing is not None:
+            self._fork_cap_pricing[controller.name] = cap_pricing
 
     def get_agent(self, name: str) -> runtime_records.RegisteredAgent:
         agent_name = require_clean_nonblank(name, "agent.name")

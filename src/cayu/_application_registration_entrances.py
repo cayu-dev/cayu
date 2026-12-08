@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from cayu.context.base import ContextPolicy
     from cayu.environments.admission import ExecutionRequirements
     from cayu.environments.base import NoEnvironment
-    from cayu.fork_controllers import ForkController, ForkControllerAccess
+    from cayu.fork_controllers import ForkCapPricing, ForkController, ForkControllerAccess
     from cayu.managed_settings import ManagedSetting
     from cayu.mcp.tools import McpToolset
     from cayu.observability.hooks import RuntimeHook
@@ -108,9 +108,19 @@ class RegistrationEntrances:
         self._add_agent_slots(registered.name, setting_slot, kits)
         return registered
 
-    def enroll_fork_controller(self: CayuApp, controller: ForkController) -> None:
-        """Let one outside controller fork the named agents with its own overlay."""
-        self._agent_registry.enroll_fork_controller(controller, budget_ledger=self.budget_ledger)
+    def enroll_fork_controller(
+        self: CayuApp, controller: ForkController, *, cap_pricing: ForkCapPricing | None = None
+    ) -> None:
+        """Let one outside controller fork the named agents with its own overlay.
+
+        ``cap_pricing`` is optional: an async callable returning the price book
+        for the controller's per-fork cap and total, awaited before each model
+        step of its forks, such as ``gateway_fork_cap_pricing(...)`` for live
+        Cayu Gateway prices. Without it the caps keep their own price book.
+        """
+        self._agent_registry.enroll_fork_controller(
+            controller, budget_ledger=self.budget_ledger, cap_pricing=cap_pricing
+        )
 
     def fork_controller_access(self: CayuApp, subject: str) -> ForkControllerAccess:
         """Return the overlay entrance for a subject the host already authenticated."""

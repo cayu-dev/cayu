@@ -95,11 +95,11 @@ controller's own bearer token, never the Developer dashboard login.
 | `CAYU_FORK_CONTROLLER_MODE` | Optional. Only `observe`. |
 | `CAYU_FORK_CONTROLLER_HOST_TOOLS` | Optional. Comma-separated host-tool allowance; the default is none. |
 | `CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS` | Optional. `true` or `false`; the default is `false`. `true` needs the three cap variables below. |
-| `CAYU_FORK_CONTROLLER_FORK_BUDGET_USD` | The per-fork cap in US dollars, priced with Cayu's bundled price book unless `CAYU_FORK_CONTROLLER_PRICE_BOOK` names another. See [Running forks](#running-forks). |
+| `CAYU_FORK_CONTROLLER_FORK_BUDGET_USD` | The per-fork cap in US dollars, priced with Cayu's bundled price book plus the live prices of any Cayu Gateway the controller's agents run on, unless `CAYU_FORK_CONTROLLER_PRICE_BOOK` names a book. See [Running forks](#running-forks). |
 | `CAYU_FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS` | The cap's reservation: the most input tokens one model step may use. |
 | `CAYU_FORK_CONTROLLER_FORK_RESERVATION_OUTPUT_TOKENS` | The cap's reservation: the most output tokens one model step may use. |
 | `CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD` | Optional. The [controller total](#a-total-across-the-controllers-forks) in US dollars. Needs the three cap variables and shares their reservation and price book. |
-| `CAYU_FORK_CONTROLLER_PRICE_BOOK` | Optional. The path to a price-book JSON file (as `dump_price_book` writes and `load_price_book` reads) that prices both the per-fork cap and the total instead of the bundled book. Needs the three cap variables. |
+| `CAYU_FORK_CONTROLLER_PRICE_BOOK` | Optional. The path to a price-book JSON file (as `dump_price_book` writes and `load_price_book` reads) that prices both the per-fork cap and the total instead of the bundled book and any Gateway prices. It is read once at startup. Needs the three cap variables. |
 
 ```bash
 token=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
@@ -139,7 +139,8 @@ curl -H "Authorization: Bearer $token" http://127.0.0.1:8000/api/fork-controller
   `ForkController` and its `ForkControllerBearerAuth`;
   `ForkControllerBearerAuth.from_token_digests({...})` authenticates from
   digests; and `environment_fork_controller_router(app)` enrolls and returns
-  the router for a host that mounts it itself.
+  the router for a host that mounts it itself, with live Gateway pricing for
+  its caps when its agents run on a Cayu Gateway and no price book is named.
 - A controller enrolled this way serves no tools; enroll in code to attach
   `mcp_toolsets`.
 
@@ -270,12 +271,11 @@ A model is priced under its provider's `billing_provider_name`, or the name the
 provider was registered under when it has none. The bundled book prices only
 the bundled providers' names, so an OpenAI-compatible endpoint registered under
 its own name, or a Cayu Gateway provider (`cayu_gateway`), needs a book that
-prices it. In code, pass that book as `pricing=`; for a Gateway agent,
-`await GatewayPrices(provider).priced()` adds the Gateway catalog's prices to
-the bundled book. A controller enrolled from the environment takes its book from
-`CAYU_FORK_CONTROLLER_PRICE_BOOK`, which can hold Gateway prices written with
-`dump_price_book`; the file is read once at startup and never refreshed. Its enrollment reports such an agent `model_unpriced` while
-the book doesn't price its model.
+prices it. In code, pass that book as `pricing=`. A controller enrolled from
+the environment takes its book from `CAYU_FORK_CONTROLLER_PRICE_BOOK`, read once
+at startup. Its enrollment reports an agent `model_unpriced` while the caps
+don't price its model. To follow the Gateway's prices as they change, see
+[Live prices](#live-prices).
 
 It also needs a `reservation`: the most tokens one model step may use. Before
 each model step, compaction or auxiliary call, the budget ledger reserves that
@@ -319,6 +319,58 @@ With the default, `allow_model_runs=False`:
 The refusal comes before any child is created or dispatched, so no model,
 hosted tool or controller-served MCP tool is called. A fork without an
 `initial_invocation` is still created.
+
+#### Live prices
+
+Gateway prices change, so a fixed book goes stale. A controller can instead have
+its caps priced before each model step by a hook, an async callable that returns
+the price book for both caps:
+
+```python
+from cayu.fork_controllers import gateway_fork_cap_pricing
+from cayu.providers import GatewayPrices
+
+app.enroll_fork_controller(
+    controller,
+    cap_pricing=gateway_fork_cap_pricing([GatewayPrices(gateway_provider)]),
+)
+```
+
+`gateway_fork_cap_pricing` adds the Gateway catalog's prices to the bundled
+book (or the `base=` book, whose entries win), and `GatewayPrices` reads the
+catalog at most once per `refresh_after_s`, as it does for an agent's own run
+caps. Any other async callable returning a `PriceBook` works too; return the
+same book object until prices change, since a new object reprices the caps.
+The hook is optional: without it the caps keep their own `pricing`, and a
+`ForkController` is unchanged either way. The caps' amounts, reservation and
+ledger identity stay as enrolled, so reservations already charged keep counting.
+
+A controller enrolled from the environment gets this hook when
+`CAYU_FORK_CONTROLLER_PRICE_BOOK` is unset; a named book overrides it. The hook
+prices the caps from every Cayu Gateway provider the app registers, listed each
+time it prices them, not only the ones the agents' models resolve to now: a fork
+keeps the provider and model it started with, so forks already on the Gateway
+keep its prices after a [model slot](cayu-cloud.md#model-slots) binding moves the
+agent elsewhere, or after a restart under a new binding. A Gateway it has seen
+is never dropped. Without any Gateway the caps keep the bundled book. While a
+registered Gateway's catalog can't be read, the controller's forks are refused,
+including forks on other providers.
+
+What each path sees:
+
+- Before each model step, compaction or auxiliary call of a fork, the runtime
+  awaits the hook, then checks the total's unreserved spend and reserves
+  against both caps with the book it returned. A step therefore reserves and
+  settles at the prices the hook returns when it runs. Settled steps keep the
+  cost they settled at in the budget ledger, while the budget check before a
+  step estimates the session's past usage at the current prices, as it does
+  whenever a host changes a cap's book.
+- When the hook fails, as `GatewayPrices` does when the catalog can't be read,
+  the step is refused with `ForkControllerDenied` before any request; it never
+  runs on prices older than the hook allows.
+- Synchronous readers inside a step, and `GET .../enrollment` when the hook
+  fails, see the caps as last priced (as enrolled before the first pricing).
+  They never refuse; the check before the step does.
 
 #### How the cap and the gate are enforced
 

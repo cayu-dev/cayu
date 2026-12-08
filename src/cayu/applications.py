@@ -1417,6 +1417,7 @@ class CayuApp(
             budget_binding_receiver=self.budget_binding_receiver,
             common_root_budget_binding_enabled=self.enable_common_root_budget_binding,
             fork_caps=lambda *key: self._agent_registry.fork_lineage_budget_limits(*key),
+            fork_cap_pricing=lambda owner: self._agent_registry.price_fork_controller_caps(owner),
         )
         self._agent_registry = ApplicationAgentRegistry(
             session_store=self.session_store,

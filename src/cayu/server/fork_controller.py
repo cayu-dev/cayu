@@ -37,12 +37,15 @@ from cayu.events import EventType
 from cayu.fork_controllers import (
     FORK_CONTROLLER_READ_DEFAULT_BYTES,
     FORK_CONTROLLER_READ_MAX_BYTES,
+    ForkCapPricing,
     ForkController,
     ForkControllerAccess,
     ForkControllerDenied,
     ForkControllerEnrollment,
     ForkControllerMode,
+    gateway_fork_cap_pricing,
 )
+from cayu.providers.gateway import GatewayPrices, GatewayProvider
 from cayu.runtime.execution_profiles import (
     ExecutionProfileAdoptionRejected,
     ExecutionProfileMigrationRequired,
@@ -557,6 +560,10 @@ def create_fork_controller_router(
 
     @router.get("/enrollment", response_model=ForkControllerEnrollment)
     async def enrollment(handle: ForkControllerAccess = access_dependency):
+        # Caps that follow live prices report availability at the current prices;
+        # when they can't be read, at the prices they last had.
+        with suppress(ForkControllerDenied):
+            await app._agent_registry.price_fork_controller_caps(handle.controller_name)
         return handle.enrollment()
 
     @router.get("/sources/{session_id}/snapshot")
@@ -884,7 +891,9 @@ def fork_controller_from_environment(
     ``_FORK_RESERVATION_INPUT_TOKENS`` and ``_FORK_RESERVATION_OUTPUT_TOKENS``.
     The caps are priced with Cayu's bundled price book, or with the book at the
     path ``_PRICE_BOOK`` names (a JSON file ``load_price_book`` reads, such as
-    one ``dump_price_book`` wrote), which needs the per-fork cap. A model the
+    one ``dump_price_book`` wrote), which needs the per-fork cap. Without
+    ``_PRICE_BOOK``, ``environment_fork_controller_router`` adds the live
+    prices of any Cayu Gateway the controller's agents run on. A model the
     book does not price, under its provider's billing name or registered name,
     stops the fork, and the enrollment reports its agent ``model_unpriced``.
     ``_TOTAL_BUDGET_USD`` optionally caps what all of the controller's forks
@@ -955,6 +964,53 @@ def fork_controller_from_environment(
     return EnvironmentForkController(controller=controller, authenticate=authenticate)
 
 
+def _environment_gateway_cap_pricing(
+    app: CayuApp, controller: ForkController
+) -> ForkCapPricing | None:
+    """Price the controller's caps from every Cayu Gateway provider the app registers.
+
+    Every registered Gateway counts, not only the ones the agents' current
+    models resolve to: a fork keeps the provider and model it started with, so
+    after a model slot moves an agent off the Gateway, or after a restart under a
+    new binding, the forks already on the Gateway still need its prices. The
+    providers are listed each time the caps are priced, so one registered later,
+    or a slot read after the router is built, counts from then on. A Gateway
+    once seen is never dropped; a Gateway registered again under the same name
+    replaces the one it replaced. Without any Gateway the caps keep their own book.
+    """
+
+    limit = controller.fork_budget_limit
+    if limit is None:
+        return None
+    base = limit.pricing
+    # Each Gateway's catalog reader by provider name, kept with the provider it reads.
+    known: dict[str, tuple[GatewayProvider, GatewayPrices]] = {}
+    hooks: dict[tuple[tuple[str, int], ...], ForkCapPricing] = {}
+
+    async def pricing() -> PriceBook:
+        for name in app.list_providers():
+            try:
+                provider = app.get_provider(name)
+            except (LookupError, RuntimeError, ValueError):
+                continue
+            if not isinstance(provider, GatewayProvider):
+                continue
+            seen = known.get(name)
+            if seen is None or seen[0] is not provider:
+                known[name] = (provider, GatewayPrices(provider))
+        if not known:
+            return base
+        key = tuple((name, id(known[name][0])) for name in sorted(known))
+        hook = hooks.get(key)
+        if hook is None:
+            hook = gateway_fork_cap_pricing((known[name][1] for name in sorted(known)), base=base)
+            hooks.clear()
+            hooks[key] = hook
+        return await hook()
+
+    return pricing
+
+
 def environment_fork_controller_router(
     app: CayuApp,
     *,
@@ -964,9 +1020,14 @@ def environment_fork_controller_router(
     """Enroll the environment's fork controller on ``app`` and return its router.
 
     Returns ``None`` when the environment names no controller. The application's
-    agents must already be registered. Calling it again with the same
-    configuration reuses the enrollment; a controller enrolled in code under the
-    same name with a different enrollment is a conflict.
+    agents must already be registered. When the controller has caps and no
+    ``CAYU_FORK_CONTROLLER_PRICE_BOOK``, the caps are priced from the catalog of
+    every Cayu Gateway provider the app registers as it refreshes
+    (``gateway_fork_cap_pricing``), added to the bundled book. The providers are
+    listed each time the caps are priced, so forks keep their Gateway's prices
+    after a model slot moves an agent elsewhere. Calling
+    it again with the same configuration reuses the enrollment; a controller
+    enrolled in code under the same name with a different enrollment is a conflict.
     """
 
     configured = fork_controller_from_environment(environ)
@@ -978,8 +1039,12 @@ def environment_fork_controller_router(
     except KeyError:
         existing = None
     if existing is None:
+        source: Mapping[str, str] = os.environ if environ is None else environ
+        cap_pricing = None
+        if FORK_CONTROLLER_PRICE_BOOK_VARIABLE not in source:
+            cap_pricing = _environment_gateway_cap_pricing(app, controller)
         try:
-            app.enroll_fork_controller(controller)
+            app.enroll_fork_controller(controller, cap_pricing=cap_pricing)
         except (KeyError, ValueError) as exc:
             raise ValueError(
                 f"The fork controller named by {FORK_CONTROLLER_NAME_VARIABLE} cannot be "
