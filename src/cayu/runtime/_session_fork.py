@@ -224,6 +224,9 @@ from cayu.workspaces.observation_recovery import (
 from cayu.workspaces.revisions import WorkspaceForkLineage, WorkspaceForkLineageStatus
 
 _FORKABLE_SESSION_STATUSES = _session_checkpoint_admission._RESUMABLE_SESSION_STATUSES
+_INTERRUPTED_FORK_WITHOUT_CHECKPOINT_MESSAGE = (
+    "Interrupted sessions can be forked without checkpoint state only at a transcript_cursor."
+)
 
 
 def _validate_fork_source_checkpoint_state(
@@ -231,9 +234,15 @@ def _validate_fork_source_checkpoint_state(
     source_checkpoint: dict[str, Any] | None,
     *,
     copy_checkpoint: bool,
+    cursor_fork: bool,
     redactor: SecretRedactor,
 ) -> dict[str, Any] | None:
-    """Reject source state that no direct session fork may inherit."""
+    """Reject source state that no direct session fork may inherit.
+
+    A cursor fork re-runs from a transcript position and drops the checkpoint, so the
+    source's interruption and any pending approval, question, or tool round stay with the
+    source. Only a fork that keeps the whole session must not start from such a pause.
+    """
 
     if _incomplete_recovery_claim_from_checkpoint(source_checkpoint) is not None:
         raise RuntimeError("Session has an active incomplete-session recovery operation.")
@@ -270,9 +279,13 @@ def _validate_fork_source_checkpoint_state(
             "Session has incomplete terminal interruption evidence. "
             "Recover the session before forking it."
         )
-    if current_source.status == SessionStatus.INTERRUPTED and not copy_checkpoint:
-        raise ValueError("Interrupted sessions cannot be forked without checkpoint state.")
-    if current_source.status == SessionStatus.INTERRUPTED and source_checkpoint is None:
+    if current_source.status == SessionStatus.INTERRUPTED and not (copy_checkpoint or cursor_fork):
+        raise ValueError(_INTERRUPTED_FORK_WITHOUT_CHECKPOINT_MESSAGE)
+    if (
+        current_source.status == SessionStatus.INTERRUPTED
+        and copy_checkpoint
+        and source_checkpoint is None
+    ):
         raise RuntimeError(
             "Interrupted session cannot be forked because checkpoint state is missing."
         )
@@ -284,7 +297,7 @@ def _validate_fork_source_checkpoint_state(
         current_run_epoch=current_source.run_epoch,
         runtime_session=current_source,
     )
-    if pending_user_input is not None:
+    if pending_user_input is not None and not cursor_fork:
         raise RuntimeError(
             "Session awaiting user input cannot be forked; answer it with "
             "resolve_user_input(...) first."
@@ -296,6 +309,7 @@ def _validate_fork_source_checkpoint_state(
             consume_on_rejection=True,
         )
         is not None
+        and not cursor_fork
     ):
         raise RuntimeError(
             "Session awaiting tool approval cannot be forked; resolve it with "
@@ -308,6 +322,7 @@ def _validate_fork_source_checkpoint_state(
             consume_on_rejection=True,
         )
         is not None
+        and not cursor_fork
     ):
         raise RuntimeError(
             "Session with a pending tool round cannot be forked; resume or "
@@ -867,7 +882,10 @@ class SessionFork:
             _validate_fork_source_checkpoint_state(
                 source,
                 copied_checkpoint,
-                copy_checkpoint=True,
+                # A snapshot serves every fork kind. Refuse only what no fork may start
+                # from; the fork itself refuses what its own request may not copy.
+                copy_checkpoint=False,
+                cursor_fork=True,
                 redactor=self._secret_redactor,
             )
         finally:
@@ -1256,8 +1274,12 @@ class SessionFork:
             raise ValueError(
                 "ForkSessionRequest.copy_checkpoint must be false when transcript_cursor is set."
             )
-        if source_session.status == SessionStatus.INTERRUPTED and not request.copy_checkpoint:
-            raise ValueError("Interrupted sessions cannot be forked without checkpoint state.")
+        if (
+            source_session.status == SessionStatus.INTERRUPTED
+            and not request.copy_checkpoint
+            and request.transcript_cursor is None
+        ):
+            raise ValueError(_INTERRUPTED_FORK_WITHOUT_CHECKPOINT_MESSAGE)
         if not self.session_store.supports_profiled_forks:
             raise RuntimeError("Session store does not support atomic profiled session forks.")
 
@@ -1891,6 +1913,7 @@ class SessionFork:
                 current_source,
                 source_checkpoint,
                 copy_checkpoint=request.copy_checkpoint,
+                cursor_fork=request.transcript_cursor is not None,
                 redactor=self._secret_redactor,
             )
 
@@ -1961,11 +1984,12 @@ class SessionFork:
             source_checkpoint = validate_source_checkpoint(current_source, source_checkpoint)
             if require_prepared_intent:
                 prompt_workflow.require_prepared_intent(source_checkpoint)
+            if not request.copy_checkpoint:
+                # Nothing is copied, so a pending approval stays with the source.
+                return None
             fork_checkpoint = approval_support.checkpoint_for_fork(
                 checkpoint=source_checkpoint,
             )
-            if not request.copy_checkpoint:
-                return None
             if fork_checkpoint is not None:
                 # Snapshot assertions and the committed child must use one exact
                 # definition of inheritable checkpoint state. Source-owned run,

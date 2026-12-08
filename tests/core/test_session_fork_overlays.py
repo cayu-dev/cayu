@@ -47,6 +47,7 @@ from cayu.sessions import (
     ForkSessionRequest,
     SessionStatus,
 )
+from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions.fork_overlays import FORK_OVERLAY_METADATA_KEY, fork_overlay_record_from_metadata
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.storage import SQLiteSessionStore
@@ -764,6 +765,53 @@ def test_host_policies_govern_overlay_forks_and_tools() -> None:
     # A configured execution-profile policy decides overlay forks instead of the built-in rule.
     assert rejected is not None
     assert asyncio.run(reviewed_store.load("compass-child")) is None
+
+
+def test_controller_forks_session_waiting_on_approval_at_a_cursor() -> None:
+    async def scenario():
+        toolset, _server = _controller_toolset()
+        provider = ScriptedProvider([_calls("post_journal", {"amount": 1})])
+        store = InMemorySessionStore()
+        app = CayuApp(session_store=store, enable_logging=False)
+        app.register_provider(provider, default=True)
+        app.register_agent(
+            AgentSpec(name=HOST_AGENT, model="fake-model"),
+            tools=[PostJournal()],
+            tool_policy=AlwaysRequireApprovalToolPolicy(tools=("post_journal",)),
+        )
+        app.enroll_fork_controller(
+            ForkController(
+                name=CONTROLLER,
+                subjects=(SUBJECT,),
+                agents=(HOST_AGENT,),
+                mcp_toolsets=(toolset,),
+                allow_model_runs=True,
+                fork_budget_limit=fork_budget_limit(),
+            )
+        )
+        await _run_trunk(app)
+        checkpoint_before = await store.load_checkpoint("trunk")
+        controller = app.fork_controller_access(SUBJECT)
+        snapshot = await controller.snapshot_source("trunk")
+        with pytest.raises(RuntimeError, match="awaiting tool approval"):
+            await _drain(controller.fork(_fork_request("whole-child")))
+        fork_events = await _drain(
+            controller.fork(_fork_request(transcript_cursor=1, copy_checkpoint=False))
+        )
+        return store, checkpoint_before, snapshot, fork_events
+
+    store, checkpoint_before, snapshot, fork_events = asyncio.run(scenario())
+    assert snapshot.status is SessionStatus.INTERRUPTED
+    assert pending_approval_reader.pending_approval_from_checkpoint(checkpoint_before) is not None
+    assert asyncio.run(store.load("whole-child")) is None
+    assert [event.type for event in fork_events] == [EventType.SESSION_FORKED]
+    child_checkpoint = asyncio.run(store.load_checkpoint("compass-child"))
+    assert pending_approval_reader.pending_approval_from_checkpoint(child_checkpoint) is None
+    assert [_text(message) for message in asyncio.run(store.load_transcript("compass-child"))][
+        -1
+    ] == "Close September."
+    # The source keeps its pending approval exactly as it was.
+    assert asyncio.run(store.load_checkpoint("trunk")) == checkpoint_before
 
 
 def test_host_tool_policy_sees_the_host_agent_name() -> None:

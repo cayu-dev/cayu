@@ -7,10 +7,25 @@ contract is in [Runtime contracts](runtime-contracts.md) under `ForkSessionReque
 
 ## What a fork can start from
 
-Only a `completed`, `failed` or `interrupted` session can be forked. A running session
-can't, and neither can one waiting for a tool approval or a person's answer, or one with an
-unresolved tool round: settle or resume it first. An interrupted session can only be forked
-with its checkpoint (`copy_checkpoint=True`).
+Only a `completed`, `failed` or `interrupted` session can be forked; a running session
+can't. What else is allowed depends on whether the fork keeps the whole session or starts
+from a transcript cursor.
+
+- **A whole-session fork** (no `transcript_cursor`) can't start from a session waiting for a
+  tool approval or a person's answer, or one with an unresolved tool round: settle or resume
+  it first. An interrupted session is forked whole only with its checkpoint
+  (`copy_checkpoint=True`), since that is what tells its next run where it stopped.
+- **A cursor fork** (`transcript_cursor` with `copy_checkpoint=False`) can also start from an
+  interrupted session, including one waiting for a tool approval or an answer or stopped in
+  the middle of a tool round. It re-runs from the cursor and takes no checkpoint, so the
+  pause stays with the source: the fork holds no pending approval, question or tool round,
+  and the source's can still be settled as before. A paused turn's tool calls are not in the
+  transcript yet, so any cursor up to the transcript's length is before the pause.
+
+Neither kind can start from a session with an active operation, incomplete interruption
+evidence or a pending wake. `snapshot_fork_source(...)` refuses only what no fork may start
+from, so it succeeds for a session waiting on an approval; the fork itself then refuses
+what its own request may not copy.
 
 ## What a fork copies
 
