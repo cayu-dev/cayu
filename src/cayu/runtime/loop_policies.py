@@ -152,9 +152,13 @@ class BeforeStopContext:
         metadata: dict[str, Any],
         messages: Sequence[Message] = (),
         continuation_message_indices: Iterable[int] = (),
+        _withheld_tool_names: Iterable[str] = (),
     ) -> None:
         self._session = session.model_copy(deep=True)
         self._messages = tuple(messages)
+        # Tools registered to the agent that this session's tool capability
+        # ceiling leaves out, so the model cannot call them in this session.
+        self._withheld_tool_names = frozenset(_withheld_tool_names)
         self._continuation_message_indices = frozenset(continuation_message_indices)
         if any(
             type(index) is not int or not 0 <= index < len(self._messages)
@@ -254,6 +258,14 @@ class RequireFinalTool(LoopPolicy):
     return ``is_error=True`` for failures. The policy keeps no state between
     calls; continuation provenance is checkpointed with each reminder so counts
     survive restarts and recovery.
+
+    The policy is not enforced where it cannot be met. When every listed tool is
+    registered to the agent but left out of the session's tool capability
+    ceiling, as in a fork whose ceiling holds none of the agent's tools, the
+    turn completes with the model's answer, without reminders, and the
+    decision's metadata carries ``final_tool_available: false``. A listed name
+    that isn't registered to the agent at all is still enforced, so a
+    misconfigured policy keeps interrupting instead of passing silently.
     """
 
     def __init__(
@@ -328,6 +340,12 @@ class RequireFinalTool(LoopPolicy):
                 reminders += 1
                 continue
             break
+        if all(name in context._withheld_tool_names for name in self._tool_names):
+            return BeforeStopDecision.complete(
+                "final tool not available",
+                final_tool_available=False,
+                tool_names=list(self._tool_names),
+            )
         if reminders < self._max_reminders:
             return BeforeStopDecision.continue_with(
                 Message.text("user", self._reminder),

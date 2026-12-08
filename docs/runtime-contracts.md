@@ -10067,10 +10067,17 @@ interrupts or fails the session with a reason and `{"reminders", "tool_names"}`
 metadata. It keeps no state between calls, so a restarted or recovered process
 counts reminders using the durable transcript and continuation provenance. A real
 user message always starts a new scan, even when it equals the configured reminder.
-Its execution-profile identity is
+The policy is enforced only where it can be met: when every listed tool is
+registered to the agent but left out of the session's tool capability ceiling
+(a fork whose ceiling holds none of them, or a run that narrows its ceiling),
+the turn completes with the model's answer, without reminders, with reason
+`final tool not available` and `{"final_tool_available": false, "tool_names"}`
+metadata. Its execution-profile identity is
 derived from its configuration, so an identically configured instance in a new
-process passes profile admission. Tool names are not checked against the agent's
-registered tools. By itself, this policy retains the extra model step after a
+process passes profile admission. The ceiling is already part of the session's
+execution profile, so this does not change the policy's identity. Tool names are
+not checked against the agent's registered tools, and a listed name the agent
+doesn't register keeps the policy enforced. By itself, this policy retains the extra model step after a
 successful final tool. Use the request's `tool_completion` setting to complete
 from that result.
 

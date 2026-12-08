@@ -29,7 +29,7 @@ from cayu.runtime import BeforeStopAction, BeforeStopDecision, LoopPolicy, Requi
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.sessions import InMemorySessionStore
 from cayu.storage import SQLiteSessionStore
-from cayu.tools import ToolPolicy, ToolPolicyDecision, ToolPolicyResult
+from cayu.tools import ToolCapabilityCeiling, ToolPolicy, ToolPolicyDecision, ToolPolicyResult
 from cayu.vaults import REDACTED_SECRET, SecretRedactor
 
 EMPTY = [ModelStreamEvent.completed({"finish_reason": "stop"})]
@@ -167,6 +167,57 @@ def test_text_answer_without_final_tool_also_gets_a_reminder() -> None:
 
     assert session.status == SessionStatus.COMPLETED
     assert len(provider.requests) == 3
+
+
+def test_session_whose_ceiling_leaves_out_the_final_tool_completes_with_its_answer() -> None:
+    async def scenario():
+        store = InMemorySessionStore()
+        provider = ScriptedModelProvider(
+            [
+                [
+                    ModelStreamEvent.text_delta("Your order is on its way."),
+                    ModelStreamEvent.completed({"finish_reason": "stop"}),
+                ]
+            ]
+        )
+        events = await _run(
+            _app(store, provider),
+            RequireFinalTool(["ask_customer"]),
+            tool_capability_ceiling=ToolCapabilityCeiling(tool_names=("find_orders",)),
+        )
+        return events, await store.load("s"), await store.load_transcript("s"), provider
+
+    events, session, transcript, provider = asyncio.run(scenario())
+
+    assert session.status == SessionStatus.COMPLETED
+    assert len(provider.requests) == 1
+    assert not _reminders(transcript, REMINDER)
+    assert transcript[-1].content[0].text == "Your order is on its way."
+    assert not [e for e in events if e.type == "custom.loop.before_stop.selected"]
+    [decision] = [e for e in events if e.type == "custom.loop.before_stop.completed"]
+    assert decision.payload["reason"] == "final tool not available"
+    assert decision.payload["metadata"] == {
+        "final_tool_available": False,
+        "tool_names": ["ask_customer"],
+    }
+
+
+def test_session_whose_ceiling_holds_the_final_tool_is_still_held_to_it() -> None:
+    async def scenario():
+        store = InMemorySessionStore()
+        provider = ScriptedModelProvider([EMPTY, EMPTY, EMPTY])
+        await _run(
+            _app(store, provider),
+            RequireFinalTool(["ask_customer"]),
+            tool_capability_ceiling=ToolCapabilityCeiling(tool_names=("ask_customer",)),
+        )
+        return await store.load("s"), await store.load_transcript("s"), provider
+
+    session, transcript, provider = asyncio.run(scenario())
+
+    assert session.status == SessionStatus.INTERRUPTED
+    assert len(provider.requests) == 3
+    assert len(_reminders(transcript, REMINDER)) == 2
 
 
 def test_failed_final_tool_does_not_count() -> None:

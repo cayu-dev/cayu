@@ -709,6 +709,11 @@ use. The controller's `tool_capability_ceiling` can only narrow that further.
   If the host has since removed a tool from `host_tools` that the child's
   ceiling still names, the replay or resume is denied and the child's ceiling is not
   rewritten. Restoring the allowance makes the same fork replay again.
+- `RequireFinalTool` is not enforced in a fork that cannot call any of its
+  final tools. When the fork's ceiling leaves all of them out, as with the
+  default allowance, a turn completes with the model's answer instead of
+  being reminded and interrupted. Allow the final tool in `host_tools` and name it in the fork's
+  ceiling to keep the requirement in the fork.
 
 ## Operating mode
 

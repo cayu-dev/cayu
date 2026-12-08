@@ -181,6 +181,7 @@ class BeforeStopPolicies:
         )
         snapshot = None
         checkpoint = None
+        withheld_tool_names = _withheld_tool_names(session, registered_agent)
         for scope, policies in policy_groups:
             for position, policy in enumerate(policies):
                 if not _loop_policy_supports_before_stop(policy):
@@ -220,6 +221,7 @@ class BeforeStopPolicies:
                         session_id=session.id,
                         policy_key=policy_key,
                     ),
+                    _withheld_tool_names=withheld_tool_names,
                 )
                 try:
                     decision = copy_before_stop_decision(await policy.before_stop(context))
@@ -295,3 +297,17 @@ class BeforeStopPolicies:
                         _BeforeStopPolicySelection(decision=decision, policy_key=policy_key),
                     )
                     return
+
+
+def _withheld_tool_names(
+    session: Session,
+    registered_agent: runtime_records.RegisteredAgentState,
+) -> frozenset[str]:
+    """Registered application tools the session's capability ceiling leaves out."""
+
+    ceiling = frozenset(session.tool_capability_ceiling.tool_names)
+    return frozenset(
+        name
+        for name in registered_agent.tools
+        if name not in ceiling and name not in registered_agent.runtime_tools
+    )
