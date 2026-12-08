@@ -396,6 +396,7 @@ from cayu.runtime._model_step_executor import (
     _model_request_tools,
     _require_frozen_tool_exposure,
     _tool_capability_ceiling_exposure,
+    preflight_model_thinking,
     reconstruct_assistant_step_result,
 )
 from cayu.runtime._producer_execution import _ProducerExecution
@@ -4858,7 +4859,7 @@ class SessionEngine(BeforeStopPolicies):
                     candidate_profile=continuing_execution_profile_snapshot.profile,
                     boundary="continuation",
                 )
-        # Provider-owned schema validation runs only after the current process's
+        # Provider-owned capability validation runs only after the current process's
         # execution profile has been frozen and any ordinary-resume drift has
         # been rejected. It remains before the durable status transition.
         try:
@@ -4871,9 +4872,28 @@ class SessionEngine(BeforeStopPolicies):
                 _require_native_structured_output_support(
                     request.structured_output, registered_provider=candidate_provider
                 )
+            if model_failover is not None:
+                for candidate_provider, target in zip(
+                    model_failover.registered_providers,
+                    model_failover.plan.candidates,
+                    strict=True,
+                ):
+                    preflight_model_thinking(
+                        provider=candidate_provider.provider,
+                        model=target.model,
+                        thinking=(
+                            request.thinking
+                            if request.thinking is not None
+                            else registered_agent.spec.thinking
+                            if registered_agent.spec.thinking is not None
+                            else registered_agent.spec.provider_options.get("thinking")
+                        ),
+                        redactor=self._secret_redactor,
+                    )
         except (
             NativeStructuredOutputSchemaInvalid,
             NativeStructuredOutputUnsupported,
+            ValueError,
         ) as exc:
             if queue_task_id is None:
                 raise
