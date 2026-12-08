@@ -4007,17 +4007,18 @@ async def _quiesce_task_retry_handler_before_terminalization(
         if interrupt_handle is not None:
             interrupt_handle.cancel()
     report: TaskRetryAttemptReport | None = None
-    try:
-        outcome = handler_task.result()
-    except asyncio.CancelledError:
-        pass
-    except Exception:
-        pass
-    else:
-        if type(outcome) is TaskRetryAttemptReport:
-            report = TaskRetryAttemptReport.model_validate(
-                outcome.model_dump(mode="python", warnings=False)
-            )
+    outcome = await capture_awaitable_outcome(lambda: handler_task)
+    if outcome.error is not None:
+        # An interrupt grouped with cleanup failures still proves quiescence.
+        # Keep process control and fence loss visible to the worker's owner.
+        if classify_run_exit(
+            outcome.error, cancellation_baseline=cancellation_baseline
+        ).kind not in {RunExitKind.FAILED, RunExitKind.CANCELLED}:
+            raise outcome.error
+    elif type(outcome.result) is TaskRetryAttemptReport:
+        report = TaskRetryAttemptReport.model_validate(
+            outcome.result.model_dump(mode="python", warnings=False)
+        )
     if owner_cancellation is not None:
         if lease_maintenance_failure is not None and owner_cancellation.__cause__ is None:
             owner_cancellation.__cause__ = lease_maintenance_failure

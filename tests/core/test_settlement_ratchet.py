@@ -153,7 +153,7 @@ _ALLOWED_HANDLERS: dict[str, dict[tuple[str, str], int]] = {
         ("_heartbeat_until.inspect_heartbeat", "CancelledError"): 2,
         ("_heartbeat_until.reconcile_heartbeat_failure", "CancelledError"): 1,
         ("_quiesce_task_retry_handler_before_terminalization", "BaseException"): 1,
-        ("_quiesce_task_retry_handler_before_terminalization", "CancelledError"): 2,
+        ("_quiesce_task_retry_handler_before_terminalization", "CancelledError"): 1,
         ("_raise_task_retry_owner_cancellation", "BaseException"): 1,
         ("_raise_task_retry_owner_cancellation.cleanup", "BaseException"): 3,
         ("_raise_task_retry_owner_cancellation.cleanup", "CancelledError"): 1,
