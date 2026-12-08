@@ -95,10 +95,11 @@ controller's own bearer token, never the Developer dashboard login.
 | `CAYU_FORK_CONTROLLER_MODE` | Optional. Only `observe`. |
 | `CAYU_FORK_CONTROLLER_HOST_TOOLS` | Optional. Comma-separated host-tool allowance; the default is none. |
 | `CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS` | Optional. `true` or `false`; the default is `false`. `true` needs the three cap variables below. |
-| `CAYU_FORK_CONTROLLER_FORK_BUDGET_USD` | The per-fork cap in US dollars, priced with Cayu's bundled price book. See [Running forks](#running-forks). |
+| `CAYU_FORK_CONTROLLER_FORK_BUDGET_USD` | The per-fork cap in US dollars, priced with Cayu's bundled price book unless `CAYU_FORK_CONTROLLER_PRICE_BOOK` names another. See [Running forks](#running-forks). |
 | `CAYU_FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS` | The cap's reservation: the most input tokens one model step may use. |
 | `CAYU_FORK_CONTROLLER_FORK_RESERVATION_OUTPUT_TOKENS` | The cap's reservation: the most output tokens one model step may use. |
-| `CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD` | Optional. The [controller total](#a-total-across-the-controllers-forks) in US dollars. Needs the three cap variables and shares their reservation. |
+| `CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD` | Optional. The [controller total](#a-total-across-the-controllers-forks) in US dollars. Needs the three cap variables and shares their reservation and price book. |
+| `CAYU_FORK_CONTROLLER_PRICE_BOOK` | Optional. The path to a price-book JSON file (as `dump_price_book` writes and `load_price_book` reads) that prices both the per-fork cap and the total instead of the bundled book. Needs the three cap variables. |
 
 ```bash
 token=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
@@ -119,7 +120,8 @@ curl -H "Authorization: Bearer $token" http://127.0.0.1:8000/api/fork-controller
   variable, any of these variables set without a name, an empty list entry, a
   repeated or malformed digest, an unknown mode or `ALLOW_MODEL_RUNS` value,
   `ALLOW_MODEL_RUNS=true` without all three cap variables, a malformed cap or
-  total, `TOTAL_BUDGET_USD` without the cap variables, a
+  total, `TOTAL_BUDGET_USD` or `PRICE_BOOK` without the cap variables, a price
+  book that can't be read or isn't valid, a
   durable session store without a durable budget ledger when model runs are on, an
   unregistered specialist, an unknown host tool, or a name or subject already
   enrolled differently in code. Errors never include digests.
@@ -186,9 +188,11 @@ The enrollment also says what this process can fork before any fork is tried.
 `agent_availability` has one entry per enrolled agent, in enrollment order,
 with `forkable` and, when it is False, a `reason`: `hosted_tools_not_allowed`
 when the agent carries a provider-hosted tool the `host_tools` allowance
-doesn't name, or `environment_not_registered` when the agent's default
+doesn't name, `environment_not_registered` when the agent's default
 environment is not registered in this process and the process registers no
-environment rebuilders. `rebuildable_environment_kinds` lists the rebuild kinds
+environment rebuilders, or `model_unpriced` when model runs are allowed but the
+per-fork cap or the total can't price the agent's model, so every fork model
+step would stop at its first budget check. `rebuildable_environment_kinds` lists the rebuild kinds
 this process can recreate. A session that ran in an environment this process
 doesn't register, such as one a worker registered for a single job, is
 forkable only when its rebuild record names one of those kinds; see
@@ -234,6 +238,17 @@ model runs are never unbounded. The cap is an ordinary session-scoped
 `scope="session"`, `action="interrupt"`, an all-time window and
 `allow_unpriced=False`. A model the price book does not price, or a completion
 without usage, stops the fork instead of running uncounted.
+
+A model is priced under its provider's `billing_provider_name`, or the name the
+provider was registered under when it has none. The bundled book prices only
+the bundled providers' names, so an OpenAI-compatible endpoint registered under
+its own name, or a Cayu Gateway provider (`cayu_gateway`), needs a book that
+prices it. In code, pass that book as `pricing=`; for a Gateway agent,
+`await GatewayPrices(provider).priced()` adds the Gateway catalog's prices to
+the bundled book. A controller enrolled from the environment takes its book from
+`CAYU_FORK_CONTROLLER_PRICE_BOOK`, which can hold Gateway prices written with
+`dump_price_book`; the file is read once at startup and never refreshed. Its enrollment reports such an agent `model_unpriced` while
+the book doesn't price its model.
 
 It also needs a `reservation`: the most tokens one model step may use. Before
 each model step, compaction or auxiliary call, the budget ledger reserves that

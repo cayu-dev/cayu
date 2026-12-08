@@ -33,6 +33,7 @@ from cayu.budgets.base import (
     _copy_budget_limit,
     _effective_budget_limits,
     _EffectiveBudgetLimit,
+    budget_pricing_preflight_error,
     fork_controller_total_namespace,
 )
 from cayu.mcp.tools import McpToolset
@@ -274,8 +275,10 @@ class ForkAgentAvailability(BaseModel):
     ``reason``: ``hosted_tools_not_allowed`` when the agent carries a
     provider-hosted tool the controller's ``host_tools`` don't name, or
     ``environment_not_registered`` when the agent's default environment is not
-    registered in this process and nothing here can rebuild environments. A
-    session that ran in an environment this process does not register, such
+    registered in this process and nothing here can rebuild environments, or
+    ``model_unpriced`` when the controller may run forks but its per-fork cap or
+    total cannot price the agent's model, so every fork model step would be
+    refused. A session that ran in an environment this process does not register, such
     as one an application registers per job in a worker, is forkable only when
     its durable rebuild record names a kind in the enrollment's
     ``rebuildable_environment_kinds``.
@@ -285,7 +288,9 @@ class ForkAgentAvailability(BaseModel):
 
     agent: str
     forkable: bool
-    reason: Literal["hosted_tools_not_allowed", "environment_not_registered"] | None = None
+    reason: (
+        Literal["hosted_tools_not_allowed", "environment_not_registered", "model_unpriced"] | None
+    ) = None
 
 
 class ForkControllerEnrollment(BaseModel):
@@ -405,7 +410,47 @@ class ForkControllerAccess:
             return ForkAgentAvailability(
                 agent=agent_name, forkable=False, reason="environment_not_registered"
             )
+        if self._caps_refuse_model(agent_name):
+            return ForkAgentAvailability(agent=agent_name, forkable=False, reason="model_unpriced")
         return ForkAgentAvailability(agent=agent_name, forkable=True)
+
+    def _caps_refuse_model(self, agent_name: str) -> bool:
+        """Whether the controller's caps cannot price the agent's model, checked as a step is.
+
+        The model is the agent's own provider and model, priced under the
+        provider's billing name as model steps are. An agent whose model cannot
+        be resolved here is left to the checks that run with the fork.
+        """
+
+        from cayu.sessions.requests import RunRequest
+
+        controller = self.__verified.controller
+        limits = tuple(
+            limit
+            for limit in (controller.fork_budget_limit, controller.total_budget_limit)
+            if limit is not None
+        )
+        if not controller.allow_model_runs:
+            return False
+        try:
+            target = self.__app.resolve_run_model_target(
+                RunRequest(agent_name=agent_name, messages=[])
+            )
+            provider = self.__app.get_provider(target.provider_name)
+        except (LookupError, RuntimeError, ValueError):
+            # Such as an agent registered before any provider; a run says why.
+            return False
+        provider_name = provider.billing_provider_name or target.provider_name
+        return any(
+            budget_pricing_preflight_error(
+                limit.pricing,
+                provider_name=provider_name,
+                model=target.model,
+                currency=limit.currency,
+            )
+            is not None
+            for limit in limits
+        )
 
     async def fork(self, request: ForkSessionRequest) -> AsyncIterator[Event]:
         """Fork one host session with this controller's overlay."""

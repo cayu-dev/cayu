@@ -32,6 +32,7 @@ from cayu._validation import (
 from cayu.applications import CayuApp
 from cayu.approvals.actors import ResolutionActor, ResolutionActorSource
 from cayu.budgets.base import BudgetLimit, BudgetReservation
+from cayu.budgets.pricing import PriceBook, load_price_book
 from cayu.events import EventType
 from cayu.fork_controllers import (
     FORK_CONTROLLER_READ_DEFAULT_BYTES,
@@ -655,6 +656,7 @@ _FORK_BUDGET_VARIABLES = (
     FORK_CONTROLLER_FORK_RESERVATION_OUTPUT_TOKENS_VARIABLE,
 )
 FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE = "CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD"
+FORK_CONTROLLER_PRICE_BOOK_VARIABLE = "CAYU_FORK_CONTROLLER_PRICE_BOOK"
 #: The variables ``fork_controller_from_environment`` reads, all reserved for it.
 FORK_CONTROLLER_ENVIRONMENT_VARIABLES = (
     FORK_CONTROLLER_NAME_VARIABLE,
@@ -665,6 +667,7 @@ FORK_CONTROLLER_ENVIRONMENT_VARIABLES = (
     FORK_CONTROLLER_ALLOW_MODEL_RUNS_VARIABLE,
     *_FORK_BUDGET_VARIABLES,
     FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE,
+    FORK_CONTROLLER_PRICE_BOOK_VARIABLE,
 )
 #: A controller enrolled from the environment acts as ``fork-controller:<name>``.
 ENVIRONMENT_FORK_CONTROLLER_SUBJECT_PREFIX = "fork-controller:"
@@ -692,11 +695,41 @@ def _environment_names(raw: str, variable: str, *, allow_empty: bool) -> tuple[s
     return names
 
 
-def _environment_fork_budget_limit(configured: Mapping[str, str]) -> BudgetLimit | None:
+def _environment_price_book(configured: Mapping[str, str]) -> PriceBook | None:
+    """Load the caps' price book from its path, or nothing to keep the bundled book."""
+
+    if FORK_CONTROLLER_PRICE_BOOK_VARIABLE not in configured:
+        return None
+    path = configured[FORK_CONTROLLER_PRICE_BOOK_VARIABLE].strip()
+    if not path:
+        raise ValueError(f"{FORK_CONTROLLER_PRICE_BOOK_VARIABLE} must be a path to a price book.")
+    try:
+        return load_price_book(path)
+    except OSError as exc:
+        raise ValueError(
+            f"{FORK_CONTROLLER_PRICE_BOOK_VARIABLE} cannot be read: {exc.strerror or exc}."
+        ) from None
+    except ValidationError as exc:
+        first = exc.errors()[0]
+        where = ".".join(str(part) for part in first["loc"]) or "the file"
+        raise ValueError(
+            f"{FORK_CONTROLLER_PRICE_BOOK_VARIABLE} is not a valid price book: "
+            f"{where}: {first['msg']}."
+        ) from None
+
+
+def _environment_fork_budget_limit(
+    configured: Mapping[str, str], pricing: PriceBook | None
+) -> BudgetLimit | None:
     """Build the per-fork cap from its three variables, or nothing when none is set."""
 
     present = [name for name in _FORK_BUDGET_VARIABLES if name in configured]
     if not present:
+        if pricing is not None:
+            raise ValueError(
+                f"{FORK_CONTROLLER_PRICE_BOOK_VARIABLE} needs the per-fork cap variables, "
+                "whose cap it prices."
+            )
         return None
     if len(present) != len(_FORK_BUDGET_VARIABLES):
         raise ValueError("The per-fork cap needs all of " + ", ".join(_FORK_BUDGET_VARIABLES) + ".")
@@ -712,6 +745,7 @@ def _environment_fork_budget_limit(configured: Mapping[str, str]) -> BudgetLimit
     try:
         return BudgetLimit.usd(
             configured[FORK_CONTROLLER_FORK_BUDGET_USD_VARIABLE].strip(),
+            pricing=pricing,
             reservation=BudgetReservation(max_input_tokens=tokens[0], max_output_tokens=tokens[1]),
         )
     except (TypeError, ValueError) as exc:
@@ -721,7 +755,10 @@ def _environment_fork_budget_limit(configured: Mapping[str, str]) -> BudgetLimit
 def _environment_total_budget_limit(
     configured: Mapping[str, str], fork_budget_limit: BudgetLimit | None
 ) -> BudgetLimit | None:
-    """Build the controller total from its variable, sharing the per-fork cap's reservation."""
+    """Build the controller total from its variable, sharing the per-fork cap's reservation.
+
+    It shares the per-fork cap's price book too, so both caps price a model alike.
+    """
 
     if FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE not in configured:
         return None
@@ -733,6 +770,7 @@ def _environment_total_budget_limit(
     try:
         return BudgetLimit.usd(
             configured[FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE].strip(),
+            pricing=fork_budget_limit.pricing,
             reservation=fork_budget_limit.reservation,
         )
     except (TypeError, ValueError) as exc:
@@ -751,10 +789,15 @@ def fork_controller_from_environment(
     ``_HOST_TOOLS`` (comma-separated, default none) and ``_ALLOW_MODEL_RUNS``
     (``true`` or ``false``, default ``false``) are optional. ``_ALLOW_MODEL_RUNS=true``
     needs the per-fork cap: ``_FORK_BUDGET_USD`` and the reservation's
-    ``_FORK_RESERVATION_INPUT_TOKENS`` and ``_FORK_RESERVATION_OUTPUT_TOKENS``,
-    priced with Cayu's bundled price book. ``_TOTAL_BUDGET_USD`` optionally caps
-    what all of the controller's forks spend together; it needs the per-fork
-    cap and shares its reservation. The controller acts
+    ``_FORK_RESERVATION_INPUT_TOKENS`` and ``_FORK_RESERVATION_OUTPUT_TOKENS``.
+    The caps are priced with Cayu's bundled price book, or with the book at the
+    path ``_PRICE_BOOK`` names (a JSON file ``load_price_book`` reads, such as
+    one ``dump_price_book`` wrote), which needs the per-fork cap. A model the
+    book does not price, under its provider's billing name or registered name,
+    stops the fork, and the enrollment reports its agent ``model_unpriced``.
+    ``_TOTAL_BUDGET_USD`` optionally caps what all of the controller's forks
+    spend together; it needs the per-fork cap and shares its reservation and
+    price book. The controller acts
     as subject ``fork-controller:<name>``. Any malformed or partial
     configuration raises, and errors never include digests. ``environ``
     replaces ``os.environ``.
@@ -792,7 +835,9 @@ def fork_controller_from_environment(
     if mode not in {item.value for item in ForkControllerMode}:
         raise ValueError(f"{FORK_CONTROLLER_MODE_VARIABLE} must be 'observe'.")
     try:
-        fork_budget_limit = _environment_fork_budget_limit(configured)
+        fork_budget_limit = _environment_fork_budget_limit(
+            configured, _environment_price_book(configured)
+        )
         controller = ForkController(
             name=name,
             subjects=(ENVIRONMENT_FORK_CONTROLLER_SUBJECT_PREFIX + name,),
@@ -867,6 +912,7 @@ __all__ = [
     "FORK_CONTROLLER_HOST_TOOLS_VARIABLE",
     "FORK_CONTROLLER_MODE_VARIABLE",
     "FORK_CONTROLLER_NAME_VARIABLE",
+    "FORK_CONTROLLER_PRICE_BOOK_VARIABLE",
     "FORK_CONTROLLER_TOKENS_VARIABLE",
     "FORK_CONTROLLER_TOKEN_SHA256_VARIABLE",
     "FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE",

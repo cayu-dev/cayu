@@ -189,6 +189,61 @@ def test_a_total_from_the_environment_shares_the_per_fork_reservation() -> None:
         )
 
 
+def test_a_price_book_from_the_environment_prices_both_caps(tmp_path) -> None:
+    from cayu.budgets import ModelPrice, PriceBook, default_price_book, dump_price_book
+
+    book = PriceBook(
+        prices=(
+            ModelPrice.fixed(
+                provider_name="custom-endpoint",
+                model="fake-model",
+                input_per_million=Decimal("1"),
+                output_per_million=Decimal("2"),
+                match="exact",
+            ),
+        )
+    )
+    path = tmp_path / "prices.json"
+    path.write_text(dump_price_book(book))
+    variables = {
+        "CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS": "true",
+        "CAYU_FORK_CONTROLLER_FORK_BUDGET_USD": "2.50",
+        "CAYU_FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS": "200000",
+        "CAYU_FORK_CONTROLLER_FORK_RESERVATION_OUTPUT_TOKENS": "16000",
+        "CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD": "20",
+    }
+    bundled = fork_controller_from_environment(_environment(**variables))
+    assert bundled is not None and bundled.controller.fork_budget_limit is not None
+    assert bundled.controller.fork_budget_limit.pricing == default_price_book()
+
+    configured = fork_controller_from_environment(
+        _environment(**variables, CAYU_FORK_CONTROLLER_PRICE_BOOK=str(path))
+    )
+    assert configured is not None
+    cap, total = configured.controller.fork_budget_limit, configured.controller.total_budget_limit
+    assert cap is not None and total is not None
+    assert cap.pricing == book and total.pricing == book
+
+    with pytest.raises(ValueError, match="PRICE_BOOK needs the per-fork cap variables"):
+        fork_controller_from_environment(_environment(CAYU_FORK_CONTROLLER_PRICE_BOOK=str(path)))
+    with pytest.raises(ValueError, match="PRICE_BOOK cannot be read"):
+        fork_controller_from_environment(
+            _environment(
+                **variables, CAYU_FORK_CONTROLLER_PRICE_BOOK=str(tmp_path / "missing.json")
+            )
+        )
+    invalid = tmp_path / "invalid.json"
+    invalid.write_text('{"prices": []}')
+    with pytest.raises(ValueError, match="PRICE_BOOK is not a valid price book: prices"):
+        fork_controller_from_environment(
+            _environment(**variables, CAYU_FORK_CONTROLLER_PRICE_BOOK=str(invalid))
+        )
+    with pytest.raises(ValueError, match="must be a path to a price book"):
+        fork_controller_from_environment(
+            _environment(**variables, CAYU_FORK_CONTROLLER_PRICE_BOOK=" ")
+        )
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
