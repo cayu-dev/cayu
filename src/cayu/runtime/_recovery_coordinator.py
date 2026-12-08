@@ -7061,6 +7061,9 @@ class RecoveryCoordinator:
                         ),
                     )
                 )
+                recovery_tool_event = _restore_targeted_tool_invocation_event_authority(
+                    recovery_tool_event, tool_call
+                )
                 recovery_tool_event = event_with_execution_profile_authority(
                     recovery_tool_event,
                     execution_profile_snapshot.profile,
@@ -8566,6 +8569,9 @@ class RecoveryCoordinator:
                     registered_agent=registered_agent,
                     tool_calls=[tool_call],
                 ),
+            )
+            recovery_tool_event = _restore_targeted_tool_invocation_event_authority(
+                recovery_tool_event, tool_call
             )
             recovery_tool_event = event_with_execution_profile_authority(
                 recovery_tool_event,
