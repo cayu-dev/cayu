@@ -2215,3 +2215,510 @@ def test_another_refused_job_keeps_clouds_message(
     assert code == 2
     assert output["error"]["code"] == "enrollment_incomplete"
     assert output["error"]["message"] == f"Cayu Cloud API returned HTTP 409: {message}"
+
+
+# `compass model-runs` and `compass probe`: a person allows model runs, and starts each probe.
+_MODEL_RUNS = "/v1/applications/acme-agent/compass/model-runs"
+_ALLOWANCE = {
+    "id": "cmr_1",
+    "application_id": "acme-agent",
+    "state": "on",
+    "fork_budget_usd": "2.50",
+    "total_budget_usd": "20",
+    "allowed_by": "user:person",
+    "allowed_at": "2026-12-08T17:00:00+00:00",
+    "expires_at": "2026-12-15T17:00:00+00:00",
+    "spent_usd": None,
+    "last_probe_at": None,
+    "ended_at": None,
+    "ended_by": None,
+    "end_reason": None,
+    "end_note": None,
+}
+
+
+def test_compass_help_lists_model_runs_and_probe(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as raised:
+        main(["cloud", "compass", "--help"])
+
+    assert raised.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "model-runs" in help_text
+    assert "probe" in help_text
+
+
+def test_model_runs_allow_sends_the_caps_and_expiry_and_prints_clouds_answer(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    allowed = {"model_runs": _ALLOWANCE, "fork_controller": {"name": "compass"}, "service": None}
+    fake = cloud({("PUT", _MODEL_RUNS): [httpx.Response(200, json=allowed)]})
+
+    code, output = _run(
+        [
+            "model-runs",
+            "allow",
+            "acme-agent",
+            "--fork-budget-usd",
+            "2.50",
+            "--total-budget-usd",
+            "20",
+            "--expires-in-hours",
+            "48",
+        ],
+        capsys,
+    )
+
+    assert code == 0
+    assert output["operation"] == "compass.model-runs.allow"
+    assert output["result"] == allowed
+    (request,) = fake.requests
+    assert request.headers["Authorization"] == "Bearer login-token"
+    assert fake.bodies() == [
+        {"fork_budget_usd": "2.50", "total_budget_usd": "20", "expires_in_hours": 48}
+    ]
+
+
+def test_model_runs_allow_leaves_the_expiry_to_cloud(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    allowed = {"model_runs": _ALLOWANCE, "fork_controller": {}, "service": None}
+    fake = cloud({("PUT", _MODEL_RUNS): [httpx.Response(200, json=allowed)]})
+
+    code, _output = _run(
+        ["model-runs", "allow", "acme-agent", "--fork-budget-usd", "1", "--total-budget-usd", "1"],
+        capsys,
+    )
+
+    assert code == 0
+    assert fake.bodies() == [{"fork_budget_usd": "1", "total_budget_usd": "1"}]
+
+
+def test_model_runs_allow_refuses_a_fork_cap_above_the_total_before_sending(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({})
+    caps = ["--fork-budget-usd", "5", "--total-budget-usd", "2"]
+
+    code, output = _run(["model-runs", "allow", "acme-agent", *caps], capsys)
+
+    assert code == 2
+    assert output["error"] == {
+        "category": "invalid_input",
+        "message": (
+            "--fork-budget-usd is the most one fork may spend, so it can't be above "
+            "--total-budget-usd."
+        ),
+    }
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--fork-budget-usd", "0", "--total-budget-usd", "2"],
+        ["--fork-budget-usd", "1.1234567", "--total-budget-usd", "2"],
+        ["--fork-budget-usd", "1e2", "--total-budget-usd", "200"],
+        ["--fork-budget-usd", "1", "--total-budget-usd", "-2"],
+        ["--fork-budget-usd", "1", "--total-budget-usd", "2", "--expires-in-hours", "721"],
+        ["--fork-budget-usd", "1", "--total-budget-usd", "2", "--expires-in-hours", "0"],
+        ["--total-budget-usd", "2"],
+    ],
+)
+def test_model_runs_allow_refuses_caps_and_expiries_cloud_doesnt_take(
+    cloud, options: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({})
+
+    code, output = _run(["model-runs", "allow", "acme-agent", *options], capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == "invalid_input"
+    assert fake.requests == []
+
+
+def test_model_runs_show_and_off_call_the_allowance_route(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shown = {"model_runs": _ALLOWANCE, "history": [_ALLOWANCE]}
+    ended = {
+        "model_runs": None,
+        "ended": {**_ALLOWANCE, "state": "ended", "end_reason": "turned_off"},
+        "service": None,
+    }
+    fake = cloud(
+        {
+            ("GET", _MODEL_RUNS): [httpx.Response(200, json=shown)],
+            ("DELETE", f"{_MODEL_RUNS}?note=Done+probing"): [httpx.Response(200, json=ended)],
+            ("DELETE", _MODEL_RUNS): [httpx.Response(200, json={**ended, "ended": None})],
+        }
+    )
+
+    show_code, show = _run(["model-runs", "show", "acme-agent"], capsys)
+    off_code, off = _run(["model-runs", "off", "acme-agent", "--note", "Done probing"], capsys)
+    again_code, again = _run(["model-runs", "off", "acme-agent"], capsys)
+
+    assert (show_code, off_code, again_code) == (0, 0, 0)
+    assert (show["operation"], show["result"]) == ("compass.model-runs.show", shown)
+    assert (off["operation"], off["result"]) == ("compass.model-runs.off", ended)
+    assert again["result"]["ended"] is None
+    assert [request.method for request in fake.requests] == ["GET", "DELETE", "DELETE"]
+    assert "Idempotency-Key" not in fake.requests[1].headers
+
+
+def test_probe_plan_sends_the_window_under_a_key_for_the_named_agent(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    planned = {"agent": "finder", "plan": {"checkpoints": []}}
+    fake = cloud(
+        {("POST", f"{_AGENT}/probes/plan?agent=finder"): [httpx.Response(200, json=planned)]}
+    )
+
+    code, output = _run(
+        [
+            "probe",
+            "plan",
+            "acme-agent",
+            "--start",
+            "2026-12-01T00:00:00Z",
+            "--end",
+            "2026-12-08T00:00:00+00:00",
+            "--limit",
+            "5",
+            "--agent",
+            "finder",
+        ],
+        capsys,
+    )
+
+    assert code == 0
+    assert output["operation"] == "compass.probe.plan"
+    assert output["result"] == planned
+    key = output["idempotency_key"]
+    assert key.startswith("compass-probe.plan-")
+    (request,) = fake.requests
+    assert request.headers["Idempotency-Key"] == key
+    assert fake.bodies() == [
+        {"start": "2026-12-01T00:00:00+00:00", "end": "2026-12-08T00:00:00+00:00", "limit": 5}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("window", "message"),
+    [
+        (
+            ["--start", "2026-12-08T00:00:00Z", "--end", "2026-12-01T00:00:00Z"],
+            "--start must be before --end.",
+        ),
+        (["--start", "2026-12-01T00:00:00", "--end", "2026-12-08T00:00:00Z"], "time zone"),
+        (["--start", "yesterday", "--end", "2026-12-08T00:00:00Z"], "ISO 8601"),
+    ],
+)
+def test_probe_plan_refuses_a_window_compass_cant_read(
+    cloud, capsys: pytest.CaptureFixture[str], window: list[str], message: str
+) -> None:
+    fake = cloud({})
+
+    code, output = _run(["probe", "plan", "acme-agent", *window], capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == "invalid_input"
+    assert message in output["error"]["message"]
+    assert fake.requests == []
+
+
+def test_probe_run_sends_compass_probe_run_options_as_request_fields(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    started = {"agent": "finder", "probe": {"probe_id": "prb_1", "state": "queued"}}
+    fake = cloud({("POST", f"{_AGENT}/probes"): [httpx.Response(202, json=started)]})
+
+    code, output = _run(
+        [
+            "probe",
+            "run",
+            "acme-agent",
+            "ses_1",
+            "--kind",
+            "variant",
+            "--cursor",
+            "12",
+            "--instructions",
+            "Check the ledger before filing.",
+            "--model",
+            "model-b",
+            "--fact",
+            "The ledger closes at 5 PM.",
+            "--fact",
+            "Refunds post the next day.",
+            "--host-tool",
+            "ledger.read",
+            "--trials",
+            "4",
+            "--fixed-if",
+            "ledger",
+            "--role",
+            "failure",
+            "--finish",
+            "Say what you do next.",
+            "--answer-format",
+            "ANSWER: (?P<answer>.+)",
+            "--attach-to",
+            "fnd_1",
+            "--idempotency-key",
+            "probe-1",
+        ],
+        capsys,
+    )
+
+    assert code == 0
+    assert output["operation"] == "compass.probe.run"
+    assert output["result"] == started
+    assert output["idempotency_key"] == "probe-1"
+    (request,) = fake.requests
+    assert request.headers["Idempotency-Key"] == "probe-1"
+    assert fake.bodies() == [
+        {
+            "source_session_id": "ses_1",
+            "kind": "variant",
+            "cursor": 12,
+            "instructions": "Check the ledger before filing.",
+            "model": "model-b",
+            "facts": ["The ledger closes at 5 PM.", "Refunds post the next day."],
+            "host_tools": ["ledger.read"],
+            "trials": 4,
+            "fixed_if": "ledger",
+            "role": "failure",
+            "finish": "Say what you do next.",
+            "answer_format": "ANSWER: (?P<answer>.+)",
+            "attach_to": "fnd_1",
+        }
+    ]
+
+
+def test_probe_run_of_an_investigation_sends_only_what_was_given(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    started = {"agent": "finder", "probe": {"probe_id": "prb_2"}}
+    fake = cloud({("POST", f"{_AGENT}/probes"): [httpx.Response(202, json=started)]})
+
+    code, output = _run(
+        ["probe", "run", "acme-agent", "ses_1", "--kind", "investigation", "--question", "Why?"],
+        capsys,
+    )
+
+    assert code == 0
+    assert output["idempotency_key"].startswith("compass-probe.run-")
+    assert fake.bodies() == [
+        {"source_session_id": "ses_1", "kind": "investigation", "question": "Why?"}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (["--kind", "investigation"], "An investigation asks a question: give --question."),
+        (
+            ["--kind", "variant", "--instructions", "x"],
+            "A variant reruns one step: give --cursor, the step's checkpoint.",
+        ),
+        (
+            ["--kind", "investigation", "--question", "q", *["--fact", "f"] * 21],
+            "Give --fact at most 20 times.",
+        ),
+    ],
+)
+def test_probe_run_refuses_a_request_compass_cant_run_before_sending(
+    cloud, capsys: pytest.CaptureFixture[str], options: list[str], message: str
+) -> None:
+    fake = cloud({})
+
+    code, output = _run(["probe", "run", "acme-agent", "ses_1", *options], capsys)
+
+    assert code == 2
+    assert output["error"] == {"category": "invalid_input", "message": message}
+    assert fake.requests == []
+
+
+def test_probe_run_takes_one_outcome_rule(cloud, capsys: pytest.CaptureFixture[str]) -> None:
+    fake = cloud({})
+    rules = ["--fixed-if", "a", "--kept-if", "b"]
+
+    code, output = _run(
+        ["probe", "run", "acme-agent", "ses_1", "--kind", "variant", "--cursor", "3", *rules],
+        capsys,
+    )
+
+    assert code == 2
+    assert output["error"]["category"] == "invalid_input"
+    assert fake.requests == []
+
+
+def test_probe_show_reads_one_probe(cloud, capsys: pytest.CaptureFixture[str]) -> None:
+    probe = {"agent": "finder", "probe": {"probe_id": "prb/1", "cost": None}}
+    cloud({("GET", f"{_AGENT}/probes/prb%2F1"): [httpx.Response(200, json=probe)]})
+
+    code, output = _run(["probe", "show", "acme-agent", "prb/1"], capsys)
+
+    assert code == 0
+    assert (output["operation"], output["result"]) == ("compass.probe.show", probe)
+
+
+_ALLOW = (
+    "`cayu cloud compass model-runs allow acme-agent --fork-budget-usd AMOUNT "
+    "--total-budget-usd AMOUNT`"
+)
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "message"),
+    [
+        (
+            403,
+            "person_required",
+            "Only a person signed in with `cayu cloud login` may plan, start or read a Compass "
+            "probe; an API key, or an Agent's or Compass's own credentials, can't.",
+        ),
+        (
+            403,
+            "developer_required",
+            "Only a developer or an administrator of the Organization may plan, start or read "
+            "a Compass probe; a member can't.",
+        ),
+        (
+            409,
+            "model_runs_not_allowed",
+            "Compass may not run the model on Agent acme-agent now: no allowance is on, or it "
+            "ended when it expired or its total was spent. A signed-in developer or admin "
+            f"allows it with {_ALLOW}; `cayu cloud compass model-runs show acme-agent` shows "
+            "the last allowance and how it ended. If one was just allowed, Compass may not "
+            "have seen it yet: `cayu cloud compass verify acme-agent --wait` has it check "
+            "again.",
+        ),
+        (
+            409,
+            "probes_unsupported",
+            "This Organization's Compass doesn't run probes yet, so nothing was planned or "
+            "started. It does once it runs a Compass release that serves them.",
+        ),
+        (
+            409,
+            "model_unpriced",
+            "The model the agent in Agent acme-agent runs on has no price, so its fork caps "
+            "can't hold a fork's spend, and Compass doesn't fork it. Cayu Cloud said: Why "
+            "it is not.",
+        ),
+        (
+            409,
+            "not_forkable",
+            "Agent acme-agent says the agent can't be forked now, so Compass doesn't start a "
+            "probe on it. Cayu Cloud said: Why it is not.",
+        ),
+        (
+            422,
+            "agent_required",
+            "Agent acme-agent's Compass enrollment watches several agents: name the one to "
+            "probe with --agent NAME.",
+        ),
+    ],
+)
+def test_a_refused_probe_says_why_in_plain_words_and_keeps_code_and_key(
+    cloud, capsys: pytest.CaptureFixture[str], status: int, code: str, message: str
+) -> None:
+    detail = {"code": code, "message": "Why it is not."}
+    cloud({("POST", f"{_AGENT}/probes"): [httpx.Response(status, json={"detail": detail})]})
+
+    exit_code, output = _run(
+        [
+            "probe",
+            "run",
+            "acme-agent",
+            "ses_1",
+            "--kind",
+            "investigation",
+            "--question",
+            "Why?",
+            "--idempotency-key",
+            "probe-1",
+        ],
+        capsys,
+    )
+
+    assert exit_code == 2
+    assert output["error"] == {
+        "category": "api_request_rejected",
+        "code": code,
+        "idempotency_key": "probe-1",
+        "message": message,
+    }
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "message"),
+    [
+        (
+            403,
+            "person_required",
+            "Only a person signed in with `cayu cloud login` may allow or turn off Compass "
+            "model runs; an API key, or an Agent's or Compass's own credentials, can't.",
+        ),
+        (
+            409,
+            "compass_not_enrolled",
+            "Agent acme-agent isn't enrolled in Compass, or its fork controller isn't "
+            "Compass's, so Compass can't be allowed to run the model on it. Enroll it first: "
+            "`cayu cloud compass enroll acme-agent --agent NAME`.",
+        ),
+        # Refusals with nothing to add keep Cloud's code and message.
+        (409, "service_busy", "Cayu Cloud API returned HTTP 409: Why it is not."),
+        (422, "fork_budget_above_total", "Cayu Cloud API returned HTTP 422: Why it is not."),
+        (422, "invalid_expiry", "Cayu Cloud API returned HTTP 422: Why it is not."),
+        (503, "compass_unavailable", "Cayu Cloud API returned HTTP 503: Why it is not."),
+    ],
+)
+def test_a_refused_allowance_reports_its_code_and_what_to_do(
+    cloud, capsys: pytest.CaptureFixture[str], status: int, code: str, message: str
+) -> None:
+    detail = {"code": code, "message": "Why it is not."}
+    cloud({("PUT", _MODEL_RUNS): [httpx.Response(status, json={"detail": detail})]})
+
+    exit_code, output = _run(
+        ["model-runs", "allow", "acme-agent", "--fork-budget-usd", "1", "--total-budget-usd", "2"],
+        capsys,
+    )
+
+    assert exit_code == 2
+    assert output["error"] == {
+        "category": "api_request_rejected",
+        "code": code,
+        "message": message,
+    }
+
+
+@pytest.mark.parametrize(
+    ("arguments", "route", "category"),
+    [
+        (
+            ["model-runs", "show", "acme-agent"],
+            ("GET", _MODEL_RUNS),
+            "compass_model_runs_unavailable",
+        ),
+        (
+            ["probe", "show", "acme-agent", "prb_1"],
+            ("GET", f"{_AGENT}/probes/prb_1"),
+            "compass_probes_unavailable",
+        ),
+    ],
+)
+def test_an_older_cloud_says_it_has_no_model_runs_or_probes(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+    route: tuple[str, str],
+    category: str,
+) -> None:
+    cloud({route: [httpx.Response(404, json={"detail": "Not Found"})]})
+
+    code, output = _run(arguments, capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == category

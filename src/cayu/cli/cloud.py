@@ -68,6 +68,8 @@ from cayu.cli._cloud_cli_sign_in import (
 )
 from cayu.cli._cloud_compass import CompassWriteError, add_compass_parser, compass_command
 from cayu.cli._cloud_compass_grants import WRITES as COMPASS_GRANT_WRITES
+from cayu.cli._cloud_compass_probes import MODEL_RUNS_WRITES as COMPASS_MODEL_RUNS_WRITES
+from cayu.cli._cloud_compass_probes import PROBE_WRITES as COMPASS_PROBE_WRITES
 from cayu.cli._cloud_compound import MISSION_WRITES as COMPOUND_MISSION_WRITES
 from cayu.cli._cloud_compound import add_compound_parser, compound_command
 from cayu.cli._cloud_compound_pull import ChangePullError
@@ -280,6 +282,8 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
     ("compass", "findings", "accept"): "agent_slug",
     ("compass", "findings", "dismiss"): "agent_slug",
     **{("compass", "grants", action): "agent_slug" for action in COMPASS_GRANT_WRITES},
+    **{("compass", "model-runs", action): "agent_slug" for action in COMPASS_MODEL_RUNS_WRITES},
+    **{("compass", "probe", action): "agent_slug" for action in COMPASS_PROBE_WRITES},
     ("compound", "start"): "agent",
     ("compound", "evaluation", "set"): "agent",
     # A mission belongs to one Organization, which a change to it acts in.

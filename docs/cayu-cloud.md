@@ -62,8 +62,8 @@ top-level commands are:
 - `activity status` to [read how Cloud reads an Agent's activity](#clouds-activity-reader);
 - `sessions chains|chain-check` to [read the event-chain hashes Cloud keeps for an Agent's
   sessions and check the Agent against them](#session-chain-hashes-kept-by-cloud);
-- `compass agents|show|enroll|disable|verify|pass|passes|job|missions|findings|grants` for
-  [Compass](#compass);
+- `compass agents|show|enroll|disable|verify|pass|passes|job|missions|findings|grants|model-runs|probe`
+  for [Compass](#compass);
 - `compound start|readiness|evaluation|approve-plan|list|status|watch|steer|pause|resume|stop|requests|candidates|decisions|changes`
   for [Compound missions](#compound-missions);
 - `console list|insights|activity|create|rename|delete|show|stop|retry|wake|preview|instruct|answer|events|diff|restore|source|pull|push|deploy|pull-request|deploy-merged`
@@ -1744,6 +1744,7 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `service destroy|pause|redeploy|restart|resume|sleep|wake`, `env set|unset`,
 `settings set|unset`, `schedule run`, `compass enroll|disable|verify|pass`,
 `compass findings accept|dismiss`, `compass grants propose|approve|reject|revoked|keep`,
+`compass model-runs allow|off`, `compass probe plan|run`,
 `eval run|baseline`, `eval runs cancel`,
 `api-keys create|revoke`, `team invite|revoke|set-role|remove|set-agent-people`, `reach end|rotate`,
 `gateway keys create|rotate|restrict|revoke`,
@@ -4824,6 +4825,12 @@ cayu cloud compass grants list my-agent --status proposed
 cayu cloud compass grants approve my-agent PROPOSAL
 cayu cloud compass passes list my-agent --all
 cayu cloud compass missions my-agent
+cayu cloud compass model-runs allow my-agent --fork-budget-usd 2.50 --total-budget-usd 20
+cayu cloud compass probe plan my-agent --start 2026-12-01T00:00:00Z --end 2026-12-08T00:00:00Z
+cayu cloud compass probe run my-agent SESSION --kind variant --cursor 12 \
+  --instructions "Check the ledger before filing." --fixed-if "ledger"
+cayu cloud compass probe show my-agent PROBE
+cayu cloud compass model-runs off my-agent --note "Done probing"
 cayu cloud compass disable my-agent
 ```
 
@@ -4871,7 +4878,7 @@ member is refused with `code` `developer_required`. They mirror Cloud's operator
   per Agent. Once an Agent watches several agents, Cloud refuses a single
   `agent` with `agents_required`.
 - **Idempotency.** `enroll`, `verify`, `pass`, `findings accept`,
-  `findings dismiss` and the `grants` decisions take `--idempotency-key`. Without one the command chooses a
+  `findings dismiss`, the `grants` decisions and `probe plan|run` take `--idempotency-key`. Without one the command chooses a
   key and prints it as `idempotency_key`, on an error too, so a write whose
   answer was lost (`compass_outcome_unknown`) can be repeated with it.
 - **Jobs.** `verify` and `pass` print the first job Compass queued, with one per
@@ -4949,6 +4956,43 @@ member is refused with `code` `developer_required`. They mirror Cloud's operator
   refused with `proposal_changed` and the proposal's `status` as it is now. A
   Compass from before grant proposals answers `compass_revision_unsupported`,
   and a Cloud release from before them `compass_grants_unavailable`.
+- **Model runs.** An enrollment never lets Compass run the model, and a probe
+  does, so a developer or admin signed in with `cayu cloud login` allows it on
+  one Agent as its own action: `model-runs allow AGENT --fork-budget-usd AMOUNT
+  --total-budget-usd AMOUNT` sets the most one fork may spend and the most all
+  of Compass's forks may spend together (US dollars, the fork's at most the
+  total, at most 6 decimal places), and `--expires-in-hours N` how long it lasts
+  (1 to 720, a week by default). Allowing again replaces the allowance that is
+  on. It ends on its own at its expiry or once its probes have spent the total,
+  and `model-runs off AGENT [--note TEXT]` ends it now; with none on, nothing
+  changes. Allowing and turning off each restart the Agent's live service once,
+  and the Cayu runtime holds both caps inside the Agent before every model
+  step. `model-runs show AGENT` prints the allowance on now (`model_runs`, null
+  when none is) and every allowance, newest first (`history`), with who allowed
+  it, when it expires, what its probes spent as Cloud last read it
+  (`spent_usd`), and how it ended (`end_reason`: `turned_off`, `expired`,
+  `total_spent`, `replaced` or `enrollment_ended`). An API key may read the
+  allowances but not change them.
+- **Probes.** A probe investigates one step of a session, or reruns it with a
+  change in trials beside a control arm, in forks of the session. Every probe
+  command needs a developer or admin signed in as a person: Cloud names that
+  person to Compass as who started the probe, and refuses an API key or an
+  Agent's credentials with `person_required`. `probe plan AGENT --start TIME
+  --end TIME [--limit N]` ranks the steps in the window worth probing, with a
+  suggested kind and question for each, and spends nothing. `probe run AGENT
+  SESSION --kind investigation|variant` starts one, and needs model runs
+  allowed on the Agent; it takes the options of Compass's own `compass probe
+  run`: `--cursor` (the step's checkpoint, needed for a variant), `--question`
+  (needed for an investigation), `--instructions`, `--model`, `--fact` and
+  `--host-tool` (each repeatable, at most 20), `--trials` (1 to 20 in each arm,
+  3 by default), one of `--fixed-if`, `--fixed-unless`, `--kept-if` and
+  `--kept-unless` (the last two make it a guard), `--role failure|guard`,
+  `--finish`, `--answer-format` and `--attach-to FINDING`, which attaches the
+  probe to that finding once it has run. Both take `--agent NAME` for an
+  enrollment that watches several agents (refused with `agent_required`
+  without it). `probe show AGENT PROBE` reads one probe, or one trial by its
+  fork id: its state and result, who started it, what it cost, and each arm's
+  trials for a variant. Scheduled passes and missions never start a probe.
 - **Missions.** `missions` lists the Compound missions Compass made ready and
   why Cloud starts none now, if it doesn't. Cloud starts them on its own, and
   each waits for a person to approve its plan before it spends anything.
@@ -4971,6 +5015,8 @@ member is refused with `code` `developer_required`. They mirror Cloud's operator
 
 A refusal exits `2` with Cloud's `code` and message, for example
 `no_objectives`, `invalid_settings`, `not_enrolled`, `fork_controller_conflict`,
+`fork_budget_above_total`, `invalid_expiry`, `service_busy`, `cost_budget_unpriced`,
+`invalid_probe_request`, `invalid_request`,
 `enrollment_incomplete` (repeat the same enroll, or disable), `agents_required`,
 `agent_not_watched`, `no_alias_keyring`, `compass_disabled`, `compass_paused` or
 `compass_unavailable`.
@@ -4979,6 +5025,15 @@ message saying what to check.
 `verify` or `pass` on a disabled enrollment is refused with `disabled`: the message says the
 enrollment is disabled and that `cayu cloud compass enroll AGENT --agent NAME` enables it again,
 since enrolling a disabled Agent makes a new enrollment.
+`model-runs` and `probe` say these refusals in their own words, keeping the `code`:
+`person_required` (sign in with `cayu cloud login`; an API key can't),
+`developer_required` (a member can't), `compass_not_enrolled` (enroll the Agent before
+allowing model runs), `model_runs_not_allowed` (no allowance is on: the message gives the
+`model-runs allow` and `model-runs show` commands, and `compass verify AGENT --wait` for one
+Compass hasn't seen yet), `model_unpriced` and `not_forkable` (the Agent says the agent can't
+be forked, with Cloud's reason), `probes_unsupported` (the Organization's Compass doesn't run
+probes yet) and `agent_required`. A Cloud release from before model runs or probes answers
+`compass_model_runs_unavailable` or `compass_probes_unavailable`.
 
 ### While Compass or Compound starts
 
