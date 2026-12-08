@@ -26,7 +26,9 @@ finds, which covers entries that were edited, retired or fixed since::
     )
     result = await maintenance.run()
 
-Run it from a scheduled task or worker; it holds no state between runs. Each producer
+Run it from a scheduled task or worker; it holds no state between runs.
+``run_knowledge_flag_maintenance_worker(maintenance, stop, interval_seconds=...)`` is the
+loop for a ``cayu worker`` entrypoint. Each producer
 owns its reason codes: the pass resolves a flag only for a reason its producer owns, and
 only after a complete check. Reason codes must therefore be unique to one producer of one
 pass.
@@ -34,8 +36,10 @@ pass.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import logging
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -55,6 +59,7 @@ from cayu.knowledge.flags import (
 from cayu.knowledge.maintenance import (
     MAX_KNOWLEDGE_MAINTENANCE_ROUTING_BYTES,
     MAX_KNOWLEDGE_MAINTENANCE_ROUTING_SIGNALS,
+    KnowledgeContradictionEvidence,
     KnowledgeMaintenanceCandidateSignal,
     KnowledgeMaintenanceRouter,
     KnowledgeMaintenanceRouterConfig,
@@ -70,7 +75,8 @@ from cayu.knowledge.scopes import KnowledgeAccessScope
 from cayu.knowledge.search import KnowledgeListQuery, encode_knowledge_list_cursor
 from cayu.notices import NoticeSeverity, NoticeStore
 
-FindingKind = Literal["exact_reference", "expiry", "low_usage"]
+_LOG = logging.getLogger(__name__)
+FindingKind = Literal["exact_reference", "contradiction", "expiry", "low_usage"]
 _ROUTE_CHUNK = MAX_KNOWLEDGE_MAINTENANCE_SOURCES
 # Omissions that mean the finding was checked and doesn't hold (the revision changed, left
 # the scope or stopped being active, or the threshold isn't met). Any other omission is a
@@ -90,9 +96,11 @@ class KnowledgeFlagFinding(BaseModel):
     """One revision a producer found may be out of date, with what the flag says.
 
     ``kind`` is how the router confirms it: ``exact_reference`` checks only that the
-    revision is current and active; ``expiry`` also checks the entry's ``expires_at`` is
-    at or before ``threshold_at``; ``low_usage`` checks the entry was created, revised and
-    last used at or before ``threshold_at``.
+    revision is current and active; ``contradiction`` does the same for a revision that
+    outside data contradicts, and requires ``evidence``, which the flag's text ends with;
+    ``expiry`` also checks the entry's ``expires_at`` is at or before ``threshold_at``;
+    ``low_usage`` checks the entry was created, revised and last used at or before
+    ``threshold_at``.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -104,6 +112,7 @@ class KnowledgeFlagFinding(BaseModel):
     severity: NoticeSeverity = "warning"
     kind: FindingKind = "exact_reference"
     threshold_at: datetime | None = None
+    evidence: KnowledgeContradictionEvidence | None = None
 
     @field_validator("reason")
     @classmethod
@@ -112,9 +121,20 @@ class KnowledgeFlagFinding(BaseModel):
 
     @model_validator(mode="after")
     def validate_threshold(self) -> KnowledgeFlagFinding:
-        if (self.kind == "exact_reference") != (self.threshold_at is None):
+        if (self.kind in ("exact_reference", "contradiction")) != (self.threshold_at is None):
             raise ValueError("threshold_at is required for expiry and low_usage findings only.")
+        if (self.kind == "contradiction") != (self.evidence is not None):
+            raise ValueError("evidence is required for contradiction findings only.")
         return self
+
+    @property
+    def flag_text(self) -> str | None:
+        """The flag's text: the finding's own, then the contradicting evidence."""
+
+        if self.evidence is None:
+            return self.text
+        cited = f"Contradicted by {self.evidence.source}: {self.evidence.summary}"
+        return cited if self.text is None else f"{self.text}\n{cited}"
 
 
 class KnowledgeFlagScan(BaseModel):
@@ -215,6 +235,12 @@ class KnowledgeFlagMaintenance:
             ),
         )
 
+    @property
+    def producer_ids(self) -> tuple[str, ...]:
+        """The ids of the producers this pass runs, in order."""
+
+        return tuple(producer.id for producer in self._producers)
+
     async def run(self, *, now: datetime | None = None) -> KnowledgeFlagMaintenanceResult:
         """Scan with every producer, then raise and resolve flags. Safe to repeat."""
 
@@ -238,7 +264,7 @@ class KnowledgeFlagMaintenance:
         confirmed, rejected, unchecked = await self._route(found, at)
         raised = [
             await raise_knowledge_flag(
-                self._writer, f.ref, f.reason, f.title, text=f.text, severity=f.severity
+                self._writer, f.ref, f.reason, f.title, text=f.flag_text, severity=f.severity
             )
             for f in confirmed
         ]
@@ -347,6 +373,7 @@ class KnowledgeFlagMaintenance:
                 reason_code=finding.reason,
                 observed_at=at,
                 threshold_at=finding.threshold_at,
+                evidence=finding.evidence,
             )
             for identity, (producer, finding) in part.items()
         )
@@ -376,6 +403,47 @@ class KnowledgeFlagMaintenance:
             else:
                 cut.append(identity)
         return confirmed, rejected, cut
+
+
+async def run_knowledge_flag_maintenance_worker(
+    maintenance: KnowledgeFlagMaintenance,
+    stop: asyncio.Event,
+    *,
+    interval_seconds: float,
+    on_result: Callable[[KnowledgeFlagMaintenanceResult], object] | None = None,
+) -> None:
+    """Run ``maintenance`` every ``interval_seconds`` until ``stop`` is set.
+
+    The same contract as ``run_storage_retention_worker``: a worker entrypoint with the
+    ``(app, stop)`` signature wraps this loop (``cayu worker``), and nothing starts it
+    implicitly. A pass with no producers has nothing to check, so the loop returns at
+    once. A failed pass is logged and retried on the next interval; ``on_result`` (sync
+    or async) receives every result.
+    """
+
+    if not isinstance(maintenance, KnowledgeFlagMaintenance):
+        raise TypeError("maintenance must be a KnowledgeFlagMaintenance.")
+    if isinstance(interval_seconds, bool) or not isinstance(interval_seconds, int | float):
+        raise TypeError("interval_seconds must be a number.")
+    if not 1 <= float(interval_seconds) <= 7 * 86_400:
+        raise ValueError("interval_seconds must be between 1 second and 7 days.")
+    if not maintenance.producer_ids:
+        _LOG.info("Knowledge flag maintenance has no producers; not running.")
+        return
+    while not stop.is_set():
+        try:
+            result = await maintenance.run()
+        except Exception:
+            _LOG.exception("Knowledge flag maintenance pass failed.")
+        else:
+            if on_result is not None:
+                outcome = on_result(result)
+                if asyncio.iscoroutine(outcome):
+                    await outcome
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=float(interval_seconds))
+        except TimeoutError:
+            continue
 
 
 async def _active_entries(
@@ -494,5 +562,6 @@ __all__ = [
     "KnowledgeFlagProducer",
     "KnowledgeFlagScan",
     "LookupTotals",
+    "run_knowledge_flag_maintenance_worker",
     "unused_knowledge",
 ]

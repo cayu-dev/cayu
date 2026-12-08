@@ -55,6 +55,13 @@ from cayu.embeddings import (
 from cayu.environments.base import Environment, EnvironmentSpec
 from cayu.evals.testing import ScriptedModelProvider
 from cayu.events import EventType
+from cayu.knowledge.at_use import (
+    KNOWLEDGE_FLAG_NOTE,
+    KNOWLEDGE_FLAGS_UNAVAILABLE_NOTE,
+    knowledge_flags_scope,
+)
+from cayu.knowledge.flags import raise_knowledge_flag
+from cayu.knowledge.records import KnowledgeRevisionRef
 from cayu.memory.attribution import MemoryAttributionBounds
 from cayu.memory.base import (
     AutomaticRecallPolicy,
@@ -66,6 +73,7 @@ from cayu.memory.base import (
 )
 from cayu.memory.context import (
     _AUTOMATIC_RECALL_NOTICE,
+    _RECALL_FLAGS_OMITTED_NOTE,
     AutomaticRecallContextPolicy,
     AutomaticRecallSourceConfig,
     _bounded_gather,
@@ -103,6 +111,7 @@ from cayu.messages import (
     copy_message,
     copy_message_part,
 )
+from cayu.notices import InMemoryNoticeStore
 from cayu.providers.base import (
     InputTokenCountConfidence,
     InputTokenCountMethod,
@@ -6813,3 +6822,278 @@ def test_history_projection_does_not_repair_invalid_recall_anchors(index: Any) -
     assert projected["automatic_recall"]["anchor_transcript_index"] == (
         -1 if type(index) is int else index
     )
+
+
+class _FailingNoticeStore(InMemoryNoticeStore):
+    async def _list_prefixed(self, *args, **kwargs):
+        raise RuntimeError("notice store is down")
+
+
+async def _recall_manifest(notices: Any, *, policy: AutomaticRecallContextPolicy | None = None):
+    sessions, knowledge, session, messages = await _fixture()
+    request = _request(sessions=sessions, knowledge=knowledge, session=session, messages=messages)
+    with knowledge_flags_scope(notices):
+        result = await (policy or _policy()).build_with_checkpoint(request, checkpoint=None)
+    return result
+
+
+def test_recall_output_is_byte_identical_when_no_flags_are_raised() -> None:
+    async def run() -> None:
+        plain = await _recall_manifest(None)
+        with_store = await _recall_manifest(InMemoryNoticeStore())
+        assert _manifest(with_store) == _manifest(plain)
+        # The situation hash covers the recall time; everything else is the same.
+        assert {
+            key: value
+            for key, value in with_store.checkpoint["automatic_recall"]["projection"].items()
+            if key != "situation_sha256"
+        } == {
+            key: value
+            for key, value in plain.checkpoint["automatic_recall"]["projection"].items()
+            if key != "situation_sha256"
+        }
+        assert "May be out of date" not in _manifest(plain)
+
+    asyncio.run(run())
+
+
+def test_recall_marks_a_flagged_revision_with_the_tools_wording() -> None:
+    async def run() -> None:
+        notices = InMemoryNoticeStore()
+        ref = KnowledgeRevisionRef(entry_id="atlas-release", revision=1)
+        await raise_knowledge_flag(
+            notices, ref, "date_moved", "Release date moved", text="The plan now says Monday."
+        )
+        # A flag on another revision marks nothing.
+        await raise_knowledge_flag(
+            notices, KnowledgeRevisionRef(entry_id="atlas-release", revision=2), "old", "Other"
+        )
+        result = await _recall_manifest(notices)
+        manifest = _manifest(result)
+        assert "May be out of date: Release date moved The plan now says Monday." in manifest
+        assert json.dumps(KNOWLEDGE_FLAG_NOTE)[1:-1] in manifest
+        assert "Other" not in manifest
+        assert "Atlas release evidence says Friday." in manifest
+
+        # The frozen projection carries the flags, so the next step renders the same text
+        # without another lookup.
+        sessions, knowledge, session, messages = await _fixture()
+        again = await _policy().build_with_checkpoint(
+            _request(
+                sessions=sessions,
+                knowledge=knowledge,
+                session=session,
+                messages=[*messages, Message.text("assistant", "tool round")],
+                step=2,
+            ),
+            checkpoint=result.checkpoint,
+        )
+        assert _manifest(again) == manifest
+
+    asyncio.run(run())
+
+
+def test_recall_does_not_mark_a_confirmed_revision() -> None:
+    async def run() -> None:
+        notices = InMemoryNoticeStore()
+        flag = await raise_knowledge_flag(
+            notices,
+            KnowledgeRevisionRef(entry_id="atlas-release", revision=1),
+            "date_moved",
+            "Release date moved",
+        )
+        await notices.acknowledge_notice(flag.notice.key, flag.notice.occurrence, by="ada")
+        assert _manifest(await _recall_manifest(notices)) == _manifest(await _recall_manifest(None))
+
+    asyncio.run(run())
+
+
+def test_recall_still_delivers_knowledge_when_the_flag_lookup_fails() -> None:
+    async def run() -> None:
+        manifest = _manifest(await _recall_manifest(_FailingNoticeStore()))
+        assert "Atlas release evidence says Friday." in manifest
+        assert json.dumps(KNOWLEDGE_FLAGS_UNAVAILABLE_NOTE)[1:-1] in manifest
+        assert "May be out of date:" not in manifest
+
+    asyncio.run(run())
+
+
+def test_recall_flags_can_be_turned_off() -> None:
+    async def run() -> None:
+        notices = InMemoryNoticeStore()
+        await raise_knowledge_flag(
+            notices,
+            KnowledgeRevisionRef(entry_id="atlas-release", revision=1),
+            "date_moved",
+            "Release date moved",
+        )
+        policy = AutomaticRecallContextPolicy(
+            admission_policy=_admission(),
+            fusion_config=_fusion(
+                KNOWLEDGE_LEXICAL_CHANNEL, KNOWLEDGE_SEMANTIC_CHANNEL, TRANSCRIPT_LEXICAL_CHANNEL
+            ),
+            sources=AutomaticRecallSourceConfig(knowledge_namespace="project:cayu"),
+            show_knowledge_flags=False,
+        )
+        assert "show_knowledge_flags" not in _policy().configuration_material()
+        assert policy.configuration_material()["show_knowledge_flags"] is False
+        assert "May be out of date" not in _manifest(await _recall_manifest(notices, policy=policy))
+
+    asyncio.run(run())
+
+
+async def _flag(notices: InMemoryNoticeStore, entry_id: str, *, count: int = 3) -> None:
+    for index in range(count):
+        await raise_knowledge_flag(
+            notices,
+            KnowledgeRevisionRef(entry_id=entry_id, revision=1),
+            f"check_{index}",
+            f"Check {index} found a change",
+            text="The source this entry rests on changed. " * 20,
+        )
+
+
+def _knowledge_only_policy(delta_policy: MemoryDeltaPolicy) -> AutomaticRecallContextPolicy:
+    return AutomaticRecallContextPolicy(
+        admission_policy=_admission(),
+        fusion_config=_fusion(KNOWLEDGE_LEXICAL_CHANNEL, KNOWLEDGE_SEMANTIC_CHANNEL),
+        sources=AutomaticRecallSourceConfig(
+            include_transcript=False,
+            transcript_required=False,
+            knowledge_namespace="project:cayu",
+        ),
+        delta_policy=delta_policy,
+    )
+
+
+async def _knowledge_session(session_id: str):
+    knowledge = _CountingKnowledgeStore(
+        access_scope=KnowledgeAccessScope.for_namespace("project:cayu")
+    )
+    sessions = _CountingSessionStore()
+    session = await sessions.create(
+        RunRequest(agent_name="assistant", session_id=session_id, messages=[]),
+        identity=SessionIdentity(provider_name="fake", model="fake-model"),
+    )
+    messages = [Message.text("user", "When is the Atlas release?")]
+    await sessions.append_transcript_messages(
+        session.id, messages, interaction_id="interaction-one"
+    )
+    return knowledge, sessions, session, messages
+
+
+async def _delta_after(
+    entries: list[tuple[str, str]],
+    delta_policy: MemoryDeltaPolicy,
+    notices: InMemoryNoticeStore | None,
+) -> dict[str, Any]:
+    """Recall once with no knowledge, add ``entries``, and return the delta state."""
+
+    knowledge, sessions, session, messages = await _knowledge_session(f"delta-{uuid4().hex}")
+    await knowledge.create_entry(
+        KnowledgeEntry(id="atlas-base", namespace="project:cayu", text="Atlas release notes.")
+    )
+    policy = _knowledge_only_policy(delta_policy)
+    request = _request(sessions=sessions, knowledge=knowledge, session=session, messages=messages)
+    with knowledge_flags_scope(notices):
+        first = await policy.build_with_checkpoint(request, checkpoint=None)
+        for entry_id, text in entries:
+            await knowledge.create_entry(
+                KnowledgeEntry(id=entry_id, namespace="project:cayu", text=text)
+            )
+        second = await policy.build_with_checkpoint(
+            _request(
+                sessions=sessions, knowledge=knowledge, session=session, messages=messages, step=2
+            ),
+            checkpoint=first.checkpoint,
+        )
+    assert second.checkpoint is not None
+    return second.checkpoint["automatic_recall"]["delta_state"]
+
+
+def _delivered(state: dict[str, Any]) -> list[dict[str, Any]]:
+    return [item for delta in state["deltas"] for item in delta["projection"]["items"]]
+
+
+def _entry_ids(items: list[dict[str, Any]]) -> list[str]:
+    return [json.loads(item["locator_json"])["entry_id"] for item in items]
+
+
+def test_flag_marks_never_push_a_base_recall_past_the_cumulative_budget() -> None:
+    async def run() -> None:
+        knowledge, sessions, session, messages = await _knowledge_session("flags-cumulative")
+        await knowledge.create_entry(
+            KnowledgeEntry(
+                id="atlas-big",
+                namespace="project:cayu",
+                text="Atlas release evidence says Friday. " + "detail " * 990,
+            )
+        )
+        notices = InMemoryNoticeStore()
+        await _flag(notices, "atlas-big")
+        policy = _knowledge_only_policy(
+            MemoryDeltaPolicy(max_delta_bytes=8_000, max_cumulative_bytes=8_000)
+        )
+        request = _request(
+            sessions=sessions, knowledge=knowledge, session=session, messages=messages
+        )
+        with knowledge_flags_scope(None):
+            plain = _manifest(await policy.build_with_checkpoint(request, checkpoint=None))
+        # A 7.5 KB recall fits the 8,000-byte cumulative budget; its marks would not.
+        assert 7_000 < len(plain.encode()) < 8_000
+        with knowledge_flags_scope(notices):
+            result = await policy.build_with_checkpoint(request, checkpoint=None)
+        manifest = _manifest(result)
+        assert len(manifest.encode()) <= 8_000
+        assert "Atlas release evidence says Friday." in manifest
+        assert "May be out of date:" not in manifest
+        assert json.dumps(_RECALL_FLAGS_OMITTED_NOTE)[1:-1] in manifest
+
+    asyncio.run(run())
+
+
+_DELTA_ENTRIES = [
+    (f"atlas-{index}", f"Atlas release evidence {index} says Saturday. " + "detail " * 120)
+    for index in range(3)
+]
+
+
+def test_a_delta_note_speaks_only_for_the_items_it_delivers() -> None:
+    async def run() -> None:
+        # Three new items fill about 3.4 KB, so a 2,900-byte delta keeps the first two.
+        policy = MemoryDeltaPolicy(max_delta_bytes=2_900)
+        unflagged = await _delta_after(_DELTA_ENTRIES, policy, None)
+        delivered = _delivered(unflagged)
+        assert len(delivered) == 2
+        [dropped] = {entry_id for entry_id, _ in _DELTA_ENTRIES} - set(_entry_ids(delivered))
+
+        notices = InMemoryNoticeStore()
+        await _flag(notices, dropped, count=1)
+        state = await _delta_after(_DELTA_ENTRIES, policy, notices)
+        [delta] = state["deltas"]
+        assert _entry_ids(delta["projection"]["items"]) == _entry_ids(delivered)
+        assert all("flags" not in item for item in delta["projection"]["items"])
+        assert "flag_note" not in delta["projection"]
+
+    asyncio.run(run())
+
+
+def test_a_delta_item_that_fits_unmarked_is_delivered_unmarked() -> None:
+    async def run() -> None:
+        # One new item renders in about 1.4 KB; its three flags would add about 2 KB.
+        notices = InMemoryNoticeStore()
+        await _flag(notices, "atlas-0")
+        roomy = await _delta_after(_DELTA_ENTRIES[:1], MemoryDeltaPolicy(), notices)
+        [marked] = _delivered(roomy)
+        assert len(marked["flags"]) == 3
+        assert roomy["deltas"][0]["projection"]["flag_note"] == KNOWLEDGE_FLAG_NOTE
+
+        tight = await _delta_after(
+            _DELTA_ENTRIES[:1], MemoryDeltaPolicy(max_delta_bytes=1_600), notices
+        )
+        [delta] = tight["deltas"]
+        assert _entry_ids(delta["projection"]["items"]) == ["atlas-0"]
+        assert "flags" not in delta["projection"]["items"][0]
+        assert delta["projection"]["flag_note"] == _RECALL_FLAGS_OMITTED_NOTE
+
+    asyncio.run(run())

@@ -182,3 +182,53 @@ async def test_the_longest_entry_ids_revisions_and_reasons_fit_a_notice_key() ->
         assert len(flag.notice.key.encode()) <= NOTICE_KEY_MAX_BYTES
         [listed] = await list_knowledge_flags(store, entry_ids=[entry_id])
         assert listed.ref == longest
+
+
+async def test_notices_are_listed_by_several_prefixes_in_one_page(store: NoticeStore) -> None:
+    tag = uuid4().hex
+    for key in (f"{tag}-a:1", f"{tag}-a:2", f"{tag}-ab:1", f"{tag}-b:1", f"{tag}-c:1"):
+        await store.raise_notice(key, key)
+    await store.resolve_notice(f"{tag}-a:2")
+    listed = await store.list_notices_with_prefixes([f"{tag}-a:", f"{tag}-b:"], limit=10)
+    assert [n.key for n in listed] == [f"{tag}-a:1", f"{tag}-b:1"]
+    both = await store.list_notices_with_prefixes(
+        [f"{tag}-b:", f"{tag}-a:"], statuses=("open", "resolved"), limit=2
+    )
+    assert [n.key for n in both] == [f"{tag}-a:1", f"{tag}-a:2"]
+    rest = await store.list_notices_with_prefixes(
+        [f"{tag}-b:", f"{tag}-a:"], statuses=("open", "resolved"), limit=2, after=both[-1].key
+    )
+    assert [n.key for n in rest] == [f"{tag}-b:1"]
+    with pytest.raises(ValueError, match="prefixes"):
+        await store.list_notices_with_prefixes([], limit=1)
+
+
+async def test_current_flags_on_many_revisions_are_read_exactly(store: NoticeStore) -> None:
+    tag = uuid4().hex
+    refs = [ref(f"{tag}-{index}", 1) for index in range(250)]
+    for item in refs[::50]:
+        await raise_knowledge_flag(store, item, "old", f"Old {item.entry_id}")
+    await raise_knowledge_flag(store, ref(f"{tag}-0", 2), "old", "Newer revision")
+    found = await current_knowledge_flags(store, refs)
+    assert set(found) == set(refs[::50])
+    assert all(len(flags) == 1 for flags in found.values())
+
+
+async def test_overlapping_prefixes_list_each_notice_once_in_the_default_store() -> None:
+    store = InMemoryNoticeStore()
+    for key in ("group:a:1", "group:a:2", "group:b:1"):
+        await store.raise_notice(key, key)
+    page = await store.list_notices_with_prefixes(["group:", "group:a:"], limit=3)
+    assert [n.key for n in page] == ["group:a:1", "group:a:2", "group:b:1"]
+    # Paging with one read per range still walks every key once, in order.
+    seen: list[str] = []
+    after = None
+    while True:
+        page = await store.list_notices_with_prefixes(
+            ["group:b:", "group:", "group:a:"], limit=1, after=after
+        )
+        seen.extend(n.key for n in page)
+        if len(page) < 1:
+            break
+        after = page[-1].key
+    assert seen == ["group:a:1", "group:a:2", "group:b:1"]

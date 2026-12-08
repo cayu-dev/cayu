@@ -982,6 +982,7 @@ class CayuApp(
         task_store: TaskStore | None = None,
         task_progress_store: TaskProgressStore | None = None,
         notice_store: NoticeStore | None = None,
+        show_knowledge_flags: bool = True,
         knowledge_store: KnowledgeStore | None = None,
         knowledge_access_scope: KnowledgeAccessScope | None = None,
         knowledge_review_namespace: str | None = None,
@@ -1108,6 +1109,11 @@ class CayuApp(
             raise TypeError("task_progress_store must be a TaskProgressStore.")
         if notice_store is not None and not isinstance(notice_store, NoticeStore):
             raise TypeError("notice_store must be a NoticeStore.")
+        if type(show_knowledge_flags) is not bool:
+            raise TypeError("show_knowledge_flags must be a bool.")
+        # Knowledge tools and automatic recall mark revisions with open flags from the
+        # notice store (``cayu.knowledge.at_use``) unless the application turns it off.
+        knowledge_flag_store = notice_store if show_knowledge_flags else None
         if event_watcher_store is not None and not isinstance(
             event_watcher_store,
             EventWatcherStore,
@@ -1557,6 +1563,7 @@ class CayuApp(
             secret_redactor=self._secret_redactor,
             tool_timeout_seconds=self._tool_timeout_seconds,
             strict_common_budget_admission=self.enable_common_root_budget_binding,
+            knowledge_flags=knowledge_flag_store,
         )
 
         self._terminal_finalization = TerminalEvidenceFinalization(
@@ -1641,6 +1648,7 @@ class CayuApp(
                 self._provider_operation_cancellation_lifecycle
             ),
             peer_exposure_guard=self._acquire_peer_exposure_for_model_attempt,
+            knowledge_flags=knowledge_flag_store,
         )
 
         self._tool_round_executor = ToolRoundExecutor(

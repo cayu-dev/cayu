@@ -22,10 +22,12 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     StrictFloat,
     StrictInt,
     StrictStr,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -66,6 +68,8 @@ MAX_KNOWLEDGE_MAINTENANCE_ROUTING_TIMEOUT_SECONDS = 300.0
 
 _IDENTITY_MAX_BYTES = 256
 _REASON_CODE_MAX_BYTES = 128
+#: Longest summary of outside evidence a single-entry contradiction carries, in UTF-8 bytes.
+MAX_KNOWLEDGE_CONTRADICTION_EVIDENCE_BYTES = 1024
 _SAFE_CODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*\Z")
 _T = TypeVar("_T")
 
@@ -143,6 +147,28 @@ class KnowledgeMaintenanceRoutingTimeout(TimeoutError):
         super().__init__("Knowledge maintenance routing timed out.")
 
 
+class KnowledgeContradictionEvidence(_RoutingModel):
+    """Outside data that contradicts one exact revision, for a single-entry contradiction.
+
+    ``source`` names where the data came from (``"product-catalog"``) and ``summary`` says
+    what it shows, without copying private content; the summary is what a flag raised for
+    the finding says about the evidence.
+    """
+
+    source: StrictStr
+    summary: StrictStr
+
+    @field_validator("source")
+    @classmethod
+    def validate_source(cls, value: str) -> str:
+        return _clean(value, "source")
+
+    @field_validator("summary")
+    @classmethod
+    def validate_summary(cls, value: str) -> str:
+        return _clean(value, "summary", max_bytes=MAX_KNOWLEDGE_CONTRADICTION_EVIDENCE_BYTES)
+
+
 class KnowledgeMaintenanceCandidateSignal(_RoutingModel):
     """One exact, application-produced candidate hint.
 
@@ -162,6 +188,16 @@ class KnowledgeMaintenanceCandidateSignal(_RoutingModel):
     relation_id: StrictStr | None = None
     raw_score: StrictFloat | None = None
     score_kind: StrictStr | None = None
+    #: Outside evidence for a single-entry contradiction; see ``validate_signal_shape``.
+    evidence: KnowledgeContradictionEvidence | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_evidence(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # Signals without evidence serialize, and so fingerprint, as they always have.
+        data = handler(self)
+        if data.get("evidence") is None:
+            data.pop("evidence", None)
+        return data
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -234,10 +270,21 @@ class KnowledgeMaintenanceCandidateSignal(_RoutingModel):
             KnowledgeMaintenanceSignalKind.CONTRADICTION,
             KnowledgeMaintenanceSignalKind.DUPLICATE_HINT,
         }
-        if self.kind in paired and len(self.references) != 2:
+        contradiction = self.kind is KnowledgeMaintenanceSignalKind.CONTRADICTION
+        if contradiction and len(self.references) == 1:
+            # Outside data contradicts this one revision: evidence instead of a relation.
+            if self.evidence is None or self.relation_id is not None:
+                raise ValueError(
+                    "A single-entry contradiction signal requires `evidence` and no `relation_id`."
+                )
+        elif self.kind in paired and len(self.references) != 2:
             raise ValueError(f"A {self.kind.value!r} signal requires two exact revisions.")
+        elif contradiction and self.evidence is not None:
+            raise ValueError("A two-entry contradiction signal cites a relation, not `evidence`.")
         if self.kind not in paired and len(self.references) != 1:
             raise ValueError(f"A {self.kind.value!r} signal requires one exact revision.")
+        if not contradiction and self.evidence is not None:
+            raise ValueError("Only a contradiction signal may carry `evidence`.")
         thresholded = {
             KnowledgeMaintenanceSignalKind.EXPIRY,
             KnowledgeMaintenanceSignalKind.LOW_USAGE,
@@ -246,7 +293,7 @@ class KnowledgeMaintenanceCandidateSignal(_RoutingModel):
             raise ValueError(f"A {self.kind.value!r} signal requires `threshold_at`.")
         if self.kind not in thresholded and self.threshold_at is not None:
             raise ValueError(f"A {self.kind.value!r} signal cannot set `threshold_at`.")
-        if self.kind is KnowledgeMaintenanceSignalKind.CONTRADICTION and self.relation_id is None:
+        if contradiction and len(self.references) == 2 and self.relation_id is None:
             raise ValueError("A contradiction signal requires `relation_id`.")
         if (
             self.kind is not KnowledgeMaintenanceSignalKind.CONTRADICTION
@@ -1011,7 +1058,13 @@ class KnowledgeMaintenanceRouter:
                 reason = _condition_omission_reason(signal, entries)
             if reason is not None:
                 omissions.append(_omission(signal, reason))
-            elif signal.kind is KnowledgeMaintenanceSignalKind.CONTRADICTION:
+            elif (
+                signal.kind is KnowledgeMaintenanceSignalKind.CONTRADICTION
+                and signal.relation_id is not None
+            ):
+                # A single-entry contradiction cites outside evidence, which the router
+                # can't check; like an exact reference, its revision being current,
+                # active and in scope is what routes it.
                 contradiction_signals.append(signal)
             else:
                 eligible.append(signal)

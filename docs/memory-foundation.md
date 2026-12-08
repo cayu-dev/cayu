@@ -976,7 +976,11 @@ Signals have a closed meaning:
 - `low_usage` verifies that creation, latest revision, and last-use time are all older
   than the supplied cutoff; and
 - `contradiction` binds and verifies one exact accessible revision-bound `contradicts`
-  relation identity between the two exact revisions.
+  relation identity between the two exact revisions; or, naming one revision, cites
+  `evidence` (a `KnowledgeContradictionEvidence` with the `source` of the outside data and
+  a `summary` of what it shows) instead of a relation. The router can't check outside
+  data, so a single-entry contradiction is routed like `exact_reference`: its revision
+  must be current, active and in scope.
 
 None of these signals proves equivalence, truth, authority, or supersession. They only
 justify spending a later bounded evaluation budget on the candidate set.
@@ -1121,17 +1125,51 @@ reason code, which tells checks apart. The server routes behind these commands a
 
 Raising is idempotent, so a check can raise its flags on every run. Reason codes are
 lowercase letters, digits, `_`, `.` and `-`, and each check should use its own, since the
-reason is what tells two checks' flags apart. A flag never changes the entry or its
-recall. Its title and text are shown to everyone who sees the inbox, so they should say
+reason is what tells two checks' flags apart. A flag never changes the entry. Its title
+and text are shown to everyone who sees the inbox, and to the model, so they should say
 what changed without copying private content. `list_knowledge_flags` reads the flags on
 whole entries, including acknowledged ones on request.
 
-The model sees open flags when the knowledge tools are given the notice store:
-`SearchKnowledgeTool(flags=app.notice_store)` marks each hit on a flagged revision
-"May be out of date" with the flag's title and text, lists them under the hit's `flags`,
-and ends the result with a note to check flagged knowledge before relying on it;
-`ReadKnowledgeTool(flags=...)` does the same for the revision it reads. An acknowledged
-flag, or one on an older revision, marks nothing. Without `flags` the tools are unchanged.
+### Where the model sees flags
+
+Every path that shows kept knowledge to the model marks a revision that carries an open
+flag: `search_knowledge`, `read_knowledge`, `list_knowledge` (when it returns entries),
+`find_knowledge` (for kept entries) and automatic recall. The marked revision gets a line
+"May be out of date: <title> <text>" for each flag (at most three, each bounded, the rest
+counted), and the result ends with one note telling the model to check flagged knowledge
+against the task before relying on it and to say when it affected the answer. Flags are
+matched on the exact revision shown. An acknowledged flag, or one on another revision,
+marks nothing. Tool results also list a flagged item's flags under its `flags` key.
+
+When the application has a notice store, this needs no wiring: the runtime binds
+`CayuApp(notice_store=...)` while tools run and while context is built, so the tools as
+constructed by `cayu new` and the coding composition, and `AutomaticRecallContextPolicy`,
+read flags from it. Turn it off for the whole app with
+`CayuApp(show_knowledge_flags=False)`, for one recall policy with
+`AutomaticRecallContextPolicy(..., show_knowledge_flags=False)`, or for one tool with
+`flags=False`. A tool given its own store (`SearchKnowledgeTool(flags=store)`) uses that
+store and lists `flags` on every item, flagged or not. With no flag raised, tool and
+recall output are exactly what they are without a notice store.
+
+Each result makes one bounded lookup for all the revisions it shows: their flags share a
+key prefix per revision, and `NoticeStore.list_notices_with_prefixes` reads them in one
+query on the SQLite and PostgreSQL stores. The lookup has its own deadline
+(`DEFAULT_KNOWLEDGE_FLAG_LOOKUP_SECONDS`). If the notice store fails or is too slow, the
+knowledge is still shown, unmarked, and the result ends with a note that flags could not
+be checked, so the model knows the marks are missing rather than absent; tool results
+also carry `flags_unavailable: true`. The lookup never fails a tool call or a recall.
+
+Automatic recall looks flags up once per recall, for the admitted focus and offer items
+(and once per memory delta or re-anchor, for its items), after admission and before the
+projection is frozen. The frozen projection carries each flagged item's lines and the
+note, so later steps of the interaction render the same text without another lookup, and
+the recall receipt is unchanged. If the marks would push the projection past
+`max_projection_bytes`, the knowledge is shown unmarked with a note that its flags did not
+fit and `read_knowledge` shows them.
+
+All of these paths gather what to say about a revision in one function,
+`cayu.knowledge.at_use.knowledge_use_notes`, called with the exact revisions just before
+they are shown. Checks that should run at that moment belong there.
 
 ### Keeping flags in step with checks
 
@@ -1201,7 +1239,16 @@ the flags of findings a routing budget left unchecked. The pass resolves a flag 
 reason one of its producers owns, so reason codes must be unique to one producer of one
 pass. A finding is confirmed as `exact_reference` by default; `kind="expiry"` also
 checks the entry's `expires_at`, and `kind="low_usage"` its creation, revision and
-last-use times, against `threshold_at`.
+last-use times, against `threshold_at`. When outside data contradicts one revision,
+`kind="contradiction"` with `evidence=KnowledgeContradictionEvidence(source=...,
+summary=...)` (from `cayu.knowledge.maintenance`) is confirmed like `exact_reference`,
+and the flag's text ends with "Contradicted by <source>: <summary>".
+
+To run the pass on a schedule, wrap
+`run_knowledge_flag_maintenance_worker(maintenance, stop, interval_seconds=...)` in a
+`cayu worker` entrypoint, as with `run_storage_retention_worker`. It runs the pass, logs
+and retries a failed one on the next interval, hands each result to `on_result`, and
+returns at once when the pass has no producers. Nothing starts it implicitly.
 
 `unused_knowledge` is the producer Cayu ships. It flags active entries that no search has
 returned for `unused_for`, reading the `knowledge.lookup` events the session store keeps,

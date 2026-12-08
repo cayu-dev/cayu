@@ -97,6 +97,28 @@ class SQLiteNoticeStore(NoticeStore):
 
         return await self._run(load)
 
+    async def _list_prefixed(
+        self,
+        ranges: tuple[tuple[str, str], ...],
+        statuses: tuple[NoticeStatus, ...],
+        after: str | None,
+        limit: int,
+    ) -> list[Notice]:
+        marks = ", ".join("?" for _ in statuses)
+        within = " OR ".join("(notice_key > ? AND notice_key < ?)" for _ in ranges)
+        bounds = tuple(bound for pair in ranges for bound in pair)
+
+        def load(connection: sqlite3.Connection) -> list[Notice]:
+            with sqlite_connection._transaction(connection, begin_immediate=False):
+                rows = connection.execute(
+                    f"SELECT notice_json FROM {NOTICES_TABLE} WHERE status IN ({marks}) "
+                    f"AND notice_key > ? AND ({within}) ORDER BY notice_key LIMIT ?",
+                    (*statuses, "" if after is None else after, *bounds, limit),
+                ).fetchall()
+            return [Notice.model_validate_json(row[0]) for row in rows]
+
+        return await self._run(load)
+
     async def _count(self, statuses: tuple[NoticeStatus, ...]) -> int:
         marks = ", ".join("?" for _ in statuses)
 

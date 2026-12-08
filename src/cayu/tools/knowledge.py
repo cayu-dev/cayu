@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
@@ -48,6 +48,16 @@ from cayu.knowledge.activation_contracts import (
     copy_knowledge_activation_receipt,
     prepare_knowledge_activation_request,
 )
+from cayu.knowledge.at_use import (
+    # Re-exported: the note's wording is shared with automatic recall.
+    KNOWLEDGE_FLAG_NOTE as KNOWLEDGE_FLAG_NOTE,
+)
+from cayu.knowledge.at_use import (
+    KnowledgeUseNotes,
+    current_knowledge_flag_store,
+    knowledge_flag_lines,
+    knowledge_use_notes,
+)
 from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.corroboration import (
     MAX_KNOWLEDGE_CORROBORATION_REASON_CHARS,
@@ -58,7 +68,7 @@ from cayu.knowledge.corroboration import (
     knowledge_entry_has_source_session,
     knowledge_source_count,
 )
-from cayu.knowledge.flags import KnowledgeFlag, current_knowledge_flags
+from cayu.knowledge.flags import KnowledgeFlag
 from cayu.knowledge.governance import (
     REVIEWED_ROUTING_POLICY_IDENTITY,
     REVIEWED_ROUTING_POLICY_VERSION,
@@ -622,7 +632,7 @@ class SearchKnowledgeTool(Tool):
             "auto_min_score": self._auto_min_score,
             "default_namespace": self._default_namespace,
         }
-        if self._flags is not None:
+        if isinstance(self._flags, NoticeStore):
             material["knowledge_flags"] = True
         return material
 
@@ -634,13 +644,14 @@ class SearchKnowledgeTool(Tool):
         auto_min_score: float | None = DEFAULT_AUTO_SEMANTIC_MIN_SCORE,
         default_namespace: str = DEFAULT_KNOWLEDGE_NAMESPACE,
         max_terminal_payload_bytes: int | None = None,
-        flags: NoticeStore | None = None,
+        flags: NoticeStore | Literal[False] | None = None,
     ) -> None:
         """``flags`` is where knowledge flags are kept (``cayu.knowledge.flags``): each hit
         on a flagged revision then says so, with the flag, and the model is told to check
-        it before relying on it."""
+        it before relying on it. ``None`` uses the application's notice store when the
+        runtime binds one (``cayu.knowledge.at_use``); ``False`` shows no flags."""
 
-        self._flags = flags
+        self._flags = _checked_flag_store(flags)
         super().__init__(
             spec=spec_with_terminal_payload_bound(
                 type(self).spec if spec is None else spec,
@@ -746,7 +757,7 @@ class SearchKnowledgeTool(Tool):
             KnowledgeRevisionRef(entry_id=hit.entry.id, revision=hit.entry.revision)
             for hit in filtered_hits
         ]
-        flags = await _open_flags(self._flags, refs)
+        notes = await knowledge_use_notes(refs, flags=_flag_store(self._flags))
         hits = [
             _knowledge_hit_payload(
                 hit,
@@ -755,9 +766,8 @@ class SearchKnowledgeTool(Tool):
             )
             for hit in filtered_hits
         ]
-        if self._flags is not None:
-            for ref, payload in zip(refs, hits, strict=True):
-                payload["flags"] = _flag_payloads(flags.get(ref, []), redactor)
+        for ref, payload in zip(refs, hits, strict=True):
+            _attach_flag_payloads(payload, notes, ref, self._flags, redactor)
         await record_knowledge_lookup(query.namespace, tuple(hit.entry.id for hit in filtered_hits))
         filtered_count = len(result.hits) - len(filtered_hits)
         min_score_applied = _min_score_applied(
@@ -772,7 +782,7 @@ class SearchKnowledgeTool(Tool):
                 filtered_hits,
                 preview_bytes=preview_bytes,
                 redactor=redactor,
-                flags=flags,
+                notes=notes,
             )
         )
         if min_score_applied is False:
@@ -803,6 +813,7 @@ class SearchKnowledgeTool(Tool):
                 "min_score": effective_min_score,
                 "min_score_applied": min_score_applied,
                 "filtered_hits": filtered_count,
+                **_flags_unavailable_payload(notes),
             },
         )
 
@@ -2852,14 +2863,20 @@ class ListKnowledgeTool(Tool):
     )
 
     def _execution_profile_material(self) -> dict[str, object]:
-        return {}
+        return {"knowledge_flags": True} if isinstance(self._flags, NoticeStore) else {}
 
     def __init__(
         self,
         spec: ToolSpec | None = None,
         *,
         max_terminal_payload_bytes: int | None = None,
+        flags: NoticeStore | Literal[False] | None = None,
     ) -> None:
+        """``flags`` is where knowledge flags are kept (``cayu.knowledge.flags``): each
+        listed entry whose revision is flagged then says so. ``None`` uses the
+        application's notice store when the runtime binds one; ``False`` shows no flags."""
+
+        self._flags = _checked_flag_store(flags)
         super().__init__(
             spec_with_terminal_payload_bound(
                 type(self).spec if spec is None else spec,
@@ -2938,6 +2955,11 @@ class ListKnowledgeTool(Tool):
         (result, all_facets, facets_truncated), capture_snapshot = captured
         redactor = capture_snapshot.redactor
         exposed_entries = result.entries if include_entries else []
+        refs = [
+            KnowledgeRevisionRef(entry_id=item.entry.id, revision=item.entry.revision)
+            for item in exposed_entries
+        ]
+        notes = await knowledge_use_notes(refs, flags=_flag_store(self._flags))
         entries = [
             _knowledge_list_item_payload(
                 item,
@@ -2946,6 +2968,8 @@ class ListKnowledgeTool(Tool):
             )
             for item in exposed_entries
         ]
+        for ref, payload in zip(refs, entries, strict=True):
+            _attach_flag_payloads(payload, notes, ref, self._flags, redactor)
         facets = [_knowledge_facet_payload(facet) for facet in all_facets]
         search_modes = _knowledge_search_modes_payload(store)
         content = _format_knowledge_list(
@@ -2957,6 +2981,7 @@ class ListKnowledgeTool(Tool):
             redactor=redactor,
             facets_truncated=facets_truncated,
             search_modes=search_modes,
+            notes=notes,
         )
         if any(
             source.text_preview is not None
@@ -2979,6 +3004,7 @@ class ListKnowledgeTool(Tool):
                 "include_entries": include_entries,
                 "total_entries_known": result.total_entries_known,
                 "search_modes": search_modes,
+                **_flags_unavailable_payload(notes),
             },
         )
 
@@ -3040,19 +3066,20 @@ class ReadKnowledgeTool(Tool):
     )
 
     def _execution_profile_material(self) -> dict[str, object]:
-        return {} if self._flags is None else {"knowledge_flags": True}
+        return {"knowledge_flags": True} if isinstance(self._flags, NoticeStore) else {}
 
     def __init__(
         self,
         spec: ToolSpec | None = None,
         *,
         max_terminal_payload_bytes: int | None = None,
-        flags: NoticeStore | None = None,
+        flags: NoticeStore | Literal[False] | None = None,
     ) -> None:
         """``flags`` is where knowledge flags are kept (``cayu.knowledge.flags``): reading
-        a flagged revision then says so, with the flag."""
+        a flagged revision then says so, with the flag. ``None`` uses the application's
+        notice store when the runtime binds one; ``False`` shows no flags."""
 
-        self._flags = flags
+        self._flags = _checked_flag_store(flags)
         super().__init__(
             spec_with_terminal_payload_bound(
                 type(self).spec if spec is None else spec,
@@ -3120,14 +3147,17 @@ class ReadKnowledgeTool(Tool):
             if chunks
             else None
         )
-        flags = (await _open_flags(self._flags, [read_ref])).get(read_ref, []) if read_ref else []
+        notes = await knowledge_use_notes(
+            [] if read_ref is None else [read_ref], flags=_flag_store(self._flags)
+        )
+        flags = [] if read_ref is None else list(notes.flags_for(read_ref))
         redactor = SecretRedactor()
         if not chunk_payloads:
             content = f"No knowledge chunks found for entry_id {entry_id!r}."
         else:
             content = _format_chunks(entry_id, chunks)
-            if flags:
-                content = "\n".join([*_flag_lines(flags, redactor), content, KNOWLEDGE_FLAG_NOTE])
+            if notes.note is not None:
+                content = "\n".join([*_flag_lines(flags, redactor), content, notes.note])
         structured: dict[str, Any] = {
             "entry_id": entry_id,
             "revision": chunks[0].entry_revision if chunks else revision,
@@ -3137,8 +3167,9 @@ class ReadKnowledgeTool(Tool):
             "max_bytes": max_bytes,
             "chunks": chunk_payloads,
         }
-        if self._flags is not None:
+        if isinstance(self._flags, NoticeStore) or flags:
             structured["flags"] = _flag_payloads(flags, redactor)
+        structured.update(_flags_unavailable_payload(notes))
         return ToolResult(content=content, structured=structured)
 
 
@@ -3783,7 +3814,7 @@ def _format_search_hits(
     *,
     preview_bytes: int,
     redactor: SecretRedactor,
-    flags: Mapping[KnowledgeRevisionRef, list[KnowledgeFlag]],
+    notes: KnowledgeUseNotes,
 ) -> str:
     lines = ["Knowledge results:"]
     for index, hit in enumerate(hits, start=1):
@@ -3797,7 +3828,7 @@ def _format_search_hits(
             f"{index}. entry_id={entry.id!r} revision={entry.revision} "
             f"kind={entry.kind!r}{title}{chunk}{score}"
         )
-        flagged = flags.get(KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision), [])
+        flagged = notes.flags_for(KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision))
         lines.extend(_flag_lines(flagged, redactor))
         text_preview, preview_truncated = _bounded_preview(
             hit.text_preview,
@@ -3812,25 +3843,43 @@ def _format_search_hits(
         "Expand a hit with read_knowledge using its entry_id, revision and optional chunk_index. "
         "Omit revision to read the current entry; never guess a revision."
     )
-    if flags:
-        lines.append(KNOWLEDGE_FLAG_NOTE)
+    if notes.note is not None:
+        lines.append(notes.note)
     return "\n".join(lines)
 
 
-#: What the model reads after results that carry an open knowledge flag.
-KNOWLEDGE_FLAG_NOTE = (
-    "Results marked 'May be out of date' carry an open flag: newer information may contradict "
-    "them. Check them against the current task before relying on them, and say when one "
-    "affected your answer."
-)
+def _checked_flag_store(
+    flags: NoticeStore | Literal[False] | None,
+) -> NoticeStore | Literal[False] | None:
+    if flags is None or flags is False or isinstance(flags, NoticeStore):
+        return flags
+    raise TypeError("flags must be a NoticeStore, False or None.")
 
 
-async def _open_flags(
-    notices: NoticeStore | None, refs: list[KnowledgeRevisionRef]
-) -> dict[KnowledgeRevisionRef, list[KnowledgeFlag]]:
-    if notices is None or not refs:
-        return {}
-    return await current_knowledge_flags(notices, refs)
+def _flag_store(configured: NoticeStore | Literal[False] | None) -> NoticeStore | None:
+    """The store a knowledge tool reads flags from: its own, none, or the bound one."""
+
+    if configured is False:
+        return None
+    return configured if configured is not None else current_knowledge_flag_store()
+
+
+def _attach_flag_payloads(
+    payload: dict[str, Any],
+    notes: KnowledgeUseNotes,
+    ref: KnowledgeRevisionRef,
+    configured: NoticeStore | Literal[False] | None,
+    redactor: SecretRedactor,
+) -> None:
+    # A tool given its own store lists `flags` on every item, as it always has; with the
+    # bound store only a flagged item gains the key, so unflagged output is unchanged.
+    flagged = list(notes.flags_for(ref))
+    if isinstance(configured, NoticeStore) or flagged:
+        payload["flags"] = _flag_payloads(flagged, redactor)
+
+
+def _flags_unavailable_payload(notes: KnowledgeUseNotes) -> dict[str, Any]:
+    return {"flags_unavailable": True} if notes.flags_unavailable else {}
 
 
 def _flag_text(flag: KnowledgeFlag, redactor: SecretRedactor) -> tuple[str, str | None]:
@@ -3838,7 +3887,9 @@ def _flag_text(flag: KnowledgeFlag, redactor: SecretRedactor) -> tuple[str, str 
     return redactor.redact_text(flag.title), text
 
 
-def _flag_payloads(flags: list[KnowledgeFlag], redactor: SecretRedactor) -> list[dict[str, Any]]:
+def _flag_payloads(
+    flags: Sequence[KnowledgeFlag], redactor: SecretRedactor
+) -> list[dict[str, Any]]:
     payloads = []
     for flag in flags:
         title, text = _flag_text(flag, redactor)
@@ -3846,12 +3897,8 @@ def _flag_payloads(flags: list[KnowledgeFlag], redactor: SecretRedactor) -> list
     return payloads
 
 
-def _flag_lines(flags: list[KnowledgeFlag], redactor: SecretRedactor) -> list[str]:
-    lines = []
-    for flag in flags:
-        title, text = _flag_text(flag, redactor)
-        lines.append(f"May be out of date: {title}" + (f" {text}" if text else ""))
-    return lines
+def _flag_lines(flags: Sequence[KnowledgeFlag], redactor: SecretRedactor) -> list[str]:
+    return knowledge_flag_lines(_flag_text(flag, redactor) for flag in flags)
 
 
 def _format_knowledge_list(
@@ -3864,6 +3911,7 @@ def _format_knowledge_list(
     redactor: SecretRedactor,
     facets_truncated: bool,
     search_modes: list[str],
+    notes: KnowledgeUseNotes,
 ) -> str:
     header = [
         "Knowledge discovery:",
@@ -3902,6 +3950,14 @@ def _format_knowledge_list(
                 f"{index}. entry_id={entry.id!r} namespace={entry.namespace!r} "
                 f"kind={entry.kind!r}{title} chunks={item.chunk_count}"
             )
+            lines.extend(
+                _flag_lines(
+                    notes.flags_for(
+                        KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
+                    ),
+                    redactor,
+                )
+            )
             text_preview, preview_truncated = _bounded_preview(
                 item.text_preview,
                 preview_bytes,
@@ -3912,6 +3968,8 @@ def _format_knowledge_list(
                 suffix = " [preview truncated]" if preview_truncated else ""
                 lines.append(f"{text_preview}{suffix}")
     lines.append("Use search_knowledge for targeted recall, then read_knowledge to expand a hit.")
+    if notes.note is not None:
+        lines.append(notes.note)
     return "\n".join(lines)
 
 

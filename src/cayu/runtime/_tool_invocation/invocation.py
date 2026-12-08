@@ -47,8 +47,10 @@ from cayu.execution_units import (
     ToolRoundIdentity,
     copy_tool_round_identity,
 )
+from cayu.knowledge.at_use import knowledge_flags_scope
 from cayu.knowledge.usage import knowledge_lookup_scope
 from cayu.mcp.tools import McpToolAdapter
+from cayu.notices import NoticeStore
 from cayu.runners._cleanup import (
     attach_runner_cancellation_failure,
     runner_cancellation_failure,
@@ -230,7 +232,10 @@ class ToolInvocation:
         secret_redactor: SecretRedactor,
         tool_timeout_seconds: float | None,
         strict_common_budget_admission: bool = False,
+        knowledge_flags: NoticeStore | None = None,
     ) -> None:
+        # Where knowledge tools read flags unless given their own (``cayu.knowledge.at_use``).
+        self._knowledge_flags = knowledge_flags
         self._session_store = session_store
         self._event_writer = event_writer
         self._auxiliary_inference = auxiliary_inference
@@ -1894,7 +1899,10 @@ class ToolInvocation:
         )
         dispatch_completed = False
         try:
-            with knowledge_lookup_scope(observe_knowledge_lookup):
+            with (
+                knowledge_lookup_scope(observe_knowledge_lookup),
+                knowledge_flags_scope(self._knowledge_flags),
+            ):
                 execution_outcome = await dispatch.run()
             dispatch_completed = True
         except tool_execution.ToolDispatchAdmissionRefusal as refused:

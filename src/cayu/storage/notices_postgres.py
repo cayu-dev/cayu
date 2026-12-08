@@ -43,6 +43,25 @@ class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
             await conn.commit()
         return [Notice.model_validate_json(row[0]) for row in rows]
 
+    async def _list_prefixed(
+        self,
+        ranges: tuple[tuple[str, str], ...],
+        statuses: tuple[NoticeStatus, ...],
+        after: str | None,
+        limit: int,
+    ) -> list[Notice]:
+        within = " OR ".join("(notice_key > %s AND notice_key < %s)" for _ in ranges)
+        bounds = tuple(bound for pair in ranges for bound in pair)
+        async with self._ready_connection() as conn, conn.cursor(row_factory=tuple_row) as cur:
+            await cur.execute(
+                f"{_SELECT} WHERE status = ANY(%s) AND notice_key > %s AND ({within}) "
+                "ORDER BY notice_key LIMIT %s",
+                (list(statuses), "" if after is None else after, *bounds, limit),
+            )
+            rows = await cur.fetchall()
+            await conn.commit()
+        return [Notice.model_validate_json(row[0]) for row in rows]
+
     async def _count(self, statuses: tuple[NoticeStatus, ...]) -> int:
         async with self._ready_connection() as conn, conn.cursor(row_factory=tuple_row) as cur:
             await cur.execute(
