@@ -2368,9 +2368,9 @@ def test_model_runs_show_and_off_call_the_allowance_route(
 def test_probe_plan_sends_the_window_under_a_key_for_the_named_agent(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    planned = {"agent": "finder", "plan": {"checkpoints": []}}
+    planned = {"agent": "finder", "job": {"job_id": "job_1", "kind": "probe_plan"}}
     fake = cloud(
-        {("POST", f"{_AGENT}/probes/plan?agent=finder"): [httpx.Response(200, json=planned)]}
+        {("POST", f"{_AGENT}/probes/plan?agent=finder"): [httpx.Response(202, json=planned)]}
     )
 
     code, output = _run(
@@ -2429,7 +2429,7 @@ def test_probe_plan_refuses_a_window_compass_cant_read(
 def test_probe_run_sends_compass_probe_run_options_as_request_fields(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    started = {"agent": "finder", "probe": {"probe_id": "prb_1", "state": "queued"}}
+    started = {"agent": "finder", "job": {"job_id": "job_1", "kind": "probe"}}
     fake = cloud({("POST", f"{_AGENT}/probes"): [httpx.Response(202, json=started)]})
 
     code, output = _run(
@@ -2498,7 +2498,7 @@ def test_probe_run_sends_compass_probe_run_options_as_request_fields(
 def test_probe_run_of_an_investigation_sends_only_what_was_given(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    started = {"agent": "finder", "probe": {"probe_id": "prb_2"}}
+    started = {"agent": "finder", "job": {"job_id": "job_2", "kind": "probe"}}
     fake = cloud({("POST", f"{_AGENT}/probes"): [httpx.Response(202, json=started)]})
 
     code, output = _run(
@@ -2614,6 +2614,26 @@ _ALLOW = (
             "probe on it. Cayu Cloud said: Why it is not.",
         ),
         (
+            409,
+            "disabled",
+            "Agent acme-agent's Compass enrollment is disabled, so Compass neither plans nor "
+            "runs probes on it. Enroll it again to enable it: `cayu cloud compass enroll "
+            "acme-agent --agent NAME`, naming each agent Compass should watch.",
+        ),
+        (
+            409,
+            "cost_budget_unpriced",
+            "Agent acme-agent's Compass enrollment caps its cost (max_cost) in a way Compass "
+            "on Cayu Cloud can't price, so Compass doesn't run probes on it. Cayu Cloud said: "
+            "Why it is not.",
+        ),
+        (
+            422,
+            "invalid_request",
+            "Compass can't run the probe as asked; nothing was started. Cayu Cloud said: Why "
+            "it is not.",
+        ),
+        (
             422,
             "agent_required",
             "Agent acme-agent's Compass enrollment watches several agents: name the one to "
@@ -2671,7 +2691,6 @@ def test_a_refused_probe_says_why_in_plain_words_and_keeps_code_and_key(
         # Refusals with nothing to add keep Cloud's code and message.
         (409, "service_busy", "Cayu Cloud API returned HTTP 409: Why it is not."),
         (422, "fork_budget_above_total", "Cayu Cloud API returned HTTP 422: Why it is not."),
-        (422, "invalid_expiry", "Cayu Cloud API returned HTTP 422: Why it is not."),
         (503, "compass_unavailable", "Cayu Cloud API returned HTTP 503: Why it is not."),
     ],
 )
@@ -2695,26 +2714,46 @@ def test_a_refused_allowance_reports_its_code_and_what_to_do(
 
 
 @pytest.mark.parametrize(
-    ("arguments", "route", "category"),
+    ("arguments", "route", "category", "message"),
     [
         (
             ["model-runs", "show", "acme-agent"],
             ("GET", _MODEL_RUNS),
             "compass_model_runs_unavailable",
+            "No Agent acme-agent in this Organization, or this Cayu Cloud can't allow Compass "
+            "model runs yet.",
         ),
         (
             ["probe", "show", "acme-agent", "prb_1"],
             ("GET", f"{_AGENT}/probes/prb_1"),
-            "compass_probes_unavailable",
+            "compass_probe_not_found",
+            "Compass has no probe prb_1 of Agent acme-agent's watched agents, or there's no "
+            "Agent acme-agent in this Organization.",
+        ),
+        (
+            [
+                "probe",
+                "plan",
+                "acme-agent",
+                "--start",
+                "2026-12-01T00:00:00Z",
+                "--end",
+                "2026-12-02T00:00:00Z",
+            ],
+            ("POST", f"{_AGENT}/probes/plan"),
+            "application_not_found",
+            "No Agent acme-agent in this Organization, or it isn't enrolled in Compass, or "
+            "this Cayu Cloud has no Compass probes yet.",
         ),
     ],
 )
-def test_an_older_cloud_says_it_has_no_model_runs_or_probes(
+def test_a_bare_404_names_what_isnt_there(
     cloud,
     capsys: pytest.CaptureFixture[str],
     arguments: list[str],
     route: tuple[str, str],
     category: str,
+    message: str,
 ) -> None:
     cloud({route: [httpx.Response(404, json={"detail": "Not Found"})]})
 
@@ -2722,3 +2761,192 @@ def test_an_older_cloud_says_it_has_no_model_runs_or_probes(
 
     assert code == 2
     assert output["error"]["category"] == category
+    assert output["error"]["message"] == message
+
+
+def test_a_compass_too_old_for_probes_is_probes_unsupported_even_for_show(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    detail = {"code": "probes_unsupported", "message": "Too old."}
+    cloud({("GET", f"{_AGENT}/probes/prb_1"): [httpx.Response(409, json={"detail": detail})]})
+
+    code, output = _run(["probe", "show", "acme-agent", "prb_1"], capsys)
+
+    assert code == 2
+    assert output["error"]["code"] == "probes_unsupported"
+    assert output["error"]["message"].startswith("This Organization's Compass doesn't run probes")
+
+
+def test_probe_run_wait_follows_the_job_and_prints_the_probe(
+    cloud, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("cayu.cli._cloud_compass.time.sleep", lambda _seconds: None)
+    probe = {"probe": {"probe_id": "prb_1", "state": "done"}, "attached": True}
+    fake = cloud(
+        {
+            ("POST", f"{_AGENT}/probes"): [
+                httpx.Response(
+                    202,
+                    json={"agent": "finder", "job": {"job_id": "job_1", "status": "queued"}},
+                )
+            ],
+            ("GET", f"{_AGENT}/jobs/job_1"): [
+                httpx.Response(200, json={"job_id": "job_1", "status": "running"}),
+                httpx.Response(503, json={"detail": "busy"}),
+                httpx.Response(
+                    200, json={"job_id": "job_1", "status": "succeeded", "result": probe}
+                ),
+            ],
+        }
+    )
+
+    code, output = _run(
+        [
+            "probe",
+            "run",
+            "acme-agent",
+            "ses_1",
+            "--kind",
+            "investigation",
+            "--question",
+            "Why?",
+            "--wait",
+            "--poll-seconds",
+            "1",
+            "--idempotency-key",
+            "probe-1",
+        ],
+        capsys,
+    )
+
+    assert code == 0
+    assert output["operation"] == "compass.probe.run"
+    assert output["result"] == probe
+    assert (output["agent"], output["job_id"]) == ("finder", "job_1")
+    assert output["idempotency_key"] == "probe-1"
+    assert [request.method for request in fake.requests] == ["POST", "GET", "GET", "GET"]
+
+
+def test_probe_plan_wait_prints_the_checkpoints(
+    cloud, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("cayu.cli._cloud_compass.time.sleep", lambda _seconds: None)
+    plan = {"checkpoints": [{"session_id": "ses_1", "transcript_cursor": 4}]}
+    cloud(
+        {
+            ("POST", f"{_AGENT}/probes/plan"): [
+                httpx.Response(202, json={"agent": "finder", "job": {"job_id": "job_1"}})
+            ],
+            ("GET", f"{_AGENT}/jobs/job_1"): [
+                httpx.Response(200, json={"job_id": "job_1", "status": "succeeded", "result": plan})
+            ],
+        }
+    )
+
+    code, output = _run(
+        [
+            "probe",
+            "plan",
+            "acme-agent",
+            "--start",
+            "2026-12-01T00:00:00Z",
+            "--end",
+            "2026-12-02T00:00:00Z",
+            "--wait",
+        ],
+        capsys,
+    )
+
+    assert code == 0
+    assert output["operation"] == "compass.probe.plan"
+    assert output["result"] == plan
+
+
+def test_probe_run_wait_fails_with_the_jobs_error_and_code(
+    cloud, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("cayu.cli._cloud_compass.time.sleep", lambda _seconds: None)
+    failed = {
+        "job_id": "job_1",
+        "agent": "finder",
+        "status": "failed",
+        "error": "The Agent doesn't allow model runs now.",
+        "error_code": "model_runs_not_allowed",
+    }
+    cloud(
+        {
+            ("POST", f"{_AGENT}/probes"): [
+                httpx.Response(202, json={"agent": "finder", "job": {"job_id": "job_1"}})
+            ],
+            ("GET", f"{_AGENT}/jobs/job_1"): [httpx.Response(200, json=failed)],
+        }
+    )
+
+    code, output = _run(
+        [
+            "probe",
+            "run",
+            "acme-agent",
+            "ses_1",
+            "--kind",
+            "investigation",
+            "--question",
+            "Why?",
+            "--wait",
+            "--idempotency-key",
+            "probe-1",
+        ],
+        capsys,
+    )
+
+    assert code == 2
+    error = output["error"]
+    assert error["category"] == "compass_job_failed"
+    assert error["message"] == (
+        "Job job_1 (agent finder) failed: The Agent doesn't allow model runs now."
+    )
+    assert error["error_code"] == "model_runs_not_allowed"
+    assert error["idempotency_key"] == "probe-1"
+    assert error["job_ids"] == ["job_1"]
+
+
+def test_probe_run_wait_times_out_with_the_job_command(
+    cloud, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clock = iter(range(0, 10_000, 10))
+    monkeypatch.setattr("cayu.cli._cloud_compass.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("cayu.cli._cloud_compass.time.monotonic", lambda: float(next(clock)))
+    cloud(
+        {
+            ("POST", f"{_AGENT}/probes"): [
+                httpx.Response(202, json={"agent": "finder", "job": {"job_id": "job_1"}})
+            ],
+            ("GET", f"{_AGENT}/jobs/job_1"): [
+                httpx.Response(200, json={"job_id": "job_1", "status": "running"})
+            ],
+        }
+    )
+
+    code, output = _run(
+        [
+            "probe",
+            "run",
+            "acme-agent",
+            "ses_1",
+            "--kind",
+            "investigation",
+            "--question",
+            "Why?",
+            "--wait",
+            "--wait-seconds",
+            "25",
+            "--idempotency-key",
+            "probe-1",
+        ],
+        capsys,
+    )
+
+    assert code == 2
+    assert output["error"]["category"] == "wait_timeout"
+    assert "cayu cloud compass job acme-agent JOB_ID" in output["error"]["message"]
+    assert output["error"]["job_ids"] == ["job_1"]

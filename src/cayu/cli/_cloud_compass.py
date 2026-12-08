@@ -260,7 +260,13 @@ def add_compass_parser(
 
     grants_cli.add_grants_parser(actions, application=application)
     probes_cli.add_model_runs_parser(actions, application=application)
-    probes_cli.add_probe_parser(actions, application=application)
+    probes_cli.add_probe_parser(
+        actions,
+        application=application,
+        seconds=seconds,
+        poll_seconds=WAIT_DEFAULT_POLL_SECONDS,
+        wait_seconds=WAIT_DEFAULT_SECONDS,
+    )
 
     findings = actions.add_parser("findings", description="What Compass found, and its review.")
     finding_actions = findings.add_subparsers(dest="findings_command", required=True)
@@ -420,7 +426,14 @@ def _run(
     if action == "grants":
         return _grants(client, arguments, path)
     if action in {"model-runs", "probe"}:
-        return _probes(client, arguments, path)
+        return _probes(
+            client,
+            arguments,
+            path,
+            is_transient=is_transient,
+            transient_limit=transient_limit,
+            validate_wait=validate_wait,
+        )
     if action == "missions":
         query = _query(status=arguments.status)
         return _answer(action, client.request("GET", f"{path}/missions", query=query))
@@ -536,10 +549,22 @@ def _grants(client: CloudApiClient, arguments: argparse.Namespace, path: str) ->
     return grants_cli.grants_command(client, arguments, path, answer=_answer, write=write)
 
 
-def _probes(client: CloudApiClient, arguments: argparse.Namespace, path: str) -> dict[str, Any]:
-    """`model-runs` and `probe`, with Cloud's refusals a person can act on in plain words."""
+def _probes(
+    client: CloudApiClient,
+    arguments: argparse.Namespace,
+    path: str,
+    *,
+    is_transient: Callable[[CloudApiError], bool],
+    transient_limit: int,
+    validate_wait: Callable[[float, float], None],
+) -> dict[str, Any]:
+    """`model-runs` and `probe`, with Cloud's refusals a person can act on in plain words.
+    `probe plan|run --wait` follow the job Compass queued (`_follow_probe_job`)."""
 
     action = arguments.compass_command
+    waits = action == "probe" and arguments.probe_command != "show" and arguments.wait
+    if waits:
+        validate_wait(arguments.poll_seconds, arguments.wait_seconds)
 
     def write(
         operation: str, target: str, payload: dict[str, object], query: dict[str, str] | None
@@ -549,17 +574,75 @@ def _probes(client: CloudApiClient, arguments: argparse.Namespace, path: str) ->
     try:
         if action == "model-runs":
             return probes_cli.model_runs_command(client, arguments, answer=_answer)
-        return probes_cli.probe_command(client, arguments, path, answer=_answer, write=write)
+        answer = probes_cli.probe_command(client, arguments, path, answer=_answer, write=write)
     except CloudApiError as exc:
         message = probes_cli.refusal(exc, action, arguments.application)
         reworded = (
-            probes_cli.unavailable(exc, action) if message is None else _reworded(exc, message)
+            probes_cli.not_found(exc, arguments) if message is None else _reworded(exc, message)
         )
         if reworded is None:
             raise
         if isinstance(exc, CompassWriteError):
             raise CompassWriteError(reworded, idempotency_key=exc.idempotency_key) from None
         raise reworded from None
+    if not waits:
+        return answer
+    return _follow_probe_job(
+        client,
+        arguments,
+        answer,
+        path=path,
+        is_transient=is_transient,
+        transient_limit=transient_limit,
+    )
+
+
+def _follow_probe_job(
+    client: CloudApiClient,
+    arguments: argparse.Namespace,
+    answer: dict[str, Any],
+    *,
+    path: str,
+    is_transient: Callable[[CloudApiError], bool],
+    transient_limit: int,
+) -> dict[str, Any]:
+    """`probe plan|run --wait`: the answer once the queued job is done, with the job's
+    ``result`` (the plan's checkpoints, or the probe) as its own and the job's id beside it.
+    A failed job fails the command with Compass's error and `error_code`, as `verify` does."""
+
+    key = answer["idempotency_key"]
+    queued = answer["result"].get("job")
+    if not isinstance(queued, dict):
+        raise CompassWriteError(
+            CloudApiError("api_response_invalid", "Cayu Cloud answered without the probe's job."),
+            idempotency_key=key,
+        )
+    try:
+        job = _wait_for_jobs(
+            client,
+            arguments,
+            queued,
+            path=path,
+            is_transient=is_transient,
+            transient_limit=transient_limit,
+        )
+    except CloudApiError as exc:
+        # The job is queued: repeating the command with this key answers it again instead of
+        # queueing another, and `compass job` reads it.
+        raise CompassWriteError(exc, idempotency_key=key, job_ids=_job_ids(queued)) from None
+    if job.get("status") == _JOB_FAILED:
+        raise CompassWriteError(
+            CloudApiError("compass_job_failed", f"Job {_job_failure(job)}"),
+            idempotency_key=key,
+            job_ids=_job_ids(job),
+            details={"job": job, "error_code": job.get("error_code")},
+        )
+    return {
+        **answer,
+        "result": job.get("result") or {},
+        "agent": answer["result"].get("agent"),
+        "job_id": job.get("job_id"),
+    }
 
 
 def _disabled(exc: CompassWriteError, application: str) -> CompassWriteError | None:

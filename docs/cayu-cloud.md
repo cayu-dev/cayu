@@ -4828,7 +4828,7 @@ cayu cloud compass missions my-agent
 cayu cloud compass model-runs allow my-agent --fork-budget-usd 2.50 --total-budget-usd 20
 cayu cloud compass probe plan my-agent --start 2026-12-01T00:00:00Z --end 2026-12-08T00:00:00Z
 cayu cloud compass probe run my-agent SESSION --kind variant --cursor 12 \
-  --instructions "Check the ledger before filing." --fixed-if "ledger"
+  --instructions "Check the ledger before filing." --fixed-if "ledger" --wait
 cayu cloud compass probe show my-agent PROBE
 cayu cloud compass model-runs off my-agent --note "Done probing"
 cayu cloud compass disable my-agent
@@ -4990,9 +4990,21 @@ member is refused with `code` `developer_required`. They mirror Cloud's operator
   `--finish`, `--answer-format` and `--attach-to FINDING`, which attaches the
   probe to that finding once it has run. Both take `--agent NAME` for an
   enrollment that watches several agents (refused with `agent_required`
-  without it). `probe show AGENT PROBE` reads one probe, or one trial by its
-  fork id: its state and result, who started it, what it cost, and each arm's
-  trials for a variant. Scheduled passes and missions never start a probe.
+  without it). Compass plans and runs as a job (kind `probe_plan` or `probe`):
+  both print Cloud's answer, the watched `agent` and the queued `job`, which
+  `compass job AGENT JOB_ID` reads later. With `--wait` they follow the job, as
+  `verify --wait` does (`--poll-seconds`, `--wait-seconds`, 30 minutes by
+  default), and print the job's `result` once it succeeds: the plan's
+  `checkpoints`, or the `probe` (with `attached` and `attach_refused` for
+  `--attach-to`), with `agent` and `job_id` beside it. A job that fails exits
+  `2` with `compass_job_failed`, Compass's error in the message, its
+  `error_code` (such as `model_runs_not_allowed`, `model_unpriced` or
+  `not_forkable`, when Compass's check before the first fork says no) and the
+  job in `job`; one that outlasts the wait exits `2` with `wait_timeout`.
+  `probe show AGENT PROBE` reads one probe, or one trial by its fork id: its
+  state and result, who started it, what it cost, and each arm's trials for a
+  variant; an id Compass doesn't know is `compass_probe_not_found`. Scheduled
+  passes and missions never start a probe.
 - **Missions.** `missions` lists the Compound missions Compass made ready and
   why Cloud starts none now, if it doesn't. Cloud starts them on its own, and
   each waits for a person to approve its plan before it spends anything.
@@ -5015,8 +5027,7 @@ member is refused with `code` `developer_required`. They mirror Cloud's operator
 
 A refusal exits `2` with Cloud's `code` and message, for example
 `no_objectives`, `invalid_settings`, `not_enrolled`, `fork_controller_conflict`,
-`fork_budget_above_total`, `invalid_expiry`, `service_busy`, `cost_budget_unpriced`,
-`invalid_probe_request`, `invalid_request`,
+`fork_budget_above_total`, `service_busy`, `invalid_probe_request`,
 `enrollment_incomplete` (repeat the same enroll, or disable), `agents_required`,
 `agent_not_watched`, `no_alias_keyring`, `compass_disabled`, `compass_paused` or
 `compass_unavailable`.
@@ -5031,9 +5042,12 @@ since enrolling a disabled Agent makes a new enrollment.
 allowing model runs), `model_runs_not_allowed` (no allowance is on: the message gives the
 `model-runs allow` and `model-runs show` commands, and `compass verify AGENT --wait` for one
 Compass hasn't seen yet), `model_unpriced` and `not_forkable` (the Agent says the agent can't
-be forked, with Cloud's reason), `probes_unsupported` (the Organization's Compass doesn't run
-probes yet) and `agent_required`. A Cloud release from before model runs or probes answers
-`compass_model_runs_unavailable` or `compass_probes_unavailable`.
+be forked, with Cloud's reason), `cost_budget_unpriced` (the enrollment caps its cost in a way
+Compass on Cloud can't price), `disabled` (enroll the Agent again), `invalid_request` (Compass
+can't run the probe as asked, with Cloud's reason), `probes_unsupported` (the Organization's
+Compass is too old to run probes) and `agent_required`. A Cloud release from before model runs
+answers `model-runs` with `compass_model_runs_unavailable`, and a bare 404 on `probe plan|run`
+says the Agent may be missing or not enrolled, or the Cloud may have no probes yet.
 
 ### While Compass or Compound starts
 

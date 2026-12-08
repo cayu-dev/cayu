@@ -40,7 +40,7 @@ _MAX_EXPIRY_HOURS = 720
 _USD = re.compile(r"\d{1,7}(\.\d{1,6})?")
 # The rule fields that say what a variant's trial did; at most one is given.
 _RULES = ("fixed_if", "fixed_unless", "kept_if", "kept_unless")
-# `probe run` options and the request fields they set, beside `kind`, the rules and the lists.
+# `probe run` options and the request fields they set, beside `source_session_id` and `kind`.
 _RUN_FIELDS = (
     "cursor",
     "question",
@@ -51,6 +51,9 @@ _RUN_FIELDS = (
     "finish",
     "answer_format",
     "attach_to",
+    *_RULES,
+    "facts",
+    "host_tools",
 )
 
 # Sends one write: the operation's name, its path, its body and its query.
@@ -139,6 +142,9 @@ def add_probe_parser(
     actions: argparse._SubParsersAction[argparse.ArgumentParser],
     *,
     application: Callable[[str], str],
+    seconds: Callable[[str], float],
+    poll_seconds: float,
+    wait_seconds: float,
 ) -> None:
     """Add `probe` to `cayu cloud compass`."""
 
@@ -156,7 +162,8 @@ def add_probe_parser(
         "plan",
         description=(
             "Rank the steps in a window worth probing, with a suggested kind and question "
-            "for each. Spends nothing."
+            "for each. Spends nothing. Compass plans as a job: prints the job, or with --wait "
+            "the plan once the job is done."
         ),
     )
     plan.add_argument("application", type=application)
@@ -167,14 +174,14 @@ def add_probe_parser(
         type=_whole_number(1, _MAX_PLAN),
         help=f"Rank at most this many steps, 1 to {_MAX_PLAN} (default 10).",
     )
-    _add_target_arguments(plan)
+    _add_target_arguments(plan, seconds, poll_seconds, wait_seconds)
 
     run = probe_actions.add_parser(
         "run",
         description=(
             "Start one probe: an investigation asks a question at a step of a session; a "
-            "variant reruns the step with a change, in trials beside a control arm. It runs "
-            "as a job in Compass; read it with `probe show`."
+            "variant reruns the step with a change, in trials beside a control arm. Compass "
+            "runs it as a job: prints the job, or with --wait the probe once the job is done."
         ),
     )
     run.add_argument("application", type=application)
@@ -260,7 +267,7 @@ def add_probe_parser(
         metavar="FINDING_ID",
         help="A finding to attach the probe to once it has run, as you.",
     )
-    _add_target_arguments(run)
+    _add_target_arguments(run, seconds, poll_seconds, wait_seconds)
 
     show = probe_actions.add_parser(
         "show",
@@ -273,13 +280,33 @@ def add_probe_parser(
     show.add_argument("probe_id")
 
 
-def _add_target_arguments(command: argparse.ArgumentParser) -> None:
+def _add_target_arguments(
+    command: argparse.ArgumentParser,
+    seconds: Callable[[str], float],
+    poll_seconds: float,
+    wait_seconds: float,
+) -> None:
     command.add_argument(
         "--agent",
         metavar="NAME",
         help="The watched agent; needed when the enrollment watches several.",
     )
     command.add_argument("--idempotency-key")
+    command.add_argument(
+        "--wait",
+        action="store_true",
+        help=(
+            "Follow the job until it succeeds or fails and print its result; a failed job "
+            "fails the command with its error."
+        ),
+    )
+    command.add_argument("--poll-seconds", type=seconds, default=poll_seconds)
+    command.add_argument(
+        "--wait-seconds",
+        type=seconds,
+        default=wait_seconds,
+        help="How long --wait follows the job before it gives up (default 30 minutes).",
+    )
 
 
 def _model_runs_path(application: str) -> str:
@@ -362,32 +389,39 @@ def _run_request(arguments: argparse.Namespace) -> dict[str, object]:
         "source_session_id": arguments.source_session_id,
         "kind": arguments.kind,
     }
-    for field in (*_RUN_FIELDS, *_RULES):
+    for field in _RUN_FIELDS:
         value = getattr(arguments, field)
         if value is not None:
             request[field] = value
-    for field in ("facts", "host_tools"):
-        values = getattr(arguments, field)
-        if values:
-            request[field] = values
     return request
 
 
-def unavailable(exc: CloudApiError, action: str) -> CloudApiError | None:
-    """What a bare 404 means here: no such Agent or probe, or an older Cloud's missing route.
-    Cloud's own codes say more."""
+def not_found(exc: CloudApiError, arguments: argparse.Namespace) -> CloudApiError | None:
+    """What Cloud's bare 404 means here: for `probe show`, no such probe of the Agent's; for
+    the others, no such Agent, or a Cloud from before model runs or probes. Cloud's own codes
+    say more."""
 
     if exc.status_code != 404 or exc.code is not None:
         return None
-    if action == "model-runs":
+    application = arguments.application
+    if arguments.compass_command == "model-runs":
         return CloudApiError(
             "compass_model_runs_unavailable",
-            "No such Agent, or this Cayu Cloud can't allow Compass model runs yet.",
+            f"No Agent {application} in this Organization, or this Cayu Cloud can't allow "
+            "Compass model runs yet.",
+            status_code=404,
+        )
+    if arguments.probe_command == "show":
+        return CloudApiError(
+            "compass_probe_not_found",
+            f"Compass has no probe {arguments.probe_id} of Agent {application}'s watched "
+            f"agents, or there's no Agent {application} in this Organization.",
             status_code=404,
         )
     return CloudApiError(
-        "compass_probes_unavailable",
-        "No such Agent or probe, or this Cayu Cloud has no Compass probes yet.",
+        "application_not_found",
+        f"No Agent {application} in this Organization, or it isn't enrolled in Compass, or "
+        "this Cayu Cloud has no Compass probes yet.",
         status_code=404,
     )
 
@@ -447,6 +481,20 @@ def refusal(exc: CloudApiError, action: str, application: str) -> str | None:
             "start a probe on it.",
             said,
         )
+    if exc.status_code == 409 and code == "disabled":
+        return (
+            f"Agent {application}'s Compass enrollment is disabled, so Compass neither plans "
+            f"nor runs probes on it. Enroll it again to enable it: `cayu cloud compass enroll "
+            f"{application} --agent NAME`, naming each agent Compass should watch."
+        )
+    if exc.status_code == 409 and code == "cost_budget_unpriced":
+        return _with_said(
+            f"Agent {application}'s Compass enrollment caps its cost (max_cost) in a way "
+            "Compass on Cayu Cloud can't price, so Compass doesn't run probes on it.",
+            said,
+        )
+    if exc.status_code == 422 and code == "invalid_request":
+        return _with_said("Compass can't run the probe as asked; nothing was started.", said)
     if exc.status_code == 422 and code == "agent_required":
         return (
             f"Agent {application}'s Compass enrollment watches several agents: name the one "

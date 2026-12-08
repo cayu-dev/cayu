@@ -197,7 +197,8 @@ _REPORTED_API_REFUSALS = frozenset(
         # `cayu cloud compass model-runs` and `compass probe`: an Agent not enrolled in
         # Compass, caps Cloud doesn't take, no allowance on, an agent Compass can't fork, a
         # probe request Cloud or Compass refuses, an enrollment watching several agents with
-        # none named, or a Compass that serves no probes (`_cloud_compass_probes`).
+        # none named, or a Compass too old to serve probes (`_cloud_compass_probes`); a
+        # disabled enrollment and a request Compass can't run are registered above.
         (409, "compass_not_enrolled"),
         (409, "cost_budget_unpriced"),
         (409, "model_runs_not_allowed"),
@@ -206,7 +207,6 @@ _REPORTED_API_REFUSALS = frozenset(
         (409, "probes_unsupported"),
         (422, "agent_required"),
         (422, "fork_budget_above_total"),
-        (422, "invalid_expiry"),
         (422, "invalid_probe_request"),
         # `cayu cloud compass`: Compass's own refusal, which Cloud passes on with its own
         # message (`compass_refused` when Compass gave no code), Compass's answer Cloud can't
