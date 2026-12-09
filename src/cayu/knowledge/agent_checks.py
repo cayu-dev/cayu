@@ -24,32 +24,38 @@ its own tools, and asks it to answer in a fixed structure (:data:`AGENT_RECHECK_
 Its answer maps onto :class:`~cayu.knowledge.checks.KnowledgeCheckVerdict`, so a
 confirmation, a flag or the "Not checked" mark follow as for any check.
 
-This part runs on a scheduled pass (and any trigger other than at use). At use it starts
-no run and counts as can't tell; ``docs/memory-foundation.md`` says why and what that
-shows.
+It runs on a scheduled pass and when a source changes. At use it starts no run and counts
+as can't tell, unless the application turns it on for the check and says who pays
+(``at_use="budget"`` or ``"session"``); ``docs/memory-foundation.md`` says how.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, Protocol
+from hashlib import sha256
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import uuid4
 
 from cayu._validation import require_clean_nonblank
 from cayu.budgets.base import BudgetLimit, copy_budget_limit
 from cayu.context.structured_output import StructuredOutputSpec
+from cayu.knowledge._recheck_caps import KNOWLEDGE_RECHECK_METADATA_KEY, KnowledgeRecheckCaps
 from cayu.knowledge.checks import (
     CANNOT_TELL,
     EVERY_USE,
+    MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS,
     KnowledgeBasisRefresh,
     KnowledgeCheck,
     KnowledgeCheckFreshness,
     KnowledgeCheckSubject,
     KnowledgeCheckVerdict,
+    KnowledgeReader,
+    current_knowledge_reader,
 )
 from cayu.knowledge.flags import knowledge_flag_reason
 from cayu.knowledge.maintenance import (
@@ -109,6 +115,10 @@ DEFAULT_AGENT_RECHECK_INSTRUCTIONS = (
 #: ``TaintAwareToolPolicy`` can protect tools on it.
 KNOWLEDGE_RECHECK_TAINT_LABEL = "knowledge_entry_text"
 
+#: Who pays for a recheck at use: the budget the check names, or the session the entry
+#: is about to be shown to.
+KnowledgeRecheckPayer = Literal["budget", "session"]
+
 _RECHECK: ContextVar[str | None] = ContextVar("cayu_knowledge_recheck", default=None)
 
 
@@ -140,6 +150,9 @@ class KnowledgeRecheckApp(Protocol):
 
     async def close_session(self, session_id: str, *, reason: str) -> Any: ...
 
+    @property
+    def knowledge_recheck_caps(self) -> KnowledgeRecheckCaps: ...
+
 
 #: Reads the current fingerprints of what a revision rests on, for a still-correct verdict.
 KnowledgeFingerprintReader = Callable[
@@ -161,14 +174,22 @@ def _validated_cap(value: object) -> BudgetLimit:
         raise ValueError("cap cannot allow unpriced models; their spend would not count.")
     if cap.window.kind != "all_time":
         raise ValueError("cap must count a recheck's whole run (an all_time window).")
-    if cap.reservation is not None:
-        # A request may reserve only against a shared budget (RunRequest refuses a
-        # session-scoped reservation). The named budget's own causal limit takes one.
+    if cap.reservation is None:
+        # Each step reserves its worst case against the cap before it is sent, as a fork
+        # controller's per-fork cap does, so the step in flight can't pass it.
         raise ValueError(
-            "cap can't have a reservation: put one on the named budget's causal limit "
-            "(BudgetPolicy) to refuse a step before it starts."
+            "cap needs a reservation: the most tokens one model step of a recheck may use, "
+            "reserved against the cap before the step is sent."
         )
     return cap
+
+
+class _SharedRun:
+    """One recheck run and how many callers wait for its verdict."""
+
+    def __init__(self, task: asyncio.Task[KnowledgeCheckVerdict]) -> None:
+        self.task = task
+        self.waiting = 0
 
 
 def _bounded(text: str, max_bytes: int) -> str:
@@ -194,6 +215,7 @@ class AgentRecheck:
         instructions: str,
         read_fingerprints: KnowledgeFingerprintReader | None,
         pinned_label_keys: tuple[str, ...],
+        at_use: KnowledgeRecheckPayer | None = None,
     ) -> None:
         self.check_id = check_id
         self.pinned_label_keys = pinned_label_keys
@@ -205,15 +227,29 @@ class AgentRecheck:
         self.cap = cap
         self.instructions = instructions
         self.read_fingerprints = read_fingerprints
+        self.at_use = at_use
+        # One recheck's own timeout, set from the check's validated ``timeout_seconds``.
+        self.timeout_seconds = MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS
+        # Runs in flight, by event loop and what the run is given and runs with, so
+        # callers that would start the same run at once wait for one.
+        self._running: dict[tuple[Any, ...], _SharedRun] = {}
 
     async def __call__(self, subject: KnowledgeCheckSubject) -> KnowledgeCheckVerdict:
         ref = f"{subject.entry.id}@{subject.entry.revision}"
+        payer: KnowledgeRecheckPayer = "budget"
         if subject.trigger == "at_use":
-            # No run is started at use: see "Rechecks run by an agent" in
-            # docs/memory-foundation.md.
-            _LOG.debug("Agent check %r doesn't run at use; %s not checked.", self.check_id, ref)
-            return CANNOT_TELL
+            if self.at_use is None:
+                # Off at use unless the application turned it on: see "Rechecks run by an
+                # agent" in docs/memory-foundation.md.
+                _LOG.debug("Agent check %r doesn't run at use; %s not checked.", self.check_id, ref)
+                return CANNOT_TELL
+            payer = self.at_use
+        reader = current_knowledge_reader()
         outer = current_knowledge_recheck()
+        if outer is None and reader is not None and reader.rechecking:
+            # Knowledge shown inside a recheck session (its tools, its recall), also where
+            # this context doesn't carry the recheck.
+            outer = reader.session_id
         if outer is not None:
             _LOG.info(
                 "Agent check %r not run on %s inside recheck session %s: rechecks don't nest.",
@@ -233,49 +269,171 @@ class AgentRecheck:
                 ", ".join(sorted(missing)),
             )
             return CANNOT_TELL
-        session_id = f"knowledge-recheck-{uuid4().hex}"
-        outcome = await self._run(subject, session_id)
-        return await self._verdict(subject, session_id, outcome)
+        if payer == "session" and reader is None:
+            _LOG.warning(
+                "Agent check %r not run on %s: no session is reading it to charge the recheck to.",
+                self.check_id,
+                ref,
+            )
+            return CANNOT_TELL
+        return await self._shared(subject, payer, reader if payer == "session" else None)
 
-    def _request(self, subject: KnowledgeCheckSubject, session_id: str) -> RunRequest:
+    async def _shared(
+        self,
+        subject: KnowledgeCheckSubject,
+        payer: KnowledgeRecheckPayer,
+        reader: KnowledgeReader | None,
+    ) -> KnowledgeCheckVerdict:
+        """The verdict of the run in flight that this caller's recheck would be, or of a
+        new one.
+
+        Two callers share a run only when it would be the same run for both: the key is
+        a digest of everything the run is given and runs with (:meth:`_authority`: the
+        agent, the budget charged and the limits inherited, the prompt with the entry's
+        id, revision, kind, namespace, text and basis, and the labels its knowledge is
+        pinned to), the same material the run's request is built from. Nothing of the
+        caller's own access goes into the run, so a caller that would start this run
+        gets the verdict it would have got from its own. Each caller records the
+        verdict through its own reader. The run has one timeout, the check's
+        ``timeout_seconds`` from its own start, which no waiter extends; when it ends
+        the run, every waiter gets can't tell. When the last caller stops waiting, the
+        run is stopped; a caller leaving never stops a run others wait for."""
+
+        loop = asyncio.get_running_loop()
+        authority = self._authority(subject, reader)
+        identity = RunRequest(session_id="knowledge-recheck", **authority).model_dump(
+            mode="json", exclude={"session_id"}
+        )
+        digest = sha256(
+            json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        key = (loop, digest)
+        shared = self._running.get(key)
+        if shared is None:
+            session_id = f"knowledge-recheck-{uuid4().hex}"
+            started = shared = _SharedRun(
+                loop.create_task(self._recheck(subject, session_id, reader, authority))
+            )
+            self._running[key] = started
+
+            def forget(_: object) -> None:
+                if self._running.get(key) is started:
+                    del self._running[key]
+
+            started.task.add_done_callback(forget)
+        else:
+            _LOG.info(
+                "Agent check %r on %s@%d waits for the same recheck already running.",
+                self.check_id,
+                subject.entry.id,
+                subject.entry.revision,
+            )
+        shared.waiting += 1
+        try:
+            return await asyncio.shield(shared.task)
+        finally:
+            shared.waiting -= 1
+            if shared.waiting == 0 and not shared.task.done():
+                # Nobody waits for the verdict any more: the run is stopped, and this
+                # caller waits for that to finish, as it would for a run of its own.
+                shared.task.cancel()
+                await asyncio.wait({shared.task})
+
+    async def _recheck(
+        self,
+        subject: KnowledgeCheckSubject,
+        session_id: str,
+        reader: KnowledgeReader | None,
+        authority: dict[str, Any],
+    ) -> KnowledgeCheckVerdict:
+        ref = f"{subject.entry.id}@{subject.entry.revision}"
+        try:
+            async with asyncio.timeout(self.timeout_seconds):
+                outcome = await self._run(subject, session_id, reader, authority)
+                return await self._verdict(subject, session_id, outcome)
+        except TimeoutError:
+            _LOG.warning(
+                "Agent check %r couldn't tell on %s: recheck session %s passed its %ss timeout.",
+                self.check_id,
+                ref,
+                session_id,
+                self.timeout_seconds,
+            )
+            return CANNOT_TELL
+
+    def _authority(
+        self, subject: KnowledgeCheckSubject, reader: KnowledgeReader | None
+    ) -> dict[str, Any]:
+        """What a recheck run is given and runs with: its request but for the session id
+        and the metadata that records it. Runs that share a verdict are keyed by it."""
+
         entry = subject.entry
-        return RunRequest(
-            agent_name=self.agent_name,
-            session_id=session_id,
-            # The scheduled pass has no session of its own: the application names the
-            # budget its rechecks are charged to, and its causal limits for that id apply.
-            causal_budget_id=self.budget,
-            messages=[Message.text("user", _prompt(self.instructions, subject))],
-            structured_output=AGENT_RECHECK_OUTPUT,
-            budget_limits=(self.cap,),
+        return {
+            "agent_name": self.agent_name,
+            # The named budget, or the reading session's causal budget and its own causal
+            # limits, as its subagents are charged. The application's causal limits for
+            # that id apply, reservations included.
+            "causal_budget_id": self.budget if reader is None else reader.causal_budget_id,
+            "budget_limits": () if reader is None else reader.budget_limits,
+            "messages": [Message.text("user", _prompt(self.instructions, subject))],
+            "structured_output": AGENT_RECHECK_OUTPUT,
             # The run is the entry's own labels' work: the runtime pins its knowledge reads,
             # recall and writes to them, as for any session carrying them.
-            labels={key: entry.labels[key] for key in self.pinned_label_keys},
+            "labels": {key: entry.labels[key] for key in self.pinned_label_keys},
+        }
+
+    def _request(
+        self,
+        subject: KnowledgeCheckSubject,
+        session_id: str,
+        reader: KnowledgeReader | None,
+        authority: dict[str, Any],
+    ) -> RunRequest:
+        entry = subject.entry
+        recheck: dict[str, Any] = {
+            "check_id": self.check_id,
+            "entry_id": entry.id,
+            "revision": entry.revision,
+            "trigger": subject.trigger,
+        }
+        if reader is not None:
+            recheck["reading_session_id"] = reader.session_id
+        return RunRequest(
+            session_id=session_id,
+            **authority,
             metadata=metadata_with_taint_labels(
-                {
-                    "knowledge_recheck": {
-                        "check_id": self.check_id,
-                        "entry_id": entry.id,
-                        "revision": entry.revision,
-                        "trigger": subject.trigger,
-                    }
-                },
-                {KNOWLEDGE_RECHECK_TAINT_LABEL},
+                {KNOWLEDGE_RECHECK_METADATA_KEY: recheck}, {KNOWLEDGE_RECHECK_TAINT_LABEL}
             ),
         )
 
-    async def _run(self, subject: KnowledgeCheckSubject, session_id: str) -> RunOutcome:
+    async def _run(
+        self,
+        subject: KnowledgeCheckSubject,
+        session_id: str,
+        reader: KnowledgeReader | None,
+        authority: dict[str, Any],
+    ) -> RunOutcome:
         """Run the recheck to its end. When the caller stops waiting (the check's timeout,
         or the pass is cancelled), the run is interrupted, as a subagent's is when its
-        parent is, and the cancellation goes on."""
+        parent is, and the cancellation goes on.
+
+        The run's cap is held by the application (``knowledge_recheck_caps``) from before
+        the run starts until it has ended, so every step of it, and the release of the
+        step in flight when it is interrupted, is under the cap."""
 
         from cayu.sessions.outcomes import run_to_completion
         from cayu.tools.subagents import SUBAGENT_CANCEL_CLEANUP_TIMEOUT_S, _interrupt_child_session
 
-        request = self._request(subject, session_id)
-        with _rechecking(session_id):
-            # The task copies this context, so the run's own tools see the recheck.
-            child = asyncio.create_task(run_to_completion(self.app, request))
+        request = self._request(subject, session_id, reader, authority)
+        release = self.app.knowledge_recheck_caps.hold(session_id, self.check_id, self.cap)
+        try:
+            with _rechecking(session_id):
+                # The task copies this context, so the run's own tools see the recheck.
+                child = asyncio.create_task(run_to_completion(self.app, request))
+        except BaseException:
+            release()
+            raise
+        child.add_done_callback(lambda _: release())
         try:
             return await asyncio.shield(child)
         except asyncio.CancelledError:
@@ -430,15 +588,28 @@ def agent_knowledge_check(
     without_basis: bool = False,
     fresh_for: KnowledgeCheckFreshness | None = None,
     pinned_label_keys: Iterable[str] | None = None,
+    at_use: KnowledgeRecheckPayer | None = None,
+    at_use_wait_seconds: float | None = None,
 ) -> KnowledgeCheck:
     """A check whose verdict comes from a run of ``agent_name``, registered on ``app``.
 
     Each recheck is a session of its own, charged to the causal budget ``budget`` (the
     application's ``BudgetPolicy`` limits with ``scope="causal"`` and that key apply,
     reservations included) and capped by ``cap``, a priced, session-scoped
-    ``BudgetLimit`` checked before and after every model step. There is no default cap.
+    ``BudgetLimit`` with a ``reservation``: each model step reserves that against the cap
+    before it is sent and is refused when it wouldn't fit, so a recheck never spends more
+    than its cap. There is no default cap.
     ``timeout_seconds`` bounds one recheck, at most the registry's
     ``MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS``; the agent's own run limits apply inside it.
+
+    At use it runs only when ``at_use`` says who pays: ``"budget"`` charges ``budget`` as
+    on the other triggers, ``"session"`` the session the entry is about to be shown to
+    (its causal budget and its run's causal limits, as its subagents are charged), each
+    under ``cap``. With nothing said it starts no run at use and counts as can't tell.
+    ``at_use_wait_seconds`` is how long a result waits for it at use, in place of the
+    registry's ``deadline_seconds`` (the run still stops at ``timeout_seconds``). Callers
+    that would start the very same run at once (see ``AgentRecheck._shared``) wait for
+    one, which keeps its own ``timeout_seconds``.
     A wrong answer raises a flag for ``reason`` with the agent's reason and evidence as its
     text. A still-correct answer confirms the revision without new fingerprints, unless
     ``read_fingerprints`` reads them. A run that is refused, fails, times out, pauses for a
@@ -461,12 +632,18 @@ def agent_knowledge_check(
     for name in ("run", "interrupt_session", "close_session"):
         if not callable(getattr(app, name, None)):
             raise TypeError(f"app must provide {name}, as CayuApp does.")
+    if not isinstance(getattr(app, "knowledge_recheck_caps", None), KnowledgeRecheckCaps):
+        raise TypeError("app must provide knowledge_recheck_caps, as CayuApp does.")
+    if at_use not in (None, "budget", "session"):
+        raise ValueError("at_use must be None, 'budget' or 'session'.")
+    if at_use_wait_seconds is not None and at_use is None:
+        raise ValueError("at_use_wait_seconds needs at_use: the check doesn't run at use.")
     if timeout_seconds is None:
         raise ValueError("timeout_seconds is required for an agent check.")
     if fresh_for == EVERY_USE:
         raise ValueError(
-            "fresh_for can't be 'every_use' for an agent check: it doesn't run at use, so "
-            "its entries would never show as checked, and every pass would pay for a run."
+            "fresh_for can't be 'every_use' for an agent check: every use and every pass "
+            "would pay for a run."
         )
     if isinstance(pinned_label_keys, str):
         raise TypeError("pinned_label_keys takes a collection of label keys.")
@@ -485,6 +662,7 @@ def agent_knowledge_check(
         instructions=instructions,
         read_fingerprints=read_fingerprints,
         pinned_label_keys=tuple(dict.fromkeys(keys)),
+        at_use=at_use,
     )
 
     def frozen(values: Iterable[str] | None) -> frozenset[str] | None:
@@ -492,7 +670,7 @@ def agent_knowledge_check(
             raise TypeError("basis_kinds, entry_kinds and namespaces take collections of strings.")
         return None if values is None else frozenset(values)
 
-    return KnowledgeCheck(
+    check = KnowledgeCheck(
         id=id,
         reasons=frozenset({reason}),
         run=run,
@@ -505,7 +683,11 @@ def agent_knowledge_check(
         timeout_seconds=timeout_seconds,
         fresh_for=fresh_for,
         title=title,
+        at_use_wait_seconds=at_use_wait_seconds,
     )
+    assert check.timeout_seconds is not None
+    run.timeout_seconds = check.timeout_seconds
+    return check
 
 
 __all__ = [
@@ -515,6 +697,7 @@ __all__ = [
     "AgentRecheck",
     "KnowledgeFingerprintReader",
     "KnowledgeRecheckApp",
+    "KnowledgeRecheckPayer",
     "agent_knowledge_check",
     "current_knowledge_recheck",
 ]

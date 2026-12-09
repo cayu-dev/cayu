@@ -3294,7 +3294,7 @@ def copy_request_budget_limits(
         if (
             limit.reservation is not None
             and limit.scope in ("session", "run")
-            and not _is_fork_controller_session_cap(limit)
+            and not _is_reserved_session_cap(limit)
             and fork_controller_total_owner(limit) is None
         ):
             raise ValueError(
@@ -3305,23 +3305,57 @@ def copy_request_budget_limits(
     return copied
 
 
-def _is_fork_controller_session_cap(limit: BudgetLimit) -> bool:
-    """Whether a limit is a host's per-fork cap, the one session limit that reserves.
+#: The owners of the caps the runtime builds for one session and reserves against before
+#: each model step: a fork controller's per-fork cap and a knowledge recheck's cap.
+_RESERVED_SESSION_CAP_PREFIXES = ("fork_controller:", "knowledge_recheck:")
 
-    Only the runtime builds it, with an identity namespaced to one controller and
-    one session, so its ledger entry counts that session's reservations alone.
-    Callers' request limits are plain ``BudgetLimit`` values and never match.
+
+def reserved_session_cap(
+    limit: BudgetLimit, *, owner: str, session_id: str, instance_id: str
+) -> _EffectiveBudgetLimit:
+    """A hard cap on one session incarnation's spend, with that incarnation's own ledger
+    identity.
+
+    The budget ledger counts reservations by limit identity, so the identity names the
+    ``owner`` (``"fork_controller:<name>"`` or ``"knowledge_recheck:<check id>"``), the
+    currency and the session's id and instance id: its reservations count only against
+    this cap, and each model step reserves the cap's ``reservation`` before it is sent,
+    refused when that would pass the cap. The identity does not depend on the amount,
+    price book or reservation. The runtime adds it to a session's steps through its host
+    limits (``RunLimitController.fork_lineage_budget_limits``).
+    """
+
+    if not owner.startswith(_RESERVED_SESSION_CAP_PREFIXES):
+        raise ValueError("owner must name a fork controller or a knowledge recheck.")
+    session_id = require_clean_nonblank(session_id, "session_id")
+    instance_id = require_clean_nonblank(instance_id, "instance_id")
+    [cap] = _effective_budget_limits(
+        (limit,),
+        identity_namespace=(
+            f"{owner}:currency:{limit.currency}:session:{session_id}:instance:{instance_id}"
+        ),
+    )
+    return cap
+
+
+def _is_reserved_session_cap(limit: BudgetLimit) -> bool:
+    """Whether a limit is one ``reserved_session_cap`` built, the session limits that
+    reserve.
+
+    Only the runtime builds them, with an identity namespaced to one owner and one
+    session, so a ledger entry counts that session's reservations alone. Callers'
+    request limits are plain ``BudgetLimit`` values and never match.
     """
 
     return (
         type(limit) is _EffectiveBudgetLimit
         and limit.scope == "session"
-        and _is_fork_controller_session_cap_namespace(limit.identity_namespace)
+        and _is_reserved_session_cap_namespace(limit.identity_namespace)
     )
 
 
-def _is_fork_controller_session_cap_namespace(namespace: str) -> bool:
-    return namespace.startswith("fork_controller:") and ":session:" in namespace
+def _is_reserved_session_cap_namespace(namespace: str) -> bool:
+    return namespace.startswith(_RESERVED_SESSION_CAP_PREFIXES) and ":session:" in namespace
 
 
 _FORK_CONTROLLER_TOTAL_NAMESPACE_PREFIX = "fork_controller_total:"
@@ -3724,6 +3758,20 @@ def _copy_budget_limit_definition(limit: BudgetLimit) -> BudgetLimit:
     return BudgetLimit(**_copy_budget_limit_fields(limit))
 
 
+def inherited_causal_budget_limits(
+    limits: Iterable[BudgetLimit], causal_budget_id: str
+) -> tuple[BudgetLimit, ...]:
+    """The limits a session's child runs inherit: its run's ``scope="causal"`` limits on
+    its own causal budget, copied without their runtime identities. A tool's child
+    sessions (``ctx.agents``) and a knowledge recheck charged to the session take them."""
+
+    return tuple(
+        _copy_budget_limit_definition(limit)
+        for limit in limits
+        if limit.scope == "causal" and limit.key == causal_budget_id
+    )
+
+
 def _copy_effective_budget_limit(limit: _EffectiveBudgetLimit) -> _EffectiveBudgetLimit:
     if type(limit) is not _EffectiveBudgetLimit:
         raise TypeError("Effective budget limits must be runtime-owned limit instances.")
@@ -3894,12 +3942,13 @@ def _budget_limit_id_from_material(
     definition_occurrences: int,
     occurrence: int,
 ) -> str:
-    if _is_fork_controller_session_cap_namespace(namespace) or namespace.startswith(
+    if _is_reserved_session_cap_namespace(namespace) or namespace.startswith(
         _FORK_CONTROLLER_TOTAL_NAMESPACE_PREFIX
     ):
         # A host's per-fork cap and controller total keep one ledger identity
         # while the host changes the amount, price book or reservation, so
         # charges for unfinished requests still count against the new limit.
+        # A knowledge recheck's cap is built the same way.
         definition_digest = "fork-controller-cap"
     identity_material = canonical_durable_json_bytes(
         {

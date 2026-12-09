@@ -343,6 +343,7 @@ from cayu.fork_controllers import (
     require_verified_fork_controller,
 )
 from cayu.knowledge._publication import KnowledgePublicationScope
+from cayu.knowledge._recheck_caps import KnowledgeRecheckCaps
 from cayu.knowledge.access import child_request_from_parent, pinned_label_keys
 from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.checks import KnowledgeCheckBinding, KnowledgeChecks
@@ -1127,6 +1128,8 @@ class CayuApp(
         self._knowledge_checks = knowledge_checks or KnowledgeChecks()
         # Only a registry the app made is closed with it; a given one may outlive the app.
         self._owns_knowledge_checks = knowledge_checks is None
+        # The hard cap of each agent recheck in flight (``cayu.knowledge.agent_checks``).
+        self.knowledge_recheck_caps = KnowledgeRecheckCaps()
         knowledge_check_binding = KnowledgeCheckBinding(
             self._knowledge_checks,
             notices=notice_store,
@@ -1437,6 +1440,7 @@ class CayuApp(
             common_root_budget_binding_enabled=self.enable_common_root_budget_binding,
             fork_caps=lambda *key: self._agent_registry.fork_lineage_budget_limits(*key),
             fork_cap_pricing=lambda owner: self._agent_registry.price_fork_controller_caps(owner),
+            session_caps=self.knowledge_recheck_caps.limits,
         )
         self._agent_registry = ApplicationAgentRegistry(
             session_store=self.session_store,

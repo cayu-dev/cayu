@@ -184,11 +184,13 @@ Some facts only an agent can recheck: read the file again, query the system, jud
 `agent_knowledge_check(...)` builds a check whose verdict comes from a run of one of your
 registered agents. A recheck costs a model run, so it takes three required settings, with
 no defaults: `budget`, the causal budget its runs are charged to; `cap`, a priced
-`BudgetLimit` for one recheck; and `timeout_seconds`, at most the registry's
+`BudgetLimit` for one recheck, with a `reservation`, the most tokens one of its model steps
+may use (each step reserves that against the cap before it is sent, so a recheck never
+spends more than its cap); and `timeout_seconds`, at most the registry's
 `MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS` (60).
 
 ```python
-from cayu.budgets import BudgetLimit
+from cayu.budgets import BudgetLimit, BudgetReservation
 from cayu.knowledge.agent_checks import agent_knowledge_check
 
 app.register_agent(AgentSpec(name="note-rechecker", model=...), tools=[ReadFile()])
@@ -199,15 +201,22 @@ app.knowledge_checks.register(
         app=app,
         agent_name="note-rechecker",
         budget="knowledge-rechecks",
-        cap=BudgetLimit.usd("0.20"),  # your price for one recheck
+        cap=BudgetLimit.usd(  # your price for one recheck
+            "0.20",
+            reservation=BudgetReservation(max_input_tokens=50_000, max_output_tokens=4_000),
+        ),
         timeout_seconds=60,
         basis_kinds={"file"},
     )
 )
 ```
 
-An agent check runs on a scheduled pass or when a source changes, but never at use: an
-entry it applies to shows as "Not checked" until a recheck has confirmed it. When a source
+An agent check runs on a scheduled pass and when a source changes. At use it runs only when
+you say who pays: `at_use="budget"` charges `budget`, `at_use="session"` the session
+reading the entry, as its subagents are charged; each recheck stays under `cap`. Give it
+`at_use_wait_seconds=`, how long the model waits for it (at most 60): the registry's
+two-second deadline is too short for a model run. Without `at_use`, an entry it applies to
+shows as "Not checked" until a recheck has confirmed it. When a source
 changes, the caller waits for each agent run and its budget is charged, so size the
 deadline and the cap for that. Give the recheck
 agent read-only tools. Check it worked: `cayu session list` shows each recheck as a session
@@ -356,6 +365,7 @@ with no outcome reported, nothing here runs.
 | A recheck that can't finish | The entry is shown marked "Not checked" | `KnowledgeChecks(unchecked="silent")` says nothing; `unchecked="withhold"` hides its text |
 | How long "still correct" lasts | One hour | `KnowledgeChecks(fresh_for=...)`, or a check's own `fresh_for` (`"every_use"` to always run) |
 | Scheduled rechecks | Off | A worker running `run_knowledge_flag_maintenance_worker` |
+| Agent rechecks at use | Off: not checked, nothing spent | `agent_knowledge_check(at_use="budget" or "session", at_use_wait_seconds=...)` |
 | Entries with no basis | Used normally | `KnowledgeBasisRequirement` on the store; `mark_unrecheckable=True` on a tool or recall marks them "Not recheckable" |
 | A wrong verdict that knows the fix | Proposed for a person to keep or drop, and shown to the model in place of the wrong text | `KnowledgeChecks(wrong="withhold")` writes no correction and hides the text until the flag is settled |
 | Flags shown to the model | On when the app has a notice store | `CayuApp(show_knowledge_flags=False)`; a tool's `flags=False` |
@@ -363,8 +373,8 @@ with no outcome reported, nothing here runs.
 
 Not built yet: a check publishing the correction it knows without review (a correction always
 waits for a person, also where new knowledge is kept without review), an agent recheck
-carrying a correction, answering while a recheck runs, pausing a session to ask a person
-about a flag, and agent rechecks at use.
+carrying a correction, answering while a recheck runs, and pausing a session to ask a
+person about a flag.
 
 ## Reference
 

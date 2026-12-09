@@ -1,0 +1,703 @@
+"""An agent recheck at use: who pays, the hard cap, waiting, sharing and no nesting."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import re
+import time
+from typing import Any
+
+import pytest
+from tests.core.test_knowledge_agent_checks import (
+    AGENT,
+    BUDGET,
+    MODEL,
+    NAMESPACE,
+    SCOPE,
+    STEP,
+    USAGE,
+    USAGE_COST,
+    ReadFile,
+    SlowProvider,
+    _answer,
+    _check,
+    _entry,
+    _read_file_call,
+    _recheck_sessions,
+    _scripted,
+    step_reservation,
+)
+
+from cayu.agents import AgentSpec
+from cayu.applications import CayuApp
+from cayu.budgets import BudgetLimit, default_price_book
+from cayu.budgets.base import InMemoryBudgetLedger, session_budget_inspection
+from cayu.context.base import ContextPolicy, ContextRequest
+from cayu.environments.base import Environment, EnvironmentSpec
+from cayu.evals.testing import ScriptedModelProvider, model_facing_text
+from cayu.events import EventType
+from cayu.knowledge.at_use import KNOWLEDGE_UNCHECKED_LINE, knowledge_use_notes
+from cayu.knowledge.checks import (
+    MAX_KNOWLEDGE_CHECK_AT_USE_WAIT_SECONDS,
+    KnowledgeCheck,
+    KnowledgeCheckBinding,
+    KnowledgeChecks,
+    KnowledgeCheckVerdict,
+    KnowledgeReader,
+    current_knowledge_reader,
+    knowledge_reader_scope,
+    scoped_knowledge_reader,
+)
+from cayu.knowledge.flags import list_knowledge_flags
+from cayu.knowledge.records import KnowledgeRevisionRef
+from cayu.messages import Message
+from cayu.notices import InMemoryNoticeStore
+from cayu.providers import ModelRequest, ModelStreamEvent, UsageDialect
+from cayu.sessions.outcomes import run_to_completion
+from cayu.sessions.records import SessionStatus
+from cayu.sessions.requests import RunRequest
+from cayu.storage import InMemoryKnowledgeStore
+from cayu.storage import migrations as schema
+from cayu.storage.budget_ledger import SQLiteBudgetLedger
+from cayu.storage.budget_postgres import PostgresBudgetLedger
+from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
+from cayu.tools.knowledge import SearchKnowledgeTool
+
+pytestmark = pytest.mark.anyio
+
+REF = KnowledgeRevisionRef(entry_id="parse-note", revision=1)
+READER_BUDGET = "reader-budget"
+# The longest a result here waits for the agent check at use.
+WAIT = 30.0
+_APPS: list[CayuApp] = []
+
+
+@pytest.fixture(autouse=True)
+async def _close_own_apps():
+    yield
+    while _APPS:
+        await _APPS.pop().aclose()
+
+
+class GatedProvider(ScriptedModelProvider):
+    """A model that answers only once the test lets it."""
+
+    def __init__(self, *batches: list) -> None:
+        super().__init__(
+            list(batches), billing_provider_name="openai", usage_dialect=UsageDialect.OPENAI
+        )
+        self.started = asyncio.Event()
+        self.go = asyncio.Event()
+
+    async def stream(self, request: ModelRequest):
+        self.started.set()
+        await self.go.wait()
+        async for event in super().stream(request):
+            yield event
+
+
+def _app(provider: ScriptedModelProvider, *, tool: Tool | None = None, **options: Any) -> CayuApp:
+    app = CayuApp(enable_logging=False, **options)
+    _APPS.append(app)
+    app.register_provider(provider, default=True)
+    app.register_agent(AgentSpec(name=AGENT, model=MODEL), tools=[] if tool is None else [tool])
+    return app
+
+
+def _reader(*limits: BudgetLimit, session_id: str = "reader", rechecking: bool = False):
+    return KnowledgeReader(
+        session_id=session_id,
+        causal_budget_id=READER_BUDGET,
+        budget_limits=limits,
+        rechecking=rechecking,
+    )
+
+
+async def _use(checks: KnowledgeChecks, knowledge, reader: KnowledgeReader | None = None):
+    """What a session is told about the entry it is about to be shown."""
+
+    with knowledge_reader_scope(reader):
+        return await knowledge_use_notes(
+            [REF],
+            flags=None,
+            knowledge=scoped_knowledge_reader(knowledge, SCOPE),
+            session_id=None if reader is None else reader.session_id,
+            checks=KnowledgeCheckBinding(checks),
+        )
+
+
+async def _knowledge() -> InMemoryKnowledgeStore:
+    knowledge = InMemoryKnowledgeStore()
+    await knowledge.create_entry(_entry(), access_scope=SCOPE)
+    return knowledge
+
+
+async def _settled(checks: KnowledgeChecks) -> None:
+    for _ in range(200):
+        if checks.health().running == 0:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("A check still holds its slot.")
+
+
+async def _no_reservation_left(app: CayuApp, session_id: str) -> None:
+    events = await app.session_store.load_events(session_id)
+    inspection = session_budget_inspection(events)
+    assert inspection.pending_reservation_count == 0
+
+
+async def test_charged_to_the_named_budget_at_use_when_the_check_says_so() -> None:
+    knowledge = await _knowledge()
+    provider = _scripted(_answer("still_correct"))
+    app = _app(provider)
+    check = _check(app, at_use="budget", at_use_wait_seconds=WAIT)
+    notes = await _use(KnowledgeChecks([check]), knowledge, _reader())
+
+    assert not notes.unchecked
+    assert await knowledge.read_confirmation("parse-note", access_scope=SCOPE) is not None
+    [session] = await _recheck_sessions(app)
+    assert session.causal_budget_id == BUDGET
+    assert session.metadata["knowledge_recheck"]["trigger"] == "at_use"
+    assert "reading_session_id" not in session.metadata["knowledge_recheck"]
+
+
+async def test_charged_to_the_reading_session_as_its_subagents_are() -> None:
+    knowledge = await _knowledge()
+    app = _app(_scripted(_answer("still_correct")))
+    checks = KnowledgeChecks([_check(app, at_use="session", at_use_wait_seconds=WAIT)])
+    reader_limit = BudgetLimit.usd(10, scope="causal", key=READER_BUDGET, reservation=STEP)
+    notes = await _use(checks, knowledge, _reader(reader_limit))
+
+    assert not notes.unchecked
+    [session] = await _recheck_sessions(app)
+    assert session.causal_budget_id == READER_BUDGET
+    assert session.metadata["knowledge_recheck"]["reading_session_id"] == "reader"
+    charged = await app.get_causal_budget_cost(READER_BUDGET, default_price_book())
+    spent = await app.get_session_cost(session.id, default_price_book())
+    assert charged.total_cost == spent.total_cost > 0
+    # The step reserved against the reading session's causal limit and the cap.
+    events = await app.session_store.load_events(session.id)
+    assert session_budget_inspection(events).reservation_count == 2
+
+    # With no session reading it there is nobody to charge: not checked, no run.
+    other = await _knowledge()
+    provider = _scripted(_answer("still_correct"))
+    alone = _app(provider)
+    checks = KnowledgeChecks([_check(alone, at_use="session", at_use_wait_seconds=WAIT)])
+    assert (await _use(checks, other)).unchecked
+    assert provider.requests == []
+
+
+async def test_a_reading_session_without_enough_budget_left_cannot_tell() -> None:
+    knowledge = await _knowledge()
+    provider = _scripted(_answer("still_correct"))
+    app = _app(provider)
+    checks = KnowledgeChecks([_check(app, at_use="session", at_use_wait_seconds=WAIT)])
+    # Less left than one step reserves: refused before the model is called, and the
+    # caller is told the entry wasn't checked rather than failing.
+    tight = BudgetLimit.usd(
+        step_reservation() / 2, scope="causal", key=READER_BUDGET, reservation=STEP
+    )
+    notes = await _use(checks, knowledge, _reader(tight))
+
+    assert notes.unchecked
+    assert provider.requests == []
+    [session] = await _recheck_sessions(app)
+    assert session.status is SessionStatus.INTERRUPTED
+    await _no_reservation_left(app, session.id)
+
+
+@pytest.fixture(params=["memory", "sqlite", "postgres"])
+async def ledger(request, tmp_path):
+    if request.param == "memory":
+        made: Any = InMemoryBudgetLedger()
+    elif request.param == "sqlite":
+        made = SQLiteBudgetLedger(tmp_path / "budget.sqlite")
+    else:
+        made = PostgresBudgetLedger(
+            request.getfixturevalue("postgres_test_dsn"), schema_mode=schema.SchemaMode.CREATE
+        )
+    yield made
+    close = getattr(made, "close", None)
+    if close is not None:
+        await close()
+
+
+async def test_a_step_that_would_pass_the_cap_is_refused_before_it_is_sent(ledger) -> None:
+    knowledge = await _knowledge()
+    provider = _scripted(_read_file_call(), _answer("still_correct"))
+    app = _app(provider, tool=ReadFile(), budget_ledger=ledger)
+    # Less than one step reserves: nothing is sent.
+    cap = BudgetLimit.usd(step_reservation() / 2, reservation=STEP)
+    check = _check(app, cap=cap, at_use="budget", at_use_wait_seconds=WAIT)
+    notes = await _use(KnowledgeChecks([check]), knowledge, _reader())
+
+    assert notes.unchecked
+    assert provider.requests == []
+    [session] = await _recheck_sessions(app)
+    events = await app.session_store.load_events(session.id)
+    [failed] = [event for event in events if event.type == EventType.BUDGET_RESERVATION_FAILED]
+    assert failed.payload["scope"] == "session"
+    await _no_reservation_left(app, session.id)
+
+
+async def test_the_step_in_flight_never_takes_a_recheck_past_its_cap(ledger) -> None:
+    knowledge = await _knowledge()
+    provider = _scripted(_read_file_call(), _answer("still_correct"))
+    app = _app(provider, tool=ReadFile(), budget_ledger=ledger)
+    # One step's reservation fits; a second on top of what the first spent doesn't.
+    cap = BudgetLimit.usd(step_reservation() + USAGE_COST / 2, reservation=STEP)
+    check = _check(app, cap=cap, at_use="budget", at_use_wait_seconds=WAIT)
+    notes = await _use(KnowledgeChecks([check]), knowledge, _reader())
+
+    assert notes.unchecked
+    assert len(provider.requests) == 1
+    [session] = await _recheck_sessions(app)
+    spent = await app.get_session_cost(session.id, default_price_book())
+    assert spent.total_cost <= cap.max_estimated_cost
+    await _no_reservation_left(app, session.id)
+
+
+async def test_readers_of_one_revision_share_one_run_paid_by_the_first() -> None:
+    knowledge = await _knowledge()
+    provider = GatedProvider(_answer("still_correct"))
+    app = _app(provider)
+    checks = KnowledgeChecks([_check(app, at_use="session", at_use_wait_seconds=WAIT)])
+    first = asyncio.create_task(_use(checks, knowledge, _reader(session_id="first")))
+    await asyncio.wait_for(provider.started.wait(), timeout=30)
+    second = asyncio.create_task(_use(checks, knowledge, _reader(session_id="second")))
+    await asyncio.sleep(0.2)
+    provider.go.set()
+    notes = await asyncio.gather(first, second)
+
+    assert [bool(found.unchecked) for found in notes] == [False, False]
+    assert len(provider.requests) == 1
+    [session] = await _recheck_sessions(app)
+    assert session.metadata["knowledge_recheck"]["reading_session_id"] == "first"
+
+
+async def test_a_run_stops_only_when_nobody_waits_for_it_and_leaves_no_reservation() -> None:
+    knowledge = await _knowledge()
+    provider = GatedProvider(_answer("still_correct"))
+    app = _app(provider)
+    checks = KnowledgeChecks([_check(app, at_use="budget", at_use_wait_seconds=WAIT)])
+    first = asyncio.create_task(_use(checks, knowledge, _reader(session_id="first")))
+    await asyncio.wait_for(provider.started.wait(), timeout=30)
+    second = asyncio.create_task(_use(checks, knowledge, _reader(session_id="second")))
+    await asyncio.sleep(0.2)
+    # The session that started it goes away: the other still waits, so the run goes on.
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    [session] = await _recheck_sessions(app)
+    assert session.status is SessionStatus.RUNNING
+    provider.go.set()
+    assert not (await second).unchecked
+
+    # The only reader goes away: the run is interrupted and its reservation released.
+    knowledge = await _knowledge()
+    provider = SlowProvider()
+    app = _app(provider)
+    checks = KnowledgeChecks([_check(app, at_use="budget", at_use_wait_seconds=WAIT)])
+    alone = asyncio.create_task(_use(checks, knowledge, _reader()))
+    await asyncio.wait_for(provider.started.wait(), timeout=30)
+    alone.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await alone
+    await _settled(checks)
+    [session] = await _recheck_sessions(app)
+    assert session.status is SessionStatus.INTERRUPTED
+    await _no_reservation_left(app, session.id)
+
+
+async def test_the_wait_at_use_is_the_checks_own_and_bounded() -> None:
+    knowledge = await _knowledge()
+    provider = SlowProvider()
+    app = _app(provider)
+    checks = KnowledgeChecks([_check(app, at_use="budget", at_use_wait_seconds=5)])
+    started = time.monotonic()
+    notes = await _use(checks, knowledge, _reader())
+    elapsed = time.monotonic() - started
+
+    assert provider.started.is_set()
+    assert notes.unchecked
+    assert 4 <= elapsed < 20  # its own five seconds, not the registry's deadline
+    await _settled(checks)
+    [session] = await _recheck_sessions(app)
+    assert session.status is SessionStatus.INTERRUPTED
+    await _no_reservation_left(app, session.id)
+
+
+async def test_without_a_wait_of_its_own_the_registry_deadline_bounds_it() -> None:
+    knowledge = await _knowledge()
+    app = _app(SlowProvider())
+    checks = KnowledgeChecks([_check(app, at_use="budget")], deadline_seconds=0.5)
+    started = time.monotonic()
+    assert (await _use(checks, knowledge, _reader())).unchecked
+    assert time.monotonic() - started < 10
+    await _settled(checks)
+
+
+async def test_agent_rechecks_at_use_never_take_the_slots_plain_checks_need() -> None:
+    knowledge = InMemoryKnowledgeStore()
+    for entry_id, kind in (("plain-note", "note"), ("long-note", "long"), ("short-note", "short")):
+        entry = _entry(entry_id).model_copy(update={"kind": kind})
+        await knowledge.create_entry(entry, access_scope=SCOPE)
+    provider = SlowProvider()
+    app = _app(provider)
+    plain_calls: list[str] = []
+
+    async def plain(subject):
+        plain_calls.append(subject.entry.id)
+        return KnowledgeCheckVerdict.still_correct()
+
+    checks = KnowledgeChecks(
+        [
+            _check(app, at_use="budget", at_use_wait_seconds=WAIT, entry_kinds={"long"}),
+            _check(
+                app,
+                id="short-notes",
+                reason="short_changed",
+                at_use="budget",
+                at_use_wait_seconds=1,
+                entry_kinds={"short"},
+            ),
+            KnowledgeCheck(
+                id="plain", reasons=frozenset({"plain_changed"}), run=plain, entry_kinds={"note"}
+            ),
+        ],
+        # Two slots: one is the scheduled share, which agent rechecks at use take.
+        max_concurrency=2,
+    )
+
+    async def use(entry_id: str):
+        with knowledge_reader_scope(_reader()):
+            return await knowledge_use_notes(
+                [KnowledgeRevisionRef(entry_id=entry_id, revision=1)],
+                flags=None,
+                knowledge=scoped_knowledge_reader(knowledge, SCOPE),
+                session_id="reader",
+                checks=KnowledgeCheckBinding(checks),
+            )
+
+    holding = asyncio.create_task(use("long-note"))
+    await asyncio.wait_for(provider.started.wait(), timeout=30)
+    assert checks.health().scheduled_running == 1
+    # A plain check at use still finds a slot at once.
+    started = time.monotonic()
+    assert not (await use("plain-note")).unchecked
+    assert time.monotonic() - started < 5
+    assert plain_calls == ["plain-note"]
+    # Another agent recheck finds the share held: it waits only its own second for a
+    # slot, isn't started and counts as not checked.
+    assert (await use("short-note")).unchecked
+    assert len(await _recheck_sessions(app)) == 1
+    holding.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await holding
+    await _settled(checks)
+
+
+async def test_a_recheck_session_starts_no_recheck_of_its_own() -> None:
+    knowledge = await _knowledge()
+    provider = _scripted(_answer("still_correct"))
+    app = _app(provider)
+    checks = KnowledgeChecks([_check(app, at_use="session", at_use_wait_seconds=WAIT)])
+    # Knowledge shown inside a recheck session: its tools or its automatic recall.
+    notes = await _use(checks, knowledge, _reader(rechecking=True))
+    assert notes.unchecked
+    assert provider.requests == []
+    assert await _recheck_sessions(app) == []
+
+
+async def test_an_entry_edited_while_its_recheck_runs_is_judged_only_as_it_was() -> None:
+    knowledge = await _knowledge()
+    notices = InMemoryNoticeStore()
+    tool = ReadFile()
+
+    async def edit() -> None:
+        current = await knowledge.get_entry("parse-note", access_scope=SCOPE)
+        await knowledge.append_entry_revision(
+            current.model_copy(
+                update={"revision": 2, "text": "parse_order() fills in a guest id."}
+            ),
+            expected_revision=1,
+            access_scope=SCOPE,
+        )
+
+    tool.during = edit
+    app = _app(_scripted(_read_file_call(), _answer("wrong")), tool=tool)
+    checks = KnowledgeChecks([_check(app, at_use="budget", at_use_wait_seconds=WAIT)])
+    with knowledge_reader_scope(_reader()):
+        await knowledge_use_notes(
+            [REF],
+            flags=notices,
+            knowledge=scoped_knowledge_reader(knowledge, SCOPE),
+            session_id="reader",
+            checks=KnowledgeCheckBinding(checks, notices=notices),
+        )
+    # The flag is on the revision the agent was given, never on the one written since.
+    [flag] = await list_knowledge_flags(notices)
+    assert flag.ref == REF
+    assert await knowledge.read_confirmation("parse-note", access_scope=SCOPE) is None
+
+
+async def test_a_recheck_session_without_its_cap_does_not_run() -> None:
+    # As after a restart: the session says it is a recheck, but nothing here holds its cap.
+    provider = _scripted(_answer("still_correct"))
+    app = _app(provider)
+    request = RunRequest(
+        agent_name=AGENT,
+        session_id="knowledge-recheck-orphan",
+        messages=[Message.text("user", "Check it.")],
+        metadata={"knowledge_recheck": {"check_id": "file-notes"}},
+    )
+    outcome = await run_to_completion(app, request)
+    assert outcome.status is SessionStatus.FAILED, outcome
+    assert "cap isn't known" in (outcome.error or "")
+    assert provider.requests == []
+
+
+class SeesReader(ContextPolicy):
+    """Notes the reader bound while context is built, as automatic recall would see it."""
+
+    def __init__(self) -> None:
+        self.seen: list[KnowledgeReader | None] = []
+
+    async def build(self, request: ContextRequest) -> list:
+        self.seen.append(current_knowledge_reader())
+        return list(request.messages)
+
+
+async def test_a_session_using_a_knowledge_tool_pays_for_its_recheck() -> None:
+    knowledge = InMemoryKnowledgeStore(access_scope=SCOPE)
+    await knowledge.create_entry(_entry())
+    sees = SeesReader()
+    reading = ScriptedModelProvider(
+        [
+            [
+                ModelStreamEvent.tool_call(
+                    id="search",
+                    name="search_knowledge",
+                    arguments={"query": "parse_order customer", "namespace": NAMESPACE},
+                ),
+                ModelStreamEvent.completed(USAGE),
+            ],
+            [ModelStreamEvent.text_delta("It still holds."), ModelStreamEvent.completed(USAGE)],
+        ],
+        name="reading",
+        billing_provider_name="openai",
+        usage_dialect=UsageDialect.OPENAI,
+    )
+    rechecking = _scripted(_answer("still_correct"))
+    app = CayuApp(enable_logging=False, knowledge_store=knowledge)
+    _APPS.append(app)
+    app.register_provider(rechecking, default=True)
+    app.register_provider(reading)
+    app.register_environment(
+        Environment(EnvironmentSpec(name="local"), knowledge_store=knowledge), default=True
+    )
+    app.register_agent(AgentSpec(name=AGENT, model=MODEL), context_policy=sees)
+    app.register_agent(
+        AgentSpec(name="reader", model=MODEL, provider_name="reading"),
+        tools=[SearchKnowledgeTool()],
+        context_policy=sees,
+    )
+    app.knowledge_checks.register(_check(app, at_use="session", at_use_wait_seconds=WAIT))
+    outcome = await run_to_completion(
+        app,
+        RunRequest(
+            agent_name="reader",
+            session_id="reading-session",
+            messages=[Message.text("user", "What does parse_order do?")],
+        ),
+    )
+
+    assert outcome.status is SessionStatus.COMPLETED
+    [session] = await _recheck_sessions(app)
+    assert session.causal_budget_id == "reading-session"
+    assert session.metadata["knowledge_recheck"]["reading_session_id"] == "reading-session"
+    assert await knowledge.read_confirmation("parse-note", access_scope=SCOPE) is not None
+    tool_text = "\n".join(
+        str(event.payload)
+        for event in await app.session_store.load_events("reading-session")
+        if event.type == EventType.TOOL_CALL_COMPLETED
+    )
+    assert "parse_order() in example/orders.py" in tool_text
+    assert KNOWLEDGE_UNCHECKED_LINE not in tool_text
+    # Context building in each session carries that session as the reader; the recheck's
+    # own one is marked as a recheck, so its recall starts no recheck.
+    readers = {(seen.session_id, seen.rechecking) for seen in sees.seen if seen is not None}
+    assert readers == {("reading-session", False), (session.id, True)}
+    assert all(seen is not None for seen in sees.seen)
+
+
+async def test_at_use_settings_are_checked() -> None:
+    app = _app(_scripted(_answer("still_correct")))
+    with pytest.raises(ValueError, match="at_use must be"):
+        _check(app, at_use="reader")
+    with pytest.raises(ValueError, match="needs at_use"):
+        _check(app, at_use_wait_seconds=WAIT)
+    with pytest.raises(ValueError, match="at most"):
+        _check(
+            app, at_use="budget", at_use_wait_seconds=MAX_KNOWLEDGE_CHECK_AT_USE_WAIT_SECONDS + 1
+        )
+    with pytest.raises(TypeError, match="knowledge_recheck_caps"):
+
+        class Bare:
+            async def run(self, request): ...
+
+            async def interrupt_session(self, request): ...
+
+            async def close_session(self, session_id, *, reason): ...
+
+        _check(Bare())
+
+
+async def test_a_shared_run_keeps_its_own_timeout_whoever_joins_it() -> None:
+    knowledge = await _knowledge()
+    provider = SlowProvider()
+    app = _app(provider)
+    checks = KnowledgeChecks(
+        [_check(app, timeout_seconds=3, at_use="budget", at_use_wait_seconds=WAIT)]
+    )
+    started = time.monotonic()
+    first = asyncio.create_task(_use(checks, knowledge, _reader(session_id="first")))
+    await asyncio.wait_for(provider.started.wait(), timeout=30)
+    await asyncio.sleep(max(0.0, 2 - (time.monotonic() - started)))
+    # Joins late: it gets what is left of the run's three seconds, never more.
+    second = await _use(checks, knowledge, _reader(session_id="second"))
+    joined_at_most = time.monotonic() - started
+    assert second.unchecked and (await first).unchecked
+    # The run's own three seconds plus the interrupt's cleanup, far below the wait.
+    assert joined_at_most < 15
+    await _settled(checks)
+    [session] = await _recheck_sessions(app)
+    assert session.status is SessionStatus.INTERRUPTED
+    await _no_reservation_left(app, session.id)
+
+
+async def test_long_checks_never_use_up_a_results_turns_for_plain_checks() -> None:
+    knowledge = InMemoryKnowledgeStore()
+    agent_refs = []
+    for index in range(4):
+        entry = _entry(f"long-note-{index}").model_copy(update={"kind": "long"})
+        await knowledge.create_entry(entry, access_scope=SCOPE)
+        agent_refs.append(KnowledgeRevisionRef(entry_id=entry.id, revision=1))
+    plain_entry = _entry("plain-note").model_copy(update={"kind": "note"})
+    await knowledge.create_entry(plain_entry, access_scope=SCOPE)
+    plain_ref = KnowledgeRevisionRef(entry_id="plain-note", revision=1)
+    app = _app(SlowProvider())
+    called: list[float] = []
+
+    async def plain(subject):
+        called.append(time.monotonic())
+        return KnowledgeCheckVerdict.still_correct()
+
+    checks = KnowledgeChecks(
+        [
+            _check(app, at_use="budget", at_use_wait_seconds=4, entry_kinds={"long"}),
+            KnowledgeCheck(
+                id="plain", reasons=frozenset({"plain_changed"}), run=plain, entry_kinds={"note"}
+            ),
+        ],
+        # Two turns per result, fewer than the agent-checked entries in it.
+        max_concurrency=2,
+    )
+    started = time.monotonic()
+    with knowledge_reader_scope(_reader()):
+        notes = await knowledge_use_notes(
+            [*agent_refs, plain_ref],
+            flags=None,
+            knowledge=scoped_knowledge_reader(knowledge, SCOPE),
+            session_id="reader",
+            checks=KnowledgeCheckBinding(checks),
+        )
+    # The plain check ran within the registry's own deadline and its entry is checked.
+    assert called and called[0] - started < checks.deadline_seconds
+    assert plain_ref not in notes.unchecked
+    assert set(agent_refs) <= notes.unchecked
+    await _settled(checks)
+
+
+class WhichOrganization(Tool):
+    """A recheck agent's tool: says which organization its session is pinned to."""
+
+    spec = ToolSpec(
+        name="which_organization",
+        input_schema={"type": "object", "properties": {}},
+        effect=ToolEffect.NONE,
+        max_terminal_payload_bytes=1024,
+    )
+
+    async def run(self, ctx: ToolContext, args: dict) -> ToolResult:
+        return ToolResult(content=f"organization={ctx.session_labels.get('organization')}")
+
+
+class PerOrganization(ScriptedModelProvider):
+    """Holds each run's first step until two runs are in flight, then answers from the
+    organization the run's tool reported: still correct for acme, wrong for globex."""
+
+    def __init__(self) -> None:
+        super().__init__([], billing_provider_name="openai", usage_dialect=UsageDialect.OPENAI)
+        self.first_steps = 0
+        self.both = asyncio.Event()
+
+    async def stream(self, request: ModelRequest):
+        found = re.search(r"organization=(\w+)", model_facing_text(request))
+        if found is None:
+            self.first_steps += 1
+            if self.first_steps == 2:
+                self.both.set()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.both.wait(), timeout=10)
+            events = [
+                ModelStreamEvent.tool_call(id="which", name="which_organization", arguments={}),
+                ModelStreamEvent.completed(USAGE),
+            ]
+        elif found.group(1) == "acme":
+            events = _answer("still_correct")
+        else:
+            events = _answer("wrong", reason="It changed.", evidence="Read in globex only.")
+        for event in events:
+            yield event
+
+
+async def test_tenants_with_the_same_entry_id_never_share_a_recheck() -> None:
+    stores = {"acme": InMemoryKnowledgeStore(), "globex": InMemoryKnowledgeStore()}
+    notices = {"acme": InMemoryNoticeStore(), "globex": InMemoryNoticeStore()}
+    for organization, store in stores.items():
+        # The same id, revision and text; only the organization it belongs to differs.
+        entry = _entry().model_copy(update={"labels": {"organization": organization}})
+        await store.create_entry(entry, access_scope=SCOPE)
+    provider = PerOrganization()
+    app = _app(provider, tool=WhichOrganization())
+    check = _check(
+        app, at_use="budget", at_use_wait_seconds=WAIT, pinned_label_keys=["organization"]
+    )
+    checks = KnowledgeChecks([check])
+
+    async def use(organization: str):
+        with knowledge_reader_scope(_reader(session_id=f"{organization}-reader")):
+            return await knowledge_use_notes(
+                [REF],
+                flags=notices[organization],
+                knowledge=scoped_knowledge_reader(stores[organization], SCOPE),
+                session_id=f"{organization}-reader",
+                checks=KnowledgeCheckBinding(checks, notices=notices[organization]),
+            )
+
+    acme, globex = await asyncio.gather(use("acme"), use("globex"))
+
+    sessions = await _recheck_sessions(app)
+    assert sorted(session.labels["organization"] for session in sessions) == ["acme", "globex"]
+    # Each verdict, and its evidence, only in its own result and its own store.
+    assert not acme.unchecked and not acme.flags
+    assert [flag.text for flag in globex.flags[REF]] == [
+        "Contradicted by rechecker: It changed. Read in globex only."
+    ]
+    assert await list_knowledge_flags(notices["acme"]) == []
+    assert len(await list_knowledge_flags(notices["globex"])) == 1
+    assert await stores["acme"].read_confirmation("parse-note", access_scope=SCOPE) is not None
+    assert await stores["globex"].read_confirmation("parse-note", access_scope=SCOPE) is None

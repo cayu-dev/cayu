@@ -17,7 +17,7 @@ from cayu._validation import (
     copy_durable_json_object,
 )
 from cayu.artifacts._images import ImageDecodePolicy
-from cayu.budgets.base import BudgetLimit, _copy_budget_limit_definition
+from cayu.budgets.base import BudgetLimit, inherited_causal_budget_limits
 from cayu.execution_profiles import (
     ExecutionProfileIdentity,
 )
@@ -305,11 +305,7 @@ class ToolInvocationResources:
                 AgentRuns(self._application, tool_context, agent_names)
             )
         tool_context._bind_runtime_causal_budget_limits(
-            tuple(
-                _copy_budget_limit_definition(limit)
-                for limit in budget_limits
-                if limit.scope == "causal" and limit.key == session.causal_budget_id
-            )
+            inherited_causal_budget_limits(budget_limits, session.causal_budget_id)
             # A tool's own child sessions, including agents it runs through
             # ctx.agents, stay inside the parent's causal budget.
             if registered_tool.child_session_recovery is not None or agent_names

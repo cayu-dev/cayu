@@ -12,7 +12,7 @@ import pytest
 from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
 from cayu.budgets import BudgetLimit, BudgetPolicy, BudgetReservation, default_price_book
-from cayu.budgets.base import session_budget_inspection
+from cayu.budgets.base import _budget_reservation_amount, session_budget_inspection
 from cayu.context.base import ContextPolicy, ContextRequest
 from cayu.context.structured_output import STRUCTURED_OUTPUT_TOOL_NAME
 from cayu.evals.testing import ScriptedModelProvider, model_facing_text
@@ -68,9 +68,35 @@ NAMESPACE = "repository"
 BUDGET = "knowledge-rechecks"
 AGENT = "rechecker"
 _OBSERVED = datetime.now(UTC) - timedelta(days=3)
-# What the named budget's own limit reserves for one step.
+# What one recheck step may use, reserved against its cap (and the named budget's own
+# limit, where it has one) before it is sent.
 STEP = BudgetReservation(max_input_tokens=20_000, max_output_tokens=2_000)
 USAGE = {"usage": {"input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100}}
+MODEL = "gpt-5.6-luna"
+
+
+def _cost(input_tokens: int, output_tokens: int) -> Decimal:
+    return _budget_reservation_amount(
+        limit=BudgetLimit.usd(
+            1,
+            reservation=BudgetReservation(
+                max_input_tokens=input_tokens, max_output_tokens=output_tokens
+            ),
+        ),
+        provider_name="openai",
+        model=MODEL,
+        effective_at=datetime.now(UTC),
+    )
+
+
+def step_reservation() -> Decimal:
+    """What one recheck step reserves against its cap, at the default prices."""
+
+    return _cost(STEP.max_input_tokens, STEP.max_output_tokens)
+
+
+# What one scripted step spends.
+USAGE_COST = _cost(1000, 100)
 
 
 @pytest.fixture(params=["memory", "sqlite", "postgres"])
@@ -183,7 +209,7 @@ def _app(provider: ScriptedModelProvider, *, tool: Tool | None = None, **options
     _APPS.append(app)
     app.register_provider(provider, default=True)
     app.register_agent(
-        AgentSpec(name=AGENT, model="gpt-5.6-luna"),
+        AgentSpec(name=AGENT, model=MODEL),
         tools=[] if tool is None else [tool],
         **options,
     )
@@ -203,7 +229,7 @@ def _check(app: CayuApp, **options: Any):
         "app": app,
         "agent_name": AGENT,
         "budget": BUDGET,
-        "cap": BudgetLimit.usd(1),
+        "cap": BudgetLimit.usd(1, reservation=STEP),
         "timeout_seconds": 30,
         "basis_kinds": {"file"},
         **options,
@@ -320,14 +346,16 @@ async def test_a_recheck_stops_at_its_cap_and_cannot_tell(stores, caplog) -> Non
     tool = ReadFile()
     provider = _scripted(_read_file_call(), _answer("still_correct"))
     app = _app(provider, tool=tool)
-    # One step costs more than the cap, so the step after it is refused.
-    cap = BudgetLimit.usd(Decimal("0.0001"))
+    # The cap holds one step's reservation but not a second one on top of what the first
+    # spent, so the second step is refused before it is sent.
+    cap = BudgetLimit.usd(step_reservation() + USAGE_COST / 2, reservation=STEP)
     await _pass(knowledge, notices, KnowledgeChecks([_check(app, cap=cap)])).run()
 
     assert len(provider.requests) == 1
     assert await knowledge.read_confirmation("parse-note", access_scope=SCOPE) is None
     [session] = await _recheck_sessions(app)
     events = await app.session_store.load_events(session.id)
+    assert any(event.type == EventType.BUDGET_RESERVATION_FAILED for event in events)
     [reached] = [event for event in events if event.type == EventType.SESSION_LIMIT_REACHED]
     assert reached.payload["limit"] == "estimated_cost"
     assert f"recheck session {session.id} ended interrupted (limit estimated_cost)" in caplog.text
@@ -389,7 +417,8 @@ async def test_the_timeout_ends_the_run_and_settles_its_reservation() -> None:
     [session] = await _recheck_sessions(app)
     assert session.status is SessionStatus.INTERRUPTED
     inspection = session_budget_inspection(await app.session_store.load_events(session.id))
-    assert inspection.reservation_count == 1
+    # The step reserved against the named budget's limit and the recheck's cap.
+    assert inspection.reservation_count == 2
     assert inspection.pending_reservation_count == 0
 
 
@@ -456,6 +485,9 @@ async def test_at_use_an_agent_check_starts_no_run_and_marks_the_entry() -> None
     assert notes.unchecked
     assert provider.requests == []
     assert await _recheck_sessions(app) == []
+    # Nothing was charged: the named budget has no spend at all.
+    with pytest.raises(KeyError, match="Causal budget not found"):
+        await app.get_causal_budget_cost(BUDGET, default_price_book())
 
 
 async def test_a_recheck_that_pauses_for_approval_is_closed_and_cannot_tell() -> None:
@@ -598,7 +630,7 @@ async def test_a_recheck_reads_only_its_entrys_organization(backend, request) ->
         _APPS.append(app)
         app.register_provider(provider, default=True)
         app.register_agent(
-            AgentSpec(name=AGENT, model="gpt-5.6-luna"),
+            AgentSpec(name=AGENT, model=MODEL),
             tools=[SearchKnowledgeTool(), looks_up],
             context_policy=recalls,
         )
@@ -646,7 +678,7 @@ async def test_an_entry_without_its_organization_is_not_rechecked(caplog) -> Non
     app = CayuApp(enable_logging=False, knowledge_store=store)
     _APPS.append(app)
     app.register_provider(provider, default=True)
-    app.register_agent(AgentSpec(name=AGENT, model="gpt-5.6-luna"))
+    app.register_agent(AgentSpec(name=AGENT, model=MODEL))
     entry = _entry()
     subject = KnowledgeCheckSubject(
         entry=entry,
@@ -667,10 +699,10 @@ async def test_an_entry_without_its_organization_is_not_rechecked(caplog) -> Non
 
 async def test_a_cap_must_bound_each_recheck() -> None:
     app = _app(_scripted(_answer("still_correct")))
-    with pytest.raises(ValueError, match="can't have a reservation"):
-        _check(app, cap=BudgetLimit.usd(1, reservation=STEP))
+    with pytest.raises(ValueError, match="needs a reservation"):
+        _check(app, cap=BudgetLimit.usd(1))
     with pytest.raises(ValueError, match="scope='session'"):
-        _check(app, cap=BudgetLimit.usd(1, scope="causal", key=BUDGET))
+        _check(app, cap=BudgetLimit.usd(1, scope="causal", key=BUDGET, reservation=STEP))
     with pytest.raises(ValueError, match="unpriced"):
         _check(app, cap=BudgetLimit.usd(1, allow_unpriced=True))
     with pytest.raises(TypeError, match="cap must be a BudgetLimit"):

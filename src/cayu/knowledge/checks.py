@@ -137,6 +137,9 @@ MAX_REMEMBERED_SESSION_VERDICTS = 4096
 MAX_KNOWLEDGE_CHECK_ID_BYTES = 128
 MAX_KNOWLEDGE_CHECK_TITLE_BYTES = 200
 MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS = 60.0
+#: Most a check's own wait at use (``at_use_wait_seconds``) may be: a wait longer than the
+#: most one check may run could only be spent waiting for a slot.
+MAX_KNOWLEDGE_CHECK_AT_USE_WAIT_SECONDS = MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS
 #: Least time worth starting a check with; with less left it is can't tell, unstarted.
 MIN_KNOWLEDGE_CHECK_SECONDS = 0.05
 #: For a revision only EVERY_USE checks apply to, how long a confirmation with the same
@@ -353,6 +356,12 @@ class KnowledgeCheck:
     resting on at least one item of ``basis_kinds`` (each ``None`` for any), and passing
     ``applies``. An entry without a basis is skipped unless ``without_basis`` is set.
     ``timeout_seconds`` and ``fresh_for`` override the registry's for this check.
+    ``at_use_wait_seconds`` is how long a result waits for this check at use, from when
+    its checks start, in place of the registry's ``deadline_seconds`` (at most
+    ``MAX_KNOWLEDGE_CHECK_AT_USE_WAIT_SECONDS``): for a check, such as an agent's, that
+    takes longer than the checks a result normally waits for. It takes its slot at use
+    from the share scheduled checks use, so it never holds more than that share, and
+    takes none of the result's turns.
     ``title`` says in a few words what it checks; `cayu knowledge flags show` names a flag's
     check by its ``id`` and ``title``.
 
@@ -374,6 +383,7 @@ class KnowledgeCheck:
     timeout_seconds: float | None = None
     fresh_for: KnowledgeCheckFreshness | None = None
     title: str | None = None
+    at_use_wait_seconds: float | None = None
 
     def __post_init__(self) -> None:
         identity = _bounded_text(self.id, "id", MAX_KNOWLEDGE_CHECK_ID_BYTES)
@@ -413,6 +423,16 @@ class KnowledgeCheck:
             )
         if self.fresh_for is not None:
             object.__setattr__(self, "fresh_for", _freshness(self.fresh_for, "fresh_for"))
+        if self.at_use_wait_seconds is not None:
+            object.__setattr__(
+                self,
+                "at_use_wait_seconds",
+                _seconds(
+                    self.at_use_wait_seconds,
+                    "at_use_wait_seconds",
+                    maximum=MAX_KNOWLEDGE_CHECK_AT_USE_WAIT_SECONDS,
+                ),
+            )
 
     def _may_apply(self, entry: KnowledgeEntry) -> bool:
         """Whether the entry's own fields admit it, before its confirmation is read."""
@@ -753,6 +773,58 @@ def current_knowledge_checks() -> KnowledgeCheckBinding | None:
     return _BINDING.get()
 
 
+@dataclass(frozen=True)
+class KnowledgeReader:
+    """The session knowledge is about to be shown to, for a check that charges a recheck
+    to it (``agent_knowledge_check(at_use="session")``). Plain checks never read it.
+
+    ``causal_budget_id`` and ``budget_limits`` are what that session's subagents are
+    charged to and inherit: its causal budget, and its own run's limits with
+    ``scope="causal"`` on that budget. ``rechecking`` says the session is itself a
+    knowledge recheck, which starts no other.
+    """
+
+    session_id: str
+    causal_budget_id: str
+    budget_limits: tuple[Any, ...] = ()
+    rechecking: bool = False
+
+
+_READER: ContextVar[KnowledgeReader | None] = ContextVar("cayu_knowledge_reader", default=None)
+
+
+def knowledge_reader_for(session: Any, budget_limits: Iterable[Any]) -> KnowledgeReader:
+    """The reader for ``session``, whose run carries ``budget_limits``."""
+
+    from cayu.budgets.base import inherited_causal_budget_limits
+    from cayu.knowledge._recheck_caps import KNOWLEDGE_RECHECK_METADATA_KEY
+
+    return KnowledgeReader(
+        session_id=session.id,
+        causal_budget_id=session.causal_budget_id,
+        budget_limits=inherited_causal_budget_limits(budget_limits, session.causal_budget_id),
+        rechecking=isinstance(session.metadata.get(KNOWLEDGE_RECHECK_METADATA_KEY), dict),
+    )
+
+
+@contextmanager
+def knowledge_reader_scope(reader: KnowledgeReader | None) -> Iterator[None]:
+    """Make ``reader`` the session knowledge shown in this context is shown to. The
+    runtime binds it while tools run and context is built."""
+
+    token = _READER.set(reader)
+    try:
+        yield
+    finally:
+        _READER.reset(token)
+
+
+def current_knowledge_reader() -> KnowledgeReader | None:
+    """The reader bound by :func:`knowledge_reader_scope`, if any."""
+
+    return _READER.get()
+
+
 class _ScopedReader:
     """A knowledge store's reads and confirmations under one access scope."""
 
@@ -879,15 +951,24 @@ async def _run_check(
     its time is up the task is cancelled and not waited for: the slots come back when it
     ends, so a check that ignores cancellation keeps them, and shows in
     ``health().running``, until it does.
+
+    At use, a check with its own ``at_use_wait_seconds`` has that long from when the
+    result's checks started in place of the registry's ``deadline_seconds``, and takes
+    a scheduled slot first, as scheduled work does, so checks that take that long hold
+    at most the scheduled share and the other checks at use find room.
     """
 
     loop = asyncio.get_running_loop()
     scheduled = deadline is None
+    if deadline is not None and check.at_use_wait_seconds is not None:
+        deadline += check.at_use_wait_seconds - checks.deadline_seconds
+    # Scheduled work, and checks allowed to wait longer at use, share the scheduled slots.
+    share = scheduled or check.at_use_wait_seconds is not None
     until = loop.time() + SCHEDULED_KNOWLEDGE_CHECK_SLOT_WAIT_SECONDS if scheduled else deadline
     assert until is not None
     if wait_until is not None:
         until = min(until, wait_until)
-    got = await _take_slots(checks, scheduled, until)
+    got = await _take_slots(checks, share, until)
     if not got:
         _LOG.warning(
             "Knowledge check %r got no slot before its deadline on %s@%d.",
@@ -900,7 +981,7 @@ async def _run_check(
     if deadline is not None:
         budget = min(budget, deadline - loop.time())
     if budget < MIN_KNOWLEDGE_CHECK_SECONDS:
-        _give_slots(checks, scheduled)
+        _give_slots(checks, share)
         _LOG.warning(
             "Knowledge check %r got a slot too late to run before its deadline on %s@%d.",
             check.id,
@@ -910,7 +991,7 @@ async def _run_check(
         return CANNOT_TELL
     ends = loop.time() + budget
     task = loop.create_task(_call(check, subject))
-    task.add_done_callback(functools.partial(_finished, checks, check.id, scheduled))
+    task.add_done_callback(functools.partial(_finished, checks, check.id, share))
     try:
         done, _ = await asyncio.wait({task}, timeout=ends - loop.time())
     except asyncio.CancelledError:
@@ -993,10 +1074,15 @@ async def _run_checks(
 ) -> list[KnowledgeCheckVerdict]:
     """Run ``to_run`` on ``subject`` together. ``turns`` is the result's or pass's own cap
     on its checks waiting for or holding a slot, taken around each check run only, so at
-    most that many of them wait on the shared slots at once."""
+    most that many of them wait on the shared slots at once.
+
+    At use, a check with its own ``at_use_wait_seconds`` takes no turn: the scheduled
+    slots bound how many of those run, and their waiters hold nothing, so they never use
+    up the turns the result's other checks need. Their number is bounded by the
+    revisions one result checks (``MAX_KNOWLEDGE_CHECKS_PER_USE``) times such checks."""
 
     async def one(check: KnowledgeCheck) -> KnowledgeCheckVerdict:
-        if turns is None:
+        if turns is None or (deadline is not None and check.at_use_wait_seconds is not None):
             return await _run_check(
                 checks, check, subject, deadline=deadline, wait_until=wait_until
             )
@@ -1444,6 +1530,7 @@ async def check_knowledge_at_use(
 ) -> KnowledgeAtUseVerdicts:
     """Run the bound checks on exactly ``refs``, within the binding's deadline. With
     checks off at use (``at_use=False``) only the flags already raised are read.
+    A check with its own ``at_use_wait_seconds`` is waited for that long instead.
 
     The flags already raised on them are read first, within ``flag_timeout_seconds`` (the
     same budget the flag lookup has without checks); the checks' own deadline starts after
@@ -1514,9 +1601,21 @@ async def check_knowledge_at_use(
             )
             return [], True
 
+    # The result waits for its slowest check: the registry's deadline, or longer for a
+    # check given its own wait at use.
+    until = deadline + max(
+        [
+            0.0,
+            *(
+                check.at_use_wait_seconds - checks.deadline_seconds
+                for check in checks.checks
+                if check.at_use_wait_seconds is not None
+            ),
+        ]
+    )
     tasks = {asyncio.ensure_future(one(ref)): ref for ref in checked}
     try:
-        done, pending = await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()))
+        done, pending = await asyncio.wait(tasks, timeout=max(0.0, until - loop.time()))
     except asyncio.CancelledError:
         for task in tasks:
             task.cancel()
@@ -1803,6 +1902,7 @@ __all__ = [
     "DEFAULT_KNOWLEDGE_CHECK_TIMEOUT_SECONDS",
     "EVERY_USE",
     "MAX_KNOWLEDGE_CHECKS_PER_USE",
+    "MAX_KNOWLEDGE_CHECK_AT_USE_WAIT_SECONDS",
     "MAX_REMEMBERED_SESSION_VERDICTS",
     "MIN_KNOWLEDGE_CHECK_SECONDS",
     "SCHEDULED_KNOWLEDGE_CHECK_SLOT_WAIT_SECONDS",
@@ -1818,12 +1918,16 @@ __all__ = [
     "KnowledgeCheckVerdict",
     "KnowledgeChecks",
     "KnowledgeCorrection",
+    "KnowledgeReader",
     "KnowledgeUncheckedDisplay",
     "KnowledgeWrongHandling",
     "check_knowledge_at_use",
     "current_knowledge_checks",
+    "current_knowledge_reader",
     "knowledge_check_producer",
     "knowledge_checks_scope",
+    "knowledge_reader_for",
+    "knowledge_reader_scope",
     "scoped_knowledge_reader",
     "valid_until_check",
 ]

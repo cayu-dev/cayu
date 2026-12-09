@@ -1426,8 +1426,11 @@ class RunLimitController:
         fork_caps: Callable[[str | None, str, str], tuple[_EffectiveBudgetLimit, ...]]
         | None = None,
         fork_cap_pricing: Callable[[str], Awaitable[None]] | None = None,
+        session_caps: Callable[[Session], tuple[_EffectiveBudgetLimit, ...]] | None = None,
     ) -> None:
         self._session_store = session_store
+        # Other caps the host builds for one session, such as a knowledge recheck's.
+        self._session_caps = session_caps
         # The gate and per-fork cap for a session's lineage owner, id and instance id.
         self._fork_lineage_budget_limits = fork_caps
         # Prices an owner's caps before ``fork_caps`` reads them on the async path.
@@ -1460,11 +1463,14 @@ class RunLimitController:
         lineage marker settles its owner through its parents; a malformed or
         unsettled lineage fails closed. The owner's caps are priced first, so
         a controller whose caps follow live prices is checked, and its total's
-        unreserved spend counted, at the current prices.
+        unreserved spend counted, at the current prices. Any other cap the host
+        builds for this one session (``session_caps``, a knowledge recheck's) comes
+        after them, and is applied and reserved the same way.
         """
 
+        caps = () if self._session_caps is None else self._session_caps(session)
         if self._fork_lineage_budget_limits is None:
-            return ()
+            return caps
         try:
             owner = self._own_row_fork_lineage_owner(session)
             if owner is _UNRESOLVED_FORK_LINEAGE:
@@ -1491,7 +1497,7 @@ class RunLimitController:
                 # ledger entry, so spend outside it is another period's, never
                 # this one's: there is nothing for the ledger to miss.
                 await self._require_total_holds_lineage_spend(lineage_owner, limit)
-        return limits
+        return (*limits, *caps)
 
     async def _require_total_holds_lineage_spend(
         self, owner: str, limit: _EffectiveBudgetLimit
@@ -1539,8 +1545,12 @@ class RunLimitController:
         follow live prices are read as that check last priced them.
         """
 
+        try:
+            caps = () if self._session_caps is None else self._session_caps(session)
+        except (ValueError, ForkControllerDenied):
+            caps = ()
         if self._fork_lineage_budget_limits is None:
-            return ()
+            return caps
         try:
             owner = self._own_row_fork_lineage_owner(session)
             if owner is _UNRESOLVED_FORK_LINEAGE:
@@ -1548,12 +1558,15 @@ class RunLimitController:
                     (session.id, session.instance_id), _UNRESOLVED_FORK_LINEAGE
                 )
             if owner is _UNRESOLVED_FORK_LINEAGE:
-                return ()
-            return self._fork_lineage_budget_limits(
-                cast("str | None", owner), session.id, session.instance_id
+                return caps
+            return (
+                *self._fork_lineage_budget_limits(
+                    cast("str | None", owner), session.id, session.instance_id
+                ),
+                *caps,
             )
         except (ValueError, ForkControllerDenied):
-            return ()
+            return caps
 
     @staticmethod
     def _own_row_fork_lineage_owner(session: Session) -> object:

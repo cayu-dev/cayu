@@ -27,7 +27,7 @@ from cayu.artifacts.attachments import RESOLVED_FILE_ATTACHMENTS_OPTION
 from cayu.budgets.base import (
     BudgetLimit,
     BudgetReservation,
-    _is_fork_controller_session_cap,
+    _is_reserved_session_cap,
     fork_controller_total_owner,
 )
 from cayu.messages import FilePart, PeerContentPart, ToolResultPart
@@ -41,6 +41,7 @@ class ForkCapRequestRefused(ForkControllerDenied):
 def fork_cap_reservation(limits: Iterable[BudgetLimit]) -> tuple[int, int] | None:
     """The tightest reserved (input, output) tokens among a session's fork caps.
 
+    A knowledge recheck's cap (``reserved_session_cap``) is held the same way.
     A controller total reserves each step against its own reservation too, so
     it joins the minimum: a request held only to a looser per-fork reservation
     could use more than the total reserved for it.
@@ -49,9 +50,7 @@ def fork_cap_reservation(limits: Iterable[BudgetLimit]) -> tuple[int, int] | Non
     caps = [
         limit.reservation
         for limit in limits
-        if (
-            _is_fork_controller_session_cap(limit) or fork_controller_total_owner(limit) is not None
-        )
+        if (_is_reserved_session_cap(limit) or fork_controller_total_owner(limit) is not None)
         and limit.reservation is not None
     ]
     if not caps:

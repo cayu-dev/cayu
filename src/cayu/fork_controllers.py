@@ -36,6 +36,7 @@ from cayu.budgets.base import (
     _EffectiveBudgetLimit,
     budget_pricing_preflight_error,
     fork_controller_total_namespace,
+    reserved_session_cap,
 )
 from cayu.budgets.pricing import PriceBook, default_price_book
 from cayu.mcp.tools import McpToolset
@@ -812,13 +813,12 @@ def fork_controller_budget_limits(
     limit = controller.fork_budget_limit
     if limit is None:
         return ()
-    session_id = require_durable_clean_nonblank(session_id, "session_id")
-    instance_id = require_durable_clean_nonblank(instance_id, "instance_id")
-    return _effective_budget_limits(
-        (limit,),
-        identity_namespace=(
-            f"{FORK_CONTROLLER_BUDGET_NAMESPACE_PREFIX}{controller.name}"
-            f":currency:{limit.currency}:session:{session_id}:instance:{instance_id}"
+    return (
+        reserved_session_cap(
+            limit,
+            owner=f"{FORK_CONTROLLER_BUDGET_NAMESPACE_PREFIX}{controller.name}",
+            session_id=session_id,
+            instance_id=instance_id,
         ),
     )
 

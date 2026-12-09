@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from datetime import timedelta
@@ -11,6 +12,7 @@ import pytest
 from cayu import CayuApp
 from cayu.cli import main
 from cayu.cli.scaffold import project_files
+from cayu.knowledge.agent_checks import agent_knowledge_check
 from cayu.knowledge.checks import KnowledgeChecks
 
 _DOCS = "../../../docs/memory-foundation.md"
@@ -75,6 +77,10 @@ def test_the_guide_states_the_defaults_the_code_has(capsys) -> None:
     assert checks.wrong == "propose"
     assert "| A wrong verdict that knows the fix | Proposed for a person to keep or drop" in guide
     assert "Not built yet: a check publishing the correction it knows without review" in guide
+    at_use = inspect.signature(agent_knowledge_check).parameters["at_use"]
+    assert at_use.default is None
+    assert "| Agent rechecks at use | Off: not checked, nothing spent |" in guide
+    assert "agent rechecks at use" not in guide.split("Not built yet:")[1].split("## ")[0]
     for section in (
         "knowledge-flags",
         "what-knowledge-rests-on",

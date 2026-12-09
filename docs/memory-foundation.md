@@ -2159,7 +2159,10 @@ app.knowledge_checks.register(
         app=app,
         agent_name="note-rechecker",
         budget="knowledge-rechecks",
-        cap=BudgetLimit.usd("0.20"),
+        cap=BudgetLimit.usd(
+            "0.20",
+            reservation=BudgetReservation(max_input_tokens=50_000, max_output_tokens=4_000),
+        ),
         timeout_seconds=60,
         basis_kinds={"file"},
         fresh_for=timedelta(days=1),
@@ -2204,12 +2207,20 @@ application names the causal budget its rechecks are charged to (`budget`): the 
 takes it as its `causal_budget_id`, `get_causal_budget_cost` sums them, and the
 application's `BudgetPolicy` limits with `scope="causal"` and that key apply, with their
 reservations. `cap` is required, with no default: a priced, session-scoped
-`BudgetLimit` with `action="interrupt"`, checked before and after every model step, so a
-recheck that has reached it stops before its next step and counts as can't tell (the
-session ends interrupted with `limit="estimated_cost"`). It can't hold a reservation,
-since a request reserves only against a shared budget, so one recheck can pass its cap by
-the step in flight; a causal limit with a reservation on the named budget, as above,
-refuses a step before it starts when it wouldn't fit.
+`BudgetLimit` with `action="interrupt"` and a `reservation`, the most tokens one model
+step may use. It is a hard cap, built as a fork controller's per-fork cap is
+(`reserved_session_cap`, with a ledger identity of that one recheck session): before
+each model step, compaction or auxiliary call is sent, its reservation is taken in the
+budget ledger against the cap, and the step is refused when that would pass it. The
+request is held inside the reservation as a capped fork's is: its output capped at
+`max_output_tokens`, and refused when its size could pass `max_input_tokens` or can't be
+bounded (files, provider-hosted tools). So the step in flight never takes a recheck past
+its cap. A recheck stopped by it counts as can't tell; its session shows
+`budget.reservation_failed` and ends interrupted with `limit="estimated_cost"`, and the
+log names the session and the limit. The cap is held by the application
+(`app.knowledge_recheck_caps`) from before the run starts until it has ended; a session
+marked as a recheck that this process holds no cap for, as after a restart, is refused
+before any model step.
 
 How long. `timeout_seconds` is required too, at most `MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS`,
 the registry's bound for one check; the agent's own run limits (`max_steps`, `limits`)
@@ -2218,17 +2229,64 @@ interrupted as a subagent's is when its parent is, and the runtime settles any
 reservation the step in flight held; the check's slot comes back once that has
 finished, within `SUBAGENT_CANCEL_CLEANUP_TIMEOUT_S`.
 
-At use, an agent check starts no run and counts as can't tell. A result waits at most
-`deadline_seconds` for all its checks, sized for functions, and a recheck at use would
-be charged to the session reading the entry, which this part doesn't do. So a revision
-an agent check applies to shows as "Not checked" (or as `unchecked` says) until a
-scheduled pass confirms it, and then as usual while it is fresh. Register it in the same
-registry as the checks that run at use: a revision is confirmed only when every check
-that applies to it passes, so a confirmation at use never spares the agent check.
+At use. An agent check starts no run at use unless the application says so on the check
+and says who pays, since who should pay for a recheck at use is the application's call:
+
+- `at_use="budget"` charges the named `budget`, as on the other triggers;
+- `at_use="session"` charges the session the entry is about to be shown to, as its
+  subagents are charged: the recheck takes that session's causal budget as its own and
+  inherits its run's limits with `scope="causal"` on it; the application's causal limits
+  on that budget apply, reservations included. The runtime binds the reading session
+  (`KnowledgeReader`, `current_knowledge_reader()`) while tools run and context is built.
+  With no reading session bound, or with too little left in its budget for a step's
+  reservation, the recheck is can't tell and the tool call or recall goes on.
+
+Either way `cap` bounds each recheck. With `at_use` unset the check starts no run at use,
+spends nothing and counts as can't tell: the revision shows as "Not checked" (or as
+`unchecked` says) until a scheduled pass or a change confirms it, and then as usual
+while it is fresh.
+
+The model waits for the verdict. A result waits at most the registry's
+`deadline_seconds` (`DEFAULT_KNOWLEDGE_CHECK_DEADLINE_SECONDS`, two seconds) for all its
+checks, sized for functions; a model run rarely fits. `at_use_wait_seconds` on the check
+replaces it for that check, at most `MAX_KNOWLEDGE_CHECK_AT_USE_WAIT_SECONDS`, which is
+`MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS`, the most one check may run: a longer wait could only
+be spent waiting for a slot. Inside it, the run stops at `timeout_seconds`. A tool timeout
+the application sets (`tool_timeout_seconds`) still bounds a knowledge tool's whole call,
+so keep the wait under it.
+
+Slots. A check with its own wait at use takes its slot from the scheduled share (half the
+registry's `max_concurrency`) first, as scheduled work does, then a shared one, and it
+takes none of the result's own turns (the per-result bound on checks waiting for or
+holding a slot), so agent rechecks hold neither the slots nor the turns plain checks at
+use need. When that share is full, a recheck waits for a slot only within its own wait,
+holding nothing, and is then can't tell, unstarted. How many wait is bounded by the
+revisions one result checks (`MAX_KNOWLEDGE_CHECKS_PER_USE`).
+
+Many readers of one revision. Callers in one process that would start the same run at
+once wait for one. "The same run" is everything the run is given and runs with: the agent,
+the budget charged and the limits it inherits, the prompt (the entry's id, revision, kind,
+namespace, text and what it rests on) and the labels its knowledge is pinned to. The
+sharing key is a digest of that same material, the request but for its session id and
+the metadata recording it, so entries with the same id in two stores or two
+organizations, or readers charged to different budgets, never share a run. Nothing of a
+caller's own access goes into a run, so a caller that joins gets the verdict its own run
+would have been given the same material for; each caller records it through its own
+reader, into its own store and notice store. With `at_use="session"`, sharing is among
+readers on one causal budget (a session and its subagents); the run's metadata names the
+session that started it (`reading_session_id`). A shared run is one recheck, with one
+`timeout_seconds` from its own start: a caller that joins late gets what is left of it,
+and when it runs out every caller gets can't tell. When every caller has stopped
+waiting, the run is interrupted; one caller leaving never stops a run others wait for.
+Register an agent check in the same registry as the checks that run at use: a revision
+is confirmed only when every check that applies to it passes.
 
 No loops. A recheck run's own tools run inside it (`current_knowledge_recheck()` gives
 its session id), and an agent check reached there counts as can't tell without starting
 a run, so rechecks never nest. Plain checks still run at use inside a recheck.
+The runtime also marks the reading session as a recheck (`KnowledgeReader.rechecking`,
+from its `knowledge_recheck` metadata) while its tools run and its context is built, so
+knowledge its tools or automatic recall show starts no recheck there either.
 
 Tools and pauses. Give the recheck agent tools that read and need no approval or answer.
 A run that pauses anyway is closed (`close_session`), so nobody is asked, and counts as
@@ -2265,17 +2323,22 @@ What can happen meanwhile:
 - The entry is replaced while the agent runs: the confirmation is for the revision that
   was checked, so it isn't recorded, and a flag on that revision settles as any flag on a
   replaced revision does.
-- Two passes over the same namespace recheck the same revision at once: each run is
-  capped, and the writes are the same idempotent ones as any check's.
+- At use, the reading session stops waiting (its tool call or step is cancelled, it is
+  paused or ends): the run goes on while another reader waits for it, and is interrupted
+  when none does, with the step in flight settled and the reservation released.
+- Two passes over the same namespace recheck the same revision at once: in one process
+  they wait for one run; in two, each run is capped, and the writes are the same
+  idempotent ones as any check's.
 - The process dies mid-recheck: the session is left running with no owner.
   `reconcile_orphaned_sessions`, which `cayu serve` and `cayu worker` run on a schedule,
   ends it as interrupted without calling the model again; the pass died with it and
-  counted nothing.
+  counted nothing. A reservation its step held is settled as for any session that dies
+  mid-step: a step sent without usage stays charged at its reservation, so the cap and
+  the budget charged are never passed. The cap died with the process, so the session can't
+  be resumed to run again.
 
 ### Where more would attach
 
-A recheck by an agent at use, charged to the reading session, would hand the agent
-check the session's causal budget and limits, as `ctx.agents` does for a tool.
 A check that knows the fix could return a proposed correction beside a
 wrong verdict, for the reviewed curation path. Pausing a session on a flag
 would read the flags `knowledge_use_notes` gathers. Command-line access would read
