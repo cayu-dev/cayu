@@ -46,6 +46,7 @@ from cayu.knowledge.curator import (
     KnowledgeCuratorConfig,
     LearningBatch,
     LearningBatchResult,
+    _candidate_carries_validity,
     _PreparedLearningBatch,
     _validate_curator_access_scope,
     validate_learning_batch,
@@ -118,6 +119,12 @@ _SEMANTIC_DISPATCH_INPUT_KEY = "knowledge_enrichment_semantic_dispatch"
 _SEMANTIC_DISPATCH_CONTRACT = "cayu.knowledge-enrichment-semantic-dispatch.v1"
 _PREPARATION_INPUT_KEY = "knowledge_enrichment_preparation"
 _PREPARATION_CONTRACT = "cayu.knowledge-enrichment-preparation.v1"
+#: A preparation whose candidates say what they rest on (``basis``) or until when they
+#: hold (``valid_until``). It has its own contract so a binary from before those fields
+#: refuses it at the envelope instead of reading candidates it can't validate; one
+#: without them keeps the v1 contract and shape.
+_PREPARATION_WITH_VALIDITY_CONTRACT = "cayu.knowledge-enrichment-preparation-validity.v1"
+_PREPARATION_CONTRACTS = frozenset({_PREPARATION_CONTRACT, _PREPARATION_WITH_VALIDITY_CONTRACT})
 _RESULT_CONTRACT = "cayu.knowledge-enrichment-result.v1"
 _FAILURE_CONTRACT = "cayu.knowledge-enrichment-failure.v1"
 _TERMINAL_TASK_STATUSES = {
@@ -1207,7 +1214,7 @@ class KnowledgeEnrichmentQueue:
                 "execution_domain_sha256",
                 "preparation",
             }
-            or envelope.get("contract") != _PREPARATION_CONTRACT
+            or envelope.get("contract") not in _PREPARATION_CONTRACTS
             or envelope.get("request_sha256") != request_sha256
             or envelope.get("execution_domain_sha256") != self._execution_domain_sha256
         ):
@@ -1226,7 +1233,13 @@ class KnowledgeEnrichmentQueue:
             raise KnowledgeEnrichmentConflict("Enrichment preparation is malformed.") from exc
         if _sha256(preparation_document, "knowledge enrichment preparation") != preparation_sha256:
             raise KnowledgeEnrichmentConflict("Enrichment preparation fingerprint conflicts.")
+        contract = _preparation_contract(prepared)
+        if envelope.get("contract") != contract:
+            raise KnowledgeEnrichmentConflict(
+                "Enrichment preparation contract conflicts with its candidates."
+            )
         expected_metadata = _preparation_task_metadata(
+            contract,
             request_sha256=request_sha256,
             preparation_sha256=preparation_sha256,
             execution_domain_sha256=self._execution_domain_sha256,
@@ -1282,7 +1295,7 @@ class KnowledgeEnrichmentQueue:
             )
         if (
             set(task.result) != {"contract", "preparation_sha256", "curation"}
-            or task.result.get("contract") != _PREPARATION_CONTRACT
+            or task.result.get("contract") != contract
             or task.result.get("preparation_sha256") != preparation_sha256
             or type(task.result.get("curation")) is not dict
         ):
@@ -1761,7 +1774,9 @@ class KnowledgeEnrichmentWorker:
                 preparation_document,
                 "knowledge enrichment preparation",
             )
+            contract = _preparation_contract(prepared)
             task_input = _preparation_task_input(
+                contract,
                 preparation_document,
                 request_sha256=request_sha256,
                 preparation_sha256=preparation_sha256,
@@ -1784,6 +1799,7 @@ class KnowledgeEnrichmentWorker:
                 available_at=_PREPARATION_AVAILABLE_AT,
                 input=task_input,
                 metadata=_preparation_task_metadata(
+                    contract,
                     request_sha256=request_sha256,
                     preparation_sha256=preparation_sha256,
                     execution_domain_sha256=self._queue._execution_domain_sha256,
@@ -1877,7 +1893,10 @@ class KnowledgeEnrichmentWorker:
         preparation_sha256 = envelope.get("preparation_sha256") if type(envelope) is dict else None
         if type(preparation_sha256) is not str:
             raise KnowledgeEnrichmentConflict("Enrichment preparation fingerprint is missing.")
-        completion = _preparation_task_result(preparation_sha256, result)
+        contract = envelope.get("contract") if type(envelope) is dict else None
+        if type(contract) is not str or contract not in _PREPARATION_CONTRACTS:
+            raise KnowledgeEnrichmentConflict("Enrichment preparation envelope is invalid.")
+        completion = _preparation_task_result(contract, preparation_sha256, result)
         if (
             len(
                 canonical_durable_json_bytes(
@@ -2132,7 +2151,25 @@ def _task_metadata(
     }
 
 
+def _preparation_contract(prepared: _PreparedLearningBatch) -> str:
+    """The contract a stored preparation is written under: its own when any candidate
+    carries a basis or ``valid_until``, so an earlier release refuses it at the envelope."""
+
+    candidates = [
+        *prepared.candidates,
+        *(
+            item.publication.candidate
+            for item in prepared.prepared_candidates
+            if item.publication is not None
+        ),
+    ]
+    if any(_candidate_carries_validity(candidate) for candidate in candidates):
+        return _PREPARATION_WITH_VALIDITY_CONTRACT
+    return _PREPARATION_CONTRACT
+
+
 def _preparation_task_input(
+    contract: str,
     preparation_document: dict[str, Any],
     *,
     request_sha256: str,
@@ -2141,7 +2178,7 @@ def _preparation_task_input(
 ) -> dict[str, Any]:
     return {
         _PREPARATION_INPUT_KEY: {
-            "contract": _PREPARATION_CONTRACT,
+            "contract": contract,
             "request_sha256": request_sha256,
             "preparation_sha256": preparation_sha256,
             "execution_domain_sha256": execution_domain_sha256,
@@ -2184,13 +2221,14 @@ def _semantic_dispatch_task_metadata(
 
 
 def _preparation_task_metadata(
+    contract: str,
     *,
     request_sha256: str,
     preparation_sha256: str,
     execution_domain_sha256: str,
 ) -> dict[str, Any]:
     return {
-        "contract": _PREPARATION_CONTRACT,
+        "contract": contract,
         "request_sha256": request_sha256,
         "preparation_sha256": preparation_sha256,
         "execution_domain_sha256": execution_domain_sha256,
@@ -2198,11 +2236,12 @@ def _preparation_task_metadata(
 
 
 def _preparation_task_result(
+    contract: str,
     preparation_sha256: str,
     result: LearningBatchResult,
 ) -> dict[str, Any]:
     return {
-        "contract": _PREPARATION_CONTRACT,
+        "contract": contract,
         "preparation_sha256": preparation_sha256,
         "curation": result.model_dump(mode="json"),
     }

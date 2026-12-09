@@ -38,6 +38,7 @@ from cayu.knowledge.enrichment import (
     _parse_failure_payload,
     _result_from_task,
 )
+from cayu.knowledge.records import KnowledgeBasisItem
 from cayu.sessions import TaskExecutionSource
 from cayu.storage import (
     InMemoryKnowledgeStore,
@@ -112,8 +113,9 @@ def _queue_config(**updates: Any) -> KnowledgeEnrichmentQueueConfig:
 
 
 class _Generator:
-    def __init__(self) -> None:
+    def __init__(self, *, basis: tuple[KnowledgeBasisItem, ...] = ()) -> None:
         self.calls = 0
+        self.basis = basis
 
     async def generate_candidates(self, batch: LearningBatch) -> list[LearningCandidate]:
         self.calls += 1
@@ -123,6 +125,7 @@ class _Generator:
                 text="Run release checks before publishing.",
                 signal_ids=tuple(signal.id for signal in batch.signals),
                 kind="procedure",
+                basis=self.basis,
             )
         ]
 
@@ -304,6 +307,96 @@ def test_worker_completes_and_replay_does_not_rerun_curator(kind: str, tmp_path:
             await store.close()
 
     asyncio.run(run())
+
+
+# The stored preparation's keys as the release before candidate validity wrote them.
+_PREVIOUS_PREPARATION_CANDIDATE_KEYS = {
+    "schema_version",
+    "proposal_key",
+    "text",
+    "signal_ids",
+    "title",
+    "kind",
+    "aspects",
+    "impact_targets",
+    "confidence_hint",
+    "source_references",
+    "metadata",
+}
+
+
+@pytest.mark.parametrize("with_basis", [False, True])
+def test_preparations_keep_the_contract_the_previous_binary_reads(
+    with_basis: bool, tmp_path: Path
+) -> None:
+    basis = (
+        (KnowledgeBasisItem(kind="file", reference="release/checklist.md", observed_at=_NOW),)
+        if with_basis
+        else ()
+    )
+
+    async def run():
+        store = SQLiteTaskStore(tmp_path / "tasks.sqlite")
+        try:
+            curator, _, _ = _curator(generator=_Generator(basis=basis))
+            queue = KnowledgeEnrichmentQueue(
+                store,
+                curator_config=curator.config,
+                access_scope=curator.access_scope,
+                config=_queue_config(),
+            )
+            request = _request(queue)
+            await queue.submit(request)
+            completed = await KnowledgeEnrichmentWorker(queue, curator).process_next(
+                worker_id="worker-1",
+                lease_seconds=30,
+            )
+            preparation = next(
+                task
+                for task in await store.list_tasks()
+                if task.title == "Knowledge enrichment preparation"
+            )
+            return queue, request, completed, preparation
+        finally:
+            await store.close()
+
+    queue, request, completed, preparation = asyncio.run(run())
+
+    assert completed is not None
+    assert completed.status is KnowledgeEnrichmentJobStatus.COMPLETED
+    envelope = preparation.input["knowledge_enrichment_preparation"]
+    contract = (
+        "cayu.knowledge-enrichment-preparation-validity.v1"
+        if with_basis
+        else "cayu.knowledge-enrichment-preparation.v1"
+    )
+    # An earlier release refuses the validity contract at the envelope, before it reads
+    # candidates it can't validate; without validity the shape is the one it reads.
+    assert envelope["contract"] == contract
+    assert preparation.metadata["contract"] == contract
+    assert preparation.result is not None and preparation.result["contract"] == contract
+    document = envelope["preparation"]
+    publication = document["prepared_candidates"][0]["publication"]
+    for candidate in (document["candidates"][0], publication["candidate"]):
+        expected = _PREVIOUS_PREPARATION_CANDIDATE_KEYS | ({"basis"} if with_basis else set())
+        assert set(candidate) == expected
+    assert ("basis" in publication["entry"]) is with_basis
+    assert not {"valid_until", "last_confirmed_at"} & set(publication["entry"])
+
+    # The contract must name what the candidates carry.
+    other = (
+        "cayu.knowledge-enrichment-preparation.v1"
+        if with_basis
+        else "cayu.knowledge-enrichment-preparation-validity.v1"
+    )
+    tampered = preparation.model_copy(
+        update={
+            "input": {"knowledge_enrichment_preparation": {**envelope, "contract": other}},
+            "metadata": {**preparation.metadata, "contract": other},
+        }
+    )
+    with pytest.raises(KnowledgeEnrichmentConflict, match="contract conflicts"):
+        queue._preparation_from_task(tampered, request=request, request_sha256=request.fingerprint)
 
 
 def test_sqlite_job_survives_a_fresh_queue_process(tmp_path: Path) -> None:
@@ -1057,7 +1150,23 @@ def test_settlement_store_failure_is_not_reclassified_as_a_curation_failure() ->
     asyncio.run(run())
 
 
-def test_process_loss_after_publication_reuses_the_durable_semantic_preparation() -> None:
+@pytest.mark.parametrize("with_basis", [False, True])
+def test_process_loss_after_publication_reuses_the_durable_semantic_preparation(
+    with_basis: bool,
+) -> None:
+    basis = (
+        (
+            KnowledgeBasisItem(
+                kind="file",
+                reference="release/checklist.md",
+                fingerprint="sha256:7d1e",
+                observed_at=_NOW,
+            ),
+        )
+        if with_basis
+        else ()
+    )
+
     class RecoveringSettlementStore(InMemoryTaskStore):
         preparation_completion_available = False
         settlement_available = False
@@ -1080,7 +1189,7 @@ def test_process_loss_after_publication_reuses_the_durable_semantic_preparation(
     async def run() -> None:
         tasks = RecoveringSettlementStore()
         knowledge = InMemoryKnowledgeStore(access_scope=_ACCESS_SCOPE)
-        generator = _Generator()
+        generator = _Generator(basis=basis)
         evaluator = _Evaluator()
         first_curator, _, _ = _curator(
             generator=generator,
@@ -1118,6 +1227,12 @@ def test_process_loss_after_publication_reuses_the_durable_semantic_preparation(
         )
         assert preparation.status is TaskStatus.PENDING
         assert preparation.result is None
+        # The stored preparation names a basis only when the candidate has one.
+        stored_candidate = preparation.input["knowledge_enrichment_preparation"]["preparation"][
+            "candidates"
+        ][0]
+        assert ("basis" in stored_candidate) is with_basis
+        assert "valid_until" not in stored_candidate
         await first_curator.aclose()
 
         tasks.preparation_completion_available = True
@@ -1140,7 +1255,9 @@ def test_process_loss_after_publication_reuses_the_durable_semantic_preparation(
         assert evaluator.calls == 1
         candidate = recovered.result.curation.candidates[0]
         assert candidate.entry_id is not None
-        assert await knowledge.get_entry(candidate.entry_id) is not None
+        entry = await knowledge.get_entry(candidate.entry_id)
+        assert entry is not None
+        assert entry.basis == list(basis)
         await recovered_curator.aclose()
 
     asyncio.run(run())

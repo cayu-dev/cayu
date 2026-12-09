@@ -1435,7 +1435,9 @@ another store's `read_confirmation` returns `None` and its `confirm_entry` raise
 item itself, when the note is written or the confirmation recorded.
 `cayu knowledge add` takes `--basis KIND REFERENCE [FINGERPRINT]` (repeatable) and
 `--valid-until`, and `POST /api/knowledge` takes `basis` and `valid_until`; an item added
-without `observed_at` was observed when it is added.
+without `observed_at` was observed when it is added. A `LearningCandidate` takes `basis`
+and `valid_until` too, and the curator writes them on the entry it proposes (see
+[Explicit reviewed knowledge curation](#explicit-reviewed-knowledge-curation)).
 
 When `remember_knowledge` is given text the store already knows, with a basis:
 
@@ -2731,6 +2733,49 @@ Generator failure invalidates the whole batch before any write. Evaluator, polic
 store failures are isolated per candidate where the durable outcome can be established
 safely, and raw component exception text is not copied into the public result.
 
+A candidate can say what it rests on and until when it holds, the same `basis` and
+`valid_until` an entry has (see
+[What knowledge rests on](#what-knowledge-rests-on)).
+The curator writes them on the pending or active entry it publishes, and keeping the
+proposal through review keeps them, so checks registered with `KnowledgeChecks` recheck
+curated knowledge like any other; without a basis a check skips it. They are checked the
+way `remember_knowledge` checks them: at most 64 items, each named once by `kind` and
+`reference`, and no `observed_at` in the future beyond the clock-skew tolerance. The
+curator checks that last one when it accepts a candidate from the generator or the
+candidate policy (a generator's future time fails the batch as `generator_invalid`, a
+policy's fails the candidate as `candidate_policy_output_invalid`), not when a candidate is
+read back, so a durable preparation stays readable on a host whose clock is behind. The
+store checks again when it writes. Unlike the tool, the curator never dates an item: each
+one gives its own `observed_at`, so a retried batch builds the same entry.
+
+```python
+LearningCandidate(
+    proposal_key="migrations-before-start",
+    text="Run database migrations before starting the new order-service revision.",
+    signal_ids=(signal.id,),
+    kind="procedure",
+    basis=[
+        KnowledgeBasisItem(
+            kind="file",
+            reference="migrations/0042_orders.py",
+            fingerprint=commit,
+            observed_at=checked_at,
+        )
+    ],
+    valid_until=datetime(2027, 3, 31, tzinfo=UTC),
+)
+```
+
+Both are part of the candidate's fingerprint, and so of the proposal's identity: a retry
+with the same basis and `valid_until` finds the entry already published, and the same
+`proposal_key` resting on something else (another fingerprint, another end date) is
+reported as `published_proposal_conflict`, not written over it. A candidate without them
+has the same fingerprint, serialized form and entry it had before candidates could carry
+them. The activation request (and so its receipt) leaves the entry's basis and
+`valid_until` out, as for every governed write; the publication digest binds them. Under a
+store's basis requirement (see [Requiring a basis](#requiring-a-basis)), a candidate with
+no basis is reported `invalid` with the code `basis_required`, and nothing is written.
+
 The default configuration accepts at most 50 signals (16 KiB each and 256 KiB for the
 batch), 20 candidates (64 KiB each and 512 KiB together), 32 KiB of candidate text, and
 4 KiB of title text. A signal may carry 20 source references; one candidate's complete
@@ -2957,6 +3002,15 @@ the dispatch fence exists but no preparation can be recovered, retries report th
 typed `semantic_outcome_unknown` failure and never redispatch semantic components. That uncertainty
 remains retryable while another fenced process may still publish the preparation, then becomes a
 terminal attempts-exhausted result under the job's finite retry policy.
+
+A preparation keeps its candidates whole, including a `basis` and `valid_until` when they
+have them, and binds them by its fingerprint. A preparation whose candidates carry either is
+stored under its own contract (`cayu.knowledge-enrichment-preparation-validity.v1`); one
+without them keeps the earlier contract and shape. A release from before candidates could
+carry a basis can't resume such a preparation: its worker refuses the contract and fails the
+job for good (`job_contract_conflict`, not retryable), even when the knowledge was already
+published. So before rolling back to such a release, let the enrichment jobs in flight
+finish. Jobs whose candidates carry no basis are unaffected.
 
 `process_next(...)` returns `None` only when its execution-domain route is idle. If application
 code inserts a malformed task directly on that private route, including a task without retry-series

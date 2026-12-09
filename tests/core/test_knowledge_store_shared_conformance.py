@@ -11,6 +11,11 @@ import pytest
 from tests.core.knowledge_access_scope_conformance import (
     assert_knowledge_access_scope_conformance,
 )
+from tests.core.knowledge_curator_validity_conformance import (
+    CURATED_BASIS,
+    CURATED_VALID_UNTIL,
+    assert_curated_validity_conformance,
+)
 from tests.core.knowledge_governance_conformance import (
     assert_activation_receipt_lifecycle_conformance,
     assert_knowledge_governance_conformance,
@@ -2624,6 +2629,30 @@ def test_knowledge_store_durable_reopen_preserves_revisions(knowledge_store_case
         finally:
             await _close_store(reopened)
             await _reset_case(knowledge_store_case)
+
+    asyncio.run(run())
+
+
+def test_knowledge_store_shared_curated_validity_contract(knowledge_store_case) -> None:
+    async def run() -> None:
+        await _reset_case(knowledge_store_case)
+        store = await _open_store(knowledge_store_case)
+        try:
+            entry_id = await assert_curated_validity_conformance(store)
+        finally:
+            await _close_store(store)
+        if knowledge_store_case.durable:
+            # What a curated proposal rests on survives a reopen, on both revisions.
+            reopened = await _open_store(knowledge_store_case)
+            try:
+                for revision in (1, 2):
+                    entry = await reopened.get_entry(entry_id, revision=revision)
+                    assert entry is not None
+                    assert entry.basis == list(CURATED_BASIS)
+                    assert entry.valid_until == CURATED_VALID_UNTIL
+            finally:
+                await _close_store(reopened)
+        await _reset_case(knowledge_store_case)
 
     asyncio.run(run())
 

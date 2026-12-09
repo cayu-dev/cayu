@@ -1,12 +1,20 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
+from cayu.knowledge.at_use import knowledge_use_notes
+from cayu.knowledge.checks import (
+    KnowledgeCheck,
+    KnowledgeCheckBinding,
+    KnowledgeChecks,
+    KnowledgeCheckVerdict,
+    scoped_knowledge_reader,
+)
 from cayu.knowledge.curator import (
     CandidatePolicyDisposition,
     KnowledgeCandidatePolicyDecision,
@@ -26,6 +34,12 @@ from cayu.knowledge.curator import (
     LearningVerdict,
     group_learning_signals,
 )
+from cayu.knowledge.records import (
+    KnowledgeBasisItem,
+    KnowledgeBasisRequirement,
+    KnowledgeRevisionRef,
+)
+from cayu.notices import InMemoryNoticeStore
 from cayu.storage import (
     InMemoryKnowledgeStore,
     KnowledgeAccessScope,
@@ -1794,3 +1808,263 @@ def test_automatic_curator_requires_scope_for_active_publication() -> None:
             config=config,
             activation_policy=_ActivationPolicy(KnowledgeActivationDisposition.ACTIVATE),
         )
+
+
+# What a proposal rests on (`basis`) and until when it holds (`valid_until`).
+
+_BASIS_OBSERVED = datetime(2026, 8, 23, 18, 0, tzinfo=UTC)
+
+
+def _basis(fingerprint: str = "v1") -> tuple[KnowledgeBasisItem, ...]:
+    return (
+        KnowledgeBasisItem(
+            kind="catalog_row",
+            reference="products/4411",
+            fingerprint=fingerprint,
+            observed_at=_BASIS_OBSERVED,
+        ),
+    )
+
+
+def _automatic_config() -> KnowledgeCuratorConfig:
+    return _config().model_copy(
+        update={
+            "governance": KnowledgeGovernanceConfig(
+                mode=KnowledgeGovernanceMode.POLICY_AUTOMATIC,
+                policy_identity="release.activation-policy",
+                policy_version="3",
+            )
+        }
+    )
+
+
+def test_candidate_without_basis_keeps_its_serialized_form_and_fingerprint() -> None:
+    plain = _candidate()
+    rests = plain.model_copy(update={"basis": _basis()})
+    dated = plain.model_copy(update={"valid_until": datetime(2027, 1, 1, tzinfo=UTC)})
+
+    assert "basis" not in plain.model_dump(mode="json")
+    assert "valid_until" not in plain.model_dump(mode="json")
+    # The digest this candidate had before it could say what it rests on.
+    assert plain.fingerprint == "3b27e7c0f5b2b4e9ade4914c80d64571cd55e19dde69c3811ae69910b4534688"
+    assert len({plain.fingerprint, rests.fingerprint, dated.fingerprint}) == 3
+
+
+def test_candidate_basis_and_valid_until_are_validated_like_a_remembered_note() -> None:
+    fields = _candidate().model_dump(mode="python")
+    now = datetime.now(UTC)
+    item = {"kind": "file", "reference": "src/app.py", "observed_at": now}
+
+    within_skew = LearningCandidate(
+        **fields,
+        basis=[{**item, "observed_at": now + timedelta(minutes=1)}],
+        valid_until=datetime(2027, 1, 1, 9, tzinfo=timezone(timedelta(hours=9))),
+    )
+    assert isinstance(within_skew.basis, tuple)
+    assert within_skew.valid_until == datetime(2027, 1, 1, tzinfo=UTC)
+    for basis, message in (
+        ([item, item], "more than once"),
+        (
+            [{**item, "reference": f"src/{index}.py"} for index in range(65)],
+            "at most 64 items",
+        ),
+        ([{**item, "observed_at": datetime(2026, 1, 1)}], "timezone-aware"),
+        ([{**item, "kind": " "}], "kind"),
+        ("src/app.py", "must be a list"),
+    ):
+        with pytest.raises(ValidationError, match=message):
+            LearningCandidate(**fields, basis=basis)
+    with pytest.raises(ValidationError, match="timezone-aware"):
+        LearningCandidate(**fields, valid_until=datetime(2027, 1, 1))
+
+
+def test_curator_refuses_a_future_observation_where_it_accepts_a_candidate() -> None:
+    future = (
+        KnowledgeBasisItem(
+            kind="file",
+            reference="src/app.py",
+            observed_at=datetime.now(UTC) + timedelta(hours=1),
+        ),
+    )
+    # Building one doesn't check the clock: that is the curator's job when it accepts it.
+    ahead = _candidate().model_copy(update={"basis": future})
+    assert LearningCandidate.model_validate(ahead.model_dump(mode="python")).basis == future
+
+    class FuturePolicy:
+        async def apply_candidate_policy(self, candidate, signals):
+            return KnowledgeCandidatePolicyDecision(
+                disposition=CandidatePolicyDisposition.ACCEPTED,
+                code="dated",
+                candidate=candidate.model_copy(update={"basis": future}),
+            )
+
+    async def run():
+        store = InMemoryKnowledgeStore(access_scope=_ACCESS_SCOPE)
+        generated = await _curator(store, generator=_Generator([ahead])).curate(_batch(_signal()))
+        transformed = await _curator(
+            store,
+            config=_config(policy_identity="test.policy.v1"),
+            candidate_policy=FuturePolicy(),
+        ).curate(_batch(_signal()))
+        listed = await store.list_entries(KnowledgeListQuery(statuses=list(KnowledgeStatus)))
+        return generated, transformed, listed.entries
+
+    generated, transformed, written = asyncio.run(run())
+
+    assert generated.outcome is LearningBatchOutcome.GENERATOR_INVALID
+    assert transformed.candidates[0].outcome is LearningCandidateOutcome.FAILED
+    assert transformed.candidates[0].code == "candidate_policy_output_invalid"
+    assert written == []
+
+
+def test_a_kept_preparation_reads_back_whatever_the_readers_clock_says(monkeypatch) -> None:
+    from cayu.knowledge import records
+    from cayu.knowledge.curator import _PreparedLearningBatch
+
+    observed = datetime.now(UTC) - timedelta(minutes=1)
+    candidate = _candidate().model_copy(
+        update={
+            "basis": (
+                KnowledgeBasisItem(kind="file", reference="src/app.py", observed_at=observed),
+            )
+        }
+    )
+
+    async def prepare():
+        store = InMemoryKnowledgeStore(access_scope=_ACCESS_SCOPE)
+        curator = _curator(store, generator=_Generator([candidate]))
+        return curator, await curator._prepare_curation(_batch(_signal()))
+
+    curator, prepared = asyncio.run(prepare())
+    assert prepared.prepared_candidates[0].publication is not None
+    document = prepared.model_dump(mode="json")
+
+    class BehindClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) - timedelta(hours=2)
+
+    # A reader whose clock is two hours behind the writer's sees the basis in its future.
+    monkeypatch.setattr(records, "datetime", BehindClock)
+    restored = _PreparedLearningBatch.model_validate(document)
+
+    assert restored == prepared
+    assert restored.candidates[0].basis == candidate.basis
+    publication = restored.prepared_candidates[0].publication
+    assert publication is not None and publication.entry.basis == list(candidate.basis)
+    # Replaying it validates the publications again without consulting the clock.
+    curator._validate_generated_candidates(restored.batch, list(restored.candidates))
+    curator._validate_prepared_candidate_publication(restored.batch, publication)
+
+
+def test_curated_entry_carries_basis_without_putting_it_in_receipt_requests() -> None:
+    candidate = _candidate().model_copy(
+        update={"basis": _basis(), "valid_until": datetime(2027, 1, 1, tzinfo=UTC)}
+    )
+
+    async def run():
+        store = InMemoryKnowledgeStore(access_scope=_ACCESS_SCOPE)
+        policy = _ActivationPolicy(KnowledgeActivationDisposition.ACTIVATE)
+        curator = _curator(
+            store,
+            generator=_Generator([candidate]),
+            config=_automatic_config(),
+            activation_policy=policy,
+        )
+        result = await curator.curate(_batch(_signal()))
+        entry_id = _entry_id(result.candidates[0])
+        entry = await store.get_entry(entry_id)
+        assert policy.last_request is not None
+        operation_id = policy.last_request.operation_id
+        publication = await store.load_entry_publication_receipt(operation_id)
+        activation = await store.load_activation_receipt(operation_id)
+        return result, entry, publication, activation, policy.last_request
+
+    result, entry, publication, activation, request = asyncio.run(run())
+
+    assert result.candidates[0].outcome is LearningCandidateOutcome.ACTIVE_PERSISTED
+    assert entry is not None and entry.status is KnowledgeStatus.ACTIVE
+    assert entry.basis == list(_basis())
+    assert entry.valid_until == datetime(2027, 1, 1, tzinfo=UTC)
+    # A binary from before these fields reads receipts with `extra="forbid"`: the
+    # activation request leaves them out, and the publication digest binds them.
+    assert publication is not None and activation is not None and request is not None
+    for kept in (request, activation.authority.request):
+        dumped = kept.model_dump(mode="json")["candidate_entry"]
+        assert not {"basis", "valid_until", "last_confirmed_at"} & set(dumped)
+    assert set(publication.model_dump(mode="json")) == {
+        "operation_id",
+        "entry_id",
+        "entry_revision",
+        "expected_revision",
+        "request_sha256",
+        "entry_created_at",
+        "entry_updated_at",
+        "committed_at",
+        "replayed",
+    }
+
+
+def test_a_registered_check_runs_on_a_curated_entry() -> None:
+    candidate = _candidate().model_copy(update={"basis": _basis()})
+    calls = []
+
+    async def still_listed(subject):
+        calls.append(subject)
+        return KnowledgeCheckVerdict.still_correct()
+
+    async def run():
+        store = InMemoryKnowledgeStore(access_scope=_ACCESS_SCOPE)
+        result = await _curator(
+            store,
+            generator=_Generator([candidate]),
+            config=_automatic_config(),
+            activation_policy=_ActivationPolicy(KnowledgeActivationDisposition.ACTIVATE),
+        ).curate(_batch(_signal()))
+        entry_id = _entry_id(result.candidates[0])
+        checks = KnowledgeChecks(
+            [
+                KnowledgeCheck(
+                    id="catalog-rows",
+                    reasons=frozenset({"catalog_row_removed"}),
+                    run=still_listed,
+                    basis_kinds=frozenset({"catalog_row"}),
+                )
+            ]
+        )
+        notes = await knowledge_use_notes(
+            [KnowledgeRevisionRef(entry_id=entry_id, revision=1)],
+            flags=InMemoryNoticeStore(),
+            knowledge=scoped_knowledge_reader(store, _ACCESS_SCOPE),
+            session_id="session-1",
+            checks=KnowledgeCheckBinding(checks),
+        )
+        confirmation = await store.read_confirmation(entry_id, revision=1)
+        return entry_id, notes, confirmation
+
+    entry_id, notes, confirmation = asyncio.run(run())
+
+    assert [subject.entry.id for subject in calls] == [entry_id]
+    assert calls[0].validity.basis == list(_basis())
+    assert not notes.flagged
+    assert confirmation is not None and confirmation.basis == list(_basis())
+
+
+def test_curator_reports_a_store_basis_requirement_without_writing() -> None:
+    async def run(candidate: LearningCandidate):
+        store = InMemoryKnowledgeStore(
+            access_scope=_ACCESS_SCOPE, basis_requirement=KnowledgeBasisRequirement()
+        )
+        result = await _curator(store, generator=_Generator([candidate])).curate(_batch(_signal()))
+        listed = await store.list_entries(KnowledgeListQuery(statuses=list(KnowledgeStatus)))
+        return result.candidates[0], listed.entries
+
+    refused, nothing = asyncio.run(run(_candidate()))
+    kept, written = asyncio.run(run(_candidate().model_copy(update={"basis": _basis()})))
+
+    assert refused.outcome is LearningCandidateOutcome.INVALID
+    assert refused.code == "basis_required"
+    assert refused.decision is not None
+    assert nothing == []
+    assert kept.outcome is LearningCandidateOutcome.PENDING_PERSISTED
+    assert [item.entry.basis for item in written] == [list(_basis())]

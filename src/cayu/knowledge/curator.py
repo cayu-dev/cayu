@@ -76,6 +76,8 @@ from cayu.knowledge.records import (
     MAX_KNOWLEDGE_ACTIVATION_IDENTITY_BYTES,
     MAX_KNOWLEDGE_EVIDENCE_JSON_BYTES,
     KnowledgeActorType,
+    KnowledgeBasisItem,
+    KnowledgeBasisRequired,
     KnowledgeChunk,
     KnowledgeEntry,
     KnowledgeEvidence,
@@ -85,6 +87,9 @@ from cayu.knowledge.records import (
     KnowledgeRevisionConflict,
     KnowledgeStatus,
     KnowledgeVisibility,
+    _aware_utc,
+    _require_validity_not_future,
+    copy_knowledge_basis,
     copy_knowledge_chunk,
     copy_knowledge_entry,
     copy_knowledge_evidence,
@@ -405,7 +410,18 @@ def group_learning_signals(
 
 
 class LearningCandidate(_CuratorModel):
-    """One generator-proposed reusable knowledge item."""
+    """One generator-proposed reusable knowledge item.
+
+    ``basis`` and ``valid_until`` say what the proposal rests on and until when it is
+    expected to hold, as on ``KnowledgeEntry``; the curated entry carries them, so checks
+    registered with ``cayu.knowledge.checks`` can recheck it. Each basis item gives its
+    own ``observed_at`` (the curator never dates them, so a retried batch builds the same
+    entry). The curator refuses an ``observed_at`` in the future when it accepts a
+    candidate from the generator or a policy; validating a candidate doesn't, so one kept
+    in a durable preparation stays readable whatever the reader's clock says. While unset
+    they are left out of the candidate's serialized form, so its fingerprint stays what
+    it was without them.
+    """
 
     schema_version: Literal[1] = LEARNING_SCHEMA_VERSION
     proposal_key: StrictStr
@@ -418,6 +434,8 @@ class LearningCandidate(_CuratorModel):
     confidence_hint: StrictFloat | None = None
     source_references: tuple[LearningSourceReference, ...] = ()
     metadata: dict[str, Any] = Field(default_factory=dict)
+    basis: tuple[KnowledgeBasisItem, ...] = Field(default=(), exclude_if=lambda value: not value)
+    valid_until: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("proposal_key", "kind")
     @classmethod
@@ -483,6 +501,16 @@ class LearningCandidate(_CuratorModel):
             "metadata",
             max_bytes=MAX_LEARNING_METADATA_BYTES,
         )
+
+    @field_validator("basis", mode="before")
+    @classmethod
+    def copy_basis(cls, value: object) -> tuple[KnowledgeBasisItem, ...]:
+        return tuple(copy_knowledge_basis(value))
+
+    @field_validator("valid_until")
+    @classmethod
+    def validate_valid_until(cls, value: datetime | None) -> datetime | None:
+        return _aware_utc(value, "valid_until")
 
     @model_validator(mode="after")
     def validate_sources(self) -> LearningCandidate:
@@ -1351,6 +1379,8 @@ class KnowledgeCurator:
             return _terminal_preparation(copied_batch, result)
         try:
             candidates = self._validate_generated_candidates(copied_batch, raw_candidates)
+            for candidate in candidates:
+                _require_candidate_validity_not_future(candidate)
         except (TypeError, ValueError):
             result = self._batch_failure(
                 copied_batch,
@@ -1650,6 +1680,7 @@ class KnowledgeCurator:
             try:
                 self._validate_candidate_bounds(transformed)
                 self._validate_complete_source_bounds(transformed, signals)
+                _require_candidate_validity_not_future(transformed)
             except (TypeError, ValueError):
                 return _failed_evaluation(current, "candidate_policy_output_invalid")
             current = transformed
@@ -2132,6 +2163,15 @@ class KnowledgeCurator:
                 code="publication_owner_closed",
                 decision=decision,
             )
+        except KnowledgeBasisRequired:
+            # The store's basis requirement refused the entry before writing anything.
+            result = _candidate_result(
+                candidate,
+                outcome=LearningCandidateOutcome.INVALID,
+                code="basis_required",
+                decision=decision,
+            )
+            return _stable_publication_result(result) if replay_stable else result
         except (KnowledgePublicationConflict, KnowledgeRevisionConflict):
             result = await self._reconcile_after_publication_error(
                 candidate,
@@ -2438,6 +2478,23 @@ class KnowledgeCurator:
         )
 
 
+def _require_candidate_validity_not_future(candidate: LearningCandidate) -> None:
+    """Refuse a candidate being accepted with a basis observed in the future.
+
+    Only where a candidate is accepted, never where one is read back: reads don't check
+    future times (see ``_require_validity_not_future``), and the store checks again when
+    it writes the entry.
+    """
+
+    _require_validity_not_future(candidate.basis)
+
+
+def _candidate_carries_validity(candidate: LearningCandidate) -> bool:
+    """Whether ``candidate`` says what it rests on or until when it holds."""
+
+    return bool(candidate.basis) or candidate.valid_until is not None
+
+
 def _copy_publication_receipt(value: object) -> KnowledgePublicationReceipt:
     if type(value) is not KnowledgePublicationReceipt:
         raise TypeError("knowledge store returned an invalid publication receipt")
@@ -2602,6 +2659,8 @@ def _build_pending_publication(
             confidence=decision.confidence,
             title=candidate.title,
             metadata={_CURATOR_METADATA_KEY: audit},
+            basis=list(candidate.basis),
+            valid_until=candidate.valid_until,
             chunk_metadata={
                 "curation_proposal_fingerprint": proposal_fingerprint,
             },
