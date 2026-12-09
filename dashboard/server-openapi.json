@@ -1290,6 +1290,21 @@
             "title": "Aspects",
             "type": "array"
           },
+          "basis": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ApiKnowledgeBasisItem"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `text=true`: what the revision rests on, as the detail route gives it.",
+            "title": "Basis"
+          },
           "chunk_count": {
             "minimum": 0.0,
             "title": "Chunk Count",
@@ -1357,6 +1372,18 @@
             "title": "Entry Id",
             "type": "string"
           },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `text=true`.",
+            "title": "Expires At"
+          },
           "impact_targets": {
             "items": {
               "type": "string"
@@ -1396,6 +1423,18 @@
             },
             "title": "Labels",
             "type": "object"
+          },
+          "last_confirmed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `text=true`.",
+            "title": "Last Confirmed At"
           },
           "namespace": {
             "title": "Namespace",
@@ -1455,6 +1494,24 @@
             "title": "Status",
             "type": "string"
           },
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `text=true`: the entry's whole text, redacted, as its detail route returns it; null without it, or when `text_omitted`.",
+            "title": "Text"
+          },
+          "text_omitted": {
+            "default": false,
+            "description": "With `text=true`: the entry's text alone exceeds the page's byte bound, so it is left out; read it from the entry's detail route.",
+            "title": "Text Omitted",
+            "type": "boolean"
+          },
           "text_preview": {
             "description": "The start of the entry's text, whether or not it has a title: at most 200 characters, cut on a word boundary and ending with an ellipsis when cut. The text is redacted whole before it is cut.",
             "title": "Text Preview",
@@ -1474,6 +1531,18 @@
           "updated_at": {
             "title": "Updated At",
             "type": "string"
+          },
+          "valid_until": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `text=true`.",
+            "title": "Valid Until"
           },
           "visibility": {
             "title": "Visibility",
@@ -2698,6 +2767,21 @@
             ],
             "title": "Attribution Unavailable Reason"
           },
+          "basis": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ApiKnowledgeBasisItem"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `text=true`: what the revision rests on, as the detail route gives it.",
+            "title": "Basis"
+          },
           "chunk_count": {
             "minimum": 0.0,
             "title": "Chunk Count",
@@ -2736,6 +2820,18 @@
           "entry_id": {
             "title": "Entry Id",
             "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `text=true`.",
+            "title": "Expires At"
           },
           "impact_targets": {
             "items": {
@@ -2814,6 +2910,18 @@
             },
             "title": "Labels",
             "type": "object"
+          },
+          "last_confirmed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `text=true`.",
+            "title": "Last Confirmed At"
           },
           "last_used_at": {
             "anyOf": [
@@ -2907,6 +3015,24 @@
             "title": "Status",
             "type": "string"
           },
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `text=true`: the entry's whole text, redacted, as its detail route returns it; null without it, or when `text_omitted`.",
+            "title": "Text"
+          },
+          "text_omitted": {
+            "default": false,
+            "description": "With `text=true`: the entry's text alone exceeds the page's byte bound, so it is left out; read it from the entry's detail route.",
+            "title": "Text Omitted",
+            "type": "boolean"
+          },
           "text_preview": {
             "description": "The start of the entry's text, whether or not it has a title: at most 200 characters, cut on a word boundary and ending with an ellipsis when cut. The text is redacted whole before it is cut.",
             "title": "Text Preview",
@@ -2926,6 +3052,18 @@
           "updated_at": {
             "title": "Updated At",
             "type": "string"
+          },
+          "valid_until": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `text=true`.",
+            "title": "Valid Until"
           },
           "visibility": {
             "title": "Visibility",
@@ -3316,6 +3454,21 @@
             "title": "Aspects",
             "type": "array"
           },
+          "basis": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ApiKnowledgeBasisItem"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `text=true`: what the revision rests on, as the detail route gives it.",
+            "title": "Basis"
+          },
           "chunk_count": {
             "minimum": 0.0,
             "title": "Chunk Count",
@@ -3354,6 +3507,18 @@
           "entry_id": {
             "title": "Entry Id",
             "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `text=true`.",
+            "title": "Expires At"
           },
           "impact_targets": {
             "items": {
@@ -3394,6 +3559,18 @@
             },
             "title": "Labels",
             "type": "object"
+          },
+          "last_confirmed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `text=true`.",
+            "title": "Last Confirmed At"
           },
           "namespace": {
             "title": "Namespace",
@@ -3442,6 +3619,24 @@
             "title": "Status",
             "type": "string"
           },
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `text=true`: the entry's whole text, redacted, as its detail route returns it; null without it, or when `text_omitted`.",
+            "title": "Text"
+          },
+          "text_omitted": {
+            "default": false,
+            "description": "With `text=true`: the entry's text alone exceeds the page's byte bound, so it is left out; read it from the entry's detail route.",
+            "title": "Text Omitted",
+            "type": "boolean"
+          },
           "text_preview": {
             "description": "The start of the entry's text, whether or not it has a title: at most 200 characters, cut on a word boundary and ending with an ellipsis when cut. The text is redacted whole before it is cut.",
             "title": "Text Preview",
@@ -3461,6 +3656,18 @@
           "updated_at": {
             "title": "Updated At",
             "type": "string"
+          },
+          "valid_until": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `text=true`.",
+            "title": "Valid Until"
           },
           "visibility": {
             "title": "Visibility",
@@ -9147,6 +9354,12 @@
               }
             ],
             "title": "Next Cursor"
+          },
+          "text_included": {
+            "default": false,
+            "description": "Whether the rows carry their whole text (`text=true`).",
+            "title": "Text Included",
+            "type": "boolean"
           }
         },
         "required": [
@@ -30952,6 +31165,12 @@
             ],
             "title": "Next Cursor"
           },
+          "text_included": {
+            "default": false,
+            "description": "Whether the rows carry their whole text (`text=true`).",
+            "title": "Text Included",
+            "type": "boolean"
+          },
           "total_count": {
             "title": "Total Count",
             "type": "null"
@@ -37752,6 +37971,12 @@
               }
             ],
             "title": "Next Cursor"
+          },
+          "text_included": {
+            "default": false,
+            "description": "Whether the rows carry their whole text (`text=true`).",
+            "title": "Text Included",
+            "type": "boolean"
           },
           "total_entries_known": {
             "minimum": 0.0,
@@ -61262,6 +61487,18 @@
               ],
               "title": "Label"
             }
+          },
+          {
+            "description": "Add each entry's whole text, redacted, and what it rests on; the page ends before the entry whose text would pass max_bytes, and limit is at most 100.",
+            "in": "query",
+            "name": "text",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "Add each entry's whole text, redacted, and what it rests on; the page ends before the entry whose text would pass max_bytes, and limit is at most 100.",
+              "title": "Text",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -61424,6 +61661,18 @@
                 }
               ],
               "title": "Label"
+            }
+          },
+          {
+            "description": "Add each entry's whole text, redacted, and what it rests on; the page ends before the entry whose text would pass max_bytes, and limit is at most 100.",
+            "in": "query",
+            "name": "text",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "Add each entry's whole text, redacted, and what it rests on; the page ends before the entry whose text would pass max_bytes, and limit is at most 100.",
+              "title": "Text",
+              "type": "boolean"
             }
           }
         ],
@@ -61983,6 +62232,18 @@
               "default": 20000,
               "title": "Max Bytes",
               "type": "integer"
+            }
+          },
+          {
+            "description": "Add each entry's whole text, redacted, and what it rests on; the page ends before the entry whose text would pass max_bytes, and limit is at most 100.",
+            "in": "query",
+            "name": "text",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "Add each entry's whole text, redacted, and what it rests on; the page ends before the entry whose text would pass max_bytes, and limit is at most 100.",
+              "title": "Text",
+              "type": "boolean"
             }
           }
         ],

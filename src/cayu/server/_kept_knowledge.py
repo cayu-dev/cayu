@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Annotated, Any, cast
 from uuid import uuid4
@@ -10,6 +9,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import StringConstraints, ValidationError
 
+from cayu.knowledge._list_text import fit_texts
 from cayu.knowledge._retrieval_results import _truncate_text_to_bytes as truncate_text_to_bytes
 from cayu.knowledge._sources import knowledge_source_count
 from cayu.knowledge.activation_contracts import (
@@ -33,9 +33,18 @@ from cayu.knowledge.records import (
     knowledge_validity_json,
 )
 from cayu.knowledge.scopes import KnowledgeAccessScope
-from cayu.knowledge.search import KnowledgeListQuery, encode_knowledge_list_cursor
+from cayu.knowledge.search import (
+    KnowledgeListItem,
+    KnowledgeListQuery,
+    encode_knowledge_list_cursor,
+)
 from cayu.server._inbox_access import InboxAccessGate
 from cayu.server._inbox_cursor import InboxCursorSeal
+from cayu.server._knowledge_list_text import (
+    TEXT_QUERY,
+    metadata_too_large,
+    read_text_fields,
+)
 from cayu.server._knowledge_preview import knowledge_preview
 from cayu.server.auth import AuthContext
 from cayu.server.contracts import (
@@ -209,6 +218,20 @@ def register_kept_knowledge(
         )
         return receipt.authority.decision.policy_identity, receipt.committed_at, kind, None
 
+    def with_text(
+        visible: list[KnowledgeListItem], text: bool, max_bytes: int, after: str | None
+    ) -> tuple[list[KnowledgeListItem], list[str | None] | None, str | None]:
+        """With ``text``, the rows whose text fits the page, their redacted text, and the
+        cursor: after the last row kept when the text ended the page early."""
+
+        if not text:
+            return visible, None, after
+        page = fit_texts([item.entry for item in visible], max_bytes, app.redact_json)
+        if not page.cut:
+            return visible, page.texts, after
+        kept = visible[: len(page.texts)]
+        return kept, page.texts, encode_knowledge_list_cursor(kept[-1].entry)
+
     @router.get("/knowledge", response_model=KeptKnowledgeListResponse, dependencies=protected)
     async def kept_knowledge(
         cursor: str | None = Query(default=None, max_length=6144),
@@ -217,6 +240,7 @@ def register_kept_knowledge(
         namespace: str | None = None,
         kind: Annotated[list[str] | None, Query()] = None,
         label: Annotated[list[str] | None, Query()] = None,
+        text: bool = Query(default=False, description=TEXT_QUERY),
         auth_context: AuthContext | None = auth_default,
     ):
         owner = workflow()
@@ -267,6 +291,7 @@ def register_kept_knowledge(
                 for item in listed.entries
                 if await gate.permits(auth_context, gate.knowledge_scope(item.entry))
             ]
+            visible, texts, after = with_text(visible, text, max_bytes, after)
             reason = "access_limited" if limited else None
             totals, through = {}, None
             if not limited and visible:
@@ -283,7 +308,7 @@ def register_kept_knowledge(
             page_entries = [item.entry for item in visible]
             receipts = await page_receipts(store, page_entries, owner.access_scope)
             source_identities = await page_source_identities(page_entries, limited=limited)
-            for item in visible:
+            for index, item in enumerate(visible):
                 entry = item.entry
                 kept_by, kept_at, kept_kind, unavailable = attribution(entry, receipts)
                 specialist = specialist_of(entry)
@@ -307,13 +332,18 @@ def register_kept_knowledge(
                     lookups=str(count) if count is not None else None,
                     last_used_at=last.isoformat() if last else None,
                 )
+                if texts is not None:
+                    row.update(
+                        await read_text_fields(store, entry, owner.access_scope, texts[index])
+                    )
                 rows.append(app.redact_json(row))
-            if len(json.dumps(rows, ensure_ascii=False).encode("utf-8")) > 1_048_576:
+            if metadata_too_large(rows):
                 raise HTTPException(
                     413, "Kept entry metadata exceeds the public response byte bound."
                 )
             return {
                 "entries": rows,
+                "text_included": text,
                 "next_cursor": seal.seal("kept-knowledge", after, binding)
                 if after is not None
                 else None,
@@ -449,6 +479,7 @@ def register_kept_knowledge(
         namespace: str | None = None,
         kind: Annotated[list[str] | None, Query()] = None,
         label: Annotated[list[str] | None, Query()] = None,
+        text: bool = Query(default=False, description=TEXT_QUERY),
         auth_context: AuthContext | None = auth_default,
     ):
         """Archived entries: kept entries archived and proposals dropped.
@@ -504,11 +535,12 @@ def register_kept_knowledge(
             for item in listed.entries
             if await gate.permits(auth_context, gate.knowledge_scope(item.entry))
         ]
+        visible, texts, after = with_text(visible, text, max_bytes, after)
         source_identities = await page_source_identities(
             [item.entry for item in visible], limited=limited
         )
         rows = []
-        for item in visible:
+        for index, item in enumerate(visible):
             entry = item.entry
             row = serialize_item(item)
             # As the kept list: redact the whole text before the preview cuts it.
@@ -519,13 +551,18 @@ def register_kept_knowledge(
                     entry, specialist_of(entry), limited=limited, identities=source_identities
                 )
             row.update(await owner.archived_decision(entry))
+            if texts is not None:
+                scope = owner.review_access_scope
+                store = cast("KnowledgeStore", owner.store)
+                row.update(await read_text_fields(store, entry, scope, texts[index]))
             rows.append(app.redact_json(row))
-        if len(json.dumps(rows, ensure_ascii=False).encode("utf-8")) > 1_048_576:
+        if metadata_too_large(rows):
             raise HTTPException(
                 413, "Archived entry metadata exceeds the public response byte bound."
             )
         return {
             "entries": rows,
+            "text_included": text,
             "next_cursor": seal.seal("archived-knowledge", after, binding)
             if after is not None
             else None,

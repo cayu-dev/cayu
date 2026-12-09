@@ -737,6 +737,12 @@ export type ApiArchivedKnowledgeItem = {
      */
     aspects: Array<string>;
     /**
+     * Basis
+     *
+     * With `text=true`: what the revision rests on, as the detail route gives it.
+     */
+    basis?: Array<ApiKnowledgeBasisItem> | null;
+    /**
      * Chunk Count
      */
     chunk_count: number;
@@ -773,6 +779,12 @@ export type ApiArchivedKnowledgeItem = {
      */
     entry_id: string;
     /**
+     * Expires At
+     *
+     * With `text=true`.
+     */
+    expires_at?: string | null;
+    /**
      * Impact Targets
      */
     impact_targets: Array<string>;
@@ -794,6 +806,12 @@ export type ApiArchivedKnowledgeItem = {
     labels: {
         [key: string]: string;
     };
+    /**
+     * Last Confirmed At
+     *
+     * With `text=true`.
+     */
+    last_confirmed_at?: string | null;
     /**
      * Namespace
      */
@@ -823,6 +841,18 @@ export type ApiArchivedKnowledgeItem = {
      */
     status: string;
     /**
+     * Text
+     *
+     * With `text=true`: the entry's whole text, redacted, as its detail route returns it; null without it, or when `text_omitted`.
+     */
+    text?: string | null;
+    /**
+     * Text Omitted
+     *
+     * With `text=true`: the entry's text alone exceeds the page's byte bound, so it is left out; read it from the entry's detail route.
+     */
+    text_omitted?: boolean;
+    /**
      * Text Preview
      *
      * The start of the entry's text, whether or not it has a title: at most 200 characters, cut on a word boundary and ending with an ellipsis when cut. The text is redacted whole before it is cut.
@@ -836,6 +866,12 @@ export type ApiArchivedKnowledgeItem = {
      * Updated At
      */
     updated_at: string;
+    /**
+     * Valid Until
+     *
+     * With `text=true`.
+     */
+    valid_until?: string | null;
     /**
      * Visibility
      */
@@ -1418,6 +1454,12 @@ export type ApiKeptKnowledgeItem = {
      */
     attribution_unavailable_reason: 'not_recorded' | 'unsupported' | null;
     /**
+     * Basis
+     *
+     * With `text=true`: what the revision rests on, as the detail route gives it.
+     */
+    basis?: Array<ApiKnowledgeBasisItem> | null;
+    /**
      * Chunk Count
      */
     chunk_count: number;
@@ -1441,6 +1483,12 @@ export type ApiKeptKnowledgeItem = {
      * Entry Id
      */
     entry_id: string;
+    /**
+     * Expires At
+     *
+     * With `text=true`.
+     */
+    expires_at?: string | null;
     /**
      * Impact Targets
      */
@@ -1475,6 +1523,12 @@ export type ApiKeptKnowledgeItem = {
     labels: {
         [key: string]: string;
     };
+    /**
+     * Last Confirmed At
+     *
+     * With `text=true`.
+     */
+    last_confirmed_at?: string | null;
     /**
      * Last Used At
      */
@@ -1516,6 +1570,18 @@ export type ApiKeptKnowledgeItem = {
      */
     status: string;
     /**
+     * Text
+     *
+     * With `text=true`: the entry's whole text, redacted, as its detail route returns it; null without it, or when `text_omitted`.
+     */
+    text?: string | null;
+    /**
+     * Text Omitted
+     *
+     * With `text=true`: the entry's text alone exceeds the page's byte bound, so it is left out; read it from the entry's detail route.
+     */
+    text_omitted?: boolean;
+    /**
      * Text Preview
      *
      * The start of the entry's text, whether or not it has a title: at most 200 characters, cut on a word boundary and ending with an ellipsis when cut. The text is redacted whole before it is cut.
@@ -1529,6 +1595,12 @@ export type ApiKeptKnowledgeItem = {
      * Updated At
      */
     updated_at: string;
+    /**
+     * Valid Until
+     *
+     * With `text=true`.
+     */
+    valid_until?: string | null;
     /**
      * Visibility
      */
@@ -1742,6 +1814,12 @@ export type ApiKnowledgeListItem = {
      */
     aspects: Array<string>;
     /**
+     * Basis
+     *
+     * With `text=true`: what the revision rests on, as the detail route gives it.
+     */
+    basis?: Array<ApiKnowledgeBasisItem> | null;
+    /**
      * Chunk Count
      */
     chunk_count: number;
@@ -1766,6 +1844,12 @@ export type ApiKnowledgeListItem = {
      */
     entry_id: string;
     /**
+     * Expires At
+     *
+     * With `text=true`.
+     */
+    expires_at?: string | null;
+    /**
      * Impact Targets
      */
     impact_targets: Array<string>;
@@ -1787,6 +1871,12 @@ export type ApiKnowledgeListItem = {
     labels: {
         [key: string]: string;
     };
+    /**
+     * Last Confirmed At
+     *
+     * With `text=true`.
+     */
+    last_confirmed_at?: string | null;
     /**
      * Namespace
      */
@@ -1812,6 +1902,18 @@ export type ApiKnowledgeListItem = {
      */
     status: string;
     /**
+     * Text
+     *
+     * With `text=true`: the entry's whole text, redacted, as its detail route returns it; null without it, or when `text_omitted`.
+     */
+    text?: string | null;
+    /**
+     * Text Omitted
+     *
+     * With `text=true`: the entry's text alone exceeds the page's byte bound, so it is left out; read it from the entry's detail route.
+     */
+    text_omitted?: boolean;
+    /**
      * Text Preview
      *
      * The start of the entry's text, whether or not it has a title: at most 200 characters, cut on a word boundary and ending with an ellipsis when cut. The text is redacted whole before it is cut.
@@ -1825,6 +1927,12 @@ export type ApiKnowledgeListItem = {
      * Updated At
      */
     updated_at: string;
+    /**
+     * Valid Until
+     *
+     * With `text=true`.
+     */
+    valid_until?: string | null;
     /**
      * Visibility
      */
@@ -4609,6 +4717,12 @@ export type ArchivedKnowledgeListResponse = {
      * Next Cursor
      */
     next_cursor: string | null;
+    /**
+     * Text Included
+     *
+     * Whether the rows carry their whole text (`text=true`).
+     */
+    text_included?: boolean;
 };
 
 /**
@@ -15245,6 +15359,12 @@ export type KeptKnowledgeListResponse = {
      */
     next_cursor: string | null;
     /**
+     * Text Included
+     *
+     * Whether the rows carry their whole text (`text=true`).
+     */
+    text_included?: boolean;
+    /**
      * Total Count
      */
     total_count?: null;
@@ -18754,6 +18874,12 @@ export type PendingKnowledgeListResponse = {
      * Next Cursor
      */
     next_cursor: string | null;
+    /**
+     * Text Included
+     *
+     * Whether the rows carry their whole text (`text=true`).
+     */
+    text_included?: boolean;
     /**
      * Total Entries Known
      */
@@ -32106,6 +32232,12 @@ export type KeptKnowledgeApiKnowledgeGetData = {
          * Label
          */
         label?: Array<string> | null;
+        /**
+         * Text
+         *
+         * Add each entry's whole text, redacted, and what it rests on; the page ends before the entry whose text would pass max_bytes, and limit is at most 100.
+         */
+        text?: boolean;
     };
     url: '/api/knowledge';
 };
@@ -32181,6 +32313,12 @@ export type ArchivedKnowledgeApiKnowledgeArchivedGetData = {
          * Label
          */
         label?: Array<string> | null;
+        /**
+         * Text
+         *
+         * Add each entry's whole text, redacted, and what it rests on; the page ends before the entry whose text would pass max_bytes, and limit is at most 100.
+         */
+        text?: boolean;
     };
     url: '/api/knowledge/archived';
 };
@@ -32453,6 +32591,12 @@ export type ListPendingKnowledgeApiKnowledgePendingGetData = {
          * Max Bytes
          */
         max_bytes?: number;
+        /**
+         * Text
+         *
+         * Add each entry's whole text, redacted, and what it rests on; the page ends before the entry whose text would pass max_bytes, and limit is at most 100.
+         */
+        text?: boolean;
     };
     url: '/api/knowledge/pending';
 };

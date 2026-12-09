@@ -16,11 +16,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.parse import quote
 
 from cayu.cli._cloud_agent_api import CayuApi, CayuApiError, CayuApiNotFound
 from cayu.cli.store_targets import SessionStoreBackend, SessionStoreTarget
+from cayu.knowledge._list_text import MAX_TEXT_PAGE_BYTES, fit_texts, text_fields
 from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.records import (
     KnowledgeChunk,
@@ -38,6 +39,9 @@ from cayu.knowledge.search import (
 )
 from cayu.notices import NoticeStore
 
+if TYPE_CHECKING:
+    from cayu.sessions.store import SessionStore
+
 # The server's kept-knowledge list takes at most 100 entries per page.
 MAX_KNOWLEDGE_PAGE = 100
 # What the server's detail routes return at most.
@@ -46,6 +50,15 @@ _DETAIL_MAX_BYTES = 128_000
 # Chunks are read whole (up to this much) and redacted before `_DETAIL_MAX_BYTES` applies.
 _CHUNK_READ_BYTES = 1_048_576
 _LIST_MAX_BYTES = 1_048_576
+#: The most text one `--full` page carries, the most the server's lists take.
+FULL_TEXT_PAGE_BYTES = MAX_TEXT_PAGE_BYTES
+# The detail fields a `--full` row takes from the entry's detail route.
+_TEXT_FIELDS = ("text", "expires_at", "basis", "valid_until", "last_confirmed_at")
+_DETAIL_ROUTES = {
+    KnowledgeStatus.ACTIVE: ("/knowledge/kept", "kept knowledge entries"),
+    KnowledgeStatus.PENDING: ("/knowledge/pending", "pending knowledge entries"),
+    KnowledgeStatus.ARCHIVED: ("/knowledge/archived", "archived knowledge entries"),
+}
 _NO_KNOWLEDGE_STORE = "Knowledge store is not configured."
 
 
@@ -57,6 +70,10 @@ class KnowledgeListRequest:
     labels: Mapping[str, str] = field(default_factory=dict)
     limit: int = 50
     cursor: str | None = None
+    #: Each row's whole text (redacted) and what it rests on, as `show` gives them; the
+    #: page ends before the row whose text would pass ``max_bytes``.
+    text: bool = False
+    max_bytes: int = FULL_TEXT_PAGE_BYTES
 
 
 @dataclass(frozen=True)
@@ -100,6 +117,7 @@ class StoreKnowledgeReader:
         access_scope: KnowledgeAccessScope,
         source: dict[str, Any],
         notices: Callable[[], NoticeStore] | None = None,
+        sessions: Callable[[], SessionStore] | None = None,
     ) -> None:
         self._store = store
         self._scope = access_scope
@@ -107,6 +125,9 @@ class StoreKnowledgeReader:
         # Opened only when flags are asked for, so a listing never touches notices.
         self._open_notices = notices
         self._notices: NoticeStore | None = None
+        # The session store beside it, for lookup counts; opened only for `--full`.
+        self._open_sessions = sessions
+        self._sessions: SessionStore | None = None
 
     async def list_entries(self, request: KnowledgeListRequest) -> KnowledgePage:
         if request.cursor is not None:
@@ -129,8 +150,21 @@ class StoreKnowledgeReader:
         more = listed.truncated and (
             listed.total_entries_known is None or listed.total_entries_known > len(listed.entries)
         )
-        entries = [
-            {
+        items = listed.entries
+        texts: list[str | None] | None = None
+        if request.text:
+            page = fit_texts([item.entry for item in items], request.max_bytes, _redact)
+            texts = page.texts
+            if page.cut:
+                items, more = items[: len(texts)], True
+        usage = (
+            await self._lookups([item.entry for item in items])
+            if request.text and request.status is KnowledgeStatus.ACTIVE
+            else {}
+        )
+        entries = []
+        for index, item in enumerate(items):
+            row = {
                 **entry_projection(item.entry),
                 "chunk_count": item.chunk_count,
                 "text_preview": _text_preview(item.entry),
@@ -140,17 +174,51 @@ class StoreKnowledgeReader:
                     else {}
                 ),
             }
-            for item in listed.entries
-        ]
+            if texts is not None:
+                # A local store has the whole text in hand, as `show` reads it, so an entry
+                # whose text alone passes the page bound is listed with it all the same.
+                text = texts[index]
+                row.update(
+                    await self._text_fields(
+                        item.entry, _redact(item.entry.text) if text is None else text
+                    )
+                )
+                if request.status is KnowledgeStatus.ACTIVE:
+                    count, last = usage.get((item.entry.namespace, item.entry.id), (None, None))
+                    row["lookups"] = None if count is None else str(count)
+                    row["last_used_at"] = None if last is None else last.isoformat()
+            entries.append(row)
         return KnowledgePage(
             entries=entries,
-            next_cursor=(
-                encode_knowledge_list_cursor(listed.entries[-1].entry)
-                if more and listed.entries
-                else None
-            ),
-            truncated=more and not listed.entries,
+            next_cursor=(encode_knowledge_list_cursor(items[-1].entry) if more and items else None),
+            truncated=more and not items,
         )
+
+    async def _text_fields(self, entry: KnowledgeEntry, text: str) -> dict[str, Any]:
+        """The text, expiry and validity `show` gives the entry."""
+
+        confirmation = await self._store.read_confirmation(
+            entry.id, revision=entry.revision, access_scope=self._scope
+        )
+        return text_fields(entry, text, confirmation)
+
+    async def _lookups(self, entries: list[KnowledgeEntry]) -> dict[tuple[str, str], Any]:
+        """The lookup counts the session store beside the knowledge keeps; none without one."""
+
+        from cayu.sessions.event_queries import EventQueryResultTooLarge
+        from cayu.sessions.knowledge_usage import retained_knowledge_usage
+
+        if not entries or self._open_sessions is None:
+            return {}
+        if self._sessions is None:
+            self._sessions = self._open_sessions()
+        try:
+            totals, _ = await retained_knowledge_usage(
+                self._sessions, {(entry.namespace, entry.id) for entry in entries}
+            )
+        except (NotImplementedError, EventQueryResultTooLarge, ValueError):
+            return {}
+        return totals
 
     async def list_clusters(self, request: KnowledgeListRequest) -> dict[str, Any]:
         from cayu.knowledge._sources import knowledge_source_count
@@ -244,7 +312,7 @@ class StoreKnowledgeReader:
         return _open_flags(detail)
 
     async def close(self) -> None:
-        for store in (self._notices, self._store):
+        for store in (self._notices, self._sessions, self._store):
             close = getattr(store, "close", None)
             if close is not None:
                 await close()
@@ -274,6 +342,9 @@ class ApiKnowledgeReader:
             query["label"] = [f"{key}={value}" for key, value in request.labels.items()]
         if request.cursor is not None:
             query["cursor"] = request.cursor
+        if request.text:
+            query["text"] = "true"
+            query["max_bytes"] = str(request.max_bytes)
         pending = request.status is KnowledgeStatus.PENDING
         if pending:
             body = self._get("/knowledge/pending", query, "pending knowledge")
@@ -305,8 +376,16 @@ class ApiKnowledgeReader:
             )
         cursor = body.get("next_cursor")
         cursor = cursor if isinstance(cursor, str) and cursor else None
+        rows = [row for row in rows if _matches(row, request)]
+        if request.text:
+            # A Cayu older than `text=true` ignores it and lists previews only; its detail
+            # route has each row's text. So does a newer one's for a row too large to list.
+            included = body.get("text_included") is True
+            for row in rows:
+                if not included or row.get("text_omitted") is True:
+                    row.update(self._detail_text(request.status, row["entry_id"]))
         return KnowledgePage(
-            entries=[row for row in rows if _matches(row, request)],
+            entries=rows,
             next_cursor=cursor,
             truncated=pending
             and body.get("truncated") is True
@@ -395,6 +474,38 @@ class ApiKnowledgeReader:
                 raise
             return None
 
+    def _detail_text(self, status: KnowledgeStatus, entry_id: str) -> dict[str, Any]:
+        """A listed row's text and validity from its detail route, which reads the entry
+        through the same scope and access rule as the list."""
+
+        path, resource = _DETAIL_ROUTES[status]
+        try:
+            body = self._entry(
+                self._get(
+                    f"{path}/{quote(entry_id, safe='')}",
+                    {"max_chunks": "1", "max_bytes": "1"},
+                    resource,
+                )
+            )
+        except CayuApiNotFound:
+            # The route's own 404: changed since it was listed (kept, dropped or archived
+            # since), so there's no text to give now.
+            return {"text": None, "text_omitted": True}
+        except CayuApiError as exc:
+            # The pending route answers 409 for an entry that is no longer pending. Anything
+            # else (a route this Cayu doesn't serve, an Agent that can't start) is an error.
+            if not (
+                status is KnowledgeStatus.PENDING
+                and exc.category == "request_rejected"
+                and exc.status_code == 409
+            ):
+                raise
+            return {"text": None, "text_omitted": True}
+        return {
+            **{key: body.get(key) for key in _TEXT_FIELDS},
+            "text_omitted": not isinstance(body.get("text"), str),
+        }
+
     async def open_flags(self, entry_id: str) -> list[dict[str, Any]] | None:
         try:
             body = self._api.get(
@@ -435,6 +546,7 @@ class ApiKnowledgeReader:
 def open_store_knowledge_reader(target: SessionStoreTarget) -> StoreKnowledgeReader:
     """Open the knowledge store in ``target``'s database read-only, seeing every entry."""
 
+    from cayu.cli._task_readers import _session_store
     from cayu.storage import migrations as schema
 
     scope = KnowledgeAccessScope.privileged()
@@ -457,6 +569,7 @@ def open_store_knowledge_reader(target: SessionStoreTarget) -> StoreKnowledgeRea
             notices=lambda: SQLiteNoticeStore(
                 path, schema_mode=schema.SchemaMode.VALIDATE, read_only=True
             ),
+            sessions=lambda: _session_store(target),
         )
     if target.postgres_dsn is None:
         raise AssertionError("Resolved Postgres target has no DSN.")
@@ -477,6 +590,7 @@ def open_store_knowledge_reader(target: SessionStoreTarget) -> StoreKnowledgeRea
         notices=lambda: PostgresNoticeStore(
             dsn, schema_mode=schema.SchemaMode.VALIDATE, read_only=True
         ),
+        sessions=lambda: _session_store(target),
     )
 
 
@@ -505,6 +619,12 @@ def entry_projection(entry: KnowledgeEntry) -> dict[str, Any]:
         "importance_source": entry.importance_source,
         "confidence": None if entry.confidence is None else str(entry.confidence),
     }
+
+
+def _redact(value: Any) -> Any:
+    from cayu.cli.session import _redact_sensitive
+
+    return _redact_sensitive(value)
 
 
 def _text_preview(entry: KnowledgeEntry) -> str:

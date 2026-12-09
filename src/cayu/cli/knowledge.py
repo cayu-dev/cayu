@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
@@ -17,6 +18,7 @@ from cayu.cli._knowledge_readers import (
 )
 from cayu.cli._output import (
     add_output_options,
+    note,
     print_table,
     terminal_safe,
 )
@@ -230,8 +232,9 @@ def add_knowledge_parser(subparsers: Any) -> None:
         description=(
             "List knowledge entries with a short preview: an entry's title, or the start "
             "of its text when it has none. `--json` gives both, as `title` and "
-            "`text_preview` (the start of the text). `cayu knowledge show ENTRY_ID` "
-            "prints one with its text."
+            "`text_preview` (the start of the text). `--full` adds each entry's whole "
+            "text; `cayu knowledge show ENTRY_ID` prints one with its text, and "
+            "`cayu knowledge export` writes every entry with its text."
         ),
     )
     list_parser.add_argument(
@@ -265,6 +268,17 @@ def add_knowledge_parser(subparsers: Any) -> None:
     )
     list_parser.add_argument("--cursor", help="Continue from a listing's next_cursor.")
     list_parser.add_argument(
+        "--full",
+        action="store_true",
+        help=(
+            "Add each entry's whole text, redacted as `show` redacts it, with what it rests "
+            "on (basis, valid_until, last_confirmed_at) and expires_at. A page ends before "
+            "the entry whose text would take it past 1 MiB. From an Agent, one whose text "
+            "alone does is read from its detail route; a row whose text can't be read now "
+            "(changed since it was listed) comes with text_omitted."
+        ),
+    )
+    list_parser.add_argument(
         "--group",
         action="store_true",
         help=(
@@ -284,6 +298,43 @@ def add_knowledge_parser(subparsers: Any) -> None:
     )
     add_read_target_options(list_parser)
     add_output_options(list_parser, formats=("table", "json", "jsonl"), default="table")
+
+    export = commands.add_parser(
+        "export",
+        help="Write every knowledge entry with its whole text, as JSON Lines.",
+        description=(
+            "Write the entries `cayu knowledge list --full` lists, every page of them, one "
+            "JSON document per line: id, revision, kind, title, labels, the whole text "
+            "(redacted as `show` redacts it), timestamps, what it rests on (basis, "
+            "valid_until, last_confirmed_at) and, for kept entries, lookups and "
+            "last_used_at. It reads what `list` and `show` read, with the same access. It "
+            "reads page by page, so an entry changed during the export may be missed. On a "
+            "failure it prints a JSON error on stderr and exits 1, and the output is "
+            "incomplete."
+        ),
+    )
+    export.add_argument(
+        "--status",
+        choices=tuple(status.value for status in _LISTED_STATUSES),
+        default=KnowledgeStatus.ACTIVE.value,
+        help="Kept (active, the default), pending proposals, or archived entries.",
+    )
+    export.add_argument("--namespace", help="Only entries in this namespace.")
+    export.add_argument(
+        "--kind",
+        action="append",
+        default=[],
+        help="Only entries of this kind; repeat for any of several kinds.",
+    )
+    export.add_argument(
+        "--label",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Only entries with this label; repeat to require several.",
+    )
+    add_read_target_options(export)
+    add_output_options(export, formats=("jsonl",), default="jsonl")
 
     show_parser = commands.add_parser(
         "show",
@@ -370,6 +421,8 @@ def run_knowledge(args: argparse.Namespace) -> int:
         _run_knowledge_command,
         error_code="KNOWLEDGE_INSPECTION_FAILED",
         schema_version=CLI_SCHEMA_VERSION,
+        # An export's output is entries only, so its error goes beside it.
+        errors_on_stderr=args.knowledge_command == "export",
     )
 
 
@@ -380,6 +433,8 @@ async def _run_knowledge_command(args: argparse.Namespace, target: ReadTarget) -
     try:
         if args.knowledge_command == "list":
             return await _list_entries(args, reader)
+        if args.knowledge_command == "export":
+            return await _export_entries(args, reader)
         return await _show_entry(args, reader)
     finally:
         await reader.close()
@@ -413,20 +468,24 @@ def open_knowledge_reader(target: ReadTarget) -> KnowledgeReader:
     return ApiKnowledgeReader(api, source={"kind": "cayu_cloud", "application": target.application})
 
 
+def _list_request(args: argparse.Namespace, **page: Any) -> KnowledgeListRequest:
+    namespace = None if args.namespace is None else args.namespace.strip() or None
+    return KnowledgeListRequest(
+        status=KnowledgeStatus(args.status),
+        namespace=namespace,
+        kinds=tuple(dict.fromkeys(kind.strip() for kind in args.kind if kind.strip())),
+        labels=_parse_labels(args.label),
+        **page,
+    )
+
+
 async def _list_entries(args: argparse.Namespace, reader: KnowledgeReader) -> int:
     if args.group:
+        if args.full:
+            raise ValueError("--group lists previews; it takes no --full.")
         return await _list_clusters(args, reader)
-    namespace = None if args.namespace is None else args.namespace.strip() or None
-    kinds = tuple(dict.fromkeys(kind.strip() for kind in args.kind if kind.strip()))
     page = await reader.list_entries(
-        KnowledgeListRequest(
-            status=KnowledgeStatus(args.status),
-            namespace=namespace,
-            kinds=kinds,
-            labels=_parse_labels(args.label),
-            limit=args.limit,
-            cursor=args.cursor,
-        )
+        _list_request(args, limit=args.limit, cursor=args.cursor, text=args.full)
     )
     payload = _redact_sensitive(
         {
@@ -444,7 +503,9 @@ async def _list_entries(args: argparse.Namespace, reader: KnowledgeReader) -> in
         for entry in payload["entries"]:
             print(json.dumps(entry, ensure_ascii=False, sort_keys=True))
     else:
-        if payload["entries"]:
+        if payload["entries"] and args.full:
+            _print_full(payload["entries"])
+        elif payload["entries"]:
             print_table(
                 ("entry_id", "kind", "namespace", "labels", "updated_at", "preview"),
                 [_table_row(entry) for entry in payload["entries"]],
@@ -462,22 +523,65 @@ async def _list_entries(args: argparse.Namespace, reader: KnowledgeReader) -> in
     return 0
 
 
+def _print_full(entries: list[dict[str, Any]]) -> None:
+    """Each entry's heading line, then its whole text."""
+
+    for entry in entries:
+        heading = " ".join(
+            _display(entry.get(name)) for name in ("entry_id", "kind", "namespace", "labels")
+        )
+        title = entry.get("title")
+        print(terminal_safe(f"== {heading}" + (f" | {title}" if title else "")))
+        text = entry.get("text")
+        if isinstance(text, str):
+            print(terminal_safe(text, keep_lines=True))
+        else:
+            print(
+                f"(text not available here; `cayu knowledge show {_display(entry.get('entry_id'))}`)"
+            )
+        print()
+
+
+async def _export_entries(args: argparse.Namespace, reader: KnowledgeReader) -> int:
+    """Every page of the listing, each entry with its text, one JSON line each."""
+
+    cursor: str | None = None
+    # Pages follow a cursor, so an entry edited during the export can come round again.
+    written: set[str] = set()
+    while True:
+        page = await reader.list_entries(
+            _list_request(args, limit=MAX_KNOWLEDGE_PAGE, cursor=cursor, text=True)
+        )
+        for entry in page.entries:
+            if entry["entry_id"] in written:
+                continue
+            if not isinstance(entry.get("text"), str):
+                # Changed since it was listed, or unreadable: an export never leaves text out.
+                raise ValueError(
+                    f"Couldn't read the text of knowledge entry {entry['entry_id']}; it may "
+                    "have changed during the export. Run the export again."
+                )
+            written.add(entry["entry_id"])
+            row = {key: value for key, value in entry.items() if key != "text_preview"}
+            print(json.dumps(_redact_sensitive(row), ensure_ascii=False, sort_keys=True))
+        sys.stdout.flush()
+        if page.next_cursor is None:
+            if page.truncated:
+                raise ValueError(
+                    "More entries exist than the export can reach; narrow the filters."
+                )
+            break
+        cursor = page.next_cursor
+    note(f"Exported {len(written)} knowledge entries.")
+    return 0
+
+
 async def _list_clusters(args: argparse.Namespace, reader: KnowledgeReader) -> int:
     if args.status != KnowledgeStatus.PENDING.value:
         raise ValueError("--group lists pending proposals: add --status pending.")
     if args.cursor is not None:
         raise ValueError("--group reads one bounded set of proposals; it takes no --cursor.")
-    namespace = None if args.namespace is None else args.namespace.strip() or None
-    kinds = tuple(dict.fromkeys(kind.strip() for kind in args.kind if kind.strip()))
-    grouped = await reader.list_clusters(
-        KnowledgeListRequest(
-            status=KnowledgeStatus.PENDING,
-            namespace=namespace,
-            kinds=kinds,
-            labels=_parse_labels(args.label),
-            limit=args.max_proposals,
-        )
-    )
+    grouped = await reader.list_clusters(_list_request(args, limit=args.max_proposals))
     payload = _redact_sensitive(
         {"schema_version": CLI_SCHEMA_VERSION, "source": reader.source, **grouped}
     )

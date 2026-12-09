@@ -113,11 +113,13 @@ def run_read_command(
     *,
     error_code: str,
     schema_version: str,
+    errors_on_stderr: bool = False,
 ) -> int:
     """Resolve the target and run ``command``, rendering any failure the same way.
 
     JSON output gets ``{"schema_version", "error": {"code", "message", "category"?}}``;
-    table output gets ``error: ...`` on stderr. Postgres DSNs never reach either.
+    table output gets ``error: ...`` on stderr. With ``errors_on_stderr`` the JSON error goes
+    to stderr too, for output that holds only records. Postgres DSNs never reach either.
     """
 
     from cayu.cli._cloud_agent_api import CayuApiError
@@ -152,7 +154,8 @@ def run_read_command(
                         {"schema_version": schema_version, "error": error},
                         ensure_ascii=False,
                         sort_keys=True,
-                    )
+                    ),
+                    file=sys.stderr if errors_on_stderr else sys.stdout,
                 )
                 return 1
     except OSError as exc:

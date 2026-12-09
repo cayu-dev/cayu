@@ -1221,6 +1221,20 @@ naming it and its rule, for example `Invalid control-plane request: query parame
 limit must be at most 100.`, as every bounded control-plane route does for its
 query, path and header parameters (body failures still don't say which field).
 
+With `text=true` the kept, pending and archived lists also give each row's whole
+text, redacted as the entry's detail route redacts it, with `expires_at` and what the
+revision rests on (`basis`, `valid_until` and `last_confirmed_at`, counting its latest
+confirmation), and the response says `text_included: true`. A page then ends before
+the row whose text would take it past `max_bytes` (at most 1,048,576 bytes of text a
+page, counted as the JSON-encoded text), and its `next_cursor` continues from there.
+`limit` is then at most 100 on the pending list too (422 otherwise). A first row whose text alone exceeds
+the bound is listed without it, with `text_omitted: true`, so the listing still
+advances; its detail route has the text. The rows are the ones the list gives without
+`text=true`, read through the same scope and inbox access rule, so the text is what the
+detail route would show the same caller. Each row reads its latest confirmation from
+the store, one read per row. A Cayu older than `text=true` ignores it and answers
+without `text_included`.
+
 `lookups` is a decimal string counting each namespace/entry identity once per
 retained `knowledge.lookup` event. `last_used_at` is the latest such timestamp.
 The native reader counts inside one stable retained-event snapshot: PostgreSQL
@@ -1303,7 +1317,26 @@ Cloud Agent through these routes (`--application NAME`, see
 cayu knowledge list --kind denial --label agent=reviewer
 cayu knowledge list --status pending --namespace reviews --json
 cayu knowledge show ENTRY_ID
+cayu knowledge list --full --limit 20 --json
+cayu knowledge export --application acme-agent --output knowledge.jsonl
+cayu knowledge export --status archived --namespace reviews > archived.jsonl
 ```
+
+`cayu knowledge list --full` adds each entry's whole text, redacted as `show` redacts
+it, with `expires_at`, `basis`, `valid_until` and `last_confirmed_at`, a page at a time
+(`text=true` above; from a local store, the same bound applies). Without `--json` it
+prints each entry's heading and then its text. `cayu knowledge export` follows every
+page of the same listing (`--status`, `--namespace`, `--kind`, `--label`) and writes one
+JSON document per entry, per line, with the list's fields and the whole text in place
+of `text_preview`; kept entries carry `lookups` and `last_used_at`. It prints how many
+it wrote on stderr. It reads page by page, so an entry changed during the export may be
+missed (an entry seen twice is written once). A failure prints a JSON error on stderr and
+exits 1, leaving the output incomplete. Against an Agent whose Cayu predates `text=true`, both read each
+listed entry's text from its detail route, one request per entry, in the one command, and
+an entry too large to list with its page is read from its detail route too. From a local
+store an entry's whole text is always listed. An entry whose text can't be read because it
+changed after it was listed comes with `text_omitted` from `list --full`; `export` never
+leaves text out, so it stops there with exit status 1 and says to run it again.
 
 To add entries, review proposals, and archive kept entries, against a running server or
 a Cloud Agent (`--application NAME`):

@@ -3862,6 +3862,27 @@ class ApiKnowledgeListItem(ApiKnowledgeEntryBase):
             "text is redacted whole before it is cut."
         )
     )
+    text: str | None = Field(
+        default=None,
+        description=(
+            "With `text=true`: the entry's whole text, redacted, as its detail route "
+            "returns it; null without it, or when `text_omitted`."
+        ),
+    )
+    text_omitted: StrictBool = Field(
+        default=False,
+        description=(
+            "With `text=true`: the entry's text alone exceeds the page's byte bound, so it "
+            "is left out; read it from the entry's detail route."
+        ),
+    )
+    expires_at: str | None = Field(default=None, description="With `text=true`.")
+    basis: list[ApiKnowledgeBasisItem] | None = Field(
+        default=None,
+        description=("With `text=true`: what the revision rests on, as the detail route gives it."),
+    )
+    valid_until: str | None = Field(default=None, description="With `text=true`.")
+    last_confirmed_at: str | None = Field(default=None, description="With `text=true`.")
 
 
 class ApiReviewedKnowledgeEntry(ApiKnowledgeEntryBase):
@@ -3887,6 +3908,10 @@ class ApiKeptKnowledgeItem(ApiKnowledgeListItem):
 class KeptKnowledgeListResponse(ApiBaseModel):
     entries: list[ApiKeptKnowledgeItem]
     next_cursor: str | None
+    text_included: StrictBool = Field(
+        default=False,
+        description="Whether the rows carry their whole text (`text=true`).",
+    )
     total_count: None = None
     usage_through_sequence: StrictInt | None
     usage_unavailable_reason: Literal["access_limited", "unsupported", "source_incomplete"] | None
@@ -3910,6 +3935,10 @@ class ApiArchivedKnowledgeItem(ApiKnowledgeListItem):
 class ArchivedKnowledgeListResponse(ApiBaseModel):
     entries: list[ApiArchivedKnowledgeItem]
     next_cursor: str | None
+    text_included: StrictBool = Field(
+        default=False,
+        description="Whether the rows carry their whole text (`text=true`).",
+    )
 
 
 #: The longest reason a knowledge review decision (keep, drop or retire) records.
@@ -4045,6 +4074,10 @@ class AddKnowledgeResponse(ApiKnowledgeEntryBase):
 class PendingKnowledgeListResponse(ApiBaseModel):
     entries: list[ApiKnowledgeListItem]
     next_cursor: str | None
+    text_included: StrictBool = Field(
+        default=False,
+        description="Whether the rows carry their whole text (`text=true`).",
+    )
     truncated: StrictBool
     limit: StrictInt = Field(ge=1)
     max_bytes: StrictInt = Field(ge=1)

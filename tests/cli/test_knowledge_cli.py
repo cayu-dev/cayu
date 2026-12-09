@@ -362,6 +362,8 @@ def agent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[dict[str,
             answer: Callable[[], tuple[int, Any]] | tuple[int, Any] | None = fixed.get(
                 parts.path
             ) or state["routes"].get(parts.path)
+            if callable(answer):
+                answer = answer()
             status, body = answer if answer is not None else (404, {"detail": "Not Found"})
             payload = json.dumps(body).encode()
             self.send_response(status)
@@ -760,3 +762,381 @@ def test_list_preview_redacts_a_private_key_before_cutting_the_text(
     code, shown = _run(capsys, "show", "k", "--sqlite", str(path), "--json")
     assert code == 0
     assert row["text_preview"] == shown["entry"]["text"]
+
+
+# An obviously fake password; the redactor masks any `password: VALUE` assignment.
+_FAKE_PASSWORD = "example-not-a-real-password"
+
+
+def _full_entries() -> list[KnowledgeEntry]:
+    from cayu.knowledge.records import KnowledgeBasisItem
+
+    observed = datetime(2026, 11, 1, tzinfo=UTC)
+    return [
+        KnowledgeEntry(
+            id=f"kept-{index}",
+            namespace="reviews",
+            kind="fact",
+            title=f"Fact {index}",
+            text=f"Fact {index}: " + "the export retries three times. " * 12,
+            importance=1 - index / 10,
+            basis=[KnowledgeBasisItem(kind="file", reference="src/app.py", observed_at=observed)],
+            valid_until=datetime(2027, 1, 1, tzinfo=UTC),
+        )
+        for index in range(5)
+    ] + [
+        KnowledgeEntry(
+            id="deploy-key",
+            namespace="reviews",
+            text=f"Deploy with password: {_FAKE_PASSWORD} and rotate it.",
+        ),
+        KnowledgeEntry(
+            id="proposal", namespace="reviews", text="Not kept yet.", status=KnowledgeStatus.PENDING
+        ),
+    ]
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+def test_list_full_and_export_give_every_entrys_whole_text(
+    backend: str,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    if backend == "postgres":
+        pytest.importorskip("psycopg_pool")
+        from uuid import uuid4
+
+        from cayu.storage import PostgresKnowledgeStore
+
+        store: Any = PostgresKnowledgeStore(
+            request.getfixturevalue("postgres_dsn"),
+            schema_mode=schema.SchemaMode.CREATE,
+            access_scope=SCOPE,
+        )
+        target: tuple[str, ...] = ("--postgres", request.getfixturevalue("postgres_url"))
+        # The module's database is shared, so this test's entries get a namespace of their own.
+        namespace = f"full-{uuid4().hex}"
+    else:
+        path = tmp_path / "cayu.db"
+        store = SQLiteKnowledgeStore(path, access_scope=SCOPE)
+        target = ("--sqlite", str(path))
+        namespace = "reviews"
+    entries = [entry.model_copy(update={"namespace": namespace}) for entry in _full_entries()]
+
+    async def seed() -> None:
+        try:
+            for entry in entries:
+                await store.create_entry(entry, access_scope=SCOPE)
+        finally:
+            await store.close()
+
+    asyncio.run(seed())
+    texts = {entry.id: entry.text for entry in entries}
+    target = (*target, "--namespace", namespace)
+
+    code, listed = _run(capsys, "list", "--full", "--limit", "3", *target, "--json")
+    assert code == 0, listed
+    assert len(listed["entries"]) == 3 and listed["has_more"] is True
+    first = listed["entries"][0]
+    assert first["entry_id"] == "kept-0" and first["text"] == texts["kept-0"]
+    assert first["valid_until"] == "2027-01-01T00:00:00+00:00"
+    assert first["basis"][0]["reference"] == "src/app.py"
+    assert first["lookups"] == "0" and first["text_omitted"] is False
+
+    # Two entries a page, so the export follows the cursor across pages.
+    monkeypatch.setattr("cayu.cli.knowledge.MAX_KNOWLEDGE_PAGE", 2)
+    assert main(["knowledge", "export", *target]) == 0
+    captured = capsys.readouterr()
+    lines = [json.loads(line) for line in captured.out.splitlines()]
+    assert [line["entry_id"] for line in lines] == [
+        *(f"kept-{index}" for index in range(5)),
+        "deploy-key",
+    ]
+    assert "Exported 6 knowledge entries." in captured.err
+    for line in lines[:5]:
+        assert line["text"] == texts[line["entry_id"]]
+        assert "text_preview" not in line
+        assert {"revision", "kind", "title", "labels", "created_at", "updated_at"} <= set(line)
+    # Redacted whole, as `show` redacts it.
+    assert _FAKE_PASSWORD not in captured.out
+    assert lines[5]["text"] == "Deploy with password: [REDACTED] and rotate it."
+    code, shown = _run(capsys, "show", "deploy-key", *target[:2], "--json")
+    assert code == 0 and lines[5]["text"] == shown["entry"]["text"]
+    code, listed = _run(capsys, "list", "--full", *target, "--json")
+    assert code == 0
+    [row] = [row for row in listed["entries"] if row["entry_id"] == "deploy-key"]
+    assert row["text"] == lines[5]["text"]
+
+    assert main(["knowledge", "export", "--status", "pending", *target]) == 0
+    [pending] = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert pending["entry_id"] == "proposal" and pending["text"] == "Not kept yet."
+
+
+def test_list_full_table_prints_each_entrys_text(
+    database: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out = _run(capsys, "list", "--full", "--sqlite", str(database), "--kind", "denial")
+
+    assert code == 0
+    assert "== denial denial reviews agent=hunter | Denied rm -rf" in out
+    assert "The reviewer denied deleting the workspace." in out
+    assert "Another namespace." in out
+
+    code, out = _run(
+        capsys, "list", "--full", "--group", "--status", "pending", "--sqlite", str(database)
+    )
+    assert code == 1
+
+
+def test_list_full_through_the_server_matches_the_local_store(database: Path) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from cayu.applications import CayuApp
+    from cayu.cli._cloud_agent_api import CayuApi
+    from cayu.cli._knowledge_readers import (
+        ApiKnowledgeReader,
+        KnowledgeListRequest,
+        StoreKnowledgeReader,
+    )
+    from cayu.server import ServerConfig, create_server
+
+    async def read() -> tuple[Any, Any]:
+        local = StoreKnowledgeReader(
+            SQLiteKnowledgeStore(
+                database, schema_mode=schema.SchemaMode.VALIDATE, access_scope=SCOPE, read_only=True
+            ),
+            access_scope=SCOPE,
+            source={},
+        )
+        store = SQLiteKnowledgeStore(
+            database, schema_mode=schema.SchemaMode.VALIDATE, access_scope=SCOPE
+        )
+        app = CayuApp(knowledge_store=store, knowledge_access_scope=SCOPE, enable_logging=False)
+        try:
+            with TestClient(create_server(app, config=ServerConfig.local_development())) as client:
+                served = ApiKnowledgeReader(CayuApi("http://testserver/", http=client), source={})
+                request = KnowledgeListRequest(namespace="reviews", text=True)
+                return await local.list_entries(request), await served.list_entries(request)
+        finally:
+            await local.close()
+            await store.close()
+
+    local_page, served_page = asyncio.run(read())
+    keys = ("entry_id", "text", "basis", "valid_until", "last_confirmed_at", "expires_at")
+    assert [{key: row[key] for key in keys} for row in served_page.entries] == [
+        {key: row[key] for key in keys} for row in local_page.entries
+    ]
+    assert {row["text"] for row in served_page.entries} == {
+        "The reviewer denied deleting the workspace.",
+        "The repository uses uv.",
+    }
+
+
+def test_application_full_listing_reads_text_from_details_on_an_older_cayu(
+    agent: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    # An older Cayu ignores `text=true` and lists previews only.
+    agent["routes"]["/cayu/api/knowledge"] = (
+        200,
+        {"entries": [_api_entry("denial"), _api_entry("gone")], "next_cursor": None},
+    )
+    agent["routes"]["/cayu/api/knowledge/kept/denial"] = (
+        200,
+        _api_entry("denial", text="Denied deleting the workspace.", basis=[], chunks=[]),
+    )
+    # Archived since it was listed.
+    agent["routes"]["/cayu/api/knowledge/kept/gone"] = (
+        404,
+        {"detail": "Knowledge entry not found."},
+    )
+
+    code, listed = _run(capsys, "list", "--full", "--application", "bug-hunter", "--json")
+
+    assert code == 0, listed
+    rows = {row["entry_id"]: row for row in listed["entries"]}
+    assert rows["denial"]["text"] == "Denied deleting the workspace."
+    assert rows["denial"]["text_omitted"] is False
+    assert rows["gone"]["text"] is None and rows["gone"]["text_omitted"] is True
+    listing = next(query for path, query in agent["requests"] if path == "/cayu/api/knowledge")
+    assert listing["text"] == ["true"] and listing["max_bytes"] == ["1048576"]
+    assert ("/cayu/api/knowledge/kept/denial", {"max_chunks": ["1"], "max_bytes": ["1"]}) in (
+        agent["requests"]
+    )
+
+
+def test_application_full_listing_reads_only_omitted_text_from_details(
+    agent: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    agent["routes"]["/cayu/api/knowledge/pending"] = (
+        200,
+        {
+            "entries": [
+                _api_entry("listed", status="pending", text="Listed whole.", text_omitted=False),
+                _api_entry("large", status="pending", text=None, text_omitted=True),
+                _api_entry("kept-since", status="pending", text=None, text_omitted=True),
+            ],
+            "text_included": True,
+            "next_cursor": None,
+            "truncated": False,
+        },
+    )
+    agent["routes"]["/cayu/api/knowledge/pending/large"] = (
+        200,
+        _api_entry("large", status="pending", text="A large proposal.", chunks=[]),
+    )
+    agent["routes"]["/cayu/api/knowledge/pending/kept-since"] = (
+        409,
+        {"detail": "Knowledge entry 'kept-since' is 'active', not 'pending'."},
+    )
+
+    target = ("--status", "pending", "--application", "bug-hunter")
+    code, listed = _run(capsys, "list", "--full", *target, "--json")
+
+    assert code == 0, listed
+    rows = {row["entry_id"]: row for row in listed["entries"]}
+    assert rows["listed"]["text"] == "Listed whole."
+    assert rows["large"]["text"] == "A large proposal."
+    # Kept since it was listed, so the pending route no longer shows it.
+    assert rows["kept-since"]["text"] is None and rows["kept-since"]["text_omitted"] is True
+    detail_paths = [
+        path for path, _ in agent["requests"] if path.startswith("/cayu/api/knowledge/pending/")
+    ]
+    assert detail_paths == [
+        "/cayu/api/knowledge/pending/large",
+        "/cayu/api/knowledge/pending/kept-since",
+    ]
+
+    # An export never leaves text out: it stops at the entry it couldn't read.
+    assert main(["knowledge", "export", *target]) == 1
+    captured = capsys.readouterr()
+    assert [json.loads(line)["entry_id"] for line in captured.out.splitlines()] == [
+        "listed",
+        "large",
+    ]
+    error = json.loads(captured.err.strip().splitlines()[-1])["error"]
+    assert "kept-since" in error["message"] and "Run the export again" in error["message"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "category"),
+    [
+        # A Cayu that lists kept knowledge but has no kept detail route.
+        ((404, {"detail": "Not Found"}), "unsupported"),
+        # Cayu Cloud couldn't start the Agent for the read.
+        (
+            (409, {"detail": {"code": "agent_start_failed", "message": "Couldn't start."}}),
+            "not_serving",
+        ),
+    ],
+)
+def test_application_export_fails_when_a_detail_read_fails_rather_than_dropping_text(
+    agent: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    answer: tuple[int, Any],
+    category: str,
+) -> None:
+    agent["routes"]["/cayu/api/knowledge"] = (
+        200,
+        {"entries": [_api_entry("denial")], "next_cursor": None},
+    )
+    agent["routes"]["/cayu/api/knowledge/kept/denial"] = answer
+
+    code = main(["knowledge", "export", "--application", "bug-hunter"])
+
+    assert code == 1
+    captured = capsys.readouterr()
+    # The output holds entries only; the error goes to stderr.
+    assert captured.out == ""
+    error = json.loads(captured.err.strip().splitlines()[-1])["error"]
+    assert error["category"] == category
+    if category == "unsupported":
+        assert "deploy it with a newer Cayu" in error["message"]
+
+
+def test_export_writes_an_entry_seen_on_two_pages_once(
+    agent: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    pages = iter(
+        [
+            ([_api_entry("a", text="A."), _api_entry("b", text="B.")], "next"),
+            # "b" was edited between the pages, so the second page lists it again.
+            ([_api_entry("b", text="B."), _api_entry("c", text="C.")], None),
+        ]
+    )
+
+    def page() -> tuple[int, Any]:
+        entries, cursor = next(pages)
+        return 200, {"entries": entries, "text_included": True, "next_cursor": cursor}
+
+    agent["routes"]["/cayu/api/knowledge"] = page
+
+    assert main(["knowledge", "export", "--application", "bug-hunter"]) == 0
+    captured = capsys.readouterr()
+    assert [json.loads(line)["entry_id"] for line in captured.out.splitlines()] == ["a", "b", "c"]
+    assert "Exported 3 knowledge entries." in captured.err
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+def test_local_full_listing_and_export_carry_text_over_the_page_bound(
+    backend: str,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    document = "Ordinary document text. " * 50_000  # 1.2 MB, over a page's text bound
+    if backend == "postgres":
+        pytest.importorskip("psycopg_pool")
+        from uuid import uuid4
+
+        from cayu.storage import PostgresKnowledgeStore
+
+        store: Any = PostgresKnowledgeStore(
+            request.getfixturevalue("postgres_dsn"),
+            schema_mode=schema.SchemaMode.CREATE,
+            access_scope=SCOPE,
+        )
+        target: tuple[str, ...] = ("--postgres", request.getfixturevalue("postgres_url"))
+        namespace = f"large-{uuid4().hex}"
+    else:
+        path = tmp_path / "cayu.db"
+        store = SQLiteKnowledgeStore(path, access_scope=SCOPE)
+        target = ("--sqlite", str(path))
+        namespace = "reviews"
+
+    async def seed() -> None:
+        try:
+            for entry in (
+                KnowledgeEntry(
+                    id="document",
+                    namespace=namespace,
+                    text=document,
+                    importance=0.9,
+                    status=KnowledgeStatus.PENDING,
+                ),
+                KnowledgeEntry(
+                    id="note", namespace=namespace, text="A note.", status=KnowledgeStatus.PENDING
+                ),
+            ):
+                await store.create_entry(entry, access_scope=SCOPE)
+        finally:
+            await store.close()
+
+    asyncio.run(seed())
+    target = (*target, "--namespace", namespace, "--status", "pending")
+
+    code, listed = _run(capsys, "list", "--full", *target, "--json")
+    assert code == 0, listed
+    rows = {row["entry_id"]: row for row in listed["entries"]}
+    assert rows["document"]["text"] == document
+    assert rows["document"]["text_omitted"] is False
+
+    assert main(["knowledge", "export", *target]) == 0
+    captured = capsys.readouterr()
+    lines = {line["entry_id"]: line for line in map(json.loads, captured.out.splitlines())}
+    assert sorted(lines) == ["document", "note"]
+    assert lines["document"]["text"] == document
+    assert lines["note"]["text"] == "A note."
+    assert "Exported 2 knowledge entries." in captured.err

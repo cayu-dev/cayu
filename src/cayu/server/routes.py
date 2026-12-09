@@ -123,7 +123,6 @@ from cayu.exceptions import TerminalEventPublicationUncertain
 from cayu.execution_profiles import (
     ExecutionProfileAdoptionIntent,
 )
-from cayu.knowledge._retrieval_results import _truncate_text_to_bytes
 from cayu.knowledge.activation_contracts import KnowledgeActivationConflict, KnowledgeReviewApproval
 from cayu.knowledge.publication_contracts import KnowledgePublicationConflict
 from cayu.knowledge.records import (
@@ -219,7 +218,7 @@ from cayu.server._kept_knowledge import (
     reviewed_decision_revision,
 )
 from cayu.server._knowledge_additions import register_knowledge_addition
-from cayu.server._knowledge_preview import knowledge_preview
+from cayu.server._knowledge_list_text import TEXT_QUERY, pending_rows, text_page_limit
 from cayu.server._knowledge_routes import register_knowledge_routes
 from cayu.server._memory_report_routes import register_memory_report_routes
 from cayu.server._model_check_routes import register_model_check_route
@@ -9756,8 +9755,10 @@ def create_router(
         cursor: str | None = Query(default=None, max_length=6144),
         limit: int = 50,
         max_bytes: int = 20_000,
+        text: bool = Query(default=False, description=TEXT_QUERY),
         auth_context: AuthContext | None = optional_auth_context,
     ):
+        text_page_limit(text, limit)
         workflow = _knowledge_review_workflow()
         try:
             filters: dict[str, Any] = {
@@ -9805,25 +9806,22 @@ def create_router(
             after = encode_knowledge_list_cursor(result.entries[-1].entry)
             if after == position:
                 raise HTTPException(status_code=409, detail="Knowledge listing could not advance.")
-        entries = []
-        remaining = result.max_bytes
-        truncated = result.truncated
-        for item in result.entries:
-            if await inbox_gate.permits(auth_context, inbox_gate.knowledge_scope(item.entry)):
-                row = _serialize_knowledge_list_item(item)
-                row["text_preview"] = knowledge_preview(item.entry.text, cayu_app.redact_json)
-                preview = _truncate_text_to_bytes(row["text_preview"], remaining)
-                truncated = truncated or preview != row["text_preview"]
-                remaining -= len(preview.encode("utf-8"))
-                row = {
-                    key: cayu_app.redact_json(value)
-                    for key, value in row.items()
-                    if key != "text_preview"
-                }
-                row["text_preview"] = preview
-                entries.append(row)
+        page = await pending_rows(
+            result.entries,
+            admit=lambda entry: inbox_gate.permits(auth_context, inbox_gate.knowledge_scope(entry)),
+            serialize=_serialize_knowledge_list_item,
+            redact=cayu_app.redact_json,
+            max_bytes=result.max_bytes,
+            text=text,
+            store=workflow.store,
+            scope=workflow.access_scope,
+        )
+        entries, truncated = page.rows, result.truncated or page.truncated
+        if page.cut_after is not None:
+            after = encode_knowledge_list_cursor(page.cut_after)
         return {
             "entries": entries,
+            "text_included": text,
             "next_cursor": (
                 None if after is None else inbox_cursor.seal("pending-knowledge", after, binding)
             ),
