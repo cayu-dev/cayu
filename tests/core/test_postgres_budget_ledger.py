@@ -631,6 +631,10 @@ def test_postgres_budget_ledger_does_not_infer_identity_for_existing_rows(
             async with conn.cursor() as cur:
                 await cur.execute("DROP TABLE cayu_knowledge_relation_publication_receipts")
                 await cur.execute("DROP TABLE cayu_knowledge_relations")
+                # Later revisions' tables that reference the knowledge revisions a replayed
+                # migration rebuilds; a database really at the old revision has neither.
+                await cur.execute("DROP TABLE cayu_knowledge_confirmations")
+                await cur.execute("DROP TABLE cayu_knowledge_revision_validity")
                 await cur.execute("DROP INDEX idx_cayu_budget_reservations_limit")
                 await cur.execute(
                     "ALTER TABLE cayu_budget_reservations DROP COLUMN budget_limit_id"
