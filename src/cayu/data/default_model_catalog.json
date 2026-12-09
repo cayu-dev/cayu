@@ -1,6 +1,6 @@
 {
-  "catalog_version": "2026-12-07",
-  "generated_at": "2026-12-07",
+  "catalog_version": "2026-12-09",
+  "generated_at": "2026-12-09",
   "models": [
     {
       "aliases": [],
@@ -87,7 +87,7 @@
       "model": "claude-haiku-5-5",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-11-11",
+        "as_of": "2026-12-09",
         "source": "official",
         "url": "https://platform.claude.com/docs/en/models/haiku-5-5/overview.md"
       },
@@ -316,7 +316,7 @@
       "model": "gpt-5.4-mini",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-11-24",
+        "as_of": "2026-12-09",
         "source": "official",
         "url": "https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure"
       },
@@ -349,7 +349,7 @@
       "model": "gpt-5.4-nano",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-11-24",
+        "as_of": "2026-12-09",
         "source": "official",
         "url": "https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure"
       },
