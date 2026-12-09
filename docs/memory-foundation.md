@@ -1293,6 +1293,9 @@ active entries its check is incomplete.
 
 ## What knowledge rests on
 
+[The knowledge upkeep guide](../src/cayu/guides/knowledge-upkeep.md) (`cayu guide knowledge-upkeep`)
+walks an application author through flags, this section and the two after it, step by step.
+
 To recheck an entry, something has to know what it was checked against and until when it
 is expected to hold. A revision can say both, in fields of `KnowledgeEntry`
 (`cayu.knowledge.records`):

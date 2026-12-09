@@ -24,6 +24,7 @@ authoritative only where a maintained guide points to the implementation or the
 - [Organizations on one deployment: the b2b preset](../src/cayu/guides/b2b.md) (`cayu guide b2b`)
 - [Durable service-backed tools](../src/cayu/guides/durable-service-tools.md) (`cayu guide durable-service-tools`)
 - [Verified work](../src/cayu/guides/verified-work.md) (`cayu guide verified-work`)
+- [Keeping kept knowledge true](../src/cayu/guides/knowledge-upkeep.md) (`cayu guide knowledge-upkeep`): what entries rest on, checks, flags and rejected work
 - [External agents source pointer](external-agents.md): redirects to the packaged guide
 - [External agents](../src/cayu/guides/external-agents.md) (`cayu guide external-agents`): Claude Code and Codex runs as Cayu sessions, with tokens, cost, deadlines and secret scrubbing
 - [Running untrusted code](../src/cayu/guides/untrusted-code.md) (`cayu guide untrusted-code`): hardened Docker with allowlisted egress locally, Lambda MicroVM in production

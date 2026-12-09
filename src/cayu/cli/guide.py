@@ -77,6 +77,10 @@ _GUIDES = {
         "long-running.md",
         "Approvals, outside replies, timers, spend caps and restart tests on one page.",
     ),
+    "knowledge-upkeep": (
+        "knowledge-upkeep.md",
+        "Keep kept knowledge true: what entries rest on, checks, flags and rejected work.",
+    ),
     "lost-worker": (
         "lost-worker.md",
         "Task handlers that restart after a lost worker and skip finished steps.",
@@ -147,6 +151,7 @@ _RELATED = {
         "human-attention",
         "references",
     ),
+    "knowledge-upkeep": ("references", "long-running", "human-attention"),
     "lost-worker": ("long-running", "restart-tests", "tool-effects", "durable-operations"),
     "providers": ("thinking", "authoring", "diagnostics"),
     "thinking": ("providers", "authoring"),

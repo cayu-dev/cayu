@@ -1069,6 +1069,7 @@ yourself, use the Cayu feature that already does it:
 | Work that runs in the background or later | `TaskStore`, dispatcher and worker, run as a `[tool.cayu.workers]` entry (`cayu worker NAME`), not only inside the web server | `cayu guide references#background-work` |
 | Reminders, chasing, or expiry ("remind after 24 hours", "expire after a week") | A one-shot task with `available_at` and `TaskSchedulePolicy`, run by `run_task_worker`. Do not write a polling loop over timestamps. | `cayu guide long-running#timers` |
 | Remembering facts across conversations | The knowledge tools (remember, search) | `cayu guide references#knowledge` |
+| Knowledge that stays true, notes that go stale, "is this still right?" | Say what each entry rests on and register checks with `app.knowledge_checks.register(...)`; people find flagged entries with `cayu knowledge flags list`. Do not build a staleness job or an "outdated" column. | `cayu guide knowledge-upkeep#register-a-check` |
 | Running a fixed command or parsing files in isolation | `cayu new NAME --execution docker` on the agent preset: a hardened per-session sandbox your tools reach with `require_sandbox_runner(ctx)`. Don't switch to the coding preset for this. | `cayu guide references#environments` |
 __CODING_CONVERSION_ROW__| Another agent for a sub-task | Subagent tools | `cayu guide references#subagents` |
 | Spending or usage limits | Budgets and run limits | `cayu guide references#cost-control` |

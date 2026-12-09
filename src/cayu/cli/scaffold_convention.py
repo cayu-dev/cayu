@@ -2296,7 +2296,26 @@ _OWNERSHIP_FILES: dict[str, str] = {
     "knowledge/__init__.py": '"""Reviewed durable knowledge and retrieval behavior."""\n',
     "knowledge/retrieval.py": '"""Knowledge retrieval sources and ranking configuration."""\n',
     "knowledge/curation.py": '"""Knowledge review, curation, and publication behavior."""\n',
-    "knowledge/maintenance.py": '"""Knowledge maintenance planning and execution behavior."""\n',
+    "knowledge/maintenance.py": (
+        '"""Knowledge maintenance planning and execution behavior.\n'
+        "\n"
+        "Keeping kept knowledge true is off until you register a check: until then\n"
+        "every entry is used as it was written. A check reads again what an entry\n"
+        "rests on and says still correct, wrong (a flag on that revision) or can't\n"
+        "tell. Example: flag entries whose valid-until date has passed. Call\n"
+        "register_knowledge_checks(app) where the app is built; every path that\n"
+        "shows kept knowledge to the model then runs the checks first. Flags are kept\n"
+        "for people only when the app has a notice store. See\n"
+        "`uv run --no-sync cayu guide knowledge-upkeep`.\n"
+        '"""\n'
+        "\n"
+        "# from cayu import CayuApp\n"
+        "# from cayu.knowledge.checks import valid_until_check\n"
+        "#\n"
+        "#\n"
+        "# def register_knowledge_checks(app: CayuApp) -> None:\n"
+        "#     app.knowledge_checks.register(valid_until_check())\n"
+    ),
     "knowledge/seeds/.gitkeep": "",
     "memory/__init__.py": '"""Model-facing context, recall, compaction, and memory attribution."""\n',
     "memory/context.py": '"""Context assembly and memory-attribution wiring."""\n',

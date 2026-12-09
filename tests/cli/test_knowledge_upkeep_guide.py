@@ -1,0 +1,106 @@
+"""`cayu guide knowledge-upkeep` and the scaffold's pointer to it stay true to the code."""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import timedelta
+
+import pytest
+
+from cayu import CayuApp
+from cayu.cli import main
+from cayu.cli.scaffold import project_files
+from cayu.knowledge.checks import KnowledgeChecks
+
+_DOCS = "../../../docs/memory-foundation.md"
+
+
+def _guide(capsys) -> str:
+    assert main(["guide", "knowledge-upkeep", "--json"]) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert document["package_source"] == "cayu.guides/knowledge-upkeep.md"
+    return document["content"]
+
+
+def _commands(guide: str) -> set[tuple[str, ...]]:
+    """Each `cayu knowledge ...` subcommand path written in the guide's shell blocks."""
+
+    commands = set()
+    for block in re.findall(r"```bash\n(.*?)```", guide, re.DOTALL):
+        for line in block.splitlines():
+            words = line.split("#", 1)[0].split()
+            if words[:2] != ["cayu", "knowledge"]:
+                continue
+            path = ["knowledge", words[2]]
+            if words[2] in {"flags", "outcomes"}:
+                path.append(words[3])
+            commands.add(tuple(path))
+    return commands
+
+
+def test_every_knowledge_command_in_the_guide_exists(capsys) -> None:
+    commands = _commands(_guide(capsys))
+
+    assert {
+        ("knowledge", "add"),
+        ("knowledge", "changed"),
+        ("knowledge", "flags", "list"),
+        ("knowledge", "flags", "show"),
+        ("knowledge", "flags", "summary"),
+        ("knowledge", "confirm"),
+        ("knowledge", "edit"),
+        ("knowledge", "archive"),
+        ("knowledge", "outcomes", "report"),
+        ("knowledge", "outcomes", "list"),
+    } <= commands
+    for command in sorted(commands):
+        with pytest.raises(SystemExit) as exited:
+            main([*command, "--help"])
+        assert exited.value.code == 0, command
+        capsys.readouterr()
+
+
+def test_the_guide_states_the_defaults_the_code_has(capsys) -> None:
+    guide = " ".join(_guide(capsys).split())
+    checks = KnowledgeChecks()
+
+    assert CayuApp().knowledge_checks.checks == ()
+    assert "Off: nothing runs until a check is registered" in guide
+    assert checks.at_use is True
+    assert checks.unchecked == "mark"
+    assert 'The entry is shown marked "Not checked"' in guide
+    assert checks.fresh_for == timedelta(hours=1)
+    assert '| How long "still correct" lasts | One hour |' in guide
+    assert "Not built yet:" in guide
+    for section in (
+        "knowledge-flags",
+        "what-knowledge-rests-on",
+        "checking-knowledge-against-what-it-rests-on",
+        "flagging-knowledge-when-work-that-relied-on-it-is-rejected",
+    ):
+        assert f"({_DOCS}#{section})" in guide
+
+
+def test_a_generated_project_points_to_the_guide_and_turns_nothing_on() -> None:
+    files = project_files("acme-desk")
+    agents = files["AGENTS.md"]
+    row = next(line for line in agents.splitlines() if "notes that go stale" in line)
+    assert "`cayu guide knowledge-upkeep#register-a-check`" in row
+
+    maintenance = files["knowledge/maintenance.py"]
+    assert "`uv run --no-sync cayu guide knowledge-upkeep`" in maintenance
+    namespace: dict[str, object] = {}
+    exec(compile(maintenance, "knowledge/maintenance.py", "exec"), namespace)
+    assert "register_knowledge_checks" not in namespace
+
+    # The commented example, uncommented, registers the shipped check on the app.
+    example = "\n".join(
+        line.removeprefix("# ").removeprefix("#")
+        for line in maintenance.splitlines()
+        if line.startswith("#")
+    )
+    exec(compile(example, "knowledge/maintenance.py", "exec"), namespace)
+    app = CayuApp()
+    namespace["register_knowledge_checks"](app)  # type: ignore[operator]
+    assert app.knowledge_checks.check_for_reason("valid_until_passed") is not None

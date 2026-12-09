@@ -311,6 +311,9 @@ then read only those namespaces and write only into `namespace`. A subagent work
 its coordinator's scope as well as its own, so delegating never widens what an agent
 reads. Registration refuses a scope wider than the application's.
 
+To find out when kept knowledge stops being true (what an entry rests on, checks,
+flags, rejected work), see `cayu guide knowledge-upkeep`.
+
 ## background-work
 
 Resubmitters calling `create_task` must handle `TaskRetryBudgetExhausted` and

@@ -1,0 +1,366 @@
+# Keep kept knowledge true
+
+An agent's kept knowledge describes a world that changes: a price list is replaced, a
+product is retired, a file is rewritten. Cayu doesn't guess when an entry went stale.
+Your application says what each entry rests on, registers checks that look at those
+sources again, and Cayu runs them and shows the model, and the people who answer for the
+agent, which entries may be out of date.
+
+Everything here is off until you turn it on. With no check registered and no outcome
+reported, knowledge is used exactly as it was written. Take the steps in order; each one
+works without the ones after it. The examples use a project made by `cayu new`; run every
+command as `uv run --no-sync cayu ...` there.
+
+## Say what an entry rests on
+
+A revision can carry a `basis`, the sources it rests on, and `valid_until`, when it is
+expected to stop holding. Each basis item has a `kind` you choose (`file`,
+`reference_row`, `api_record`, `document`, ...), a `reference` naming the source, and
+optionally a `fingerprint` for the version seen (a commit, a hash, an ETag). An item with
+no fingerprint tells a check to look at the source again rather than compare versions.
+`valid_until` doesn't hide the entry after it passes; it is something a check reads.
+
+The model gives both through `remember_knowledge`, whose `basis` and `valid_until`
+arguments are described in the tool itself, so tell it in the agent's prompt what its
+notes rest on. A person adds an entry with them from the command line, through the running
+agent (`cayu serve --dev`, or `--application NAME` for a Cloud Agent):
+
+```bash
+cayu knowledge add "Orders over 500 ship free on the standard plan." \
+  --basis reference_row shipping_rates/free_threshold \
+  --valid-until 2026-12-31T00:00:00Z
+```
+
+Application code writes the same fields on the entry:
+
+```python
+from datetime import UTC, datetime
+
+from cayu.knowledge.records import KnowledgeBasisItem
+from cayu.storage import KnowledgeEntry
+
+await store.create_entry(
+    KnowledgeEntry(
+        id="free-shipping",
+        namespace=namespace,
+        text="Orders over 500 ship free on the standard plan.",
+        basis=[
+            KnowledgeBasisItem(
+                kind="reference_row",
+                reference="shipping_rates/free_threshold",
+                observed_at=datetime.now(UTC),
+            )
+        ],
+        valid_until=datetime(2026, 12, 31, tzinfo=UTC),
+    )
+)
+```
+
+Check it worked: `cayu knowledge show ENTRY_ID` lists `rests_on` and `valid_until`.
+
+Entries with no basis are used normally. To make every write say what it rests on, give
+the knowledge store a `KnowledgeBasisRequirement`. In a generated project that is one more
+argument to `open_application_stores(...)` in `configuration/storage.py`:
+
+```python
+from cayu.knowledge.records import KnowledgeBasisRequirement
+
+configured = open_application_stores(
+    ...,
+    knowledge_basis_requirement=KnowledgeBasisRequirement(exempt_kinds=("preference",)),
+)
+```
+
+Every write path (the model's notes, the CLI, the server, edits and maintenance) then
+refuses a new entry without a basis, and an edit that would drop one, while entries kept
+before the rule stay as they are. Check
+it worked: `cayu knowledge add "..."` without `--basis` is refused with a message saying
+what a basis is. `RememberKnowledgePolicy(require_basis=True)` is the narrower switch that
+asks it of the model's new notes only.
+
+## Keep flags where people can find them
+
+A flag says one exact revision may no longer hold, and why. It is an inbox notice, so it
+is kept only when the app has a notice store, and a generated project doesn't pass one.
+Add it where `build_app()` builds the `CayuApp`, in the project's database, and hand it to
+the app to close:
+
+```python
+from cayu.storage.notices_sqlite import SQLiteNoticeStore
+
+from configuration.storage import LOCAL_DATABASE_PATH
+
+notices = SQLiteNoticeStore(LOCAL_DATABASE_PATH)
+app = CayuApp(..., notice_store=notices, owned_resources=(..., notices))
+```
+
+On PostgreSQL use `PostgresNoticeStore` from `cayu.storage.notices_postgres`. Without a
+notice store a check's verdict is still shown to the model, but no flag is kept for a
+person, and `cayu knowledge flags list` through the agent says it keeps none.
+
+The model sees a flagged revision marked "May be out of date: <title> <text>" wherever it
+reads kept knowledge (the knowledge tools and automatic recall), with a note to check it
+against the task before relying on it. A person finds and settles flags from the command
+line, on a local store or through a running or Cloud Agent:
+
+```bash
+cayu knowledge flags list                  # open flags, oldest first
+cayu knowledge flags show ENTRY_ID         # why, with the flagged text beside the current one
+cayu knowledge flags summary --json        # open count and the oldest one's age
+cayu knowledge confirm ENTRY_ID --revision N --reason "Checked with the source"
+cayu knowledge edit ENTRY_ID --revision N --file corrected.md
+cayu knowledge archive ENTRY_ID --reason "No longer offered"
+```
+
+Confirming records that the revision is still correct and acknowledges its flags; editing
+publishes a new revision, and archiving retires the entry, which settles the flag on the
+old one. Check it worked: `cayu knowledge flags list` no longer lists it.
+
+## Register a check
+
+A check is an async function your application writes, since only it knows how to read its
+sources. It is given one revision (`subject.entry`) and what it rests on as last confirmed
+(`subject.validity.basis`), and answers with one of three verdicts:
+
+- `KnowledgeCheckVerdict.still_correct()`: the entry holds; Cayu records a confirmation.
+- `KnowledgeCheckVerdict.wrong(reason, evidence, title=...)`: it no longer holds; Cayu
+  raises a flag on that revision for `reason`, a code the check owns.
+- `KnowledgeCheckVerdict.cannot_tell()`: the source couldn't be read just now.
+
+```python
+from cayu.knowledge.checks import (
+    KnowledgeCheck,
+    KnowledgeCheckVerdict,
+    valid_until_check,
+)
+from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
+
+
+async def shipping_rows_exist(subject):
+    for item in subject.validity.basis:
+        if item.kind != "reference_row":
+            continue
+        row = await rates.get(item.reference)  # your own client
+        if row is None:
+            return KnowledgeCheckVerdict.wrong(
+                "rate_row_removed",
+                KnowledgeContradictionEvidence(
+                    source="shipping-rates", summary=f"{item.reference} no longer exists."
+                ),
+                title="Rests on a shipping rate that was removed",
+            )
+    return KnowledgeCheckVerdict.still_correct()
+
+
+app.knowledge_checks.register(
+    KnowledgeCheck(
+        id="shipping-rows",
+        reasons={"rate_row_removed"},
+        run=shipping_rows_exist,
+        basis_kinds={"reference_row"},
+    )
+)
+app.knowledge_checks.register(valid_until_check())
+```
+
+Register checks where the app is built; a generated project's `knowledge/maintenance.py`
+shows where. `KnowledgeChecks` is the registry behind `app.knowledge_checks`; pass your own
+as `CayuApp(knowledge_checks=KnowledgeChecks([...]))` to set its options. A check runs only
+on active entries it applies to (`basis_kinds`, `entry_kinds`, `namespaces`, `applies`),
+and skips entries with no basis unless it sets `without_basis=True`. Treat each
+`reference` as untrusted input: the model may have written it.
+
+`valid_until_check()` is the check Cayu ships. It needs no code of yours: it flags an entry
+once its `valid_until` has passed, with the reason `valid_until_passed`.
+
+Check it worked: ask the agent something that finds an entry with a past `valid_until`,
+then `cayu knowledge flags list` shows it flagged.
+
+### A check run by an agent
+
+Some facts only an agent can recheck: read the file again, query the system, judge.
+`agent_knowledge_check(...)` builds a check whose verdict comes from a run of one of your
+registered agents. A recheck costs a model run, so it takes three required settings, with
+no defaults: `budget`, the causal budget its runs are charged to; `cap`, a priced
+`BudgetLimit` for one recheck; and `timeout_seconds`, at most the registry's
+`MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS` (60).
+
+```python
+from cayu.budgets import BudgetLimit
+from cayu.knowledge.agent_checks import agent_knowledge_check
+
+app.register_agent(AgentSpec(name="note-rechecker", model=...), tools=[ReadFile()])
+app.knowledge_checks.register(
+    agent_knowledge_check(
+        id="file-notes",
+        reason="file_changed",
+        app=app,
+        agent_name="note-rechecker",
+        budget="knowledge-rechecks",
+        cap=BudgetLimit.usd("0.20"),  # your price for one recheck
+        timeout_seconds=60,
+        basis_kinds={"file"},
+    )
+)
+```
+
+An agent check runs on a scheduled pass or when a source changes, but never at use: an
+entry it applies to shows as "Not checked" until a recheck has confirmed it. When a source
+changes, the caller waits for each agent run and its budget is charged, so size the
+deadline and the cap for that. Give the recheck
+agent read-only tools. Check it worked: `cayu session list` shows each recheck as a session
+of its own.
+
+## When checks run
+
+**At use.** Once a check is registered, it runs on the exact revisions about to be shown,
+on every path that shows kept knowledge, before the model sees them. Each check is bounded
+by a timeout and each result by a deadline; a revision confirmed within the last hour
+(`fresh_for`) isn't checked again. `KnowledgeChecks(at_use=False)` keeps only the other
+triggers.
+
+**On a schedule.** Entries nobody uses are rechecked by the flag maintenance pass, which
+also resolves flags whose cause is gone. Run it as a worker. In a generated project, add an
+entrypoint to `operations/workers.py`:
+
+```python
+from cayu.knowledge.checks import knowledge_check_producer
+from cayu.knowledge.flag_maintenance import (
+    KnowledgeFlagMaintenance,
+    run_knowledge_flag_maintenance_worker,
+)
+
+from knowledge.retrieval import KNOWLEDGE_NAMESPACE, build_knowledge_scope
+
+
+async def run_knowledge_checks(app, stop):
+    scope = build_knowledge_scope()
+    store, notices = app.knowledge_store, app.notice_store
+    maintenance = KnowledgeFlagMaintenance(
+        store,
+        notices,
+        writer=app,
+        namespace=KNOWLEDGE_NAMESPACE,
+        access_scope=scope,
+        producers=[
+            knowledge_check_producer(
+                app.knowledge_checks,
+                store,
+                notices,
+                namespace=KNOWLEDGE_NAMESPACE,
+                access_scope=scope,
+            )
+        ],
+    )
+    # How long an unused entry may go unchecked is yours to choose.
+    await run_knowledge_flag_maintenance_worker(maintenance, stop, interval_seconds=3600)
+```
+
+and declare it in `pyproject.toml`:
+
+```toml
+[tool.cayu.workers]
+knowledge-checks = "operations.workers:run_knowledge_checks"
+```
+
+Check it worked: `cayu worker knowledge-checks --processes 1` runs a pass at once, then
+`cayu knowledge flags summary --json` shows what it found. On Cayu Cloud the worker runs as
+the Agent's `[worker]`.
+
+**When a source changes.** When your application knows a source just changed (an upload,
+a webhook, a push), it says so, naming the source as a basis item does, and every check
+that applies runs at once on the entries resting on it, fresh or not:
+
+```python
+from cayu.knowledge.on_change import recheck_knowledge_on_change
+
+report = await recheck_knowledge_on_change(
+    app.knowledge_checks,
+    app.knowledge_store,
+    app,
+    kind="reference_row",
+    reference="shipping_rates/free_threshold",
+    access_scope=build_knowledge_scope(),
+    deadline_seconds=20,  # within your handler's own timeout
+)
+```
+
+From the command line, through the running agent:
+
+```bash
+cayu knowledge changed reference_row shipping_rates/free_threshold --deadline-seconds 20
+```
+
+Check it worked: the report says how many entries rest on the source and how many were
+confirmed, flagged or couldn't be told; when `complete` is false, pass `resume_after` back
+as `after` to go on.
+
+## Flag knowledge that rejected work relied on
+
+An entry used in work a person then rejected is probably wrong, but one rejection proves
+little. Your application reports each outcome, and sets how many separate ones flag a
+revision. Cayu records which revisions each session was shown, so the report needs only the
+session that did the work:
+
+```python
+from cayu.knowledge.outcomes import RejectedWorkFlags, report_knowledge_outcome
+
+from knowledge.retrieval import KNOWLEDGE_NAMESPACE, build_knowledge_scope
+
+overrides = RejectedWorkFlags(
+    app.knowledge_store,
+    app.session_store,
+    app.notice_store,
+    outcomes=2,  # your number; Cayu has none
+    namespace=KNOWLEDGE_NAMESPACE,
+    access_scope=build_knowledge_scope(),
+    writer=app,
+)
+
+# When a reviewer rejects the agent's answer to an order:
+outcome = await report_knowledge_outcome(
+    app,
+    session_id=session_id,  # the session that did the work
+    key=f"order-{order_id}",  # reports with the same key count once
+    evidence="The reviewer removed the discount.",
+)
+await overrides.flag(outcome.refs)
+```
+
+`overrides.producer()` is the same rule as a producer for the maintenance pass above, which
+also counts outcomes reported from the command line:
+
+```bash
+cayu knowledge outcomes report --session SESSION_ID --key order-1042 \
+  --evidence "The reviewer removed the discount."
+cayu knowledge outcomes list ENTRY_ID
+```
+
+Check it worked: `cayu knowledge outcomes list ENTRY_ID` lists the outcome, and once the
+count is reached, `cayu knowledge flags list` shows the flag. Cayu counts nothing on its own:
+with no outcome reported, nothing here runs.
+
+## Defaults and the option that changes each
+
+| What | Default | Change it with |
+| --- | --- | --- |
+| Rechecking | Off: nothing runs until a check is registered | `app.knowledge_checks.register(...)`, or `CayuApp(knowledge_checks=KnowledgeChecks([...]))` |
+| Checks at use | On once a check is registered | `KnowledgeChecks(at_use=False)`; a tool's `checks=False`; `AutomaticRecallContextPolicy(check_knowledge=False)` |
+| A recheck that can't finish | The entry is shown marked "Not checked" | `KnowledgeChecks(unchecked="silent")` says nothing; `unchecked="withhold"` hides its text |
+| How long "still correct" lasts | One hour | `KnowledgeChecks(fresh_for=...)`, or a check's own `fresh_for` (`"every_use"` to always run) |
+| Scheduled rechecks | Off | A worker running `run_knowledge_flag_maintenance_worker` |
+| Entries with no basis | Used normally | `KnowledgeBasisRequirement` on the store; `mark_unrecheckable=True` on a tool or recall marks them "Not recheckable" |
+| Flags shown to the model | On when the app has a notice store | `CayuApp(show_knowledge_flags=False)`; a tool's `flags=False` |
+| Rejected work | Nothing counted | The application reports outcomes and sets `RejectedWorkFlags(outcomes=...)` |
+
+Not built yet: a check proposing the correction it knows, answering while a recheck runs,
+pausing a session to ask a person about a flag, and agent rechecks at use.
+
+## Reference
+
+Every behaviour here, with its bounds and edge cases, is described in Cayu's
+[memory foundation](../../../docs/memory-foundation.md): [knowledge flags](../../../docs/memory-foundation.md#knowledge-flags),
+[what knowledge rests on](../../../docs/memory-foundation.md#what-knowledge-rests-on),
+[checking knowledge against what it rests on](../../../docs/memory-foundation.md#checking-knowledge-against-what-it-rests-on)
+and [flagging knowledge when work that relied on it is rejected](../../../docs/memory-foundation.md#flagging-knowledge-when-work-that-relied-on-it-is-rejected).
+Storing and searching knowledge is `cayu guide references#knowledge`.
