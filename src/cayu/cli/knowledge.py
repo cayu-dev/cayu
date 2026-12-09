@@ -770,6 +770,8 @@ def _correction_rows(metadata: object) -> list[dict[str, Any]]:
     recorded = cast("dict[str, Any]", recorded)
     evidence = recorded.get("evidence")
     evidence = cast("dict[str, Any]", evidence) if isinstance(evidence, dict) else {}
+    # A model's correction (``flag_knowledge``) names its tool where a check names itself.
+    by_model = recorded.get("proposed_by") == "model"
     return [
         {"field": name, "value": value}
         for name, value in (
@@ -778,11 +780,16 @@ def _correction_rows(metadata: object) -> list[dict[str, Any]]:
                 f"{_display(recorded.get('entry_id'))} revision {_display(recorded.get('revision'))}",
             ),
             ("correction_reason", _display(recorded.get("reason"))),
-            ("proposed_by_check", _display(recorded.get("check_id"))),
+            (
+                ("proposed_by", f"model ({_display(recorded.get('check_id'))})")
+                if by_model
+                else ("proposed_by_check", _display(recorded.get("check_id")))
+            ),
+            ("session" if by_model else "", _display(recorded.get("session_id"))),
             ("evidence_source", _display(evidence.get("source"))),
             ("evidence", _display(evidence.get("summary"))),
         )
-        if value
+        if name and value
     ]
 
 
@@ -801,19 +808,24 @@ def _applied_correction_rows(metadata: object, revision: object) -> list[dict[st
     if (
         not isinstance(edit, dict)
         or not isinstance(record, dict)
-        or record.get("applied_by") != "check"
+        or record.get("applied_by") not in ("check", "model")
         or type(revision) is not int
         or record.get("revision") != revision - 1
         or edit.get("edited_by") != f"{KNOWLEDGE_CORRECTION_AUTHOR_PREFIX}{record.get('check_id')}"
     ):
         return []
+    by_model = record.get("applied_by") == "model"
     return [
         {"field": name, "value": value}
         for name, value in (
-            ("corrected_by_check", _display(record.get("check_id"))),
+            (
+                ("corrected_by", f"model ({_display(record.get('check_id'))})")
+                if by_model
+                else ("corrected_by_check", _display(record.get("check_id")))
+            ),
             ("corrects", f"revision {_display(record.get('revision'))}"),
             ("correction_reason", _display(record.get("reason"))),
-            ("recheck_session", _display(record.get("session_id"))),
+            ("session" if by_model else "recheck_session", _display(record.get("session_id"))),
         )
         if value
     ]

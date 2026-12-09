@@ -42,7 +42,9 @@ person answered the evidence they saw, and the same amount of new evidence asks 
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterator, Sequence
+from contextlib import aclosing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Protocol, cast
@@ -73,7 +75,7 @@ from cayu.knowledge.records import KnowledgeRevisionRef, KnowledgeStatus
 from cayu.knowledge.scopes import KnowledgeAccessDenied, KnowledgeAccessScope
 from cayu.knowledge.usage import KNOWLEDGE_SHOWN_AS, KnowledgeShownAs
 from cayu.notices import NoticeStore
-from cayu.sessions.event_queries import EventQuery
+from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.records import EventRecord
 
 #: The session event that records one reported outcome.
@@ -87,6 +89,8 @@ KNOWLEDGE_OUTCOME_KEY_MAX_BYTES = MAX_SESSION_ID_BYTES
 #: preview of it, was in front of the model. A listing by title only shows a title among
 #: many, which the model may only have passed over.
 KNOWLEDGE_RELIED_ON: frozenset[KnowledgeShownAs] = frozenset({"text", "preview"})
+#: How many of a session's newest lookups :func:`knowledge_revision_shown` looks through.
+KNOWLEDGE_SHOWN_LOOKBACK = 2000
 
 
 class KnowledgeOutcome(BaseModel):
@@ -218,6 +222,187 @@ async def knowledge_shown_in_session(
             except (TypeError, ValueError):
                 continue
     return tuple(refs)
+
+
+async def knowledge_revision_shown(
+    sessions: EventReader,
+    session_id: str,
+    ref: KnowledgeRevisionRef,
+    *,
+    shown: Collection[str] = KNOWLEDGE_RELIED_ON,
+    lookback: int = KNOWLEDGE_SHOWN_LOOKBACK,
+) -> bool:
+    """Whether the session was shown ``ref`` in one of the ways ``shown`` names, among its
+    ``lookback`` newest ``knowledge.lookup`` events, read newest first and stopping at the
+    first match. A revision shown only before them counts as not shown: read it again."""
+
+    wanted = knowledge_shown_as(shown)
+    query = EventQuery(session_id=session_id, event_type=EventType.KNOWLEDGE_LOOKUP)
+    async with aclosing(_newest_first(sessions, query, lookback)) as records:
+        async for record in records:
+            for entry_id, revision, way in _shown_items(record.event.payload):
+                if way in wanted and (entry_id, revision) == (ref.entry_id, ref.revision):
+                    return True
+    return False
+
+
+async def _newest_first(
+    sessions: EventReader, query: EventQuery, lookback: int
+) -> AsyncGenerator[EventRecord, None]:
+    """The events ``query`` matches, newest first, at most ``lookback`` of them, read a
+    page of at most 500 at a time; a caller that stops early reads no further page."""
+
+    if type(lookback) is not int or lookback < 1:
+        raise ValueError("lookback must be a whole number of at least 1.")
+    query = query.model_copy(
+        update={"order_by": EventOrder.SEQUENCE_DESC, "limit": min(500, lookback)}
+    )
+    read = 0
+    while True:
+        page = await sessions.query_events(query)
+        for record in page:
+            yield record
+        read += len(page)
+        if len(page) < query.limit or read >= lookback:
+            return
+        query = query.model_copy(
+            update={"before_sequence": page[-1].sequence, "limit": min(500, lookback - read)}
+        )
+
+
+class _KnowledgeSessionReads:
+    """What a knowledge tool may read of the session it runs in, and nothing more.
+
+    The runtime binds one per tool call (``_knowledge_session_scope``), for that session
+    and that tool's name. It holds the session store, but each read builds its own query,
+    pinned to this session's id and one event type, and completed calls to the calling
+    tool's own name, so a tool can't ask it about another session, another tool or any
+    other event. Reads go through as the runtime's own bookkeeping, as recording a lookup
+    does.
+    """
+
+    __slots__ = ("__session_id", "__sessions", "__tool_name")
+
+    def __init__(self, sessions: EventReader, session_id: str, tool_name: str) -> None:
+        self.__sessions = sessions
+        self.__session_id = require_durable_clean_nonblank(session_id, "session_id")
+        self.__tool_name = require_durable_clean_nonblank(tool_name, "tool_name")
+
+    async def _query(self, query: EventQuery) -> list[EventRecord]:
+        from cayu.resource_access import _runtime_owned_store_access
+
+        # Only this session's own lookups and completed tool calls, however it is asked.
+        if (
+            query.session_id != self.__session_id
+            or query.session_ids
+            or query.event_types
+            or query.event_type not in _SESSION_READ_TYPES
+            or (
+                query.event_type == EventType.TOOL_CALL_COMPLETED
+                and query.tool_name != self.__tool_name
+            )
+        ):
+            raise PermissionError("A tool reads only its own session's lookups and calls.")
+        async with _runtime_owned_store_access():
+            return await self.__sessions.query_events(query)
+
+    async def was_shown(
+        self, ref: KnowledgeRevisionRef, shown: Collection[str] = KNOWLEDGE_RELIED_ON
+    ) -> bool:
+        """Whether this session was recently shown ``ref`` (:func:`knowledge_revision_shown`)."""
+
+        return await knowledge_revision_shown(
+            _PinnedReader(self._query), self.__session_id, ref, shown=shown
+        )
+
+    async def completed_since(
+        self,
+        since: datetime,
+        *,
+        limit: int,
+        structured: dict[str, object],
+        at: str = "at",
+        lookback: int = KNOWLEDGE_SHOWN_LOOKBACK,
+    ) -> tuple[datetime, ...]:
+        """When this session's completed calls of the calling tool, whose structured
+        result has every item of ``structured``, happened, newest first, from ``since`` on:
+        at most ``limit`` of them, among the newest ``lookback`` completed calls of the tool.
+
+        The time is the one the tool recorded in its result under ``at`` (an ISO 8601
+        time), so ``since`` must come from the same clock the tool wrote it with; a result
+        without one isn't counted. Reading stops at the first call from before ``since``.
+        """
+
+        found: list[datetime] = []
+        query = EventQuery(
+            session_id=self.__session_id,
+            event_type=EventType.TOOL_CALL_COMPLETED,
+            tool_name=self.__tool_name,
+        )
+        records = _newest_first(_PinnedReader(self._query), query, lookback)
+        async with aclosing(records):
+            async for record in records:
+                result = record.event.payload.get("result")
+                values = result.get("structured") if isinstance(result, dict) else None
+                if not isinstance(values, dict):
+                    continue
+                when = _recorded_time(values.get(at))
+                if when is None:
+                    continue
+                if when < since:
+                    break
+                if all(values.get(key) == value for key, value in structured.items()):
+                    found.append(when)
+                    if len(found) >= limit:
+                        break
+        return tuple(found)
+
+
+_SESSION_READ_TYPES = (EventType.KNOWLEDGE_LOOKUP, EventType.TOOL_CALL_COMPLETED)
+
+
+class _PinnedReader:
+    """An ``EventReader`` over a session reads object's own pinned query."""
+
+    __slots__ = ("_read",)
+
+    def __init__(self, read: Callable[[EventQuery], Awaitable[list[EventRecord]]]) -> None:
+        self._read = read
+
+    async def query_events(self, query: EventQuery | None = None) -> list[EventRecord]:
+        assert query is not None
+        return await self._read(query)
+
+
+def _recorded_time(value: object) -> datetime | None:
+    if type(value) is not str:
+        return None
+    try:
+        at = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return at.replace(tzinfo=UTC) if at.tzinfo is None else at.astimezone(UTC)
+
+
+_SESSION_READS: ContextVar[_KnowledgeSessionReads | None] = ContextVar(
+    "cayu_knowledge_session_reads", default=None
+)
+
+
+@contextmanager
+def _knowledge_session_scope(reads: _KnowledgeSessionReads | None) -> Iterator[None]:
+    """Bind what a tool may read of the running session. The runtime binds it while tools
+    run; outside a session nothing is bound, and what it was shown can't be told."""
+
+    token = _SESSION_READS.set(reads)
+    try:
+        yield
+    finally:
+        _SESSION_READS.reset(token)
+
+
+def _current_knowledge_session_reads() -> _KnowledgeSessionReads | None:
+    return _SESSION_READS.get()
 
 
 async def report_knowledge_outcome(
@@ -487,6 +672,7 @@ __all__ = [
     "KNOWLEDGE_OUTCOME_EVENT_TYPE",
     "KNOWLEDGE_OUTCOME_KEY_MAX_BYTES",
     "KNOWLEDGE_RELIED_ON",
+    "KNOWLEDGE_SHOWN_LOOKBACK",
     "REJECTED_WORK_REASON",
     "EventReader",
     "KnowledgeOutcome",
@@ -494,6 +680,7 @@ __all__ = [
     "RejectedWorkFlags",
     "knowledge_outcome_key",
     "knowledge_outcomes",
+    "knowledge_revision_shown",
     "knowledge_shown_as",
     "knowledge_shown_in_session",
     "report_knowledge_outcome",

@@ -2705,6 +2705,128 @@ never flags it. Outcomes that count against it stay with it as evidence: `cayu k
 outcomes list PROPOSAL_ID` shows the rejected work that used it to whoever reviews it, and
 none of them count against the revision it would replace, which the model did not read.
 
+## Letting the model flag knowledge it was told is wrong
+
+A user tells the agent that something it knows is wrong, or the agent's own work shows it.
+`remember_knowledge` only proposes new notes, so the wrong entry would stay kept and keep
+being recalled. `FlagKnowledgeTool` (`flag_knowledge`, `cayu.tools.knowledge_flagging`)
+lets the model flag the exact revision it was shown. It is off unless the application
+registers it:
+
+```python
+from cayu.tools import FlagKnowledgeTool
+
+app.register_agent(spec, tools=[SearchKnowledgeTool(), ReadKnowledgeTool(), FlagKnowledgeTool()])
+```
+
+The model gives `entry_id` and `revision`, `source` (`user` when the user said so, `work`
+when its own work found it), a `reason` of at most 500 characters on one line, and
+optionally `corrected_text` and `corrected_title`. The tool's description asks it to leave
+personal details out of the reason. The tool then:
+
+- refuses a revision the session wasn't shown as text or a preview: what it read, what a
+  search or listing answered with, what automatic recall admitted. It reads the session's
+  own `knowledge.lookup` events ([below](#what-the-model-was-shown)) newest first and stops
+  at the first match (`knowledge_revision_shown` in `cayu.knowledge.outcomes`); a revision
+  shown only before the newest `KNOWLEDGE_SHOWN_LOOKBACK` (2,000) lookups is refused with
+  "read it again". While tools run, the runtime binds a private, narrow reader of the
+  running session: it answers only whether this session was shown a revision and when
+  this session's calls of a tool completed, and refuses any query for another session or
+  another kind of event. Outside a session nothing is bound and every call is refused. A
+  revision is also refused once it is no longer the entry's current kept revision in the
+  session's knowledge scope, and a pending proposal (one a check shows in place of a
+  withheld revision among them) is refused as a proposal. A revision outside the scope
+  can't have been shown, so it is refused either way;
+- refuses when the running work may not add knowledge: work admitted before its policy
+  granted knowledge, or, under a resource binding, a grant whose knowledge `read` and
+  `create` rules don't both match the entry's labels, in what the work was admitted with
+  and in what its policy grants now, as the store checks a write (it says so apart from a
+  binding whose access can't be confirmed). So a member who reads shared knowledge but
+  writes only their own can't flag the shared entries. Correcting or archiving the entry
+  itself needs `modify` on its labels as well; without it the correction is only proposed
+  and the archive is refused;
+- raises a [flag](#knowledge-flags) on the revision for the reason code `reported_wrong`
+  (`FlagKnowledgeTool(reason=...)` names another; a reason a registered check owns is
+  refused). The flag is the agent's report, which the tool can't verify, and reads as one:
+  "The agent reports a user said this is wrong" or "The agent reports its work showed this
+  is wrong", with the fixed text "The agent reported this in session SESSION_ID." The
+  model's own words never reach the inbox; the reason, redacted, stays in the call's
+  result in the session (`reason_text`), on the proposed correction and on the archive
+  record. It goes through the application, as a check's flags do, so the
+  attention handoff hears of it; `flags=` gives the tool a notice store of its own (a person's acknowledgement in the
+  application's notice store still counts for it, below).
+  Without a notice store nothing is flagged and the tool says so. Every later use marks
+  the revision "May be out of date" until a person confirms, edits or archives it with the
+  usual commands. Sessions can serve a user for months, so the bound rolls: one session
+  raises at most `max_flags_per_window` flags within any `flag_window` (10 in 24 hours by
+  default; 1 to 1,000 flags, a window of 1 minute to 30 days). The refusal says when the
+  session can flag again. The count is read from the session's own completed calls whose
+  result says a flag was raised, newest first, stopping past the window, so it holds when
+  the session is resumed. A session that lasts months can therefore raise up to
+  `max_flags_per_window` in every window: about 300 a month at the defaults. The time each
+  call is counted by is the one the tool records in its result (`at`), on the app's clock,
+  the same clock the window is measured on; and the reader the runtime binds only counts
+  calls of the calling tool's own name. It is a bound against a model that flags without
+  stopping, not an exact quota: a call that raised its flag but crashed before its completion was
+  recorded isn't counted; completed calls pruned by event retention aren't either; it
+  counts calls of the tool's own name, so a second instance registered under another name
+  has its own count; and it is per session, so many sessions together can raise more;
+- proposes `corrected_text` as [a check's correction](#checking-knowledge-against-what-it-rests-on)
+  is proposed: a pending entry with the id `knowledge_correction_id(ref, reason)`, linked to
+  the flagged revision, kept with `cayu knowledge keep` as an edit of the entry. The model
+  wrote it, so it is created by a model (`created_by_type` `model`) under the name
+  `knowledge-check:flag_knowledge`, and records `proposed_by: model`, the session and the
+  reason; `cayu knowledge show` lists it as `proposed_by: model (flag_knowledge)`. The
+  corrected text and title are stored as given, as `remember_knowledge` stores a note; the
+  reason is redacted. A flag of this tool's reason is not a check's, so the revision is
+  marked but not withheld, and the model doesn't read the proposal in its place.
+
+Direct changes are the application's to grant, both off by default, and neither ever
+changes a revision a person confirmed: one with any acknowledged flag, or whose latest
+confirmation was a person's. Acknowledgements are read in the tool's own notice store and
+the application's. A store keeps one confirmation per revision, which a check's later
+confirmation replaces, and an acknowledged flag can be opened again later (more rejected
+work, a check), so every `cayu knowledge confirm` also leaves a `person_confirmed` flag on
+the revision (`_flag_settlement`): raised in the notice store
+and acknowledged at once in the person's name, or resolved if it can't be acknowledged,
+so it isn't left open (the confirmation stands either way, but then isn't kept past a
+check's). It asks no one anything: knowledge shown to the model, the human-attention
+handoff and the flag views (`cayu knowledge flags list|show|summary`) all leave it out,
+even if one were ever left open. Then a
+correction is only proposed and an archive is refused, and the model is told why. The
+model can still flag a person-confirmed revision, since a user's report is new information
+the person didn't have: the flag marks it "May be out of date" and asks a person to look
+again, but the model never changes or archives it. Whether
+a person confirmed the revision is read again just before the write; a confirmation that
+lands between that read and the write still loses, as a person's edit racing any other
+writer does, and the flag on the old revision tells them what happened.
+
+- `FlagKnowledgeTool(correct_directly=True, governance=..., activation_policy=...)` asks
+  the rule whether the model's replacement may be kept without review. The rule is shown
+  the corrected revision as a replacement a model wrote (`created_by_type` `model`,
+  `created_by` the agent's name, `KnowledgeActivationSource.MODEL_TOOL`, with the revision
+  it replaces as `expected_revision`), not as the revision's own author. Write the rule for
+  that question: a rule written for new notes, such as one that keeps whatever a trusted
+  author wrote, may not be the one you want deciding rewrites of kept entries, and one that
+  keeps whatever a model writes lets the model rewrite any entry it was shown. When the
+  rule activates, the correction is published at once as the entry's next revision, as a
+  check's direct correction is, recorded as `applied_by: model`; when it rejects, only the
+  flag stands; when it routes to review, the correction is proposed. `governance` and
+  `activation_policy` without `correct_directly=True` are refused, so the rule given to
+  `remember_knowledge` grants nothing here by being passed along.
+- `FlagKnowledgeTool(allow_archive=True)` adds an `archive` argument: the entry is then
+  archived as `cayu knowledge archive` does it, in the agent's name, with the reason and
+  the session recorded on the archived revision.
+
+After a direct correction or archive the tool resolves its own flag: the change settled
+it, so it stays only as the record of why and asks no one anything more. The same call again raises one flag and writes one proposal: an open flag is
+left as it was first raised, a proposal that exists for the revision (waiting, kept or
+dropped) is not written again, and a call repeated after its own correction was published
+(the entry now says exactly what it asked) or after its own archive says so and changes
+nothing. Any other call on a revision that was replaced or archived is refused, so the
+model reads the entry again. The tool's arguments are kept out of terminal audit
+projections, as `remember_knowledge`'s text is.
+
 ## Bounded maintenance planning and independent evaluation
 
 `KnowledgeMaintenancePlanningWorkflow` is the read-only semantic boundary after

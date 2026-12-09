@@ -54,6 +54,7 @@ from cayu.knowledge.checks import (
     knowledge_reader_for,
     knowledge_reader_scope,
 )
+from cayu.knowledge.outcomes import _knowledge_session_scope, _KnowledgeSessionReads
 from cayu.knowledge.usage import knowledge_lookup_scope
 from cayu.mcp.tools import McpToolAdapter
 from cayu.notices import NoticeStore
@@ -1910,6 +1911,11 @@ class ToolInvocation:
         try:
             with (
                 knowledge_lookup_scope(observe_knowledge_lookup),
+                _knowledge_session_scope(
+                    _KnowledgeSessionReads(
+                        self._session_store, session.id, effective_tool_call.name
+                    )
+                ),
                 knowledge_flags_scope(self._knowledge_flags),
                 knowledge_checks_scope(self._knowledge_checks),
                 knowledge_reader_scope(

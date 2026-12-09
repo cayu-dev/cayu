@@ -39,9 +39,10 @@ import asyncio
 import hashlib
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from cayu.knowledge.records import (
     KnowledgeActorType,
@@ -69,8 +70,52 @@ KNOWLEDGE_CORRECTION_METADATA_KEY = "cayu:correction"
 KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION = "applied_to"
 #: Who a proposed correction is created by: this, then the id of the check that proposed it.
 KNOWLEDGE_CORRECTION_AUTHOR_PREFIX = "knowledge-check:"
+#: What wrote a correction: a check, or a model through a tool that names itself where a
+#: check gives its id.
+KnowledgeCorrector = Literal["check", "model"]
 
 _LOG = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class KnowledgeCorrectionAuthor:
+    """Who wrote a correction: a check, by default, or a model through a tool.
+
+    ``actor_type`` is who a proposal is created by; ``applied_by`` is what the proposal and
+    a published edit record; ``name`` is who the application's rule for new knowledge is
+    shown as the author of a model's replacement, never the revision's own author.
+    """
+
+    actor_type: KnowledgeActorType = KnowledgeActorType.APP
+    applied_by: KnowledgeCorrector = "check"
+    name: str | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.actor_type) is not KnowledgeActorType:
+            raise TypeError("actor_type must be a KnowledgeActorType.")
+        if self.applied_by not in ("check", "model"):
+            raise ValueError("applied_by must be 'check' or 'model'.")
+        if self.name is not None and (type(self.name) is not str or not self.name.strip()):
+            raise ValueError("name must be nonblank text or None.")
+
+
+#: A check's correction, as every public function here writes one.
+CHECK_CORRECTION_AUTHOR = KnowledgeCorrectionAuthor()
+
+
+def model_correction_author(name: str) -> KnowledgeCorrectionAuthor:
+    """A model's correction, written through a tool, by the agent ``name``."""
+
+    return KnowledgeCorrectionAuthor(
+        actor_type=KnowledgeActorType.MODEL, applied_by="model", name=name
+    )
+
+
+def _require_author(author: object) -> KnowledgeCorrectionAuthor:
+    # Checked before any store call, so a programming error never reads as a refusal.
+    if type(author) is not KnowledgeCorrectionAuthor:
+        raise TypeError("author must be a KnowledgeCorrectionAuthor.")
+    return author
 
 
 def knowledge_correction_id(ref: KnowledgeRevisionRef, reason: str) -> str:
@@ -137,6 +182,27 @@ def build_knowledge_correction(
     """The pending entry that proposes ``correction`` for ``entry``'s revision, and its
     chunks. Raises ``ValueError`` when the corrected text doesn't fit one entry."""
 
+    return _build(
+        entry,
+        correction,
+        reason=reason,
+        check_id=check_id,
+        evidence=evidence,
+        at=at,
+        author=CHECK_CORRECTION_AUTHOR,
+    )
+
+
+def _build(
+    entry: KnowledgeEntry,
+    correction: KnowledgeCorrection,
+    *,
+    reason: str,
+    check_id: str,
+    evidence: KnowledgeContradictionEvidence,
+    at: datetime,
+    author: KnowledgeCorrectionAuthor,
+) -> tuple[KnowledgeEntry, list[KnowledgeChunk]]:
     from cayu.storage.knowledge_indexer import KnowledgeIndexer, KnowledgeIndexRequest
 
     ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
@@ -152,7 +218,7 @@ def build_knowledge_correction(
             kind=entry.kind,
             visibility=entry.visibility,
             status=KnowledgeStatus.PENDING,
-            created_by_type=KnowledgeActorType.APP,
+            created_by_type=author.actor_type,
             created_by=f"{KNOWLEDGE_CORRECTION_AUTHOR_PREFIX}{check_id}",
             # Who may see an entry, and until when it is kept, decide who may see the
             # proposal too.
@@ -170,6 +236,7 @@ def build_knowledge_correction(
                     "evidence": evidence.model_dump(mode="json"),
                     "proposed_at": at.isoformat(),
                     **_written_in(correction),
+                    **({} if author.applied_by == "check" else {"proposed_by": author.applied_by}),
                 }
             },
             basis=basis,
@@ -197,11 +264,40 @@ async def propose_knowledge_correction(
     cancellation: a proposal that can't be written is logged and the flag stands alone.
     """
 
+    return await _propose(
+        knowledge,
+        entry,
+        correction,
+        reason=reason,
+        check_id=check_id,
+        evidence=evidence,
+        at=at,
+        author=CHECK_CORRECTION_AUTHOR,
+    )
+
+
+async def _propose(
+    knowledge: Any,
+    entry: KnowledgeEntry,
+    correction: KnowledgeCorrection,
+    *,
+    reason: str,
+    check_id: str,
+    evidence: KnowledgeContradictionEvidence,
+    at: datetime,
+    author: KnowledgeCorrectionAuthor,
+) -> bool:
     from cayu.knowledge.publication_contracts import KnowledgePublicationConflict
 
     try:
-        proposal, chunks = build_knowledge_correction(
-            entry, correction, reason=reason, check_id=check_id, evidence=evidence, at=at
+        proposal, chunks = _build(
+            entry,
+            correction,
+            reason=reason,
+            check_id=check_id,
+            evidence=evidence,
+            at=at,
+            author=author,
         )
         await knowledge.create_entry(proposal, chunks)
     except (KnowledgeRevisionConflict, KnowledgePublicationConflict):
@@ -254,10 +350,45 @@ async def apply_knowledge_correction(
     logged, and the flag stands alone.
     """
 
+    return await _apply(
+        knowledge,
+        entry,
+        correction,
+        reason=reason,
+        check_id=check_id,
+        evidence=evidence,
+        at=at,
+        activation=activation,
+        title=title,
+        author=CHECK_CORRECTION_AUTHOR,
+    )
+
+
+async def _apply(
+    knowledge: Any,
+    entry: KnowledgeEntry,
+    correction: KnowledgeCorrection,
+    *,
+    reason: str,
+    check_id: str,
+    evidence: KnowledgeContradictionEvidence,
+    at: datetime,
+    activation: dict[str, Any] | None,
+    title: str | None,
+    author: KnowledgeCorrectionAuthor,
+) -> bool:
     from cayu.knowledge._flag_settlement import KnowledgeSettlementRefused, revise_knowledge_entry
 
     record = _applied_record(
-        entry, correction, reason, check_id, evidence, at, activation, title=title
+        entry,
+        correction,
+        reason,
+        check_id,
+        evidence,
+        at,
+        activation,
+        title=title,
+        applied_by=author.applied_by,
     )
     try:
         await revise_knowledge_entry(
@@ -302,11 +433,13 @@ def _applied_record(
     at: datetime,
     activation: dict[str, Any] | None = None,
     title: str | None = None,
+    *,
+    applied_by: KnowledgeCorrector = "check",
 ) -> dict[str, Any]:
     """What the edit a check's correction makes records beside who edited."""
 
     record: dict[str, Any] = {
-        "applied_by": "check",
+        "applied_by": applied_by,
         "check_id": check_id,
         "revision": entry.revision,
         "reason": reason,
@@ -347,6 +480,38 @@ async def decide_knowledge_correction(
     timed out or answered out of turn. Then the correction is proposed.
     """
 
+    return await _decide(
+        knowledge,
+        entry,
+        correction,
+        reason=reason,
+        check_id=check_id,
+        evidence=evidence,
+        at=at,
+        governance=governance,
+        activation_policy=activation_policy,
+        author=CHECK_CORRECTION_AUTHOR,
+    )
+
+
+async def _decide(
+    knowledge: Any,
+    entry: KnowledgeEntry,
+    correction: KnowledgeCorrection,
+    *,
+    reason: str,
+    check_id: str,
+    evidence: KnowledgeContradictionEvidence,
+    at: datetime,
+    governance: KnowledgeGovernanceConfig,
+    activation_policy: KnowledgeActivationPolicy | None,
+    author: KnowledgeCorrectionAuthor,
+) -> tuple[KnowledgeActivationDisposition, dict[str, Any]] | None:
+    """``decide_knowledge_correction`` for ``author``. A model's replacement is shown to
+    the rule as the model wrote it (``author.actor_type`` and ``author.name``), not as the
+    revision's own author: a rule that trusts what a person wrote must not pass a model's
+    rewrite of it."""
+
     from cayu.knowledge._flag_settlement import _build_revision, _successor
     from cayu.knowledge.activation_contracts import (
         KnowledgeActivationSource,
@@ -366,8 +531,17 @@ async def decide_knowledge_correction(
             _build_revision(entry, correction.text, correction.title),
             f"{KNOWLEDGE_CORRECTION_AUTHOR_PREFIX}{check_id}",
             basis=_dated_basis(correction, at),
-            correction=_applied_record(entry, correction, reason, check_id, evidence, at),
+            correction=_applied_record(
+                entry, correction, reason, check_id, evidence, at, applied_by=author.applied_by
+            ),
         )
+        if author.applied_by != "check":
+            candidate = candidate.model_copy(
+                update={
+                    "created_by_type": author.actor_type,
+                    "created_by": author.name or f"{KNOWLEDGE_CORRECTION_AUTHOR_PREFIX}{check_id}",
+                }
+            )
         request = prepare_knowledge_activation_request(
             candidate,
             chunks,
@@ -414,6 +588,8 @@ class KnowledgeCorrectionApplied:
     check_id: str
     #: The title of the flag the check raised, when the record has it.
     title: str | None = None
+    #: What wrote it: a check, or a model through a tool named by ``check_id``.
+    applied_by: KnowledgeCorrector = "check"
 
 
 def knowledge_correction_applied(entry: KnowledgeEntry) -> KnowledgeCorrectionApplied | None:
@@ -434,8 +610,9 @@ def knowledge_correction_applied(entry: KnowledgeEntry) -> KnowledgeCorrectionAp
         record.get("revision"),
         record.get("reason"),
     )
+    applied_by = record.get("applied_by")
     if (
-        record.get("applied_by") != "check"
+        (applied_by != "check" and applied_by != "model")
         or type(check_id) is not str
         or type(revision) is not int
         or type(reason) is not str
@@ -450,6 +627,7 @@ def knowledge_correction_applied(entry: KnowledgeEntry) -> KnowledgeCorrectionAp
         reason=reason,
         check_id=check_id,
         title=title if isinstance(title, str) else None,
+        applied_by=applied_by,
     )
 
 
@@ -551,11 +729,89 @@ async def pending_knowledge_correction(
     return found
 
 
+ModelCorrectionOutcome = Literal[
+    "proposed", "already_proposed", "applied", "rejected", "unchanged", "not_written"
+]
+
+
+async def settle_model_knowledge_correction(
+    knowledge: Any,
+    entry: KnowledgeEntry,
+    correction: KnowledgeCorrection,
+    *,
+    reason: str,
+    tool: str,
+    evidence: KnowledgeContradictionEvidence,
+    at: datetime,
+    author: KnowledgeCorrectionAuthor,
+    title: str,
+    governance: KnowledgeGovernanceConfig | None = None,
+    activation_policy: KnowledgeActivationPolicy | None = None,
+    may_publish: Callable[[], Awaitable[bool]] | None = None,
+) -> ModelCorrectionOutcome:
+    """Propose a model's ``correction`` of ``entry``'s revision, or publish it.
+
+    ``tool`` names the tool, recorded where a check gives its id. It is published as the
+    entry's next revision only when ``governance`` and ``activation_policy`` are given, no
+    correction was proposed for the revision and reason before, the rule activates the
+    model's replacement (shown as ``author`` wrote it), and ``may_publish``, asked just
+    before the write, still agrees. Otherwise it is proposed for review, or written not at
+    all when the rule rejects it or it says what the revision already says.
+    """
+
+    from cayu.knowledge.activation_contracts import KnowledgeActivationDisposition
+
+    author = _require_author(author)
+    if author.applied_by == "check":
+        raise ValueError("A model's correction needs a model's author.")
+    if correction.text == entry.text and correction.title in (None, entry.title):
+        return "unchanged"
+    ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
+    found: dict[str, Any] = {"reason": reason, "check_id": tool, "evidence": evidence, "at": at}
+    proposed = await knowledge_correction_proposed(knowledge, ref, reason)
+    if proposed is True:
+        # One was proposed for this revision before: it waits, or a person decided it.
+        return "already_proposed"
+    if governance is not None and proposed is False:
+        decided = await _decide(
+            knowledge,
+            entry,
+            correction,
+            governance=governance,
+            activation_policy=activation_policy,
+            author=author,
+            **found,
+        )
+        if decided is not None:
+            disposition, activation = decided
+            if disposition is KnowledgeActivationDisposition.REJECT:
+                return "rejected"
+            if disposition is KnowledgeActivationDisposition.ACTIVATE and (
+                may_publish is None or await may_publish()
+            ):
+                published = await _apply(
+                    knowledge,
+                    entry,
+                    correction,
+                    activation=activation,
+                    title=title,
+                    author=author,
+                    **found,
+                )
+                return "applied" if published else "not_written"
+    written = await _propose(knowledge, entry, correction, author=author, **found)
+    return "proposed" if written else "not_written"
+
+
 __all__ = [
+    "CHECK_CORRECTION_AUTHOR",
     "KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION",
     "KNOWLEDGE_CORRECTION_AUTHOR_PREFIX",
     "KNOWLEDGE_CORRECTION_METADATA_KEY",
     "KnowledgeCorrectionApplied",
+    "KnowledgeCorrectionAuthor",
+    "KnowledgeCorrector",
+    "ModelCorrectionOutcome",
     "applied_knowledge_correction",
     "apply_knowledge_correction",
     "build_knowledge_correction",
@@ -564,7 +820,9 @@ __all__ = [
     "knowledge_correction_id",
     "knowledge_correction_proposed",
     "knowledge_correction_target",
+    "model_correction_author",
     "pending_knowledge_correction",
     "propose_knowledge_correction",
     "repeats_own_correction",
+    "settle_model_knowledge_correction",
 ]

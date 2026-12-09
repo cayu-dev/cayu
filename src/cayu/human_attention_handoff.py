@@ -585,7 +585,14 @@ class HumanAttentionHandoff:
         ``complete`` is true only when that is every open notice.
         """
 
+        from cayu.knowledge._flag_views import PERSON_CONFIRMED_REASON
+        from cayu.knowledge.flags import parse_knowledge_flag_key
         from cayu.sessions._inbox_item_ids import inbox_notice_item_id
+
+        def handed(key: str) -> bool:
+            # A person's confirmation mark answers nothing, even if one was left open.
+            parsed = parse_knowledge_flag_key(key)
+            return parsed is None or parsed[1] != PERSON_CONFIRMED_REASON
 
         store = app.notice_store
         assert store is not None
@@ -610,6 +617,7 @@ class HumanAttentionHandoff:
                     "severity": notice.severity,
                 }
                 for notice in page
+                if handed(notice.key)
             ]
             await self._guarded(
                 receiver.notices(notices, complete=complete, paged=paged, after=after)

@@ -14,12 +14,13 @@ flag can be confirmed too; that records the confirmation only.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from cayu.knowledge._flag_views import knowledge_flag_row
-from cayu.knowledge.flags import current_knowledge_flags
+from cayu.knowledge._flag_views import PERSON_CONFIRMED_REASON, knowledge_flag_row
+from cayu.knowledge.flags import current_knowledge_flags, knowledge_flag_key
 from cayu.knowledge.records import (
     KnowledgeActorType,
     KnowledgeBasisItem,
@@ -37,8 +38,16 @@ if TYPE_CHECKING:
     from cayu.knowledge.checks import KnowledgeChecks
     from cayu.knowledge.scopes import KnowledgeAccessScope
 
+_LOG = logging.getLogger(__name__)
+
 #: Where a revision published by an edit records who edited it.
 KNOWLEDGE_EDIT_METADATA_KEY = "cayu:revision_edit"
+# The reason of the acknowledged flag a person's confirmation leaves on a revision that
+# had no flag to answer. A store keeps one confirmation per revision, which a check's later
+# confirmation replaces; this keeps that a person confirmed it, for whoever must not change
+# a revision a person vouched for (``flag_knowledge``). It is confirmed from the start, so
+# it asks no one anything, and the flag views leave it out.
+PERSON_CONFIRMED_TITLE = "A person confirmed this is still correct"
 
 KnowledgeSettlementRefusal = Literal[
     "not_found", "conflict", "invalid", "too_large", "forbidden", "unsupported"
@@ -101,13 +110,21 @@ async def confirm_knowledge_entry(
     reported as it now stands. ``reasons`` names the flags to acknowledge (default: every
     open or confirmed flag on the revision); naming one the revision lacks is refused.
     ``replayed`` is true when there were flags and every one was already confirmed.
+
+    The confirmation also leaves an acknowledged ``PERSON_CONFIRMED_REASON`` flag on the
+    revision, so that a person confirmed it outlasts a check's later confirmation and a
+    reopened flag. That flag is never one of the flags answered here.
     """
 
     _require_current(entry, expected_revision, "confirmed")
     ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
-    found = (await current_knowledge_flags(notices, [ref], statuses=("open", "acknowledged"))).get(
-        ref, []
-    )
+    found = [
+        flag
+        for flag in (
+            await current_knowledge_flags(notices, [ref], statuses=("open", "acknowledged"))
+        ).get(ref, [])
+        if flag.reason != PERSON_CONFIRMED_REASON
+    ]
     wanted = None if reasons is None else set(reasons)
     chosen = [flag for flag in found if wanted is None or flag.reason in wanted]
     missing = sorted((wanted or set()) - {flag.reason for flag in chosen})
@@ -117,6 +134,10 @@ async def confirm_knowledge_entry(
             f"Revision {entry.revision} of {entry.id!r} has no flag for {', '.join(missing)}.",
         )
     confirmed_at = await _record_confirmation(knowledge, entry, access_scope, by)
+    # Every person's confirmation leaves the mark, flags or none: a flag acknowledged here
+    # can be opened again later (more rejected work, a check), and a check's confirmation
+    # replaces this one, but the mark stays.
+    await _remember_person_confirmed(notices, acknowledger, ref, by=by, reason=reason)
     rows = []
     replayed = bool(chosen)
     for flag in chosen:
@@ -148,6 +169,44 @@ async def confirm_knowledge_entry(
         "last_confirmed_at": None if confirmed_at is None else confirmed_at.isoformat(),
         "flags": rows,
     }
+
+
+async def _remember_person_confirmed(
+    notices: NoticeStore,
+    acknowledger: NoticeAcknowledger,
+    ref: KnowledgeRevisionRef,
+    *,
+    by: str,
+    reason: str | None,
+) -> None:
+    """Leave the acknowledged ``PERSON_CONFIRMED_REASON`` flag on ``ref``. Raised in the
+    notice store itself, not through the application, then acknowledged in the person's
+    name. If it can't be acknowledged it is resolved, so a mark is never left open; the
+    confirmation itself stands either way, but is then not kept past a check's."""
+
+    notice = await notices.raise_notice(
+        knowledge_flag_key(ref, PERSON_CONFIRMED_REASON), PERSON_CONFIRMED_TITLE, severity="info"
+    )
+    if notice.status != "open":
+        return
+    try:
+        await acknowledger.acknowledge_notice(notice.key, notice.occurrence, by=by, reason=reason)
+    except NoticeConflict as conflict:
+        if conflict.notice is not None and conflict.notice.status == "acknowledged":
+            return  # A concurrent confirmation acknowledged it meanwhile.
+        await _resolve_mark(notices, notice.key)
+    except Exception:
+        await _resolve_mark(notices, notice.key)
+
+
+async def _resolve_mark(notices: NoticeStore, key: str) -> None:
+    try:
+        await notices.resolve_notice(key)
+    except Exception as error:
+        _LOG.warning(
+            "A person's confirmation mark couldn't be acknowledged or resolved: %s",
+            type(error).__name__,
+        )
 
 
 async def _record_confirmation(
@@ -351,6 +410,8 @@ def _revision_response(
 
 __all__ = [
     "KNOWLEDGE_EDIT_METADATA_KEY",
+    "PERSON_CONFIRMED_REASON",
+    "PERSON_CONFIRMED_TITLE",
     "KnowledgeSettlementRefused",
     "NoticeAcknowledger",
     "confirm_knowledge_entry",

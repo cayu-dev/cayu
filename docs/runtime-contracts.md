@@ -14411,6 +14411,7 @@ Default built-in tool caps are intentionally large enough for normal coding work
 - `read_knowledge`: 5 chunks by default, 50 maximum per call; 20 KB chunk text by default, 128 KB maximum per call
 - `remember_knowledge`: 64 KB app-configured accepted text by default, 512 KB maximum for a registered tool instance; internal indexing defaults to 4 KB target chunks and 100 chunks maximum for the built-in tool instance; writes that would exceed the configured text or chunk capacity are rejected before persistence
 - `find_knowledge`: 5 matches by default, 10 maximum per call; 64 KB of draft text; compares at most 500 kept and pending entries by default (`FindKnowledgeTool(max_candidates=...)`, up to 5,000) and says when there were more
+- `flag_knowledge`: a reason of 500 characters and 1 KB at most; 64 KB of corrected text by default (`FlagKnowledgeTool(max_text_bytes=...)`, up to 512 KB); 10 flags per session in any 24 hours by default (`max_flags_per_window=`, up to 1,000; `flag_window=`, 1 minute to 30 days), counted among the session's newest 2,000 completed calls of the tool; reads at most the session's newest 2,000 lookups to tell what it was shown
 
 ### Built-in terminal payload bounds
 

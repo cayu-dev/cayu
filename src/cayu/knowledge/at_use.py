@@ -56,6 +56,7 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any
 
+from cayu.knowledge._flag_views import PERSON_CONFIRMED_REASON
 from cayu.knowledge.checks import (
     DEFAULT_KNOWLEDGE_CHECK_FLAG_TITLE,
     MAX_KNOWLEDGE_CHECKS_PER_USE,
@@ -411,7 +412,13 @@ async def _open_flags(
 
 
 def _shown(found: Mapping[KnowledgeRevisionRef, Iterable[KnowledgeFlag]]) -> dict:
-    return {ref: tuple(listed) for ref, listed in found.items() if listed}
+    # A person's confirmation mark (``_flag_settlement``) is no flag to show, even if one
+    # was ever left open.
+    shown = {
+        ref: tuple(flag for flag in listed if flag.reason != PERSON_CONFIRMED_REASON)
+        for ref, listed in found.items()
+    }
+    return {ref: listed for ref, listed in shown.items() if listed}
 
 
 async def knowledge_use_notes(

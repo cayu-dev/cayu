@@ -363,6 +363,58 @@ Check it worked: `cayu knowledge outcomes list ENTRY_ID` lists the outcome, and 
 count is reached, `cayu knowledge flags list` shows the flag. Cayu counts nothing on its own:
 with no outcome reported, nothing here runs.
 
+## Let the model flag what it was told is wrong
+
+When a user tells the agent that something it knows is wrong, or its own work shows it,
+the model can flag the entry itself with `flag_knowledge`. Add the tool next to the other
+knowledge tools; in a generated project that is `build_agent_tools()` in
+`tools/registration.py`:
+
+```python
+from cayu.tools import FlagKnowledgeTool
+
+tools.append(FlagKnowledgeTool())
+```
+
+The model names the exact entry and revision it read, says who showed it is wrong (the
+user, or its work) and why, and may give the corrected text. The tool refuses a revision
+the session wasn't recently shown, or one that is no longer the entry's current kept
+revision. It raises a flag with the reason `reported_wrong`, worded as the agent's report
+("The agent reports a user said this is wrong"), so every later use shows "May be out of
+date" until a person settles it with the commands above. The model's reason isn't put in
+the inbox: it is in the call's result in the session's transcript, and on the proposed
+correction, which waits for review (`cayu knowledge list --status pending`, then `cayu
+knowledge keep PROPOSAL_ID`). Calling it twice the same way raises one flag and writes one
+proposal, and one session raises at most 10 flags in any 24 hours
+(`max_flags_per_window=`, `flag_window=`); the model is told when it can flag again.
+
+Under a member's access policy, the model flags only entries that member could write, and
+changes one only if the member could modify it. It changes the entry itself only when you
+grant it, and never a revision a person confirmed; after such a change its flag is
+resolved:
+
+```python
+FlagKnowledgeTool(correct_directly=True, governance=rewrite_governance, activation_policy=rewrite_policy)
+FlagKnowledgeTool(allow_archive=True)  # the model may archive an entry it flags
+```
+
+With `correct_directly=True`, your rule is asked whether the model's replacement of a kept
+entry may be kept without review, and the correction is published as the entry's next
+revision when it says yes. It is shown the replacement as a model wrote it, not as the
+entry's author, so write a rule for rewrites rather than reusing the one
+`remember_knowledge` uses for new notes as it is: a rule that keeps whatever a model writes
+lets the model rewrite any entry it was shown.
+
+A revision a person confirmed with `cayu knowledge confirm` stays confirmed for this even
+after a check confirms it again. The model can still flag such a revision, since a user's
+report is new information, but never changes or archives it. The limit rolls, so a session
+that serves a user for months can raise up to 10 flags a day, about 300 a month.
+
+Tell the model in the agent's prompt when to flag: for example, only after the user says
+so plainly, or after it checked the source itself. Check it worked: after the model flags
+an entry, `cayu knowledge flags list` shows the flag, and the session's transcript shows
+the `flag_knowledge` call's result with the reason the model gave (`reason_text`).
+
 ## Defaults and the option that changes each
 
 | What | Default | Change it with |
@@ -380,6 +432,8 @@ with no outcome reported, nothing here runs.
 | A correction an agent recheck gives | Proposed for review | `agent_knowledge_check(correct_directly=True)` lets the registry's setting apply |
 | Flags shown to the model | On when the app has a notice store | `CayuApp(show_knowledge_flags=False)`; a tool's `flags=False` |
 | Rejected work | Nothing counted | The application reports outcomes and sets `RejectedWorkFlags(outcomes=...)` |
+| The model flagging an entry it was told is wrong | Off: no such tool | Register `FlagKnowledgeTool()`; its correction is proposed for review, and one session raises at most 10 flags in any 24 hours (`max_flags_per_window=`, `flag_window=`) |
+| The model changing the entry it flags | Never, and never a revision a person confirmed | `FlagKnowledgeTool(correct_directly=True, governance=..., activation_policy=...)` publishes a replacement your rule keeps without review; `allow_archive=True` lets it archive |
 
 Not built yet: pausing a session to ask a person about a flag.
 
@@ -388,6 +442,7 @@ Not built yet: pausing a session to ask a person about a flag.
 Every behaviour here, with its bounds and edge cases, is described in Cayu's
 [memory foundation](../../../docs/memory-foundation.md): [knowledge flags](../../../docs/memory-foundation.md#knowledge-flags),
 [what knowledge rests on](../../../docs/memory-foundation.md#what-knowledge-rests-on),
-[checking knowledge against what it rests on](../../../docs/memory-foundation.md#checking-knowledge-against-what-it-rests-on)
-and [flagging knowledge when work that relied on it is rejected](../../../docs/memory-foundation.md#flagging-knowledge-when-work-that-relied-on-it-is-rejected).
+[checking knowledge against what it rests on](../../../docs/memory-foundation.md#checking-knowledge-against-what-it-rests-on),
+[flagging knowledge when work that relied on it is rejected](../../../docs/memory-foundation.md#flagging-knowledge-when-work-that-relied-on-it-is-rejected)
+and [letting the model flag knowledge it was told is wrong](../../../docs/memory-foundation.md#letting-the-model-flag-knowledge-it-was-told-is-wrong).
 Storing and searching knowledge is `cayu guide references#knowledge`.

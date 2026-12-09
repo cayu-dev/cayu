@@ -41,6 +41,10 @@ KNOWLEDGE_FLAG_STATES: tuple[KnowledgeFlagState, ...] = (
     "removed",
     "resolved",
 )
+#: The reason of the acknowledged flag a person's plain confirmation leaves on a revision
+#: (``cayu.knowledge._flag_settlement``). It remembers the confirmation and asks no one
+#: anything, so the views here leave it out.
+PERSON_CONFIRMED_REASON = "person_confirmed"
 #: Most flags one review read takes in; past it the answer says it is incomplete.
 MAX_REVIEWED_KNOWLEDGE_FLAGS = 5000
 #: Most flags one listing returns.
@@ -163,7 +167,11 @@ async def _visible_flags(
     """The flags in ``statuses`` the reader may see, each with its entry's current revision,
     and whether more were left unread."""
 
-    flags = await list_knowledge_flags(notices, entry_ids=entry_ids, statuses=statuses)
+    flags = [
+        flag
+        for flag in await list_knowledge_flags(notices, entry_ids=entry_ids, statuses=statuses)
+        if flag.reason != PERSON_CONFIRMED_REASON
+    ]
     truncated = len(flags) > MAX_REVIEWED_KNOWLEDGE_FLAGS
     entries: dict[str, tuple[bool, KnowledgeEntry | None]] = {}
     visible: list[tuple[KnowledgeFlag, KnowledgeEntry | None]] = []
@@ -395,6 +403,7 @@ async def knowledge_flag_detail(
         for flag in flags
         if (revision is None or flag.ref.revision == revision)
         and (not reasons or flag.reason in reasons)
+        and flag.reason != PERSON_CONFIRMED_REASON
     ]
     if current is None and not flags:
         return None
@@ -441,6 +450,7 @@ __all__ = [
     "MAX_LISTED_KNOWLEDGE_FLAGS",
     "MAX_REVIEWED_KNOWLEDGE_FLAGS",
     "NO_KNOWLEDGE_FLAGS",
+    "PERSON_CONFIRMED_REASON",
     "EntryLoader",
     "KnowledgeFlagState",
     "knowledge_flag_check",
