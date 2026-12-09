@@ -190,6 +190,12 @@ def _settle(capsys, entry: str, *target: str) -> list[tuple]:
     code, shown = _json(capsys, "show", entry, *target)
     assert code == 0
     assert shown["entry"]["last_confirmed_at"] == result["last_confirmed_at"]
+    # The confirmation names the person who made it, locally and through the agent alike.
+    assert shown["entry"]["last_confirmed_by"] == {
+        "type": "user",
+        "identity": result["confirmed_by"],
+        "checks": [],
+    }
     steps.append(("show", [(row["reason"], row["state"]) for row in shown["open_flags"]]))
 
     code, _ = _json(capsys, "edit", entry, "Returns within 60 days.", "--revision", "2", *target)
@@ -276,6 +282,11 @@ def test_a_local_confirmation_is_recorded_as_the_person_running_it(
     assert main(["knowledge", "show", "catalog", *target]) == 0
     out = capsys.readouterr().out
     assert "open_flags" in out and "unused" in out
+    # Never confirmed: no one is named.
+    assert "last_confirmed_by" not in out
+    assert main(["knowledge", "show", "returns", *target]) == 0
+    shown = capsys.readouterr().out
+    assert "last_confirmed_by" in shown and "local:ada (user)" in shown
 
 
 def test_flag_commands_say_when_the_agent_keeps_no_flags(monkeypatch, capsys) -> None:

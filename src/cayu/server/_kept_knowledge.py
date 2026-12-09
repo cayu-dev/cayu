@@ -29,6 +29,7 @@ from cayu.knowledge.records import (
     KnowledgeRevisionConflict,
     KnowledgeStatus,
     current_knowledge_validity,
+    knowledge_confirmer_json,
     knowledge_validity_json,
 )
 from cayu.knowledge.scopes import KnowledgeAccessScope
@@ -794,9 +795,11 @@ def register_kept_knowledge(
 def serialize_knowledge_validity(
     entry: KnowledgeEntry, confirmation: KnowledgeConfirmation | None = None
 ) -> dict[str, Any]:
-    """What ``entry`` rests on and until when it holds, counting its latest confirmation."""
+    """What ``entry`` rests on and until when it holds, counting its latest confirmation,
+    and who or what made that confirmation. For people: never shown to the model."""
 
-    return knowledge_validity_json(current_knowledge_validity(entry, confirmation))
+    validity = current_knowledge_validity(entry, confirmation)
+    return {**knowledge_validity_json(validity), **knowledge_confirmer_json(validity)}
 
 
 async def reviewed_decision_entry(

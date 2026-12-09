@@ -46,6 +46,7 @@ from cayu.knowledge.checks import (
     KnowledgeChecks,
     KnowledgeCheckSubject,
     KnowledgeCheckVerdict,
+    _checks_confirmer,
     _confirm,
     _disagree,
     _finding,
@@ -371,7 +372,14 @@ class _ChangeRun:
                 )
             ]
         )
-        if await _confirm(self.reader, validity, [*reported, *verdicts], self.now) is not None:
+        confirmed = await _confirm(
+            self.reader,
+            validity,
+            [*reported, *verdicts],
+            self.now,
+            confirmed_by=_checks_confirmer(ran),
+        )
+        if confirmed is not None:
             return "confirmed"
         return "replaced" if await self._current(entry) is None else "cannot_tell"
 

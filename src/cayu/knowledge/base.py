@@ -40,6 +40,7 @@ from cayu.knowledge.records import (
     KnowledgeBasisRequirement,
     KnowledgeChunk,
     KnowledgeConfirmation,
+    KnowledgeConfirmer,
     KnowledgeEntry,
     KnowledgeEvidence,
     KnowledgeEvidenceResult,
@@ -651,6 +652,7 @@ class KnowledgeStore(ABC):
         confirmed_at: datetime | None = None,
         basis: Sequence[KnowledgeBasisItem] | None = None,
         access_scope: KnowledgeAccessScope | None = None,
+        confirmed_by: KnowledgeConfirmer | None = None,
     ) -> KnowledgeConfirmation:
         """Record that the current revision still holds, without writing a revision.
 
@@ -659,6 +661,8 @@ class KnowledgeStore(ABC):
         refreshes fingerprints and observed times of items the revision already rests
         on, by ``kind`` and ``reference``; the rest keep their last confirmed values.
         The confirmation replaces the revision's previous one.
+        ``confirmed_by`` records who or what confirmed it, with the time; a confirmation
+        older than the one it meets keeps that one's time and confirmer.
         """
 
         raise NotImplementedError("This KnowledgeStore does not record confirmations.")

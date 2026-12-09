@@ -93,8 +93,11 @@ from cayu.knowledge.flags import (
 )
 from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
 from cayu.knowledge.records import (
+    KNOWLEDGE_CHECKS_CONFIRMER,
+    KnowledgeActorType,
     KnowledgeBasisItem,
     KnowledgeConfirmation,
+    KnowledgeConfirmer,
     KnowledgeEntry,
     KnowledgeRevisionRef,
     KnowledgeStatus,
@@ -1109,6 +1112,7 @@ async def _confirm(
     at: datetime,
     *,
     every_use_only: bool = False,
+    confirmed_by: KnowledgeConfirmer | None = None,
 ) -> KnowledgeConfirmation | None:
     """Record that the checks found ``validity``'s revision still correct.
 
@@ -1130,6 +1134,7 @@ async def _confirm(
             expected_revision=validity.entry_revision,
             confirmed_at=at,
             basis=basis,
+            confirmed_by=confirmed_by,
         )
     except asyncio.CancelledError:
         raise
@@ -1142,6 +1147,24 @@ async def _confirm(
             type(error).__name__,
         )
         return None
+
+
+def _checks_confirmer(
+    ran: Sequence[tuple[KnowledgeCheck, KnowledgeCheckVerdict]],
+) -> KnowledgeConfirmer:
+    """The registered checks as the confirmer, naming those that found it still correct:
+    ``model`` when an agent's recheck was one of them, ``system`` otherwise."""
+
+    # Imported here: the agent checks build on this module.
+    from cayu.knowledge.agent_checks import AgentRecheck
+
+    passed = [check for check, verdict in ran if verdict.outcome == "still_correct"]
+    by_agent = any(isinstance(check.run, AgentRecheck) for check in passed)
+    return KnowledgeConfirmer(
+        type=KnowledgeActorType.MODEL if by_agent else KnowledgeActorType.SYSTEM,
+        identity=KNOWLEDGE_CHECKS_CONFIRMER,
+        checks=[check.id for check in passed],
+    )
 
 
 def _unchanged(
@@ -1391,7 +1414,8 @@ async def _check_one_at_use(
             checks._remember(session_id, check, ref, _Remembered(now))
         else:
             unsure = True
-    if _disagree(list(zip(to_run, verdicts, strict=True)), ref):
+    ran = list(zip(to_run, verdicts, strict=True))
+    if _disagree(ran, ref):
         unsure = True
     # Confirmed when every applicable check ran now and found it still correct (or has a
     # person's "still correct" for its reason), EVERY_USE checks included: they are never
@@ -1400,7 +1424,12 @@ async def _check_one_at_use(
     # isn't reset.
     if not fresh and not blocked and not unsure and len(to_run) + accepted == len(applicable):
         await _confirm(
-            knowledge, validity, verdicts, now, every_use_only=not windowed and not failed
+            knowledge,
+            validity,
+            verdicts,
+            now,
+            every_use_only=not windowed and not failed,
+            confirmed_by=_checks_confirmer(ran),
         )
     return shown, unsure
 
@@ -1706,7 +1735,14 @@ async def _scan_entry(
             for finding in _kept(_own_flags(check, flagged))
         ]
     if settled:
-        await _confirm(reader, validity, verdicts, now, every_use_only=not windowed)
+        await _confirm(
+            reader,
+            validity,
+            verdicts,
+            now,
+            every_use_only=not windowed,
+            confirmed_by=_checks_confirmer(ran),
+        )
     return findings
 
 

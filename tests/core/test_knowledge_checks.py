@@ -35,7 +35,13 @@ from cayu.knowledge.checks import (
 )
 from cayu.knowledge.flags import list_knowledge_flags, raise_knowledge_flag
 from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
-from cayu.knowledge.records import KnowledgeBasisItem, KnowledgeRevisionRef
+from cayu.knowledge.records import (
+    KNOWLEDGE_CHECKS_CONFIRMER,
+    KnowledgeActorType,
+    KnowledgeBasisItem,
+    KnowledgeConfirmer,
+    KnowledgeRevisionRef,
+)
 from cayu.notices import InMemoryNoticeStore
 from cayu.storage.knowledge_indexer import KnowledgeIndexer, KnowledgeIndexRequest
 from cayu.storage.memory import InMemoryKnowledgeStore, KnowledgeAccessScope
@@ -268,9 +274,16 @@ def test_still_correct_records_a_confirmation_at_the_runners_time() -> None:
         ("products/4411", "v2")
     ]
     assert confirmation.basis[0].observed_at == confirmation.confirmed_at
+    # Recorded as the checks, naming the one that ran at use.
+    assert confirmation.confirmed_by == KnowledgeConfirmer(
+        type=KnowledgeActorType.SYSTEM, identity=KNOWLEDGE_CHECKS_CONFIRMER, checks=["catalog-rows"]
+    )
     for result in results:
         assert "Not checked" not in result.content
         assert "May be out of date" not in result.content
+        # The model is told when, never who or what, confirmed it.
+        assert KNOWLEDGE_CHECKS_CONFIRMER not in result.content
+        assert "last_confirmed_by" not in str(result.structured)
 
 
 class NoConfirmations(CountingStore):

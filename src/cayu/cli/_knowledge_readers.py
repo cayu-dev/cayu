@@ -27,6 +27,7 @@ from cayu.knowledge.records import (
     KnowledgeEntry,
     KnowledgeStatus,
     current_knowledge_validity,
+    knowledge_confirmer_json,
     knowledge_validity_json,
 )
 from cayu.knowledge.scopes import KnowledgeAccessScope
@@ -207,19 +208,20 @@ class StoreKnowledgeReader:
             max_chunks=_DETAIL_MAX_CHUNKS,
             max_bytes=_CHUNK_READ_BYTES,
         )
+        validity = current_knowledge_validity(
+            entry,
+            await self._store.read_confirmation(
+                entry.id, revision=entry.revision, access_scope=self._scope
+            ),
+        )
         return {
             **entry_projection(entry),
             "text": entry.text,
             "metadata": entry.metadata,
             "expires_at": None if entry.expires_at is None else entry.expires_at.isoformat(),
-            **knowledge_validity_json(
-                current_knowledge_validity(
-                    entry,
-                    await self._store.read_confirmation(
-                        entry.id, revision=entry.revision, access_scope=self._scope
-                    ),
-                )
-            ),
+            **knowledge_validity_json(validity),
+            # Who confirmed it, for the person reading; the model is never shown it.
+            **knowledge_confirmer_json(validity),
             "chunks": _redacted_chunks(chunks),
             "chunk_limit": _DETAIL_MAX_CHUNKS,
             "chunk_max_bytes": _DETAIL_MAX_BYTES,

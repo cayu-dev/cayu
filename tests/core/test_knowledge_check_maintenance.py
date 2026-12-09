@@ -24,7 +24,10 @@ from cayu.knowledge.flag_maintenance import KnowledgeFlagMaintenance
 from cayu.knowledge.flags import list_knowledge_flags, raise_knowledge_flag
 from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
 from cayu.knowledge.records import (
+    KNOWLEDGE_CHECKS_CONFIRMER,
+    KnowledgeActorType,
     KnowledgeBasisItem,
+    KnowledgeConfirmer,
     KnowledgeEntry,
     KnowledgeRevisionRef,
     KnowledgeStatus,
@@ -168,6 +171,12 @@ async def test_the_pass_flags_what_is_wrong_and_confirms_what_still_holds(stores
     confirmation = await knowledge.read_confirmation("warranty", access_scope=SCOPE)
     assert confirmation is not None
     assert [item.fingerprint for item in confirmation.basis] == ["v2"]
+    # The scheduled pass records the checks that found it still correct.
+    assert confirmation.confirmed_by == KnowledgeConfirmer(
+        type=KnowledgeActorType.SYSTEM,
+        identity=KNOWLEDGE_CHECKS_CONFIRMER,
+        checks=["catalog-rows"],
+    )
     assert await knowledge.read_confirmation("returns", access_scope=SCOPE) is None
 
     # The next pass skips what was just confirmed and rechecks what it flagged.

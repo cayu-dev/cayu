@@ -36,7 +36,10 @@ from cayu.storage._artifact_index_schema import ARTIFACT_INDEX_REVISION
 from cayu.storage._eval_view_summary_schema import EVAL_VIEW_SUMMARIES_REVISION
 from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
 from cayu.storage._knowledge_lookup_schema import KNOWLEDGE_LOOKUP_TOTALS_REVISION
-from cayu.storage._knowledge_validity_schema import KNOWLEDGE_VALIDITY_REVISION
+from cayu.storage._knowledge_validity_schema import (
+    KNOWLEDGE_CONFIRMER_REVISION,
+    KNOWLEDGE_VALIDITY_REVISION,
+)
 from cayu.storage._notice_schema import NOTICE_REVISION
 from cayu.storage._redundant_index_schema import REDUNDANT_INDEX_REVISION
 from cayu.storage._schema_errors import SchemaError
@@ -789,6 +792,17 @@ REVISIONS: tuple[Revision, ...] = (
     # revision 161's. Knowledge stores require it.
     Revision(
         revision=KNOWLEDGE_VALIDITY_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_knowledge_confirmations.confirmed_by_json says who or what made a
+    # revision's latest confirmation: a person, the registered checks (by id) or
+    # whoever else names itself. Nullable, and NULL for every confirmation recorded
+    # before it. No release shipped revision 166, so no released binary writes
+    # confirmations without it. The floor stays at revision 161's. Knowledge stores
+    # require it.
+    Revision(
+        revision=KNOWLEDGE_CONFIRMER_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

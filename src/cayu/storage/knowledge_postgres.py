@@ -22,7 +22,7 @@ from cayu.knowledge.access import runtime_knowledge_operation
 from cayu.storage import _knowledge_order_schema as knowledge_order_schema
 from cayu.storage import _postgres_base as postgres_base
 from cayu.storage import _postgres_support as pg_support
-from cayu.storage._knowledge_validity_schema import KNOWLEDGE_VALIDITY_REVISION
+from cayu.storage._knowledge_validity_schema import KNOWLEDGE_CONFIRMER_REVISION
 
 if TYPE_CHECKING:
     from cayu.knowledge.maintenance_governance import (
@@ -184,6 +184,7 @@ from cayu.knowledge.records import (
     KnowledgeChunk,
     KnowledgeChunkConflict,
     KnowledgeConfirmation,
+    KnowledgeConfirmer,
     KnowledgeEntry,
     KnowledgeEntryReadLimitExceeded,
     KnowledgeEvidence,
@@ -477,7 +478,8 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
 
     # Lists drive from cayu_knowledge_entry_order.
     # What revisions rest on, and their confirmations, live in revision-166 tables.
-    _min_required_revision = KNOWLEDGE_VALIDITY_REVISION
+    # Who made a confirmation is a revision-167 column.
+    _min_required_revision = KNOWLEDGE_CONFIRMER_REVISION
     # Inspection (`cayu knowledge`) reads through a store whose every transaction is read-only.
     _supports_read_only = True
 
@@ -3194,6 +3196,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
         confirmed_at: datetime | None = None,
         basis: Sequence[KnowledgeBasisItem] | None = None,
         access_scope: KnowledgeAccessScope | None = None,
+        confirmed_by: KnowledgeConfirmer | None = None,
     ) -> KnowledgeConfirmation:
         scope = self._operation_access_scope(access_scope)
         clean_id, confirmed_at, refreshed = _confirmation_arguments(
@@ -3201,6 +3204,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
             expected_revision=expected_revision,
             confirmed_at=confirmed_at,
             basis=basis,
+            confirmed_by=confirmed_by,
         )
         await self._ensure_ready()
         async with self._connection() as conn:
@@ -3221,22 +3225,26 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                         confirmed_at=confirmed_at or self._clock(),
                         basis=refreshed,
                         previous=previous,
+                        confirmed_by=confirmed_by,
                     )
                     await cur.execute(
                         """
                         INSERT INTO cayu_knowledge_confirmations (
-                            entry_id, entry_revision, confirmed_at, basis_json
+                            entry_id, entry_revision, confirmed_at, basis_json,
+                            confirmed_by_json
                         )
-                        VALUES (%s, %s, %s, %s::jsonb)
+                        VALUES (%s, %s, %s, %s::jsonb, %s::jsonb)
                         ON CONFLICT (entry_id, entry_revision) DO UPDATE SET
                             confirmed_at = EXCLUDED.confirmed_at,
-                            basis_json = EXCLUDED.basis_json
+                            basis_json = EXCLUDED.basis_json,
+                            confirmed_by_json = EXCLUDED.confirmed_by_json
                         """,
                         (
                             confirmation.entry_id,
                             confirmation.entry_revision,
                             confirmation.confirmed_at,
                             _basis_json(confirmation.basis),
+                            _confirmer_json(confirmation.confirmed_by),
                         ),
                     )
                 await conn.commit()
@@ -6437,7 +6445,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
     ) -> KnowledgeConfirmation | None:
         await cur.execute(
             """
-            SELECT confirmed_at, basis_json
+            SELECT confirmed_at, basis_json, confirmed_by_json
             FROM cayu_knowledge_confirmations
             WHERE entry_id = %s AND entry_revision = %s
             """,
@@ -6451,6 +6459,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
             entry_revision=revision,
             confirmed_at=pg_support.to_utc(row[0]),
             basis=_json_list(row[1]),
+            confirmed_by=_confirmer_from_json(row[2]),
         )
 
     async def _load_impact_targets(
@@ -6969,6 +6978,20 @@ def _knowledge_entry_from_row(
 
 def _basis_json(basis: list[KnowledgeBasisItem]) -> str:
     return pg_support._dumps([item.model_dump(mode="json") for item in basis])
+
+
+def _confirmer_json(confirmer: KnowledgeConfirmer | None) -> str | None:
+    return None if confirmer is None else pg_support._dumps(confirmer.model_dump(mode="json"))
+
+
+def _confirmer_from_json(value: Any) -> KnowledgeConfirmer | None:
+    """The confirmer a confirmation names; ``None`` when it names no one (NULL)."""
+
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return KnowledgeConfirmer.model_validate_json(value)
+    return KnowledgeConfirmer.model_validate(value)
 
 
 def _validity_from_row(row: Sequence[Any]) -> dict[str, Any]:

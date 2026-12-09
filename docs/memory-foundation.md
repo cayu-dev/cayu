@@ -1415,6 +1415,30 @@ store's clock. A confirmation never moves back: a late or racing one keeps the l
 `confirmed_at` already recorded, and an item observed before the one recorded for it is
 ignored (an item observed at the same time replaces it).
 
+A confirmation also records who or what made it, as `confirmed_by`, a `KnowledgeConfirmer`
+named the way an entry's `created_by_type` and `created_by` are:
+
+- a person who confirms with `cayu knowledge confirm` (through the server or on a local
+  store) is `type="user"` with the identity recorded for them, the same one their
+  confirmed flags name: the server's authenticated caller, or `local:<user name>`;
+- the registered checks are `identity="knowledge-checks"`
+  (`KNOWLEDGE_CHECKS_CONFIRMER`), with `checks` naming the checks that ran and found the
+  revision still correct, at use, on a scheduled pass or on a change. The type is
+  `"system"`, or `"model"` when an agent's recheck was one of them;
+- any other caller passes its own, for example
+  `KnowledgeConfirmer(type=KnowledgeActorType.APP, identity="price-sync")`, or nothing, and
+  the confirmation then names no one. A re-index through `KnowledgeIndexer` and
+  `remember_knowledge` with `corroborate_kept` pass nothing.
+
+The latest confirmation replaces who as well as when, and a late one that keeps the later
+time keeps who made that one. Confirmations recorded before the storage revision that
+added it name no one. `current_knowledge_validity` gives it as `last_confirmed_by`, set
+only when `last_confirmed_at` comes from the confirmation. `cayu knowledge show ENTRY_ID`
+(on a local store and through the server) and `GET /api/knowledge/kept/{entry_id}`, with
+the pending and archived details, show it to whoever can read the entry, as a flag's
+`confirmed_by` is shown. The model never sees it: the knowledge tools show when an entry
+was last confirmed, not by whom.
+
 No observation or confirmation time may be in the future, since it would outrank every
 real recheck until it passed: `confirm_entry` on every store, the stores' revision writes,
 `KnowledgeIndexRequest` and `POST /api/knowledge` refuse an `observed_at`, `confirmed_at`
@@ -1645,8 +1669,9 @@ would let `remember_knowledge` record a confirmation of known text, it doesn't f
 entry a registered check applies to, and says that the application's checks decide;
 when the revision's stored confirmation already records the fingerprints it gave (a
 retry whose first attempt landed), it says so instead.
-Without a stored mark of who confirmed, any other confirmation (a person's, the
-application's re-index through `KnowledgeIndexer`) still counts as fresh.
+Who made each confirmation is recorded (`last_confirmed_by`, under "Confirming an entry"),
+but freshness doesn't look at it: any other confirmation (a person's, the application's
+re-index through `KnowledgeIndexer`) still counts as fresh.
 
 ### When the fix is known
 

@@ -8,8 +8,11 @@ import pytest
 
 from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.records import (
+    KNOWLEDGE_CHECKS_CONFIRMER,
+    KnowledgeActorType,
     KnowledgeBasisItem,
     KnowledgeChunk,
+    KnowledgeConfirmer,
     KnowledgeEntry,
     KnowledgeRevisionConflict,
     KnowledgeStatus,
@@ -268,3 +271,79 @@ async def assert_knowledge_validity_conformance(store: KnowledgeStore) -> None:
     await store.delete_entry(rule.id, expected_revision=1, hard=True)
     assert await store.read_confirmation(rule.id) is None
     assert await store.get_entry(rule.id) is None
+
+
+async def assert_knowledge_confirmer_conformance(store: KnowledgeStore) -> None:
+    """Every store records who or what made a confirmation, and a caller may name no one."""
+
+    entry = _entry("confirmer-code", "Refunds settle in five business days.", basis=_code_basis())
+    await store.create_entry(entry, [_chunk(entry)])
+
+    # A caller that names no one is recorded as such.
+    unnamed = await store.confirm_entry(entry.id, expected_revision=1, confirmed_at=_OBSERVED)
+    assert unnamed.confirmed_by is None
+    assert await store.read_confirmation(entry.id) == unnamed
+
+    # A person, then the checks: the latest confirmation says who made it.
+    person = KnowledgeConfirmer(type=KnowledgeActorType.USER, identity="local:reviewer")
+    first = await store.confirm_entry(
+        entry.id,
+        expected_revision=1,
+        confirmed_at=_OBSERVED + timedelta(hours=1),
+        confirmed_by=person,
+    )
+    assert first.confirmed_by == person
+    assert await store.read_confirmation(entry.id) == first
+    checks = KnowledgeConfirmer(
+        type=KnowledgeActorType.SYSTEM,
+        identity=KNOWLEDGE_CHECKS_CONFIRMER,
+        checks=["catalog-rows", "cayu.valid-until"],
+    )
+    second = await store.confirm_entry(
+        entry.id,
+        expected_revision=1,
+        confirmed_at=_OBSERVED + timedelta(hours=2),
+        confirmed_by=checks,
+    )
+    assert (await store.read_confirmation(entry.id)) == second
+    assert second.confirmed_by == checks
+
+    # A late confirmation keeps the newer time, and with it who made that one.
+    late = await store.confirm_entry(
+        entry.id,
+        expected_revision=1,
+        confirmed_at=_OBSERVED + timedelta(minutes=30),
+        confirmed_by=person,
+    )
+    assert late.confirmed_at == second.confirmed_at and late.confirmed_by == checks
+    assert await store.read_confirmation(entry.id) == late
+
+    # The confirmer is read with the time it belongs to.
+    stored = await store.get_entry(entry.id)
+    assert stored is not None
+    validity = current_knowledge_validity(stored, await store.read_confirmation(entry.id))
+    assert validity.last_confirmed_by == checks
+
+    # The next confirmation that names no one replaces who was named before.
+    again = await store.confirm_entry(entry.id, expected_revision=1)
+    assert again.confirmed_by is None
+    assert (await store.read_confirmation(entry.id)) == again
+    with pytest.raises(TypeError):
+        await store.confirm_entry(
+            entry.id,
+            expected_revision=1,
+            confirmed_by="local:reviewer",  # type: ignore[arg-type]
+        )
+
+    # Over a newer time written with the revision, the confirmation names no one.
+    written = _entry(
+        "confirmer-written",
+        "Exchanges are free within 14 days.",
+        basis=_code_basis(),
+        last_confirmed_at=_OBSERVED + timedelta(days=1),
+    )
+    await store.create_entry(written, [_chunk(written)])
+    older = await store.confirm_entry(
+        written.id, expected_revision=1, confirmed_at=_OBSERVED, confirmed_by=person
+    )
+    assert current_knowledge_validity(written, older).last_confirmed_by is None

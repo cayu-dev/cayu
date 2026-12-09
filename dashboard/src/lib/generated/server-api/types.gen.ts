@@ -1708,6 +1708,32 @@ export type ApiKnowledgeClusterEntry = {
 };
 
 /**
+ * ApiKnowledgeConfirmer
+ *
+ * Who or what confirmed a knowledge revision still holds.
+ */
+export type ApiKnowledgeConfirmer = {
+    /**
+     * Checks
+     *
+     * The ids of the checks that ran and found the revision still correct.
+     */
+    checks?: Array<string>;
+    /**
+     * Identity
+     *
+     * The person's identity as recorded for them, knowledge-checks for the registered checks, or whatever name the application gave.
+     */
+    identity: string;
+    /**
+     * Type
+     *
+     * user for a person, system for the registered knowledge checks, model when an agent's recheck was one of them, app for the application's own code.
+     */
+    type: 'app' | 'user' | 'model' | 'system';
+};
+
+/**
  * ApiKnowledgeListItem
  */
 export type ApiKnowledgeListItem = {
@@ -4515,6 +4541,10 @@ export type ArchivedKnowledgeDetailResponse = {
      * When the revision was last confirmed to hold, written or since.
      */
     last_confirmed_at?: string | null;
+    /**
+     * Who or what made the confirmation last_confirmed_at comes from; null when that time was written with the revision or the confirmation names no one.
+     */
+    last_confirmed_by?: ApiKnowledgeConfirmer | null;
     /**
      * Metadata
      */
@@ -15147,6 +15177,10 @@ export type KeptKnowledgeDetailResponse = {
      */
     last_confirmed_at?: string | null;
     /**
+     * Who or what made the confirmation last_confirmed_at comes from; null when that time was written with the revision or the confirmation names no one.
+     */
+    last_confirmed_by?: ApiKnowledgeConfirmer | null;
+    /**
      * Metadata
      */
     metadata: {
@@ -18644,6 +18678,10 @@ export type PendingKnowledgeDetailResponse = {
      * When the revision was last confirmed to hold, written or since.
      */
     last_confirmed_at?: string | null;
+    /**
+     * Who or what made the confirmation last_confirmed_at comes from; null when that time was written with the revision or the confirmation names no one.
+     */
+    last_confirmed_by?: ApiKnowledgeConfirmer | null;
     /**
      * Metadata
      */

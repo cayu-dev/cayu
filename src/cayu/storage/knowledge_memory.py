@@ -127,6 +127,7 @@ from cayu.knowledge.records import (
     KnowledgeChunk,
     KnowledgeChunkConflict,
     KnowledgeConfirmation,
+    KnowledgeConfirmer,
     KnowledgeEntry,
     KnowledgeEntryReadLimitExceeded,
     KnowledgeEvidence,
@@ -2873,6 +2874,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         confirmed_at: datetime | None = None,
         basis: Sequence[KnowledgeBasisItem] | None = None,
         access_scope: KnowledgeAccessScope | None = None,
+        confirmed_by: KnowledgeConfirmer | None = None,
     ) -> KnowledgeConfirmation:
         scope = self._operation_access_scope(access_scope)
         clean_id, confirmed_at, refreshed = _confirmation_arguments(
@@ -2880,6 +2882,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             expected_revision=expected_revision,
             confirmed_at=confirmed_at,
             basis=basis,
+            confirmed_by=confirmed_by,
         )
         current = self._current_entry(clean_id)
         confirmation = _knowledge_confirmation(
@@ -2892,6 +2895,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             previous=(
                 None if current is None else self._confirmations.get((clean_id, current.revision))
             ),
+            confirmed_by=confirmed_by,
         )
         self._confirmations[(confirmation.entry_id, confirmation.entry_revision)] = confirmation
         return confirmation.model_copy(deep=True)

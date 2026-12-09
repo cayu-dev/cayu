@@ -4092,6 +4092,27 @@ class ApiKnowledgeChunk(ApiBaseModel):
     metadata: dict[str, Any]
 
 
+class ApiKnowledgeConfirmer(ApiBaseModel):
+    """Who or what confirmed a knowledge revision still holds."""
+
+    type: Literal["app", "user", "model", "system"] = Field(
+        description=(
+            "user for a person, system for the registered knowledge checks, model when an "
+            "agent's recheck was one of them, app for the application's own code."
+        )
+    )
+    identity: StrictStr = Field(
+        description=(
+            "The person's identity as recorded for them, knowledge-checks for the "
+            "registered checks, or whatever name the application gave."
+        )
+    )
+    checks: list[StrictStr] = Field(
+        default_factory=list,
+        description="The ids of the checks that ran and found the revision still correct.",
+    )
+
+
 class PendingKnowledgeDetailResponse(ApiKnowledgeEntryBase):
     content_redacted: Literal[True]
     text: str
@@ -4108,6 +4129,13 @@ class PendingKnowledgeDetailResponse(ApiKnowledgeEntryBase):
     last_confirmed_at: str | None = Field(
         default=None,
         description="When the revision was last confirmed to hold, written or since.",
+    )
+    last_confirmed_by: ApiKnowledgeConfirmer | None = Field(
+        default=None,
+        description=(
+            "Who or what made the confirmation last_confirmed_at comes from; null when that "
+            "time was written with the revision or the confirmation names no one."
+        ),
     )
     chunks: list[ApiKnowledgeChunk]
     chunk_limit: StrictInt = Field(ge=1)

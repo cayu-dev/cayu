@@ -414,7 +414,9 @@ def test_a_person_confirming_records_the_confirmation_without_refreshing_fingerp
         assert added.status_code == 200, added.text
         entry = added.json()["entry_id"]
         _flag(notices, entry, 1, "rate_changed", "The free-shipping threshold changed")
-        assert client.get(f"/api/knowledge/kept/{entry}").json()["last_confirmed_at"] is None
+        unconfirmed = client.get(f"/api/knowledge/kept/{entry}").json()
+        assert unconfirmed["last_confirmed_at"] is None
+        assert unconfirmed["last_confirmed_by"] is None
 
         before = datetime.now(UTC)
         confirmed = client.post(
@@ -430,6 +432,12 @@ def test_a_person_confirming_records_the_confirmation_without_refreshing_fingerp
 
         kept = client.get(f"/api/knowledge/kept/{entry}").json()
         assert kept["last_confirmed_at"] == body["last_confirmed_at"]
+        # The confirmation names the person, as their flag does.
+        assert kept["last_confirmed_by"] == {
+            "type": "user",
+            "identity": body["confirmed_by"],
+            "checks": [],
+        }
         # A person hasn't re-read the source: the fingerprint is the one written.
         assert [item["fingerprint"] for item in kept["basis"]] == [
             "updated_at=2026-02-27T08:00:00Z"

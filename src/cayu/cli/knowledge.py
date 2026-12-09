@@ -292,6 +292,10 @@ def add_knowledge_parser(subparsers: Any) -> None:
             "Show one knowledge entry, whatever its status, with its text and chunks, when it "
             "was last confirmed, and the open flags on its current revision (reason and when "
             "raised; `cayu knowledge flags show ENTRY_ID` shows them in full)."
+            " last_confirmed_by says who or what made that confirmation: a person, the "
+            "registered checks (with the ids of those that passed; model when an agent's "
+            "recheck was one), or nothing when it was written with the revision or no one "
+            "was named."
         ),
     )
     show_parser.add_argument("entry_id")
@@ -551,6 +555,9 @@ async def _show_entry(args: argparse.Namespace, reader: KnowledgeReader) -> int:
         for name in fields
         if entry.get(name) not in (None, {}, [])
     ]
+    confirmer = entry.get("last_confirmed_by")
+    if isinstance(confirmer, dict):
+        rows.append({"field": "last_confirmed_by", "value": _confirmer_display(confirmer)})
     rows.extend(
         {
             "field": "corroborated_by",
@@ -693,6 +700,14 @@ def _display(value: object) -> str:
     if isinstance(value, dict):
         return ",".join(f"{key}={item}" for key, item in sorted(value.items()))
     return "" if value is None else str(value)
+
+
+def _confirmer_display(confirmer: dict[str, Any]) -> str:
+    """``identity (type)``, then the checks that found the revision still correct."""
+
+    shown = f"{_display(confirmer.get('identity'))} ({_display(confirmer.get('type'))})"
+    checks = confirmer.get("checks") or []
+    return f"{shown}: {', '.join(map(str, checks))}" if checks else shown
 
 
 def _revision(value: str) -> int:

@@ -9,6 +9,7 @@ from cayu.knowledge._access_rules import _require_knowledge_entry_access
 from cayu.knowledge.records import (
     KnowledgeBasisItem,
     KnowledgeConfirmation,
+    KnowledgeConfirmer,
     KnowledgeEntry,
     KnowledgeRevisionConflict,
     KnowledgeStatus,
@@ -31,11 +32,14 @@ def _confirmation_arguments(
     expected_revision: int,
     confirmed_at: datetime | None,
     basis: Sequence[KnowledgeBasisItem] | None,
+    confirmed_by: KnowledgeConfirmer | None = None,
 ) -> tuple[str, datetime | None, list[KnowledgeBasisItem] | None]:
     """Validate a confirmation's arguments before the store opens a transaction."""
 
     clean_id = _knowledge_entry_id(entry_id)
     _validate_knowledge_revision(expected_revision, "expected_revision")
+    if confirmed_by is not None and not isinstance(confirmed_by, KnowledgeConfirmer):
+        raise TypeError("`confirmed_by` must be a KnowledgeConfirmer or None.")
     if confirmed_at is not None and not isinstance(confirmed_at, datetime):
         raise ValueError("`confirmed_at` must be a datetime.")
     copied = None if basis is None else copy_knowledge_basis(basis)
@@ -55,6 +59,7 @@ def _knowledge_confirmation(
     confirmed_at: datetime,
     basis: list[KnowledgeBasisItem] | None,
     previous: KnowledgeConfirmation | None,
+    confirmed_by: KnowledgeConfirmer | None = None,
 ) -> KnowledgeConfirmation:
     """The confirmation to store for ``current``, or the refusal every store raises."""
 
@@ -78,11 +83,14 @@ def _knowledge_confirmation(
     if previous is not None and previous.confirmed_at > confirmed_at:
         # A late or racing confirmation never moves the time back.
         confirmed_at = previous.confirmed_at
+        # The time stays the newer confirmation's, and so does who made it.
+        confirmed_by = previous.confirmed_by
     return KnowledgeConfirmation(
         entry_id=current.id,
         entry_revision=current.revision,
         confirmed_at=confirmed_at,
         basis=refreshed_knowledge_basis(known, _newer_items(known, basis)),
+        confirmed_by=confirmed_by,
     )
 
 

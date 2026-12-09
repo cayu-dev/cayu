@@ -21,7 +21,9 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from cayu.knowledge._flag_views import knowledge_flag_row
 from cayu.knowledge.flags import current_knowledge_flags
 from cayu.knowledge.records import (
+    KnowledgeActorType,
     KnowledgeBasisItem,
+    KnowledgeConfirmer,
     KnowledgeEntry,
     KnowledgeRevisionConflict,
     KnowledgeRevisionRef,
@@ -114,7 +116,7 @@ async def confirm_knowledge_entry(
             "not_found",
             f"Revision {entry.revision} of {entry.id!r} has no flag for {', '.join(missing)}.",
         )
-    confirmed_at = await _record_confirmation(knowledge, entry, access_scope)
+    confirmed_at = await _record_confirmation(knowledge, entry, access_scope, by)
     rows = []
     replayed = bool(chosen)
     for flag in chosen:
@@ -152,13 +154,17 @@ async def _record_confirmation(
     knowledge: KnowledgeStore,
     entry: KnowledgeEntry,
     access_scope: KnowledgeAccessScope | None,
+    by: str,
 ) -> datetime | None:
-    """Record the confirmation at the store's time, refreshing no fingerprint; ``None``
-    when the store records no confirmations."""
+    """Record the confirmation at the store's time, refreshing no fingerprint, as made by
+    the person ``by``; ``None`` when the store records no confirmations."""
 
     try:
         confirmation = await knowledge.confirm_entry(
-            entry.id, expected_revision=entry.revision, access_scope=access_scope
+            entry.id,
+            expected_revision=entry.revision,
+            access_scope=access_scope,
+            confirmed_by=KnowledgeConfirmer(type=KnowledgeActorType.USER, identity=by),
         )
     except NotImplementedError:
         return None

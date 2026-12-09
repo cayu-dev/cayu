@@ -175,6 +175,7 @@ from cayu.knowledge.records import (
     KnowledgeChunk,
     KnowledgeChunkConflict,
     KnowledgeConfirmation,
+    KnowledgeConfirmer,
     KnowledgeEntry,
     KnowledgeEntryReadLimitExceeded,
     KnowledgeEvidence,
@@ -250,7 +251,7 @@ from cayu.storage._knowledge_closure import (
     KnowledgeClosureQuery,
     copy_knowledge_closure_query,
 )
-from cayu.storage._knowledge_validity_schema import KNOWLEDGE_VALIDITY_REVISION
+from cayu.storage._knowledge_validity_schema import KNOWLEDGE_CONFIRMER_REVISION
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage.targets import require_sqlite_store_allowed
 
@@ -269,7 +270,8 @@ _MAINTENANCE_REJECTED_REPLACEMENT_RETIREMENT_TRANSITIONS = frozenset(
 )
 # Lists drive from cayu_knowledge_entry_order.
 # What revisions rest on, and their confirmations, live in revision-166 tables.
-_SQLITE_MIN_REQUIRED_REVISION = KNOWLEDGE_VALIDITY_REVISION
+# Who made a confirmation is a revision-167 column.
+_SQLITE_MIN_REQUIRED_REVISION = KNOWLEDGE_CONFIRMER_REVISION
 
 
 class SQLiteKnowledgeStore(KnowledgeStore):
@@ -2616,6 +2618,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         confirmed_at: datetime | None = None,
         basis: Sequence[KnowledgeBasisItem] | None = None,
         access_scope: KnowledgeAccessScope | None = None,
+        confirmed_by: KnowledgeConfirmer | None = None,
     ) -> KnowledgeConfirmation:
         scope = self._operation_access_scope(access_scope)
         clean_id, confirmed_at, refreshed = _confirmation_arguments(
@@ -2623,6 +2626,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
             expected_revision=expected_revision,
             confirmed_at=confirmed_at,
             basis=basis,
+            confirmed_by=confirmed_by,
         )
         async with self._lock:
             with sqlite_connection._transaction(self._connection):
@@ -2640,22 +2644,26 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                     confirmed_at=confirmed_at or self._clock(),
                     basis=refreshed,
                     previous=previous,
+                    confirmed_by=confirmed_by,
                 )
                 self._connection.execute(
                     """
                     INSERT INTO cayu_knowledge_confirmations (
-                        entry_id, entry_revision, confirmed_at, basis_json
+                        entry_id, entry_revision, confirmed_at, basis_json,
+                        confirmed_by_json
                     )
-                    VALUES (?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?)
                     ON CONFLICT (entry_id, entry_revision) DO UPDATE SET
                         confirmed_at = excluded.confirmed_at,
-                        basis_json = excluded.basis_json
+                        basis_json = excluded.basis_json,
+                        confirmed_by_json = excluded.confirmed_by_json
                     """,
                     (
                         confirmation.entry_id,
                         confirmation.entry_revision,
                         sqlite_records.format_datetime(confirmation.confirmed_at),
                         _basis_json(confirmation.basis),
+                        _confirmer_json(confirmation.confirmed_by),
                     ),
                 )
         return confirmation
@@ -6143,7 +6151,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
     ) -> KnowledgeConfirmation | None:
         row = self._connection.execute(
             """
-            SELECT confirmed_at, basis_json
+            SELECT confirmed_at, basis_json, confirmed_by_json
             FROM cayu_knowledge_confirmations
             WHERE entry_id = ? AND entry_revision = ?
             """,
@@ -6151,11 +6159,15 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         ).fetchone()
         if row is None:
             return None
+        confirmer = row["confirmed_by_json"]
         return KnowledgeConfirmation(
             entry_id=entry_id,
             entry_revision=revision,
             confirmed_at=sqlite_records.parse_datetime(row["confirmed_at"]),
             basis=json.loads(row["basis_json"]),
+            confirmed_by=(
+                None if confirmer is None else KnowledgeConfirmer.model_validate_json(confirmer)
+            ),
         )
 
     def _load_impact_targets_unlocked(self, entry_id: str, revision: int) -> list[str]:
@@ -6701,6 +6713,12 @@ def _entry_from_row(
 
 def _basis_json(basis: list[KnowledgeBasisItem]) -> str:
     return sqlite_records.json_dumps([item.model_dump(mode="json") for item in basis])
+
+
+def _confirmer_json(confirmer: KnowledgeConfirmer | None) -> str | None:
+    return (
+        None if confirmer is None else sqlite_records.json_dumps(confirmer.model_dump(mode="json"))
+    )
 
 
 def _validity_from_row(row: sqlite3.Row) -> dict[str, Any]:

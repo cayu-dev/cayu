@@ -43,6 +43,7 @@ from tests.core.knowledge_store_conformance import (
     verify_access_scope,
 )
 from tests.core.knowledge_validity_conformance import (
+    assert_knowledge_confirmer_conformance,
     assert_knowledge_validity_conformance,
 )
 
@@ -2629,6 +2630,28 @@ def test_knowledge_store_durable_reopen_preserves_revisions(knowledge_store_case
         finally:
             await _close_store(reopened)
             await _reset_case(knowledge_store_case)
+
+    asyncio.run(run())
+
+
+def test_knowledge_store_shared_confirmer_contract(knowledge_store_case) -> None:
+    async def run() -> None:
+        await _reset_case(knowledge_store_case)
+        store = await _open_store(knowledge_store_case)
+        try:
+            await assert_knowledge_confirmer_conformance(store)
+        finally:
+            await _close_store(store)
+        if knowledge_store_case.durable:
+            # Who confirmed survives a reopen.
+            reopened = await _open_store(knowledge_store_case)
+            try:
+                confirmation = await reopened.read_confirmation("confirmer-written")
+                assert confirmation is not None and confirmation.confirmed_by is not None
+                assert confirmation.confirmed_by.identity == "local:reviewer"
+            finally:
+                await _close_store(reopened)
+        await _reset_case(knowledge_store_case)
 
     asyncio.run(run())
 

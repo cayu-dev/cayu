@@ -756,6 +756,43 @@ class KnowledgeRevisionRef(BaseModel):
         return value
 
 
+#: Who a confirmation made by the registered knowledge checks names
+#: (``cayu.knowledge.checks``). The checks that ran are listed beside it.
+KNOWLEDGE_CHECKS_CONFIRMER = "knowledge-checks"
+
+
+class KnowledgeConfirmer(BaseModel):
+    """Who or what made a confirmation, in the terms an entry's ``created_by_type`` and
+    ``created_by`` use.
+
+    A person is ``user`` with the identity the server or the local command records for
+    them (as on the flags they confirm). The registered checks are
+    ``KNOWLEDGE_CHECKS_CONFIRMER`` with ``checks``, the ids of the checks that ran and
+    found the revision still correct: ``system``, or ``model`` when an agent's recheck
+    was one of them. Anything else names itself; a caller that names no one leaves the
+    confirmation without a confirmer.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    type: KnowledgeActorType
+    identity: str
+    checks: list[str] = Field(default_factory=list)
+
+    @field_validator("identity", mode="before")
+    @classmethod
+    def validate_identity(cls, value: object) -> str:
+        return _knowledge_activation_identity(value, "identity")
+
+    @field_validator("checks", mode="before")
+    @classmethod
+    def validate_checks(cls, value: object) -> list[str]:
+        if isinstance(value, str) or not isinstance(value, Sequence):
+            raise ValueError("`checks` must be a list of check ids.")
+        # A check id is bounded like any identity a revision records.
+        return list(dict.fromkeys(_knowledge_activation_identity(item, "checks") for item in value))
+
+
 class KnowledgeConfirmation(BaseModel):
     """The latest confirmation that one exact revision still holds.
 
@@ -763,6 +800,7 @@ class KnowledgeConfirmation(BaseModel):
     keeps one confirmation per revision beside it, replaced by the next. ``basis`` is the
     revision's whole basis as of the confirmation, with the fingerprints and observed
     times the confirmation refreshed. A new revision starts without one.
+    ``confirmed_by`` says who or what made it; ``None`` when the caller didn't say.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
@@ -771,6 +809,7 @@ class KnowledgeConfirmation(BaseModel):
     entry_revision: int
     confirmed_at: datetime
     basis: list[KnowledgeBasisItem] = Field(default_factory=list)
+    confirmed_by: KnowledgeConfirmer | None = None
 
     @field_validator("entry_id")
     @classmethod
@@ -806,6 +845,10 @@ class KnowledgeValidity(BaseModel):
     basis: list[KnowledgeBasisItem] = Field(default_factory=list)
     valid_until: datetime | None = None
     last_confirmed_at: datetime | None = None
+    #: Who or what made the confirmation ``last_confirmed_at`` comes from; ``None`` when
+    #: that time was written with the revision or the confirmation names no one. For
+    #: people only: the model is never shown it.
+    last_confirmed_by: KnowledgeConfirmer | None = None
 
     @property
     def recheckable(self) -> bool:
@@ -830,16 +873,19 @@ def current_knowledge_validity(
         raise ValueError("The confirmation belongs to another entry revision.")
     basis = entry.basis
     last_confirmed_at = entry.last_confirmed_at
+    last_confirmed_by = None
     if confirmation is not None:
         basis = confirmation.basis
         if last_confirmed_at is None or confirmation.confirmed_at > last_confirmed_at:
             last_confirmed_at = confirmation.confirmed_at
+            last_confirmed_by = confirmation.confirmed_by
     return KnowledgeValidity(
         entry_id=entry.id,
         entry_revision=entry.revision,
         basis=list(basis),
         valid_until=entry.valid_until,
         last_confirmed_at=last_confirmed_at,
+        last_confirmed_by=last_confirmed_by,
     )
 
 
@@ -853,6 +899,14 @@ def knowledge_validity_json(validity: KnowledgeValidity) -> dict[str, Any]:
             None if validity.last_confirmed_at is None else validity.last_confirmed_at.isoformat()
         ),
     }
+
+
+def knowledge_confirmer_json(validity: KnowledgeValidity) -> dict[str, Any]:
+    """Who or what made ``validity``'s latest confirmation, as JSON, for people: a read
+    the model is shown uses :func:`knowledge_validity_json` alone."""
+
+    confirmer = validity.last_confirmed_by
+    return {"last_confirmed_by": None if confirmer is None else confirmer.model_dump(mode="json")}
 
 
 def refreshed_knowledge_basis(

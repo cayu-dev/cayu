@@ -108,6 +108,10 @@ Confirming records that the revision is still correct and acknowledges its flags
 publishes a new revision, and archiving retires the entry, which settles the flag on the
 old one. Check it worked: `cayu knowledge flags list` no longer lists it.
 
+`cayu knowledge show ENTRY_ID` says when the entry was last confirmed and, as
+`last_confirmed_by`, who or what did: a person, or the registered checks with the ids of
+those that found it still correct. That is for people; the model sees only when.
+
 ## Register a check
 
 A check is an async function your application writes, since only it knows how to read its

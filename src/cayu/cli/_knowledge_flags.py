@@ -155,6 +155,7 @@ def add_knowledge_flag_parsers(commands: Any) -> None:
             "Inspect it first with `cayu knowledge flags show ENTRY_ID`. Goes through the "
             "running agent's review permissions, or writes a local store (--sqlite, "
             "--postgres) as local:<your user name>."
+            " `cayu knowledge show ENTRY_ID` then names you as last_confirmed_by."
         ),
     )
     confirm.add_argument("entry_id")

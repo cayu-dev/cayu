@@ -62,9 +62,29 @@ POSTGRES_KNOWLEDGE_VALIDITY_DDL: tuple[str, ...] = (
     )""",
 )
 
+#: The storage revision that records who or what made a confirmation, as a JSON
+#: ``KnowledgeConfirmer`` in ``cayu_knowledge_confirmations.confirmed_by_json``; NULL
+#: when the confirmation names no one, as every one recorded before it does.
+KNOWLEDGE_CONFIRMER_REVISION = 167
+
+SQLITE_KNOWLEDGE_CONFIRMER_ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    (
+        "cayu_knowledge_confirmations",
+        "confirmed_by_json",
+        "TEXT CHECK (confirmed_by_json IS NULL OR json_valid(confirmed_by_json))",
+    ),
+)
+
+POSTGRES_KNOWLEDGE_CONFIRMER_DDL: tuple[str, ...] = (
+    "ALTER TABLE cayu_knowledge_confirmations ADD COLUMN IF NOT EXISTS confirmed_by_json JSONB",
+)
+
 
 __all__ = [
+    "KNOWLEDGE_CONFIRMER_REVISION",
     "KNOWLEDGE_VALIDITY_REVISION",
+    "POSTGRES_KNOWLEDGE_CONFIRMER_DDL",
     "POSTGRES_KNOWLEDGE_VALIDITY_DDL",
+    "SQLITE_KNOWLEDGE_CONFIRMER_ADDED_COLUMNS",
     "SQLITE_KNOWLEDGE_VALIDITY_DDL",
 ]

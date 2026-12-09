@@ -17,7 +17,14 @@ from cayu.knowledge.checks import (
 from cayu.knowledge.flags import list_knowledge_flags
 from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
 from cayu.knowledge.on_change import recheck_knowledge_on_change
-from cayu.knowledge.records import KnowledgeBasisItem, KnowledgeEntry, KnowledgeStatus
+from cayu.knowledge.records import (
+    KNOWLEDGE_CHECKS_CONFIRMER,
+    KnowledgeActorType,
+    KnowledgeBasisItem,
+    KnowledgeConfirmer,
+    KnowledgeEntry,
+    KnowledgeStatus,
+)
 from cayu.knowledge.search import KnowledgeListQuery
 from cayu.notices import InMemoryNoticeStore, NoticeStore
 from cayu.storage import (
@@ -151,6 +158,10 @@ async def test_only_the_entries_resting_on_the_changed_source_are_rechecked(stor
     fingerprints = {item.reference: item.fingerprint for item in confirmation.basis}
     # The reported fingerprint is recorded for the item that changed, and only that one.
     assert fingerprints == {PRICES: "etag-2", "tea": "v1"}
+    # The checks that ran on the change confirmed it, not whoever confirmed it before.
+    assert confirmation.confirmed_by == KnowledgeConfirmer(
+        type=KnowledgeActorType.SYSTEM, identity=KNOWLEDGE_CHECKS_CONFIRMER, checks=["price-rows"]
+    )
     for untouched in ("last-month", "same-name-other-kind", "no-basis", "elsewhere"):
         assert await knowledge.read_confirmation(untouched, access_scope=SCOPE) is None
 

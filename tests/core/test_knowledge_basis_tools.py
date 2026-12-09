@@ -11,8 +11,10 @@ from cayu.knowledge.publication_contracts import prepare_knowledge_publication
 from cayu.knowledge.records import (
     KNOWLEDGE_BASIS_REQUIRED_NOTE,
     MAX_KNOWLEDGE_BASIS_ITEMS,
+    KnowledgeActorType,
     KnowledgeBasisItem,
     KnowledgeChunk,
+    KnowledgeConfirmer,
     KnowledgeEntry,
     current_knowledge_validity,
     knowledge_entry_payload_bytes,
@@ -215,6 +217,9 @@ def test_read_knowledge_shows_basis_and_latest_confirmation() -> None:
             "checked",
             expected_revision=1,
             confirmed_at=confirmed,
+            confirmed_by=KnowledgeConfirmer(
+                type=KnowledgeActorType.USER, identity="local:catalog-owner"
+            ),
             basis=[
                 KnowledgeBasisItem(
                     kind="api_record",
@@ -238,6 +243,10 @@ def test_read_knowledge_shows_basis_and_latest_confirmation() -> None:
     assert validity["basis"][0]["fingerprint"] == "etag-8"
     assert validity["last_confirmed_at"] == (_AT + timedelta(days=1)).isoformat()
     assert "Rests on:" in checked.content and "api_record payments/refund-policy" in checked.content
+    # The model is told when it was confirmed, never by whom.
+    assert "Last confirmed" in checked.content
+    assert "last_confirmed_by" not in validity
+    assert "catalog-owner" not in checked.content and "catalog-owner" not in str(checked.structured)
     # Off by default: an entry without a basis reads as before.
     assert plain.structured is not None and "validity" not in plain.structured
     assert KNOWLEDGE_UNRECHECKABLE_NOTE not in plain.content
@@ -302,6 +311,8 @@ def test_reindexing_the_same_sources_confirms_instead_of_revising() -> None:
     assert unchanged.entry.revision == 1
     assert confirmation is not None
     assert confirmation.basis[0].observed_at == _AT + timedelta(days=1)
+    # A re-index names no one unless the application says who.
+    assert confirmation.confirmed_by is None
     assert changed.written
     assert entry is not None and entry.revision == 2
     assert entry.basis[0].fingerprint == "v2"

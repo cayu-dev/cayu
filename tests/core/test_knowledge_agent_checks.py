@@ -35,7 +35,10 @@ from cayu.knowledge.checks import (
 from cayu.knowledge.flag_maintenance import KnowledgeFlagMaintenance
 from cayu.knowledge.flags import list_knowledge_flags
 from cayu.knowledge.records import (
+    KNOWLEDGE_CHECKS_CONFIRMER,
+    KnowledgeActorType,
     KnowledgeBasisItem,
+    KnowledgeConfirmer,
     KnowledgeEntry,
     KnowledgeRevisionRef,
     current_knowledge_validity,
@@ -240,6 +243,10 @@ async def test_a_still_correct_answer_confirms_without_new_fingerprints(stores) 
     assert confirmation is not None
     # The model's word confirms the revision; the fingerprint stays what was recorded.
     assert [item.fingerprint for item in confirmation.basis] == ["v1"]
+    # Recorded as the checks, marked as an agent's recheck.
+    assert confirmation.confirmed_by == KnowledgeConfirmer(
+        type=KnowledgeActorType.MODEL, identity=KNOWLEDGE_CHECKS_CONFIRMER, checks=["file-notes"]
+    )
     # The agent was given the entry, what it rests on and the instruction to look again.
     prompt = model_facing_text(provider.requests[0])
     assert "rejects an order without a customer id" in prompt
