@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 import pytest
 
@@ -599,6 +600,9 @@ def test_grace_period_is_the_end_of_the_limit_not_extra_time():
         with pytest.raises(ExecutionDeadlineExceeded):
             async with HandlerTimeLimit(0.6, grace_s=0.03) as limit:
                 started = loop.time()
+                # The limit was armed on entry, a moment before ``started`` was read, so
+                # its own timer says when the hard stop is due on this clock.
+                hard_due = limit._timer.when() - started
                 while not limit.expired:
                     await asyncio.sleep(0.005)
                 soft_at = loop.time() - started
@@ -610,7 +614,9 @@ def test_grace_period_is_the_end_of_the_limit_not_extra_time():
                     hard_at = loop.time() - started
         assert limit.cancelled
         assert 0.56 <= soft_at < 0.6
-        assert 0.6 <= hard_at < 0.63
+        # Cancelled when the limit's timer came due, not a grace period later. The loop
+        # runs a timer as early as one clock tick before its time.
+        assert hard_due - time.get_clock_info("monotonic").resolution <= hard_at < 0.63
 
     asyncio.run(scenario())
 
