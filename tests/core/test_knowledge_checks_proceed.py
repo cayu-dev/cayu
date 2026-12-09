@@ -815,6 +815,37 @@ def test_without_a_notice_store_a_proposed_correction_shows_until_found_still_co
     asyncio.run(run())
 
 
+def test_a_check_left_running_publishes_its_correction_when_set_to_correct() -> None:
+    async def run() -> None:
+        store, notices = await _store(), InMemoryNoticeStore()
+        gate = Gate(
+            KnowledgeCheckVerdict.wrong(
+                "catalog_row_removed",
+                _EVIDENCE,
+                title="Product delisted",
+                correction=KnowledgeCorrection(text="SKU 4411 is no longer sold."),
+            )
+        )
+        checks = KnowledgeChecks([gate.check()], while_rechecking="proceed", wrong="correct")
+        binding = KnowledgeCheckBinding(checks, notices=notices)
+        notes = await _notes(store, binding, [RETURNS])
+        # Shown as it was, marked: the check is still running.
+        assert notes.check_state(RETURNS) == "rechecking"
+        gate.opened.set()
+        await _settled(checks)
+        # The background run raised the flag on the revision it judged, then published
+        # the correction as the next revision, as a waited use does.
+        assert [flag.reason for flag in await list_knowledge_flags(notices)] == [
+            "catalog_row_removed"
+        ]
+        current = await store.get_entry("returns", access_scope=_SCOPE)
+        assert (current.revision, current.text) == (2, "SKU 4411 is no longer sold.")
+        later = await _notes(store, binding, [RETURNS], session_id="session_2")
+        assert later.wrong[RETURNS].correction == "SKU 4411 is no longer sold."
+
+    asyncio.run(run())
+
+
 def test_with_flags_hidden_the_note_promises_no_later_mark() -> None:
     async def run() -> None:
         store, notices = await _store(), InMemoryNoticeStore()

@@ -632,6 +632,13 @@ def _print_correction(correction: object) -> None:
     if not isinstance(correction, dict):
         return
     found = cast("dict[str, Any]", correction)
+    if found.get("state") == "applied":
+        print(
+            f"A check ({terminal_safe(str(found.get('check_id')))}) corrected it without "
+            f"review: its correction is revision {terminal_safe(str(found.get('revision')))} "
+            "of the entry. `cayu knowledge edit` changes it like any revision."
+        )
+        return
     if not isinstance(found.get("entry_id"), str):
         return
     entry_id = terminal_safe(found["entry_id"])
@@ -647,6 +654,7 @@ def _print_correction(correction: object) -> None:
             f"A check proposed a correction, {entry_id}, which was kept: it is the entry's "
             "next revision."
         )
+        print("A person reviewed and kept it.")
     elif state == "dropped":
         print(
             f"A check proposed a correction, {entry_id}, which was dropped; it isn't proposed "

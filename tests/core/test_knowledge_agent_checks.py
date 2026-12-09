@@ -722,3 +722,134 @@ async def test_a_cap_must_bound_each_recheck() -> None:
     }
     with pytest.raises(TypeError, match="cap"):
         agent_knowledge_check(**without_cap)
+
+
+# ---------------------------------------------------------------------------
+# A correction the recheck agent gives
+# ---------------------------------------------------------------------------
+
+_CORRECTED = "parse_order() in example/orders.py fills in a guest id for an order without one."
+
+
+def _wrong_with(corrected: Any, basis: Any = None) -> list:
+    output: dict[str, Any] = {
+        "outcome": "wrong",
+        "reason": "parse_order() now accepts an order without a customer id.",
+        "evidence": "example/orders.py fills in a guest id instead of rejecting.",
+        "corrected_text": corrected,
+    }
+    if basis is not None:
+        output["corrected_basis"] = basis
+    return [
+        ModelStreamEvent.tool_call(
+            id="verdict", name=STRUCTURED_OUTPUT_TOOL_NAME, arguments={"output": output}
+        ),
+        ModelStreamEvent.completed(USAGE),
+    ]
+
+
+async def test_a_correction_from_a_recheck_is_only_proposed(stores) -> None:
+    from cayu.knowledge.corrections import (
+        KNOWLEDGE_CORRECTION_METADATA_KEY,
+        knowledge_correction_id,
+    )
+
+    knowledge, notices = stores
+    await knowledge.create_entry(_entry(), access_scope=SCOPE)
+    app = _app(_scripted(_wrong_with(_CORRECTED)))
+    # Even with the registry correcting directly, a model's correction goes to review.
+    await _pass(knowledge, notices, KnowledgeChecks([_check(app)], wrong="correct")).run()
+
+    current = await knowledge.get_entry("parse-note", access_scope=SCOPE)
+    assert current.revision == 1
+    ref = KnowledgeRevisionRef(entry_id="parse-note", revision=1)
+    proposal = await knowledge.get_entry(
+        knowledge_correction_id(ref, "function_changed"), access_scope=SCOPE
+    )
+    assert proposal.status is KnowledgeStatus.PENDING and proposal.text == _CORRECTED
+    [session] = await _recheck_sessions(app)
+    assert proposal.metadata[KNOWLEDGE_CORRECTION_METADATA_KEY]["session_id"] == session.id
+    # It rests on what the entry rested on, without fingerprints: the model gave none.
+    assert [(item.reference, item.fingerprint) for item in proposal.basis] == [
+        ("example/orders.py", None)
+    ]
+
+
+@pytest.mark.parametrize("rule", ["correct", "policy"])
+async def test_a_check_allowed_to_correct_directly_follows_the_registry(rule) -> None:
+    from cayu.knowledge._flag_settlement import KNOWLEDGE_EDIT_METADATA_KEY
+    from cayu.knowledge.activation_contracts import (
+        KnowledgeActivationDecision,
+        KnowledgeActivationDisposition,
+        KnowledgeActivationSource,
+        KnowledgeGovernanceConfig,
+        KnowledgeGovernanceMode,
+    )
+
+    asked: list[Any] = []
+
+    class Activate:
+        async def decide_activation(self, request):
+            asked.append(request)
+            return KnowledgeActivationDecision(
+                request_sha256=request.fingerprint,
+                disposition=KnowledgeActivationDisposition.ACTIVATE,
+                policy_identity="example-policy",
+                policy_version="1",
+                code="ok",
+            )
+
+    knowledge, notices = InMemoryKnowledgeStore(), InMemoryNoticeStore()
+    await knowledge.create_entry(_entry(), access_scope=SCOPE)
+    basis = [{"kind": "file", "reference": "example/orders.py"}]
+    app = _app(_scripted(_wrong_with(_CORRECTED, basis)))
+    check = _check(app, correct_directly=True)
+    options: dict[str, Any] = (
+        {"wrong": "correct"}
+        if rule == "correct"
+        else {
+            "governance": KnowledgeGovernanceConfig(
+                mode=KnowledgeGovernanceMode.AUTONOMOUS,
+                policy_identity="example-policy",
+                policy_version="1",
+            ),
+            "activation_policy": Activate(),
+        }
+    )
+    await _pass(knowledge, notices, KnowledgeChecks([check], **options)).run()
+
+    current = await knowledge.get_entry("parse-note", access_scope=SCOPE)
+    assert (current.revision, current.text) == (2, _CORRECTED)
+    [session] = await _recheck_sessions(app)
+    recorded = current.metadata[KNOWLEDGE_EDIT_METADATA_KEY]["correction"]
+    assert recorded["session_id"] == session.id
+    assert [(item.reference, item.fingerprint) for item in current.basis] == [
+        ("example/orders.py", None)
+    ]
+    if rule == "policy":
+        # Asked as for a note the model writes itself.
+        [request] = asked
+        assert request.source is KnowledgeActivationSource.MODEL_TOOL
+
+
+async def test_a_correction_past_the_bounds_is_not_used() -> None:
+    from cayu.knowledge.agent_checks import MAX_AGENT_CORRECTION_TEXT_BYTES
+    from cayu.knowledge.corrections import knowledge_correction_id
+
+    knowledge, notices = InMemoryKnowledgeStore(), InMemoryNoticeStore()
+    await knowledge.create_entry(_entry(), access_scope=SCOPE)
+    too_long = "x" * (MAX_AGENT_CORRECTION_TEXT_BYTES + 1)
+    too_many = [{"kind": "file", "reference": f"f{index}"} for index in range(100)]
+    for corrected, basis in ((too_long, None), (_CORRECTED, too_many)):
+        app = _app(_scripted(_wrong_with(corrected, basis)))
+        await _pass(knowledge, notices, KnowledgeChecks([_check(app)])).run()
+    # The flag is raised; no correction is proposed or written.
+    [flag] = await list_knowledge_flags(notices)
+    assert flag.ref == KnowledgeRevisionRef(entry_id="parse-note", revision=1)
+    assert (await knowledge.get_entry("parse-note", access_scope=SCOPE)).revision == 1
+    assert (
+        await knowledge.get_entry(
+            knowledge_correction_id(flag.ref, "function_changed"), access_scope=SCOPE
+        )
+        is None
+    )

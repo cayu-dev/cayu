@@ -34,6 +34,9 @@ withheld when the application asks for it: with ``KnowledgeChecks(wrong="propose
 default, while a correction the check proposed waits for review the model reads the
 proposed text in its place, marked as unreviewed (:data:`KNOWLEDGE_WRONG_PREFIX`); with
 ``wrong="withhold"`` the revision is listed without its text until the flag is settled.
+A revision a check's correction replaced without review (``wrong="correct"``, or the
+application's rule) is withheld the same way, with the entry's corrected text in its place
+(:data:`KNOWLEDGE_CORRECTED_INFIX`), while that correction is the current revision.
 
 A reader can also mark the revisions that say nothing they rest on
 (:data:`KNOWLEDGE_UNRECHECKABLE_NOTE`), off by default: the tools' and recall's
@@ -54,15 +57,19 @@ from types import MappingProxyType
 from typing import Any
 
 from cayu.knowledge.checks import (
+    DEFAULT_KNOWLEDGE_CHECK_FLAG_TITLE,
     MAX_KNOWLEDGE_CHECKS_PER_USE,
     KnowledgeAtUseVerdicts,
     KnowledgeCheckBinding,
     check_knowledge_at_use,
     current_knowledge_checks,
 )
-from cayu.knowledge.corrections import pending_knowledge_correction
+from cayu.knowledge.corrections import (
+    knowledge_correction_applied,
+    pending_knowledge_correction,
+)
 from cayu.knowledge.flags import KnowledgeFlag, current_knowledge_flags
-from cayu.knowledge.records import KnowledgeEntry, KnowledgeRevisionRef
+from cayu.knowledge.records import KnowledgeEntry, KnowledgeRevisionRef, KnowledgeStatus
 from cayu.notices import NoticeStore
 
 #: What the model reads after results that carry an open knowledge flag.
@@ -121,6 +128,11 @@ KNOWLEDGE_WRONG_WITHHELD_SUFFIX = ". Its text is not shown until the flag is set
 KNOWLEDGE_CORRECTION_INFIX = (
     ". Use this correction instead; a check proposed it and nobody has reviewed it yet: "
 )
+#: What comes between the flag's title and the corrected text on that line when a check
+#: published its correction as the entry's next revision.
+KNOWLEDGE_CORRECTED_INFIX = (
+    ". A check corrected it without review; this is what the entry says now: "
+)
 #: How long one lookup may take before the knowledge is shown without its flags.
 DEFAULT_KNOWLEDGE_FLAG_LOOKUP_SECONDS = 2.0
 #: Most flags shown for one revision; the rest are counted.
@@ -139,6 +151,7 @@ MAX_KNOWLEDGE_WRONG_LINE_BYTES = (
     + max(
         len(KNOWLEDGE_WRONG_WITHHELD_SUFFIX.encode("utf-8")),
         len(KNOWLEDGE_CORRECTION_INFIX.encode("utf-8")) + MAX_SHOWN_CORRECTION_TEXT_BYTES,
+        len(KNOWLEDGE_CORRECTED_INFIX.encode("utf-8")) + MAX_SHOWN_CORRECTION_TEXT_BYTES,
     )
 )
 
@@ -180,6 +193,9 @@ class KnowledgeWrongNote:
     proposal_id: str | None = None
     #: The proposal's revision, so a lookup can record the exact correction it showed.
     proposal_revision: int | None = None
+    #: The revision the correction became, when a check published it without review;
+    #: ``correction`` is then that revision's text.
+    corrected_revision: int | None = None
 
     def line(self, redact: Callable[[str], str] | None = None) -> str:
         """The line standing in for the revision's text, with ``redact`` applied to the
@@ -191,7 +207,11 @@ class KnowledgeWrongNote:
             return line + KNOWLEDGE_WRONG_WITHHELD_SUFFIX
         return (
             line
-            + KNOWLEDGE_CORRECTION_INFIX
+            + (
+                KNOWLEDGE_CORRECTION_INFIX
+                if self.corrected_revision is None
+                else KNOWLEDGE_CORRECTED_INFIX
+            )
             + _bounded(clean(self.correction), MAX_SHOWN_CORRECTION_TEXT_BYTES)
         )
 
@@ -277,6 +297,9 @@ class KnowledgeUseNotes:
         note = self.wrong.get(ref)
         if self.quiet or note is None or note.correction is None:
             return None
+        if note.corrected_revision is not None:
+            # A check published it: the text shown is that revision of the same entry.
+            return KnowledgeRevisionRef(entry_id=ref.entry_id, revision=note.corrected_revision)
         if note.proposal_id is None or note.proposal_revision is None:
             return None
         return KnowledgeRevisionRef(entry_id=note.proposal_id, revision=note.proposal_revision)
@@ -499,7 +522,7 @@ async def knowledge_use_notes(
             listed += [flag for flag in raised if flag.reason not in known]
     display = binding.checks.unchecked
     unchecked = frozenset(verdicts.unchecked)
-    wrong = await _wrong_notes(binding, verdicts, knowledge, timeout_seconds)
+    wrong = await _wrong_notes(binding, verdicts, knowledge, timeout_seconds, wanted)
     return KnowledgeUseNotes(
         flags=MappingProxyType(_shown(shown)),
         flags_unavailable=unavailable,
@@ -516,14 +539,24 @@ async def _wrong_notes(
     verdicts: KnowledgeAtUseVerdicts,
     knowledge: Any,
     timeout_seconds: float,
+    wanted: list[KnowledgeRevisionRef],
 ) -> dict[KnowledgeRevisionRef, KnowledgeWrongNote]:
-    """The revisions with an open flag a registered check raised that are withheld for it.
+    """The revisions withheld because a check found them wrong, and what stands in for
+    their text.
 
-    The flags are those the checks read and raised, whether or not flags are shown. With
-    ``wrong="withhold"`` every such revision is. With ``"propose"`` only one with a
-    correction waiting for review is, and the correction is shown in its place; the
-    proposals are read in the reader's scope, at most ``MAX_KNOWLEDGE_CHECKS_PER_USE`` of
-    them, within ``timeout_seconds``. A failed or slow read withholds nothing: the
+    A revision a check's correction replaced without review is withheld whatever the
+    setting, with the entry's current text in its place, while that correction is the
+    entry's current revision: read from the entry's own record (the corrected revision
+    says which revision it corrected), so it holds after the old revision's flag is
+    settled, for a read of that older revision or a recall frozen before the correction.
+    The current revision the checks read is used; the others are read again.
+
+    Otherwise, by the open flags a registered check raised, whether or not flags are
+    shown: with ``wrong="withhold"`` every such revision is withheld; otherwise only one
+    with a correction waiting for review, the correction shown in its place.
+
+    Reads are in the reader's scope, at most ``MAX_KNOWLEDGE_CHECKS_PER_USE`` of each kind,
+    together within ``timeout_seconds``. A failed or slow read withholds nothing: the
     revision shows with its flag, as without a correction.
     """
 
@@ -534,33 +567,58 @@ async def _wrong_notes(
             for flag in listed:
                 if flag.status == "open" and flag.reason in owned:
                     found.setdefault(ref, {}).setdefault(flag.reason, flag)
-    if not found:
-        return {}
-    if binding.checks.wrong == "withhold":
-        return {
-            ref: KnowledgeWrongNote(title=flags[min(flags)].title) for ref, flags in found.items()
-        }
-    pairs = [(ref, flags[reason]) for ref, flags in found.items() for reason in sorted(flags)]
-    pairs = pairs[:MAX_KNOWLEDGE_CHECKS_PER_USE]
+    pairs = (
+        []
+        if binding.checks.wrong == "withhold"
+        else [(ref, flags[reason]) for ref, flags in found.items() for reason in sorted(flags)]
+    )[:MAX_KNOWLEDGE_CHECKS_PER_USE]
+    looked_at = wanted[:MAX_KNOWLEDGE_CHECKS_PER_USE]
     limit = asyncio.Semaphore(binding.checks.max_concurrency)
 
-    async def read(ref: KnowledgeRevisionRef, flag: KnowledgeFlag) -> Any:
+    async def proposed(ref: KnowledgeRevisionRef, flag: KnowledgeFlag) -> Any:
         async with limit:
             return await pending_knowledge_correction(knowledge, ref, flag.reason)
 
+    async def now_current(ref: KnowledgeRevisionRef) -> Any:
+        if ref in verdicts.current:
+            return verdicts.current[ref]
+        async with limit:
+            return await knowledge.get_entry(ref.entry_id)
+
     try:
         async with asyncio.timeout(timeout_seconds):
-            proposals = await asyncio.gather(
-                *(read(ref, flag) for ref, flag in pairs), return_exceptions=True
+            read = await asyncio.gather(
+                *(now_current(ref) for ref in looked_at),
+                *(proposed(ref, flag) for ref, flag in pairs),
+                return_exceptions=True,
             )
     except TimeoutError:
-        _LOG.warning("Proposed knowledge corrections could not be read in time.")
-        return {}
+        _LOG.warning("Knowledge corrections could not be read in time.")
+        read = [None] * (len(looked_at) + len(pairs))
+    for value in read:
+        if isinstance(value, asyncio.CancelledError):
+            raise value
+    currents, proposals = read[: len(looked_at)], read[len(looked_at) :]
     notes: dict[KnowledgeRevisionRef, KnowledgeWrongNote] = {}
+    for ref, entry in zip(looked_at, currents, strict=True):
+        if not isinstance(entry, KnowledgeEntry) or entry.status is not KnowledgeStatus.ACTIVE:
+            continue
+        applied = knowledge_correction_applied(entry)
+        if applied is None or applied.corrected != ref:
+            continue
+        flags = found.get(ref, {})
+        title = applied.title or (flags[applied.reason].title if applied.reason in flags else None)
+        notes[ref] = KnowledgeWrongNote(
+            title=title or DEFAULT_KNOWLEDGE_CHECK_FLAG_TITLE,
+            correction=entry.text,
+            corrected_revision=entry.revision,
+        )
+    if binding.checks.wrong == "withhold":
+        for ref, flags in found.items():
+            notes.setdefault(ref, KnowledgeWrongNote(title=flags[min(flags)].title))
+        return notes
     for (ref, flag), proposal in zip(pairs, proposals, strict=True):
         if isinstance(proposal, BaseException):
-            if isinstance(proposal, asyncio.CancelledError):
-                raise proposal
             _LOG.warning(
                 "A proposed correction of %s@%d could not be read: %s",
                 ref.entry_id,
@@ -568,13 +626,14 @@ async def _wrong_notes(
                 type(proposal).__name__,
             )
             continue
-        if proposal is not None and ref not in notes:
-            notes[ref] = KnowledgeWrongNote(
-                title=flag.title,
-                correction=proposal.text,
-                proposal_id=proposal.id,
-                proposal_revision=proposal.revision,
-            )
+        if proposal is None or ref in notes:
+            continue
+        notes[ref] = KnowledgeWrongNote(
+            title=flag.title,
+            correction=proposal.text,
+            proposal_id=proposal.id,
+            proposal_revision=proposal.revision,
+        )
     return notes
 
 
@@ -641,6 +700,7 @@ def knowledge_flag_lines(titles_and_texts: Iterable[tuple[str, str | None]]) -> 
 __all__ = [
     "DEFAULT_KNOWLEDGE_FLAG_LOOKUP_SECONDS",
     "KNOWLEDGE_CHECK_LINES",
+    "KNOWLEDGE_CORRECTED_INFIX",
     "KNOWLEDGE_CORRECTION_INFIX",
     "KNOWLEDGE_FLAGS_UNAVAILABLE_NOTE",
     "KNOWLEDGE_FLAG_NOTE",

@@ -748,7 +748,8 @@ def test_after_a_keep_the_check_judges_the_new_revision_on_its_own() -> None:
     async def run():
         store = await _store()
         notices = InMemoryNoticeStore()
-        checks = KnowledgeChecks([Renamed().check()])
+        check = Renamed()
+        checks = KnowledgeChecks([check.check()])
         await _notes(store, checks, notices)
         await _workflow(store).approve(
             knowledge_correction_id(NOTE, REASON),
@@ -756,6 +757,9 @@ def test_after_a_keep_the_check_judges_the_new_revision_on_its_own() -> None:
             reviewer_identity="person-two",
             reviewer_version="1",
         )
+        # A correction that says what the kept revision says would change nothing, so it
+        # is never written; this one says something else.
+        check.correction = KnowledgeCorrection(text=_OLD)
         producer = knowledge_check_producer(
             checks, store, notices, namespace="default", access_scope=_SCOPE
         )

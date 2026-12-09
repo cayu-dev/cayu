@@ -23,13 +23,23 @@ as applied (:data:`KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION`). While it waits it 
 same audience and retention as the revision it corrects. A proposal is written and read
 through the access scope of whoever found the revision wrong: a reader whose scope admits
 no pending entries can't write one or see it.
+
+With ``KnowledgeChecks(wrong="correct")``, or where the application's rule for new
+knowledge keeps it without review, the correction skips the proposal: it is published at
+once as the entry's next revision, the same edit a keep makes, in the check's name
+(:func:`apply_knowledge_correction`), through the same scope. The edit records what it
+corrected (:func:`knowledge_correction_applied`). A check doesn't publish over its own
+published correction with nothing it rests on changed (:func:`repeats_own_correction`);
+that goes to review as a proposal for the new revision.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
+from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -45,7 +55,12 @@ from cayu.knowledge.records import (
 )
 
 if TYPE_CHECKING:
+    from cayu.knowledge.activation_contracts import (
+        KnowledgeActivationDisposition,
+        KnowledgeGovernanceConfig,
+    )
     from cayu.knowledge.checks import KnowledgeCorrection
+    from cayu.knowledge.governance import KnowledgeActivationPolicy
     from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
 
 #: Where a proposed correction records what it corrects.
@@ -93,6 +108,23 @@ def knowledge_correction_target(entry: KnowledgeEntry) -> tuple[KnowledgeRevisio
     return ref, reason
 
 
+def _dated_basis(correction: KnowledgeCorrection, at: datetime) -> list[KnowledgeBasisItem] | None:
+    """The correction's basis dated ``at``, or ``None`` when the check gave none."""
+
+    if correction.basis is None:
+        return None
+    # Dated by the runner, as a confirmation's refreshed items are; the check never says when.
+    return [
+        KnowledgeBasisItem(
+            kind=item.kind,
+            reference=item.reference,
+            fingerprint=item.fingerprint,
+            observed_at=at,
+        )
+        for item in correction.basis
+    ]
+
+
 def build_knowledge_correction(
     entry: KnowledgeEntry,
     correction: KnowledgeCorrection,
@@ -108,19 +140,9 @@ def build_knowledge_correction(
     from cayu.storage.knowledge_indexer import KnowledgeIndexer, KnowledgeIndexRequest
 
     ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
-    if correction.basis is None:
+    basis = _dated_basis(correction, at)
+    if basis is None:
         basis = list(validity_for_new_text(entry)["basis"])
-    else:
-        # Dated by the runner, as a confirmation's refreshed items are; the check never says when.
-        basis = [
-            KnowledgeBasisItem(
-                kind=item.kind,
-                reference=item.reference,
-                fingerprint=item.fingerprint,
-                observed_at=at,
-            )
-            for item in correction.basis
-        ]
     built = KnowledgeIndexer().build(
         KnowledgeIndexRequest(
             text=correction.text,
@@ -147,6 +169,7 @@ def build_knowledge_correction(
                     "check_id": check_id,
                     "evidence": evidence.model_dump(mode="json"),
                     "proposed_at": at.isoformat(),
+                    **_written_in(correction),
                 }
             },
             basis=basis,
@@ -199,6 +222,320 @@ async def propose_knowledge_correction(
     return True
 
 
+def _written_in(correction: KnowledgeCorrection) -> dict[str, Any]:
+    """The recheck session whose model wrote the correction, when one did."""
+
+    return {} if correction.session_id is None else {"session_id": correction.session_id}
+
+
+async def apply_knowledge_correction(
+    knowledge: Any,
+    entry: KnowledgeEntry,
+    correction: KnowledgeCorrection,
+    *,
+    reason: str,
+    check_id: str,
+    evidence: KnowledgeContradictionEvidence,
+    at: datetime,
+    activation: dict[str, Any] | None = None,
+    title: str | None = None,
+) -> bool:
+    """Publish ``correction`` as ``entry``'s next revision at once, through ``knowledge``
+    (a store bound to the finder's scope), as the check that found it: the same edit a
+    person's keep of a proposal makes (``revise_knowledge_entry``), fenced to the revision
+    the check judged, with the check's basis dated ``at``. The edit records what it
+    corrected (:func:`knowledge_correction_applied` reads it), the title of the check's
+    flag (``title``) and, when the application's rule for new knowledge decided it, that
+    decision (``activation``).
+
+    True when it was published. Never raises but for cancellation: an edit that is refused
+    (the entry changed or was archived meanwhile, a scope that can't write it, a basis the
+    store requires and neither the correction nor the revision gives, a text too long) is
+    logged, and the flag stands alone.
+    """
+
+    from cayu.knowledge._flag_settlement import KnowledgeSettlementRefused, revise_knowledge_entry
+
+    record = _applied_record(
+        entry, correction, reason, check_id, evidence, at, activation, title=title
+    )
+    try:
+        await revise_knowledge_entry(
+            knowledge,
+            entry,
+            text=correction.text,
+            title=correction.title,
+            expected_revision=entry.revision,
+            by=f"{KNOWLEDGE_CORRECTION_AUTHOR_PREFIX}{check_id}",
+            basis=_dated_basis(correction, at),
+            correction=record,
+        )
+    except KnowledgeSettlementRefused as refused:
+        _LOG.info(
+            "Knowledge check %r found %s@%d wrong but couldn't publish its correction (%s): %s",
+            check_id,
+            entry.id,
+            entry.revision,
+            refused.kind,
+            str(refused).splitlines()[0],
+        )
+        return False
+    except Exception as error:
+        # A store or scope that refuses the write some other way: the flag stands alone.
+        _LOG.info(
+            "Knowledge check %r found %s@%d wrong but couldn't publish its correction: %s",
+            check_id,
+            entry.id,
+            entry.revision,
+            type(error).__name__,
+        )
+        return False
+    return True
+
+
+def _applied_record(
+    entry: KnowledgeEntry,
+    correction: KnowledgeCorrection,
+    reason: str,
+    check_id: str,
+    evidence: KnowledgeContradictionEvidence,
+    at: datetime,
+    activation: dict[str, Any] | None = None,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """What the edit a check's correction makes records beside who edited."""
+
+    record: dict[str, Any] = {
+        "applied_by": "check",
+        "check_id": check_id,
+        "revision": entry.revision,
+        "reason": reason,
+        "evidence": evidence.model_dump(mode="json"),
+        "found_at": at.isoformat(),
+        **_written_in(correction),
+    }
+    if title is not None:
+        # The flag's title, so the corrected revision can say why after the flag settles.
+        record["title"] = title
+    if activation is not None:
+        record["activation"] = activation
+    return record
+
+
+async def decide_knowledge_correction(
+    knowledge: Any,
+    entry: KnowledgeEntry,
+    correction: KnowledgeCorrection,
+    *,
+    reason: str,
+    check_id: str,
+    evidence: KnowledgeContradictionEvidence,
+    at: datetime,
+    governance: KnowledgeGovernanceConfig,
+    activation_policy: KnowledgeActivationPolicy | None,
+) -> tuple[KnowledgeActivationDisposition, dict[str, Any]] | None:
+    """Ask the application's rule for new knowledge (``governance`` and its
+    ``activation_policy``, as its knowledge tools are given them) whether ``correction``
+    of ``entry`` may be published without review.
+
+    The policy is shown the exact revision the correction would become, as a pending
+    candidate, from the source a model's note has when a model wrote the correction
+    (``KnowledgeCorrection.session_id``) and the curator's otherwise: a check is the
+    application's own code. Its scope is the finder's. Returns the disposition and what
+    the edit records of it, or ``None`` when the rule couldn't be asked or failed: the
+    finder's scope isn't known, the candidate can't be built, or the policy failed,
+    timed out or answered out of turn. Then the correction is proposed.
+    """
+
+    from cayu.knowledge._flag_settlement import _build_revision, _successor
+    from cayu.knowledge.activation_contracts import (
+        KnowledgeActivationSource,
+        prepare_knowledge_activation_request,
+    )
+    from cayu.knowledge.governance import decide_knowledge_activation
+    from cayu.knowledge.scopes import KnowledgeAccessScope
+
+    bound = getattr(knowledge, "bound_access_scope", None)
+    scope = bound() if callable(bound) else None
+    if not isinstance(scope, KnowledgeAccessScope):
+        return None
+    ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
+    try:
+        candidate, chunks = _successor(
+            entry,
+            _build_revision(entry, correction.text, correction.title),
+            f"{KNOWLEDGE_CORRECTION_AUTHOR_PREFIX}{check_id}",
+            basis=_dated_basis(correction, at),
+            correction=_applied_record(entry, correction, reason, check_id, evidence, at),
+        )
+        request = prepare_knowledge_activation_request(
+            candidate,
+            chunks,
+            access_scope=scope,
+            operation_id=f"knowledge-correction:{knowledge_correction_id(ref, reason)}",
+            governance_mode=governance.mode,
+            source=(
+                KnowledgeActivationSource.CURATOR
+                if correction.session_id is None
+                else KnowledgeActivationSource.MODEL_TOOL
+            ),
+            expected_revision=entry.revision,
+        )
+        authority = await decide_knowledge_activation(
+            request, config=governance, policy=activation_policy
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        _LOG.info(
+            "The rule for new knowledge couldn't decide %r's correction of %s@%d, so it is "
+            "proposed: %s",
+            check_id,
+            entry.id,
+            entry.revision,
+            getattr(error, "code", type(error).__name__),
+        )
+        return None
+    decision = authority.decision
+    return decision.disposition, {
+        "policy_identity": decision.policy_identity,
+        "policy_version": decision.policy_version,
+        "code": decision.code,
+    }
+
+
+@dataclass(frozen=True)
+class KnowledgeCorrectionApplied:
+    """What a revision a check published without review corrected: the revision it
+    replaced, the flag's reason and the check."""
+
+    corrected: KnowledgeRevisionRef
+    reason: str
+    check_id: str
+    #: The title of the flag the check raised, when the record has it.
+    title: str | None = None
+
+
+def knowledge_correction_applied(entry: KnowledgeEntry) -> KnowledgeCorrectionApplied | None:
+    """What ``entry``'s revision corrected, when a check's correction published it
+    without review (:func:`apply_knowledge_correction`); ``None`` for any other revision,
+    a person's keep of a proposal among them. Read from the revision's own edit record,
+    which a later revision carries over, so only the revision right after the one it
+    corrected counts."""
+
+    from cayu.knowledge._flag_settlement import KNOWLEDGE_EDIT_METADATA_KEY
+
+    edit = entry.metadata.get(KNOWLEDGE_EDIT_METADATA_KEY)
+    record = edit.get("correction") if isinstance(edit, dict) else None
+    if not isinstance(edit, dict) or not isinstance(record, dict):
+        return None
+    check_id, revision, reason = (
+        record.get("check_id"),
+        record.get("revision"),
+        record.get("reason"),
+    )
+    if (
+        record.get("applied_by") != "check"
+        or type(check_id) is not str
+        or type(revision) is not int
+        or type(reason) is not str
+        or revision != entry.revision - 1
+        or edit.get("previous_revision") != revision
+        or edit.get("edited_by") != f"{KNOWLEDGE_CORRECTION_AUTHOR_PREFIX}{check_id}"
+    ):
+        return None
+    title = record.get("title")
+    return KnowledgeCorrectionApplied(
+        corrected=KnowledgeRevisionRef(entry_id=entry.id, revision=revision),
+        reason=reason,
+        check_id=check_id,
+        title=title if isinstance(title, str) else None,
+    )
+
+
+def repeats_own_correction(
+    entry: KnowledgeEntry, check_id: str, correction: KnowledgeCorrection
+) -> bool:
+    """Whether publishing ``correction`` of ``entry`` would replace a revision this same
+    check's correction published without showing that what it rests on changed since.
+    Such a correction is proposed for review instead, so a check that flips between two
+    answers writes no revision on every run.
+
+    A revision no check's correction published, or another check's, never counts. For the
+    check's own, a change is shown only by a source both name (the same kind and
+    reference) with a fingerprint on each side, and the two differ: the source the
+    revision was written from has changed. Anything else counts as nothing changed: no
+    basis in the correction, no fingerprints on either side, the same fingerprints, or
+    other sources named (a list of sources that changes proves nothing about them).
+    """
+
+    applied = knowledge_correction_applied(entry)
+    if applied is None or applied.check_id != check_id:
+        return False
+    written = {(item.kind, item.reference): item.fingerprint for item in entry.basis}
+    for item in correction.basis or ():
+        before = written.get((item.kind, item.reference))
+        if before is not None and item.fingerprint is not None and before != item.fingerprint:
+            return False
+    return True
+
+
+async def applied_knowledge_correction(
+    knowledge: Any, ref: KnowledgeRevisionRef, reason: str
+) -> KnowledgeEntry | None:
+    """The revision a check's correction of ``ref`` for ``reason`` became, while it is the
+    entry's current, kept revision, read through ``knowledge`` in the reader's scope;
+    ``None`` otherwise."""
+
+    found = await knowledge.get_entry(ref.entry_id)
+    if not isinstance(found, KnowledgeEntry) or found.status is not KnowledgeStatus.ACTIVE:
+        return None
+    applied = knowledge_correction_applied(found)
+    if applied is None or (applied.corrected, applied.reason) != (ref, reason):
+        return None
+    return found
+
+
+async def knowledge_correction_proposed(
+    knowledge: Any, ref: KnowledgeRevisionRef, reason: str
+) -> bool | None:
+    """Whether a correction was proposed for ``ref`` and ``reason``, whatever became of it
+    (waiting, kept or dropped), read as a reviewer of the finder's scope reads it: that
+    scope plus its archived entries (``knowledge_review_scope``), so a person's drop is
+    seen by a finder whose own scope admits no archived entries.
+
+    ``None`` when that can't be told: ``knowledge`` has no review read, the review scope
+    admits no pending entries (a waiting proposal would be out of sight), or the read
+    failed. A caller then treats the correction as one a person may have.
+    """
+
+    from cayu.knowledge.scopes import KnowledgeAccessScope, knowledge_review_scope
+
+    bound = getattr(knowledge, "bound_access_scope", None)
+    scope = bound() if callable(bound) else None
+    read = getattr(knowledge, "get_review_entry", None)
+    if not isinstance(scope, KnowledgeAccessScope) or not callable(read):
+        return None
+    if KnowledgeStatus.PENDING not in knowledge_review_scope(scope).allowed_statuses:
+        return None
+    try:
+        found = await read(knowledge_correction_id(ref, reason))
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        _LOG.info(
+            "Corrections proposed for %s@%d couldn't be read: %s",
+            ref.entry_id,
+            ref.revision,
+            type(error).__name__,
+        )
+        return None
+    return isinstance(found, KnowledgeEntry) and knowledge_correction_target(found) == (
+        ref,
+        reason,
+    )
+
+
 async def pending_knowledge_correction(
     knowledge: Any, ref: KnowledgeRevisionRef, reason: str
 ) -> KnowledgeEntry | None:
@@ -218,9 +555,16 @@ __all__ = [
     "KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION",
     "KNOWLEDGE_CORRECTION_AUTHOR_PREFIX",
     "KNOWLEDGE_CORRECTION_METADATA_KEY",
+    "KnowledgeCorrectionApplied",
+    "applied_knowledge_correction",
+    "apply_knowledge_correction",
     "build_knowledge_correction",
+    "decide_knowledge_correction",
+    "knowledge_correction_applied",
     "knowledge_correction_id",
+    "knowledge_correction_proposed",
     "knowledge_correction_target",
     "pending_knowledge_correction",
     "propose_knowledge_correction",
+    "repeats_own_correction",
 ]

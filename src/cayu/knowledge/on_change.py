@@ -51,9 +51,9 @@ from cayu.knowledge.checks import (
     _disagree,
     _finding,
     _partition,
-    _propose,
     _run_checks,
     _seconds,
+    _settle_corrections,
     _validity,
     scoped_knowledge_reader,
 )
@@ -333,13 +333,19 @@ class _ChangeRun:
         ran = list(zip(applicable, verdicts, strict=True))
         settled = not failed and not _disagree(ran, subject.ref)
         flagged = False
+        # A revision replaced meanwhile, by someone else, isn't flagged; its successor is
+        # unconfirmed. Asked once, before this run writes anything: a correction it
+        # publishes replaces the revision too, and the other verdicts still stand.
+        if (
+            any(verdict.outcome == "wrong" for verdict in verdicts)
+            and await self._current(entry) is None
+        ):
+            return "replaced"
+        wrong = []
         for check, verdict in ran:
             if verdict.outcome == "cannot_tell":
                 settled = False
             elif verdict.outcome == "wrong":
-                # A revision replaced meanwhile isn't flagged; its successor is unconfirmed.
-                if await self._current(entry) is None:
-                    return "replaced"
                 finding = _finding(check, subject.ref, verdict)
                 flag = await raise_knowledge_flag(
                     self.notices,
@@ -352,7 +358,10 @@ class _ChangeRun:
                 # A person's "still correct" on this reason counts as the check saying so.
                 if flag.status != "acknowledged":
                     flagged = True
-                    await _propose(self.checks, self.reader, entry, check, verdict, self.now)
+                    wrong.append((check, verdict))
+        # Every wrong verdict is flagged on the revision first; then at most one correction
+        # replaces it, and the new revision is judged by its checks on its own next time.
+        await _settle_corrections(self.checks, self.reader, entry, wrong, self.now)
         if flagged:
             return "flagged"
         if not settled:

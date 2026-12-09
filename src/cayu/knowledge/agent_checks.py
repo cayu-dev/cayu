@@ -22,7 +22,9 @@ its own tools, and asks it to answer in a fixed structure (:data:`AGENT_RECHECK_
     app.knowledge_checks.register(check)
 
 Its answer maps onto :class:`~cayu.knowledge.checks.KnowledgeCheckVerdict`, so a
-confirmation, a flag or the "Not checked" mark follow as for any check.
+confirmation, a flag or the "Not checked" mark follow as for any check. A wrong answer may
+carry the corrected entry, which is proposed for review unless the application lets the
+check correct directly (``correct_directly``).
 
 It runs on a scheduled pass and when a source changes. At use it starts no run and counts
 as can't tell, unless the application turns it on for the check and says who pays
@@ -54,6 +56,7 @@ from cayu.knowledge.checks import (
     KnowledgeCheckFreshness,
     KnowledgeCheckSubject,
     KnowledgeCheckVerdict,
+    KnowledgeCorrection,
     KnowledgeReader,
     current_knowledge_reader,
 )
@@ -62,9 +65,12 @@ from cayu.knowledge.maintenance import (
     MAX_KNOWLEDGE_CONTRADICTION_EVIDENCE_BYTES,
     KnowledgeContradictionEvidence,
 )
+from cayu.knowledge.records import MAX_KNOWLEDGE_BASIS_ITEMS
 from cayu.messages import Message
 from cayu.sessions.records import SessionStatus
 from cayu.sessions.requests import RunRequest
+from cayu.storage.knowledge_indexer import DEFAULT_KNOWLEDGE_INDEX_ENTRY_TEXT_MAX_BYTES
+from cayu.tools.knowledge import DEFAULT_REMEMBER_KNOWLEDGE_MAX_BYTES
 from cayu.tools.policy import metadata_with_taint_labels
 
 if TYPE_CHECKING:
@@ -96,6 +102,30 @@ AGENT_RECHECK_OUTPUT = StructuredOutputSpec(
                 "type": "string",
                 "description": "What you looked at and what it shows. Required for wrong.",
             },
+            "corrected_text": {
+                "type": "string",
+                "description": (
+                    "Only for wrong, and only when what you looked at shows what the entry "
+                    "should say instead: the whole corrected entry. Leave it out otherwise."
+                ),
+            },
+            "corrected_basis": {
+                "type": "array",
+                "maxItems": MAX_KNOWLEDGE_BASIS_ITEMS,
+                "description": (
+                    "With corrected_text: the sources the corrected entry rests on, each "
+                    "by the kind and reference you looked at."
+                ),
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {"type": "string"},
+                        "reference": {"type": "string"},
+                    },
+                    "required": ["kind", "reference"],
+                    "additionalProperties": False,
+                },
+            },
         },
         "required": ["outcome", "reason", "evidence"],
         "additionalProperties": False,
@@ -108,6 +138,15 @@ DEFAULT_AGENT_RECHECK_INSTRUCTIONS = (
     "what it rests on: read the sources, do not answer from memory. Answer still_correct "
     "only when what you looked at supports it now, wrong when it no longer does (say what "
     "changed and what you found), and cannot_tell when you could not find out."
+    " When it is wrong and what you looked at shows what it should say instead, give the "
+    "corrected entry and what it rests on."
+)
+
+#: Longest corrected text a recheck agent may give, in UTF-8 bytes: the bound on a note
+#: the model writes itself (``remember_knowledge``'s default), within the bound on one
+#: entry's text.
+MAX_AGENT_CORRECTION_TEXT_BYTES = min(
+    DEFAULT_REMEMBER_KNOWLEDGE_MAX_BYTES, DEFAULT_KNOWLEDGE_INDEX_ENTRY_TEXT_MAX_BYTES
 )
 
 #: The taint label a recheck session starts with: the entry's text, which anyone who can
@@ -509,7 +548,9 @@ class AgentRecheck:
                     session_id,
                 )
                 return CANNOT_TELL
-            return KnowledgeCheckVerdict.wrong(self.reason, evidence)
+            return KnowledgeCheckVerdict.wrong(
+                self.reason, evidence, correction=_correction(output, session_id, self.check_id)
+            )
         if verdict == "still_correct":
             # The model's word confirms the revision; fingerprints come only from the
             # application's own reader, never from the model.
@@ -537,6 +578,45 @@ class AgentRecheck:
                 session_id,
                 type(error).__name__,
             )
+
+
+def _correction(
+    output: dict[str, Any], session_id: str, check_id: str
+) -> KnowledgeCorrection | None:
+    """The correction a recheck agent gave with a wrong answer, written by the model of
+    ``session_id``; ``None`` when it gave none or one past the bounds on knowledge text
+    and basis, which is logged and leaves the flag alone. The model never supplies
+    fingerprints: its basis names sources only."""
+
+    text = output.get("corrected_text")
+    if not isinstance(text, str) or not text.strip():
+        return None
+    if len(text.encode("utf-8")) > MAX_AGENT_CORRECTION_TEXT_BYTES:
+        _LOG.warning(
+            "Agent check %r gave a correction longer than %d bytes (session %s); not used.",
+            check_id,
+            MAX_AGENT_CORRECTION_TEXT_BYTES,
+            session_id,
+        )
+        return None
+    listed = output.get("corrected_basis")
+    try:
+        basis = (
+            None
+            if not listed
+            else tuple(
+                KnowledgeBasisRefresh(kind=item["kind"], reference=item["reference"])
+                for item in listed
+            )
+        )
+        return KnowledgeCorrection(text=text, basis=basis, session_id=session_id)
+    except (KeyError, TypeError, ValueError):
+        _LOG.warning(
+            "Agent check %r gave a correction it can't keep (session %s); not used.",
+            check_id,
+            session_id,
+        )
+        return None
 
 
 def _prompt(instructions: str, subject: KnowledgeCheckSubject) -> str:
@@ -588,6 +668,7 @@ def agent_knowledge_check(
     without_basis: bool = False,
     fresh_for: KnowledgeCheckFreshness | None = None,
     pinned_label_keys: Iterable[str] | None = None,
+    correct_directly: bool = False,
     at_use: KnowledgeRecheckPayer | None = None,
     at_use_wait_seconds: float | None = None,
 ) -> KnowledgeCheck:
@@ -622,6 +703,12 @@ def agent_knowledge_check(
     reads, recall and writes see only what a session with those labels would. An entry
     without one of them isn't rechecked and counts as can't tell. ``fresh_for`` can't be
     ``"every_use"``. The other arguments are those of ``KnowledgeCheck``.
+
+    A wrong answer may carry the corrected entry. The model wrote it in a session tainted
+    by the entry's text, so it is only ever proposed for review, whatever the registry's
+    ``wrong`` and the application's rule for new knowledge say, unless
+    ``correct_directly`` lets the registry's setting and that rule apply to it as to any
+    check's correction (asked as for a model's own note).
     """
 
     agent_name = require_clean_nonblank(agent_name, "agent_name")
@@ -645,6 +732,8 @@ def agent_knowledge_check(
             "fresh_for can't be 'every_use' for an agent check: every use and every pass "
             "would pay for a run."
         )
+    if type(correct_directly) is not bool:
+        raise TypeError("correct_directly must be a bool.")
     if isinstance(pinned_label_keys, str):
         raise TypeError("pinned_label_keys takes a collection of label keys.")
     scope = getattr(app, "knowledge_access_scope", None)
@@ -683,6 +772,7 @@ def agent_knowledge_check(
         timeout_seconds=timeout_seconds,
         fresh_for=fresh_for,
         title=title,
+        review_corrections=not correct_directly,
         at_use_wait_seconds=at_use_wait_seconds,
     )
     assert check.timeout_seconds is not None
@@ -694,6 +784,7 @@ __all__ = [
     "AGENT_RECHECK_OUTPUT",
     "DEFAULT_AGENT_RECHECK_INSTRUCTIONS",
     "KNOWLEDGE_RECHECK_TAINT_LABEL",
+    "MAX_AGENT_CORRECTION_TEXT_BYTES",
     "AgentRecheck",
     "KnowledgeFingerprintReader",
     "KnowledgeRecheckApp",

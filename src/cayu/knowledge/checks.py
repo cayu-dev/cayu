@@ -74,16 +74,32 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from cayu._resource_access_errors import ResourceAccessDenied
-from cayu._validation import require_durable_clean_nonblank, require_durable_nonblank
+from cayu._validation import (
+    MAX_SESSION_ID_BYTES,
+    require_durable_clean_nonblank,
+    require_durable_nonblank,
+)
 from cayu.knowledge._background_checks import BackgroundRechecks, cancel_once
 from cayu.knowledge._check_slots import CheckSlots
 from cayu.knowledge._store_tokens import STORE_TOKENS
-from cayu.knowledge.corrections import propose_knowledge_correction
+from cayu.knowledge.activation_contracts import (
+    KnowledgeActivationDisposition,
+    KnowledgeGovernanceConfig,
+    KnowledgeGovernanceMode,
+)
+from cayu.knowledge.corrections import (
+    apply_knowledge_correction,
+    decide_knowledge_correction,
+    knowledge_correction_applied,
+    knowledge_correction_proposed,
+    propose_knowledge_correction,
+    repeats_own_correction,
+)
 from cayu.knowledge.flag_maintenance import (
     KnowledgeFlagFinding,
     KnowledgeFlagProducer,
@@ -112,8 +128,15 @@ from cayu.knowledge.records import (
     KnowledgeValidity,
     current_knowledge_validity,
 )
-from cayu.knowledge.scopes import KnowledgeAccessDenied, KnowledgeAccessScope
+from cayu.knowledge.scopes import (
+    KnowledgeAccessDenied,
+    KnowledgeAccessScope,
+    knowledge_review_scope,
+)
 from cayu.notices import Notice, NoticeStore
+
+if TYPE_CHECKING:
+    from cayu.knowledge.governance import KnowledgeActivationPolicy
 
 _LOG = logging.getLogger(__name__)
 
@@ -125,7 +148,8 @@ KnowledgeCheckTrigger = Literal["at_use", "scheduled", "on_change"]
 KnowledgeUncheckedDisplay = Literal["mark", "silent", "withhold"]
 #: What happens to a revision a check found wrong, beyond the flag every wrong verdict
 #: raises: propose the verdict's correction for review, or withhold the revision.
-KnowledgeWrongHandling = Literal["propose", "withhold"]
+#: ``"correct"`` publishes the correction as the entry's next revision at once.
+KnowledgeWrongHandling = Literal["propose", "correct", "withhold"]
 #: Whether the model waits for a check at use, or is shown the entry marked as being
 #: rechecked and carries on while the check finishes in the background.
 KnowledgeWhileRechecking = Literal["wait", "proceed"]
@@ -214,6 +238,17 @@ class KnowledgeCorrection(BaseModel):
     text: str
     title: str | None = None
     basis: tuple[KnowledgeBasisRefresh, ...] | None = None
+    #: The recheck session whose model wrote the text, when a model did
+    #: (``agent_knowledge_check``); recorded with the correction.
+    session_id: str | None = None
+
+    @field_validator("session_id")
+    @classmethod
+    def validate_session_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        # The runtime's own bound on a session id.
+        return _bounded_text(value, "session_id", MAX_SESSION_ID_BYTES)
 
     @field_validator("text")
     @classmethod
@@ -444,6 +479,9 @@ class KnowledgeCheck:
     takes none of the result's turns.
     ``title`` says in a few words what it checks; `cayu knowledge flags show` names a flag's
     check by its ``id`` and ``title``.
+    ``review_corrections`` sends every correction it finds to review as a proposal,
+    whatever the registry's ``wrong`` and the application's rule for new knowledge say;
+    an agent check sets it unless the application lets it correct directly.
 
     ``run`` must be async: a coroutine function, a ``functools.partial`` of one, or an
     object with an async ``__call__``. A check that blocks wraps its blocking part itself,
@@ -463,6 +501,7 @@ class KnowledgeCheck:
     timeout_seconds: float | None = None
     fresh_for: KnowledgeCheckFreshness | None = None
     title: str | None = None
+    review_corrections: bool = False
     while_rechecking: KnowledgeWhileRechecking | None = None
     at_use_wait_seconds: float | None = None
 
@@ -489,6 +528,8 @@ class KnowledgeCheck:
             raise TypeError("applies must be callable or None.")
         if type(self.without_basis) is not bool:
             raise TypeError("without_basis must be a bool.")
+        if type(self.review_corrections) is not bool:
+            raise TypeError("review_corrections must be a bool.")
         object.__setattr__(self, "reasons", reasons)
         for name in ("basis_kinds", "entry_kinds", "namespaces"):
             object.__setattr__(self, name, _string_set(getattr(self, name), name))
@@ -550,6 +591,29 @@ class KnowledgeCheck:
             return None
 
 
+def _new_knowledge_rule(
+    governance: object, activation_policy: object
+) -> tuple[KnowledgeGovernanceConfig | None, KnowledgeActivationPolicy | None]:
+    """The application's rule for new knowledge, checked as a knowledge tool checks it."""
+
+    if governance is None:
+        if activation_policy is not None:
+            raise ValueError("activation_policy needs the governance it belongs to.")
+        return None, None
+    if type(governance) is not KnowledgeGovernanceConfig:
+        raise TypeError("governance must be a KnowledgeGovernanceConfig or None.")
+    if activation_policy is not None and not callable(
+        getattr(activation_policy, "decide_activation", None)
+    ):
+        raise TypeError("activation_policy must implement `decide_activation`.")
+    if governance.mode is KnowledgeGovernanceMode.REVIEWED:
+        if activation_policy is not None:
+            raise ValueError("Reviewed governance cannot configure an activation policy.")
+    elif activation_policy is None:
+        raise ValueError("Automatic and autonomous governance require activation_policy.")
+    return governance, cast("KnowledgeActivationPolicy | None", activation_policy)
+
+
 class KnowledgeChecks:
     """The checks an application registers, and how and when they run.
 
@@ -573,6 +637,18 @@ class KnowledgeChecks:
     only raises its flag. ``"withhold"`` writes no correction and lists the revision
     without its text until its flag is settled.
 
+    ``"correct"`` publishes a verdict's correction at once as the entry's next revision,
+    in the check's name (``cayu.knowledge.corrections.apply_knowledge_correction``), and
+    the model is shown the corrected text in place of the old revision's. ``"propose"``
+    does the same where the application's rule for new knowledge would keep it without
+    review: ``governance`` and ``activation_policy`` are that rule, the ones the
+    application gives its knowledge tools (``RememberKnowledgePolicy.governance``). With
+    none given, or reviewed governance, every correction waits for a person; otherwise
+    the policy decides each one, and a correction it rejects is not written. Either way a
+    correction is proposed instead when its check reviews its corrections
+    (``KnowledgeCheck.review_corrections``), when it would replace a revision the same
+    check's correction published with nothing it rests on changed since, and while a
+    proposal for that revision and reason is known (waiting, kept or dropped).
     ``while_rechecking`` is what the model does while a check runs at use: ``"wait"`` (the
     default) for the verdict, within ``deadline_seconds``; ``"proceed"`` sees the entry at
     once, marked as being rechecked, while the check finishes in the background and its
@@ -597,13 +673,16 @@ class KnowledgeChecks:
         exempt: Callable[[KnowledgeEntry], bool] | None = None,
         exempt_at_use: Callable[[KnowledgeEntry], bool] | None = None,
         clock: Callable[[], datetime] | None = None,
+        governance: KnowledgeGovernanceConfig | None = None,
+        activation_policy: KnowledgeActivationPolicy | None = None,
     ) -> None:
         if type(at_use) is not bool:
             raise TypeError("at_use must be a bool.")
         if unchecked not in ("mark", "silent", "withhold"):
             raise ValueError("unchecked must be 'mark', 'silent' or 'withhold'.")
-        if wrong not in ("propose", "withhold"):
-            raise ValueError("wrong must be 'propose' or 'withhold'.")
+        if wrong not in ("propose", "correct", "withhold"):
+            raise ValueError("wrong must be 'propose', 'correct' or 'withhold'.")
+        self.governance, self.activation_policy = _new_knowledge_rule(governance, activation_policy)
         if type(max_concurrency) is not int or not 1 <= max_concurrency <= 64:
             raise ValueError("max_concurrency must be an int between 1 and 64.")
         if exempt is not None and not callable(exempt):
@@ -1083,6 +1162,29 @@ class _ScopedReader:
     async def create_entry(self, entry: Any, chunks: Any = None) -> Any:
         return await self._store.create_entry(entry, chunks, access_scope=self._scope)
 
+    async def append_entry_revision(
+        self, entry: Any, chunks: Any = None, *, expected_revision: int, **_: Any
+    ) -> Any:
+        # Only a correction a knowledge check publishes is written this way, in this scope.
+        return await self._store.append_entry_revision(
+            entry, chunks, expected_revision=expected_revision, access_scope=self._scope
+        )
+
+    def bound_access_scope(self) -> KnowledgeAccessScope | None:
+        if self._scope is not None:
+            return self._scope
+        bound = getattr(self._store, "bound_access_scope", None)
+        return bound() if callable(bound) else None
+
+    async def get_review_entry(self, entry_id: str) -> Any:
+        """``entry_id`` read as a reviewer of this scope reads it (``knowledge_review_scope``:
+        the scope plus its archived entries), for whether a person dropped a correction."""
+
+        scope = self.bound_access_scope()
+        if scope is None:
+            return None
+        return await self._store.get_entry(entry_id, access_scope=knowledge_review_scope(scope))
+
 
 class _LimitedReader:
     """A reader whose store calls take turns through ``limit``, so a result makes only a
@@ -1113,6 +1215,25 @@ class _LimitedReader:
     async def create_entry(self, entry: Any, chunks: Any = None) -> Any:
         async with self._limit:
             return await self._knowledge.create_entry(entry, chunks)
+
+    async def append_entry_revision(
+        self, entry: Any, chunks: Any = None, *, expected_revision: int, **_: Any
+    ) -> Any:
+        async with self._limit:
+            return await self._knowledge.append_entry_revision(
+                entry, chunks, expected_revision=expected_revision
+            )
+
+    def bound_access_scope(self) -> Any:
+        bound = getattr(self._knowledge, "bound_access_scope", None)
+        return bound() if callable(bound) else None
+
+    async def get_review_entry(self, entry_id: str) -> Any:
+        read = getattr(self._knowledge, "get_review_entry", None)
+        if not callable(read):
+            return None
+        async with self._limit:
+            return await read(entry_id)
 
 
 def scoped_knowledge_reader(store: Any, access_scope: KnowledgeAccessScope | None) -> Any:
@@ -1578,22 +1699,166 @@ async def _propose(
     check: KnowledgeCheck,
     verdict: KnowledgeCheckVerdict,
     at: datetime,
-) -> None:
-    """Propose a wrong verdict's correction for review, when it carries one and the
-    registry proposes corrections (``wrong="propose"``)."""
+    *,
+    flag: Callable[[], Awaitable[Any]] | None = None,
+) -> bool:
+    """What becomes of a wrong verdict's correction, when it carries one: published at
+    once as the entry's next revision, proposed for review, or nothing (``"withhold"``,
+    or a correction the application's rule rejects). See ``KnowledgeChecks``. ``flag``
+    raises the verdict's flag before a correction is published, for a caller that hasn't
+    raised it yet. True when the correction was published."""
 
-    if verdict.correction is None or checks.wrong != "propose":
-        return
+    correction = verdict.correction
+    if correction is None or checks.wrong == "withhold":
+        return False
     assert verdict.reason is not None and verdict.evidence is not None
-    await propose_knowledge_correction(
+    found = {
+        "reason": verdict.reason,
+        "check_id": check.id,
+        "evidence": verdict.evidence,
+        "at": at,
+    }
+    route, activation = await _correction_route(checks, knowledge, entry, check, verdict, at)
+    if route == "correct":
+        if flag is not None:
+            await flag()
+        return await apply_knowledge_correction(
+            knowledge,
+            entry,
+            correction,
+            activation=activation,
+            title=verdict.title or DEFAULT_KNOWLEDGE_CHECK_FLAG_TITLE,
+            **found,
+        )
+    if route == "propose":
+        await propose_knowledge_correction(knowledge, entry, correction, **found)
+    return False
+
+
+async def _settle_corrections(
+    checks: KnowledgeChecks,
+    knowledge: Any,
+    entry: KnowledgeEntry,
+    wrong: Sequence[tuple[KnowledgeCheck, KnowledgeCheckVerdict]],
+    at: datetime,
+    *,
+    flag: Callable[[], Awaitable[Any]] | None = None,
+) -> bool:
+    """The corrections the wrong verdicts on one revision carry, in the checks' order,
+    until one is published: the others are about the revision it replaced, and the new
+    revision is judged by its checks on its own when it is next used or checked. True
+    when one was published."""
+
+    for check, verdict in wrong:
+        if await _propose(checks, knowledge, entry, check, verdict, at, flag=flag):
+            return True
+    return False
+
+
+def _start_settling(work: Awaitable[bool]) -> asyncio.Task[bool]:
+    """Run ``work`` as a task kept to its end: a reader that stops waiting for it (the
+    at-use deadline) doesn't cancel it, so a correction is published or proposed even
+    when the application's rule takes longer than a read waits."""
+
+    async def run() -> bool:
+        return await work
+
+    task = asyncio.ensure_future(run())
+    _SETTLING.add(task)
+    task.add_done_callback(_settled)
+    return task
+
+
+def _settled(task: asyncio.Task[bool]) -> None:
+    _SETTLING.discard(task)
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        _LOG.warning("Settling a knowledge check's correction failed: %s", type(error).__name__)
+
+
+#: Corrections being settled after a read stopped waiting for them.
+_SETTLING: set[asyncio.Task[bool]] = set()
+
+
+async def _correction_route(
+    checks: KnowledgeChecks,
+    knowledge: Any,
+    entry: KnowledgeEntry,
+    check: KnowledgeCheck,
+    verdict: KnowledgeCheckVerdict,
+    at: datetime,
+) -> tuple[Literal["correct", "propose", "none"], dict[str, Any] | None]:
+    """Whether to publish the verdict's correction, propose it, or write nothing, and
+    what the application's rule decided when it was asked."""
+
+    correction = verdict.correction
+    assert correction is not None and verdict.reason is not None
+    assert verdict.evidence is not None
+    if correction.text == entry.text and correction.title in (None, entry.title):
+        # It says what the revision already says: there is nothing to write.
+        return "none", None
+    reviewed = check.review_corrections or (
+        checks.wrong == "propose"
+        and (
+            checks.governance is None or checks.governance.mode is KnowledgeGovernanceMode.REVIEWED
+        )
+    )
+    if reviewed or repeats_own_correction(entry, check.id, correction):
+        return "propose", None
+    ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
+    proposed = await knowledge_correction_proposed(knowledge, ref, verdict.reason)
+    if proposed is not False:
+        # A person has it or decided it, or that can't be told: writing nothing more leaves
+        # it with them, and a proposal that exists isn't written twice.
+        return "propose", None
+    if checks.wrong == "correct":
+        return "correct", None
+    assert checks.governance is not None
+    decided = await decide_knowledge_correction(
         knowledge,
         entry,
-        verdict.correction,
+        correction,
         reason=verdict.reason,
         check_id=check.id,
         evidence=verdict.evidence,
         at=at,
+        governance=checks.governance,
+        activation_policy=checks.activation_policy,
     )
+    if decided is None:
+        return "propose", None
+    disposition, activation = decided
+    if disposition is KnowledgeActivationDisposition.ACTIVATE:
+        return "correct", activation
+    if disposition is KnowledgeActivationDisposition.REJECT:
+        _LOG.info("The rule for new knowledge rejected %r's correction of %s.", check.id, ref)
+        return "none", None
+    return "propose", None
+
+
+async def _record(notices: NoticeStore, finding: KnowledgeFlagFinding) -> None:
+    """Raise ``finding``'s flag; one that can't be raised is logged, and nothing more."""
+
+    try:
+        await raise_knowledge_flag(
+            notices,
+            finding.ref,
+            finding.reason,
+            finding.title,
+            text=finding.flag_text,
+            severity=finding.severity,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        _LOG.warning(
+            "A knowledge check corrected %s@%d but its flag couldn't be raised: %s",
+            finding.ref.entry_id,
+            finding.ref.revision,
+            type(error).__name__,
+        )
 
 
 # Checks cut off by a deadline, kept referenced until their cancellation lands.
@@ -1607,12 +1872,15 @@ class KnowledgeAtUseVerdicts:
     ``flags`` are the open flags the checks raised (or found from this session's
     verdicts); ``unchecked`` the revisions no check could judge just now. ``existing`` is
     the open and acknowledged flags read before checking, by revision, or ``None`` when
-    that read failed.
+    that read failed. ``current`` is the entry's current revision as the checks read it,
+    by the revision asked about, for those still current at the end (a revision with a
+    correction to settle in this run is left out, so whoever needs it reads it again).
     """
 
     flags: dict[KnowledgeRevisionRef, list[KnowledgeFlag]] = field(default_factory=dict)
     unchecked: set[KnowledgeRevisionRef] = field(default_factory=set)
     existing: Mapping[KnowledgeRevisionRef, list[KnowledgeFlag]] | None = None
+    current: dict[KnowledgeRevisionRef, KnowledgeEntry] = field(default_factory=dict)
     #: Revisions shown while a check of them runs on in the background.
     rechecking: set[KnowledgeRevisionRef] = field(default_factory=set)
 
@@ -1670,10 +1938,15 @@ async def _check_one_at_use(
     now: datetime,
     deadline: float,
     turns: asyncio.Semaphore | None = None,
+    current: dict[KnowledgeRevisionRef, KnowledgeEntry] | None = None,
     recorder: Any = None,
     rechecking: set[KnowledgeRevisionRef] | None = None,
 ) -> tuple[list[KnowledgeFlag], bool]:
     """The open flags to show for ``ref`` and whether it counts as not checked.
+
+    ``current`` gathers the entry's current revision as read here, so what is shown for
+    ``ref`` can follow its record (a check's published correction of it) without reading
+    it again; a revision with a correction to settle is left out of it, so it is read again.
 
     The checks that proceed (``while_rechecking="proceed"``) are left running in the
     background, which records their verdicts through ``recorder`` (the caller's store,
@@ -1700,7 +1973,17 @@ async def _check_one_at_use(
         return [], False
     if not isinstance(entry, KnowledgeEntry) or entry.id != ref.entry_id:
         return [], False
+    if current is not None:
+        current[ref] = entry
     if entry.revision != ref.revision:
+        applied = knowledge_correction_applied(entry)
+        if (
+            entry.status is KnowledgeStatus.ACTIVE
+            and applied is not None
+            and applied.corrected == ref
+        ):
+            # A check's correction replaced it; its text is shown in its place.
+            return [], False
         # Only the current revision is checked: flags or confirmations on an older one,
         # which a model could ask to read, would only add noise for whoever answers them.
         return [], await _older_revision_unchecked(checks, knowledge, ref)
@@ -1774,6 +2057,7 @@ async def _check_one_at_use(
     verdicts = await _run_checks(
         checks, waiting, subject, reader=knowledge, deadline=deadline, turns=turns
     )
+    wrong: list[tuple[KnowledgeCheck, KnowledgeCheckVerdict]] = []
     for check, verdict in zip(waiting, verdicts, strict=True):
         if verdict.outcome == "wrong":
             flag = await _raise(binding, _finding(check, ref, verdict), now)
@@ -1783,7 +2067,7 @@ async def _check_one_at_use(
                 shown.append(flag)
                 # A person's "still correct" on this reason (an acknowledged flag) stands:
                 # nothing is proposed against it.
-                await _propose(checks, knowledge, entry, check, verdict, now)
+                wrong.append((check, verdict))
         elif verdict.outcome == "still_correct":
             checks._remember(session_id, check, ref, _Remembered(now), reader=knowledge)
         else:
@@ -1791,6 +2075,18 @@ async def _check_one_at_use(
     ran = list(zip(waiting, verdicts, strict=True))
     if _disagree(ran, ref):
         unsure = True
+    if any(verdict.correction is not None for _, verdict in wrong):
+        # The verdicts and flags are recorded; what becomes of a correction (asking the
+        # application's rule, publishing or proposing) runs to its end on its own, so a
+        # rule slower than the read waits loses nothing. The read waits for it until its
+        # deadline and shows what is there by then.
+        settling = _start_settling(_settle_corrections(checks, knowledge, entry, wrong, now))
+        loop = asyncio.get_running_loop()
+        await asyncio.wait({settling}, timeout=max(0.0, deadline - loop.time()))
+        if current is not None:
+            # Whatever became of it, another run may have published meanwhile: what is
+            # shown for the revision follows the entry as it is read again.
+            current.pop(ref, None)
     # Confirmed when every applicable check ran now and found it still correct (or has a
     # person's "still correct" for its reason), EVERY_USE checks included: they are never
     # skipped, but what they find is recorded. A verdict remembered from earlier in the
@@ -1976,6 +2272,7 @@ async def _record_recheck(
             (check, verdict) for (check, _, _), verdict in zip(started, verdicts, strict=True)
         ]
         settled = confirm
+        wrong: list[tuple[KnowledgeCheck, KnowledgeCheckVerdict]] = []
         for check, verdict in background:
             if verdict.outcome == "wrong":
                 flag = await _raise(binding, _finding(check, ref, verdict), now)
@@ -1985,12 +2282,19 @@ async def _record_recheck(
                     checks._keep_wrong(_run_key(check, ref, knowledge), _Remembered(now, flag))
                 settled = False
                 if flag.status == "open":
-                    await _propose(checks, knowledge, subject.entry, check, verdict, now)
+                    # A person's "still correct" on this reason (an acknowledged flag)
+                    # stands: nothing is proposed against it.
+                    wrong.append((check, verdict))
             elif verdict.outcome == "still_correct":
                 checks._remember(session_id, check, ref, _Remembered(now), reader=knowledge)
                 checks._keep_wrong(_run_key(check, ref, knowledge), None)
             else:
                 settled = False
+        if any(verdict.correction is not None for _, verdict in wrong):
+            # Every flag is raised first, as at a waited use: a correction that is
+            # published moves the entry on, and the other verdicts are about the revision
+            # it replaced. Nothing waits on this run, so it settles them to the end.
+            await _settle_corrections(checks, knowledge, subject.entry, wrong, now)
         every = [*ran, *background]
         if settled and not _disagree(every, ref):
             await _confirm(
@@ -2090,6 +2394,7 @@ async def check_knowledge_at_use(
                 now=now,
                 deadline=deadline,
                 turns=turns,
+                current=result.current,
                 recorder=knowledge,
                 rechecking=result.rechecking,
             )
@@ -2238,7 +2543,9 @@ def knowledge_check_producer(
             async with limit:
                 if loop.time() >= ends:
                     return None
-                return await _scan_entry(checks, entry, reader, existing, now, ends, turns)
+                return await _scan_entry(
+                    checks, entry, reader, existing, now, ends, turns, notices=notices
+                )
 
         found = await asyncio.gather(*(one(entry) for entry in entries))
         scanned = [
@@ -2286,9 +2593,13 @@ async def _scan_entry(
     now: datetime,
     wait_until: float | None = None,
     turns: asyncio.Semaphore | None = None,
+    *,
+    notices: NoticeStore | None = None,
 ) -> list[KnowledgeFlagFinding]:
     """The findings for one current revision, by the same decision as at use, except that a
-    check with a flag of its own on the revision always reruns to see if the cause is gone."""
+    check with a flag of its own on the revision always reruns to see if the cause is gone.
+    A correction published now raises its flag in ``notices`` first: the pass raises flags
+    only on current revisions, and the flag is the record of what the check found."""
 
     ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
     flagged = existing.get(ref, {})
@@ -2323,6 +2634,8 @@ async def _scan_entry(
     # Confirmed when every applicable check ran now (EVERY_USE ones included) and found it
     # still correct, or wrong only on a reason a person said is still correct.
     settled = not failed and len(to_run) == len(applicable)
+    wrong: list[tuple[KnowledgeCheck, KnowledgeCheckVerdict]] = []
+    wrong_findings: list[KnowledgeFlagFinding] = []
     for check, verdict in zip(to_run, verdicts, strict=True):
         if verdict.outcome == "wrong":
             findings.append(_finding(check, ref, verdict))
@@ -2330,7 +2643,8 @@ async def _scan_entry(
             # A person's "still correct" on this reason counts as the check saying so.
             if accepted is None or accepted.status != "acknowledged":
                 settled = False
-                await _propose(checks, reader, entry, check, verdict, now)
+                wrong.append((check, verdict))
+                wrong_findings.append(findings[-1])
         elif verdict.outcome == "cannot_tell":
             findings += _kept(_own_flags(check, flagged))
             settled = False
@@ -2344,6 +2658,18 @@ async def _scan_entry(
             if verdict.outcome == "still_correct"
             for finding in _kept(_own_flags(check, flagged))
         ]
+    if wrong:
+
+        async def record_all() -> None:
+            # The pass raises flags only on current revisions: before a correction replaces
+            # this one, every wrong verdict on it is recorded as its flag.
+            assert notices is not None
+            for finding in wrong_findings:
+                await _record(notices, finding)
+
+        await _settle_corrections(
+            checks, reader, entry, wrong, now, flag=None if notices is None else record_all
+        )
     if settled:
         await _confirm(
             reader,

@@ -703,6 +703,41 @@ async def test_tenants_with_the_same_entry_id_never_share_a_recheck() -> None:
     assert await stores["globex"].read_confirmation("parse-note", access_scope=SCOPE) is None
 
 
+@pytest.mark.parametrize("wrong", ["propose", "correct"])
+async def test_a_correction_from_a_shared_run_is_written_once(wrong) -> None:
+    from tests.core.test_knowledge_agent_checks import _CORRECTED, _wrong_with
+
+    from cayu.knowledge.corrections import knowledge_correction_id
+
+    knowledge = await _knowledge()
+    provider = GatedProvider(_wrong_with(_CORRECTED))
+    app = _app(provider)
+    check = _check(
+        app, at_use="session", at_use_wait_seconds=WAIT, correct_directly=wrong == "correct"
+    )
+    checks = KnowledgeChecks([check], wrong=wrong)
+    first = asyncio.create_task(_use(checks, knowledge, _reader(session_id="first")))
+    await asyncio.wait_for(provider.started.wait(), timeout=30)
+    second = asyncio.create_task(_use(checks, knowledge, _reader(session_id="second")))
+    await asyncio.sleep(0.2)
+    provider.go.set()
+    notes = await asyncio.gather(first, second)
+
+    # One run, and each reader settles the same correction through its own reader: one
+    # proposal (its id is per entry, revision and reason), or one revision.
+    assert len(provider.requests) == 1
+    current = await knowledge.get_entry("parse-note", access_scope=SCOPE)
+    proposal = await knowledge.get_entry(
+        knowledge_correction_id(REF, "function_changed"), access_scope=SCOPE
+    )
+    if wrong == "propose":
+        assert current.revision == 1 and proposal.text == _CORRECTED
+    else:
+        assert (current.revision, current.text) == (2, _CORRECTED) and proposal is None
+    for found in notes:
+        assert found.wrong[REF].correction == _CORRECTED
+
+
 async def test_an_agent_check_off_at_use_is_not_left_running_in_the_background() -> None:
     app = _app(_scripted())
     off = _check(app)

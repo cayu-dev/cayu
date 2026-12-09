@@ -696,6 +696,7 @@ async def _show_entry(args: argparse.Namespace, reader: KnowledgeReader) -> int:
     )
     rows.extend(_review_rows(entry.get("metadata")))
     rows.extend(_correction_rows(entry.get("metadata")))
+    rows.extend(_applied_correction_rows(entry.get("metadata"), entry.get("revision")))
     flags = payload["open_flags"]
     if flags is not None:
         rows.append({"field": "open_flags", "value": str(len(flags))})
@@ -780,6 +781,39 @@ def _correction_rows(metadata: object) -> list[dict[str, Any]]:
             ("proposed_by_check", _display(recorded.get("check_id"))),
             ("evidence_source", _display(evidence.get("source"))),
             ("evidence", _display(evidence.get("summary"))),
+        )
+        if value
+    ]
+
+
+def _applied_correction_rows(metadata: object, revision: object) -> list[dict[str, Any]]:
+    """What a revision a check's correction published without review corrected."""
+
+    from cayu.knowledge._flag_settlement import KNOWLEDGE_EDIT_METADATA_KEY
+    from cayu.knowledge.corrections import KNOWLEDGE_CORRECTION_AUTHOR_PREFIX
+
+    edit = (
+        cast("dict[str, Any]", metadata).get(KNOWLEDGE_EDIT_METADATA_KEY)
+        if isinstance(metadata, dict)
+        else None
+    )
+    record = edit.get("correction") if isinstance(edit, dict) else None
+    if (
+        not isinstance(edit, dict)
+        or not isinstance(record, dict)
+        or record.get("applied_by") != "check"
+        or type(revision) is not int
+        or record.get("revision") != revision - 1
+        or edit.get("edited_by") != f"{KNOWLEDGE_CORRECTION_AUTHOR_PREFIX}{record.get('check_id')}"
+    ):
+        return []
+    return [
+        {"field": name, "value": value}
+        for name, value in (
+            ("corrected_by_check", _display(record.get("check_id"))),
+            ("corrects", f"revision {_display(record.get('revision'))}"),
+            ("correction_reason", _display(record.get("reason"))),
+            ("recheck_session", _display(record.get("session_id"))),
         )
         if value
     ]

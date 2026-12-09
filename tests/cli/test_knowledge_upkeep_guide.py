@@ -79,11 +79,18 @@ def test_the_guide_states_the_defaults_the_code_has(capsys) -> None:
     assert "| While a recheck at use runs | The model waits for the verdict |" in guide
     assert "answering while a recheck runs" not in guide
     assert checks.wrong == "propose"
+    assert checks.governance is None
+    assert (
+        "| A wrong verdict that knows the fix | Proposed under the application's rule for new "
+        "knowledge, given as `KnowledgeChecks(governance=..., activation_policy=...)`; with none "
+        "given, for a person to keep or drop." in guide
+    )
+    assert inspect.signature(agent_knowledge_check).parameters["correct_directly"].default is False
+    assert "| A correction an agent recheck gives | Proposed for review |" in guide
+    assert "Not built yet: pausing a session to ask a person about a flag." in guide
     entry = KnowledgeEntry(id="tone", kind="preference", text="Short answers.")
     assert not any(checks.is_exempt(entry, trigger) for trigger in (None, "at_use"))
     assert "| Exemptions | None: every check runs on every entry it applies to |" in guide
-    assert "| A wrong verdict that knows the fix | Proposed for a person to keep or drop" in guide
-    assert "Not built yet: a check publishing the correction it knows without review" in guide
     at_use = inspect.signature(agent_knowledge_check).parameters["at_use"]
     assert at_use.default is None
     assert "| Agent rechecks at use | Off: not checked, nothing spent |" in guide

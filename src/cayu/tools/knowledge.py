@@ -3681,6 +3681,25 @@ class _ScopedKnowledgeStoreHandle:
             return await self._store.create_entry(entry, chunks)
         return await self._store.create_entry(entry, chunks, access_scope=self._access_scope)
 
+    async def append_entry_revision(self, entry, chunks=None, *, expected_revision, **_):
+        # Only a correction a knowledge check publishes without review is written this way.
+        if self._scope_is_store_bound:
+            return await self._store.append_entry_revision(
+                entry, chunks, expected_revision=expected_revision
+            )
+        return await self._store.append_entry_revision(
+            entry, chunks, expected_revision=expected_revision, access_scope=self._access_scope
+        )
+
+    async def get_review_entry(self, entry_id):
+        # Only whether a person dropped a knowledge check's correction is read this way: the
+        # scope plus its archived entries, as a reviewer of it reads them.
+        from cayu.knowledge.scopes import knowledge_review_scope
+
+        return await self._store.get_entry(
+            entry_id, access_scope=knowledge_review_scope(self._access_scope)
+        )
+
     async def read_evidence(self, entry_id, **kwargs):
         if self._scope_is_store_bound:
             return await self._store.read_evidence(entry_id, **kwargs)

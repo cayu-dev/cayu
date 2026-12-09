@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from cayu.knowledge.corrections import (
     KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION,
+    knowledge_correction_applied,
     knowledge_correction_id,
     knowledge_correction_target,
 )
@@ -330,17 +331,38 @@ def _correction_state(proposal: KnowledgeEntry) -> str | None:
 async def _proposed_correction(load: EntryLoader, flag: KnowledgeFlag) -> dict[str, Any] | None:
     """The correction a check proposed for the flagged revision, if the reader can see one:
     its entry id, to review it by, and whether it waits (``pending``), was ``kept`` or was
-    ``dropped``."""
+    ``dropped``. A correction a check published without review is ``applied``, with the
+    revision it became and the check that wrote it."""
 
     entry_id = knowledge_correction_id(flag.ref, flag.reason)
     try:
         proposal = await load(entry_id, None)
     except PermissionError:
-        return None
-    if proposal is None or knowledge_correction_target(proposal) != (flag.ref, flag.reason):
+        # Hidden or none: a loader may say either way.
+        proposal = None
+    if proposal is None:
+        return await _applied_correction(load, flag)
+    if knowledge_correction_target(proposal) != (flag.ref, flag.reason):
         return None
     state = _correction_state(proposal)
     return None if state is None else {"entry_id": proposal.id, "state": state}
+
+
+async def _applied_correction(load: EntryLoader, flag: KnowledgeFlag) -> dict[str, Any] | None:
+    try:
+        successor = await load(flag.ref.entry_id, flag.ref.revision + 1)
+    except PermissionError:
+        return None
+    applied = None if successor is None else knowledge_correction_applied(successor)
+    if applied is None or (applied.corrected, applied.reason) != (flag.ref, flag.reason):
+        return None
+    assert successor is not None
+    return {
+        "entry_id": None,
+        "state": "applied",
+        "revision": successor.revision,
+        "check_id": applied.check_id,
+    }
 
 
 async def knowledge_flag_detail(

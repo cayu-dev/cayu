@@ -1695,14 +1695,100 @@ the flag every wrong verdict raises:
   waits, the model is shown the proposed text in place of the old revision's, marked as
   unreviewed. A wrong verdict without a correction raises its flag and nothing more, as
   before.
+  Where the application's rule for new knowledge keeps it without review, it is published
+  as `"correct"` does instead (below).
 - `"withhold"`: no correction is written. The revision is listed without its text, with
   the flag's title, until the flag is settled.
+- `"correct"`: the correction is published at once as the entry's next revision (see
+  "Correcting directly" below), and the model is shown the corrected text in place of
+  the old revision's.
 
-Correcting directly (publishing the corrected text as a new revision at once) is not an
-option yet, and a recheck run by an agent (`agent_knowledge_check`) can't carry a
-correction yet either.
-Until it is, a correction is always a proposal for a person to keep or drop, also in an
-application whose own new knowledge is kept without review.
+The default follows the application's rule for new knowledge. Cayu has no
+application-wide place for that rule: an application gives it to each knowledge tool
+(`RememberKnowledgePolicy(governance=...)` and the tool's `activation_policy`). So the
+registry takes the same rule explicitly, `KnowledgeChecks(governance=...,
+activation_policy=...)`, checked as a tool checks it. With none given, or reviewed
+governance, every correction is proposed and waits for a person. With automatic or
+autonomous governance, the policy is asked about each correction before anything is
+written, shown the exact revision the correction would become as its candidate, from the
+curator's source (a check is the application's own code) or, for a correction a model
+wrote, a model note's source. It may publish it at once (as `"correct"` does, recording
+the decision on the edit), send it to review (a proposal), or reject it (nothing is
+written; the flag stands). A policy that fails or times out sends it to review. It is
+bounded by its own `KnowledgeGovernanceConfig.policy_timeout_seconds`, as for the tools.
+
+At use, the verdicts and their flags are recorded within the read's deadline, as before;
+what becomes of a correction (asking the rule, publishing, proposing) then runs to its
+end on its own. The read waits for it until its deadline and shows what is there by then,
+so a rule slower than a read loses nothing: the correction is published or proposed after
+the read returns, and the next read shows it. Only the process ending stops it; the
+scheduled pass then finds the revision wrong again, as its own flag is on it.
+
+Whatever `wrong` and the rule say, a correction is proposed rather than published when:
+
+- its check reviews its corrections (`KnowledgeCheck(review_corrections=True)`; an agent
+  check unless the application lets it correct directly, see "Rechecks run by an
+  agent");
+- it would replace a revision the same check's correction published without showing
+  that a source changed since. Only a source both name (the same kind and reference),
+  with a fingerprint on each side that differs, shows it. No basis, no fingerprints on
+  either side, the same fingerprints, or other sources named count as nothing changed. A
+  check that flips between two answers so writes one revision, then one proposal per
+  revision and reason, as any proposal;
+- a proposal for that revision and reason exists, waiting, kept or dropped: it is left
+  with the person who has it or decided it. It is read as a reviewer of the finder's scope
+  reads it (`knowledge_review_scope`: that scope plus its archived entries), so a person's
+  drop is seen whatever the finder's scope admits. When that can't be read (a store
+  without review reads, or a scope that admits no pending entries), the correction is
+  proposed too.
+
+A correction that says what the revision already says writes nothing.
+
+#### Correcting directly
+
+The correction is published as the entry's next revision through the same edit a
+person's keep of a proposal makes (`revise_knowledge_entry`), fenced to the revision the
+check judged, in the check's name: the edit records `edited_by`
+`knowledge-check:<check id>` and, under `correction`, what it corrected (the revision,
+the reason), the check's evidence, when it was found and, for a correction a model wrote,
+the recheck session. Its basis is the check's, dated by the runner, as a proposal's is.
+No proposal is written. The flag on the old revision then reads as settled by an edit
+(`edited`), and `cayu knowledge flags show` says a check applied the correction and which
+revision it became, where a kept proposal reads as kept by a person; `cayu knowledge
+show` names the check on the revision it wrote.
+
+It is written through the scope of whoever found the revision wrong, as a proposal is: at
+use the reader's, on the schedule the pass's, after a change the caller's. On every path
+that shows kept knowledge, the revision a check's correction replaced is withheld while
+that correction is the entry's current revision, with the line "Withheld, found out of
+date: <flag title>. A check corrected it without review; this is what the entry says now:
+<text>", within the same bound as a proposed correction. So the session whose read
+triggered the check reads the corrected fact. This rests on the entry's own record (the
+corrected revision says which revision it replaced, and the flag's title), not on the
+flag, which the flag pass settles once the revision is no longer current. So a read of
+the older revision, a recall projection frozen before the correction, or a search index
+not caught up yet all get the corrected text. Once a later revision replaces the
+correction (a person's edit), the older revision is shown as it was: the current text is
+no longer the check's. With checks registered, each read looks at the current revision of
+the entries it shows: the checks at use read it anyway; with checks off at use, that is
+one more bounded read, within the flag lookup's deadline.
+
+When several checks find one revision wrong, each raises its flag on it; then at most one
+correction replaces it, the first in the checks' order that is published. The other
+verdicts are about the replaced revision, so nothing of theirs is written on the new one:
+its checks judge it on its own at its next use or pass. A recheck after a change counts
+the entry as flagged.
+
+A write that is refused leaves things as they were, and never fails the read: the entry
+was edited or archived after the verdict (the edit is fenced to the judged revision, so
+the newer revision stands), a scope that may read but not write the entry, or a text too
+long for one entry. It is logged and the flag stands alone, as for a verdict without a
+correction. The scheduled pass reruns a check on a revision its own flag is on, so it
+corrects the entry later through its own scope. A store with a `KnowledgeBasisRequirement`
+treats the correction as the edit it is: without a basis from the check, the corrected
+text keeps the sources the revision rests on, without their fingerprints. Two runs that
+find the same revision wrong at once (two processes, or the scheduled pass and a read)
+write one revision: the second edit is fenced to a revision that is no longer current.
 
 What the model sees: on every path that shows kept knowledge, a revision with an open flag
 a registered check raised, and a correction waiting for it, is listed as a withheld entry
@@ -1980,7 +2066,10 @@ sees the entry's text at once with the line "Being rechecked: this is being comp
 what it rests on now and may turn out to be out of date.", the result ends with a note
 saying so, and tool results carry `check: "rechecking"` on the item. The check finishes in
 the background and its verdict is recorded as a waited one would be: a flag, a proposed
-correction, a confirmation. A later use sees it: any knowledge tool that shows the
+correction, a confirmation.
+Where the registry publishes corrections ([Correcting directly](#correcting-directly)),
+the background run publishes it too, after every flag of that revision is raised.
+A later use sees it: any knowledge tool that shows the
 revision again, and the next interaction's recall, mark it "May be out of date" (or
 withhold it, or show its correction), unless flags are hidden; the note promises the
 model no later mark for that reason. What recall already put in front of the model in the
@@ -2321,6 +2410,20 @@ What the answer does, through the same verdicts as any check:
 - `cannot_tell`, and a run that is refused, fails, times out, pauses or gives no answer,
   count as can't tell, logged with the recheck's session id and why it ended.
 
+A `wrong` answer may also give the corrected entry (`corrected_text`) and the sources it
+rests on (`corrected_basis`, by kind and reference). The model writes it in a session
+tainted by the entry's text, which anyone who can write an entry can put instructions
+in, and outside any tool, so no `TaintAwareToolPolicy` sees it: it is only ever proposed
+for review, whatever `KnowledgeChecks(wrong=...)` and the application's rule for new
+knowledge say. `agent_knowledge_check(correct_directly=True)` lets the registry's
+setting and that rule apply to it as to any check's correction, with the rule asked as
+for a note the model writes itself. The proposal or revision records the recheck
+session. The model never supplies fingerprints, so its basis items have none, and a
+correction it gives again for its own revision always goes to review. The text is bound
+as a model's own note is (`MAX_AGENT_CORRECTION_TEXT_BYTES`: the `remember_knowledge`
+default, within the bound on one entry's text) and the basis as any entry's; a
+correction past those is dropped, logged, and the flag stands.
+
 Cost. Each recheck is a session of its own, run with `run_to_completion` and the
 `knowledge_recheck` metadata (check, entry, revision, trigger), so `cayu session list`,
 `show`, `usage` and `events` read it. A scheduled pass has no session to charge, so the
@@ -2460,8 +2563,7 @@ What can happen meanwhile:
 
 ### Where more would attach
 
-A check that knows the fix could return a proposed correction beside a
-wrong verdict, for the reviewed curation path. Pausing a session on a flag
+Pausing a session on a flag
 would read the flags `knowledge_use_notes` gathers. Command-line access would read
 `KnowledgeChecks` and the flags as `cayu knowledge flags` does. Blocking checks run on
 threads Cayu manages would wrap a sync function in an async one that runs it within the
