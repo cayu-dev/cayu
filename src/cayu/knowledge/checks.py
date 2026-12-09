@@ -1432,7 +1432,9 @@ def knowledge_check_producer(
     run on a revision finds it still correct, and finds each wrong verdict as a
     ``contradiction`` with its evidence. A check that can't tell, or wasn't due, keeps the
     flags it raised on that revision; the pass resolves the others it no longer finds.
-    Past ``max_entries`` the scan is incomplete and resolves nothing. Register the checks
+    Past ``max_entries`` the scan is incomplete and resolves no flag on a current, active
+    revision; flags on entries that are gone or on revisions no longer current or active
+    still settle. Register the checks
     before building it: the producer owns the reasons they own then.
 
     Its checks take at most half the registry's slots (the scheduled share; with one slot,
@@ -1441,8 +1443,8 @@ def knowledge_check_producer(
     waits for a slot at most ``SCHEDULED_KNOWLEDGE_CHECK_SLOT_WAIT_SECONDS``, never past
     the pass's deadline, then runs within its own timeout; a check that ignores
     cancellation isn't waited for. No entry is started after ``pass_deadline_seconds``
-    (15 minutes by default): the scan is then incomplete, so nothing is resolved on its
-    strength, and each pass starts at a random point so the next one reaches what this
+    (15 minutes by default): the scan is then incomplete, so no flag on a current, active
+    revision is resolved on its strength, and each pass starts at a random point so the next one reaches what this
     one missed. Slot waits are cut at the deadline, so a pass takes at most the deadline
     plus one check timeout, beyond store calls in flight, which aren't timed here, as in
     any flag pass.

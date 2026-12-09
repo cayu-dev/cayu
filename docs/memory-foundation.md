@@ -1235,8 +1235,12 @@ result = await maintenance.run()  # raised, resolved, rejected, unchecked, incom
 
 The pass holds no state, so run it from a scheduled task or worker as often as the
 checks need. A producer that couldn't check everything it owns returns
-`KnowledgeFlagScan(..., complete=False)`, and its earlier flags stay as they are; so do
-the flags of findings a routing budget left unchecked. The pass resolves a flag only for a
+`KnowledgeFlagScan(..., complete=False)`, and its earlier flags on current, active
+revisions stay as they are, even on entries it covered; so do the flags of findings a
+routing budget left unchecked. Its flags that don't depend on what the scan reached still
+settle as after a complete scan: on an entry that no longer exists, and on a revision that
+is no longer current or active in the pass's own namespace, labels and access scope. So a
+namespace too large for one pass doesn't keep flags on deleted or edited entries open. The pass resolves a flag only for a
 reason one of its producers owns, so reason codes must be unique to one producer of one
 pass. A scan says which entries it covered (`KnowledgeFlagScan(covered=...)`): the pass
 resolves a flag on a covered entry outright (covered entries must be ones the scan read in
@@ -1600,7 +1604,9 @@ What bounds what:
   slots, times how long one check takes, stays within 2 s.
 - **A scheduled pass**: it works on as many entries at once as the scheduled slots, and
   starts no entry after `pass_deadline_seconds` (15 minutes by default). A pass cut
-  short is incomplete, so nothing is resolved on its strength, and each pass starts at a
+  short is incomplete, so no flag on a current, active revision is resolved on its
+  strength (flags on entries that are gone or revisions that were replaced still settle),
+  and each pass starts at a
   random point, so later passes reach what one missed. Slot waits are cut at the
   deadline, so a pass takes at most its deadline plus one check timeout, beyond store
   calls in flight, which aren't timed, as in any flag pass.
@@ -1647,7 +1653,9 @@ resolves the others it no longer finds. It resolves only flags on entries it cov
 the scan reports the entries it read (`KnowledgeFlagScan.covered`), and a flag on any
 other entry that still exists, such as one raised at use in another namespace, is left
 alone, whether open or acknowledged; a flag on an entry that no longer exists anywhere is
-resolved. Past `max_entries` the scan is incomplete and resolves nothing. Two
+resolved. Past `max_entries` or the pass deadline the scan is incomplete: flags on current,
+active revisions stay as they are, and those on entries that are gone or on revisions that
+are no longer current or active still settle. Two
 passes for two namespaces can share one registry. Passes running at once on the same
 namespace raise and resolve idempotently; when their verdicts differ the last write
 stands until the next pass.

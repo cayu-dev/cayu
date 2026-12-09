@@ -23,7 +23,12 @@ from cayu.knowledge.checks import (
 from cayu.knowledge.flag_maintenance import KnowledgeFlagMaintenance
 from cayu.knowledge.flags import list_knowledge_flags, raise_knowledge_flag
 from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
-from cayu.knowledge.records import KnowledgeBasisItem, KnowledgeEntry, KnowledgeRevisionRef
+from cayu.knowledge.records import (
+    KnowledgeBasisItem,
+    KnowledgeEntry,
+    KnowledgeRevisionRef,
+    KnowledgeStatus,
+)
 from cayu.notices import InMemoryNoticeStore, NoticeStore
 from cayu.storage import (
     InMemoryKnowledgeStore,
@@ -689,3 +694,130 @@ async def test_a_pass_doesnt_confirm_what_two_checks_refresh_differently(stores)
     checks = KnowledgeChecks([refreshing("first", "v2"), refreshing("second", "v3")])
     await _pass(knowledge, notices, checks).run()
     assert await knowledge.read_confirmation("returns", access_scope=SCOPE) is None
+
+
+@pytest.mark.parametrize("cut", ["max_entries", "deadline"])
+async def test_an_incomplete_pass_still_settles_flags_that_dont_depend_on_its_reach(
+    stores, cut: str
+) -> None:
+    knowledge, notices = stores
+    now = datetime.now(UTC)
+    names = ("hard", "soft", "edited", "archived", "current", "acked")
+    for name in names:
+        await knowledge.create_entry(_scoped_entry(name, "alpha"), access_scope=SCOPE)
+    await knowledge.create_entry(
+        _scoped_entry("pruned", "alpha").model_copy(
+            update={"expires_at": now + timedelta(minutes=1)}
+        ),
+        access_scope=SCOPE,
+    )
+    for name in ("kept", "moved"):
+        await knowledge.create_entry(_scoped_entry(name, "beta"), access_scope=SCOPE)
+    # Unflagged entries, so a pass cut short leaves most active entries unreached.
+    for index in range(9):
+        await knowledge.create_entry(_scoped_entry(f"other{index}", "alpha"), access_scope=SCOPE)
+    for name in (*names, "pruned", "kept", "moved"):
+        flag = await raise_knowledge_flag(
+            notices, KnowledgeRevisionRef(entry_id=name, revision=1), "catalog_row_removed", "t"
+        )
+        if name == "acked":
+            await notices.acknowledge_notice(flag.notice.key, flag.notice.occurrence, by="p")
+
+    async def revise(name: str, **update) -> None:
+        stored = await knowledge.get_entry(name, access_scope=SCOPE)
+        await knowledge.append_entry_revision(
+            stored.model_copy(update={"revision": 2, **update}),
+            expected_revision=1,
+            access_scope=SCOPE,
+        )
+
+    await revise("edited", text="New text")
+    await revise("archived", status=KnowledgeStatus.ARCHIVED)
+    await revise("moved", text="New text")  # replaced, but in another namespace
+    # A flag on the archived revision itself: current, but no longer active.
+    await raise_knowledge_flag(
+        notices, KnowledgeRevisionRef(entry_id="archived", revision=2), "catalog_row_removed", "t"
+    )
+    await knowledge.delete_entry("hard", expected_revision=1, access_scope=SCOPE, hard=True)
+    await knowledge.delete_entry("soft", expected_revision=1, access_scope=SCOPE)
+    assert await knowledge.prune_expired(access_scope=SCOPE, now=now + timedelta(minutes=2)) == 1
+
+    # The check now finds every entry it reaches correct, so a complete pass would resolve
+    # every flag in alpha; this one stops after a few of the twelve active entries.
+    if cut == "max_entries":
+
+        async def correct(_subject):
+            return KnowledgeCheckVerdict.still_correct()
+
+        checks = KnowledgeChecks(
+            [
+                KnowledgeCheck(
+                    id="catalog-rows", reasons=frozenset({"catalog_row_removed"}), run=correct
+                )
+            ]
+        )
+        options: dict[str, Any] = {"max_entries": 1}
+    else:
+
+        async def slow(_subject):
+            await asyncio.sleep(0.1)
+            return KnowledgeCheckVerdict.still_correct()
+
+        checks = KnowledgeChecks(
+            [
+                KnowledgeCheck(
+                    id="catalog-rows", reasons=frozenset({"catalog_row_removed"}), run=slow
+                )
+            ],
+            max_concurrency=2,  # one scheduled slot, so one entry at a time
+        )
+        options = {"pass_deadline_seconds": 0.2}  # about two of twelve 0.1 s entries
+    incomplete = KnowledgeFlagMaintenance(
+        knowledge,
+        notices,
+        namespace="alpha",
+        access_scope=SCOPE,
+        producers=[
+            knowledge_check_producer(
+                checks, knowledge, notices, namespace="alpha", access_scope=SCOPE, **options
+            )
+        ],
+    )
+    result = await incomplete.run()
+    assert result.incomplete == ("cayu.knowledge-checks",)
+    assert sorted((flag.ref.entry_id, flag.ref.revision) for flag in result.resolved) == [
+        ("archived", 1),
+        ("archived", 2),
+        ("edited", 1),
+        ("hard", 1),
+        ("pruned", 1),
+        ("soft", 1),
+    ]
+    # Current, active revisions keep their flags, reached or not, and so do flags on
+    # entries of another namespace that still exist, edited or not.
+    left = await list_knowledge_flags(notices, statuses=("open", "acknowledged"))
+    assert sorted((flag.ref.entry_id, flag.ref.revision, flag.status) for flag in left) == [
+        ("acked", 1, "acknowledged"),
+        ("current", 1, "open"),
+        ("kept", 1, "open"),
+        ("moved", 1, "open"),
+    ]
+    # Repeating it settles nothing more.
+    assert (await incomplete.run()).resolved == ()
+
+    # A complete pass, as before, resolves the flags on what it covered, and only those.
+    async def correct_now(_subject):
+        return KnowledgeCheckVerdict.still_correct()
+
+    passing = KnowledgeChecks(
+        [
+            KnowledgeCheck(
+                id="catalog-rows", reasons=frozenset({"catalog_row_removed"}), run=correct_now
+            )
+        ]
+    )
+    result = await _pass_for(knowledge, notices, passing, "alpha").run()
+    assert result.incomplete == ()
+    assert sorted(flag.ref.entry_id for flag in result.resolved) == ["acked", "current"]
+    left = await list_knowledge_flags(notices, statuses=("open", "acknowledged"))
+    assert sorted(flag.ref.entry_id for flag in left) == ["kept", "moved"]

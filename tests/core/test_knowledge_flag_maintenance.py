@@ -424,3 +424,44 @@ async def test_a_pass_resolves_nothing_outside_its_namespace() -> None:
     result = await maintenance(store, notices, Catalog([]).producer()).run(now=NOW)
     assert result.resolved == ()
     assert [flag.ref.entry_id for flag in await list_knowledge_flags(notices)] == ["elsewhere"]
+
+
+async def test_an_incomplete_scan_settles_only_what_doesnt_depend_on_its_reach() -> None:
+    store = await seeded(entry("returns"), entry("shipping"), entry("gone"), entry("old"))
+    notices = InMemoryNoticeStore()
+    for name in ("returns", "shipping", "gone", "old"):
+        await raise_knowledge_flag(notices, ref(name), "sku_discontinued", "Earlier")
+    await store.append_entry_revision(
+        entry("old", revision=2, at=NOW), expected_revision=1, access_scope=SCOPE
+    )
+    await store.delete_entry("gone", expected_revision=1, access_scope=SCOPE, hard=True)
+
+    async def scan() -> KnowledgeFlagScan:
+        # It read returns and found nothing, but didn't finish.
+        return KnowledgeFlagScan(complete=False, covered=frozenset({"returns"}))
+
+    producer = KnowledgeFlagProducer(
+        id="catalog-check", version="1", reasons=frozenset({"sku_discontinued"}), scan=scan
+    )
+    result = await maintenance(store, notices, producer).run(now=NOW)
+    assert result.incomplete == ("catalog-check",)
+    assert sorted(flag.ref.entry_id for flag in result.resolved) == ["gone", "old"]
+    left = await list_knowledge_flags(notices)
+    assert sorted(flag.ref.entry_id for flag in left) == ["returns", "shipping"]
+
+
+async def test_an_incomplete_scan_keeps_a_flag_when_the_store_cant_say_it_is_gone(
+    monkeypatch,
+) -> None:
+    store = await seeded(entry("returns"))
+    notices = InMemoryNoticeStore()
+    await raise_knowledge_flag(notices, ref("returns"), "sku_discontinued", "Earlier")
+    await store.delete_entry("returns", expected_revision=1, access_scope=SCOPE, hard=True)
+
+    async def cant_say(_entry_id: str) -> None:
+        return None
+
+    monkeypatch.setattr(store, "_entry_exists_for_maintenance", cant_say)
+    result = await maintenance(store, notices, Catalog([], complete=False).producer()).run(now=NOW)
+    assert result.resolved == ()
+    assert [flag.ref.entry_id for flag in await list_knowledge_flags(notices)] == ["returns"]

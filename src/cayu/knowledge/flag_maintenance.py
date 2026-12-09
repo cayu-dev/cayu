@@ -30,8 +30,8 @@ Run it from a scheduled task or worker; it holds no state between runs.
 ``run_knowledge_flag_maintenance_worker(maintenance, stop, interval_seconds=...)`` is the
 loop for a ``cayu worker`` entrypoint. Each producer
 owns its reason codes: the pass resolves a flag only for a reason its producer owns, and
-only after a complete check. Reason codes must therefore be unique to one producer of one
-pass.
+one on a current, active revision only after a complete check. Reason codes must therefore
+be unique to one producer of one pass.
 """
 
 from __future__ import annotations
@@ -153,7 +153,9 @@ class KnowledgeFlagFinding(BaseModel):
 
 class KnowledgeFlagScan(BaseModel):
     """What one producer found. ``complete=False`` says it didn't check everything it
-    owns, so its earlier flags stay as they are.
+    owns, so its earlier flags on current, active revisions stay as they are, even on
+    entries it covered; its flags on entries that are gone, and on revisions that are no
+    longer current or active, still settle as after a complete scan.
 
     ``covered`` names the entries the scan looked at. The pass resolves a flag of the
     producer's that is still on a current revision only when the scan covered that entry;
@@ -194,7 +196,8 @@ class KnowledgeFlagMaintenanceResult:
     rejected: tuple[KnowledgeFlagFinding, ...] = ()
     #: Findings a routing budget left unchecked; their flags were left as they were.
     unchecked: tuple[KnowledgeFlagFinding, ...] = ()
-    #: Producers whose check wasn't complete; their earlier flags were left as they were.
+    #: Producers whose check wasn't complete; their earlier flags on current, active
+    #: revisions were left as they were.
     incomplete: tuple[str, ...] = ()
     #: Whether more entries had flags to settle than one pass reads
     #: (``MAX_KNOWLEDGE_FLAG_SETTLE_READS``); the rest wait for the next pass.
@@ -296,8 +299,14 @@ class KnowledgeFlagMaintenance:
             for f in confirmed
         ]
         keep = {(f.ref, f.reason) for f in (*confirmed, *unchecked)}
+        # An incomplete scan vouches for no current revision, not even ones it reached, but
+        # a flag on an entry that is gone, or on a revision that is no longer current or
+        # active, doesn't depend on what the scan reached: those still settle.
+        finished = {producer.id for producer in complete}
         coverage = {
-            reason: covered[producer.id] for producer in complete for reason in producer.reasons
+            reason: covered[producer.id] if producer.id in finished else frozenset()
+            for producer in self._producers
+            for reason in producer.reasons
         }
         resolved: list[KnowledgeFlag] = []
         truncated = False
@@ -641,7 +650,7 @@ def unused_knowledge(
     ``unused_for`` no longer than its retention: a lookup older than the retained events
     doesn't count. An entry created or revised within ``unused_for`` isn't flagged. When
     the namespace holds more than ``max_entries`` active entries, the check is incomplete
-    and the flags it raised before stay as they are.
+    and the flags it raised before on current, active revisions stay as they are.
     """
 
     knowledge_flag_reason(reason)
