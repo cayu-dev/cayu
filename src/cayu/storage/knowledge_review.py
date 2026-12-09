@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass
-from typing import Any, Protocol
+from dataclasses import dataclass, replace
+from datetime import datetime
+from hashlib import sha256
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from cayu._validation import (
     copy_label_map,
@@ -11,6 +14,11 @@ from cayu._validation import (
     require_durable_clean_nonblank as require_clean_nonblank,
 )
 from cayu.knowledge._activation_rules import _replay_review_approval_from_receipts
+from cayu.knowledge._flag_settlement import (
+    KNOWLEDGE_EDIT_METADATA_KEY,
+    KnowledgeSettlementRefused,
+    revise_knowledge_entry,
+)
 from cayu.knowledge.activation_contracts import (
     MAX_KNOWLEDGE_ACTIVATION_CHUNKS,
     MAX_KNOWLEDGE_ACTIVATION_EVIDENCE_RECORDS,
@@ -24,6 +32,10 @@ from cayu.knowledge.activation_contracts import (
     copy_knowledge_activation_authority,
     copy_knowledge_activation_receipt,
     prepare_knowledge_activation_request,
+)
+from cayu.knowledge.corrections import (
+    KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION,
+    knowledge_correction_target,
 )
 from cayu.knowledge.maintenance_contracts import (
     KnowledgeMaintenanceDecision,
@@ -42,6 +54,7 @@ from cayu.knowledge.records import (
     KnowledgeEvidence,
     KnowledgeEvidenceResult,
     KnowledgeRevisionConflict,
+    KnowledgeRevisionRef,
     KnowledgeStatus,
     KnowledgeVisibility,
     knowledge_entry_without_validity,
@@ -63,6 +76,7 @@ from cayu.knowledge.search import (
 )
 from cayu.knowledge.similarity import KnowledgeSimilarity
 from cayu.storage._knowledge_rejection import (
+    ARCHIVE_METADATA_KEY,
     KnowledgeRejectionDecision,
     KnowledgeReviewRejection,
     archive_reviewed,
@@ -71,6 +85,31 @@ from cayu.storage._knowledge_rejection import (
     reject_reviewed,
     verified_review_decision,
 )
+
+if TYPE_CHECKING:
+    from cayu.knowledge.base import KnowledgeStore
+
+_LOG = logging.getLogger(__name__)
+#: Where the archive of an applied correction records the revision it became.
+_APPLIED_REVISION = "applied_revision"
+_CORRECTED_MEANWHILE = (
+    "Kept correction %s, but %s changed before the correction was applied; the change "
+    "stands and the correction stays as its own entry."
+)
+
+
+def _applies(current: KnowledgeEntry | None, ref: KnowledgeRevisionRef, correction: str) -> bool:
+    """Whether ``current`` is the revision that applied ``correction`` to ``ref``."""
+
+    edit = None if current is None else current.metadata.get(KNOWLEDGE_EDIT_METADATA_KEY)
+    return (
+        current is not None
+        and current.revision == ref.revision + 1
+        and isinstance(edit, dict)
+        and isinstance(edit.get("correction"), dict)
+        and edit["correction"].get("entry_id") == correction
+    )
+
 
 _KNOWLEDGE_REVIEW_STORE_METHODS = (
     "approve_pending_entry",
@@ -106,6 +145,22 @@ def _review_forbidden_activation_identities(entry: KnowledgeEntry) -> tuple[str,
             if type(value) is str and value.strip() and value not in identities:
                 identities.append(value)
     return tuple(identities)
+
+
+@dataclass(frozen=True)
+class KnowledgeCorrectionKept:
+    """A kept correction: the revision it became of the entry it corrects, the reason the
+    keep recorded, and whether this keep repeated an earlier one; with the proposal, the
+    keep's operation id, the reviewer, the decision's annotations and when it was kept."""
+
+    entry: KnowledgeEntry
+    reason: str | None
+    replayed: bool
+    proposal_id: str
+    operation_id: str
+    reviewer_identity: str
+    annotations: dict[str, object]
+    kept_at: datetime
 
 
 @dataclass(frozen=True)
@@ -504,6 +559,14 @@ class KnowledgeReviewWorkflow:
 
         ``expected_revision`` refuses the approval with ``KnowledgeRevisionConflict``
         when the entry has moved on from the revision the reviewer saw.
+
+        A correction a knowledge check proposed (``cayu.knowledge.corrections``) is an edit
+        of the entry it corrects: that revision must still be the entry's current, kept
+        one, or keeping is refused (``ValueError``) and the proposal can only be dropped.
+        Once kept, its text and basis are published as the entry's next revision in the
+        reviewer's name, which settles the flag, and the proposal is archived as applied.
+        A retry under the same ``operation_id`` finishes what an interrupted keep left
+        undone. Whoever may keep it must be allowed to edit that entry.
         """
 
         from cayu.knowledge.governance import reviewed_approval_authority
@@ -541,10 +604,15 @@ class KnowledgeReviewWorkflow:
                 raise KnowledgeActivationConflict("operation_mismatch") from None
             if replay_authority != prior.authority:
                 raise KnowledgeActivationConflict("operation_mismatch")
-            return await self._approve_with_exact_authority(replay_authority)
+            replayed = await self._approve_with_exact_authority(replay_authority)
+            await self._apply_correction(
+                replayed.entry, operation_id, reviewer_identity, reviewer_version, annotations
+            )
+            return replayed
         entry = await self._require_pending_entry(
             clean_entry_id, expected_revision=expected_revision
         )
+        await self._require_correctable(entry)
         chunks = await self.store.read_chunks(
             entry.id,
             revision=entry.revision,
@@ -581,7 +649,193 @@ class KnowledgeReviewWorkflow:
             code=code,
             annotations=annotations,
         )
-        return await self._approve_with_exact_authority(authority)
+        approval = await self._approve_with_exact_authority(authority)
+        await self._apply_correction(
+            approval.entry, operation_id, reviewer_identity, reviewer_version, annotations
+        )
+        return approval
+
+    async def _corrected_revision(
+        self, proposal: KnowledgeEntry
+    ) -> tuple[KnowledgeRevisionRef, KnowledgeEntry | None, KnowledgeEntry | None] | None:
+        """For a proposed correction: the revision it corrects, that revision when it is
+        still the entry's current, kept one (else ``None``), and the entry's current
+        revision. ``None`` when ``proposal`` is no proposed correction."""
+
+        target = knowledge_correction_target(proposal)
+        if target is None:
+            return None
+        ref = target[0]
+        current = await self.get_review_entry(ref.entry_id)
+        still = (
+            current
+            if current is not None
+            and current.revision == ref.revision
+            and current.status is KnowledgeStatus.ACTIVE
+            else None
+        )
+        return ref, still, current
+
+    async def _require_correctable(self, proposal: KnowledgeEntry) -> None:
+        corrected = await self._corrected_revision(proposal)
+        if corrected is not None and corrected[1] is None:
+            ref = corrected[0]
+            raise ValueError(
+                f"Knowledge entry {proposal.id!r} corrects revision {ref.revision} of "
+                f"{ref.entry_id!r}, which is no longer its current, kept revision; drop the "
+                "proposal. A check that still finds the current revision wrong proposes again."
+            )
+
+    async def _apply_correction(
+        self,
+        kept: KnowledgeEntry,
+        operation_id: str,
+        reviewer_identity: str,
+        reviewer_version: str,
+        annotations: dict[str, object] | None,
+    ) -> None:
+        """Publish a kept correction as the next revision of the entry it corrects, in the
+        reviewer's name, then archive the proposal as applied. Each step checks what is
+        there first, so a retry finishes what an interrupted keep left undone. An entry
+        edited or archived meanwhile is left as the person left it, and the kept proposal
+        stays as its own entry.
+
+        The new revision records the keep (the proposal, the operation id, the reviewer
+        and the decision's annotations, its reason among them): that active revision,
+        readable wherever the entry is, is where the keep is read back from."""
+
+        corrected = await self._corrected_revision(kept)
+        if corrected is None:
+            return
+        ref, still, current = corrected
+        if still is not None:
+            try:
+                await revise_knowledge_entry(
+                    cast("KnowledgeStore", self.store),
+                    still,
+                    text=kept.text,
+                    title=kept.title,
+                    expected_revision=ref.revision,
+                    by=reviewer_identity,
+                    access_scope=self.access_scope,
+                    basis=list(kept.basis),
+                    correction={
+                        "entry_id": kept.id,
+                        "operation_id": operation_id,
+                        "reviewer_version": reviewer_version,
+                        "annotations": dict(annotations or {}),
+                    },
+                )
+            except KnowledgeSettlementRefused as exc:
+                if exc.kind != "conflict":
+                    raise
+                _LOG.warning(_CORRECTED_MEANWHILE, kept.id, ref.entry_id)
+                return
+        elif not _applies(current, ref, kept.id):
+            _LOG.warning(_CORRECTED_MEANWHILE, kept.id, ref.entry_id)
+            return
+        latest = await self.get_review_entry(kept.id)
+        if latest is None or latest.status is not KnowledgeStatus.ACTIVE:
+            return
+        await self.archive_reviewed(
+            kept.id,
+            expected_revision=latest.revision,
+            operation_id="correction-applied-" + sha256(operation_id.encode("utf-8")).hexdigest(),
+            reviewer_identity=reviewer_identity,
+            reviewer_version=reviewer_version,
+            reason=f"Applied to {ref.entry_id} as revision {ref.revision + 1}.",
+            annotations={
+                KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION: ref.entry_id,
+                _APPLIED_REVISION: ref.revision + 1,
+            },
+        )
+
+    async def keep(
+        self,
+        entry_id: str,
+        *,
+        operation_id: str,
+        reviewer_identity: str,
+        reviewer_version: str,
+        code: str = "approved",
+        annotations: dict[str, object] | None = None,
+        expected_revision: int | None = None,
+    ) -> KnowledgeReviewApproval | KnowledgeCorrectionKept:
+        """Keep one pending proposal: :meth:`approve`, answered for its caller.
+
+        A proposed correction answers with the revision it published of the entry it
+        corrects (:class:`KnowledgeCorrectionKept`), which a caller that can't read
+        archived entries can still read; the proposal itself is archived as applied. The
+        same keep again (same ``operation_id`` and reviewer) answers the same, read from
+        that revision; a keep of a correction someone else kept is refused
+        (``ValueError``), naming the revision it became.
+        """
+
+        kept = await self.kept_correction(entry_id)
+        if kept is not None:
+            if kept.operation_id != operation_id or kept.reviewer_identity != reviewer_identity:
+                raise ValueError(
+                    f"Knowledge entry {kept.proposal_id!r} was already kept: it is revision "
+                    f"{kept.entry.revision} of {kept.entry.id!r}."
+                )
+            return replace(kept, replayed=True)
+        approval = await self.approve(
+            entry_id,
+            operation_id=operation_id,
+            reviewer_identity=reviewer_identity,
+            reviewer_version=reviewer_version,
+            code=code,
+            annotations=annotations,
+            expected_revision=expected_revision,
+        )
+        if knowledge_correction_target(approval.entry) is None:
+            return approval
+        kept = await self.kept_correction(approval.entry.id)
+        if kept is None:
+            # Not applied: the entry changed meanwhile, and the kept proposal stands alone.
+            return approval
+        return replace(kept, replayed=approval.receipt.replayed)
+
+    async def kept_correction(self, entry_id: str) -> KnowledgeCorrectionKept | None:
+        """How a proposed correction was kept, once it was applied: read from the revision
+        it became, which records the keep. The proposal itself (archived as applied) is read
+        only for where it was applied, through the review read. ``None`` for anything else:
+        a proposal that waits, was dropped, or is being applied."""
+
+        proposal = await self.get_review_entry(require_clean_nonblank(entry_id, "entry_id"))
+        if (
+            proposal is None
+            or proposal.status is not KnowledgeStatus.ARCHIVED
+            or knowledge_correction_target(proposal) is None
+        ):
+            return None
+        archive = proposal.metadata.get(ARCHIVE_METADATA_KEY)
+        recorded = archive.get("annotations") if isinstance(archive, dict) else None
+        if not isinstance(recorded, dict):
+            return None
+        corrected_id = recorded.get(KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION)
+        revision = recorded.get(_APPLIED_REVISION)
+        if type(corrected_id) is not str or type(revision) is not int:
+            return None
+        entry = await self.get_review_entry(corrected_id, revision=revision)
+        edit = None if entry is None else entry.metadata.get(KNOWLEDGE_EDIT_METADATA_KEY)
+        keep = edit.get("correction") if isinstance(edit, dict) else None
+        if entry is None or not isinstance(keep, dict) or keep.get("entry_id") != proposal.id:
+            return None
+        assert isinstance(edit, dict)
+        noted = keep.get("annotations")
+        noted = dict(noted) if isinstance(noted, dict) else {}
+        reason = noted.get("reason")
+        return KnowledgeCorrectionKept(
+            entry=entry,
+            reason=reason if type(reason) is str else None,
+            replayed=False,
+            proposal_id=proposal.id,
+            operation_id=str(keep.get("operation_id")),
+            reviewer_identity=str(edit.get("edited_by")),
+            annotations=noted,
+            kept_at=entry.updated_at,
+        )
 
     async def _approve_with_exact_authority(
         self,

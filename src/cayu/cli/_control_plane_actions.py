@@ -159,7 +159,8 @@ def _mutation_result(args: argparse.Namespace, body: dict[str, Any], result: Any
             raise invalid
     elif (
         not _receipt_identity(result.get("entry_id"))
-        or result["entry_id"] != args.entry_id
+        # A kept correction answers with the entry it corrected, naming the proposal.
+        or (result["entry_id"] != args.entry_id and result.get("kept_correction") != args.entry_id)
         or result.get("status") != ("active" if args.knowledge_command == "keep" else "archived")
         or type(result.get("revision")) is not int
         or result["revision"] < 1

@@ -534,3 +534,120 @@ def test_recall_marks_entries_without_a_basis_only_when_asked() -> None:
         assert _j(KNOWLEDGE_UNRECHECKABLE_NOTE) not in both
 
     asyncio.run(run())
+
+
+def test_recall_shows_a_proposed_correction_in_place_of_the_wrong_text_and_freezes_it() -> None:
+    from cayu.knowledge.at_use import KNOWLEDGE_CORRECTION_INFIX, KNOWLEDGE_WRONG_PREFIX
+    from cayu.knowledge.checks import KnowledgeCorrection
+    from cayu.knowledge.records import KnowledgeStatus
+
+    async def run() -> None:
+        sessions, _, session, _ = await _fixture()
+        # Proposals are written and read in the reader's scope, which admits pending ones.
+        scope = KnowledgeAccessScope.for_namespace(
+            "project:cayu", allowed_statuses=[KnowledgeStatus.ACTIVE, KnowledgeStatus.PENDING]
+        )
+        knowledge = _CountingKnowledgeStore(access_scope=scope)
+        await knowledge.create_entry(
+            KnowledgeEntry(
+                id="release-day", namespace="project:cayu", text="The release ships on Friday."
+            )
+        )
+        messages = [Message.text("user", "When does the release ship?")]
+        notices = InMemoryNoticeStore()
+        correction = KnowledgeCorrection(text="The release ships on Monday.")
+        plan = Plan(KnowledgeCheckVerdict.wrong("plan_changed", _EVIDENCE, correction=correction))
+        policy = _policy()
+        results = []
+        checkpoint = None
+        with (
+            knowledge_flags_scope(notices),
+            knowledge_checks_scope(KnowledgeCheckBinding(plan.checks(), notices=notices)),
+        ):
+            for step in (1, 2):
+                request = _request(
+                    sessions=sessions,
+                    knowledge=knowledge,
+                    session=session,
+                    messages=[*messages, *[Message.text("assistant", "tool round")] * (step - 1)],
+                    step=step,
+                )
+                result = await policy.build_with_checkpoint(request, checkpoint=checkpoint)
+                checkpoint = result.checkpoint
+                results.append(result)
+        first, second = results
+        manifest = _manifest(first)
+        assert _j(KNOWLEDGE_CORRECTION_INFIX + "The release ships on Monday.") in manifest
+        assert "on Friday" not in manifest
+        projection = first.checkpoint["automatic_recall"]["projection"]
+        corrected = [
+            item
+            for item in projection["focus"]["items"]
+            if "flags" in item and item["flags"][-1].startswith(KNOWLEDGE_WRONG_PREFIX)
+        ]
+        assert corrected and all(item["text"] == "" for item in corrected)
+        # Frozen with the recall: the next step renders the same bytes without checking.
+        assert _manifest(second) == manifest and plan.calls == 1
+
+    asyncio.run(run())
+
+
+def test_with_checks_off_at_use_recall_still_shows_what_they_recorded() -> None:
+    from cayu.knowledge.at_use import (
+        KNOWLEDGE_CORRECTION_INFIX,
+        KNOWLEDGE_WRONG_PREFIX,
+        KNOWLEDGE_WRONG_WITHHELD_SUFFIX,
+    )
+    from cayu.knowledge.checks import KnowledgeCorrection, scoped_knowledge_reader
+    from cayu.knowledge.corrections import propose_knowledge_correction
+    from cayu.knowledge.flags import raise_knowledge_flag
+    from cayu.knowledge.records import KnowledgeRevisionRef, KnowledgeStatus
+
+    async def recall(wrong: str) -> str:
+        sessions, _, session, _ = await _fixture()
+        scope = KnowledgeAccessScope.for_namespace(
+            "project:cayu", allowed_statuses=[KnowledgeStatus.ACTIVE, KnowledgeStatus.PENDING]
+        )
+        knowledge = _CountingKnowledgeStore(access_scope=scope)
+        await knowledge.create_entry(
+            KnowledgeEntry(
+                id="release-day", namespace="project:cayu", text="The release ships on Friday."
+            )
+        )
+        entry = await knowledge.get_entry("release-day")
+        notices = InMemoryNoticeStore()
+        # What a scheduled pass recorded: the flag and the proposed correction.
+        await raise_knowledge_flag(
+            notices,
+            KnowledgeRevisionRef(entry_id="release-day", revision=1),
+            "plan_changed",
+            "Moved",
+        )
+        await propose_knowledge_correction(
+            scoped_knowledge_reader(knowledge, scope),
+            entry,
+            KnowledgeCorrection(text="The release ships on Monday."),
+            reason="plan_changed",
+            check_id="release-plan",
+            evidence=_EVIDENCE,
+            at=entry.updated_at,
+        )
+        plan = Plan(KnowledgeCheckVerdict.cannot_tell())
+        binding = KnowledgeCheckBinding(plan.checks(at_use=False, wrong=wrong), notices=notices)
+        request = _request(
+            sessions=sessions,
+            knowledge=knowledge,
+            session=session,
+            messages=[Message.text("user", "When does the release ship?")],
+        )
+        with knowledge_flags_scope(notices), knowledge_checks_scope(binding):
+            result = await _policy().build_with_checkpoint(request, checkpoint=None)
+        assert plan.calls == 0
+        return _manifest(result)
+
+    proposed = asyncio.run(recall("propose"))
+    assert _j(KNOWLEDGE_CORRECTION_INFIX + "The release ships on Monday.") in proposed
+    assert "on Friday" not in proposed
+    withheld = asyncio.run(recall("withhold"))
+    assert _j(KNOWLEDGE_WRONG_PREFIX + "Moved" + KNOWLEDGE_WRONG_WITHHELD_SUFFIX) in withheld
+    assert "on Friday" not in withheld and "on Monday" not in withheld

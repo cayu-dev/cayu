@@ -38,7 +38,9 @@ holds::
 A verdict is one of three. Still correct records a confirmation of the revision
 (``KnowledgeStore.confirm_entry``) with the time taken by the runner, never one from the
 model. Wrong raises a flag on that exact revision (``cayu.knowledge.flags``) for a reason
-the check owns, with the evidence as its text, so the model sees "May be out of date". Can't
+the check owns, with the evidence as its text, so the model sees "May be out of date". A wrong verdict may
+also carry the fix (``KnowledgeCorrection``); ``KnowledgeChecks(wrong=...)`` says what
+becomes of it (``cayu.knowledge.corrections``). Can't
 tell (also what a check that raises or times out counts as) marks the entry "Not checked"
 by default; ``KnowledgeChecks(unchecked="silent")`` says nothing and
 ``unchecked="withhold"`` keeps the entry's text from the model.
@@ -72,8 +74,9 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from cayu._resource_access_errors import ResourceAccessDenied
-from cayu._validation import require_durable_clean_nonblank
+from cayu._validation import require_durable_clean_nonblank, require_durable_nonblank
 from cayu.knowledge._check_slots import CheckSlots
+from cayu.knowledge.corrections import propose_knowledge_correction
 from cayu.knowledge.flag_maintenance import (
     KnowledgeFlagFinding,
     KnowledgeFlagProducer,
@@ -109,6 +112,9 @@ KnowledgeCheckOutcome = Literal["still_correct", "wrong", "cannot_tell"]
 KnowledgeCheckTrigger = Literal["at_use", "scheduled", "on_change"]
 #: What the model is shown for an entry no check could judge just now.
 KnowledgeUncheckedDisplay = Literal["mark", "silent", "withhold"]
+#: What happens to a revision a check found wrong, beyond the flag every wrong verdict
+#: raises: propose the verdict's correction for review, or withhold the revision.
+KnowledgeWrongHandling = Literal["propose", "withhold"]
 #: A freshness that reruns a check on every use.
 EVERY_USE: Literal["every_use"] = "every_use"
 
@@ -176,6 +182,37 @@ class KnowledgeBasisRefresh(BaseModel):
         return self
 
 
+class KnowledgeCorrection(BaseModel):
+    """What a revision a check found wrong should say instead.
+
+    ``text`` (and ``title``, the revision's own when ``None``) is the corrected entry.
+    ``basis`` is what the corrected text rests on, when the check knows it: items the
+    runner dates when it writes the correction. ``None`` keeps the sources the wrong
+    revision rests on without their fingerprints, as an edit of its text would
+    (``validity_for_new_text``), so a check looks at each source again.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    text: str
+    title: str | None = None
+    basis: tuple[KnowledgeBasisRefresh, ...] | None = None
+
+    @field_validator("text")
+    @classmethod
+    def validate_text(cls, value: str) -> str:
+        if type(value) is not str:
+            raise TypeError("text must be a string.")
+        return require_durable_nonblank(value, "text")
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _bounded_text(value, "title", MAX_KNOWLEDGE_CHECK_TITLE_BYTES)
+
+
 class KnowledgeCheckVerdict(BaseModel):
     """What one check found about one revision. Build it with the class methods."""
 
@@ -188,6 +225,8 @@ class KnowledgeCheckVerdict(BaseModel):
     reason: str | None = None
     evidence: KnowledgeContradictionEvidence | None = None
     title: str | None = None
+    #: Wrong: what the revision should say instead, when the check knows the fix.
+    correction: KnowledgeCorrection | None = None
 
     @field_validator("reason")
     @classmethod
@@ -210,6 +249,8 @@ class KnowledgeCheckVerdict(BaseModel):
             )
         if self.title is not None and not wrong:
             raise ValueError("Only a wrong verdict has a title.")
+        if self.correction is not None and not wrong:
+            raise ValueError("Only a wrong verdict carries a correction.")
         if self.refreshed and self.outcome != "still_correct":
             raise ValueError("Only a still-correct verdict refreshes fingerprints.")
         return self
@@ -227,11 +268,15 @@ class KnowledgeCheckVerdict(BaseModel):
         evidence: KnowledgeContradictionEvidence,
         *,
         title: str | None = None,
+        correction: KnowledgeCorrection | None = None,
     ) -> KnowledgeCheckVerdict:
         """``evidence`` names the source and says what it shows, without private content;
-        it is the flag's text, which the inbox and the model read."""
+        it is the flag's text, which the inbox and the model read. ``correction`` is the
+        fix, when the check knows it; what happens to it is the registry's ``wrong``."""
 
-        return cls(outcome="wrong", reason=reason, evidence=evidence, title=title)
+        return cls(
+            outcome="wrong", reason=reason, evidence=evidence, title=title, correction=correction
+        )
 
     @classmethod
     def cannot_tell(cls) -> KnowledgeCheckVerdict:
@@ -413,6 +458,13 @@ class KnowledgeChecks:
     and ``exempt`` keep entries out of every check. ``clock`` is the runner's time, which
     confirmations are recorded at. :meth:`close` stops new checks; ``CayuApp.aclose`` calls
     it for a registry the app created.
+
+    ``wrong`` is what happens to a revision a check found wrong, beside its flag:
+    ``"propose"`` (the default) writes a verdict's correction as a proposal for review
+    (``cayu.knowledge.corrections``) and, while it waits, shows the model the proposed
+    text in place of the revision's, marked as unreviewed; a verdict without a correction
+    only raises its flag. ``"withhold"`` writes no correction and lists the revision
+    without its text until its flag is settled.
     """
 
     def __init__(
@@ -421,6 +473,7 @@ class KnowledgeChecks:
         *,
         at_use: bool = True,
         unchecked: KnowledgeUncheckedDisplay = "mark",
+        wrong: KnowledgeWrongHandling = "propose",
         fresh_for: KnowledgeCheckFreshness = DEFAULT_KNOWLEDGE_CHECK_FRESHNESS,
         deadline_seconds: float = DEFAULT_KNOWLEDGE_CHECK_DEADLINE_SECONDS,
         check_timeout_seconds: float = DEFAULT_KNOWLEDGE_CHECK_TIMEOUT_SECONDS,
@@ -433,6 +486,8 @@ class KnowledgeChecks:
             raise TypeError("at_use must be a bool.")
         if unchecked not in ("mark", "silent", "withhold"):
             raise ValueError("unchecked must be 'mark', 'silent' or 'withhold'.")
+        if wrong not in ("propose", "withhold"):
+            raise ValueError("wrong must be 'propose' or 'withhold'.")
         if type(max_concurrency) is not int or not 1 <= max_concurrency <= 64:
             raise ValueError("max_concurrency must be an int between 1 and 64.")
         if exempt is not None and not callable(exempt):
@@ -441,6 +496,7 @@ class KnowledgeChecks:
             raise TypeError("clock must be callable or None.")
         self.at_use = at_use
         self.unchecked: KnowledgeUncheckedDisplay = unchecked
+        self.wrong: KnowledgeWrongHandling = wrong
         self.fresh_for = _freshness(fresh_for, "fresh_for")
         self.deadline_seconds = _seconds(
             deadline_seconds, "deadline_seconds", maximum=MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS
@@ -716,6 +772,9 @@ class _ScopedReader:
             raise NotImplementedError("This knowledge store doesn't record confirmations.")
         return await confirm(entry_id, access_scope=self._scope, **kwargs)
 
+    async def create_entry(self, entry: Any, chunks: Any = None) -> Any:
+        return await self._store.create_entry(entry, chunks, access_scope=self._scope)
+
 
 class _LimitedReader:
     """A reader whose store calls take turns through ``limit``, so a result makes only a
@@ -742,6 +801,10 @@ class _LimitedReader:
             raise NotImplementedError("This knowledge store doesn't record confirmations.")
         async with self._limit:
             return await confirm(entry_id, **kwargs)
+
+    async def create_entry(self, entry: Any, chunks: Any = None) -> Any:
+        async with self._limit:
+            return await self._knowledge.create_entry(entry, chunks)
 
 
 def scoped_knowledge_reader(store: Any, access_scope: KnowledgeAccessScope | None) -> Any:
@@ -1134,6 +1197,31 @@ async def _raise(
         return _unrecorded_flag(finding, at)
 
 
+async def _propose(
+    checks: KnowledgeChecks,
+    knowledge: Any,
+    entry: KnowledgeEntry,
+    check: KnowledgeCheck,
+    verdict: KnowledgeCheckVerdict,
+    at: datetime,
+) -> None:
+    """Propose a wrong verdict's correction for review, when it carries one and the
+    registry proposes corrections (``wrong="propose"``)."""
+
+    if verdict.correction is None or checks.wrong != "propose":
+        return
+    assert verdict.reason is not None and verdict.evidence is not None
+    await propose_knowledge_correction(
+        knowledge,
+        entry,
+        verdict.correction,
+        reason=verdict.reason,
+        check_id=check.id,
+        evidence=verdict.evidence,
+        at=at,
+    )
+
+
 # Checks cut off by a deadline, kept referenced until their cancellation lands.
 _ABANDONED: set[asyncio.Future[Any]] = set()
 
@@ -1296,6 +1384,9 @@ async def _check_one_at_use(
             blocked = True
             if flag.status == "open":
                 shown.append(flag)
+                # A person's "still correct" on this reason (an acknowledged flag) stands:
+                # nothing is proposed against it.
+                await _propose(checks, knowledge, entry, check, verdict, now)
         elif verdict.outcome == "still_correct":
             checks._remember(session_id, check, ref, _Remembered(now))
         else:
@@ -1322,7 +1413,8 @@ async def check_knowledge_at_use(
     session_id: str | None,
     flag_timeout_seconds: float = 2.0,
 ) -> KnowledgeAtUseVerdicts:
-    """Run the bound checks on exactly ``refs``, within the binding's deadline.
+    """Run the bound checks on exactly ``refs``, within the binding's deadline. With
+    checks off at use (``at_use=False``) only the flags already raised are read.
 
     The flags already raised on them are read first, within ``flag_timeout_seconds`` (the
     same budget the flag lookup has without checks); the checks' own deadline starts after
@@ -1357,6 +1449,11 @@ async def check_knowledge_at_use(
             )
         else:
             result.existing = existing
+    if not binding.active:
+        # No check runs at use (``at_use=False``); what the checks recorded, the flags
+        # just read, is still shown.
+        result.unchecked.clear()
+        return result
     deadline = loop.time() + checks.deadline_seconds
     # Store calls go a few at a time; the checks are bounded across the whole process by
     # the registry's slots. A revision no check applies to, or a fresh one, never waits
@@ -1594,6 +1691,7 @@ async def _scan_entry(
             # A person's "still correct" on this reason counts as the check saying so.
             if accepted is None or accepted.status != "acknowledged":
                 settled = False
+                await _propose(checks, reader, entry, check, verdict, now)
         elif verdict.outcome == "cannot_tell":
             findings += _kept(_own_flags(check, flagged))
             settled = False
@@ -1683,7 +1781,9 @@ __all__ = [
     "KnowledgeCheckTrigger",
     "KnowledgeCheckVerdict",
     "KnowledgeChecks",
+    "KnowledgeCorrection",
     "KnowledgeUncheckedDisplay",
+    "KnowledgeWrongHandling",
     "check_knowledge_at_use",
     "current_knowledge_checks",
     "knowledge_check_producer",

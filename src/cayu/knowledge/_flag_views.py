@@ -16,6 +16,11 @@ from collections.abc import Awaitable, Callable, Collection
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
+from cayu.knowledge.corrections import (
+    KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION,
+    knowledge_correction_id,
+    knowledge_correction_target,
+)
 from cayu.knowledge.flags import KnowledgeFlag, list_knowledge_flags
 from cayu.knowledge.records import KnowledgeEntry, KnowledgeStatus
 from cayu.notices import NoticeStatus, NoticeStore
@@ -302,6 +307,42 @@ def _revision_view(
     return view
 
 
+def _correction_state(proposal: KnowledgeEntry) -> str | None:
+    """``pending`` while it waits; ``kept`` once kept (applied to its entry, or kept and
+    being applied); ``dropped`` when archived any other way."""
+
+    if proposal.status is KnowledgeStatus.PENDING:
+        return "pending"
+    if proposal.status is KnowledgeStatus.ACTIVE:
+        return "kept"
+    if proposal.status is not KnowledgeStatus.ARCHIVED:
+        return None
+    from cayu.storage._knowledge_rejection import ARCHIVE_METADATA_KEY
+
+    archive = proposal.metadata.get(ARCHIVE_METADATA_KEY)
+    annotations = archive.get("annotations") if isinstance(archive, dict) else None
+    applied = isinstance(annotations, dict) and isinstance(
+        annotations.get(KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION), str
+    )
+    return "kept" if applied else "dropped"
+
+
+async def _proposed_correction(load: EntryLoader, flag: KnowledgeFlag) -> dict[str, Any] | None:
+    """The correction a check proposed for the flagged revision, if the reader can see one:
+    its entry id, to review it by, and whether it waits (``pending``), was ``kept`` or was
+    ``dropped``."""
+
+    entry_id = knowledge_correction_id(flag.ref, flag.reason)
+    try:
+        proposal = await load(entry_id, None)
+    except PermissionError:
+        return None
+    if proposal is None or knowledge_correction_target(proposal) != (flag.ref, flag.reason):
+        return None
+    state = _correction_state(proposal)
+    return None if state is None else {"entry_id": proposal.id, "state": state}
+
+
 async def knowledge_flag_detail(
     notices: NoticeStore,
     load: EntryLoader,
@@ -314,7 +355,9 @@ async def knowledge_flag_detail(
     checks: KnowledgeChecks | None = None,
 ) -> dict[str, Any] | None:
     """Every flag on one entry, settled ones too, with the text of each flagged revision
-    beside the current one's; ``None`` when the entry and its flags are both unknown.
+    beside the current one's; ``None`` when the entry and its flags are both unknown. Each
+    flag names the correction a check proposed for it (``correction``), when the reader
+    can see one.
 
     With ``past_text=False`` the text of revisions other than the current one is left out
     (``text_withheld``), and those revisions aren't read: for a reader who may see only
@@ -351,7 +394,13 @@ async def knowledge_flag_detail(
         except PermissionError:
             found = None
         views.append(_revision_view(number, found, current_revision, redact))
-    rows = [knowledge_flag_row(flag, current, redact=redact, checks=checks) for flag in flags]
+    rows = [
+        {
+            **knowledge_flag_row(flag, current, redact=redact, checks=checks),
+            "correction": await _proposed_correction(load, flag),
+        }
+        for flag in flags
+    ]
     rows.sort(key=lambda row: (row["raised_at"], row["revision"], row["reason"]))
     return {
         "entry_id": entry_id,

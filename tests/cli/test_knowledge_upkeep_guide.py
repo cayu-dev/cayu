@@ -72,7 +72,9 @@ def test_the_guide_states_the_defaults_the_code_has(capsys) -> None:
     assert 'The entry is shown marked "Not checked"' in guide
     assert checks.fresh_for == timedelta(hours=1)
     assert '| How long "still correct" lasts | One hour |' in guide
-    assert "Not built yet:" in guide
+    assert checks.wrong == "propose"
+    assert "| A wrong verdict that knows the fix | Proposed for a person to keep or drop" in guide
+    assert "Not built yet: a check publishing the correction it knows without review" in guide
     for section in (
         "knowledge-flags",
         "what-knowledge-rests-on",

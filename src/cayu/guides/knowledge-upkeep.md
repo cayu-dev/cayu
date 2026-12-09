@@ -119,6 +119,12 @@ sources. It is given one revision (`subject.entry`) and what it rests on as last
   raises a flag on that revision for `reason`, a code the check owns.
 - `KnowledgeCheckVerdict.cannot_tell()`: the source couldn't be read just now.
 
+When the check knows the fix, `wrong(..., correction=KnowledgeCorrection(text=...))` carries
+it. By default it waits for review as a proposal (`cayu knowledge list --status pending`),
+the model reads it in place of the wrong text, marked unreviewed, and `cayu knowledge keep
+PROPOSAL_ID` publishes it as the entry's next revision. `cayu knowledge flags show ENTRY_ID`
+names the proposal.
+
 ```python
 from cayu.knowledge.checks import (
     KnowledgeCheck,
@@ -342,11 +348,14 @@ with no outcome reported, nothing here runs.
 | How long "still correct" lasts | One hour | `KnowledgeChecks(fresh_for=...)`, or a check's own `fresh_for` (`"every_use"` to always run) |
 | Scheduled rechecks | Off | A worker running `run_knowledge_flag_maintenance_worker` |
 | Entries with no basis | Used normally | `KnowledgeBasisRequirement` on the store; `mark_unrecheckable=True` on a tool or recall marks them "Not recheckable" |
+| A wrong verdict that knows the fix | Proposed for a person to keep or drop, and shown to the model in place of the wrong text | `KnowledgeChecks(wrong="withhold")` writes no correction and hides the text until the flag is settled |
 | Flags shown to the model | On when the app has a notice store | `CayuApp(show_knowledge_flags=False)`; a tool's `flags=False` |
 | Rejected work | Nothing counted | The application reports outcomes and sets `RejectedWorkFlags(outcomes=...)` |
 
-Not built yet: a check proposing the correction it knows, answering while a recheck runs,
-pausing a session to ask a person about a flag, and agent rechecks at use.
+Not built yet: a check publishing the correction it knows without review (a correction always
+waits for a person, also where new knowledge is kept without review), an agent recheck
+carrying a correction, answering while a recheck runs, pausing a session to ask a person
+about a flag, and agent rechecks at use.
 
 ## Reference
 

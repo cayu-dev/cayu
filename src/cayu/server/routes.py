@@ -494,7 +494,7 @@ from cayu.sessions.trace import SessionTraceReader
 from cayu.sessions.transcript_queries import TranscriptQuery
 from cayu.sessions.usage import UsageRollupQuery
 from cayu.storage._knowledge_rejection import DROP_OPERATION_ANNOTATION, KnowledgeReviewRejection
-from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
+from cayu.storage.knowledge_review import KnowledgeCorrectionKept, KnowledgeReviewWorkflow
 from cayu.tasks.creation import TaskCreate, task_create_with_runtime_invocation
 from cayu.tasks.queries import TaskOrder, TaskQuery
 from cayu.tasks.records import (
@@ -9680,18 +9680,14 @@ def create_router(
         )
 
     async def _require_knowledge_access(
-        auth_context: AuthContext | None, workflow: KnowledgeReviewWorkflow, entry_id: str
+        auth_context: AuthContext | None,
+        workflow: KnowledgeReviewWorkflow,
+        entry_id: str,
+        keeping: bool = False,
     ) -> None:
         """Refuse reviewing a proposal the inbox access rule hides, as if it were absent."""
 
-        if not inbox_gate.applies(auth_context):
-            return
-        try:
-            entry = await workflow.get_entry(entry_id)
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        if entry is not None:
-            await inbox_gate.require_knowledge(auth_context, entry)
+        await inbox_gate.require_review(auth_context, workflow, entry_id, keeping=keeping)
 
     async def _refuse_keeping_own_proposal(
         workflow: KnowledgeReviewWorkflow, entry_id: str, reviewer_identity: str
@@ -9728,18 +9724,21 @@ def create_router(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        reason = None
+        reason = kept_correction = None
         if isinstance(result, KnowledgeReviewApproval):
             recorded = result.receipt.authority.decision.annotations.get("reason")
             reason = recorded if type(recorded) is str else None
             entry = result.entry
         elif isinstance(result, KnowledgeReviewRejection):
             reason, entry = result.decision.reason, result.entry
+        elif isinstance(result, KnowledgeCorrectionKept):  # the revision it became
+            reason, entry, kept_correction = result.reason, result.entry, entry_id
         else:
             entry = result
         return {
             **_serialize_reviewed_knowledge_entry(entry),
             "reason": cayu_app.redact_json(reason),
+            "kept_correction": kept_correction,
         }
 
     @router.get(
@@ -9851,7 +9850,7 @@ def create_router(
         auth_context: AuthContext | None = optional_auth_context,
     ):
         workflow = _knowledge_review_workflow()
-        await _require_knowledge_access(auth_context, workflow, entry_id)
+        await _require_knowledge_access(auth_context, workflow, entry_id, keeping=True)
         operation_id = idempotency_key or f"server-knowledge-review-{uuid4().hex}"
         reviewer_identity, reviewer_annotations = _knowledge_reviewer_attribution(auth_context)
         await _refuse_keeping_own_proposal(workflow, entry_id, reviewer_identity)
@@ -9859,7 +9858,7 @@ def create_router(
             # Where the inbox's keep records its reason too.
             reviewer_annotations["reason"] = cayu_app.redact_json(body.reason)
         return await _apply_knowledge_review_action(
-            lambda item_id: workflow.approve(
+            lambda item_id: workflow.keep(
                 item_id,
                 operation_id=operation_id,
                 reviewer_identity=reviewer_identity,

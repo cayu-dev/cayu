@@ -24,7 +24,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 from urllib.parse import quote
 
 from cayu.cli._knowledge_readers import _NO_KNOWLEDGE_STORE
@@ -595,6 +595,7 @@ def _print_detail(args: argparse.Namespace, source: dict[str, Any], body: dict[s
         )
         if flag.get("text"):
             print(terminal_safe(str(flag["text"]), keep_lines=True))
+        _print_correction(flag.get("correction"))
         if current is None:
             print("The entry is gone; this flag is about a revision that no longer exists.")
         elif revision != current:
@@ -622,6 +623,34 @@ def _print_detail(args: argparse.Namespace, source: dict[str, Any], body: dict[s
         elif not view.get("available"):
             print("[This revision can't be read.]")
     return 0
+
+
+def _print_correction(correction: object) -> None:
+    """Where the correction a check proposed for a flag stands, and how to get to it."""
+
+    if not isinstance(correction, dict):
+        return
+    found = cast("dict[str, Any]", correction)
+    if not isinstance(found.get("entry_id"), str):
+        return
+    entry_id = terminal_safe(found["entry_id"])
+    state = found.get("state")
+    if state == "pending":
+        print(
+            f"A check proposed a correction, {entry_id}, which waits for review: read it with "
+            f"`cayu knowledge show {entry_id}`, then `cayu knowledge keep` it to replace this "
+            "revision or `cayu knowledge drop` it to leave the flag as it is."
+        )
+    elif state == "kept":
+        print(
+            f"A check proposed a correction, {entry_id}, which was kept: it is the entry's "
+            "next revision."
+        )
+    elif state == "dropped":
+        print(
+            f"A check proposed a correction, {entry_id}, which was dropped; it isn't proposed "
+            "again for this revision."
+        )
 
 
 # Mutations ----------------------------------------------------------------------------

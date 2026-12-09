@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from cayu.knowledge._flag_views import knowledge_flag_row
 from cayu.knowledge.flags import current_knowledge_flags
 from cayu.knowledge.records import (
+    KnowledgeBasisItem,
     KnowledgeEntry,
     KnowledgeRevisionConflict,
     KnowledgeRevisionRef,
@@ -189,16 +190,24 @@ async def revise_knowledge_entry(
     title: str | None = None,
     access_scope: KnowledgeAccessScope | None = None,
     redact: Callable[[Any], Any] = _same,
+    basis: list[KnowledgeBasisItem] | None = None,
+    correction: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Publish the next revision of kept ``entry`` with ``text`` (and ``title``), fenced to
     ``expected_revision``. The same edit by the same person again after it applied replays.
+
+    ``basis`` is what the new text rests on when the editor knows it (a kept correction
+    carries the one its check gave); without it the revision keeps the sources without
+    their fingerprints. ``correction`` records the keep of the correction the edit applies
+    (the proposal's ``entry_id``, the operation id, the decision's annotations), beside who
+    edited.
     """
 
     built = _build_revision(entry, text, title)
     if _is_replay(entry, built, expected_revision, by):
         return _revision_response(entry, previous=expected_revision, replayed=True, redact=redact)
     _require_current(entry, expected_revision, "edited")
-    successor, chunks = _successor(entry, built, by)
+    successor, chunks = _successor(entry, built, by, basis=basis, correction=correction)
     from cayu.knowledge.activation_contracts import KnowledgeActivationConflict
     from cayu.knowledge.publication_contracts import KnowledgePublicationConflict
 
@@ -267,21 +276,34 @@ def _is_replay(entry: KnowledgeEntry, built: Any, expected_revision: int, by: st
     )
 
 
-def _successor(entry: KnowledgeEntry, built: Any, by: str) -> tuple[KnowledgeEntry, list[Any]]:
+def _successor(
+    entry: KnowledgeEntry,
+    built: Any,
+    by: str,
+    *,
+    basis: list[KnowledgeBasisItem] | None = None,
+    correction: dict[str, Any] | None = None,
+) -> tuple[KnowledgeEntry, list[Any]]:
     """The next revision of ``entry`` with the edit's text and title; every other field,
     labels and metadata included, carries over. When the text changes, the revision keeps
-    the sources it rests on and `valid_until`, without fingerprints or a confirmation."""
+    the sources it rests on and `valid_until`, without fingerprints or a confirmation;
+    a given ``basis`` takes the place of those sources."""
 
     revision = entry.revision + 1
     now = max(datetime.now(UTC), entry.updated_at)
-    metadata = {
-        **entry.metadata,
-        KNOWLEDGE_EDIT_METADATA_KEY: {
-            "edited_by": by,
-            "edited_at": now.isoformat(),
-            "previous_revision": entry.revision,
-        },
+    edit: dict[str, Any] = {
+        "edited_by": by,
+        "edited_at": now.isoformat(),
+        "previous_revision": entry.revision,
     }
+    if correction is not None:
+        edit["correction"] = correction
+    metadata = {**entry.metadata, KNOWLEDGE_EDIT_METADATA_KEY: edit}
+    validity = (
+        validity_for_new_text(entry)
+        if basis is None
+        else {"basis": list(basis), "valid_until": entry.valid_until, "last_confirmed_at": None}
+    )
     successor = KnowledgeEntry.model_validate(
         {
             **entry.model_dump(),
@@ -292,7 +314,7 @@ def _successor(entry: KnowledgeEntry, built: Any, by: str) -> tuple[KnowledgeEnt
             "status": KnowledgeStatus.ACTIVE,
             "updated_at": now,
             "metadata": metadata,
-            **({} if built.source_hash == entry.source_hash else validity_for_new_text(entry)),
+            **({} if built.source_hash == entry.source_hash and basis is None else validity),
         }
     )
     chunks = [

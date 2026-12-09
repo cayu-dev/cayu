@@ -328,3 +328,124 @@ def test_edit_refuses_an_output_that_is_its_input_and_keeps_the_input(tmp_path, 
     assert code == 1
     assert "output must not refer to an input file" in capsys.readouterr().err
     assert text.read_text(encoding="utf-8") == "Returns within 60 days.\n"
+
+
+def test_flags_show_leads_from_a_flag_to_the_correction_a_check_proposed(
+    database: Path, capsys
+) -> None:
+    from datetime import UTC, datetime
+
+    from cayu.knowledge.checks import KnowledgeCorrection, scoped_knowledge_reader
+    from cayu.knowledge.corrections import knowledge_correction_id, propose_knowledge_correction
+    from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
+
+    async def propose() -> None:
+        store = SQLiteKnowledgeStore(database, access_scope=SCOPE)
+        try:
+            entry = await store.get_entry("returns", access_scope=SCOPE)
+            assert await propose_knowledge_correction(
+                scoped_knowledge_reader(store, SCOPE),
+                entry,
+                KnowledgeCorrection(text="Returns within 60 days."),
+                reason="sku_discontinued",
+                check_id="catalog-rows",
+                evidence=KnowledgeContradictionEvidence(
+                    source="product-catalog", summary="The returns row now says 60 days."
+                ),
+                at=datetime.now(UTC),
+            )
+        finally:
+            await store.close()
+
+    asyncio.run(propose())
+    proposal = knowledge_correction_id(_ref("returns"), "sku_discontinued")
+    target = ("--sqlite", str(database))
+    code, shown = _json(capsys, "flags", "show", "returns", *target)
+    assert code == 0
+    assert [row["correction"] for row in shown["flags"]] == [
+        {"entry_id": proposal, "state": "pending"}
+    ]
+    assert main(["knowledge", "flags", "show", "returns", *target]) == 0
+    out = capsys.readouterr().out
+    assert f"A check proposed a correction, {proposal}, which waits for review" in out
+    assert f"cayu knowledge show {proposal}" in out
+    assert main(["knowledge", "show", proposal, *target]) == 0
+    out = capsys.readouterr().out
+    assert "corrects" in out and "returns revision 1" in out
+    assert "The returns row now says 60 days." in out
+    assert "Returns within 60 days." in out
+
+
+@pytest.mark.parametrize(
+    "statuses",
+    [
+        (KnowledgeStatus.ACTIVE, KnowledgeStatus.PENDING),
+        (KnowledgeStatus.ACTIVE, KnowledgeStatus.PENDING, KnowledgeStatus.ARCHIVED),
+    ],
+)
+def test_keep_and_drop_of_a_proposed_correction_against_a_running_agent(
+    monkeypatch, capsys, statuses
+) -> None:
+    from datetime import UTC, datetime
+
+    from fastapi.testclient import TestClient
+
+    from cayu import CayuApp
+    from cayu.cli import _control_plane_actions
+    from cayu.cli._cloud_agent_api import CayuApi
+    from cayu.knowledge.checks import KnowledgeCorrection, scoped_knowledge_reader
+    from cayu.knowledge.corrections import knowledge_correction_id, propose_knowledge_correction
+    from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
+    from cayu.server import ServerConfig, create_server
+    from cayu.storage.memory import InMemoryKnowledgeStore
+
+    store = InMemoryKnowledgeStore()
+
+    async def seed() -> None:
+        for entry_id in ("returns", "refunds"):
+            await store.create_entry(
+                KnowledgeEntry(id=entry_id, text=f"{entry_id}: 30 days."), access_scope=SCOPE
+            )
+            entry = await store.get_entry(entry_id, access_scope=SCOPE)
+            await propose_knowledge_correction(
+                scoped_knowledge_reader(store, SCOPE),
+                entry,
+                KnowledgeCorrection(text=f"{entry_id}: 60 days."),
+                reason="policy_changed",
+                check_id="policy-pages",
+                evidence=KnowledgeContradictionEvidence(source="policy", summary="Now 60."),
+                at=datetime.now(UTC),
+            )
+
+    asyncio.run(seed())
+    scope = KnowledgeAccessScope(allow_all_namespaces=True, allowed_statuses=list(statuses))
+    app = CayuApp(knowledge_store=store, knowledge_access_scope=scope, enable_logging=False)
+    kept = knowledge_correction_id(_ref("returns"), "policy_changed")
+    dropped = knowledge_correction_id(_ref("refunds"), "policy_changed")
+    with TestClient(create_server(app, config=ServerConfig.local_development())) as client:
+        monkeypatch.setattr(
+            _control_plane_actions,
+            "open_action_api",
+            lambda args: CayuApi("http://testserver", http=client),
+        )
+        target = ("--server-url", "http://localhost")
+        for _ in range(2):  # the first keep, then its replay under the same operation id
+            code, answer = _json(capsys, "keep", kept, "--operation-id", "keep-1", *target)
+            assert code == 0, answer
+            result = answer["result"]
+            assert (result["entry_id"], result["revision"], result["status"]) == (
+                "returns",
+                2,
+                "active",
+            )
+            assert result["kept_correction"] == kept
+        for _ in range(2):
+            code, answer = _json(capsys, "drop", dropped, "--operation-id", "drop-1", *target)
+            assert code == 0, answer
+            assert (answer["result"]["entry_id"], answer["result"]["status"]) == (
+                dropped,
+                "archived",
+            )
+    current = asyncio.run(store.get_entry("returns", access_scope=SCOPE))
+    assert (current.revision, current.text) == (2, "returns: 60 days.")
+    assert asyncio.run(store.get_entry("refunds", access_scope=SCOPE)).revision == 1

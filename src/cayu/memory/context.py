@@ -41,13 +41,13 @@ from cayu.context.base import (
 from cayu.context.plan import PlanContextPolicy
 from cayu.events import EventType
 from cayu.knowledge.at_use import (
-    KNOWLEDGE_CHECK_LINES,
     KNOWLEDGE_FLAG_NOTE,
     KNOWLEDGE_USE_NOTE_TEXTS,
     MAX_SHOWN_FLAGS_PER_REVISION,
     NO_KNOWLEDGE_USE_NOTES,
     KnowledgeUseNotes,
     current_knowledge_flag_store,
+    is_knowledge_check_line,
     knowledge_flag_lines,
     knowledge_use_notes,
     read_unrecheckable,
@@ -608,10 +608,12 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
         checks run on them under the recall's own knowledge scope."""
 
         checks = current_knowledge_checks()
+        # Registered checks read through the recall's scope even when they don't run at
+        # use, so what they recorded is still shown.
         checking = (
             self.check_knowledge
             and checks is not None
-            and checks.active
+            and bool(checks.checks.checks)
             and request.knowledge_store is not None
         )
         marking = self.mark_unrecheckable and request.knowledge_store is not None
@@ -3074,7 +3076,7 @@ def _with_recalled_flags(
         )
         for flag in notes.flags_for(ref)
     )
-    lines += notes.check_lines(ref)
+    lines += notes.check_lines(ref, redactor.redact_text)
     if ref in notes.withheld:
         # Listed, so the model knows it exists, but without what it says.
         if "text" in payload:
@@ -5353,14 +5355,14 @@ def _is_valid_projected_focus(value: Any, coverage_truncated: bool) -> bool:
 
 def _is_valid_projected_flags(value: dict[str, Any]) -> bool:
     """An item's optional ``flags``: the lines marking its revision possibly out of date,
-    then at most one a check left (not checked, or withheld)."""
+    then at most one a check left (not checked, withheld, or found out of date)."""
 
     if "flags" not in value:
         return True
     flags = value["flags"]
     if type(flags) is not list or not flags:
         return False
-    marks = flags[:-1] if flags[-1] in KNOWLEDGE_CHECK_LINES else flags
+    marks = flags[:-1] if is_knowledge_check_line(flags[-1]) else flags
     return len(marks) <= MAX_SHOWN_FLAGS_PER_REVISION + 1 and all(
         _is_nonblank_string(line)
         and line.startswith("May be out of date: ")

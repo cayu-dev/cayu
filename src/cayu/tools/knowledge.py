@@ -3518,7 +3518,7 @@ class ReadKnowledgeTool(Tool):
         if self._mark_unrecheckable and validity is not None and not validity.recheckable:
             assert read_ref is not None
             notes = replace(notes, unrecheckable=notes.unrecheckable | {read_ref})
-        marks = [] if read_ref is None else notes.check_lines(read_ref)
+        marks = [] if read_ref is None else notes.check_lines(read_ref, redactor.redact_text)
         if check == "withheld" and read_ref is not None:
             # Couldn't be checked, and the application withholds what it can't check.
             chunk_payloads = []
@@ -3662,6 +3662,12 @@ class _ScopedKnowledgeStoreHandle:
         if self._scope_is_store_bound:
             return await read(entry_id, **kwargs)
         return await read(entry_id, access_scope=self._access_scope, **kwargs)
+
+    async def create_entry(self, entry, chunks=None):
+        # Only a correction a knowledge check proposes for review is written this way.
+        if self._scope_is_store_bound:
+            return await self._store.create_entry(entry, chunks)
+        return await self._store.create_entry(entry, chunks, access_scope=self._access_scope)
 
     async def read_evidence(self, entry_id, **kwargs):
         if self._scope_is_store_bound:
@@ -4295,7 +4301,7 @@ def _format_search_hits(
             f"kind={entry.kind!r}{title}{chunk}{score}"
         )
         lines.extend(_flag_lines(notes.flags_for(ref), redactor))
-        lines.extend(notes.check_lines(ref))
+        lines.extend(notes.check_lines(ref, redactor.redact_text))
         if ref in notes.withheld:
             continue
         text_preview, preview_truncated = _bounded_preview(
@@ -4472,7 +4478,7 @@ def _format_knowledge_list(
                 f"kind={entry.kind!r}{title} chunks={item.chunk_count}"
             )
             lines.extend(_flag_lines(notes.flags_for(ref), redactor))
-            lines.extend(notes.check_lines(ref))
+            lines.extend(notes.check_lines(ref, redactor.redact_text))
             if ref in notes.withheld:
                 continue
             text_preview, preview_truncated = _bounded_preview(

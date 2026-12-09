@@ -50,6 +50,7 @@ from cayu.knowledge.checks import (
     _disagree,
     _finding,
     _partition,
+    _propose,
     _run_checks,
     _seconds,
     _validity,
@@ -350,6 +351,7 @@ class _ChangeRun:
                 # A person's "still correct" on this reason counts as the check saying so.
                 if flag.status != "acknowledged":
                     flagged = True
+                    await _propose(self.checks, self.reader, entry, check, verdict, self.now)
         if flagged:
             return "flagged"
         if not settled:

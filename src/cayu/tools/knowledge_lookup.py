@@ -399,7 +399,10 @@ def _format_matches(
             )
             ref = kept.get(row["entry_id"])
             if ref is not None:
-                marks = [*_flag_lines(notes.flags_for(ref), redactor), *notes.check_lines(ref)]
+                marks = [
+                    *_flag_lines(notes.flags_for(ref), redactor),
+                    *notes.check_lines(ref, redactor.redact_text),
+                ]
                 lines.extend(f"  {line}" for line in marks)
         lines.append("Unreviewed proposals are unchecked; read a kept entry with read_knowledge.")
     if more:

@@ -1,0 +1,346 @@
+"""Keeping and dropping a correction a knowledge check proposed, on both review paths (the
+keep and drop routes, and the inbox), for every store (memory, SQLite, PostgreSQL), bound to
+its scope when built (as generated projects build it) or given the scope on each call, under
+each scope an application can give its review: active entries only; active and pending;
+active, pending and archived."""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from datetime import UTC, datetime
+
+import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("sse_starlette")
+from fastapi.testclient import TestClient
+
+from cayu import CayuApp
+from cayu.knowledge.checks import KnowledgeCorrection, scoped_knowledge_reader
+from cayu.knowledge.corrections import knowledge_correction_id, propose_knowledge_correction
+from cayu.knowledge.flags import raise_knowledge_flag
+from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
+from cayu.knowledge.records import (
+    KnowledgeBasisItem,
+    KnowledgeBasisRequirement,
+    KnowledgeEntry,
+    KnowledgeRevisionRef,
+    KnowledgeStatus,
+)
+from cayu.knowledge.scopes import knowledge_review_scope
+from cayu.notices import InMemoryNoticeStore
+from cayu.server import ServerConfig, create_server
+from cayu.storage.memory import InMemoryKnowledgeStore, KnowledgeAccessScope
+
+_PRIVILEGED = KnowledgeAccessScope.privileged()
+_ACTIVE, _PENDING, _ARCHIVED = (
+    KnowledgeStatus.ACTIVE,
+    KnowledgeStatus.PENDING,
+    KnowledgeStatus.ARCHIVED,
+)
+SCOPES = {
+    "active": [_ACTIVE],
+    "active+pending": [_ACTIVE, _PENDING],
+    "active+pending+archived": [_ACTIVE, _PENDING, _ARCHIVED],
+}
+KEEPING = ["active+pending", "active+pending+archived"]
+REASON = "function_renamed"
+OLD, NEW = "Refunds use compute_refund.", "Refunds use calculate_refund."
+_BASIS = [
+    KnowledgeBasisItem(
+        kind="function", reference="compute_refund", observed_at=datetime(2026, 1, 1, tzinfo=UTC)
+    )
+]
+
+
+class Agent:
+    """A running agent whose knowledge review has one scope, with one proposed correction
+    of one entry and its open flag; two members who may review."""
+
+    def __init__(self, request, tmp_path, *, backend: str, binding: str, scope: str) -> None:
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from tests.server.test_proxy_identity import FakeJwks, _as, _auth, _token
+
+        self.backend = backend
+        self.scope = KnowledgeAccessScope(allow_all_namespaces=True, allowed_statuses=SCOPES[scope])
+        self.dsn = request.getfixturevalue("postgres_dsn") if backend == "postgres" else None
+        self.path = tmp_path / f"knowledge-{uuid.uuid4().hex}.db"
+        if backend == "memory" and binding == "bound" and _PENDING not in SCOPES[scope]:
+            pytest.skip("a memory store shares nothing, so no other scope can propose into it")
+        self.entry_id = f"refunds-{uuid.uuid4().hex[:8]}"
+        self.ref = KnowledgeRevisionRef(entry_id=self.entry_id, revision=1)
+        self.proposal = knowledge_correction_id(self.ref, REASON)
+        bound = binding == "bound"
+        requirement = KnowledgeBasisRequirement()
+        self.store = self._open(self.scope if bound else None, requirement)
+        self.notices = InMemoryNoticeStore()
+        if backend == "memory":
+            # One store object: seed it through its own scope, or a privileged one.
+            asyncio.run(self._seed(self.store, self.scope if bound else _PRIVILEGED))
+        else:
+            seeder = self._open(None, requirement)
+            asyncio.run(self._seed_and_close(seeder))
+        key = ec.generate_private_key(ec.SECP256R1())
+        self.first, self.second = (
+            _as(_token(key, role="member", sub=subject)) for subject in ("person-1", "person-2")
+        )
+        app = CayuApp(
+            knowledge_store=self.store,
+            knowledge_access_scope=self.scope,
+            notice_store=self.notices,
+            enable_logging=False,
+        )
+        self.client = TestClient(
+            create_server(app, config=ServerConfig.protected(_auth(FakeJwks(key))))
+        )
+
+    def _open(self, scope, requirement):
+        if self.backend == "memory":
+            return InMemoryKnowledgeStore(access_scope=scope, basis_requirement=requirement)
+        if self.backend == "sqlite":
+            from cayu.storage import SQLiteKnowledgeStore
+
+            return SQLiteKnowledgeStore(
+                self.path, access_scope=scope, basis_requirement=requirement
+            )
+        from cayu.storage.knowledge_postgres import PostgresKnowledgeStore
+        from cayu.storage.migrations import SchemaMode
+
+        return PostgresKnowledgeStore(
+            self.dsn,
+            schema_mode=SchemaMode.CREATE,
+            access_scope=scope,
+            basis_requirement=requirement,
+        )
+
+    async def _seed_and_close(self, store) -> None:
+        try:
+            await self._seed(store, _PRIVILEGED)
+        finally:
+            await store.close()
+
+    async def _seed(self, store, scope) -> None:
+        await store.create_entry(
+            KnowledgeEntry(id=self.entry_id, text=OLD, basis=_BASIS), access_scope=scope
+        )
+        entry = await store.get_entry(self.entry_id, access_scope=scope)
+        await raise_knowledge_flag(self.notices, self.ref, REASON, "Names a renamed function")
+        assert await propose_knowledge_correction(
+            scoped_knowledge_reader(store, scope),
+            entry,
+            KnowledgeCorrection(text=NEW),
+            reason=REASON,
+            check_id="function-names",
+            evidence=KnowledgeContradictionEvidence(
+                source="code-index", summary="compute_refund is now calculate_refund."
+            ),
+            at=datetime.now(UTC),
+        )
+
+    def read(self, entry_id: str) -> KnowledgeEntry | None:
+        """``entry_id`` as it stands, read through a privileged store of its own (a bound
+        memory store through its own review scope)."""
+
+        return asyncio.run(
+            self._privileged(lambda store, scope: store.get_entry(entry_id, access_scope=scope))
+        )
+
+    async def _privileged(self, call):
+        if self.backend == "memory":
+            bound = self.store.bound_access_scope()
+            return await call(
+                self.store, _PRIVILEGED if bound is None else knowledge_review_scope(bound)
+            )
+        store = self._open(None, None)
+        try:
+            return await call(store, _PRIVILEGED)
+        finally:
+            await store.close()
+
+    def approve(self, person, key: str, reason: str | None = None):
+        return self.client.post(
+            f"/api/knowledge/{self.proposal}/approve",
+            headers={**person, "Idempotency-Key": f"{self.entry_id}-{key}"},
+            json=None if reason is None else {"reason": reason},
+        )
+
+    def reject(self, person, key: str):
+        return self.client.post(
+            f"/api/knowledge/{self.proposal}/reject",
+            headers={**person, "Idempotency-Key": f"{self.entry_id}-{key}"},
+            json={"reason": "Not renamed."},
+        )
+
+    def item(self, person) -> str | None:
+        listed = self.client.get("/api/inbox", params={"kind": "knowledge"}, headers=person)
+        found = [item["id"] for item in listed.json()["items"] if item["kind"] == "knowledge"]
+        return found[0] if found else None
+
+    def settle(self, person, item_id: str, decision: str, reason: str | None = None):
+        body = {"decision": decision, **({} if reason is None else {"reason": reason})}
+        return self.client.post(f"/api/inbox/{item_id}/settle", headers=person, json=body)
+
+    def edit_meanwhile(self) -> None:
+        """A person edits the entry, as `cayu knowledge edit` on the store does."""
+
+        from cayu.knowledge._flag_settlement import revise_knowledge_entry
+
+        async def edit(store, scope):
+            bound = (
+                scope if self.backend != "memory" else (self.store.bound_access_scope() or scope)
+            )
+            entry = await store.get_entry(self.entry_id, access_scope=bound)
+            await revise_knowledge_entry(
+                store,
+                entry,
+                text="Refunds use refund_total.",
+                expected_revision=1,
+                by="person-3",
+                access_scope=bound,
+            )
+
+        asyncio.run(self._privileged(edit))
+
+    def flag_state(self) -> str:
+        detail = self.client.get(f"/api/knowledge/{self.entry_id}/flags", headers=self.first)
+        (flag,) = detail.json()["flags"]
+        return flag["state"]
+
+    def corrected(self) -> None:
+        entry = self.read(self.entry_id)
+        assert (entry.revision, entry.status, entry.text) == (2, _ACTIVE, NEW)
+        assert self.read(self.proposal).status is _ARCHIVED
+
+    def untouched(self) -> None:
+        entry = self.read(self.entry_id)
+        assert (entry.revision, entry.text) == (1, OLD)
+        assert self.read(self.proposal).status is _PENDING
+
+    def __enter__(self) -> Agent:
+        self.client.__enter__()
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        try:
+            if self.backend != "memory":
+                # Closed on the loop the server used it on.
+                self.client.portal.call(self.store.close)
+        finally:
+            self.client.__exit__(*exc_info)
+
+
+@pytest.fixture(params=["memory", "sqlite", "postgres"])
+def backend(request):
+    return request.param
+
+
+@pytest.fixture(params=["bound", "unbound"])
+def binding(request):
+    return request.param
+
+
+@pytest.fixture
+def agent_for(request, tmp_path, backend, binding):
+    def make(scope: str) -> Agent:
+        return Agent(request, tmp_path, backend=backend, binding=binding, scope=scope)
+
+    return make
+
+
+@pytest.mark.parametrize("scope", KEEPING)
+def test_the_keep_route_answers_the_corrected_entry_first_on_replay_and_to_others(
+    agent_for, scope
+) -> None:
+    agent = agent_for(scope)
+    with agent:
+        first = agent.approve(agent.first, "keep-1", reason="Renamed in the billing module.")
+        assert first.status_code == 200, first.text
+        body = first.json()
+        assert (body["entry_id"], body["revision"], body["status"]) == (agent.entry_id, 2, "active")
+        assert body["kept_correction"] == agent.proposal
+        assert body["reason"] == "Renamed in the billing module."
+        agent.corrected()
+        assert agent.flag_state() == "edited"
+        replay = agent.approve(agent.first, "keep-1", reason="Renamed in the billing module.")
+        assert replay.status_code == 200, replay.text
+        assert replay.json() == body
+        other = agent.approve(agent.second, "keep-2")
+        assert other.status_code == 409, other.text
+        assert f"revision 2 of '{agent.entry_id}'" in other.json()["detail"]
+        same_key = agent.approve(agent.second, "keep-1")
+        assert same_key.status_code == 409, same_key.text
+        agent.corrected()
+
+
+@pytest.mark.parametrize("scope", KEEPING)
+def test_the_inbox_keep_answers_settled_first_on_replay_and_to_others(agent_for, scope) -> None:
+    agent = agent_for(scope)
+    with agent:
+        item = agent.item(agent.first)
+        assert item is not None
+        first = agent.settle(agent.first, item, "keep", reason="Renamed.")
+        assert first.status_code == 200, first.text
+        settled = first.json()["item"]
+        assert first.json()["replayed"] is False and settled["status"] == "settled"
+        assert settled["settlement"]["decision"] == "keep"
+        assert settled["settlement"]["reason"] == "Renamed."
+        assert settled["settlement"]["decided_by"]["subject"] == "person-1"
+        agent.corrected()
+        replay = agent.settle(agent.first, item, "keep", reason="Renamed.")
+        assert replay.status_code == 200, replay.text
+        assert replay.json() == {"replayed": True, "item": settled}
+        other = agent.settle(agent.second, item, "keep")
+        assert other.status_code == 409, other.text
+        assert agent.settle(agent.first, item, "drop").status_code == 409
+        agent.corrected()
+
+
+@pytest.mark.parametrize("scope", KEEPING)
+def test_a_keep_after_the_entry_was_edited_is_refused_on_both_paths(agent_for, scope) -> None:
+    agent = agent_for(scope)
+    with agent:
+        item = agent.item(agent.first)
+        agent.edit_meanwhile()
+        refused = agent.approve(agent.first, "keep-1")
+        assert refused.status_code == 409, refused.text
+        assert "no longer its current" in refused.json()["detail"]
+        inbox = agent.settle(agent.first, item, "keep")
+        assert inbox.status_code == 409, inbox.text
+        assert inbox.json()["detail"]["item"]["status"] == "pending"
+        entry = agent.read(agent.entry_id)
+        assert (entry.revision, entry.text) == (2, "Refunds use refund_total.")
+        assert agent.read(agent.proposal).status is _PENDING
+
+
+@pytest.mark.parametrize("scope", KEEPING)
+def test_a_drop_leaves_the_flag_on_both_paths_first_and_on_replay(agent_for, scope) -> None:
+    agent = agent_for(scope)
+    with agent:
+        first = agent.reject(agent.first, "drop-1")
+        assert first.status_code == 200, first.text
+        assert (first.json()["entry_id"], first.json()["status"]) == (agent.proposal, "archived")
+        replay = agent.reject(agent.first, "drop-1")
+        assert replay.status_code == 200, replay.text
+        assert agent.read(agent.entry_id).revision == 1
+        assert agent.flag_state() == "open"
+    other = agent_for(scope)
+    with other:
+        item = other.item(other.first)
+        dropped = other.settle(other.first, item, "drop")
+        assert dropped.status_code == 200, dropped.text
+        again = other.settle(other.first, item, "drop")
+        assert again.status_code == 200 and again.json()["replayed"] is True
+        assert other.settle(other.second, item, "keep").status_code == 409
+        assert other.read(other.entry_id).revision == 1
+        assert other.flag_state() == "open"
+
+
+def test_a_review_scope_without_pending_entries_sees_no_proposal(agent_for) -> None:
+    agent = agent_for("active")
+    with agent:
+        assert agent.item(agent.first) is None
+        assert agent.approve(agent.first, "keep-1").status_code == 404
+        assert agent.reject(agent.first, "drop-1").status_code == 404
+        agent.untouched()
+        assert agent.flag_state() == "open"

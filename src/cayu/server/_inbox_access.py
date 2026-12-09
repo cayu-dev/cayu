@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from cayu.server.inbox import InboxAccess
     from cayu.sessions.pending_action_contracts import PendingActionRecord
     from cayu.sessions.store import SessionStore
+    from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 
 PENDING_KINDS: dict[PendingActionKind, InboxItemKind] = dict(PENDING_INBOX_KINDS)
 _ATTENTION_KINDS: dict[InboxItemKind, PendingActionKind] = {
@@ -304,6 +305,52 @@ class InboxAccessGate:
     async def require_knowledge(self, person: AuthContext | None, entry: KnowledgeEntry) -> None:
         if self.applies(person) and not await self.permits(person, self.knowledge_scope(entry)):
             raise HTTPException(status_code=404, detail="Knowledge entry not found.")
+
+    async def require_review(
+        self,
+        person: AuthContext | None,
+        workflow: KnowledgeReviewWorkflow,
+        entry_id: str,
+        *,
+        keeping: bool = False,
+    ) -> None:
+        """Refuse reviewing a proposal the rule hides, as if it were absent. Keeping a
+        correction a knowledge check proposed edits the entry it corrects, so ``keeping``
+        also requires that entry, as editing it would; a replayed keep is checked alike."""
+
+        if not self.applies(person):
+            return
+        try:
+            entry = await workflow.get_entry(entry_id)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if entry is not None:
+            await self.require_knowledge(person, entry)
+        if keeping:
+            await self.require_corrected(person, workflow, entry_id)
+
+    async def require_corrected(
+        self, person: AuthContext | None, workflow: KnowledgeReviewWorkflow, entry_id: str
+    ) -> None:
+        """Refuse keeping a proposed correction of an entry the rule hides from ``person``."""
+
+        from cayu.knowledge.corrections import knowledge_correction_target
+
+        if not self.applies(person):
+            return
+        try:
+            proposal = await workflow.get_review_entry(entry_id)
+            target = None if proposal is None else knowledge_correction_target(proposal)
+            corrected = (
+                None if target is None else await workflow.get_review_entry(target[0].entry_id)
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if target is not None and corrected is None:
+            # The entry it corrects is out of the review scope or gone: nothing to edit.
+            raise HTTPException(status_code=404, detail="Knowledge entry not found.")
+        if corrected is not None:
+            await self.require_knowledge(person, corrected)
 
     # ── Listing ──────────────────────────────────────────────────────────────
 

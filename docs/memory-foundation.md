@@ -1555,6 +1555,10 @@ basis carries the latest confirmed fingerprints), the `trigger` (`"at_use"`,
   naming the source and saying what it shows, without copying private content;
 - `KnowledgeCheckVerdict.cannot_tell()`.
 
+A wrong verdict may also carry the fix, when the check knows it:
+`wrong(..., correction=KnowledgeCorrection(text=..., title=None, basis=None))`. What
+happens to it is under "When the fix is known" below.
+
 Checks are async: `run` is a coroutine function, a `functools.partial` of one, or an
 object with an async `__call__`; anything else is refused when the check is built. A
 check that has to block wraps the blocking part itself, for example in
@@ -1641,6 +1645,141 @@ retry whose first attempt landed), it says so instead.
 Without a stored mark of who confirmed, any other confirmation (a person's, the
 application's re-index through `KnowledgeIndexer`) still counts as fresh.
 
+### When the fix is known
+
+A check often knows more than "wrong": the function was renamed, the code was replaced.
+Its verdict then carries a `KnowledgeCorrection`: the corrected `text`, an optional
+`title` (the revision's own otherwise), and `basis`, what the corrected text rests on, as
+`KnowledgeBasisRefresh(kind, reference, fingerprint)` items the runner dates when it
+writes them. Without `basis`, the corrected text rests on the sources the wrong revision
+rests on, without their fingerprints, as an edit of its text would: a check looks at each
+source again. A fingerprint is never invented.
+
+`KnowledgeChecks(wrong=...)` says what happens to a revision a check found wrong, beside
+the flag every wrong verdict raises:
+
+- `"propose"`, the default: a correction is written as a proposal for review, where the
+  application's proposals for new knowledge go. It is a pending entry in the wrong
+  revision's namespace and labels, so it waits wherever the application's other proposals
+  wait: the inbox, `cayu knowledge list --status pending`, `cayu knowledge keep|drop`.
+  Its metadata (`cayu:correction`) says which revision it corrects, for which reason,
+  which check proposed it and the check's evidence; `cayu knowledge show` prints them. While it
+  waits, the model is shown the proposed text in place of the old revision's, marked as
+  unreviewed. A wrong verdict without a correction raises its flag and nothing more, as
+  before.
+- `"withhold"`: no correction is written. The revision is listed without its text, with
+  the flag's title, until the flag is settled.
+
+Correcting directly (publishing the corrected text as a new revision at once) is not an
+option yet, and a recheck run by an agent (`agent_knowledge_check`) can't carry a
+correction yet either.
+Until it is, a correction is always a proposal for a person to keep or drop, also in an
+application whose own new knowledge is kept without review.
+
+What the model sees: on every path that shows kept knowledge, a revision with an open flag
+a registered check raised, and a correction waiting for it, is listed as a withheld entry
+is (see "What a verdict does"), with the line "Withheld, found out of date: <flag title>.
+Use this correction instead; a check proposed it and nobody has reviewed it yet: <text>".
+So the session that met the wrong revision carries on with the corrected fact for the
+task in hand. The proposed text is shown within the bound of a flag's text
+(`MAX_SHOWN_CORRECTION_TEXT_BYTES`), with secrets redacted as the flag's are. In withhold
+mode the line ends "Its text is not shown until the flag is settled." This holds with
+flags hidden too: it is about the text, not the flag. It also holds with
+`KnowledgeChecks(at_use=False)`: no check runs at use then, but what the checks recorded
+(an open flag a check raised, on the schedule or after a change) still withholds the
+revision or puts its proposed correction in its place.
+
+The proposal is written and read through the scope of whoever found the revision wrong,
+at use the reader's and on the schedule the pass's. A reader whose knowledge scope admits
+no pending entries can neither write a proposal nor see one: it sees the flag as before,
+and the scheduled pass, given a scope that admits them, proposes instead. A proposal that
+can't be written (that scope, or a store with a `KnowledgeBasisRequirement` when neither
+the correction nor the wrong revision says what it rests on) is logged, and the flag
+stands alone. Reading the proposals adds at most one more bounded read to a result that
+has an open flag a check raised: within the flag lookup's deadline, and never failing the
+result.
+
+One proposal per revision and reason: its id comes from the entry, the revision and the
+flag's reason (`knowledge_correction_id`), so finding the same thing again, at use, on the
+next pass, in another session or in two at once, writes nothing more. A recheck after a
+change (`recheck_knowledge_on_change`) proposes the same way as the scheduled pass. A person's "still
+correct" on the flag stands: nothing is proposed against it.
+
+Keeping a proposal (`cayu knowledge keep`, the inbox, or `KnowledgeReviewWorkflow.approve`)
+is an edit of the entry it corrects: its text, title and basis are published as that
+entry's next revision, in the reviewer's name, through the same code as `cayu knowledge
+edit`. The entry keeps its id, labels, visibility, sources, retention (`expires_at`) and
+history, and the flag on the old revision is settled. The proposal is then archived as
+applied. So keeping it needs what editing the entry needs: a reviewer the inbox access
+rule lets decide the proposal but not see the entry it corrects is refused, on the keep
+route and in the inbox alike, also when repeating a keep. A retry of the keep with the
+same operation id finishes what an interrupted keep left undone. The keep route (and so
+`cayu knowledge keep`) answers with the entry it corrected, at the revision the correction
+became, naming the proposal in `kept_correction`: a caller whose scope admits no archived
+entries can read that, while the applied proposal is archived. Repeating the keep with the
+same operation id answers the same; a keep of a correction someone else kept is refused
+(409), naming the revision it became. The inbox answers a kept correction as settled
+("keep"), on the first call and on a repeat by whoever kept it, also for a scope without
+archived entries; anyone else gets its settled state as a conflict, as for any keep. Dropping it archives the
+proposal and leaves the revision flagged; the dropped proposal keeps its id, so the same
+correction is never proposed again for that revision and reason. While it waits, a
+proposal has the audience and retention of the revision it corrects (its namespace,
+labels, visibility, source fields and `expires_at`).
+
+When the entry changed while the proposal waited (a person edited or archived it), the
+proposal is stale: keeping it is refused, saying the revision it corrects is no longer
+current, and it can only be dropped. If the check still finds the new revision wrong, it
+proposes again for that revision. An edit that lands between the keep's check and its
+own edit stands, and is logged; the kept proposal then stays as an entry of its own.
+
+`cayu knowledge flags show ENTRY_ID` names each flag's proposed correction, if the
+reader can see one, with whether it waits for review, was kept or was dropped, and how to
+read, keep or drop it.
+
+For example, a note says "Refunds are computed by `compute_refund` in the billing
+module" and rests on that function. The function is renamed; the check finds the old name
+gone and the new one in its place, and proposes the corrected note:
+
+```python
+from cayu.knowledge.checks import (
+    KnowledgeBasisRefresh,
+    KnowledgeCheckVerdict,
+    KnowledgeCorrection,
+)
+from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
+
+
+async def function_still_named(subject):
+    for item in subject.validity.basis:
+        if item.kind != "function":
+            continue
+        found = await code_index.lookup(item.reference)  # the application's own index
+        if found is None:
+            return KnowledgeCheckVerdict.cannot_tell()
+        if found.name != item.reference:
+            return KnowledgeCheckVerdict.wrong(
+                "function_renamed",
+                KnowledgeContradictionEvidence(
+                    source="code-index",
+                    summary=f"{item.reference} is now named {found.name}.",
+                ),
+                title="Names a function that was renamed",
+                correction=KnowledgeCorrection(
+                    text=subject.entry.text.replace(item.reference, found.name),
+                    basis=[
+                        KnowledgeBasisRefresh(
+                            kind="function", reference=found.name, fingerprint=found.digest
+                        )
+                    ],
+                ),
+            )
+    return KnowledgeCheckVerdict.still_correct()
+```
+
+The next answer that would show the note shows it withheld with the proposed note in its
+place, marked unreviewed. A person reads the proposal in the inbox and keeps it; the
+note's next revision says `calculate_refund` and rests on that function.
+
 ### The two triggers
 
 At use, the checks run inside `knowledge_use_notes`, on exactly the revisions about to be
@@ -1656,6 +1795,9 @@ deadline count as can't tell, and a slow store is cut off rather than waited for
 100 revisions are checked per result. A tool given its own flag store, other than the
 application's, reads it once, alongside the checks. So one result waits at most the flag
 lookup's deadline plus the check deadline (4 s with the defaults), and never more.
+A result with an open flag a check raised, under `wrong="propose"`, also reads the
+corrections proposed for it, within the flag lookup's deadline once more (see "When the
+fix is known").
 
 `max_concurrency` (8) bounds the checks one registry runs at once in the whole process,
 across every result, session and event loop. At use a check waits for a free slot until

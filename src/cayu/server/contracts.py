@@ -3868,6 +3868,9 @@ class ApiReviewedKnowledgeEntry(ApiKnowledgeEntryBase):
     text_preview: str
     #: The reason the keep or drop recorded, redacted; null when none was recorded.
     reason: str | None = None
+    #: Keeping a correction a knowledge check proposed: the proposal's id. The entry is
+    #: then the one it corrected, at the revision the correction became.
+    kept_correction: str | None = None
 
 
 class ApiKeptKnowledgeItem(ApiKnowledgeListItem):

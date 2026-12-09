@@ -3829,6 +3829,17 @@
           ],
           "title": "Importance Source"
         },
+        "kept_correction": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Kept Correction"
+        },
         "kind": {
           "title": "Kind",
           "type": "string"

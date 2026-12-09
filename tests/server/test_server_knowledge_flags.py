@@ -506,3 +506,140 @@ def test_flags_name_the_registered_check_that_owns_their_reason():
         assert {row["reason"]: row["check"] for row in listed}["catalog_row_removed"][
             "id"
         ] == "catalog-rows"
+
+
+def test_a_flag_points_at_the_correction_a_check_proposed_and_keeping_it_settles_the_flag():
+    from cayu.knowledge.checks import KnowledgeCorrection, scoped_knowledge_reader
+    from cayu.knowledge.corrections import propose_knowledge_correction
+    from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
+
+    notices = InMemoryNoticeStore()
+    store = InMemoryKnowledgeStore(access_scope=_SCOPE)
+    app = CayuApp(
+        knowledge_store=store,
+        knowledge_access_scope=_SCOPE,
+        notice_store=notices,
+        enable_logging=False,
+    )
+    with TestClient(create_server(app, config=ServerConfig.local_development())) as client:
+        entry = _add(client, "Refunds use compute_refund.", "Refunds")
+        _flag(notices, entry, 1, "function_renamed", "Names a renamed function")
+        evidence = KnowledgeContradictionEvidence(
+            source="code-index", summary="compute_refund is now calculate_refund."
+        )
+
+        async def propose():
+            current = await store.get_entry(entry, access_scope=_SCOPE)
+            assert await propose_knowledge_correction(
+                scoped_knowledge_reader(store, _SCOPE),
+                current,
+                KnowledgeCorrection(text="Refunds use calculate_refund."),
+                reason="function_renamed",
+                check_id="function-names",
+                evidence=evidence,
+                at=datetime.now(UTC),
+            )
+
+        asyncio.run(propose())
+        (flag,) = client.get(f"/api/knowledge/{entry}/flags").json()["flags"]
+        proposal = flag["correction"]["entry_id"]
+        assert flag["correction"]["state"] == "pending"
+        pending = client.get("/api/knowledge/pending").json()["entries"]
+        assert [row["entry_id"] for row in pending] == [proposal]
+
+        kept = client.post(
+            f"/api/knowledge/{proposal}/approve", headers={"Idempotency-Key": "keep-correction"}
+        )
+        assert kept.status_code == 200, kept.text
+        assert kept.json()["status"] == "active"
+        detail = client.get(f"/api/knowledge/{entry}/flags").json()
+        (flag,) = detail["flags"]
+        assert flag["state"] == "edited" and flag["settled"]
+        assert flag["correction"] == {"entry_id": proposal, "state": "kept"}
+        assert detail["current_revision"] == 2
+        assert [view["text"] for view in detail["revisions"] if view["current"]] == [
+            "Refunds use calculate_refund."
+        ]
+        assert _states(client) == []
+
+
+def test_keeping_a_correction_needs_the_entry_it_corrects_on_both_review_paths():
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from tests.server.test_proxy_identity import FakeJwks, _as, _auth, _token
+
+    from cayu.knowledge.checks import KnowledgeCorrection, scoped_knowledge_reader
+    from cayu.knowledge.corrections import knowledge_correction_id, propose_knowledge_correction
+    from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
+    from cayu.knowledge.records import KnowledgeEntry
+
+    store = InMemoryKnowledgeStore(access_scope=_SCOPE)
+
+    async def seed() -> None:
+        await store.create_entry(KnowledgeEntry(id="refunds", text="Refunds use compute_refund."))
+        current = await store.get_entry("refunds", access_scope=_SCOPE)
+        assert await propose_knowledge_correction(
+            scoped_knowledge_reader(store, _SCOPE),
+            current,
+            KnowledgeCorrection(text="Refunds use calculate_refund."),
+            reason="function_renamed",
+            check_id="function-names",
+            evidence=KnowledgeContradictionEvidence(
+                source="code-index", summary="compute_refund is now calculate_refund."
+            ),
+            at=datetime.now(UTC),
+        )
+
+    asyncio.run(seed())
+    proposal = knowledge_correction_id(
+        KnowledgeRevisionRef(entry_id="refunds", revision=1), "function_renamed"
+    )
+
+    async def inbox_access(person, item):
+        # The first member may decide proposals but not see the entry this one corrects.
+        denied = item.knowledge is not None and item.knowledge.entry_id == "refunds"
+        return not (person.subject == "person-1" and denied)
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    limited, allowed = (
+        _as(_token(key, role="member", sub=subject)) for subject in ("person-1", "person-2")
+    )
+    app = CayuApp(knowledge_store=store, knowledge_access_scope=_SCOPE, enable_logging=False)
+    server = create_server(
+        app, config=ServerConfig.protected(_auth(FakeJwks(key))), inbox_access=inbox_access
+    )
+
+    def current() -> KnowledgeEntry:
+        return asyncio.run(store.get_entry("refunds", access_scope=_SCOPE))
+
+    with TestClient(server) as client:
+        keep = {"Idempotency-Key": "keep-correction"}
+        # The keep route refuses the limited member, as editing the entry would.
+        refused = client.post(f"/api/knowledge/{proposal}/approve", headers={**limited, **keep})
+        assert refused.status_code == 404, refused.text
+        # So does the inbox, where the member may see the proposal.
+        (item,) = [
+            item
+            for item in client.get("/api/inbox", headers=limited).json()["items"]
+            if item["kind"] == "knowledge"
+        ]
+        settled = client.post(
+            f"/api/inbox/{item['id']}/settle", headers=limited, json={"decision": "keep"}
+        )
+        assert settled.status_code == 404, settled.text
+        assert current().revision == 1
+
+        # A member who may see both keeps it in the inbox: the entry's next revision is the
+        # correction, and the inbox shows the proposal kept.
+        settle = f"/api/inbox/{item['id']}/settle"
+        kept = client.post(settle, headers=allowed, json={"decision": "keep"})
+        assert kept.status_code == 200, kept.text
+        assert kept.json()["item"]["settlement"]["decision"] == "keep"
+        assert (current().revision, current().text) == (2, "Refunds use calculate_refund.")
+        # Repeating the keep is checked alike, on both paths.
+        assert client.post(settle, headers=limited, json={"decision": "keep"}).status_code == 404
+        replay = client.post(f"/api/knowledge/{proposal}/approve", headers={**limited, **keep})
+        assert replay.status_code == 404, replay.text
+        again = client.post(settle, headers=allowed, json={"decision": "keep"})
+        assert again.status_code == 200, again.text
+        assert again.json()["replayed"] is True
+        assert current().revision == 2

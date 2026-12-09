@@ -47,6 +47,7 @@ from cayu.execution_profiles import (
     ExecutionProfileComponentClass,
 )
 from cayu.knowledge.activation_contracts import KnowledgeActivationConflict
+from cayu.knowledge.corrections import knowledge_correction_target
 from cayu.knowledge.publication_contracts import KnowledgePublicationConflict
 from cayu.knowledge.records import KnowledgeRevisionConflict, KnowledgeStatus
 from cayu.knowledge.search import decode_knowledge_list_cursor, encode_knowledge_list_cursor
@@ -1417,7 +1418,22 @@ def inbox_operations(
         # Ordinary decisions preserve proposal content. Reviewed drops additionally
         # carry annotations authenticated by the exact atomic publication receipt.
         lifecycle_only = _proposal_content(successor) == _proposal_content(proposal)
-        if lifecycle_only and successor.status is KnowledgeStatus.ACTIVE:
+        kept = (
+            await workflow.kept_correction(locator.entry_id)
+            if lifecycle_only and knowledge_correction_target(proposal) is not None
+            else None
+        )
+        if kept is not None:
+            # A kept correction is read back from the revision it became, which records the
+            # keep: the proposal, archived once applied, may be out of the access scope.
+            reason = kept.annotations.get("reason")
+            settlement = InboxSettlement(
+                decision="keep",
+                decided_by=_knowledge_decider(kept.annotations, kept.reviewer_identity),
+                decided_at=kept.kept_at,
+                reason=cayu_app.redact_json(reason) if type(reason) is str else None,
+            )
+        elif lifecycle_only and successor.status is KnowledgeStatus.ACTIVE:
             receipt = await workflow.load_review_approval(_knowledge_operation_id(locator))
             decision = (
                 None
@@ -1475,6 +1491,18 @@ def inbox_operations(
         )
         return settled, proposal
 
+    async def readback(
+        workflow: KnowledgeReviewWorkflow, locator: _KnowledgeLocator
+    ) -> tuple[InboxItemState, KnowledgeEntry] | None:
+        """The proposal's state after a decision. Read in the access scope first, then as a
+        reviewer: a kept correction is archived as applied, which a scope without archived
+        entries (an agent's recall scope) can't read back."""
+
+        current = await knowledge_item_state(workflow, locator)
+        if current is None and workflow.review_access_scope != workflow.access_scope:
+            current = await knowledge_item_state(workflow, locator, review=True)
+        return current
+
     async def settle_knowledge_item(
         workflow: KnowledgeReviewWorkflow,
         locator: _KnowledgeLocator,
@@ -1497,8 +1525,10 @@ def inbox_operations(
             if body.decision == "keep":
                 if body.reason is not None:
                     annotations["reason"] = cayu_app.redact_json(body.reason)
+                # Keeping a proposed correction edits the entry it corrects.
+                await inbox_gate.require_corrected(auth_context, workflow, locator.entry_id)
                 # A repeated keep by the same reviewer replays the recorded approval.
-                await workflow.approve(
+                await workflow.keep(
                     locator.entry_id,
                     operation_id=_knowledge_operation_id(locator),
                     reviewer_identity=identity,
@@ -1528,13 +1558,13 @@ def inbox_operations(
             KnowledgeRevisionConflict,
             ValueError,
         ) as exc:
-            current = await knowledge_item_state(workflow, locator)
+            current = await readback(workflow, locator)
             if current is None:
                 raise HTTPException(status_code=404, detail=_NOT_FOUND) from exc
             if current[0].status == "pending":
                 raise _conflict("conflict", str(exc), current[0]) from exc
             raise _state_conflict(current[0]) from exc
-        current = await knowledge_item_state(workflow, locator)
+        current = await readback(workflow, locator)
         if current is None and dropped is not None:
             # A scope without the archived status (an agent's recall scope) can't read the
             # proposal back once it is dropped, so answer from the drop just recorded.
@@ -2039,13 +2069,16 @@ def inbox_operations(
     async def repeated_hidden_drop(
         item_id: str, body: InboxSettleRequest, auth_context: AuthContext | None
     ) -> InboxSettleResponse | None:
-        """Answer a repeated Drop of a proposal the knowledge scope can no longer read.
+        """Answer a repeated Drop of a proposal the knowledge scope can no longer read, or
+        a repeated Keep of a correction a knowledge check proposed, archived once applied.
 
         An agent's recall scope (active and pending entries) can't read a proposal once it
         is dropped, so the item isn't found. Read as a reviewer, the drop is replayed to
         anyone the inbox access rule lets see the proposal. Who dropped it and why go only
-        to that person or a full-access caller. ``None`` when there's no such drop, so the
-        route answers 404 as before.
+        to that person or a full-access caller. A kept correction is replayed alike to the
+        one who kept it, if the rule still lets them see the entry it corrects; anyone
+        else gets its settled state as a conflict, as for any keep. ``None`` when there's
+        no such decision, so the route answers 404 as before.
         """
 
         locator = _decode_item_id(item_id)
@@ -2061,7 +2094,10 @@ def inbox_operations(
         if not await inbox_gate.permits(auth_context, inbox_gate.knowledge_scope(proposal)):
             return None
         settled = state.settlement
-        if state.status != "settled" or settled is None or settled.decision != "drop":
+        if state.status != "settled" or settled is None:
+            return None
+        applied = settled.decision == "keep" and knowledge_correction_target(proposal) is not None
+        if settled.decision != "drop" and not applied:
             return None
         if body.decision not in INBOX_DECISIONS["knowledge"]:
             raise HTTPException(
@@ -2078,6 +2114,11 @@ def inbox_operations(
                 }
             )
         )
+        if applied:
+            if body.decision != "keep" or not mine:
+                raise _state_conflict(shown)
+            await inbox_gate.require_corrected(auth_context, workflow, locator.entry_id)
+            return InboxSettleResponse(replayed=True, item=shown)
         if body.decision != "drop" or (
             mine and settled.reason != cayu_app.redact_json(body.reason)
         ):

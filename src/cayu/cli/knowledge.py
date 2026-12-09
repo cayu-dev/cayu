@@ -584,6 +584,7 @@ async def _show_entry(args: argparse.Namespace, reader: KnowledgeReader) -> int:
         if isinstance(item, dict)
     )
     rows.extend(_review_rows(entry.get("metadata")))
+    rows.extend(_correction_rows(entry.get("metadata")))
     flags = payload["open_flags"]
     if flags is not None:
         rows.append({"field": "open_flags", "value": str(len(flags))})
@@ -642,6 +643,35 @@ def _review_rows(metadata: object) -> list[dict[str, Any]]:
             if isinstance(decision.get(field), str)
         ]
     return []
+
+
+def _correction_rows(metadata: object) -> list[dict[str, Any]]:
+    """What a correction a knowledge check proposed corrects, and the check's evidence."""
+
+    from cayu.knowledge.corrections import KNOWLEDGE_CORRECTION_METADATA_KEY
+
+    if not isinstance(metadata, dict):
+        return []
+    recorded = cast("dict[str, Any]", metadata).get(KNOWLEDGE_CORRECTION_METADATA_KEY)
+    if not isinstance(recorded, dict):
+        return []
+    recorded = cast("dict[str, Any]", recorded)
+    evidence = recorded.get("evidence")
+    evidence = cast("dict[str, Any]", evidence) if isinstance(evidence, dict) else {}
+    return [
+        {"field": name, "value": value}
+        for name, value in (
+            (
+                "corrects",
+                f"{_display(recorded.get('entry_id'))} revision {_display(recorded.get('revision'))}",
+            ),
+            ("correction_reason", _display(recorded.get("reason"))),
+            ("proposed_by_check", _display(recorded.get("check_id"))),
+            ("evidence_source", _display(evidence.get("source"))),
+            ("evidence", _display(evidence.get("summary"))),
+        )
+        if value
+    ]
 
 
 def _table_row(entry: dict[str, Any]) -> dict[str, Any]:

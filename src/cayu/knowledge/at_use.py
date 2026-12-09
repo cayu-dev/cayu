@@ -27,6 +27,12 @@ judge is marked :data:`KNOWLEDGE_UNCHECKED_LINE`, or listed without its text
 (:data:`KNOWLEDGE_WITHHELD_LINE`). With no checks registered nothing more is read and the
 notes are what they were.
 
+A revision a registered check found wrong (an open flag of a reason a check owns) is also
+withheld when the application asks for it: with ``KnowledgeChecks(wrong="propose")``, the
+default, while a correction the check proposed waits for review the model reads the
+proposed text in its place, marked as unreviewed (:data:`KNOWLEDGE_WRONG_PREFIX`); with
+``wrong="withhold"`` the revision is listed without its text until the flag is settled.
+
 A reader can also mark the revisions that say nothing they rest on
 (:data:`KNOWLEDGE_UNRECHECKABLE_NOTE`), off by default: the tools' and recall's
 ``mark_unrecheckable`` option, through :meth:`KnowledgeUseNotes.marking_unrecheckable` or
@@ -38,7 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -46,10 +52,13 @@ from types import MappingProxyType
 from typing import Any
 
 from cayu.knowledge.checks import (
+    MAX_KNOWLEDGE_CHECKS_PER_USE,
+    KnowledgeAtUseVerdicts,
     KnowledgeCheckBinding,
     check_knowledge_at_use,
     current_knowledge_checks,
 )
+from cayu.knowledge.corrections import pending_knowledge_correction
 from cayu.knowledge.flags import KnowledgeFlag, current_knowledge_flags
 from cayu.knowledge.records import KnowledgeEntry, KnowledgeRevisionRef
 from cayu.notices import NoticeStore
@@ -86,6 +95,14 @@ KNOWLEDGE_UNRECHECKABLE_NOTE = (
 KNOWLEDGE_CHECK_LINES = frozenset(
     {KNOWLEDGE_UNCHECKED_LINE, KNOWLEDGE_WITHHELD_LINE, KNOWLEDGE_UNRECHECKABLE_NOTE}
 )
+#: How the line starts that stands in for the text of a revision a check found wrong.
+KNOWLEDGE_WRONG_PREFIX = "Withheld, found out of date: "
+#: What follows the flag's title on that line when no correction waits for review.
+KNOWLEDGE_WRONG_WITHHELD_SUFFIX = ". Its text is not shown until the flag is settled."
+#: What comes between the flag's title and the proposed text on that line.
+KNOWLEDGE_CORRECTION_INFIX = (
+    ". Use this correction instead; a check proposed it and nobody has reviewed it yet: "
+)
 #: How long one lookup may take before the knowledge is shown without its flags.
 DEFAULT_KNOWLEDGE_FLAG_LOOKUP_SECONDS = 2.0
 #: Most flags shown for one revision; the rest are counted.
@@ -93,6 +110,19 @@ MAX_SHOWN_FLAGS_PER_REVISION = 3
 #: Longest flag title and text shown to the model, in UTF-8 bytes each.
 MAX_SHOWN_FLAG_TITLE_BYTES = 300
 MAX_SHOWN_FLAG_TEXT_BYTES = 600
+#: Longest proposed correction shown, in UTF-8 bytes: it takes the place of the flag's
+#: text on the revision's line, within the same bound.
+MAX_SHOWN_CORRECTION_TEXT_BYTES = MAX_SHOWN_FLAG_TEXT_BYTES
+#: Longest line for a revision a check found wrong: the fixed words, the bounded title and
+#: the bounded correction.
+MAX_KNOWLEDGE_WRONG_LINE_BYTES = (
+    len(KNOWLEDGE_WRONG_PREFIX.encode("utf-8"))
+    + MAX_SHOWN_FLAG_TITLE_BYTES
+    + max(
+        len(KNOWLEDGE_WRONG_WITHHELD_SUFFIX.encode("utf-8")),
+        len(KNOWLEDGE_CORRECTION_INFIX.encode("utf-8")) + MAX_SHOWN_CORRECTION_TEXT_BYTES,
+    )
+)
 
 _LOG = logging.getLogger(__name__)
 _FLAG_STORE: ContextVar[NoticeStore | None] = ContextVar("cayu_knowledge_flag_store", default=None)
@@ -122,6 +152,44 @@ def current_knowledge_flag_store() -> NoticeStore | None:
 
 
 @dataclass(frozen=True)
+class KnowledgeWrongNote:
+    """A revision a check found wrong, shown without its text: the title of the flag that
+    says so and, while one waits for review, the correction a check proposed for it."""
+
+    title: str
+    correction: str | None = None
+    #: The proposal's entry id, for a reader that wants to point at it.
+    proposal_id: str | None = None
+
+    def line(self, redact: Callable[[str], str] | None = None) -> str:
+        """The line standing in for the revision's text, with ``redact`` applied to the
+        title and the correction before they are bounded."""
+
+        clean = redact or (lambda text: text)
+        line = KNOWLEDGE_WRONG_PREFIX + _bounded(clean(self.title), MAX_SHOWN_FLAG_TITLE_BYTES)
+        if self.correction is None:
+            return line + KNOWLEDGE_WRONG_WITHHELD_SUFFIX
+        return (
+            line
+            + KNOWLEDGE_CORRECTION_INFIX
+            + _bounded(clean(self.correction), MAX_SHOWN_CORRECTION_TEXT_BYTES)
+        )
+
+
+def is_knowledge_check_line(line: object) -> bool:
+    """Whether ``line`` is the one line a check leaves on a revision: not checked,
+    withheld, not recheckable, or found out of date."""
+
+    if line in KNOWLEDGE_CHECK_LINES:
+        return True
+    return (
+        type(line) is str
+        and line.startswith(KNOWLEDGE_WRONG_PREFIX)
+        and len(line.encode("utf-8")) <= MAX_KNOWLEDGE_WRONG_LINE_BYTES
+    )
+
+
+@dataclass(frozen=True)
 class KnowledgeUseNotes:
     """What to tell the model about the revisions it is about to see.
 
@@ -130,7 +198,9 @@ class KnowledgeUseNotes:
     ``unchecked`` holds the revisions no check could judge just now, to be marked, and
     ``withheld`` those to be shown without their text for that reason. ``unrecheckable``
     holds the revisions that say nothing they rest on, for a reader that marks them
-    (:meth:`marking_unrecheckable`).
+    (:meth:`marking_unrecheckable`). ``wrong`` holds the revisions a check found wrong
+    that are withheld for it, each also in ``withheld``, with what stands in for the text;
+    its line takes the place of the withheld one.
 
     A revision shows at most one of these marks: withheld, then not checked, then not
     recheckable. Both of the last two tell the model to rely on it with care; "Not
@@ -147,6 +217,9 @@ class KnowledgeUseNotes:
     unchecked: frozenset[KnowledgeRevisionRef] = frozenset()
     withheld: frozenset[KnowledgeRevisionRef] = frozenset()
     unrecheckable: frozenset[KnowledgeRevisionRef] = frozenset()
+    wrong: Mapping[KnowledgeRevisionRef, KnowledgeWrongNote] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
     #: Withheld revisions are shown without their text but also without the line that
     #: says so: the last resort when even that line doesn't fit a budget.
     quiet: bool = False
@@ -154,12 +227,16 @@ class KnowledgeUseNotes:
     def flags_for(self, ref: KnowledgeRevisionRef) -> tuple[KnowledgeFlag, ...]:
         return self.flags.get(ref, ())
 
-    def check_lines(self, ref: KnowledgeRevisionRef) -> list[str]:
-        """The one line marking ``ref`` for a check, if any: withheld, not checked, or
-        not recheckable."""
+    def check_lines(
+        self, ref: KnowledgeRevisionRef, redact: Callable[[str], str] | None = None
+    ) -> list[str]:
+        """The one line marking ``ref`` for a check, if any: found out of date (with
+        ``redact`` applied to what it quotes), withheld, not checked, or not recheckable."""
 
         if self.quiet:
             return []
+        if ref in self.wrong:
+            return [self.wrong[ref].line(redact)]
         if ref in self.withheld:
             return [KNOWLEDGE_WITHHELD_LINE]
         if ref in self.unchecked:
@@ -195,6 +272,7 @@ class KnowledgeUseNotes:
             unchecked=self.unchecked & shown,
             withheld=self.withheld & shown,
             unrecheckable=self.unrecheckable & shown,
+            wrong=MappingProxyType({ref: note for ref, note in self.wrong.items() if ref in shown}),
             quiet=self.quiet,
         )
 
@@ -221,7 +299,8 @@ class KnowledgeUseNotes:
 
         if not self.withheld:
             return NO_KNOWLEDGE_USE_NOTES
-        return KnowledgeUseNotes(withheld=self.withheld, quiet=quiet)
+        # A correction stays with its withheld revision: it is the knowledge, not a mark.
+        return KnowledgeUseNotes(withheld=self.withheld, wrong=self.wrong, quiet=quiet)
 
     @property
     def note(self) -> str | None:
@@ -287,14 +366,18 @@ async def knowledge_use_notes(
     ``knowledge`` is the store the caller read the revisions with, bound to the caller's
     access scope; given one, the bound checks (``checks``, or the ones
     ``knowledge_checks_scope`` binds) run on the revisions first, within their own
-    deadline, and ``session_id`` lets a verdict stand for the rest of the session. A wrong
+    deadline, and ``session_id`` lets a verdict stand for the rest of the session.
+    With checks off at use, none runs, and the flags they raised still decide what is
+    withheld or replaced by a proposed correction. A wrong
     verdict shows as a flag unless flags are turned off (``show_flags=False`` here, or
     the binding's ``show_flags``), also when there is no ``flags`` store to read.
     """
 
     wanted = list(dict.fromkeys(refs))
     binding = checks if checks is not None else current_knowledge_checks()
-    if binding is None or knowledge is None or not binding.active or not wanted:
+    # With checks registered but off at use, no check runs, but what they recorded (a
+    # wrong verdict withheld, or replaced by its proposed correction) is still read.
+    if binding is None or knowledge is None or not binding.checks.checks or not wanted:
         if flags is None or not wanted:
             return NO_KNOWLEDGE_USE_NOTES
         found = await _open_flags(flags, wanted, timeout_seconds)
@@ -372,12 +455,78 @@ async def knowledge_use_notes(
             listed += [flag for flag in raised if flag.reason not in known]
     display = binding.checks.unchecked
     unchecked = frozenset(verdicts.unchecked)
+    wrong = await _wrong_notes(binding, verdicts, knowledge, timeout_seconds)
     return KnowledgeUseNotes(
         flags=MappingProxyType(_shown(shown)),
         flags_unavailable=unavailable,
         unchecked=unchecked if display == "mark" else frozenset(),
-        withheld=unchecked if display == "withhold" else frozenset(),
+        withheld=(unchecked if display == "withhold" else frozenset()) | frozenset(wrong),
+        wrong=MappingProxyType(wrong),
     )
+
+
+async def _wrong_notes(
+    binding: KnowledgeCheckBinding,
+    verdicts: KnowledgeAtUseVerdicts,
+    knowledge: Any,
+    timeout_seconds: float,
+) -> dict[KnowledgeRevisionRef, KnowledgeWrongNote]:
+    """The revisions with an open flag a registered check raised that are withheld for it.
+
+    The flags are those the checks read and raised, whether or not flags are shown. With
+    ``wrong="withhold"`` every such revision is. With ``"propose"`` only one with a
+    correction waiting for review is, and the correction is shown in its place; the
+    proposals are read in the reader's scope, at most ``MAX_KNOWLEDGE_CHECKS_PER_USE`` of
+    them, within ``timeout_seconds``. A failed or slow read withholds nothing: the
+    revision shows with its flag, as without a correction.
+    """
+
+    owned = binding.checks.reasons
+    found: dict[KnowledgeRevisionRef, dict[str, KnowledgeFlag]] = {}
+    for source in (verdicts.existing or {}, verdicts.flags):
+        for ref, listed in source.items():
+            for flag in listed:
+                if flag.status == "open" and flag.reason in owned:
+                    found.setdefault(ref, {}).setdefault(flag.reason, flag)
+    if not found:
+        return {}
+    if binding.checks.wrong == "withhold":
+        return {
+            ref: KnowledgeWrongNote(title=flags[min(flags)].title) for ref, flags in found.items()
+        }
+    pairs = [(ref, flags[reason]) for ref, flags in found.items() for reason in sorted(flags)]
+    pairs = pairs[:MAX_KNOWLEDGE_CHECKS_PER_USE]
+    limit = asyncio.Semaphore(binding.checks.max_concurrency)
+
+    async def read(ref: KnowledgeRevisionRef, flag: KnowledgeFlag) -> Any:
+        async with limit:
+            return await pending_knowledge_correction(knowledge, ref, flag.reason)
+
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            proposals = await asyncio.gather(
+                *(read(ref, flag) for ref, flag in pairs), return_exceptions=True
+            )
+    except TimeoutError:
+        _LOG.warning("Proposed knowledge corrections could not be read in time.")
+        return {}
+    notes: dict[KnowledgeRevisionRef, KnowledgeWrongNote] = {}
+    for (ref, flag), proposal in zip(pairs, proposals, strict=True):
+        if isinstance(proposal, BaseException):
+            if isinstance(proposal, asyncio.CancelledError):
+                raise proposal
+            _LOG.warning(
+                "A proposed correction of %s@%d could not be read: %s",
+                ref.entry_id,
+                ref.revision,
+                type(proposal).__name__,
+            )
+            continue
+        if proposal is not None and ref not in notes:
+            notes[ref] = KnowledgeWrongNote(
+                title=flag.title, correction=proposal.text, proposal_id=proposal.id
+            )
+    return notes
 
 
 async def read_unrecheckable(
@@ -443,6 +592,7 @@ def knowledge_flag_lines(titles_and_texts: Iterable[tuple[str, str | None]]) -> 
 __all__ = [
     "DEFAULT_KNOWLEDGE_FLAG_LOOKUP_SECONDS",
     "KNOWLEDGE_CHECK_LINES",
+    "KNOWLEDGE_CORRECTION_INFIX",
     "KNOWLEDGE_FLAGS_UNAVAILABLE_NOTE",
     "KNOWLEDGE_FLAG_NOTE",
     "KNOWLEDGE_UNCHECKED_LINE",
@@ -450,12 +600,18 @@ __all__ = [
     "KNOWLEDGE_UNRECHECKABLE_NOTE",
     "KNOWLEDGE_USE_NOTE_TEXTS",
     "KNOWLEDGE_WITHHELD_LINE",
+    "KNOWLEDGE_WRONG_PREFIX",
+    "KNOWLEDGE_WRONG_WITHHELD_SUFFIX",
+    "MAX_KNOWLEDGE_WRONG_LINE_BYTES",
+    "MAX_SHOWN_CORRECTION_TEXT_BYTES",
     "MAX_SHOWN_FLAGS_PER_REVISION",
     "MAX_SHOWN_FLAG_TEXT_BYTES",
     "MAX_SHOWN_FLAG_TITLE_BYTES",
     "NO_KNOWLEDGE_USE_NOTES",
     "KnowledgeUseNotes",
+    "KnowledgeWrongNote",
     "current_knowledge_flag_store",
+    "is_knowledge_check_line",
     "knowledge_flag_lines",
     "knowledge_flags_scope",
     "knowledge_use_notes",

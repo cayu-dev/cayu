@@ -2085,6 +2085,10 @@ export type ApiReviewedKnowledgeEntry = {
      */
     importance_source: string | null;
     /**
+     * Kept Correction
+     */
+    kept_correction?: string | null;
+    /**
      * Kind
      */
     kind: string;
