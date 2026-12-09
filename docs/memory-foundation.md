@@ -1911,8 +1911,64 @@ passes for two namespaces can share one registry. Passes running at once on the 
 namespace raise and resolve idempotently; when their verdicts differ the last write
 stands until the next pass.
 
-`exempt_kinds=[...]` and `exempt=lambda entry: ...` keep entries out of both triggers; a
-scheduled pass keeps their flags as they are.
+### Exemptions
+
+An application keeps entries out of its checks on the registry, beside the triggers,
+without editing each check's own filter (`basis_kinds`, `entry_kinds`, `namespaces`,
+`applies`):
+
+```python
+checks = KnowledgeChecks(
+    [catalog_check, valid_until_check()],
+    exempt_kinds=("preference",),
+    exempt=lambda entry: entry.metadata.get("recheck") == "never",
+    exempt_at_use=lambda entry: entry.kind == "price_list",
+)
+```
+
+- `exempt_kinds`: entries of these kinds are never checked, on any trigger, by any
+  registered check. Kinds are named and validated as in
+  `KnowledgeBasisRequirement(exempt_kinds=...)`, so one tuple can serve both, but the
+  registry doesn't take the store's on its own: that rule says which kinds may be written
+  without a basis, and such an entry can still be worth checking, by `valid_until_check()`
+  or another check with `without_basis=True`. Pass `exempt_kinds=requirement.exempt_kinds`
+  when the two mean the same.
+- `exempt(entry)`: the application's rule for one entry or a group of them, on every
+  trigger. It reads what the entry carries: its kind, its namespace, or a metadata key the
+  application writes. Not its labels, which decide who can read it. Kind, namespace and
+  metadata carry over to each new revision, including one made with `cayu knowledge edit`.
+  A person sets the kind with `cayu knowledge add --kind` and sees it, and the metadata,
+  with `cayu knowledge show` (`--format json` for the metadata).
+- `exempt_at_use(entry)`: not checked at use, but still on a schedule and on change: for
+  an entry that is costly to recheck and used constantly. `at_use=False` turns every check
+  off at use instead; one check alone is kept off at use by its `applies` returning `False`
+  when `subject.trigger == "at_use"`.
+
+The rules are called with the entry alone, before anything else is read, so keep them
+cheap and synchronous. One that raises is logged and counts as no: the entry is checked.
+An exemption is never assumed.
+
+No check runs on an exempt entry, so it is never marked "Not checked" and never withheld
+for lack of a verdict (`unchecked="withhold"`). One exempt on every trigger isn't marked
+"Not recheckable" either (`mark_unrecheckable`): the application said checking doesn't
+apply to it. One exempt only at use still can be, since the other triggers may check it.
+`remember_knowledge` records a model's restated basis as a confirmation only for an entry
+exempt on every trigger (or that no check applies to), as before.
+
+An exemption decides whether checks run, not what is shown. The flags already on a
+revision are still read and shown, whoever raised them, and a revision a check found
+wrong earlier stays withheld, or replaced by its proposed correction, until its flag is
+settled. It never makes a revision readable that the reader couldn't read: older
+revisions and withheld entries are decided as before. Flags from rejected work
+(`RejectedWorkFlags`) and flags the application raises itself aren't checks, and an
+exemption doesn't touch them.
+
+The scheduled pass passes over entries exempt on a schedule as it lists them: they don't
+count against `max_entries`, so they never take the place of an entry a check judges, and
+they aren't covered, so their flags stay as they are. Reading past them is bounded by the
+pass deadline, which then leaves the scan incomplete. The change trigger reports them as
+`skipped`. At use, a revision past the 100 checked per result, or one whose entry wasn't
+read by the deadline, counts as not checked before its exemption is known.
 
 ### How long "still correct" lasts
 

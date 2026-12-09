@@ -596,10 +596,18 @@ async def _active_entries(
     labels: dict[str, str],
     access_scope: KnowledgeAccessScope,
     max_entries: int,
+    skip: Callable[[KnowledgeEntry], bool] | None = None,
+    ends: float | None = None,
 ) -> tuple[list[KnowledgeEntry], bool]:
-    """Up to ``max_entries`` active entries, and whether that was all of them."""
+    """Up to ``max_entries`` active entries, and whether that was all of them.
+
+    Entries ``skip`` says yes to are passed over and not counted. With ``ends`` (event loop
+    time) no page is read after it, and the list is then incomplete: what bounds reading
+    past skipped entries is the caller's own deadline.
+    """
 
     entries: dict[str, KnowledgeEntry] = {}
+    loop = asyncio.get_running_loop()
     query = KnowledgeListQuery(
         namespace=namespace,
         labels=labels,
@@ -611,7 +619,9 @@ async def _active_entries(
     while True:
         result = await store.list_entries(query, access_scope=access_scope)
         for item in result.entries:
-            if item.entry.status == KnowledgeStatus.ACTIVE:
+            if item.entry.status == KnowledgeStatus.ACTIVE and (
+                skip is None or not skip(item.entry)
+            ):
                 entries.setdefault(item.entry.id, item.entry)
         more = result.truncated and bool(result.entries)
         if len(entries) >= max_entries:
@@ -619,6 +629,8 @@ async def _active_entries(
         if not more:
             # A page cut short by its byte bound with no entry on it can't advance.
             return list(entries.values()), not result.truncated
+        if ends is not None and loop.time() >= ends:
+            return list(entries.values()), False
         query = query.model_copy(
             update={"cursor": encode_knowledge_list_cursor(result.entries[-1].entry)}
         )

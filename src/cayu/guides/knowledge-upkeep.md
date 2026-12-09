@@ -229,6 +229,8 @@ on every path that shows kept knowledge, before the model sees them. Each check 
 by a timeout and each result by a deadline; a revision confirmed within the last hour
 (`fresh_for`) isn't checked again. `KnowledgeChecks(at_use=False)` keeps only the other
 triggers.
+`KnowledgeChecks(exempt_at_use=...)` does the same for the entries it names, such as one
+that is costly to recheck and used constantly.
 
 **On a schedule.** Entries nobody uses are rechecked by the flag maintenance pass, which
 also resolves flags whose cause is gone. Run it as a worker. In a generated project, add an
@@ -362,6 +364,7 @@ with no outcome reported, nothing here runs.
 | --- | --- | --- |
 | Rechecking | Off: nothing runs until a check is registered | `app.knowledge_checks.register(...)`, or `CayuApp(knowledge_checks=KnowledgeChecks([...]))` |
 | Checks at use | On once a check is registered | `KnowledgeChecks(at_use=False)`; a tool's `checks=False`; `AutomaticRecallContextPolicy(check_knowledge=False)` |
+| Exemptions | None: every check runs on every entry it applies to | `KnowledgeChecks(exempt_kinds=[...])` and `exempt=` (a rule over the entry) on every trigger; `exempt_at_use=` at use only. Flags already raised still show |
 | A recheck that can't finish | The entry is shown marked "Not checked" | `KnowledgeChecks(unchecked="silent")` says nothing; `unchecked="withhold"` hides its text |
 | How long "still correct" lasts | One hour | `KnowledgeChecks(fresh_for=...)`, or a check's own `fresh_for` (`"every_use"` to always run) |
 | Scheduled rechecks | Off | A worker running `run_knowledge_flag_maintenance_worker` |

@@ -291,12 +291,14 @@ class KnowledgeUseNotes:
 
     def marking_unrecheckable(self, entries: Iterable[KnowledgeEntry]) -> KnowledgeUseNotes:
         """These notes with each of ``entries`` that says nothing it rests on marked
-        not recheckable."""
+        not recheckable, but for one the bound checks exempt on every trigger: the
+        application said checking doesn't apply to it."""
 
+        binding = current_knowledge_checks()
         refs = frozenset(
             KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
             for entry in entries
-            if not entry.basis
+            if not entry.basis and (binding is None or not binding.checks.is_exempt(entry))
         )
         return replace(self, unrecheckable=self.unrecheckable | refs) if refs else self
 

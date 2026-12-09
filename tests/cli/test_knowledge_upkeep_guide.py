@@ -14,6 +14,7 @@ from cayu.cli import main
 from cayu.cli.scaffold import project_files
 from cayu.knowledge.agent_checks import agent_knowledge_check
 from cayu.knowledge.checks import KnowledgeChecks
+from cayu.knowledge.records import KnowledgeEntry
 
 _DOCS = "../../../docs/memory-foundation.md"
 
@@ -75,6 +76,9 @@ def test_the_guide_states_the_defaults_the_code_has(capsys) -> None:
     assert checks.fresh_for == timedelta(hours=1)
     assert '| How long "still correct" lasts | One hour |' in guide
     assert checks.wrong == "propose"
+    entry = KnowledgeEntry(id="tone", kind="preference", text="Short answers.")
+    assert not any(checks.is_exempt(entry, trigger) for trigger in (None, "at_use"))
+    assert "| Exemptions | None: every check runs on every entry it applies to |" in guide
     assert "| A wrong verdict that knows the fix | Proposed for a person to keep or drop" in guide
     assert "Not built yet: a check publishing the correction it knows without review" in guide
     at_use = inspect.signature(agent_knowledge_check).parameters["at_use"]

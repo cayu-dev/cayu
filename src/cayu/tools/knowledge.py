@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any, Literal, cast
@@ -3514,14 +3514,14 @@ class ReadKnowledgeTool(Tool):
         flags = [] if read_ref is None else list(notes.flags_for(read_ref))
         check = None if read_ref is None else notes.check_state(read_ref)
         redactor = SecretRedactor()
-        validity = (
+        read = (
             None
             if read_ref is None or check == "withheld"
             else await _read_validity(store, read_ref)
         )
-        if self._mark_unrecheckable and validity is not None and not validity.recheckable:
-            assert read_ref is not None
-            notes = replace(notes, unrecheckable=notes.unrecheckable | {read_ref})
+        validity = None if read is None else read[1]
+        if self._mark_unrecheckable and read is not None:
+            notes = notes.marking_unrecheckable([read[0]])
         marks = [] if read_ref is None else notes.check_lines(read_ref, redactor.redact_text)
         if check == "withheld" and read_ref is not None:
             # Couldn't be checked, and the application withholds what it can't check.
@@ -4571,8 +4571,11 @@ def _marking_unrecheckable(
     return notes.marking_unrecheckable(entries)
 
 
-async def _read_validity(store: Any, ref: KnowledgeRevisionRef) -> KnowledgeValidity | None:
-    """``ref``'s basis, end date and latest confirmation, or ``None`` when unreadable."""
+async def _read_validity(
+    store: Any, ref: KnowledgeRevisionRef
+) -> tuple[KnowledgeEntry, KnowledgeValidity] | None:
+    """``ref``'s revision with its basis, end date and latest confirmation, or ``None``
+    when unreadable."""
 
     get_entry = getattr(store, "get_entry", None)
     if not callable(get_entry):
@@ -4583,7 +4586,7 @@ async def _read_validity(store: Any, ref: KnowledgeRevisionRef) -> KnowledgeVali
             return None
         read = getattr(store, "read_confirmation", None)
         confirmation = await read(ref.entry_id, revision=ref.revision) if callable(read) else None
-        return current_knowledge_validity(entry, confirmation)
+        return entry, current_knowledge_validity(entry, confirmation)
     except asyncio.CancelledError:
         raise
     except Exception:

@@ -96,6 +96,7 @@ from cayu.knowledge.records import (
     KNOWLEDGE_CHECKS_CONFIRMER,
     KnowledgeActorType,
     KnowledgeBasisItem,
+    KnowledgeBasisRequirement,
     KnowledgeConfirmation,
     KnowledgeConfirmer,
     KnowledgeEntry,
@@ -478,7 +479,8 @@ class KnowledgeChecks:
     ``deadline_seconds`` bounds the wait for one result, ``check_timeout_seconds`` one check
     on one revision, and ``max_concurrency`` the checks this registry runs at once in the
     whole process (beyond it a check waits for a slot until its deadline). ``exempt_kinds``
-    and ``exempt`` keep entries out of every check. ``clock`` is the runner's time, which
+    and ``exempt`` keep entries out of every check on every trigger, and
+    ``exempt_at_use`` only at use (:meth:`is_exempt`). ``clock`` is the runner's time, which
     confirmations are recorded at. :meth:`close` stops new checks; ``CayuApp.aclose`` calls
     it for a registry the app created.
 
@@ -503,6 +505,7 @@ class KnowledgeChecks:
         max_concurrency: int = DEFAULT_KNOWLEDGE_CHECK_CONCURRENCY,
         exempt_kinds: Iterable[str] = (),
         exempt: Callable[[KnowledgeEntry], bool] | None = None,
+        exempt_at_use: Callable[[KnowledgeEntry], bool] | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         if type(at_use) is not bool:
@@ -515,6 +518,10 @@ class KnowledgeChecks:
             raise ValueError("max_concurrency must be an int between 1 and 64.")
         if exempt is not None and not callable(exempt):
             raise TypeError("exempt must be callable or None.")
+        if exempt_at_use is not None and not callable(exempt_at_use):
+            raise TypeError("exempt_at_use must be callable or None.")
+        if isinstance(exempt_kinds, str | bytes):
+            raise TypeError("exempt_kinds must be a collection of kinds, not one string.")
         if clock is not None and not callable(clock):
             raise TypeError("clock must be callable or None.")
         self.at_use = at_use
@@ -530,10 +537,12 @@ class KnowledgeChecks:
             maximum=MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS,
         )
         self.max_concurrency = max_concurrency
-        self.exempt_kinds = (
-            _string_set(list(exempt_kinds), "exempt_kinds") if exempt_kinds else None
-        )
+        # Kinds are named and checked as a store's basis requirement names them, so one
+        # tuple can be given to both.
+        kinds = KnowledgeBasisRequirement(exempt_kinds=tuple(exempt_kinds)).exempt_kinds
+        self.exempt_kinds = frozenset(kinds) or None
         self._exempt = exempt
+        self._exempt_at_use = exempt_at_use
         self._clock = clock
         self._checks: dict[str, KnowledgeCheck] = {}
         self._owners: dict[str, str] = {}
@@ -584,17 +593,30 @@ class KnowledgeChecks:
     def now(self) -> datetime:
         return datetime.now(UTC) if self._clock is None else self._clock()
 
-    def is_exempt(self, entry: KnowledgeEntry) -> bool:
+    def is_exempt(
+        self, entry: KnowledgeEntry, trigger: KnowledgeCheckTrigger | None = None
+    ) -> bool:
+        """Whether no check runs on ``entry`` on ``trigger``; with ``None``, on any trigger.
+
+        An entry of an ``exempt_kinds`` kind, or one ``exempt`` says yes to, is exempt on
+        every trigger; one ``exempt_at_use`` says yes to, only at use. A predicate that
+        raises counts as no, so the entry is checked: an exemption is never assumed.
+        """
+
         if self.exempt_kinds is not None and entry.kind in self.exempt_kinds:
             return True
-        if self._exempt is None:
-            return False
-        try:
-            return self._exempt(entry) is True
-        except Exception:
-            # Fail closed: an entry the application can't classify isn't checked.
-            _LOG.exception("The knowledge check exemption failed; not checking %r.", entry.id)
-            return True
+        rules = [self._exempt]
+        if trigger == "at_use":
+            rules.append(self._exempt_at_use)
+        for rule in rules:
+            if rule is None:
+                continue
+            try:
+                if rule(entry) is True:
+                    return True
+            except Exception:
+                _LOG.exception("A knowledge check exemption failed on %r; checking it.", entry.id)
+        return False
 
     def _fresh_for(self, check: KnowledgeCheck) -> KnowledgeCheckFreshness:
         return self.fresh_for if check.fresh_for is None else check.fresh_for
@@ -1364,7 +1386,7 @@ async def _older_revision_unchecked(
         not isinstance(older, KnowledgeEntry)
         or older.id != ref.entry_id
         or older.revision != ref.revision
-        or checks.is_exempt(older)
+        or checks.is_exempt(older, "at_use")
         or not any(check._may_apply(older) for check in checks.checks)
     ):
         return False
@@ -1433,7 +1455,7 @@ async def _check_one_at_use(
         return [], await _older_revision_unchecked(checks, knowledge, ref)
     if (
         entry.status is not KnowledgeStatus.ACTIVE
-        or checks.is_exempt(entry)
+        or checks.is_exempt(entry, "at_use")
         or not any(check._may_apply(entry) for check in checks.checks)
     ):
         return [], False
@@ -1697,12 +1719,18 @@ def knowledge_check_producer(
 
     async def scan() -> KnowledgeFlagScan:
         now = checks.now()
+        loop = asyncio.get_running_loop()
+        ends = loop.time() + pass_deadline
+        # Exempt entries are passed over as they are listed, so they never take the place
+        # of one a check would judge; they aren't covered, so their flags stay as they are.
         entries, complete = await _active_entries(
             store,
             namespace=namespace,
             labels=scope_labels,
             access_scope=access_scope,
             max_entries=max_entries,
+            skip=functools.partial(checks.is_exempt, trigger="scheduled"),
+            ends=ends,
         )
         existing: dict[KnowledgeRevisionRef, dict[str, KnowledgeFlag]] = {}
         found_flags = await current_knowledge_flags(
@@ -1714,8 +1742,6 @@ def knowledge_check_producer(
             for flag in listed:
                 if flag.reason in reasons:
                     existing.setdefault(flag.ref, {})[flag.reason] = flag
-        loop = asyncio.get_running_loop()
-        ends = loop.time() + pass_deadline
         # As many entries at once as the scheduled share of the slots runs checks for.
         limit = asyncio.Semaphore(checks._scheduled_slots.limit)
         turns = asyncio.Semaphore(checks.max_concurrency)
@@ -1783,7 +1809,7 @@ async def _scan_entry(
 
     ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
     flagged = existing.get(ref, {})
-    if checks.is_exempt(entry):
+    if checks.is_exempt(entry, "scheduled"):
         return _kept(flagged.values())
     validity = await _validity(reader, entry)
     subject = KnowledgeCheckSubject(

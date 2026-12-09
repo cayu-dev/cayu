@@ -310,7 +310,7 @@ class _ChangeRun:
         entry = await self._current(listed)
         if entry is None:
             return "replaced"
-        if self.checks.is_exempt(entry):
+        if self.checks.is_exempt(entry, "on_change"):
             return "skipped"
         validity = await _validity(self.reader, entry)
         if self.fingerprint is not None and any(
