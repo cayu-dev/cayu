@@ -12403,7 +12403,7 @@
       },
       "ConfirmKnowledgeRequest": {
         "additionalProperties": false,
-        "description": "Confirm that an entry's current revision is still correct.\n\n``reasons`` names the flags' reason codes to confirm (default: every open flag on the\ncurrent revision). ``expected_revision`` fences the confirmation to the revision the\ncaller read. ``reason`` is the person's note, recorded with each acknowledgement.",
+        "description": "Confirm that an entry's current revision is still correct.\n\n``reasons`` names the flags' reason codes to acknowledge (default: every flag on the\ncurrent revision; an entry with none is confirmed all the same). ``expected_revision``\nfences the confirmation to the revision the caller read. ``reason`` is the person's\nnote, recorded with each acknowledgement.",
         "properties": {
           "expected_revision": {
             "anyOf": [
@@ -61971,7 +61971,7 @@
     },
     "/api/knowledge/{entry_id}/confirm": {
       "post": {
-        "description": "Confirm the entry's current revision is still correct: acknowledge its open flags.\n\nConfirming flags that are already confirmed replays. Raising a confirmed flag again\nkeeps it confirmed, so the revision isn't flagged again for the same reason.",
+        "description": "Confirm the entry's current revision is still correct: record a confirmation in\nthe caller's name at the server's time, and acknowledge the revision's open flags.\n\nConfirming flags that are already confirmed replays. Raising a confirmed flag again\nkeeps it confirmed, so the revision isn't flagged again for the same reason.",
         "operationId": "confirm_knowledge_api_knowledge__entry_id__confirm_post",
         "parameters": [
           {

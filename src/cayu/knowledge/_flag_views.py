@@ -14,11 +14,14 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Collection
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from cayu.knowledge.flags import KnowledgeFlag, list_knowledge_flags
 from cayu.knowledge.records import KnowledgeEntry, KnowledgeStatus
 from cayu.notices import NoticeStatus, NoticeStore
+
+if TYPE_CHECKING:
+    from cayu.knowledge.checks import KnowledgeChecks
 
 KnowledgeFlagState = Literal["open", "confirmed", "edited", "archived", "removed", "resolved"]
 #: ``open`` needs a person. ``confirmed``: a person said the revision is still correct.
@@ -73,19 +76,56 @@ def _time(value: datetime | None) -> str | None:
     return None if value is None else value.isoformat()
 
 
+# The line a contradiction's evidence adds at the end of a flag's text
+# (``KnowledgeFlagFinding.flag_text``). Evidence text is one line, and its source is a name.
+_EVIDENCE_LINE = "Contradicted by "
+
+
+def knowledge_flag_evidence(text: str | None) -> dict[str, str] | None:
+    """The outside evidence a flag's text ends with, as ``source`` and ``summary``, or
+    ``None`` when the text ends with none. The source is read up to the first ``": "``."""
+
+    if not text:
+        return None
+    last = text.rsplit("\n", 1)[-1]
+    if not last.startswith(_EVIDENCE_LINE):
+        return None
+    source, _, summary = last[len(_EVIDENCE_LINE) :].partition(": ")
+    if not source or not summary:
+        return None
+    return {"source": source, "summary": summary}
+
+
+def knowledge_flag_check(checks: KnowledgeChecks | None, reason: str) -> dict[str, Any] | None:
+    """The registered check that owns ``reason``, and so raises flags for it, or ``None``."""
+
+    check = None if checks is None else checks.check_for_reason(reason)
+    if check is None:
+        return None
+    return {"id": check.id, "title": check.title, "version": check.version}
+
+
 def knowledge_flag_row(
-    flag: KnowledgeFlag, entry: KnowledgeEntry | None, *, redact: Redact = _same
+    flag: KnowledgeFlag,
+    entry: KnowledgeEntry | None,
+    *,
+    redact: Redact = _same,
+    checks: KnowledgeChecks | None = None,
 ) -> dict[str, Any]:
-    """One flag in the shape ``GET /api/knowledge/flags`` lists it."""
+    """One flag in the shape ``GET /api/knowledge/flags`` lists it. With ``checks``, a
+    flag whose reason a registered check owns names that check."""
 
     notice = flag.notice
     state = knowledge_flag_state(flag, entry)
+    evidence = knowledge_flag_evidence(notice.text)
     return {
         "entry_id": flag.ref.entry_id,
         "revision": flag.ref.revision,
         "reason": flag.reason,
+        "check": knowledge_flag_check(checks, flag.reason),
         "title": redact(notice.title),
         "text": None if notice.text is None else redact(notice.text),
+        "evidence": None if evidence is None else redact(evidence),
         "severity": notice.severity,
         "status": notice.status,
         "state": state,
@@ -151,6 +191,7 @@ async def list_reviewed_knowledge_flags(
     include_settled: bool = False,
     limit: int = 100,
     redact: Redact = _same,
+    checks: KnowledgeChecks | None = None,
 ) -> dict[str, Any]:
     """Flags that still need a person, oldest first: ``{"flags": [...], "truncated": bool}``.
 
@@ -181,7 +222,7 @@ async def list_reviewed_knowledge_flags(
             continue
         if knowledge_flag_state(flag, entry) not in wanted:
             continue
-        rows.append(knowledge_flag_row(flag, entry, redact=redact))
+        rows.append(knowledge_flag_row(flag, entry, redact=redact, checks=checks))
     rows.sort(key=lambda row: (row["raised_at"], row["entry_id"], row["revision"], row["reason"]))
     return {"flags": rows[:limit], "truncated": truncated or len(rows) > limit}
 
@@ -270,6 +311,7 @@ async def knowledge_flag_detail(
     reasons: Collection[str] | None = None,
     redact: Redact = _same,
     past_text: bool = True,
+    checks: KnowledgeChecks | None = None,
 ) -> dict[str, Any] | None:
     """Every flag on one entry, settled ones too, with the text of each flagged revision
     beside the current one's; ``None`` when the entry and its flags are both unknown.
@@ -309,7 +351,7 @@ async def knowledge_flag_detail(
         except PermissionError:
             found = None
         views.append(_revision_view(number, found, current_revision, redact))
-    rows = [knowledge_flag_row(flag, current, redact=redact) for flag in flags]
+    rows = [knowledge_flag_row(flag, current, redact=redact, checks=checks) for flag in flags]
     rows.sort(key=lambda row: (row["raised_at"], row["revision"], row["reason"]))
     return {
         "entry_id": entry_id,
@@ -330,7 +372,9 @@ __all__ = [
     "NO_KNOWLEDGE_FLAGS",
     "EntryLoader",
     "KnowledgeFlagState",
+    "knowledge_flag_check",
     "knowledge_flag_detail",
+    "knowledge_flag_evidence",
     "knowledge_flag_row",
     "knowledge_flag_state",
     "list_reviewed_knowledge_flags",

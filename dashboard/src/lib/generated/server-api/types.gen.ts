@@ -6231,9 +6231,10 @@ export type ConfigurationFieldProvenanceManifest = {
  *
  * Confirm that an entry's current revision is still correct.
  *
- * ``reasons`` names the flags' reason codes to confirm (default: every open flag on the
- * current revision). ``expected_revision`` fences the confirmation to the revision the
- * caller read. ``reason`` is the person's note, recorded with each acknowledgement.
+ * ``reasons`` names the flags' reason codes to acknowledge (default: every flag on the
+ * current revision; an entry with none is confirmed all the same). ``expected_revision``
+ * fences the confirmation to the revision the caller read. ``reason`` is the person's
+ * note, recorded with each acknowledgement.
  */
 export type ConfirmKnowledgeRequest = {
     /**

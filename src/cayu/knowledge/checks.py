@@ -304,6 +304,8 @@ class KnowledgeCheck:
     resting on at least one item of ``basis_kinds`` (each ``None`` for any), and passing
     ``applies``. An entry without a basis is skipped unless ``without_basis`` is set.
     ``timeout_seconds`` and ``fresh_for`` override the registry's for this check.
+    ``title`` says in a few words what it checks; `cayu knowledge flags show` names a flag's
+    check by its ``id`` and ``title``.
 
     ``run`` must be async: a coroutine function, a ``functools.partial`` of one, or an
     object with an async ``__call__``. A check that blocks wraps its blocking part itself,
@@ -322,9 +324,13 @@ class KnowledgeCheck:
     without_basis: bool = False
     timeout_seconds: float | None = None
     fresh_for: KnowledgeCheckFreshness | None = None
+    title: str | None = None
 
     def __post_init__(self) -> None:
         identity = _bounded_text(self.id, "id", MAX_KNOWLEDGE_CHECK_ID_BYTES)
+        if self.title is not None:
+            title = _bounded_text(self.title, "title", MAX_KNOWLEDGE_CHECK_TITLE_BYTES)
+            object.__setattr__(self, "title", title)
         if _CHECK_ID.match(identity) is None:
             raise ValueError("id must be letters, digits, '_', '.', ':' and '-'.")
         _bounded_text(self.version, "version", MAX_KNOWLEDGE_CHECK_ID_BYTES)
@@ -1648,6 +1654,7 @@ def valid_until_check(
         applies=passed,
         without_basis=True,
         fresh_for=EVERY_USE,
+        title="Valid-until date",
     )
 
 

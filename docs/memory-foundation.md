@@ -1086,10 +1086,15 @@ flags = await current_knowledge_flags(app.notice_store, [ref])  # open flags by 
 
 A person answers a flag in one of three ways:
 
-- confirming the entry is still correct acknowledges the flag's notice, recording who
-  (`cayu knowledge confirm ENTRY_ID`, or `cayu inbox acknowledge` on the notice). Raising
-  the same flag again then keeps it acknowledged, so a confirmed revision isn't flagged
-  again for the same reason;
+- confirming the entry is still correct (`cayu knowledge confirm ENTRY_ID --revision N`)
+  records a confirmation of that exact revision (`confirm_entry`) at the time the server,
+  or the command on a local store, takes, and acknowledges the revision's flags in the
+  person's name. A person hasn't re-read the sources, so no fingerprint is refreshed; the
+  confirmation counts toward "still correct" as a check's does, so checks with a
+  `fresh_for` window skip the revision until it passes. An entry with no flag can be
+  confirmed too. `cayu inbox acknowledge` on the notice acknowledges the flag only. Raising
+  the same flag again keeps it acknowledged, so a confirmed revision isn't flagged again
+  for the same reason;
 - editing the entry publishes a new revision (`cayu knowledge edit ENTRY_ID --revision N`),
   and retiring it archives the revision (`cayu knowledge archive ENTRY_ID --reason ...`).
   The flag is then about a revision that is no longer current, and whoever raised it
@@ -1099,15 +1104,18 @@ The knowledge commands read a flag beside its entry, so a flag on an edited or a
 revision reads as settled at once, while its notice waits for whoever raised it; nothing
 but its producer resolves it, so each check keeps owning its reason codes. They work on a
 local store (`--sqlite`, `--postgres`, or the project's store) and on a running agent or
-Cloud Agent (`--server-url`, `--application NAME`); confirm and edit go through the agent,
-as keep and archive do:
+Cloud Agent (`--server-url`, `--application NAME`). Confirm and edit go through the agent
+by default, as keep and archive do, or write a local store with `--sqlite` or `--postgres`,
+by the same rules and with the same output, recorded as `local:<your user name>`. Both
+take the revision you read and refuse once the entry has moved past it:
 
 ```bash
 cayu knowledge flags list                       # open flags, oldest first
 cayu knowledge flags list --include-settled --reason-code sku_discontinued
 cayu knowledge flags show returns-policy        # flagged revision's text beside the current one
 cayu knowledge flags summary --json             # open count and the oldest one's age
-cayu knowledge confirm returns-policy --reason "Checked with the catalog team"
+cayu knowledge confirm returns-policy --revision 3 --reason "Checked with the catalog team"
+cayu knowledge confirm returns-policy --revision 3 --sqlite app.db
 cayu knowledge edit returns-policy --revision 3 --file returns-policy.md
 ```
 
@@ -1119,8 +1127,14 @@ and `resolved` once whoever raised it resolved it. `flags list` shows open flags
 `--namespace`, repeated `--entry` and `--reason-code`, and `--limit`. `flags summary` counts
 `open`, `confirmed` and `settled_unresolved` (settled by an edit, archive or removal, with
 the notice not yet resolved), and gives `oldest_open_raised_at` and
-`oldest_open_age_seconds`. A flag records no producer of its own, so `flags show` names the
-reason code, which tells checks apart. The server routes behind these commands are in
+`oldest_open_age_seconds`. A flag records no producer of its own, but each reason code
+belongs to one registered check, so a flag read through an agent carries `check` (`id`,
+`title`, `version`) when the agent registers the check that owns its reason, and `null`
+otherwise, as on a local store, which has no checks to ask. A flag a check or a
+contradiction raised also carries its `evidence` as `source` and `summary`, read from the
+line its text ends with. `cayu knowledge show ENTRY_ID` lists the open flags on the
+current revision (`open_flags`: reason and when raised; `null` where no flags are kept)
+beside `last_confirmed_at`. The server routes behind these commands are in
 [the control plane](control-plane.md).
 
 Raising is idempotent, so a check can raise its flags on every run. Reason codes are
@@ -1485,8 +1499,8 @@ A note the model wrote rests on what the model said it rests on, so a check shou
 each `reference` as untrusted input, as it would any value from the model, before
 looking it up.
 
-A `KnowledgeCheck` wraps the function with a stable `id`, the reason codes it owns, and
-what it applies to: `basis_kinds`, `entry_kinds`, `namespaces` (each `None` for any) and an
+A `KnowledgeCheck` wraps the function with a stable `id`, an optional `title` that
+`cayu knowledge flags show` names it by, the reason codes it owns, and what it applies to: `basis_kinds`, `entry_kinds`, `namespaces` (each `None` for any) and an
 `applies(subject)` predicate. It runs only on active entries it applies to; an entry
 without a basis is skipped unless the check sets `without_basis=True`. Checks are
 registered in a `KnowledgeChecks`, which refuses a second check with the same id or a

@@ -526,11 +526,14 @@ def test_application_lists_and_shows_archived_entries(
     code, shown = _run(capsys, "show", "old", *target, "--json")
     assert code == 0
     assert shown["entry"]["text"] == "No longer true."
-    assert [path for path, _ in agent["requests"][-3:]] == [
+    assert [path for path, _ in agent["requests"][-4:]] == [
         "/cayu/api/knowledge/kept/old",
         "/cayu/api/knowledge/pending/old",
         "/cayu/api/knowledge/archived/old",
+        # Its open flags; this agent keeps none, so none are shown.
+        "/cayu/api/knowledge/old/flags",
     ]
+    assert shown["open_flags"] is None
     assert main(["knowledge", "show", "old", *target]) == 0
     table = capsys.readouterr().out
     assert "archived_reason" in table and "Stale." in table

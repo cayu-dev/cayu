@@ -3,18 +3,19 @@
 A knowledge flag says one exact revision of an entry may be out of date, and why
 (``cayu.knowledge.flags``). These commands read flags beside the entries they name, from a
 local store (``--sqlite``/``--postgres``, read-only) or a running agent's or Cayu Cloud
-Agent's API, and settle them through the agent:
+Agent's API, and settle them through the agent or on a local store:
 
 - ``cayu knowledge flags list`` lists the flags that still need a person, oldest first;
 - ``cayu knowledge flags show ENTRY_ID`` shows an entry's flags with the flagged revision's
   text beside the current one;
 - ``cayu knowledge flags summary`` counts them in one call, for a status digest;
-- ``cayu knowledge confirm ENTRY_ID`` says the current revision is still correct;
+- ``cayu knowledge confirm ENTRY_ID --revision N`` says that revision is still correct;
 - ``cayu knowledge edit ENTRY_ID --revision N`` publishes a new revision;
 - ``cayu knowledge archive ENTRY_ID --reason TEXT`` retires the entry.
 
 A flag on a revision that was edited or archived reads as settled at once; its notice stays
-until whoever raised it resolves it, since each check owns its reason codes.
+until whoever raised it resolves it, since each check owns its reason codes. Confirm and edit
+follow the server's rules on a local store too (``cayu.knowledge._flag_settlement``).
 """
 
 from __future__ import annotations
@@ -30,7 +31,13 @@ from cayu.cli._knowledge_readers import _NO_KNOWLEDGE_STORE
 from cayu.cli._output import add_output_options, output_destination, print_table, terminal_safe
 from cayu.cli._read_targets import ReadTarget, add_read_target_options, run_read_command
 from cayu.cli.knowledge import _bounded_int, _revision
-from cayu.cli.session import _redact_sensitive
+from cayu.cli.session import _redact_sensitive, _safe_error
+from cayu.cli.store_targets import SessionStoreTarget
+from cayu.knowledge._flag_settlement import (
+    KnowledgeSettlementRefused,
+    confirm_knowledge_entry,
+    revise_knowledge_entry,
+)
 from cayu.knowledge._flag_views import (
     MAX_LISTED_KNOWLEDGE_FLAGS,
     NO_KNOWLEDGE_FLAGS,
@@ -106,10 +113,10 @@ def add_knowledge_flag_parsers(commands: Any) -> None:
         "show",
         help="Show an entry's flags, with the flagged revision's text beside the current one.",
         description=(
-            "Show every flag on one entry, settled ones too: its reason, title and text, "
-            "when it was raised and who confirmed it, then the text of each flagged revision "
-            "beside the current revision's. A flag about a revision that is no longer "
-            "current says so."
+            "Show every flag on one entry, settled ones too: its reason, the check that raised "
+            "it (when the agent registers that check), its title, text and evidence, when it "
+            "was raised and who confirmed it, then the text of each flagged revision beside "
+            "the current revision's. A flag about a revision that is no longer current says so."
         ),
     )
     show.add_argument("entry_id")
@@ -141,11 +148,13 @@ def add_knowledge_flag_parsers(commands: Any) -> None:
         "confirm",
         help="Confirm a flagged knowledge entry is still correct.",
         description=(
-            "Confirm the entry's current revision is still correct: acknowledge its open "
-            "flags (or only those of --reason-code), recording who confirmed and --reason. "
-            "A confirmed flag stays confirmed when its check raises it again. Inspect it "
-            "first with `cayu knowledge flags show ENTRY_ID`. Uses the running agent's "
-            "review permissions."
+            "Confirm revision --revision of the entry is still correct: record a confirmation "
+            "of it in your name at the agent's (or this command's) time, and acknowledge its "
+            "flags (or only those of --reason-code) with --reason. An entry with no flag is "
+            "confirmed too. A confirmed flag stays confirmed when its check raises it again. "
+            "Inspect it first with `cayu knowledge flags show ENTRY_ID`. Goes through the "
+            "running agent's review permissions, or writes a local store (--sqlite, "
+            "--postgres) as local:<your user name>."
         ),
     )
     confirm.add_argument("entry_id")
@@ -159,10 +168,12 @@ def add_knowledge_flag_parsers(commands: Any) -> None:
     confirm.add_argument(
         "--revision",
         type=_revision,
-        help="Confirm only if the entry is still at this revision.",
+        required=True,
+        help="The revision you read and confirm; refused once the entry moved past it.",
     )
     confirm.add_argument("--reason", help="Why it is still correct, recorded with it.")
     add_action_target_options(confirm)
+    _add_local_store_options(confirm)
 
     edit = commands.add_parser(
         "edit",
@@ -172,7 +183,8 @@ def add_knowledge_flag_parsers(commands: Any) -> None:
             "--revision is the revision you read (`cayu knowledge show`): the edit applies "
             "only while the entry is still at it, and running the same edit again after it "
             "applied replays it. Every other field carries over. Flags on the old revision "
-            "then read as settled. Needs full access. Prints the result as JSON."
+            "then read as settled. Needs full access, or writes a local store (--sqlite, "
+            "--postgres) as local:<your user name>. Prints the result as JSON."
         ),
     )
     edit.add_argument("entry_id")
@@ -189,6 +201,13 @@ def add_knowledge_flag_parsers(commands: Any) -> None:
     )
     edit.add_argument("--title", help="A new title.")
     add_action_target_options(edit, output_format="json")
+    _add_local_store_options(edit)
+
+
+def _add_local_store_options(parser: argparse.ArgumentParser) -> None:
+    local = parser.add_argument_group("a local store, instead of an agent")
+    local.add_argument("--sqlite", metavar="PATH", help="Write this SQLite database.")
+    local.add_argument("--postgres", metavar="DSN", help="Write this Postgres database.")
 
 
 def run_knowledge_flags(args: argparse.Namespace) -> int:
@@ -377,12 +396,21 @@ async def _open_reader(target: ReadTarget) -> _FlagReader:
 
 
 async def _open_store_reader(target: ReadTarget) -> _StoreFlagReader:
+    assert target.store is not None
+    knowledge, notices, scope, source = await _open_local_stores(target.store, read_only=True)
+    return _StoreFlagReader(knowledge, notices, scope=scope, source=source)
+
+
+async def _open_local_stores(
+    store_target: SessionStoreTarget, *, read_only: bool
+) -> tuple[Any, Any, Any, dict[str, Any]]:
+    """The knowledge and notice stores in one local database, seeing every entry, with
+    the scope they were opened in and the source to report."""
+
     from cayu.cli.store_targets import SessionStoreBackend
     from cayu.knowledge.scopes import KnowledgeAccessScope
     from cayu.storage import migrations as schema
 
-    store_target = target.store
-    assert store_target is not None
     scope = KnowledgeAccessScope.privileged()
     if store_target.backend is SessionStoreBackend.SQLITE:
         path = store_target.sqlite_path
@@ -394,16 +422,16 @@ async def _open_store_reader(target: ReadTarget) -> _StoreFlagReader:
         from cayu.storage.notices_sqlite import SQLiteNoticeStore
 
         knowledge = SQLiteKnowledgeStore(
-            path, schema_mode=schema.SchemaMode.VALIDATE, access_scope=scope, read_only=True
+            path, schema_mode=schema.SchemaMode.VALIDATE, access_scope=scope, read_only=read_only
         )
         try:
-            notices = SQLiteNoticeStore(path, schema_mode=schema.SchemaMode.VALIDATE)
+            notices = SQLiteNoticeStore(
+                path, schema_mode=schema.SchemaMode.VALIDATE, read_only=read_only
+            )
         except BaseException:
             await knowledge.close()
             raise
-        return _StoreFlagReader(
-            knowledge, notices, scope=scope, source={"kind": "sqlite", "path": str(path)}
-        )
+        return knowledge, notices, scope, {"kind": "sqlite", "path": str(path)}
     if store_target.postgres_dsn is None:
         raise AssertionError("Resolved Postgres target has no DSN.")
     from cayu.storage import PostgresKnowledgeStore
@@ -412,13 +440,13 @@ async def _open_store_reader(target: ReadTarget) -> _StoreFlagReader:
     knowledge = PostgresKnowledgeStore(
         store_target.postgres_dsn,
         schema_mode=schema.SchemaMode.VALIDATE,
-        read_only=True,
+        read_only=read_only,
         access_scope=scope,
     )
     notices = PostgresNoticeStore(
-        store_target.postgres_dsn, schema_mode=schema.SchemaMode.VALIDATE, read_only=True
+        store_target.postgres_dsn, schema_mode=schema.SchemaMode.VALIDATE, read_only=read_only
     )
-    return _StoreFlagReader(knowledge, notices, scope=scope, source={"kind": "postgres"})
+    return knowledge, notices, scope, {"kind": "postgres"}
 
 
 async def _run_read(args: argparse.Namespace, target: ReadTarget) -> int:
@@ -542,8 +570,18 @@ def _print_detail(args: argparse.Namespace, source: dict[str, Any], body: dict[s
     for flag in flags:
         revision = flag.get("revision")
         print(f"\nFlag {flag.get('reason')} on revision {revision}: {_state_label(flag)}")
+        check = flag.get("check") if isinstance(flag.get("check"), dict) else None
+        evidence = flag.get("evidence") if isinstance(flag.get("evidence"), dict) else None
         details = [
+            (
+                "check",
+                None
+                if check is None
+                else " ".join(str(part) for part in (check.get("id"), check.get("title")) if part),
+            ),
             ("title", flag.get("title")),
+            ("evidence_source", None if evidence is None else evidence.get("source")),
+            ("evidence", None if evidence is None else evidence.get("summary")),
             ("severity", flag.get("severity")),
             ("raised_at", flag.get("raised_at")),
             ("confirmed_by", flag.get("confirmed_by")),
@@ -616,6 +654,70 @@ def _edit_body(args: argparse.Namespace) -> dict[str, Any]:
     return body
 
 
+def _settle_locally(args: argparse.Namespace, body: dict[str, Any]) -> dict[str, Any]:
+    """Confirm or edit on the local store ``--sqlite``/``--postgres`` names, by the rules
+    the server's routes follow, as ``local:<user name>``."""
+
+    import asyncio
+
+    from cayu.cli.store_targets import resolve_session_store_target
+
+    target = resolve_session_store_target(sqlite=args.sqlite, postgres=args.postgres)
+    by = _local_person()
+
+    async def settle() -> dict[str, Any]:
+        knowledge, notices, scope, _ = await _open_local_stores(target, read_only=False)
+        try:
+            entry = await knowledge.get_entry(args.entry_id, access_scope=scope)
+            if entry is None:
+                raise KnowledgeSettlementRefused("not_found", "Knowledge entry not found.")
+            if args.knowledge_command == "confirm":
+                return await confirm_knowledge_entry(
+                    knowledge,
+                    notices,
+                    notices,
+                    entry,
+                    by=by,
+                    expected_revision=body["expected_revision"],
+                    reasons=body.get("reasons"),
+                    reason=body.get("reason"),
+                    access_scope=scope,
+                    redact=_redact_sensitive,
+                )
+            return await revise_knowledge_entry(
+                knowledge,
+                entry,
+                text=body["text"],
+                title=body.get("title"),
+                expected_revision=body["expected_revision"],
+                by=by,
+                access_scope=scope,
+                redact=_redact_sensitive,
+            )
+        finally:
+            await notices.close()
+            await knowledge.close()
+
+    try:
+        return asyncio.run(settle())
+    except (KnowledgeSettlementRefused, ValueError, TypeError, OSError):
+        raise
+    except Exception as exc:
+        # A store's own failure: its message, without a DSN, and never a traceback.
+        raise ValueError(_safe_error(str(exc), args.postgres)) from None
+
+
+def _local_person() -> str:
+    """Who a local confirmation or edit is recorded as, as `cayu inbox` records you."""
+
+    import getpass
+
+    try:
+        return f"local:{getpass.getuser()}"
+    except (KeyError, OSError):
+        raise ValueError("Can't tell your user name to record the change as yours.") from None
+
+
 def _checked_result(args: argparse.Namespace, result: Any) -> dict[str, Any]:
     from cayu.cli._cloud_agent_api import CayuApiError
 
@@ -653,26 +755,37 @@ def _run_mutation(args: argparse.Namespace) -> int:
                     action, body = "confirm", _confirm_body(args)
                 else:
                     action, body = "revise", _edit_body(args)
-                api = open_action_api(args)
-                path = f"/knowledge/{quote(args.entry_id, safe='')}/{action}"
-                try:
-                    result = api.mutate(path, body, resource="knowledge")
-                except CayuApiError as exc:
-                    if exc.status_code == 404 and exc.detail == "Not Found":
+                if args.sqlite is not None or args.postgres is not None:
+                    if args.server_url is not None or args.application is not None:
+                        raise ValueError(
+                            "--sqlite and --postgres write a local store; they can't be "
+                            "combined with --server-url or --application."
+                        )
+                    payload = {
+                        "schema_version": SCHEMA_VERSION,
+                        "result": _checked_result(args, _settle_locally(args, body)),
+                    }
+                else:
+                    api = open_action_api(args)
+                    path = f"/knowledge/{quote(args.entry_id, safe='')}/{action}"
+                    try:
+                        result = api.mutate(path, body, resource="knowledge")
+                    except CayuApiError as exc:
+                        if exc.status_code == 404 and exc.detail == "Not Found":
+                            raise CayuApiError(
+                                "unsupported", f"{api.description} {_OLDER_CAYU}"
+                            ) from None
+                        raise
+                    payload = {
+                        "schema_version": SCHEMA_VERSION,
+                        "result": _checked_result(args, result),
+                    }
+                    try:
+                        api.ensure_safe_output(payload)
+                    except CayuApiError:
                         raise CayuApiError(
-                            "unsupported", f"{api.description} {_OLDER_CAYU}"
+                            "outcome_unknown", "The mutation returned an unsafe receipt."
                         ) from None
-                    raise
-                payload = {
-                    "schema_version": SCHEMA_VERSION,
-                    "result": _checked_result(args, result),
-                }
-                try:
-                    api.ensure_safe_output(payload)
-                except CayuApiError:
-                    raise CayuApiError(
-                        "outcome_unknown", "The mutation returned an unsafe receipt."
-                    ) from None
                 text = json.dumps(
                     payload,
                     ensure_ascii=False,
@@ -683,10 +796,19 @@ def _run_mutation(args: argparse.Namespace) -> int:
                     text if args.output_format == "json" else terminal_safe(text, keep_lines=True)
                 )
                 return 0
-            except (CayuApiError, ValueError, TypeError, OSError) as exc:
+            except (
+                CayuApiError,
+                KnowledgeSettlementRefused,
+                ValueError,
+                TypeError,
+                OSError,
+            ) as exc:
                 error: dict[str, Any] = {}
-                if not isinstance(exc, CayuApiError):
-                    message = str(exc)
+                if isinstance(exc, KnowledgeSettlementRefused):
+                    message = f"Refused ({exc.kind}): {exc}"
+                    error = {"category": exc.kind}
+                elif not isinstance(exc, CayuApiError):
+                    message = _safe_error(str(exc), args.postgres)
                 elif exc.category == "outcome_unknown":
                     message = (
                         "Mutation outcome is unknown; inspect the entry with `cayu knowledge "

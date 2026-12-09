@@ -14,7 +14,7 @@ sparser pages).
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 from urllib.parse import quote
@@ -35,6 +35,7 @@ from cayu.knowledge.search import (
     decode_knowledge_list_cursor,
     encode_knowledge_list_cursor,
 )
+from cayu.notices import NoticeStore
 
 # The server's kept-knowledge list takes at most 100 entries per page.
 MAX_KNOWLEDGE_PAGE = 100
@@ -80,6 +81,11 @@ class KnowledgeReader(Protocol):
         ``GET /api/knowledge/pending/clusters``; ``request.limit`` proposals at most."""
         ...
 
+    async def open_flags(self, entry_id: str) -> list[dict[str, Any]] | None:
+        """The open flags on the entry's current revision, oldest first, in the shape of
+        ``GET /api/knowledge/{entry_id}/flags``; ``None`` where no flags are kept."""
+        ...
+
     async def close(self) -> None: ...
 
 
@@ -92,10 +98,14 @@ class StoreKnowledgeReader:
         *,
         access_scope: KnowledgeAccessScope,
         source: dict[str, Any],
+        notices: Callable[[], NoticeStore] | None = None,
     ) -> None:
         self._store = store
         self._scope = access_scope
         self.source = source
+        # Opened only when flags are asked for, so a listing never touches notices.
+        self._open_notices = notices
+        self._notices: NoticeStore | None = None
 
     async def list_entries(self, request: KnowledgeListRequest) -> KnowledgePage:
         if request.cursor is not None:
@@ -215,10 +225,34 @@ class StoreKnowledgeReader:
             "chunk_max_bytes": _DETAIL_MAX_BYTES,
         }
 
+    async def open_flags(self, entry_id: str) -> list[dict[str, Any]] | None:
+        from cayu.knowledge._flag_views import knowledge_flag_detail
+
+        if self._notices is None:
+            if self._open_notices is None:
+                return None
+            self._notices = self._open_notices()
+
+        async def load(entry_id: str, revision: int | None) -> KnowledgeEntry | None:
+            return await self._store.get_entry(
+                entry_id, revision=revision, access_scope=self._scope
+            )
+
+        detail = await knowledge_flag_detail(self._notices, load, entry_id, past_text=False)
+        return _open_flags(detail)
+
     async def close(self) -> None:
-        close = getattr(self._store, "close", None)
-        if close is not None:
-            await close()
+        for store in (self._notices, self._store):
+            close = getattr(store, "close", None)
+            if close is not None:
+                await close()
+
+
+def _open_flags(detail: object) -> list[dict[str, Any]] | None:
+    flags = cast("dict[str, Any]", detail).get("flags") if isinstance(detail, dict) else None
+    if not isinstance(flags, list):
+        return None
+    return [flag for flag in flags if isinstance(flag, dict) and flag.get("state") == "open"]
 
 
 class ApiKnowledgeReader:
@@ -359,6 +393,22 @@ class ApiKnowledgeReader:
                 raise
             return None
 
+    async def open_flags(self, entry_id: str) -> list[dict[str, Any]] | None:
+        try:
+            body = self._api.get(
+                f"/knowledge/{quote(entry_id, safe='')}/flags", resource="knowledge flags"
+            )
+        except CayuApiError as exc:
+            # No notice store, a Cayu without flags, or flags this caller can't read.
+            if isinstance(exc, CayuApiNotFound) or exc.category in {
+                "unsupported",
+                "not_served",
+                "forbidden",
+            }:
+                return None
+            raise
+        return _open_flags(body)
+
     async def close(self) -> None:
         self._api.close()
 
@@ -393,16 +443,24 @@ def open_store_knowledge_reader(target: SessionStoreTarget) -> StoreKnowledgeRea
         if not path.is_file():
             raise ValueError(f"No SQLite database exists at {path}.")
         from cayu.storage import SQLiteKnowledgeStore
+        from cayu.storage.notices_sqlite import SQLiteNoticeStore
 
         store: KnowledgeStore = SQLiteKnowledgeStore(
             path, schema_mode=schema.SchemaMode.VALIDATE, access_scope=scope, read_only=True
         )
         return StoreKnowledgeReader(
-            store, access_scope=scope, source={"kind": "sqlite", "path": str(path)}
+            store,
+            access_scope=scope,
+            source={"kind": "sqlite", "path": str(path)},
+            notices=lambda: SQLiteNoticeStore(
+                path, schema_mode=schema.SchemaMode.VALIDATE, read_only=True
+            ),
         )
     if target.postgres_dsn is None:
         raise AssertionError("Resolved Postgres target has no DSN.")
+    dsn = target.postgres_dsn
     from cayu.storage import PostgresKnowledgeStore
+    from cayu.storage.notices_postgres import PostgresNoticeStore
 
     store = PostgresKnowledgeStore(
         target.postgres_dsn,
@@ -410,7 +468,14 @@ def open_store_knowledge_reader(target: SessionStoreTarget) -> StoreKnowledgeRea
         read_only=True,
         access_scope=scope,
     )
-    return StoreKnowledgeReader(store, access_scope=scope, source={"kind": "postgres"})
+    return StoreKnowledgeReader(
+        store,
+        access_scope=scope,
+        source={"kind": "postgres"},
+        notices=lambda: PostgresNoticeStore(
+            dsn, schema_mode=schema.SchemaMode.VALIDATE, read_only=True
+        ),
+    )
 
 
 def entry_projection(entry: KnowledgeEntry) -> dict[str, Any]:

@@ -21,6 +21,8 @@ class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
     """
 
     _min_required_revision = NOTICE_REVISION
+    # Read-only runs each operation in a READ ONLY transaction, so a write fails there.
+    _supports_read_only = True
 
     async def get_notice(self, key: str) -> Notice | None:
         key = notice_key(key)

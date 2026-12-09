@@ -5,56 +5,51 @@ read flags beside the entries they name (``cayu.knowledge._flag_views``), so a f
 revision that was edited or archived reads as settled at once, and settle them:
 
 - ``POST /knowledge/{entry_id}/confirm`` says the current revision is still correct: it
-  acknowledges the open flags on it, recording who;
+  records a confirmation in the caller's name and acknowledges the open flags on it;
 - ``POST /knowledge/{entry_id}/revise`` publishes a new revision of a kept entry, fenced to
   the revision the caller saw, which leaves the flags on the old one settled;
 - archiving is ``POST /knowledge/{entry_id}/retire``.
 
 None of them resolves a flag's notice: whoever raised a flag resolves it, so each producer
 keeps owning its reason codes. Every route reads through the knowledge review workflow's
-scope and the inbox access rule, as the kept-knowledge routes do.
+scope and the inbox access rule, as the kept-knowledge routes do. Confirm and revise share
+their rules with `cayu knowledge confirm|edit` on a local store
+(``cayu.knowledge._flag_settlement``); a flag whose reason a registered check owns names it.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import Field, StrictInt, StrictStr, StringConstraints, field_validator
 
 from cayu._validation import require_durable_clean_nonblank, require_durable_nonblank
+from cayu.knowledge._flag_settlement import (
+    KnowledgeSettlementRefusal,
+    KnowledgeSettlementRefused,
+    confirm_knowledge_entry,
+    revise_knowledge_entry,
+)
 from cayu.knowledge._flag_views import (
     MAX_LISTED_KNOWLEDGE_FLAGS,
     NO_KNOWLEDGE_FLAGS,
     knowledge_flag_detail,
-    knowledge_flag_row,
     list_reviewed_knowledge_flags,
     summarize_knowledge_flags,
 )
-from cayu.knowledge.activation_contracts import KnowledgeActivationConflict
 from cayu.knowledge.base import KnowledgeStore
-from cayu.knowledge.flags import current_knowledge_flags, knowledge_flag_reason
-from cayu.knowledge.publication_contracts import KnowledgePublicationConflict
-from cayu.knowledge.records import (
-    MAX_KNOWLEDGE_REVISION,
-    KnowledgeEntry,
-    KnowledgeRevisionConflict,
-    KnowledgeRevisionRef,
-    KnowledgeStatus,
-    validity_for_new_text,
-)
-from cayu.notices import NoticeConflict, NoticeStore
+from cayu.knowledge.flags import knowledge_flag_reason
+from cayu.knowledge.records import MAX_KNOWLEDGE_REVISION, KnowledgeEntry, KnowledgeStatus
+from cayu.notices import NoticeStore
 from cayu.server._inbox_access import InboxAccessGate
-from cayu.server._knowledge_preview import knowledge_preview
 from cayu.server.auth import AuthContext
 from cayu.server.contracts import (
     ADD_KNOWLEDGE_TEXT_MAX_BYTES,
     KNOWLEDGE_REVIEW_REASON_MAX_CHARS,
     ApiBaseModel,
 )
-from cayu.storage.knowledge_indexer import KnowledgeIndexer, KnowledgeIndexRequest
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
@@ -62,16 +57,15 @@ if TYPE_CHECKING:
     from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 
 NonBlankString = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-#: Where a revision published by ``revise`` records who edited it.
-KNOWLEDGE_EDIT_METADATA_KEY = "cayu:revision_edit"
 
 
 class ConfirmKnowledgeRequest(ApiBaseModel):
     """Confirm that an entry's current revision is still correct.
 
-    ``reasons`` names the flags' reason codes to confirm (default: every open flag on the
-    current revision). ``expected_revision`` fences the confirmation to the revision the
-    caller read. ``reason`` is the person's note, recorded with each acknowledgement.
+    ``reasons`` names the flags' reason codes to acknowledge (default: every flag on the
+    current revision; an entry with none is confirmed all the same). ``expected_revision``
+    fences the confirmation to the revision the caller read. ``reason`` is the person's
+    note, recorded with each acknowledgement.
     """
 
     reasons: list[StrictStr] | None = Field(default=None, max_length=64)
@@ -211,6 +205,7 @@ def register_knowledge_flags(
                 include_settled=include_settled,
                 limit=limit,
                 redact=app.redact_json,
+                checks=app.knowledge_checks,
             )
         except NotImplementedError:
             raise HTTPException(501, "This store does not support knowledge reads.") from None
@@ -252,6 +247,7 @@ def register_knowledge_flags(
                 redact=app.redact_json,
                 # Replaced revisions are read with full access only, as archived ones are.
                 past_text=full_access(auth_context),
+                checks=app.knowledge_checks,
             )
         except PermissionError:
             raise HTTPException(404, "Knowledge entry not found.") from None
@@ -283,7 +279,8 @@ def register_knowledge_flags(
         body: ConfirmKnowledgeRequest,
         auth_context: AuthContext | None = auth_default,
     ):
-        """Confirm the entry's current revision is still correct: acknowledge its open flags.
+        """Confirm the entry's current revision is still correct: record a confirmation in
+        the caller's name at the server's time, and acknowledge the revision's open flags.
 
         Confirming flags that are already confirmed replays. Raising a confirmed flag again
         keeps it confirmed, so the revision isn't flagged again for the same reason.
@@ -294,64 +291,23 @@ def register_knowledge_flags(
         store = notices()
         owner = workflow()
         entry = await current_entry(owner, entry_id, auth_context)
-        if body.expected_revision is not None and body.expected_revision != entry.revision:
-            raise HTTPException(
-                409,
-                f"Knowledge entry {entry_id!r} is at revision {entry.revision}, not "
-                f"{body.expected_revision}; read its flags again.",
-            )
-        if entry.status is not KnowledgeStatus.ACTIVE:
-            raise HTTPException(
-                409,
-                f"Knowledge entry {entry_id!r} is {entry.status.value}; only a kept entry is "
-                "confirmed.",
-            )
-        ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
-        found = (
-            await current_knowledge_flags(store, [ref], statuses=("open", "acknowledged"))
-        ).get(ref, [])
-        wanted = None if body.reasons is None else set(body.reasons)
-        chosen = [flag for flag in found if wanted is None or flag.reason in wanted]
-        missing = sorted((wanted or set()) - {flag.reason for flag in chosen})
-        if missing or not chosen:
-            raise HTTPException(
-                404,
-                (
-                    f"Revision {entry.revision} of {entry_id!r} has no flag for "
-                    + ", ".join(missing)
-                    + "."
-                )
-                if missing
-                else f"Revision {entry.revision} of {entry_id!r} has no open flag.",
-            )
         identity, _ = _knowledge_reviewer_attribution(auth_context)
-        confirmed = []
-        replayed = True
-        for flag in chosen:
-            notice = flag.notice
-            if notice.status == "open":
-                try:
-                    notice = await app.acknowledge_notice(
-                        notice.key, notice.occurrence, by=identity, reason=body.reason
-                    )
-                    replayed = False
-                except NoticeConflict as exc:
-                    # Confirmed meanwhile, or resolved by whoever raised it.
-                    if exc.notice is None:
-                        raise HTTPException(404, "Knowledge flag not found.") from None
-                    notice = exc.notice
-            confirmed.append(
-                knowledge_flag_row(
-                    flag.model_copy(update={"notice": notice}), entry, redact=app.redact_json
-                )
+        try:
+            return await confirm_knowledge_entry(
+                cast("KnowledgeStore", owner.store),
+                store,
+                app,
+                entry,
+                by=identity,
+                expected_revision=body.expected_revision,
+                reasons=body.reasons,
+                reason=body.reason,
+                access_scope=owner.access_scope,
+                checks=app.knowledge_checks,
+                redact=app.redact_json,
             )
-        return {
-            "entry_id": entry.id,
-            "revision": entry.revision,
-            "status": "confirmed",
-            "replayed": replayed,
-            "flags": confirmed,
-        }
+        except KnowledgeSettlementRefused as exc:
+            raise HTTPException(_REFUSAL_STATUS[exc.kind], str(exc)) from None
 
     @router.post("/knowledge/{entry_id}/revise", dependencies=protected)
     async def revise_knowledge(
@@ -365,132 +321,28 @@ def register_knowledge_flags(
         from cayu.server.routes import _knowledge_reviewer_attribution
 
         owner = workflow()
-        store = cast("KnowledgeStore", owner.store)
         entry = await current_entry(owner, entry_id, auth_context)
         identity, _ = _knowledge_reviewer_attribution(auth_context)
-        built = _build_revision(entry, body)
-        if _is_replay(entry, built, body, identity):
-            return _revision_response(app, entry, previous=body.expected_revision, replayed=True)
-        if entry.revision != body.expected_revision:
-            raise HTTPException(
-                409,
-                f"Knowledge entry {entry_id!r} is at revision {entry.revision}, not "
-                f"{body.expected_revision}; read it again and edit that revision.",
-            )
-        if entry.status is not KnowledgeStatus.ACTIVE:
-            raise HTTPException(
-                409,
-                f"Knowledge entry {entry_id!r} is {entry.status.value}; only a kept entry is edited.",
-            )
-        successor, chunks = _successor(entry, built, identity)
         try:
-            saved = await store.append_entry_revision(
-                successor,
-                chunks,
-                expected_revision=entry.revision,
-                access_scope=owner.access_scope,
-            )
-        except NotImplementedError:
-            raise HTTPException(501, "This store does not support editing knowledge.") from None
-        except PermissionError as exc:
-            raise HTTPException(
-                403, str(exc).splitlines()[0] or "Knowledge access denied."
-            ) from None
-        except (
-            KnowledgeRevisionConflict,
-            KnowledgeActivationConflict,
-            KnowledgePublicationConflict,
-        ):
-            raise HTTPException(
-                409, "The edit conflicts with the entry's current revision; read it again."
-            ) from None
-        except ValueError as exc:
-            raise HTTPException(422, str(exc).splitlines()[0]) from None
-        return _revision_response(app, saved, previous=entry.revision, replayed=False)
-
-
-def _build_revision(entry: KnowledgeEntry, body: ReviseKnowledgeRequest):
-    try:
-        built = KnowledgeIndexer().build(
-            KnowledgeIndexRequest(
+            return await revise_knowledge_entry(
+                cast("KnowledgeStore", owner.store),
+                entry,
                 text=body.text,
-                entry_id=entry.id,
-                namespace=entry.namespace,
-                labels=dict(entry.labels),
-                kind=entry.kind,
-                visibility=entry.visibility,
-                status=KnowledgeStatus.ACTIVE,
-                source_uri=entry.source_uri,
-                title=entry.title if body.title is None else body.title,
+                title=body.title,
+                expected_revision=body.expected_revision,
+                by=identity,
+                access_scope=owner.access_scope,
+                redact=app.redact_json,
             )
-        )
-    except ValueError as exc:
-        raise HTTPException(422, str(exc).splitlines()[0]) from None
-    if built.truncated or built.entry_text_truncated:
-        raise HTTPException(413, "The text is too long for one knowledge entry.")
-    return built
+        except KnowledgeSettlementRefused as exc:
+            raise HTTPException(_REFUSAL_STATUS[exc.kind], str(exc)) from None
 
 
-def _is_replay(entry: KnowledgeEntry, built: Any, body: ReviseKnowledgeRequest, identity: str):
-    """Whether the entry's current revision is this very edit, applied before."""
-
-    edit = entry.metadata.get(KNOWLEDGE_EDIT_METADATA_KEY)
-    return (
-        entry.revision == body.expected_revision + 1
-        and entry.source_hash == built.source_hash
-        and entry.title == built.entry.title
-        and isinstance(edit, dict)
-        and edit.get("edited_by") == identity
-        and edit.get("previous_revision") == body.expected_revision
-    )
-
-
-def _successor(entry: KnowledgeEntry, built: Any, identity: str):
-    """The next revision of ``entry`` with the edit's text and title; every other field,
-    labels and metadata included, carries over. When the text changes, the revision keeps
-    the sources it rests on and `valid_until`, without fingerprints or a confirmation."""
-
-    revision = entry.revision + 1
-    now = max(datetime.now(UTC), entry.updated_at)
-    metadata = {
-        **entry.metadata,
-        KNOWLEDGE_EDIT_METADATA_KEY: {
-            "edited_by": identity,
-            "edited_at": now.isoformat(),
-            "previous_revision": entry.revision,
-        },
-    }
-    successor = KnowledgeEntry.model_validate(
-        {
-            **entry.model_dump(),
-            "revision": revision,
-            "text": built.entry.text,
-            "title": built.entry.title,
-            "source_hash": built.source_hash,
-            "status": KnowledgeStatus.ACTIVE,
-            "updated_at": now,
-            "metadata": metadata,
-            **({} if built.source_hash == entry.source_hash else validity_for_new_text(entry)),
-        }
-    )
-    chunks = [
-        chunk.model_copy(
-            update={"id": f"{entry.id}:r{revision}:{chunk.chunk_index}", "entry_revision": revision}
-        )
-        for chunk in built.chunks
-    ]
-    return successor, chunks
-
-
-def _revision_response(
-    app: CayuApp, entry: KnowledgeEntry, *, previous: int, replayed: bool
-) -> dict[str, Any]:
-    return {
-        "entry_id": entry.id,
-        "revision": entry.revision,
-        "previous_revision": previous,
-        "status": entry.status.value,
-        "title": None if entry.title is None else app.redact_json(entry.title),
-        "text_preview": knowledge_preview(entry.text, app.redact_json),
-        "replayed": replayed,
-    }
+_REFUSAL_STATUS: dict[KnowledgeSettlementRefusal, int] = {
+    "not_found": 404,
+    "conflict": 409,
+    "invalid": 422,
+    "too_large": 413,
+    "forbidden": 403,
+    "unsupported": 501,
+}

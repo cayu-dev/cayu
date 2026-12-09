@@ -286,7 +286,11 @@ def add_knowledge_parser(subparsers: Any) -> None:
     show_parser = commands.add_parser(
         "show",
         help="Show one knowledge entry with its text.",
-        description="Show one knowledge entry, whatever its status, with its text and chunks.",
+        description=(
+            "Show one knowledge entry, whatever its status, with its text and chunks, when it "
+            "was last confirmed, and the open flags on its current revision (reason and when "
+            "raised; `cayu knowledge flags show ENTRY_ID` shows them in full)."
+        ),
     )
     show_parser.add_argument("entry_id")
     add_read_target_options(show_parser)
@@ -494,8 +498,15 @@ async def _show_entry(args: argparse.Namespace, reader: KnowledgeReader) -> int:
     if entry is None:
         raise ValueError(f"Knowledge entry not found: {args.entry_id}")
     entry = {**entry, **_source_fields(entry.get("metadata"))}
+    # The open flags on the current revision; None where no flags are kept.
+    flags = await reader.open_flags(args.entry_id)
     payload = _redact_sensitive(
-        {"schema_version": CLI_SCHEMA_VERSION, "source": reader.source, "entry": entry}
+        {
+            "schema_version": CLI_SCHEMA_VERSION,
+            "source": reader.source,
+            "entry": entry,
+            "open_flags": flags,
+        }
     )
     if args.output_format == "json":
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
@@ -559,6 +570,20 @@ async def _show_entry(args: argparse.Namespace, reader: KnowledgeReader) -> int:
         if isinstance(item, dict)
     )
     rows.extend(_review_rows(entry.get("metadata")))
+    flags = payload["open_flags"]
+    if flags is not None:
+        rows.append({"field": "open_flags", "value": str(len(flags))})
+        rows.extend(
+            {
+                "field": "flag",
+                "value": " ".join(
+                    _display(part)
+                    for part in (flag.get("reason"), flag.get("raised_at"), flag.get("title"))
+                    if part
+                ),
+            }
+            for flag in flags
+        )
     print_table(("field", "value"), rows)
     text = entry.get("text")
     if isinstance(text, str) and text:

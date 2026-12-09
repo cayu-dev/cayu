@@ -1321,9 +1321,15 @@ these: `GET /api/knowledge/flags` lists the flags that still need a person, olde
 (`namespace`, repeated `entry_id` and `reason`, `include_confirmed`, `include_settled`,
 `limit` up to 500); `GET /api/knowledge/flags/summary` counts them and gives the oldest
 one's age; `GET /api/knowledge/{entry_id}/flags` shows every flag on one entry with the
-flagged revisions' text beside the current one. `POST /api/knowledge/{entry_id}/confirm`
-with `{"reasons"?: [...], "expected_revision"?: N, "reason"?: "..."}` acknowledges the open
-flags on the current revision, recording the caller as for Keep; repeating it replays.
+flagged revisions' text beside the current one; each flag carries `check` (the registered
+check that owns its reason: `id`, `title`, `version`, or `null`) and `evidence` (`source`
+and `summary`, or `null`). `POST /api/knowledge/{entry_id}/confirm` with `{"reasons"?:
+[...], "expected_revision"?: N, "reason"?: "..."}` records a confirmation of the current
+revision at the server's time and acknowledges its flags, recording the caller as for
+Keep; it answers `confirmed_by`, `last_confirmed_at` and the flags. An entry with no flag
+is confirmed all the same; naming a reason the revision has no flag for answers 404, and a
+revision that moved past `expected_revision`, before or during the call, 409. Repeating it
+replays the acknowledgements and records the confirmation again.
 `POST /api/knowledge/{entry_id}/revise` with `{"text": "...", "expected_revision": N,
 "title"?: "..."}` publishes the next revision of a kept entry, carrying every other field
 over and recording the editor under `cayu:revision_edit` in its metadata; the same edit
@@ -1340,7 +1346,8 @@ archived entries are, and the detail gives them the current revision's text only
 cayu knowledge flags list --application acme-agent
 cayu knowledge flags summary --json
 cayu knowledge flags show ENTRY_ID --sqlite app.db
-cayu knowledge confirm ENTRY_ID --reason-code sku_discontinued --reason "Checked the catalog"
+cayu knowledge confirm ENTRY_ID --revision 3 --reason-code sku_discontinued --reason "Checked the catalog"
+cayu knowledge confirm ENTRY_ID --revision 3 --sqlite app.db
 cayu knowledge edit ENTRY_ID --revision 3 --file returns.md
 ```
 

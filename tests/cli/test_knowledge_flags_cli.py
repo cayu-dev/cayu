@@ -120,7 +120,9 @@ def agent(monkeypatch):
 
     from cayu import CayuApp
     from cayu.cli import _control_plane_actions, _knowledge_flags
+    from cayu.cli import knowledge as knowledge_cli
     from cayu.cli._cloud_agent_api import CayuApi
+    from cayu.cli._knowledge_readers import ApiKnowledgeReader
     from cayu.notices import InMemoryNoticeStore
     from cayu.server import ServerConfig, create_server
     from cayu.storage.memory import InMemoryKnowledgeStore
@@ -139,55 +141,141 @@ def agent(monkeypatch):
             lambda args: CayuApi("http://testserver", http=client),
         )
 
+        # A local store is still read locally.
+        open_flag_reader = _knowledge_flags._open_reader
+        open_entry_reader = knowledge_cli.open_knowledge_reader
+
         async def open_reader(target):
+            if target.store is not None:
+                return await open_flag_reader(target)
             return _knowledge_flags._ApiFlagReader(
                 CayuApi("http://testserver", http=client), source={"kind": "server"}
             )
 
+        def open_knowledge_reader(target):
+            if target.store is not None:
+                return open_entry_reader(target)
+            return ApiKnowledgeReader(
+                CayuApi("http://testserver", http=client), source={"kind": "server"}
+            )
+
         monkeypatch.setattr(_knowledge_flags, "_open_reader", open_reader)
+        monkeypatch.setattr(knowledge_cli, "open_knowledge_reader", open_knowledge_reader)
         yield notices
 
 
-def test_confirm_and_edit_settle_flags_on_a_running_agent(agent, capsys) -> None:
+def _settle(capsys, entry: str, *target: str) -> list[tuple]:
+    """Confirm, show, edit and confirm again; what each step answered, for comparing."""
+
+    steps: list[tuple] = []
+    code, confirmed = _json(
+        capsys,
+        "confirm",
+        entry,
+        "--revision",
+        "1",
+        "--reason-code",
+        "unused",
+        "--reason",
+        "Still asked weekly.",
+        *target,
+    )
+    assert code == 0, confirmed
+    result = confirmed["result"]
+    (flag,) = result["flags"]
+    assert flag["confirmed_reason"] == "Still asked weekly."
+    assert flag["confirmed_by"] == result["confirmed_by"]
+    steps.append(("confirm", result["revision"], result["replayed"], flag["reason"], flag["state"]))
+
+    code, shown = _json(capsys, "show", entry, *target)
+    assert code == 0
+    assert shown["entry"]["last_confirmed_at"] == result["last_confirmed_at"]
+    steps.append(("show", [(row["reason"], row["state"]) for row in shown["open_flags"]]))
+
+    code, _ = _json(capsys, "edit", entry, "Returns within 60 days.", "--revision", "2", *target)
+    steps.append(("stale edit", code))
+    for attempt in ("edit", "edit again"):
+        code, edited = _json(
+            capsys, "edit", entry, "Returns within 60 days.", "--revision", "1", *target
+        )
+        assert code == 0, edited
+        steps.append((attempt, edited["result"]["revision"], edited["result"]["replayed"]))
+
+    code, _ = _json(capsys, "confirm", entry, "--revision", "1", *target)
+    steps.append(("confirm the replaced revision", code))
+    code, current = _json(capsys, "confirm", entry, "--revision", "2", *target)
+    assert code == 0, current
+    steps.append(("confirm unflagged", current["result"]["flags"], current["result"]["replayed"]))
+    code, shown = _json(capsys, "show", entry, *target)
+    assert shown["entry"]["last_confirmed_at"] == current["result"]["last_confirmed_at"]
+    steps.append(("show", shown["open_flags"]))
+    code, listed = _json(capsys, "flags", "show", entry, *target)
+    steps.append(("flags", sorted((row["reason"], row["state"]) for row in listed["flags"])))
+    return steps
+
+
+def test_confirm_and_edit_answer_alike_on_a_local_store_and_a_running_agent(
+    tmp_path: Path, agent, capsys
+) -> None:
+    database = tmp_path / "local.db"
+
+    async def seed() -> None:
+        store = SQLiteKnowledgeStore(database, access_scope=SCOPE)
+        notices = SQLiteNoticeStore(database)
+        try:
+            await store.create_entry(
+                KnowledgeEntry(id="returns", title="Returns", text="Returns within 30 days.")
+            )
+            await raise_knowledge_flag(notices, _ref("returns"), "sku_discontinued", "Retired")
+            await raise_knowledge_flag(notices, _ref("returns"), "unused", "Not used lately")
+        finally:
+            await notices.close()
+            await store.close()
+
+    asyncio.run(seed())
+    local = _settle(capsys, "returns", "--sqlite", str(database))
+
     code, added = _json(capsys, "add", "Returns within 30 days.", "--title", "Returns")
     assert code == 0
     entry = added["result"]["entry_id"]
-    asyncio.run(raise_knowledge_flag(agent, _ref(entry), "sku_discontinued", "Retired product"))
+    asyncio.run(raise_knowledge_flag(agent, _ref(entry), "sku_discontinued", "Retired"))
     asyncio.run(raise_knowledge_flag(agent, _ref(entry), "unused", "Not used lately"))
-    server = ("--server-url", "http://localhost")
+    served = _settle(capsys, entry, "--server-url", "http://localhost")
 
-    code, confirmed = _json(
-        capsys, "confirm", entry, "--reason-code", "unused", "--reason", "Still asked weekly."
-    )
-    assert code == 0
-    (flag,) = confirmed["result"]["flags"]
-    assert (flag["reason"], flag["state"]) == ("unused", "confirmed")
-    assert flag["confirmed_reason"] == "Still asked weekly."
-    code, listed = _json(capsys, "flags", "list", *server)
-    assert [row["reason"] for row in listed["flags"]] == ["sku_discontinued"]
-    code, summary = _json(capsys, "flags", "summary", *server)
-    assert (summary["open"], summary["confirmed"]) == (1, 1)
-
-    code, stale = _json(capsys, "edit", entry, "Returns within 60 days.", "--revision", "2")
-    assert code == 1
-    assert "HTTP 409" in stale["error"]["message"]
-    code, edited = _json(capsys, "edit", entry, "Returns within 60 days.", "--revision", "1")
-    assert code == 0
-    assert (edited["result"]["revision"], edited["result"]["replayed"]) == (2, False)
-    code, again = _json(capsys, "edit", entry, "Returns within 60 days.", "--revision", "1")
-    assert code == 0 and again["result"]["replayed"] is True
-
-    code, listed = _json(capsys, "flags", "list", *server)
-    assert listed["flags"] == []
-    code, shown = _json(capsys, "flags", "show", entry, *server)
-    assert {row["state"] for row in shown["flags"]} == {"edited"}
-    assert [view["text"] for view in shown["revisions"]] == [
-        "Returns within 30 days.",
-        "Returns within 60 days.",
+    assert local == served
+    assert local == [
+        ("confirm", 1, False, "unused", "confirmed"),
+        ("show", [("sku_discontinued", "open")]),
+        ("stale edit", 1),
+        ("edit", 2, False),
+        ("edit again", 2, True),
+        ("confirm the replaced revision", 1),
+        ("confirm unflagged", [], False),
+        ("show", []),
+        ("flags", [("sku_discontinued", "edited"), ("unused", "edited")]),
     ]
-    code, refused = _json(capsys, "confirm", entry)
-    assert code == 1
-    assert "HTTP 404" in refused["error"]["message"]
+
+
+def test_a_local_confirmation_is_recorded_as_the_person_running_it(
+    database: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.setattr("getpass.getuser", lambda: "ada")
+    target = ("--sqlite", str(database))
+    code, confirmed = _json(capsys, "confirm", "returns", "--revision", "1", *target)
+    assert code == 0, confirmed
+    assert confirmed["result"]["confirmed_by"] == "local:ada"
+    assert confirmed["result"]["flags"][0]["confirmed_by"] == "local:ada"
+    code, refused = _json(capsys, "confirm", "winter-sale", "--revision", "2", *target)
+    assert code == 1 and refused["error"]["category"] == "conflict"
+    code, missing = _json(capsys, "confirm", "absent", "--revision", "1", *target)
+    assert code == 1 and missing["error"]["category"] == "not_found"
+    both = ("--server-url", "http://localhost")
+    code, mixed = _json(capsys, "confirm", "returns", "--revision", "1", *target, *both)
+    assert code == 1 and "can't be combined" in mixed["error"]["message"]
+
+    assert main(["knowledge", "show", "catalog", *target]) == 0
+    out = capsys.readouterr().out
+    assert "open_flags" in out and "unused" in out
 
 
 def test_flag_commands_say_when_the_agent_keeps_no_flags(monkeypatch, capsys) -> None:

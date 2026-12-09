@@ -142,8 +142,11 @@ def test_editing_settles_the_flags_on_the_old_revision_at_once():
         summary = client.get("/api/knowledge/flags/summary").json()
         assert (summary["open"], summary["settled_unresolved"]) == (0, 2)
         assert summary["oldest_open_raised_at"] is None
-        nothing = client.post(f"/api/knowledge/{entry}/confirm", json={})
-        assert nothing.status_code == 404
+        # Revision 2 has no flag; confirming it still records that it holds.
+        unflagged = client.post(f"/api/knowledge/{entry}/confirm", json={"expected_revision": 2})
+        assert unflagged.status_code == 200, unflagged.text
+        assert (unflagged.json()["flags"], unflagged.json()["replayed"]) == ([], False)
+        assert client.get(f"/api/knowledge/kept/{entry}").json()["last_confirmed_at"]
 
         detail = client.get(f"/api/knowledge/{entry}/flags").json()
         assert detail["current_revision"] == 2
@@ -383,3 +386,123 @@ def test_an_edit_keeps_the_sources_but_not_the_fingerprints_or_confirmation():
         detail = client.get(f"/api/knowledge/{entry}/flags")
         assert detail.status_code == 200, detail.text
         assert {row["state"] for row in detail.json()["flags"]} == {"edited"}
+
+
+def test_a_person_confirming_records_the_confirmation_without_refreshing_fingerprints():
+    notices = InMemoryNoticeStore()
+    store = InMemoryKnowledgeStore(access_scope=_SCOPE)
+    app = CayuApp(
+        knowledge_store=store,
+        knowledge_access_scope=_SCOPE,
+        notice_store=notices,
+        enable_logging=False,
+    )
+    with TestClient(create_server(app, config=ServerConfig.local_development())) as client:
+        added = client.post(
+            "/api/knowledge",
+            json={
+                "text": "Orders over 500 ship free.",
+                "basis": [
+                    {
+                        "kind": "reference_row",
+                        "reference": "shipping_rates/free_threshold",
+                        "fingerprint": "updated_at=2026-02-27T08:00:00Z",
+                    }
+                ],
+            },
+        )
+        assert added.status_code == 200, added.text
+        entry = added.json()["entry_id"]
+        _flag(notices, entry, 1, "rate_changed", "The free-shipping threshold changed")
+        assert client.get(f"/api/knowledge/kept/{entry}").json()["last_confirmed_at"] is None
+
+        before = datetime.now(UTC)
+        confirmed = client.post(
+            f"/api/knowledge/{entry}/confirm",
+            json={"expected_revision": 1, "reason": "Checked the rate table."},
+        )
+        assert confirmed.status_code == 200, confirmed.text
+        body = confirmed.json()
+        assert body["confirmed_by"] == "cayu:trusted-local-development"
+        assert datetime.fromisoformat(body["last_confirmed_at"]) >= before
+        (flag,) = body["flags"]
+        assert (flag["state"], flag["confirmed_by"]) == ("confirmed", body["confirmed_by"])
+
+        kept = client.get(f"/api/knowledge/kept/{entry}").json()
+        assert kept["last_confirmed_at"] == body["last_confirmed_at"]
+        # A person hasn't re-read the source: the fingerprint is the one written.
+        assert [item["fingerprint"] for item in kept["basis"]] == [
+            "updated_at=2026-02-27T08:00:00Z"
+        ]
+        recorded = client.portal.call(lambda: store.read_confirmation(entry))
+        assert (
+            recorded is not None and recorded.confirmed_at.isoformat() == kept["last_confirmed_at"]
+        )
+
+        # A request naming a revision the entry has moved past changes nothing.
+        stale = client.post(f"/api/knowledge/{entry}/confirm", json={"expected_revision": 2})
+        assert stale.status_code == 409
+
+
+def test_flags_name_the_registered_check_that_owns_their_reason():
+    from cayu.knowledge.checks import (
+        KnowledgeCheck,
+        KnowledgeChecks,
+        KnowledgeCheckVerdict,
+    )
+    from cayu.knowledge.flag_maintenance import KnowledgeFlagFinding
+    from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
+
+    async def still_listed(subject):
+        return KnowledgeCheckVerdict.cannot_tell()
+
+    check = KnowledgeCheck(
+        id="catalog-rows",
+        title="Catalog rows still listed",
+        reasons=frozenset({"catalog_row_removed"}),
+        run=still_listed,
+    )
+    notices = InMemoryNoticeStore()
+    app = CayuApp(
+        knowledge_store=InMemoryKnowledgeStore(access_scope=_SCOPE),
+        knowledge_access_scope=_SCOPE,
+        notice_store=notices,
+        knowledge_checks=KnowledgeChecks([check]),
+        enable_logging=False,
+    )
+    with TestClient(create_server(app, config=ServerConfig.local_development())) as client:
+        entry = _add(client, "Item 4411 ships in blue.", "Item 4411")
+        ref = KnowledgeRevisionRef(entry_id=entry, revision=1)
+        finding = KnowledgeFlagFinding(
+            ref=ref,
+            reason="catalog_row_removed",
+            title="No longer matches what it rests on",
+            kind="contradiction",
+            evidence=KnowledgeContradictionEvidence(
+                source="product-catalog", summary="4411: no longer listed."
+            ),
+        )
+        asyncio.run(
+            raise_knowledge_flag(
+                notices, ref, finding.reason, finding.title, text=finding.flag_text
+            )
+        )
+        _flag(notices, entry, 1, "unused", "Not used lately")
+
+        detail = client.get(f"/api/knowledge/{entry}/flags").json()
+        rows = {row["reason"]: row for row in detail["flags"]}
+        assert rows["catalog_row_removed"]["check"] == {
+            "id": "catalog-rows",
+            "title": "Catalog rows still listed",
+            "version": "1",
+        }
+        assert rows["catalog_row_removed"]["evidence"] == {
+            "source": "product-catalog",
+            "summary": "4411: no longer listed.",
+        }
+        # No registered check owns this reason, and its text cites no evidence.
+        assert (rows["unused"]["check"], rows["unused"]["evidence"]) == (None, None)
+        listed = client.get("/api/knowledge/flags").json()["flags"]
+        assert {row["reason"]: row["check"] for row in listed}["catalog_row_removed"][
+            "id"
+        ] == "catalog-rows"

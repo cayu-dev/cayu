@@ -10024,7 +10024,7 @@
     },
     "ConfirmKnowledgeRequest": {
       "additionalProperties": false,
-      "description": "Confirm that an entry's current revision is still correct.\n\n``reasons`` names the flags' reason codes to confirm (default: every open flag on the\ncurrent revision). ``expected_revision`` fences the confirmation to the revision the\ncaller read. ``reason`` is the person's note, recorded with each acknowledgement.",
+      "description": "Confirm that an entry's current revision is still correct.\n\n``reasons`` names the flags' reason codes to acknowledge (default: every flag on the\ncurrent revision; an entry with none is confirmed all the same). ``expected_revision``\nfences the confirmation to the revision the caller read. ``reason`` is the person's\nnote, recorded with each acknowledgement.",
       "properties": {
         "expected_revision": {
           "anyOf": [

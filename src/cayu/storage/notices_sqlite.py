@@ -32,7 +32,12 @@ class SQLiteNoticeStore(NoticeStore):
         path: str | Path,
         *,
         schema_mode: schema.SchemaMode = schema.SchemaMode.CREATE,
+        read_only: bool = False,
     ) -> None:
+        """Open the notice store at ``path``. ``read_only=True`` opens an existing database
+        for reading only, as ``cayu knowledge`` inspects it; it requires
+        ``schema_mode=SchemaMode.VALIDATE``, and writes fail."""
+
         require_sqlite_store_allowed("SQLiteNoticeStore")
         if isinstance(path, Path):
             db_path = path
@@ -42,10 +47,19 @@ class SQLiteNoticeStore(NoticeStore):
             raise TypeError("SQLiteNoticeStore path must be a nonblank path.")
         if not isinstance(schema_mode, schema.SchemaMode):
             raise TypeError("schema_mode must be a SchemaMode.")
+        if type(read_only) is not bool:
+            raise TypeError("read_only must be a bool.")
+        if read_only and schema_mode is not schema.SchemaMode.VALIDATE:
+            raise ValueError("read_only SQLite stores require schema_mode=validate.")
         self.path = db_path
         self._lock = TimedStoreLock()
         self._closed = False
-        self._connection = sqlite_connection.connect(db_path)
+        if not read_only:
+            self._connection = sqlite_connection.connect(db_path)
+        elif sqlite_support.current_diagnostic_store_inspection() is not None:
+            self._connection = sqlite_connection.connect_read_only_inspection(db_path)
+        else:
+            self._connection = sqlite_connection.connect(db_path, read_only=True)
         try:
             sqlite_support.reconcile_schema(
                 self._connection, schema_mode, app_min_supported=NOTICE_REVISION
