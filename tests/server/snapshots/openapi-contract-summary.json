@@ -27234,7 +27234,7 @@
     },
     "ReportKnowledgeOutcomeRequest": {
       "additionalProperties": false,
-      "description": "Work done in ``session_id`` was rejected or corrected.\n\n``refs`` names the revisions it relied on (default: every revision the session was\nshown); ``key`` is what makes it one separate outcome; ``kind`` is the application's\ncode for it.",
+      "description": "Work done in ``session_id`` was rejected or corrected.\n\n``refs`` names the revisions it relied on (default: every revision the session was\nshown); ``key`` is what makes it one separate outcome; ``kind`` is the application's\ncode for it.\n``shown`` says which ways of showing count when ``refs`` is left out (default: text\nand preview; ``listed`` adds revisions only listed).",
       "properties": {
         "evidence": {
           "anyOf": [
@@ -27273,6 +27273,25 @@
         "session_id": {
           "title": "Session Id",
           "type": "string"
+        },
+        "shown": {
+          "anyOf": [
+            {
+              "items": {
+                "enum": [
+                  "text",
+                  "preview",
+                  "listed"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Shown"
         }
       },
       "required": [

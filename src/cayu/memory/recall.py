@@ -1531,12 +1531,18 @@ class RecallEngine:
 
 
 async def _record_hits(namespace: str, result: KnowledgeSearchResult) -> None:
-    """Record the entries and exact revisions one recall search returned."""
+    """Record the entries and exact revisions one recall search returned.
+
+    A search shows the model nothing by itself: automatic recall records what it admitted
+    into the context as a lookup of its own, and an application showing these results
+    some other way records what it showed with ``record_knowledge_lookup(shown=...)``.
+    """
 
     await record_knowledge_lookup(
         namespace,
         tuple(hit.entry.id for hit in result.hits),
         revisions=tuple(hit.entry.revision for hit in result.hits),
+        shown=(),
     )
 
 

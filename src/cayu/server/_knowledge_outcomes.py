@@ -20,6 +20,7 @@ from cayu.knowledge.outcomes import (
     report_knowledge_outcome,
 )
 from cayu.knowledge.records import MAX_KNOWLEDGE_REVISION, KnowledgeRevisionRef
+from cayu.knowledge.usage import KnowledgeShownAs
 from cayu.server._inbox_access import InboxAccessGate
 from cayu.server.auth import AuthContext
 from cayu.server.contracts import ApiBaseModel
@@ -44,6 +45,8 @@ class ReportKnowledgeOutcomeRequest(ApiBaseModel):
     ``refs`` names the revisions it relied on (default: every revision the session was
     shown); ``key`` is what makes it one separate outcome; ``kind`` is the application's
     code for it.
+    ``shown`` says which ways of showing count when ``refs`` is left out (default: text
+    and preview; ``listed`` adds revisions only listed).
     """
 
     session_id: StrictStr
@@ -51,6 +54,7 @@ class ReportKnowledgeOutcomeRequest(ApiBaseModel):
     kind: StrictStr = "rejected"
     refs: list[OutcomeRevision] | None = None
     evidence: StrictStr | None = None
+    shown: list[KnowledgeShownAs] | None = None
 
 
 def register_knowledge_outcomes(
@@ -87,6 +91,7 @@ def register_knowledge_outcomes(
                 kind=body.kind,
                 refs=refs,
                 evidence=body.evidence,
+                shown=body.shown,
             )
         except KeyError:
             raise HTTPException(404, "Session not found.") from None

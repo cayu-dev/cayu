@@ -61,6 +61,7 @@ from cayu.knowledge.at_use import (
     knowledge_flags_scope,
 )
 from cayu.knowledge.flags import raise_knowledge_flag
+from cayu.knowledge.outcomes import knowledge_shown_in_session
 from cayu.knowledge.records import KnowledgeRevisionRef
 from cayu.memory.attribution import MemoryAttributionBounds
 from cayu.memory.base import (
@@ -1863,8 +1864,30 @@ def test_runtime_exposes_base_and_delta_receipts_for_the_exact_tool_round() -> N
         assert {
             link.selection_reason.value for link in links if link.receipt_id == delta_receipt_id
         } == {"newly_relevant"}
+        await _assert_outcomes_count_what_recall_showed(
+            sessions, "automatic-recall-memory-delta", receipts, events
+        )
 
     asyncio.run(run())
+
+
+async def _assert_outcomes_count_what_recall_showed(sessions, session_id, receipts, events):
+    """Rejected work counts exactly the knowledge the receipts admitted or offered."""
+
+    in_receipts = {
+        KnowledgeRevisionRef(entry_id=item.locator.entry_id, revision=item.locator.entry_revision)
+        for receipt in receipts
+        for item in receipt.items
+        if hasattr(item.locator, "entry_revision")
+    }
+    admissions = [
+        event.payload
+        for event in events
+        if event.type == EventType.KNOWLEDGE_LOOKUP and event.payload.get("shown_ids")
+    ]
+    assert len(admissions) == len(receipts)
+    assert all(payload["entry_ids"] == [] for payload in admissions)
+    assert set(await knowledge_shown_in_session(sessions, session_id)) == in_receipts
 
 
 def test_runtime_reanchors_a_current_previously_exposed_revision_after_projection_loss() -> None:
@@ -1994,6 +2017,9 @@ def test_runtime_reanchors_a_current_previously_exposed_revision_after_projectio
         assert {link.selection_reason.value for link in reanchor_links} == {
             "reanchored_current_revision"
         }
+        await _assert_outcomes_count_what_recall_showed(
+            sessions, "automatic-recall-reanchor", receipts, events
+        )
 
         recovered_session = await sessions.load("automatic-recall-reanchor")
         snapshot = await sessions.load_transcript_snapshot("automatic-recall-reanchor")
@@ -3302,6 +3328,7 @@ def test_automatic_recall_readmits_a_well_formed_frame_after_policy_change() -> 
         assert [telemetry.event_type for telemetry in second.recall_telemetry] == [
             EventType.AUTOMATIC_RECALL_STARTED,
             EventType.AUTOMATIC_RECALL_COMPLETED,
+            EventType.KNOWLEDGE_LOOKUP,
             EventType.AUTOMATIC_RECALL_ADMITTED,
         ]
 
@@ -3340,6 +3367,7 @@ def test_automatic_recall_readmits_after_non_admission_configuration_change() ->
         assert [telemetry.event_type for telemetry in second.recall_telemetry] == [
             EventType.AUTOMATIC_RECALL_STARTED,
             EventType.AUTOMATIC_RECALL_COMPLETED,
+            EventType.KNOWLEDGE_LOOKUP,
             EventType.AUTOMATIC_RECALL_ADMITTED,
         ]
 

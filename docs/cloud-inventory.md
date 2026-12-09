@@ -142,6 +142,9 @@ returned for each. Application tools that search a store themselves can call
 `await cayu.knowledge.usage.record_knowledge_lookup(namespace, entry_ids,
 revisions=...)` after a search; outside a Runtime context it does nothing. Pass only
 returned ids and revisions, never queries or text. Cloud receives the ids only.
+A lookup also names the revisions it put in front of the model (`shown_ids`), which
+`read_knowledge`, `list_knowledge` and `find_knowledge` record too; those count toward
+[rejected work](memory-foundation.md#what-the-model-was-shown), not toward use here.
 
 Each report names the same `store_id` as the registration and is counted against
 that store's cursor, so every event is counted once across retries, restarts,

@@ -325,6 +325,11 @@ outcome = await report_knowledge_outcome(
 await overrides.flag(outcome.refs)
 ```
 
+The outcome counts the revisions the model read or was given a preview of: what it read
+with `read_knowledge`, what `search_knowledge` answered with, what automatic recall put in
+its context, or what `list_knowledge` previewed. Entries `find_knowledge` listed by title
+only count when you pass `shown={"text", "preview", "listed"}`.
+
 `overrides.producer()` is the same rule as a producer for the maintenance pass above, which
 also counts outcomes reported from the command line:
 

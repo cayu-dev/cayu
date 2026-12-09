@@ -25,6 +25,7 @@ from cayu.knowledge.similarity import (
     KnowledgeSimilarityMatch,
     LexicalKnowledgeSimilarity,
 )
+from cayu.knowledge.usage import record_knowledge_lookup
 from cayu.notices import NoticeStore
 from cayu.tools._errors import structured_invalid_arguments, tool_argument_validation
 from cayu.tools._redaction import (
@@ -56,6 +57,7 @@ from cayu.tools.knowledge import (
     _require_arg_string,
     _require_bool,
     _require_knowledge_store,
+    _shown,
     _validate_bounded_positive_int,
 )
 from cayu.vaults.redaction import SecretRedactor
@@ -301,6 +303,11 @@ class FindKnowledgeTool(Tool):
             if ref is not None:
                 _attach_flag_payloads(row, notes, ref, self._flags, redactor)
                 _attach_check_payload(row, notes, ref)
+        # Kept entries only, as with flags: a proposal isn't kept knowledge. A comparison
+        # returns no search result, so it adds to no lookup count.
+        await record_knowledge_lookup(
+            policy.default_namespace, shown=_shown(kept.values(), notes, "listed")
+        )
         return ToolResult(
             content=_format_matches(
                 rows, kept, compared=len(entries), more=more, notes=notes, redactor=redactor

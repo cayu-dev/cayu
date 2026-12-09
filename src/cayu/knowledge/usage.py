@@ -1,18 +1,42 @@
-"""Content-free observations for knowledge searches inside a runtime context."""
+"""Content-free observations for knowledge searches inside a runtime context.
+
+A ``knowledge.lookup`` event says two things. ``entry_ids`` (with ``revisions``) are what
+a search returned: knowledge lookup counts, "unused" flags and Cloud usage reports count
+them. ``shown_ids``, ``shown_revisions`` and ``shown_as`` are the exact revisions put in
+front of the model and how: an outcome of rejected work counts against them
+(``cayu.knowledge.outcomes``). A read or a listing shows knowledge without searching, so
+its lookup returns nothing and shows what it shows; a search shows what it returned,
+less what a check withheld; automatic recall's searches show nothing themselves, and
+what it admitted into the context is a lookup of its own.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
-from typing import NamedTuple
+from typing import Literal, NamedTuple, get_args
 
 from cayu.events import Event, EventType
 
-#: Called with the namespace, the distinct entry ids and, when the caller knows them, the
-#: revision returned for each id (the same length as the ids).
-KnowledgeLookupObserver = Callable[[str, tuple[str, ...], tuple[int, ...] | None], Awaitable[None]]
+#: How a revision was put in front of the model: its text (``read_knowledge``, recall's
+#: focused items), a preview of its text (``search_knowledge``, ``list_knowledge``,
+#: recall's offers), or by title in a listing (``find_knowledge``).
+KnowledgeShownAs = Literal["text", "preview", "listed"]
+KNOWLEDGE_SHOWN_AS: frozenset[KnowledgeShownAs] = frozenset(get_args(KnowledgeShownAs))
+
+
+class KnowledgeShown(NamedTuple):
+    """One exact revision put in front of the model, and how."""
+
+    entry_id: str
+    revision: int
+    shown_as: KnowledgeShownAs
+
+
+#: Called with the content-free ``knowledge.lookup`` payload of one lookup.
+KnowledgeLookupObserver = Callable[[dict[str, object]], Awaitable[None]]
 _LOOKUP_OBSERVER: ContextVar[KnowledgeLookupObserver | None] = ContextVar(
     "cayu_knowledge_lookup_observer", default=None
 )
@@ -29,37 +53,56 @@ def knowledge_lookup_scope(observer: KnowledgeLookupObserver | None) -> Iterator
 
 
 async def record_knowledge_lookup(
-    namespace: str,
-    entry_ids: tuple[str, ...],
+    namespace: str | None,
+    entry_ids: Sequence[str] = (),
     *,
-    revisions: tuple[int, ...] | None = None,
+    revisions: Sequence[int] | None = None,
+    shown: Iterable[KnowledgeShown] | None = None,
 ) -> None:
-    """Record each returned entry once per search, never query or document text.
+    """Record one lookup: what it returned and what it showed, never query or text.
 
-    ``revisions`` gives the revision returned for each id, in the same order, so the
-    lookup says which exact revisions a session was shown; an id returned twice keeps the
-    first revision.
+    ``entry_ids`` are what a search returned, each counted once; ``revisions`` gives the
+    revision returned for each id, in the same order (an id returned twice keeps the
+    first). ``shown`` names the exact revisions put in front of the model and how; ``()``
+    says it showed none. Left out, the lookup counts what it returned as shown as
+    previews, as every lookup recorded before lookups said what they showed does.
+    ``namespace`` is the searched namespace; a lookup that returned nothing may have none.
     """
     observer = _LOOKUP_OBSERVER.get()
-    if observer is None or not entry_ids:
+    if observer is None:
         return
-    if revisions is not None and len(revisions) != len(entry_ids):
-        raise ValueError("revisions must give one revision for each entry id.")
-    first: dict[str, int | None] = {}
-    for index, entry_id in enumerate(entry_ids):
-        first.setdefault(entry_id, None if revisions is None else revisions[index])
-    shown = tuple(revision for revision in first.values() if revision is not None)
-    await observer(namespace, tuple(first), shown if len(shown) == len(first) else None)
+    payload = knowledge_lookup_payload(namespace, entry_ids, revisions, shown)
+    if payload["entry_ids"] or payload.get("shown_ids"):
+        await observer(payload)
 
 
 def knowledge_lookup_payload(
-    namespace: str, entry_ids: tuple[str, ...], revisions: tuple[int, ...] | None
+    namespace: str | None,
+    entry_ids: Sequence[str],
+    revisions: Sequence[int] | None,
+    shown: Iterable[KnowledgeShown] | None = None,
 ) -> dict[str, object]:
-    """The ``knowledge.lookup`` payload: ids, and their revisions when known."""
+    """The ``knowledge.lookup`` payload: returned ids and revisions, and what was shown."""
 
-    payload: dict[str, object] = {"namespace": namespace, "entry_ids": list(entry_ids)}
-    if revisions is not None:
-        payload["revisions"] = list(revisions)
+    if revisions is not None and len(revisions) != len(entry_ids):
+        raise ValueError("revisions must give one revision for each entry id.")
+    if entry_ids and type(namespace) is not str:
+        raise ValueError("A lookup that returned entries must name its namespace.")
+    first: dict[str, int | None] = {}
+    for index, entry_id in enumerate(entry_ids):
+        first.setdefault(entry_id, None if revisions is None else revisions[index])
+    payload: dict[str, object] = {} if namespace is None else {"namespace": namespace}
+    payload["entry_ids"] = list(first)
+    returned = [revision for revision in first.values() if revision is not None]
+    if revisions is not None and len(returned) == len(first):
+        payload["revisions"] = returned
+    if shown is not None:
+        items = list(dict.fromkeys(KnowledgeShown(*item) for item in shown))
+        if any(item.shown_as not in KNOWLEDGE_SHOWN_AS for item in items):
+            raise ValueError(f"shown_as must be one of {sorted(KNOWLEDGE_SHOWN_AS)}.")
+        payload["shown_ids"] = [item.entry_id for item in items]
+        payload["shown_revisions"] = [item.revision for item in items]
+        payload["shown_as"] = [item.shown_as for item in items]
     return payload
 
 

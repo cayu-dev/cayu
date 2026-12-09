@@ -20733,6 +20733,8 @@ export type ReleaseSharedAllocationBody = {
  * ``refs`` names the revisions it relied on (default: every revision the session was
  * shown); ``key`` is what makes it one separate outcome; ``kind`` is the application's
  * code for it.
+ * ``shown`` says which ways of showing count when ``refs`` is left out (default: text
+ * and preview; ``listed`` adds revisions only listed).
  */
 export type ReportKnowledgeOutcomeRequest = {
     /**
@@ -20755,6 +20757,10 @@ export type ReportKnowledgeOutcomeRequest = {
      * Session Id
      */
     session_id: string;
+    /**
+     * Shown
+     */
+    shown?: Array<'text' | 'preview' | 'listed'> | null;
 };
 
 /**

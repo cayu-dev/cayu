@@ -11,7 +11,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("sse_starlette")
 from fastapi.testclient import TestClient
 
-from cayu import CayuApp, Message, RunRequest
+from cayu import CayuApp, Event, EventType, Message, RunRequest
 from cayu.cli import main
 from cayu.notices import InMemoryNoticeStore
 from cayu.server import ServerConfig, create_server
@@ -141,6 +141,18 @@ def test_the_cli_reports_an_outcome_and_writes_the_receipt_to_output(
     async def create() -> None:
         store = SQLiteSessionStore(path)
         await _session(store, "order-3")
+        # The session listed one revision and read another.
+        for shown_as, revision in (("listed", 1), ("text", 2)):
+            payload = {
+                "entry_ids": [],
+                "shown_ids": ["discount"],
+                "shown_revisions": [revision],
+                "shown_as": [shown_as],
+            }
+            await store.append_event(
+                "order-3",
+                Event(type=EventType.KNOWLEDGE_LOOKUP, session_id="order-3", payload=payload),
+            )
         await store.close()
 
     asyncio.run(create())
@@ -158,4 +170,17 @@ def test_the_cli_reports_an_outcome_and_writes_the_receipt_to_output(
         assert capsys.readouterr().out == ""
         outcome = json.loads(receipt.read_text())["outcome"]
         assert outcome["refs"] == [{"entry_id": "discount", "revision": 2}]
+
+        # Without --entry it counts what the session read; --shown adds what it listed.
+        assert main([*argv, "--key", "read"]) == 0
+        read = json.loads(capsys.readouterr().out)["outcome"]
+        assert read["refs"] == [{"entry_id": "discount", "revision": 2}]
+        assert main([*argv, "--key", "all", "--shown", "listed", "--shown", "text"]) == 0
+        everything = json.loads(capsys.readouterr().out)["outcome"]
+        assert everything["refs"] == [
+            {"entry_id": "discount", "revision": 1},
+            {"entry_id": "discount", "revision": 2},
+        ]
+        assert main([*argv, "--entry", "discount@2", "--shown", "listed"]) == 1
+        assert "refs or shown" in capsys.readouterr().err
     asyncio.run(app.aclose())

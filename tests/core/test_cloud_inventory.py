@@ -685,14 +685,23 @@ def test_search_and_automatic_recall_record_ids_only():
         await store.create_entry(KnowledgeEntry(id="entry", text="private invoice document"))
         observed = []
 
-        async def observe(namespace, ids, revisions):
-            observed.append((namespace, ids, revisions))
+        async def observe(payload):
+            observed.append(payload)
 
         ctx = ToolContext(session_id="session", knowledge_store=store, knowledge_access_scope=SCOPE)
         with knowledge_lookup_scope(observe):
             result = await SearchKnowledgeTool().run(ctx, {"query": "invoice"})
         assert not result.is_error
-        assert observed == [("default", ("entry",), (1,))]
+        assert observed == [
+            {
+                "namespace": "default",
+                "entry_ids": ["entry"],
+                "revisions": [1],
+                "shown_ids": ["entry"],
+                "shown_revisions": [1],
+                "shown_as": ["preview"],
+            }
+        ]
         telemetry = []
 
         async def publish(value):
@@ -703,10 +712,14 @@ def test_search_and_automatic_recall_record_ids_only():
             await source._observed_search(KnowledgeQuery(text="invoice"), access_scope=SCOPE)
         assert len(telemetry) == 1
         assert telemetry[0].event_type == EventType.KNOWLEDGE_LOOKUP
+        # A recall search shows nothing itself; the admission records what it showed.
         assert telemetry[0].payload == {
             "namespace": "default",
             "entry_ids": ["entry"],
             "revisions": [1],
+            "shown_ids": [],
+            "shown_revisions": [],
+            "shown_as": [],
         }
         assert "invoice" not in json.dumps(telemetry[0].payload)
 

@@ -1,8 +1,9 @@
 """Outcomes of work that relied on kept knowledge, and the flags they raise.
 
 An entry that was used in work a person then rejected is probably wrong. Cayu records which
-exact revisions each session was shown (the ``revisions`` of its ``knowledge.lookup``
-events); the application says when a piece of work was rejected or corrected::
+exact revisions each session was shown, and how (the ``shown_*`` fields of its
+``knowledge.lookup`` events); the application says when a piece of work was rejected or
+corrected::
 
     from cayu.knowledge.outcomes import RejectedWorkFlags, report_knowledge_outcome
 
@@ -15,6 +16,11 @@ events); the application says when a piece of work was rejected or corrected::
     await overrides.flag(outcome.refs)  # a RejectedWorkFlags the application configured
 
 Nothing is inferred: with no outcome reported, nothing here runs and nothing is read.
+
+By default an outcome counts against the revisions whose text or a preview of it the
+model was shown (``KNOWLEDGE_RELIED_ON``): what it read, what a search answered with and
+what automatic recall admitted. Revisions only listed by title (``find_knowledge``)
+count when the application asks with ``shown=``.
 
 An outcome is a ``custom.cayu.knowledge.outcome`` event on the session that did the work,
 so it needs no storage of its own and goes when the session's events go. Its ``key`` says
@@ -39,7 +45,7 @@ from __future__ import annotations
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Protocol
+from typing import Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
@@ -65,6 +71,7 @@ from cayu.knowledge.flags import (
 )
 from cayu.knowledge.records import KnowledgeRevisionRef, KnowledgeStatus
 from cayu.knowledge.scopes import KnowledgeAccessDenied, KnowledgeAccessScope
+from cayu.knowledge.usage import KNOWLEDGE_SHOWN_AS, KnowledgeShownAs
 from cayu.notices import NoticeStore
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.records import EventRecord
@@ -76,6 +83,10 @@ REJECTED_WORK_REASON = "rejected_work"
 #: Longest outcome key, in UTF-8 bytes: an identifier of the application's, bounded like the
 #: session ids and notice keys it sits beside.
 KNOWLEDGE_OUTCOME_KEY_MAX_BYTES = MAX_SESSION_ID_BYTES
+#: What work relied on unless the application says otherwise: revisions whose text, or a
+#: preview of it, was in front of the model. A listing by title only shows a title among
+#: many, which the model may only have passed over.
+KNOWLEDGE_RELIED_ON: frozenset[KnowledgeShownAs] = frozenset({"text", "preview"})
 
 
 class KnowledgeOutcome(BaseModel):
@@ -140,25 +151,64 @@ async def _events(sessions: EventReader, query: EventQuery) -> list[EventRecord]
         query = query.model_copy(update={"after_sequence": page[-1].sequence})
 
 
-async def knowledge_shown_in_session(
-    sessions: EventReader, session_id: str
-) -> tuple[KnowledgeRevisionRef, ...]:
-    """The exact revisions the session's knowledge searches returned, first seen first.
+def knowledge_shown_as(values: Collection[str]) -> frozenset[KnowledgeShownAs]:
+    """Validate the ways of showing an outcome counts: at least one of ``text``,
+    ``preview`` and ``listed``."""
 
-    Read from its ``knowledge.lookup`` events. A lookup recorded without revisions (by a
-    Cayu that didn't record them, or a tool that passed none) names none.
+    if isinstance(values, str) or not values:
+        raise ValueError("shown must name at least one of text, preview and listed.")
+    unknown = sorted(set(values) - KNOWLEDGE_SHOWN_AS)
+    if unknown:
+        raise ValueError(f"shown must be text, preview or listed, not {unknown[0]!r}.")
+    return cast("frozenset[KnowledgeShownAs]", frozenset(values))
+
+
+def _shown_items(payload: dict[str, object]) -> list[tuple[object, object, object]]:
+    """The ``(entry_id, revision, shown_as)`` items one lookup payload names."""
+
+    if "shown_ids" in payload:
+        ids = payload.get("shown_ids")
+        revisions = payload.get("shown_revisions")
+        ways = payload.get("shown_as")
+        if not (isinstance(ids, list) and isinstance(revisions, list) and isinstance(ways, list)):
+            return []
+        if not len(ids) == len(revisions) == len(ways):
+            return []
+        return list(zip(ids, revisions, ways, strict=True))
+    # Recorded before lookups said what they showed, or by an application tool that
+    # didn't say: what it returned counts as shown as previews, as it always has.
+    ids = payload.get("entry_ids")
+    revisions = payload.get("revisions")
+    if not isinstance(ids, list) or not isinstance(revisions, list):
+        return []
+    if len(ids) != len(revisions):
+        return []
+    return [
+        (entry_id, revision, "preview") for entry_id, revision in zip(ids, revisions, strict=True)
+    ]
+
+
+async def knowledge_shown_in_session(
+    sessions: EventReader,
+    session_id: str,
+    *,
+    shown: Collection[str] = KNOWLEDGE_RELIED_ON,
+) -> tuple[KnowledgeRevisionRef, ...]:
+    """The exact revisions the session was shown in one of the ways ``shown`` names,
+    first seen first.
+
+    Read from its ``knowledge.lookup`` events. A lookup recorded before lookups carried
+    revisions names none; one recorded before they said what was shown counts each
+    revision it returned as shown as a preview.
     """
 
+    wanted = knowledge_shown_as(shown)
     refs: dict[KnowledgeRevisionRef, None] = {}
     query = EventQuery(session_id=session_id, event_type=EventType.KNOWLEDGE_LOOKUP)
     for record in await _events(sessions, query):
-        ids = record.event.payload.get("entry_ids")
-        revisions = record.event.payload.get("revisions")
-        if not isinstance(ids, list) or not isinstance(revisions, list):
-            continue
-        if len(ids) != len(revisions):
-            continue
-        for entry_id, revision in zip(ids, revisions, strict=True):
+        for entry_id, revision, way in _shown_items(record.event.payload):
+            if way not in wanted:
+                continue
             try:
                 refs.setdefault(
                     KnowledgeRevisionRef.model_validate(
@@ -178,11 +228,13 @@ async def report_knowledge_outcome(
     kind: str = "rejected",
     refs: Sequence[KnowledgeRevisionRef] | None = None,
     evidence: str | None = None,
+    shown: Collection[str] | None = None,
 ) -> KnowledgeOutcome:
     """Record that the work ``session_id`` did was rejected or corrected.
 
     ``refs`` names the revisions the work relied on; by default, every revision the
-    session was shown. ``key`` says what counts as one outcome: reports with the same key
+    session was shown in one of the ways ``shown`` names (``KNOWLEDGE_RELIED_ON``: its
+    text or a preview of it). ``key`` says what counts as one outcome: reports with the same key
     count once. ``evidence`` is shown on the flag it raises, so it should say what happened
     without copying private content. The session must exist. This records the outcome
     only; ``RejectedWorkFlags.flag`` or the flag maintenance pass raises the flags.
@@ -193,8 +245,14 @@ async def report_knowledge_outcome(
     session_id = require_durable_clean_nonblank(session_id, "session_id")
     if evidence is not None:
         evidence = require_durable_nonblank(evidence, "evidence")
+    if refs is not None and shown is not None:
+        raise ValueError("Give refs or shown, not both: shown chooses among what was shown.")
     if refs is None:
-        chosen = await knowledge_shown_in_session(app.session_store, session_id)
+        chosen = await knowledge_shown_in_session(
+            app.session_store,
+            session_id,
+            shown=KNOWLEDGE_RELIED_ON if shown is None else shown,
+        )
     else:
         chosen = tuple(dict.fromkeys(KnowledgeRevisionRef.model_validate(ref) for ref in refs))
     payload: dict[str, object] = {
@@ -428,6 +486,7 @@ class RejectedWorkFlags:
 __all__ = [
     "KNOWLEDGE_OUTCOME_EVENT_TYPE",
     "KNOWLEDGE_OUTCOME_KEY_MAX_BYTES",
+    "KNOWLEDGE_RELIED_ON",
     "REJECTED_WORK_REASON",
     "EventReader",
     "KnowledgeOutcome",
@@ -435,6 +494,7 @@ __all__ = [
     "RejectedWorkFlags",
     "knowledge_outcome_key",
     "knowledge_outcomes",
+    "knowledge_shown_as",
     "knowledge_shown_in_session",
     "report_knowledge_outcome",
 ]

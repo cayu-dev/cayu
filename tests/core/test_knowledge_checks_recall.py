@@ -539,7 +539,8 @@ def test_recall_marks_entries_without_a_basis_only_when_asked() -> None:
 def test_recall_shows_a_proposed_correction_in_place_of_the_wrong_text_and_freezes_it() -> None:
     from cayu.knowledge.at_use import KNOWLEDGE_CORRECTION_INFIX, KNOWLEDGE_WRONG_PREFIX
     from cayu.knowledge.checks import KnowledgeCorrection
-    from cayu.knowledge.records import KnowledgeStatus
+    from cayu.knowledge.corrections import knowledge_correction_id
+    from cayu.knowledge.records import KnowledgeRevisionRef, KnowledgeStatus
 
     async def run() -> None:
         sessions, _, session, _ = await _fixture()
@@ -588,6 +589,17 @@ def test_recall_shows_a_proposed_correction_in_place_of_the_wrong_text_and_freez
         assert corrected and all(item["text"] == "" for item in corrected)
         # Frozen with the recall: the next step renders the same bytes without checking.
         assert _manifest(second) == manifest and plan.calls == 1
+        # The admission records the correction the model read, not the withheld revision.
+        [admitted] = [
+            telemetry.payload
+            for telemetry in first.recall_telemetry
+            if telemetry.event_type == EventType.KNOWLEDGE_LOOKUP
+        ]
+        proposal = knowledge_correction_id(
+            KnowledgeRevisionRef(entry_id="release-day", revision=1), "plan_changed"
+        )
+        assert admitted["shown_ids"] == [proposal] and admitted["entry_ids"] == []
+        assert admitted["shown_as"] == ["text"]
 
     asyncio.run(run())
 

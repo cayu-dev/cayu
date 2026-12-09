@@ -160,6 +160,8 @@ class KnowledgeWrongNote:
     correction: str | None = None
     #: The proposal's entry id, for a reader that wants to point at it.
     proposal_id: str | None = None
+    #: The proposal's revision, so a lookup can record the exact correction it showed.
+    proposal_revision: int | None = None
 
     def line(self, redact: Callable[[str], str] | None = None) -> str:
         """The line standing in for the revision's text, with ``redact`` applied to the
@@ -244,6 +246,17 @@ class KnowledgeUseNotes:
         if ref in self.unrecheckable:
             return [KNOWLEDGE_UNRECHECKABLE_NOTE]
         return []
+
+    def correction_shown(self, ref: KnowledgeRevisionRef) -> KnowledgeRevisionRef | None:
+        """The proposed correction whose text is shown in place of ``ref``, if any: its
+        line carries the text unless these notes are quiet."""
+
+        note = self.wrong.get(ref)
+        if self.quiet or note is None or note.correction is None:
+            return None
+        if note.proposal_id is None or note.proposal_revision is None:
+            return None
+        return KnowledgeRevisionRef(entry_id=note.proposal_id, revision=note.proposal_revision)
 
     def check_state(self, ref: KnowledgeRevisionRef) -> str | None:
         """``"withheld"``, ``"not_checked"`` or ``None``."""
@@ -524,7 +537,10 @@ async def _wrong_notes(
             continue
         if proposal is not None and ref not in notes:
             notes[ref] = KnowledgeWrongNote(
-                title=flag.title, correction=proposal.text, proposal_id=proposal.id
+                title=flag.title,
+                correction=proposal.text,
+                proposal_id=proposal.id,
+                proposal_revision=proposal.revision,
             )
     return notes
 

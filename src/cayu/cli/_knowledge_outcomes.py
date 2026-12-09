@@ -70,6 +70,15 @@ def add_knowledge_outcome_parsers(commands: Any) -> None:
         help="A revision the work relied on; repeat for several.",
     )
     report.add_argument("--evidence", help="What happened, shown on the flag it raises.")
+    report.add_argument(
+        "--shown",
+        action="append",
+        choices=("text", "preview", "listed"),
+        help=(
+            "Without --entry, count revisions the session was shown this way; repeat for "
+            "several (default: text and preview, so a revision only listed doesn't count)."
+        ),
+    )
     add_action_target_options(report, output_format="json")
 
     listing = commands_.add_parser(
@@ -115,6 +124,8 @@ def _report(args: argparse.Namespace) -> int:
         body["refs"] = args.entry
     if args.evidence is not None:
         body["evidence"] = args.evidence
+    if args.shown:
+        body["shown"] = sorted(set(args.shown))
     api = None
     try:
         api = open_action_api(args)

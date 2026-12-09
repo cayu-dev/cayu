@@ -61,6 +61,7 @@ from cayu.knowledge.records import (
     KnowledgeRevisionRef,
     KnowledgeStatus,
 )
+from cayu.knowledge.usage import KnowledgeShown, KnowledgeShownAs, knowledge_lookup_payload
 from cayu.memory.base import (
     AutomaticRecallContribution,
     AutomaticRecallDiagnostics,
@@ -802,6 +803,8 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
         recalled_base = False
         recall_telemetry: list[ContextRecallTelemetry] = []
         admission_payload: dict[str, Any] | None = None
+        # The knowledge revisions the admission put in front of the model, recorded with it.
+        admitted_shown: list[KnowledgeShown] = []
         if loaded is not None and loaded["configuration_sha256"] != current_configuration_sha256:
             # Execution-profile adoption can legitimately change recall policy.
             # A self-consistent frame remains valid evidence of the old decision,
@@ -827,6 +830,7 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
                     if anchor_query is not None:
                         state, admission_payload = await self._recall_for_interaction(
                             request,
+                            shown=admitted_shown,
                             configuration_sha256=current_configuration_sha256,
                             anchor_index=anchor_index,
                             anchor_digest=loaded["user_message_sha256"],
@@ -860,8 +864,10 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
                         anchor_digest=anchor_digest,
                     )
             elif query is not None:
+                admitted_shown = []
                 state, admission_payload = await self._recall_for_interaction(
                     request,
+                    shown=admitted_shown,
                     configuration_sha256=current_configuration_sha256,
                     anchor_index=anchor_index,
                     anchor_digest=anchor_digest,
@@ -951,11 +957,13 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
                 state=state,
             )
         ):
+            delta_shown: list[KnowledgeShown] = []
             try:
                 state, delta_admission_payload = await self._maybe_append_delta(
                     request,
                     state=state,
                     recorded_telemetry=recall_telemetry,
+                    shown=delta_shown,
                 )
             except Exception as exc:
                 raise _recall_failure_after_context_selection(
@@ -963,6 +971,7 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
                 ) from exc
             if delta_admission_payload is not None:
                 admission_payload = delta_admission_payload
+                admitted_shown = delta_shown
             delta_manifest_texts = _state_frontier_delta_manifest_texts(state)
 
         original_memory_manifests = [
@@ -982,6 +991,7 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
                     key=_memory_evidence_key(request),
                 )
                 admission_payload = None
+                admitted_shown = []
                 result = result.model_copy(
                     update={
                         "messages": _remove_manifests(
@@ -998,12 +1008,14 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
             and self.delta_policy is not None
             and state["delta_state"]["original_projection_suppressed"]
         ):
+            reanchor_shown: list[KnowledgeShown] = []
             try:
                 state, reanchor_admission_payload = await self._maybe_append_reanchor(
                     request,
                     state=state,
                     messages=result.messages,
                     recorded_telemetry=recall_telemetry,
+                    shown=reanchor_shown,
                 )
             except Exception as exc:
                 raise _recall_failure_after_context_selection(
@@ -1011,6 +1023,7 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
                 ) from exc
             if reanchor_admission_payload is not None:
                 admission_payload = reanchor_admission_payload
+                admitted_shown = reanchor_shown
             reanchor_manifests = _state_reanchor_manifest_texts(state)
             if reanchor_manifests:
                 projected = _overlay_reanchor_manifests(
@@ -1029,9 +1042,21 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
                     )
                     projected = _remove_manifests(result.messages, reanchor_manifests)
                     admission_payload = None
+                    admitted_shown = []
                 result = result.model_copy(update={"messages": projected})
 
         if state is not None and admission_payload is not None:
+            if admitted_shown:
+                # What the searches returned was recorded as they ran; this is what the
+                # admission put in front of the model. It returned nothing itself.
+                recall_telemetry.append(
+                    ContextRecallTelemetry(
+                        event_type=EventType.KNOWLEDGE_LOOKUP,
+                        payload=knowledge_lookup_payload(
+                            self.sources.knowledge_namespace, (), None, admitted_shown
+                        ),
+                    )
+                )
             recall_telemetry.append(
                 ContextRecallTelemetry(
                     event_type=EventType.AUTOMATIC_RECALL_ADMITTED,
@@ -1083,7 +1108,10 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
         query: str,
         previous_state: dict[str, Any] | None,
         recorded_telemetry: list[ContextRecallTelemetry],
+        shown: list[KnowledgeShown],
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Recall for a new interaction; ``shown`` gains what an admission shows."""
+
         try:
             frontier = await self._capture_initial_delta_frontier(request)
         except Exception as exc:
@@ -1272,6 +1300,9 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
                 "runtime_authored_anchors": [],
                 "delta_state": delta_state,
             }
+            if manifest_text is not None:
+                shown += _recalled_shown(_focus_items(contribution), attempt_notes, "text")
+                shown += _recalled_shown(_offer_items(contribution), attempt_notes, "preview")
             admission_payload = (
                 None
                 if manifest_text is None
@@ -1341,6 +1372,7 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
         *,
         state: dict[str, Any],
         recorded_telemetry: list[ContextRecallTelemetry],
+        shown: list[KnowledgeShown],
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         policy = self.delta_policy
         delta_state = state.get("delta_state")
@@ -1783,6 +1815,7 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
                 cause=exc,
             ) from exc
         await record_completed(filtered)
+        shown += _recalled_shown(selected, delta_presentation[0], "text")
         return copied, {
             "policy_sha256": filtered.policy_sha256,
             "situation_sha256": filtered.situation_sha256,
@@ -1810,6 +1843,7 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
         state: dict[str, Any],
         messages: list[Message],
         recorded_telemetry: list[ContextRecallTelemetry],
+        shown: list[KnowledgeShown],
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         policy = self.delta_policy
         delta_state = state.get("delta_state")
@@ -2372,6 +2406,7 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
             started_at=started_at,
             recorded=recorded_telemetry,
         )
+        shown += _recalled_shown(selected, reanchor_presentation[0], "text")
         return copied, {
             "policy_sha256": filtered.policy_sha256,
             "situation_sha256": filtered.situation_sha256,
@@ -3016,11 +3051,33 @@ def _recalled_knowledge_ref(item: Any) -> KnowledgeRevisionRef | None:
     return KnowledgeRevisionRef(entry_id=entry_id, revision=revision)
 
 
+def _focus_items(contribution: AutomaticRecallContribution) -> tuple[Any, ...]:
+    return () if contribution.focus is None else tuple(contribution.focus.items)
+
+
+def _offer_items(contribution: AutomaticRecallContribution) -> tuple[Any, ...]:
+    return () if contribution.offer is None else tuple(contribution.offer.items)
+
+
 def _contribution_items(contribution: AutomaticRecallContribution) -> list[Any]:
-    return [
-        *(() if contribution.focus is None else contribution.focus.items),
-        *(() if contribution.offer is None else contribution.offer.items),
-    ]
+    return [*_focus_items(contribution), *_offer_items(contribution)]
+
+
+def _recalled_shown(
+    items: Iterable[Any], notes: KnowledgeUseNotes, shown_as: KnowledgeShownAs
+) -> list[KnowledgeShown]:
+    """The knowledge revisions among recalled ``items`` that put their text or preview in
+    front of the model, under the ``notes`` they were rendered with: every one a check
+    didn't withhold, and for one withheld as wrong, the correction shown in its place."""
+
+    shown = []
+    for item in items:
+        ref = _recalled_knowledge_ref(item)
+        if ref is not None and ref in notes.withheld:
+            ref = notes.correction_shown(ref)
+        if ref is not None:
+            shown.append(KnowledgeShown(ref.entry_id, ref.revision, shown_as))
+    return shown
 
 
 _RecallPresentation = tuple[KnowledgeUseNotes, str | None]

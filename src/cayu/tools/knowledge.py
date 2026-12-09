@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -132,7 +132,7 @@ from cayu.knowledge.search import (
     KnowledgeQuery,
     KnowledgeSearchMode,
 )
-from cayu.knowledge.usage import record_knowledge_lookup
+from cayu.knowledge.usage import KnowledgeShown, KnowledgeShownAs, record_knowledge_lookup
 from cayu.notices import NoticeStore
 from cayu.storage.knowledge_indexer import (
     DEFAULT_KNOWLEDGE_CHUNK_OVERLAP_BYTES,
@@ -814,6 +814,7 @@ class SearchKnowledgeTool(Tool):
             query.namespace,
             tuple(ref.entry_id for ref in refs),
             revisions=tuple(ref.revision for ref in refs),
+            shown=_shown(refs, notes, "preview"),
         )
         filtered_count = len(result.hits) - len(filtered_hits)
         min_score_applied = _min_score_applied(
@@ -3309,6 +3310,9 @@ class ListKnowledgeTool(Tool):
         for ref, payload in zip(refs, entries, strict=True):
             _attach_flag_payloads(payload, notes, ref, self._flags, redactor)
             _attach_check_payload(payload, notes, ref)
+        # A listing returns no search result, so it adds to no lookup count. Its rows carry
+        # a preview of each entry's text, as a search's hits do.
+        await record_knowledge_lookup(query.namespace, shown=_shown(refs, notes, "preview"))
         facets = [_knowledge_facet_payload(facet) for facet in all_facets]
         search_modes = _knowledge_search_modes_payload(store)
         content = _format_knowledge_list(
@@ -3543,6 +3547,9 @@ class ReadKnowledgeTool(Tool):
                         *([] if notes.note is None else [notes.note]),
                     ]
                 )
+        if read_ref is not None:
+            # A read returns no search result, so it adds to no lookup count.
+            await record_knowledge_lookup(None, shown=_shown([read_ref], notes, "text"))
         structured: dict[str, Any] = {
             "entry_id": entry_id,
             "revision": chunks[0].entry_revision if chunks else revision,
@@ -4406,6 +4413,26 @@ def _attach_check_payload(
 
 def _flags_unavailable_payload(notes: KnowledgeUseNotes) -> dict[str, Any]:
     return {"flags_unavailable": True} if notes.flags_unavailable else {}
+
+
+def _shown(
+    refs: Iterable[KnowledgeRevisionRef], notes: KnowledgeUseNotes, shown_as: KnowledgeShownAs
+) -> list[KnowledgeShown]:
+    """The revisions a tool put in front of the model: those a check didn't withhold, and
+    for one withheld as wrong, the proposed correction shown in its place.
+
+    A correction is shown as its own text on every path, so where the path lists titles
+    only the correction still counts as a ``preview``.
+    """
+
+    shown = []
+    for ref in refs:
+        if ref not in notes.withheld:
+            shown.append(KnowledgeShown(ref.entry_id, ref.revision, shown_as))
+        elif (correction := notes.correction_shown(ref)) is not None:
+            way: KnowledgeShownAs = "preview" if shown_as == "listed" else shown_as
+            shown.append(KnowledgeShown(correction.entry_id, correction.revision, way))
+    return shown
 
 
 def _flag_text(flag: KnowledgeFlag, redactor: SecretRedactor) -> tuple[str, str | None]:

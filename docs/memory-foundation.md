@@ -2261,8 +2261,8 @@ registry's slots, keeping a thread that outlives its timeout counted until it en
 ## Flagging knowledge when work that relied on it is rejected
 
 An entry used in work a person then rejected is probably wrong. Cayu records which exact
-revisions each session was shown: every `knowledge.lookup` event (from `search_knowledge`
-and automatic recall) carries the `revisions` it returned beside the `entry_ids`. The
+revisions each session was shown, and how, on its `knowledge.lookup` events
+([below](#what-the-model-was-shown)). The
 application says when a piece of work was rejected or corrected, and decides how many
 separate outcomes flag a revision (`cayu.knowledge.outcomes`). Nothing is inferred: with
 no outcome reported, nothing here runs and nothing is read.
@@ -2300,8 +2300,8 @@ await overrides.flag(outcome.refs)
 
 `report_knowledge_outcome` records the outcome as a `custom.cayu.knowledge.outcome`
 event on the session that did the work, so it needs no storage of its own and goes when
-the session's events go. It counts against every revision the session's searches
-returned, or against `refs=[KnowledgeRevisionRef(...)]` when the application knows which
+the session's events go. It counts against every revision the session was shown as text
+or a preview, or against `refs=[KnowledgeRevisionRef(...)]` when the application knows which
 entries the work relied on. Reports with the same `key` are one outcome: two rejections
 of the same order count once, rejections of two orders count twice. `kind` is a code of
 the application's (`rejected` by default), so rules can count different outcomes:
@@ -2333,9 +2333,7 @@ one new item.
 Two reports at once both record before they count, so the later count sees both. A
 report naming a session that showed no knowledge records an outcome that counts against
 nothing. A lookup recorded before lookups carried revisions names no revision, so such a
-session needs `refs`. Automatic recall records every entry its searches returned,
-including candidates it didn't admit into the context, so naming `refs` is more exact
-when the application knows them. Cayu doesn't count its own signals (a denied tool
+session needs `refs`. Cayu doesn't count its own signals (a denied tool
 approval, a failed eval) as outcomes.
 
 ```bash
@@ -2350,6 +2348,51 @@ cayu knowledge outcomes list discount-guidance --revision 2 --json
 `outcomes report` goes through the running agent (`--server-url`, `--application NAME`)
 and needs full access; `outcomes list` reads a local store (`--sqlite`, `--postgres`, or
 the project's store) or the agent.
+
+### What the model was shown
+
+A `knowledge.lookup` event keeps two records apart. `entry_ids` (with `revisions`) is what
+a search returned; knowledge lookup counts, the [unused-knowledge
+producer](#keeping-flags-in-step-with-checks) and Cloud usage reports count it, and their
+numbers mean what they always have. `shown_ids`, `shown_revisions` and `shown_as` name the
+exact revisions put in front of the model, one `shown_as` for each:
+
+| Path | Returned (`entry_ids`) | Shown |
+| --- | --- | --- |
+| `search_knowledge` | every hit | each hit as `preview`, less what a check withheld |
+| `read_knowledge` | nothing | the revision it read, current or older, as `text` |
+| `list_knowledge` | nothing | each entry listed, with a preview of its text, as `preview` |
+| `find_knowledge` | nothing | each kept entry it matched, by title only, as `listed` |
+| automatic recall's searches | every candidate | nothing |
+| automatic recall's admission (base, delta or re-anchor) | nothing | focused items as `text`, offered items as `preview` |
+
+Automatic recall records what it admitted when its admission is recorded
+(`memory.recall.admitted`), so candidates it left silent, and an admission that
+context selection then removed, show nothing. An entry withheld because a check couldn't
+vouch for it (`unchecked="withhold"`), or because a check found it wrong, was not shown, on
+any path. When a correction a check proposed is shown in its place
+([`wrong="propose"`](#what-a-verdict-does)), that proposal's revision is recorded as shown
+instead, as the path shows it; `find_knowledge` shows the correction's text too, so there
+it is a `preview`, not `listed`. A result the runtime omitted for secret redaction records
+no lookup. Reading or listing an entry adds nothing to
+its lookup count, since nothing was searched.
+
+An outcome counts what was shown as `text` or `preview` (`KNOWLEDGE_RELIED_ON`): what the
+model read, what a search or a listing answered with, what recall admitted. A
+`find_knowledge` comparison puts only titles in front of the model, which it may have
+passed over, so it counts only when the application asks: `report_knowledge_outcome(..., shown={"text", "preview",
+"listed"})`, `--shown text --shown preview --shown listed`, or
+`knowledge_shown_in_session(session_store, session_id, shown=...)` to read what a session
+was shown. A lookup without `shown_ids` (recorded before lookups said what they showed, or
+by an application tool that calls `record_knowledge_lookup` without `shown=`) counts each
+revision it returned as shown as a `preview`, as it always has. An application tool that
+shows knowledge records it with `record_knowledge_lookup(namespace, returned_ids,
+revisions=..., shown=[KnowledgeShown(entry_id, revision, "text")])`.
+
+A proposed correction is a pending entry, not current kept knowledge, so `RejectedWorkFlags`
+never flags it. Outcomes that count against it stay with it as evidence: `cayu knowledge
+outcomes list PROPOSAL_ID` shows the rejected work that used it to whoever reviews it, and
+none of them count against the revision it would replace, which the model did not read.
 
 ## Bounded maintenance planning and independent evaluation
 
