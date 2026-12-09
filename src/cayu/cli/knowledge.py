@@ -181,6 +181,8 @@ def add_knowledge_parser(subparsers: Any) -> None:
             "symbol or reference_row), a reference, and optionally the version seen (a "
             "commit, hash or updated-at value). Repeat for several, e.g. --basis file "
             "src/billing/invoice.py 3f2a9c1d."
+            " Required when the agent's knowledge store requires a basis "
+            "(KnowledgeBasisRequirement)."
         ),
     )
     add_parser.add_argument(

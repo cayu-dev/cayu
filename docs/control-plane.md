@@ -1287,7 +1287,11 @@ added this proposal"), so someone else reviews it. A server without authenticati
 one caller, so it refuses `pending` (422), and so does a proposal whose text and chunks
 wouldn't fit the activation request that keeping builds (413); an `active` entry is kept at once, by the operator who added it, without
 an activation receipt (the kept list shows `attribution_unavailable_reason:
-not_recorded`). Text is at most 512 KiB, chunked as the indexer chunks it.
+not_recorded`). Text is at most 512 KiB, chunked as the indexer chunks it. When the
+Agent's knowledge store requires a basis
+([`KnowledgeBasisRequirement`](memory-foundation.md#requiring-a-basis)), an entry added
+without one (`cayu knowledge add` without `--basis`) is refused (422) with a message that
+says what a basis is.
 
 `cayu knowledge list` and `cayu knowledge show ENTRY_ID` read the same entries
 from the command line, from a local store (`--sqlite`, `--postgres`, or the

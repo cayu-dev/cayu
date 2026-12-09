@@ -37,6 +37,7 @@ from cayu.knowledge.records import (
     DEFAULT_KNOWLEDGE_LIMIT,
     DEFAULT_KNOWLEDGE_MAX_BYTES,
     KnowledgeBasisItem,
+    KnowledgeBasisRequirement,
     KnowledgeChunk,
     KnowledgeConfirmation,
     KnowledgeEntry,
@@ -44,6 +45,7 @@ from cayu.knowledge.records import (
     KnowledgeEvidenceResult,
     KnowledgeRevisionRef,
     KnowledgeStatus,
+    require_knowledge_basis,
 )
 from cayu.knowledge.relations import (
     KnowledgeLineageQuery,
@@ -111,6 +113,27 @@ class KnowledgeStore(ABC):
         raise NotImplementedError("Knowledge store does not support closure source inventory.")
 
     _default_access_scope: KnowledgeAccessScope | None = None
+    _basis_requirement: KnowledgeBasisRequirement | None = None
+
+    @property
+    def basis_requirement(self) -> KnowledgeBasisRequirement | None:
+        """The application's rule that entries say what they rest on, if it set one."""
+
+        return self._basis_requirement
+
+    def _set_basis_requirement(self, requirement: KnowledgeBasisRequirement | None) -> None:
+        if requirement is not None and type(requirement) is not KnowledgeBasisRequirement:
+            raise TypeError("basis_requirement must be a KnowledgeBasisRequirement or None.")
+        self._basis_requirement = requirement
+
+    def _require_basis(self, entry: KnowledgeEntry, previous: KnowledgeEntry | None = None) -> None:
+        """Refuse writing ``entry`` over ``previous`` when the basis requirement says so.
+
+        Stores call it where a revision starts an entry and where one replaces another,
+        so every write path (the model's notes, the indexer, the server's routes, a
+        direct write) answers to the one rule."""
+
+        require_knowledge_basis(self._basis_requirement, entry, previous=previous)
 
     def bound_access_scope(self) -> KnowledgeAccessScope | None:
         """Return the explicitly bound single-principal scope, if configured."""

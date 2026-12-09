@@ -50,6 +50,7 @@ from cayu.knowledge.at_use import (
     current_knowledge_flag_store,
     knowledge_flag_lines,
     knowledge_use_notes,
+    read_unrecheckable,
 )
 from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.changes import KnowledgeChangeBatch
@@ -370,6 +371,7 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
         retain_earlier_recall: bool = True,
         show_knowledge_flags: bool = True,
         check_knowledge: bool = True,
+        mark_unrecheckable: bool = False,
     ) -> None:
         if base_policy is None:
             base_policy = DefaultContextPolicy()
@@ -398,6 +400,8 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
             raise TypeError("show_knowledge_flags must be a bool.")
         if type(check_knowledge) is not bool:
             raise TypeError("check_knowledge must be a bool.")
+        if type(mark_unrecheckable) is not bool:
+            raise TypeError("mark_unrecheckable must be a bool.")
 
         copied_policy = AutomaticRecallPolicy.model_validate(
             admission_policy.model_dump(mode="python")
@@ -496,6 +500,9 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
         #: Run the application's knowledge checks on recalled revisions
         #: (``cayu.knowledge.checks``); independent of the flags.
         self.check_knowledge = check_knowledge
+        #: Mark recalled revisions that say nothing they rest on "Not recheckable", as
+        #: the knowledge tools' option of the same name does (``cayu.knowledge.at_use``).
+        self.mark_unrecheckable = mark_unrecheckable
         if copied_custom:
             # Validate global names, channel ownership and engine ceilings before
             # any factory runs. Missing-store declarations have identical lanes.
@@ -580,6 +587,7 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
             **({} if self.retain_earlier_recall else {"retain_earlier_recall": False}),
             **({} if self.show_knowledge_flags else {"show_knowledge_flags": False}),
             **({} if self.check_knowledge else {"check_knowledge": False}),
+            **({"mark_unrecheckable": True} if self.mark_unrecheckable else {}),
         }
 
     def configuration_fingerprint(self) -> str:
@@ -606,20 +614,29 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
             and checks.active
             and request.knowledge_store is not None
         )
-        if not self.show_knowledge_flags and not checking:
+        marking = self.mark_unrecheckable and request.knowledge_store is not None
+        if not self.show_knowledge_flags and not checking and not marking:
             return NO_KNOWLEDGE_USE_NOTES
         refs = [ref for item in items if (ref := _recalled_knowledge_ref(item)) is not None]
-        return await knowledge_use_notes(
-            refs,
-            flags=current_knowledge_flag_store() if self.show_knowledge_flags else None,
-            knowledge=(
-                scoped_knowledge_reader(request.knowledge_store, _knowledge_access_scope(request))
-                if checking
-                else None
-            ),
-            session_id=request.session.id,
-            show_flags=self.show_knowledge_flags,
+        reader = (
+            scoped_knowledge_reader(request.knowledge_store, _knowledge_access_scope(request))
+            if checking or marking
+            else None
         )
+        notes = (
+            await knowledge_use_notes(
+                refs,
+                flags=current_knowledge_flag_store() if self.show_knowledge_flags else None,
+                knowledge=reader if checking else None,
+                session_id=request.session.id,
+                show_flags=self.show_knowledge_flags,
+            )
+            if self.show_knowledge_flags or checking
+            else NO_KNOWLEDGE_USE_NOTES
+        )
+        if marking:
+            notes = await read_unrecheckable(notes, refs, knowledge=reader)
+        return notes
 
     def _base_manifest_fits(self, manifest_text: str | None) -> bool:
         """Whether a base recall manifest fits the projection and cumulative delta budgets."""
@@ -3010,7 +3027,7 @@ _RecallPresentation = tuple[KnowledgeUseNotes, str | None]
 def _notes_for_items(notes: KnowledgeUseNotes, items: Iterable[Any]) -> KnowledgeUseNotes:
     """``notes`` narrowed to the revisions ``items`` show."""
 
-    if not notes.flags and not notes.unchecked and not notes.withheld:
+    if not notes.flags and not notes.unchecked and not notes.withheld and not notes.unrecheckable:
         return notes
     return notes.narrowed(
         ref for item in items if (ref := _recalled_knowledge_ref(item)) is not None
@@ -3033,7 +3050,7 @@ def _recall_presentations(
     attempts: list[_RecallPresentation] = [(shown, None)]
     if shown.flagged:
         attempts += [(plain, _RECALL_FLAGS_OMITTED_NOTE), (plain, None)]
-    elif shown.note is not None:
+    elif shown.marked:
         attempts.append((plain, None))
     if shown.withheld:
         # Without its line a withheld item is no larger than its unmarked form, so this

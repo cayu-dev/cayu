@@ -123,6 +123,7 @@ from cayu.knowledge.records import (
     DEFAULT_KNOWLEDGE_LIMIT,
     DEFAULT_KNOWLEDGE_MAX_BYTES,
     KnowledgeBasisItem,
+    KnowledgeBasisRequirement,
     KnowledgeChunk,
     KnowledgeChunkConflict,
     KnowledgeConfirmation,
@@ -300,7 +301,12 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         *,
         access_scope: KnowledgeAccessScope | None = None,
         clock: Callable[[], datetime] | None = None,
+        basis_requirement: KnowledgeBasisRequirement | None = None,
     ) -> None:
+        """``entries`` seed the store as they are. ``basis_requirement`` refuses later
+        writes of entries that don't say what they rest on (``KnowledgeBasisRequirement``)."""
+
+        self._set_basis_requirement(basis_requirement)
         self._default_access_scope = (
             None if access_scope is None else copy_knowledge_access_scope(access_scope)
         )
@@ -432,6 +438,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             operation="create_entry",
         )
         _require_entry_validity_not_future(entry)
+        self._require_basis(entry)
         payload_bytes = knowledge_entry_payload_bytes(entry)
         change = self._prepare_change(entry, kind=KnowledgeChangeKind.CREATED)
         self._entries[entry.id] = {1: entry}
@@ -841,6 +848,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             _revision_rules._validate_revision_successor(existing_entry, copied_entry)
             if copied_authority is None and copied_entry.id in self._activation_entry_ids:
                 _require_knowledge_activation_retirement_capacity(copied_entry)
+        self._require_basis(copied_entry, existing_entry)
         self._require_chunk_ids_available(
             copied_chunks,
             access_scope=scope,
@@ -1002,6 +1010,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         if occupied_entry is not None:
             _require_knowledge_entry_access(scope, occupied_entry, operation=operation)
             raise KnowledgeMaintenanceProposalPublicationConflict("replacement_id_reuse")
+        self._require_basis(copied_entry)
         self._require_chunk_ids_available(
             copied_chunks,
             access_scope=scope,
@@ -1205,6 +1214,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             operation=operation,
         )
         _revision_rules._validate_revision_successor(current, entry)
+        self._require_basis(entry, current)
         _require_knowledge_successor_access(access_scope, entry, operation=operation)
         if entry.id in self._activation_entry_ids:
             _require_knowledge_activation_retirement_capacity(entry)

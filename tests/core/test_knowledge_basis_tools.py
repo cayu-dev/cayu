@@ -9,6 +9,7 @@ import pytest
 
 from cayu.knowledge.publication_contracts import prepare_knowledge_publication
 from cayu.knowledge.records import (
+    KNOWLEDGE_BASIS_REQUIRED_NOTE,
     MAX_KNOWLEDGE_BASIS_ITEMS,
     KnowledgeBasisItem,
     KnowledgeChunk,
@@ -161,7 +162,7 @@ def test_remember_knowledge_can_require_a_basis() -> None:
         return refused, accepted
 
     refused, accepted = asyncio.run(run())
-    assert refused.is_error and "requires `basis`" in refused.content
+    assert refused.is_error and KNOWLEDGE_BASIS_REQUIRED_NOTE in refused.content
     assert not accepted.is_error
     assert RememberKnowledgePolicy().require_basis is False
 

@@ -57,6 +57,7 @@ from cayu.knowledge.indexing import (
 )
 from cayu.knowledge.records import (
     DEFAULT_KNOWLEDGE_LIMIT,
+    KnowledgeBasisRequirement,
     KnowledgeChunk,
     KnowledgeEntry,
     KnowledgeRevisionRef,
@@ -136,6 +137,7 @@ class InMemoryEmbeddingKnowledgeStore(InMemoryKnowledgeStore):
         clock: Callable[[], datetime] | None = None,
         hybrid_keyword_weight: float = 0.35,
         semantic_min_score: float = 0.55,
+        basis_requirement: KnowledgeBasisRequirement | None = None,
     ) -> None:
         if not isinstance(embedding_provider, TextEmbeddingProvider):
             raise TypeError("embedding_provider must implement TextEmbeddingProvider.")
@@ -153,7 +155,12 @@ class InMemoryEmbeddingKnowledgeStore(InMemoryKnowledgeStore):
         )
         self._chunk_embeddings: dict[str, _StoredChunkEmbedding] = {}
         self._chunk_embedding_history: dict[str, dict[str, _StoredChunkEmbedding]] = {}
-        super().__init__(entries, access_scope=access_scope, clock=clock)
+        super().__init__(
+            entries,
+            access_scope=access_scope,
+            clock=clock,
+            basis_requirement=basis_requirement,
+        )
 
     def supported_search_modes(self) -> tuple[KnowledgeSearchMode, ...]:
         return (

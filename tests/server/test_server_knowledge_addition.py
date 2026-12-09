@@ -348,3 +348,37 @@ def test_an_added_basis_cannot_be_observed_in_the_future():
             "valid_until": "9999-01-01T00:00:00Z",
         }
         assert client.post("/api/knowledge", json=allowed).status_code == 200
+
+
+def test_a_store_that_requires_a_basis_refuses_additions_without_one_and_edits_older_entries():
+    from cayu.knowledge.records import (
+        KNOWLEDGE_BASIS_REQUIRED_NOTE,
+        KnowledgeBasisRequirement,
+        KnowledgeEntry,
+    )
+
+    scope = KnowledgeAccessScope.privileged()
+    store = InMemoryKnowledgeStore(
+        [KnowledgeEntry(id="legacy", text="Returns are accepted within 30 days.")],
+        access_scope=scope,
+        basis_requirement=KnowledgeBasisRequirement(),
+    )
+    with _client(store, scope) as client:
+        refused = client.post("/api/knowledge", json={"text": "Shipping is free over 50."})
+        assert refused.status_code == 422
+        assert KNOWLEDGE_BASIS_REQUIRED_NOTE in refused.json()["detail"]
+        added = client.post(
+            "/api/knowledge",
+            json={
+                "text": "Shipping is free over 50.",
+                "basis": [{"kind": "document", "reference": "https://example.com/shipping"}],
+            },
+        )
+        assert added.status_code == 200, added.text
+        # `cayu knowledge edit` of an entry kept before the rule still works.
+        edited = client.post(
+            "/api/knowledge/legacy/revise",
+            json={"text": "Returns are accepted within 60 days.", "expected_revision": 1},
+        )
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["revision"] == 2

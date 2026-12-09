@@ -26,6 +26,12 @@ when a caller passes the store it read with and checks are bound
 judge is marked :data:`KNOWLEDGE_UNCHECKED_LINE`, or listed without its text
 (:data:`KNOWLEDGE_WITHHELD_LINE`). With no checks registered nothing more is read and the
 notes are what they were.
+
+A reader can also mark the revisions that say nothing they rest on
+(:data:`KNOWLEDGE_UNRECHECKABLE_NOTE`), off by default: the tools' and recall's
+``mark_unrecheckable`` option, through :meth:`KnowledgeUseNotes.marking_unrecheckable` or
+:func:`read_unrecheckable`. How the marks combine on one revision is under
+:class:`KnowledgeUseNotes`.
 """
 
 from __future__ import annotations
@@ -35,8 +41,9 @@ import logging
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
+from typing import Any
 
 from cayu.knowledge.checks import (
     KnowledgeCheckBinding,
@@ -44,7 +51,7 @@ from cayu.knowledge.checks import (
     current_knowledge_checks,
 )
 from cayu.knowledge.flags import KnowledgeFlag, current_knowledge_flags
-from cayu.knowledge.records import KnowledgeRevisionRef
+from cayu.knowledge.records import KnowledgeEntry, KnowledgeRevisionRef
 from cayu.notices import NoticeStore
 
 #: What the model reads after results that carry an open knowledge flag.
@@ -70,8 +77,15 @@ KNOWLEDGE_WITHHELD_LINE = (
     "Withheld: this could not be checked against what it rests on just now, so its text "
     "is not shown."
 )
-#: Every line that marks a revision for a check rather than a flag.
-KNOWLEDGE_CHECK_LINES = frozenset({KNOWLEDGE_UNCHECKED_LINE, KNOWLEDGE_WITHHELD_LINE})
+#: The line marking a revision that doesn't say what it rests on, for a reader that asks.
+KNOWLEDGE_UNRECHECKABLE_NOTE = (
+    "Not recheckable: it doesn't say what it rests on, so nothing notices if it stops being true."
+)
+#: Every line that marks a revision for a check, or for having nothing a check could use,
+#: rather than a flag. A revision carries at most one of them.
+KNOWLEDGE_CHECK_LINES = frozenset(
+    {KNOWLEDGE_UNCHECKED_LINE, KNOWLEDGE_WITHHELD_LINE, KNOWLEDGE_UNRECHECKABLE_NOTE}
+)
 #: How long one lookup may take before the knowledge is shown without its flags.
 DEFAULT_KNOWLEDGE_FLAG_LOOKUP_SECONDS = 2.0
 #: Most flags shown for one revision; the rest are counted.
@@ -114,7 +128,16 @@ class KnowledgeUseNotes:
     ``flags`` holds the open flags by revision; revisions with none are left out.
     ``flags_unavailable`` says the lookup failed or timed out, so nothing is marked.
     ``unchecked`` holds the revisions no check could judge just now, to be marked, and
-    ``withheld`` those to be shown without their text for that reason.
+    ``withheld`` those to be shown without their text for that reason. ``unrecheckable``
+    holds the revisions that say nothing they rest on, for a reader that marks them
+    (:meth:`marking_unrecheckable`).
+
+    A revision shows at most one of these marks: withheld, then not checked, then not
+    recheckable. Both of the last two tell the model to rely on it with care; "Not
+    checked" is the one that stays true, since a check that judges revisions without a
+    basis (``without_basis``) may be what didn't finish, and then "Not recheckable"
+    would wrongly say nothing can check it. Flags are shown beside any of them, the one
+    a passed ``valid_until`` raises among them.
     """
 
     flags: Mapping[KnowledgeRevisionRef, tuple[KnowledgeFlag, ...]] = field(
@@ -123,6 +146,7 @@ class KnowledgeUseNotes:
     flags_unavailable: bool = False
     unchecked: frozenset[KnowledgeRevisionRef] = frozenset()
     withheld: frozenset[KnowledgeRevisionRef] = frozenset()
+    unrecheckable: frozenset[KnowledgeRevisionRef] = frozenset()
     #: Withheld revisions are shown without their text but also without the line that
     #: says so: the last resort when even that line doesn't fit a budget.
     quiet: bool = False
@@ -131,7 +155,8 @@ class KnowledgeUseNotes:
         return self.flags.get(ref, ())
 
     def check_lines(self, ref: KnowledgeRevisionRef) -> list[str]:
-        """The line a check left on ``ref``, if any: not checked, or withheld."""
+        """The one line marking ``ref`` for a check, if any: withheld, not checked, or
+        not recheckable."""
 
         if self.quiet:
             return []
@@ -139,6 +164,8 @@ class KnowledgeUseNotes:
             return [KNOWLEDGE_WITHHELD_LINE]
         if ref in self.unchecked:
             return [KNOWLEDGE_UNCHECKED_LINE]
+        if ref in self.unrecheckable:
+            return [KNOWLEDGE_UNRECHECKABLE_NOTE]
         return []
 
     def check_state(self, ref: KnowledgeRevisionRef) -> str | None:
@@ -167,8 +194,26 @@ class KnowledgeUseNotes:
             flags_unavailable=self.flags_unavailable,
             unchecked=self.unchecked & shown,
             withheld=self.withheld & shown,
+            unrecheckable=self.unrecheckable & shown,
             quiet=self.quiet,
         )
+
+    def marking_unrecheckable(self, entries: Iterable[KnowledgeEntry]) -> KnowledgeUseNotes:
+        """These notes with each of ``entries`` that says nothing it rests on marked
+        not recheckable."""
+
+        refs = frozenset(
+            KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
+            for entry in entries
+            if not entry.basis
+        )
+        return replace(self, unrecheckable=self.unrecheckable | refs) if refs else self
+
+    @property
+    def marked(self) -> bool:
+        """Whether any revision shown carries a mark or the result ends with a note."""
+
+        return self.note is not None or bool(self.unrecheckable - self.withheld)
 
     def withheld_only(self, *, quiet: bool = False) -> KnowledgeUseNotes:
         """These notes without any mark or note: what stays when marks don't fit. A
@@ -335,6 +380,39 @@ async def knowledge_use_notes(
     )
 
 
+async def read_unrecheckable(
+    notes: KnowledgeUseNotes,
+    refs: Iterable[KnowledgeRevisionRef],
+    *,
+    knowledge: Any,
+    timeout_seconds: float = DEFAULT_KNOWLEDGE_FLAG_LOOKUP_SECONDS,
+) -> KnowledgeUseNotes:
+    """``notes`` with each of ``refs`` that says nothing it rests on marked not
+    recheckable, for a reader that has only the revisions' ids (automatic recall).
+
+    ``knowledge`` is the store the revisions were read with, bound to the reader's scope.
+    The revisions are read under the same deadline as the flag lookup; when the store
+    fails or is too slow, nothing more is marked and the caller goes on.
+    """
+
+    wanted = [ref for ref in dict.fromkeys(refs) if ref not in notes.withheld]
+    if not wanted:
+        return notes
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            entries = await asyncio.gather(
+                *(knowledge.get_entry(ref.entry_id, revision=ref.revision) for ref in wanted)
+            )
+    except Exception as error:
+        _LOG.warning(
+            "What %d knowledge revisions rest on could not be read; not marking them: %s",
+            len(wanted),
+            type(error).__name__,
+        )
+        return notes
+    return notes.marking_unrecheckable(entry for entry in entries if entry is not None)
+
+
 def _bounded(text: str, max_bytes: int) -> str:
     encoded = text.encode("utf-8")
     if len(encoded) <= max_bytes:
@@ -369,6 +447,7 @@ __all__ = [
     "KNOWLEDGE_FLAG_NOTE",
     "KNOWLEDGE_UNCHECKED_LINE",
     "KNOWLEDGE_UNCHECKED_NOTE",
+    "KNOWLEDGE_UNRECHECKABLE_NOTE",
     "KNOWLEDGE_USE_NOTE_TEXTS",
     "KNOWLEDGE_WITHHELD_LINE",
     "MAX_SHOWN_FLAGS_PER_REVISION",
@@ -380,4 +459,5 @@ __all__ = [
     "knowledge_flag_lines",
     "knowledge_flags_scope",
     "knowledge_use_notes",
+    "read_unrecheckable",
 ]

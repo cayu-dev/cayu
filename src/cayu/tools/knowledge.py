@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any, Literal, cast
@@ -53,6 +53,10 @@ from cayu.knowledge.at_use import (
     KNOWLEDGE_FLAG_NOTE as KNOWLEDGE_FLAG_NOTE,
 )
 from cayu.knowledge.at_use import (
+    # Re-exported: every path that marks an entry not recheckable says it this way.
+    KNOWLEDGE_UNRECHECKABLE_NOTE as KNOWLEDGE_UNRECHECKABLE_NOTE,
+)
+from cayu.knowledge.at_use import (
     KnowledgeUseNotes,
     current_knowledge_flag_store,
     knowledge_flag_lines,
@@ -88,10 +92,12 @@ from cayu.knowledge.records import (
     DEFAULT_KNOWLEDGE_LIMIT,
     DEFAULT_KNOWLEDGE_MAX_BYTES,
     DEFAULT_KNOWLEDGE_NAMESPACE,
+    KNOWLEDGE_BASIS_REQUIRED_NOTE,
     MAX_KNOWLEDGE_ACTIVATION_IDENTITY_BYTES,
     MAX_KNOWLEDGE_BASIS_ITEMS,
     MAX_KNOWLEDGE_REVISION,
     KnowledgeActorType,
+    KnowledgeBasisRequired,
     KnowledgeChunk,
     KnowledgeChunkConflict,
     KnowledgeConfirmation,
@@ -310,8 +316,11 @@ class RememberKnowledgePolicy(BaseModel):
     #: revision to kept knowledge (with the same text and status). It also decides whether
     #: remembering a kept entry's text over the same ``basis`` records a confirmation.
     corroborate_kept: StrictBool = False
-    #: Whether every new note must say what it rests on (``basis``), so it can be
-    #: rechecked later. Corroborating an entry with ``same_as`` writes no new note.
+    #: Whether every new note the model writes must say what it rests on (``basis``), so
+    #: it can be rechecked later. Corroborating an entry with ``same_as`` writes no new
+    #: note. This covers the model's notes only; to require a basis on every write path,
+    #: build the knowledge store with a ``KnowledgeBasisRequirement``, which this tool
+    #: answers to as well.
     require_basis: StrictBool = False
 
     @field_validator("default_namespace", "default_kind")
@@ -669,8 +678,8 @@ class SearchKnowledgeTool(Tool):
         it before relying on it. ``None`` uses the application's notice store when the
         runtime binds one (``cayu.knowledge.at_use``); ``False`` shows no flags;
         ``checks=False`` runs none of the application's knowledge checks on what it shows.
-        ``mark_unrecheckable`` tells the model which hits don't say what they rest on (no
-        ``basis``), so nothing can recheck them."""
+        ``mark_unrecheckable`` marks each hit that doesn't say what it rests on (no
+        ``basis``) "Not recheckable" (``cayu.knowledge.at_use``)."""
 
         self._flags = _checked_flag_store(flags)
         # The application's checks run on what this tool shows unless ``checks=False``;
@@ -795,6 +804,9 @@ class SearchKnowledgeTool(Tool):
             )
             for hit in filtered_hits
         ]
+        notes = _marking_unrecheckable(
+            notes, [hit.entry for hit in filtered_hits], hits, enabled=self._mark_unrecheckable
+        )
         for ref, payload in zip(refs, hits, strict=True):
             _attach_flag_payloads(payload, notes, ref, self._flags, redactor)
             _attach_check_payload(payload, notes, ref)
@@ -815,10 +827,6 @@ class SearchKnowledgeTool(Tool):
                 notes=notes,
             )
         )
-        if self._mark_unrecheckable:
-            for hit, payload in zip(filtered_hits, hits, strict=True):
-                payload["recheckable"] = bool(hit.entry.basis)
-            content += _unrecheckable_note([hit.entry for hit in filtered_hits])
         if min_score_applied is False:
             content += (
                 f"\nNote: min_score {effective_min_score} was not applied because the "
@@ -1126,8 +1134,7 @@ class RememberKnowledgeTool(Tool):
                 )
             if same_as is None and policy.require_basis and not basis:
                 raise ValueError(
-                    "This application requires `basis`: say what this knowledge rests on "
-                    "(the files, symbols, records or documents you checked it against)."
+                    "Tool argument `basis` is missing. " + KNOWLEDGE_BASIS_REQUIRED_NOTE
                 )
             corroboration = (
                 None
@@ -1776,6 +1783,9 @@ def _remember_deterministic_publication_failure(
         return "publication_conflict"
     if type(failure) is KnowledgeRevisionConflict:
         return "publication_conflict"
+    if type(failure) is KnowledgeBasisRequired:
+        # The store's basis requirement refused the note before writing anything.
+        return "basis_required"
     return None
 
 
@@ -3166,6 +3176,8 @@ class ListKnowledgeTool(Tool):
         )
         if not self._run_checks:
             material["knowledge_checks"] = False
+        if self._mark_unrecheckable:
+            material["mark_unrecheckable"] = True
         return material
 
     def __init__(
@@ -3175,17 +3187,20 @@ class ListKnowledgeTool(Tool):
         max_terminal_payload_bytes: int | None = None,
         flags: NoticeStore | Literal[False] | None = None,
         checks: bool = True,
+        mark_unrecheckable: bool = False,
     ) -> None:
         """``flags`` is where knowledge flags are kept (``cayu.knowledge.flags``): each
         listed entry whose revision is flagged then says so. ``None`` uses the
         application's notice store when the runtime binds one; ``False`` shows no flags. ``checks=False``
         runs none of the application's knowledge checks (``cayu.knowledge.checks``) on
-        what it shows; ``flags`` doesn't affect them."""
+        what it shows; ``flags`` doesn't affect them. ``mark_unrecheckable`` marks each
+        listed entry that doesn't say what it rests on "Not recheckable"."""
 
         self._flags = _checked_flag_store(flags)
         # The application's checks run on what this tool shows unless ``checks=False``;
         # independent of ``flags`` (``cayu.knowledge.checks``).
         self._run_checks = _require_bool(checks, "checks")
+        self._mark_unrecheckable = _require_bool(mark_unrecheckable, "mark_unrecheckable")
         super().__init__(
             spec_with_terminal_payload_bound(
                 type(self).spec if spec is None else spec,
@@ -3281,6 +3296,12 @@ class ListKnowledgeTool(Tool):
             )
             for item in exposed_entries
         ]
+        notes = _marking_unrecheckable(
+            notes,
+            [item.entry for item in exposed_entries],
+            entries,
+            enabled=self._mark_unrecheckable,
+        )
         for ref, payload in zip(refs, entries, strict=True):
             _attach_flag_payloads(payload, notes, ref, self._flags, redactor)
             _attach_check_payload(payload, notes, ref)
@@ -3403,7 +3424,7 @@ class ReadKnowledgeTool(Tool):
         notice store when the runtime binds one; ``False`` shows no flags;
         ``checks=False`` runs none of the application's knowledge checks on what it shows. The entry's
         basis, ``valid_until`` and last confirmation are shown when it has them;
-        ``mark_unrecheckable`` also says when it has no basis, so nothing can recheck it."""
+        ``mark_unrecheckable`` also marks it "Not recheckable" when it has no basis."""
 
         self._flags = _checked_flag_store(flags)
         # The application's checks run on what this tool shows unless ``checks=False``;
@@ -3485,6 +3506,15 @@ class ReadKnowledgeTool(Tool):
         flags = [] if read_ref is None else list(notes.flags_for(read_ref))
         check = None if read_ref is None else notes.check_state(read_ref)
         redactor = SecretRedactor()
+        validity = (
+            None
+            if read_ref is None or check == "withheld"
+            else await _read_validity(store, read_ref)
+        )
+        if self._mark_unrecheckable and validity is not None and not validity.recheckable:
+            assert read_ref is not None
+            notes = replace(notes, unrecheckable=notes.unrecheckable | {read_ref})
+        marks = [] if read_ref is None else notes.check_lines(read_ref)
         if check == "withheld" and read_ref is not None:
             # Couldn't be checked, and the application withholds what it can't check.
             chunk_payloads = []
@@ -3492,7 +3522,7 @@ class ReadKnowledgeTool(Tool):
                 [
                     *_flag_lines(flags, redactor),
                     f"Knowledge entry {entry_id!r} revision {chunks[0].entry_revision}:",
-                    *notes.check_lines(read_ref),
+                    *marks,
                     *([] if notes.note is None else [notes.note]),
                 ]
             )
@@ -3500,13 +3530,13 @@ class ReadKnowledgeTool(Tool):
             content = f"No knowledge chunks found for entry_id {entry_id!r}."
         else:
             content = _format_chunks(entry_id, chunks)
-            if notes.note is not None:
+            if notes.note is not None or marks:
                 content = "\n".join(
                     [
                         *_flag_lines(flags, redactor),
-                        *([] if read_ref is None else notes.check_lines(read_ref)),
+                        *marks,
                         content,
-                        notes.note,
+                        *([] if notes.note is None else [notes.note]),
                     ]
                 )
         structured: dict[str, Any] = {
@@ -3523,11 +3553,6 @@ class ReadKnowledgeTool(Tool):
         if check is not None:
             structured["check"] = check
         structured.update(_flags_unavailable_payload(notes))
-        validity = (
-            None
-            if read_ref is None or check == "withheld"
-            else await _read_validity(store, read_ref)
-        )
         if validity is not None and (
             self._mark_unrecheckable
             or validity.recheckable
@@ -3535,8 +3560,7 @@ class ReadKnowledgeTool(Tool):
             or validity.last_confirmed_at is not None
         ):
             structured["validity"] = _validity_payload(validity, redactor)
-            lines = _validity_lines(validity, redactor, mark_unrecheckable=self._mark_unrecheckable)
-            content = "\n".join([content, *lines])
+            content = "\n".join([content, *_validity_lines(validity, redactor)])
         return ToolResult(content=content, structured=structured)
 
 
@@ -3720,6 +3744,12 @@ def _knowledge_write_failed_result(
     }
     if entry_id is not None:
         structured["entry_id"] = require_clean_nonblank(entry_id, "entry_id")
+    if outcome == "basis_required":
+        return ToolResult(
+            content="Not stored. " + KNOWLEDGE_BASIS_REQUIRED_NOTE + " Remember it with `basis`.",
+            structured=structured,
+            is_error=True,
+        )
     return ToolResult(
         content="Failed to store knowledge safely. No unowned cleanup was attempted.",
         structured=structured,
@@ -4487,17 +4517,21 @@ def _require_bool(value: object, name: str) -> bool:
     return value
 
 
-#: What the model reads about an entry that doesn't say what it rests on.
-KNOWLEDGE_UNRECHECKABLE_NOTE = (
-    "Not recheckable: it doesn't say what it rests on, so nothing notices if it stops being true."
-)
+def _marking_unrecheckable(
+    notes: KnowledgeUseNotes,
+    entries: Sequence[KnowledgeEntry],
+    payloads: Sequence[dict[str, Any]],
+    *,
+    enabled: bool,
+) -> KnowledgeUseNotes:
+    """With ``enabled``, ``notes`` marking each of ``entries`` that says nothing it rests
+    on, and each payload saying whether its entry is ``recheckable``."""
 
-
-def _unrecheckable_note(entries: list[KnowledgeEntry]) -> str:
-    unmarked = list(dict.fromkeys(entry.id for entry in entries if not entry.basis))
-    if not unmarked:
-        return ""
-    return "\n" + KNOWLEDGE_UNRECHECKABLE_NOTE + " Entries: " + ", ".join(unmarked) + "."
+    if not enabled:
+        return notes
+    for entry, payload in zip(entries, payloads, strict=True):
+        payload["recheckable"] = bool(entry.basis)
+    return notes.marking_unrecheckable(entries)
 
 
 async def _read_validity(store: Any, ref: KnowledgeRevisionRef) -> KnowledgeValidity | None:
@@ -4529,9 +4563,7 @@ def _validity_payload(validity: KnowledgeValidity, redactor: SecretRedactor) -> 
     return {"recheckable": validity.recheckable, **payload}
 
 
-def _validity_lines(
-    validity: KnowledgeValidity, redactor: SecretRedactor, *, mark_unrecheckable: bool
-) -> list[str]:
+def _validity_lines(validity: KnowledgeValidity, redactor: SecretRedactor) -> list[str]:
     lines = []
     if validity.basis:
         lines.append("Rests on:")
@@ -4543,8 +4575,6 @@ def _validity_lines(
                 f"- {item.kind} {redactor.redact_text(item.reference)}{version} "
                 f"(observed {item.observed_at.isoformat()})"
             )
-    elif mark_unrecheckable:
-        lines.append(KNOWLEDGE_UNRECHECKABLE_NOTE)
     if validity.valid_until is not None:
         lines.append(f"Expected to hold until {validity.valid_until.isoformat()}.")
     if validity.last_confirmed_at is not None:

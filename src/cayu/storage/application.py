@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from cayu.approvals.authorization_grants import ToolAuthorizationGrantStore
     from cayu.budgets.base import BudgetLedger
     from cayu.knowledge.base import KnowledgeStore
+    from cayu.knowledge.records import KnowledgeBasisRequirement
     from cayu.knowledge.scopes import KnowledgeAccessScope
     from cayu.observability.watchers import EventWatcherStore
     from cayu.runtime.public_authority import PublicAuthorityAliasCodec
@@ -293,6 +294,7 @@ def open_application_stores(
     sqlite_path: str | os.PathLike[str],
     tasks: bool = True,
     knowledge_scope: KnowledgeAccessScope | None = None,
+    knowledge_basis_requirement: KnowledgeBasisRequirement | None = None,
     product_operations: bool = False,
     agent_snapshots: bool = False,
     tool_authorization_grants: bool = False,
@@ -320,6 +322,9 @@ def open_application_stores(
     scheme raises :class:`~cayu.storage.targets.SessionStoreTargetError`.
 
     ``tasks`` and ``knowledge_scope`` choose which optional stores exist.
+    ``knowledge_basis_requirement`` makes the knowledge store, and every store
+    :meth:`ApplicationStores.knowledge_store_for` builds, refuse entries that don't say
+    what they rest on (``KnowledgeBasisRequirement``); by default none is required.
     ``product_operations=True`` adds the maintained service's product operation
     store (it requires the server extra); on PostgreSQL it shares the pool, so the
     connection budget is unchanged. ``agent_snapshots=True`` adds an
@@ -368,6 +373,7 @@ def open_application_stores(
             target.sqlite_path,
             tasks=tasks,
             knowledge_scope=knowledge_scope,
+            knowledge_basis_requirement=knowledge_basis_requirement,
             product_operations=product_operations,
             agent_snapshots=agent_snapshots,
             tool_authorization_grants=tool_authorization_grants,
@@ -396,6 +402,7 @@ def open_application_stores(
         pool_max_size=pool_max_size,
         tasks=tasks,
         knowledge_scope=knowledge_scope,
+        knowledge_basis_requirement=knowledge_basis_requirement,
         product_operations=product_operations,
         agent_snapshots=agent_snapshots,
         tool_authorization_grants=tool_authorization_grants,
@@ -410,6 +417,7 @@ def _open_sqlite_stores(
     *,
     tasks: bool,
     knowledge_scope: KnowledgeAccessScope | None,
+    knowledge_basis_requirement: KnowledgeBasisRequirement | None,
     product_operations: bool,
     agent_snapshots: bool,
     tool_authorization_grants: bool,
@@ -429,7 +437,9 @@ def _open_sqlite_stores(
     )
     task_store = SQLiteTaskStore(path) if tasks else None
     knowledge_store = (
-        SQLiteKnowledgeStore(path, access_scope=knowledge_scope)
+        SQLiteKnowledgeStore(
+            path, access_scope=knowledge_scope, basis_requirement=knowledge_basis_requirement
+        )
         if knowledge_scope is not None
         else None
     )
@@ -471,7 +481,9 @@ def _open_sqlite_stores(
         budget_ledger=ledger,
         event_watcher_store=watcher_store,
     )
-    stores._knowledge_store_factory = lambda scope: SQLiteKnowledgeStore(path, access_scope=scope)
+    stores._knowledge_store_factory = lambda scope: SQLiteKnowledgeStore(
+        path, access_scope=scope, basis_requirement=knowledge_basis_requirement
+    )
     return stores
 
 
@@ -482,6 +494,7 @@ def _open_postgres_stores(
     pool_max_size: int,
     tasks: bool,
     knowledge_scope: KnowledgeAccessScope | None,
+    knowledge_basis_requirement: KnowledgeBasisRequirement | None,
     product_operations: bool,
     agent_snapshots: bool,
     tool_authorization_grants: bool,
@@ -530,7 +543,12 @@ def _open_postgres_stores(
         )
         task_store = PostgresTaskStore(dsn, max_size=pool_max_size) if tasks else None
         knowledge_store = (
-            PostgresKnowledgeStore(dsn, max_size=pool_max_size, access_scope=knowledge_scope)
+            PostgresKnowledgeStore(
+                dsn,
+                max_size=pool_max_size,
+                access_scope=knowledge_scope,
+                basis_requirement=knowledge_basis_requirement,
+            )
             if knowledge_scope is not None
             else None
         )
@@ -552,7 +570,11 @@ def _open_postgres_stores(
             ),
         )
         stores._knowledge_store_factory = lambda scope: PostgresKnowledgeStore(
-            dsn, max_size=pool_max_size, read_only=True, access_scope=scope
+            dsn,
+            max_size=pool_max_size,
+            read_only=True,
+            access_scope=scope,
+            basis_requirement=knowledge_basis_requirement,
         )
         return stores
 
@@ -585,6 +607,7 @@ def _open_postgres_stores(
             pool=pool,
             schema_mode=SchemaMode.VALIDATE,
             access_scope=knowledge_scope,
+            basis_requirement=knowledge_basis_requirement,
         )
         if knowledge_scope is not None
         else None
@@ -625,7 +648,10 @@ def _open_postgres_stores(
         task_admission_listener=task_store is not None,
     )
     stores._knowledge_store_factory = lambda scope: PostgresKnowledgeStore(
-        pool=pool, schema_mode=SchemaMode.VALIDATE, access_scope=scope
+        pool=pool,
+        schema_mode=SchemaMode.VALIDATE,
+        access_scope=scope,
+        basis_requirement=knowledge_basis_requirement,
     )
     return stores
 

@@ -180,6 +180,7 @@ from cayu.knowledge.records import (
     DEFAULT_KNOWLEDGE_MAX_BYTES,
     KnowledgeActorType,
     KnowledgeBasisItem,
+    KnowledgeBasisRequirement,
     KnowledgeChunk,
     KnowledgeChunkConflict,
     KnowledgeConfirmation,
@@ -491,7 +492,12 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
         read_only: bool = False,
         access_scope: KnowledgeAccessScope | None = None,
         clock: Callable[[], datetime] | None = None,
+        basis_requirement: KnowledgeBasisRequirement | None = None,
     ) -> None:
+        """``basis_requirement`` refuses entries that don't say what they rest on
+        (``KnowledgeBasisRequirement``)."""
+
+        self._set_basis_requirement(basis_requirement)
         self._default_access_scope = (
             None if access_scope is None else copy_knowledge_access_scope(access_scope)
         )
@@ -1139,6 +1145,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                             operation="publish_entry_revision",
                         )
                         _validate_revision_successor(existing_entry, copied_entry)
+                        self._require_basis(copied_entry, existing_entry)
                         if (
                             self._min_required_revision >= 75
                             and copied_authority is None
@@ -4249,6 +4256,8 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
         )
 
     async def _insert_entry(self, cur: Any, entry: KnowledgeEntry) -> None:
+        # Every new entry is inserted here: a revision 1 must meet the basis requirement.
+        self._require_basis(entry)
         await cur.execute(
             """
             INSERT INTO cayu_knowledge_entries (
@@ -4421,6 +4430,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                 operation=operation,
             )
         _validate_revision_successor(current, entry)
+        self._require_basis(entry, current)
         _require_knowledge_successor_access(access_scope, entry, operation=operation)
         if self._min_required_revision >= 75 and await self._has_activation_receipts(
             cur,

@@ -496,3 +496,41 @@ def test_recall_marks_or_withholds_an_entry_one_check_finds_wrong_and_another_ca
         assert "Atlas release evidence says Friday." not in withheld
 
     asyncio.run(run())
+
+
+def test_recall_marks_entries_without_a_basis_only_when_asked() -> None:
+    from cayu.knowledge.at_use import KNOWLEDGE_UNRECHECKABLE_NOTE
+
+    def policy(marked: bool) -> AutomaticRecallContextPolicy:
+        return AutomaticRecallContextPolicy(
+            admission_policy=_admission(),
+            fusion_config=_fusion(
+                KNOWLEDGE_LEXICAL_CHANNEL, KNOWLEDGE_SEMANTIC_CHANNEL, TRANSCRIPT_LEXICAL_CHANNEL
+            ),
+            sources=AutomaticRecallSourceConfig(knowledge_namespace="project:cayu"),
+            mark_unrecheckable=marked,
+        )
+
+    async def recall(marked: bool, binding: KnowledgeCheckBinding | None = None) -> str:
+        sessions, knowledge, session, messages = await _fixture()
+        request = _request(
+            sessions=sessions, knowledge=knowledge, session=session, messages=messages
+        )
+        with knowledge_checks_scope(binding):
+            result = await policy(marked).build_with_checkpoint(request, checkpoint=None)
+        return _manifest(result)
+
+    async def run() -> None:
+        plain = await recall(False)
+        assert _j(KNOWLEDGE_UNRECHECKABLE_NOTE) not in plain
+        assert policy(False).configuration_material() == _policy().configuration_material()
+        assert policy(True).configuration_fingerprint() != policy(False).configuration_fingerprint()
+        marked = await recall(True)
+        assert marked.count(_j(KNOWLEDGE_UNRECHECKABLE_NOTE)) == 1
+        # A check that couldn't judge it leaves "Not checked" in its place, not both.
+        unsure = Plan(KnowledgeCheckVerdict.cannot_tell())
+        both = await recall(True, KnowledgeCheckBinding(unsure.checks()))
+        assert _j(KNOWLEDGE_UNCHECKED_LINE) in both
+        assert _j(KNOWLEDGE_UNRECHECKABLE_NOTE) not in both
+
+    asyncio.run(run())

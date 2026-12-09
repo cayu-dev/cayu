@@ -171,6 +171,7 @@ from cayu.knowledge.records import (
     DEFAULT_KNOWLEDGE_MAX_BYTES,
     KnowledgeActorType,
     KnowledgeBasisItem,
+    KnowledgeBasisRequirement,
     KnowledgeChunk,
     KnowledgeChunkConflict,
     KnowledgeConfirmation,
@@ -284,12 +285,15 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         access_scope: KnowledgeAccessScope | None = None,
         clock: Callable[[], datetime] | None = None,
         read_only: bool = False,
+        basis_requirement: KnowledgeBasisRequirement | None = None,
     ) -> None:
         """Open the knowledge store at ``path``.
 
         ``read_only=True`` opens an existing database for inspection (as ``cayu
         knowledge`` does): listing, loading entries and reading chunks work, writes and
         exact-revision search don't, and it requires ``schema_mode=SchemaMode.VALIDATE``.
+        ``basis_requirement`` refuses entries that don't say what they rest on
+        (``KnowledgeBasisRequirement``).
         """
 
         require_sqlite_store_allowed("SQLiteKnowledgeStore")
@@ -306,6 +310,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         if read_only and schema_mode is not schema.SchemaMode.VALIDATE:
             raise ValueError("read_only SQLite stores require schema_mode=validate.")
         self.path = db_path
+        self._set_basis_requirement(basis_requirement)
         self._default_access_scope = (
             None if access_scope is None else copy_knowledge_access_scope(access_scope)
         )
@@ -875,6 +880,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                         operation="publish_entry_revision",
                     )
                     _validate_revision_successor(existing_entry, copied_entry)
+                    self._require_basis(copied_entry, existing_entry)
                     if copied_authority is None and self._has_activation_receipts_unlocked(
                         copied_entry.id
                     ):
@@ -3910,6 +3916,8 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         return facets, len(rows) > query.limit
 
     def _insert_entry_unlocked(self, entry: KnowledgeEntry) -> None:
+        # Every new entry is inserted here: a revision 1 must meet the basis requirement.
+        self._require_basis(entry)
         self._connection.execute(
             """
             INSERT INTO cayu_knowledge_entries (
@@ -4076,6 +4084,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 operation=operation,
             )
         _validate_revision_successor(current, entry)
+        self._require_basis(entry, current)
         _require_knowledge_successor_access(access_scope, entry, operation=operation)
         if self._has_activation_receipts_unlocked(entry.id):
             _require_knowledge_activation_retirement_capacity(entry)

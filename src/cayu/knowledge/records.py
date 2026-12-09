@@ -295,6 +295,75 @@ def copy_knowledge_basis(value: object, field_name: str = "basis") -> list[Knowl
     return items
 
 
+#: What a write refused for a missing basis says a basis is.
+KNOWLEDGE_BASIS_REQUIRED_NOTE = (
+    "This application requires knowledge to say what it rests on (its basis): one item "
+    "for each source it was checked against, with a kind such as file, record or "
+    "document, a reference to it, and the version seen when there is one, so it can be "
+    "rechecked later."
+)
+
+
+class KnowledgeBasisRequirement(BaseModel):
+    """An application's rule that knowledge says what it rests on when it is written.
+
+    A store built with one refuses, on every write path, a revision without a ``basis``
+    when it starts an entry, or when the revision it replaces had one (an edit can't
+    drop it). Entries kept before the rule, with no basis, stay readable and editable
+    as they are. Kinds in ``exempt_kinds`` (a preference, say, which rests on nothing
+    outside the conversation) never need one.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    exempt_kinds: tuple[str, ...] = ()
+
+    @field_validator("exempt_kinds", mode="before")
+    @classmethod
+    def validate_exempt_kinds(cls, value: object) -> tuple[str, ...]:
+        if isinstance(value, str | bytes) or not isinstance(value, Sequence):
+            raise ValueError("`exempt_kinds` must be a list of kinds.")
+        kinds = []
+        for index, kind in enumerate(value):
+            if type(kind) is not str:
+                raise ValueError(f"`exempt_kinds[{index}]` must be a string.")
+            kinds.append(require_clean_nonblank(kind, f"exempt_kinds[{index}]"))
+        return tuple(dict.fromkeys(kinds))
+
+    def needs_basis(self, entry: KnowledgeEntry, previous: KnowledgeEntry | None) -> bool:
+        """Whether writing ``entry`` over ``previous`` (``None`` for a new entry) needs
+        a basis it doesn't give."""
+
+        if entry.basis or entry.kind in self.exempt_kinds:
+            return False
+        # An entry kept before the rule, with no basis, may be edited and kept as it is.
+        return previous is None or bool(previous.basis) or previous.kind in self.exempt_kinds
+
+
+class KnowledgeBasisRequired(ValueError):
+    """A write refused because the store requires a basis and the entry gives none."""
+
+    def __init__(self, entry_id: str, kind: str) -> None:
+        self.entry_id = entry_id
+        self.kind = kind
+        super().__init__(
+            f"Knowledge entry {entry_id!r} ({kind}) says nothing it rests on. "
+            + KNOWLEDGE_BASIS_REQUIRED_NOTE
+        )
+
+
+def require_knowledge_basis(
+    requirement: KnowledgeBasisRequirement | None,
+    entry: KnowledgeEntry,
+    *,
+    previous: KnowledgeEntry | None = None,
+) -> None:
+    """Raise :class:`KnowledgeBasisRequired` when ``requirement`` refuses ``entry``."""
+
+    if requirement is not None and requirement.needs_basis(entry, previous):
+        raise KnowledgeBasisRequired(entry.id, entry.kind)
+
+
 class KnowledgeEntry(BaseModel):
     """Immutable snapshot of one exact logical knowledge revision."""
 

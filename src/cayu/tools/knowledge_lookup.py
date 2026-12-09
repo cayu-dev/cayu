@@ -48,6 +48,7 @@ from cayu.tools.knowledge import (
     _flag_lines,
     _flag_store,
     _flags_unavailable_payload,
+    _marking_unrecheckable,
     _missing_knowledge_store_result,
     _optional_arg_string,
     _optional_positive_int,
@@ -136,6 +137,7 @@ class FindKnowledgeTool(Tool):
         max_terminal_payload_bytes: int | None = None,
         flags: NoticeStore | Literal[False] | None = None,
         checks: bool = True,
+        mark_unrecheckable: bool = False,
     ) -> None:
         """``policy`` is the ``remember_knowledge`` policy whose scope to look in (pass
         the same one). ``similarity`` defaults to ``LexicalKnowledgeSimilarity`` scoped on
@@ -143,12 +145,14 @@ class FindKnowledgeTool(Tool):
         revision carries an open knowledge flag: ``None`` uses the application's notice
         store when the runtime binds one, ``False`` shows none. ``checks=False``
         runs none of the application's knowledge checks (``cayu.knowledge.checks``) on
-        what it shows; ``flags`` doesn't affect them."""
+        what it shows; ``flags`` doesn't affect them. ``mark_unrecheckable`` marks each
+        kept entry that doesn't say what it rests on "Not recheckable"."""
 
         self._flags = _checked_flag_store(flags)
         # The application's checks run on what this tool shows unless ``checks=False``;
         # independent of ``flags`` (``cayu.knowledge.checks``).
         self._run_checks = _require_bool(checks, "checks")
+        self._mark_unrecheckable = _require_bool(mark_unrecheckable, "mark_unrecheckable")
         super().__init__(
             spec=spec_with_terminal_payload_bound(
                 type(self).spec if spec is None else spec,
@@ -191,6 +195,8 @@ class FindKnowledgeTool(Tool):
             material["knowledge_flags"] = True
         if not self._run_checks:
             material["knowledge_checks"] = False
+        if self._mark_unrecheckable:
+            material["mark_unrecheckable"] = True
         return material
 
     @property
@@ -279,6 +285,16 @@ class FindKnowledgeTool(Tool):
             kept.values(),
             flags=_flag_store(self._flags),
             **_check_arguments(self._run_checks, self._flags, store, ctx),
+        )
+        # Like flags, the mark is about kept revisions only.
+        kept_rows = [
+            (entry, row) for entry, row in zip(matched, rows, strict=True) if entry.id in kept
+        ]
+        notes = _marking_unrecheckable(
+            notes,
+            [entry for entry, _ in kept_rows],
+            [row for _, row in kept_rows],
+            enabled=self._mark_unrecheckable,
         )
         for row in rows:
             ref = kept.get(row["entry_id"])

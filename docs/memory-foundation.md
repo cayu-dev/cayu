@@ -1429,9 +1429,7 @@ another store's `read_confirmation` returns `None` and its `confirm_entry` raise
 
 `remember_knowledge` takes optional `basis` (items of `kind`, `reference` and
 `fingerprint`) and `valid_until`. The model doesn't say when it looked: the tool dates each
-item itself, when the note is written or the confirmation recorded. An
-application that wants every model-written note to be recheckable sets
-`RememberKnowledgePolicy(require_basis=True)`; notes without a basis are then refused.
+item itself, when the note is written or the confirmation recorded.
 `cayu knowledge add` takes `--basis KIND REFERENCE [FINGERPRINT]` (repeatable) and
 `--valid-until`, and `POST /api/knowledge` takes `basis` and `valid_until`; an item added
 without `observed_at` was observed when it is added.
@@ -1461,10 +1459,76 @@ them as they were.
 
 `cayu knowledge show`, the knowledge detail routes and `read_knowledge` show the basis
 (with the latest confirmation's fingerprints), `valid_until` and the last confirmation.
-Entries without a basis are recalled normally. With
-`SearchKnowledgeTool(mark_unrecheckable=True)` and `ReadKnowledgeTool(mark_unrecheckable=True)`
-the tools also tell the model which entries don't say what they rest on, so nothing
-notices when they stop being true (`recheckable: false` in the structured result).
+
+### Requiring a basis
+
+By default an entry may say nothing it rests on. An application that wants all of its
+knowledge recheckable sets one rule on its knowledge store, and every write path answers
+to it: `remember_knowledge`, `KnowledgeIndexer`, `cayu knowledge add` and
+`POST /api/knowledge`, `cayu knowledge edit`, the correction in a generated app's
+Knowledge area, the curator, maintenance proposals and any direct store write. They all
+write through the store.
+
+```python
+from cayu.knowledge.records import KnowledgeBasisRequirement
+from cayu.storage import configured_database_url, open_application_stores
+
+stores = open_application_stores(
+    configured_database_url(),
+    sqlite_path=path,
+    knowledge_scope=scope,
+    knowledge_basis_requirement=KnowledgeBasisRequirement(exempt_kinds=("preference",)),
+)
+```
+
+Stores built directly take the same rule as `basis_requirement=` (`InMemoryKnowledgeStore`,
+`SQLiteKnowledgeStore`, `PostgresKnowledgeStore` and their embedding variants), and
+`stores.knowledge_store_for(scope)` passes it on. `store.basis_requirement` reads it back.
+A store of your own applies it with `require_knowledge_basis(requirement, entry,
+previous=...)` where it writes a revision.
+
+Under the rule a store refuses a revision with no `basis` when:
+
+- it starts an entry. That includes a proposal waiting for review: it is refused when it
+  is proposed, not when someone keeps it, so a reviewer never holds one that can't be
+  kept, and a maintenance replacement (a merge proposes a new entry, which carries no
+  basis today, so maintenance merges are refused while the rule is on);
+- it replaces a revision that had a basis: an edit can't drop it. An edit that keeps it
+  (`cayu knowledge edit` and the Knowledge area's correction keep the references and
+  `valid_until`) is written.
+
+Entries kept before the rule, with no basis, are left as they are: they are read,
+recalled, edited, kept, archived and corroborated with `same_as` as before, and nothing
+is backfilled. Corroboration never needs a basis of its own, since it writes no new note.
+Kinds in `exempt_kinds` never need one: a preference or an instruction from a person
+rests on nothing a check could read again.
+
+A refused write raises `KnowledgeBasisRequired` (a `ValueError`), whose one-line message
+names the entry and says what a basis is (`KNOWLEDGE_BASIS_REQUIRED_NOTE`). The server
+answers 422 with it, so `cayu knowledge add` without `--basis` prints it, and
+`remember_knowledge` answers the model with it (outcome `basis_required`).
+
+`RememberKnowledgePolicy(require_basis=True)` is the narrower switch: it requires a basis
+of the model's new notes only and leaves the other paths alone. With the store's rule on
+it adds nothing.
+
+### Marking entries that rest on nothing
+
+Entries without a basis are used normally. With `mark_unrecheckable=True` on
+`SearchKnowledgeTool`, `ReadKnowledgeTool`, `ListKnowledgeTool`, `FindKnowledgeTool` (kept
+entries only, as with flags) or `AutomaticRecallContextPolicy`, the model also sees each
+such entry marked "Not recheckable: it doesn't say what it rests on, so nothing notices if
+it stops being true." beside it (`KNOWLEDGE_UNRECHECKABLE_NOTE`, `cayu.knowledge.at_use`),
+and the tools' structured results say `recheckable` for each entry. It is off by default;
+recall reads the recalled revisions once more to tell, under the flag lookup's deadline.
+
+A check at use can mark an entry too. An entry shows one such mark: "Withheld" first,
+then "Not checked", then "Not recheckable". "Not checked" wins over "Not recheckable"
+because a check that judges entries without a basis (`without_basis=True`) may be the one
+that didn't finish, and then "Not recheckable" would be wrong. The mark is about what the
+entry records, so an application whose checks judge entries without a basis may prefer
+to leave it off. Flags ("May be out of date") are shown beside any mark, among them the
+one `valid_until_check()` raises once an entry's date has passed.
 
 ## Checking knowledge against what it rests on
 
