@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import argparse
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cayu.cli._output import add_output_options, print_table
 from cayu.cli._read_targets import ReadTarget, add_read_target_options
-from cayu.sessions._call_inspection import redact_inspection_value
-from cayu.tasks.series import TaskSeriesState
+
+if TYPE_CHECKING:
+    from cayu.tasks.series import TaskSeriesState
 
 CLI_SCHEMA_VERSION = "1"
 _DEFAULT_LIMIT = 100
@@ -103,6 +104,8 @@ _UNSUPPORTED_HINT = (
 
 
 def _state(answer: Any) -> TaskSeriesState:
+    from cayu.tasks.series import TaskSeriesState
+
     if not isinstance(answer, dict) or not isinstance(answer.get("state"), dict):
         raise ValueError("The agent returned an unusable task series.")
     return TaskSeriesState.model_validate(answer["state"])
@@ -238,6 +241,8 @@ _COLUMNS = ("series_id", "paused", "type", "rule", "timezone", "next_task_id", "
 
 
 async def run_series(args: argparse.Namespace, target: ReadTarget) -> int:
+    from cayu.sessions._call_inspection import redact_inspection_value
+
     store, source = _open_store(target)
     try:
         command = args.series_command

@@ -7,27 +7,14 @@ import json
 import sys
 from decimal import Decimal
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from cayu.budgets.run_limits import RunLimits
 from cayu.cli._output import terminal_safe
 from cayu.cli.project import project_context, resolve_eval_project
-from cayu.evals.benchmark_campaign import (
-    BenchmarkCampaignSettingsV1,
-    admit_benchmark_campaign,
-    execute_benchmark_campaign,
-    prepare_benchmark_campaign,
-)
-from cayu.evals.benchmark_inspection import (
-    inspect_benchmark_campaign,
-    render_benchmark_campaign_html,
-)
-from cayu.evals.benchmark_package import benchmark_suite_selection, load_benchmark_package
-from cayu.evals.models import failure_evidence_reason
-from cayu.evals.store import EvalRunCostBudget, EvalRunRecoveryPolicyV1
-from cayu.failure_evidence import FailureEvidence
-from cayu.sessions._model_failover import ModelTarget
-from cayu.storage.evals_sqlite import SQLiteEvalStore
+
+if TYPE_CHECKING:
+    from cayu.evals.benchmark_campaign import BenchmarkCampaignSettingsV1
 
 
 def add_benchmark_arguments(run: argparse.ArgumentParser, inner) -> None:
@@ -208,6 +195,8 @@ def require_package_for_benchmark_options(args) -> None:
 
 
 def package_command(args) -> int:
+    from cayu.evals.benchmark_package import benchmark_suite_selection, load_benchmark_package
+
     if args.package_command == "init":
         from cayu.evals.benchmark_synthetic import write_synthetic_benchmark_package
 
@@ -243,6 +232,11 @@ def package_command(args) -> int:
 
 
 def _settings(args) -> BenchmarkCampaignSettingsV1:
+    from cayu.budgets.run_limits import RunLimits
+    from cayu.evals.benchmark_campaign import BenchmarkCampaignSettingsV1
+    from cayu.evals.store import EvalRunCostBudget, EvalRunRecoveryPolicyV1
+    from cayu.sessions._model_failover import ModelTarget
+
     if (args.provider is None) != (args.model is None):
         raise ValueError("Select both --provider and --model for an explicit model override.")
     if args.currency is not None and args.max_estimated_cost is None:
@@ -325,6 +319,17 @@ def benchmark_protected_stores(inspection):
 
 async def run_benchmark(args) -> int:
     from cayu.cli.evals import _load_eval_plan, _write_or_print
+    from cayu.evals.benchmark_campaign import (
+        admit_benchmark_campaign,
+        execute_benchmark_campaign,
+        prepare_benchmark_campaign,
+    )
+    from cayu.evals.benchmark_inspection import (
+        inspect_benchmark_campaign,
+        render_benchmark_campaign_html,
+    )
+    from cayu.evals.benchmark_package import load_benchmark_package
+    from cayu.storage.evals_sqlite import SQLiteEvalStore
 
     if args.corpus is not None or args.suite is not None:
         raise ValueError("--package owns its suite; do not combine it with --corpus or --suite.")
@@ -406,6 +411,7 @@ async def run_benchmark(args) -> int:
 
 async def inspect_benchmark(args) -> int:
     from cayu.cli.evals import _write_or_print
+    from cayu.evals.benchmark_inspection import inspect_benchmark_campaign
 
     if args.session_evidence is not None:
         raise ValueError(
@@ -472,6 +478,9 @@ async def inspect_benchmark(args) -> int:
 def _failure_reason(evidence: dict | None) -> str:
     """The candidate run's failure, for one tab-separated cell."""
 
+    from cayu.evals.models import failure_evidence_reason
+    from cayu.failure_evidence import FailureEvidence
+
     reason = (
         None
         if evidence is None
@@ -483,7 +492,9 @@ def _failure_reason(evidence: dict | None) -> str:
 async def maintain_benchmark(args) -> int:
     from cayu.cli.evals import _load_eval_plan
     from cayu.evals.benchmark_campaign import load_benchmark_campaign, resume_benchmark_campaign
+    from cayu.evals.benchmark_inspection import inspect_benchmark_campaign
     from cayu.evals.benchmark_retry import retry_benchmark_trial
+    from cayu.storage.evals_sqlite import SQLiteEvalStore
 
     if args.eval_command == "rescore":
         from cayu.evals.benchmark_rescore import rescore_benchmark_campaign

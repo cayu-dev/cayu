@@ -22,7 +22,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from cayu.approvals.authorization_grants import TOOL_AUTHORIZATION_GRANT_MAX_LIFETIME_SECONDS
 from cayu.cli._inbox_client import (
     _KINDS,
     DECISION_OUTCOMES,
@@ -339,6 +338,8 @@ _GRANT_OPTIONS = ("scope", "expires_in_seconds", "sample_rate_bps", "justificati
 
 
 def _add_grant_options(parser: argparse.ArgumentParser) -> None:
+    from cayu.approvals.authorization_grants import TOOL_AUTHORIZATION_GRANT_MAX_LIFETIME_SECONDS
+
     remember = parser.add_argument_group(
         "remembering the approval",
         "A tool authorization grant: later calls of the same kind run without asking. The "

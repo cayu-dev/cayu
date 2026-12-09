@@ -13,9 +13,10 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from cayu.sessions.store import SessionStore
+if TYPE_CHECKING:
+    from cayu.sessions.store import SessionStore
 
 _PAGE = 200
 

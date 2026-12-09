@@ -23,6 +23,8 @@ from cayu.runtime.public_authority import (
     PublicAuthorityAliasCodec,
     PublicAuthorityAliasKeyring,
 )
+from cayu.storage import _sqlite_support as sqlite_support
+from cayu.storage import jsonl_export
 from cayu.storage import migrations as schema
 
 
@@ -509,14 +511,14 @@ def test_storage_migrate_existing_database_publishes_only_completed_staging_path
     backup_connection = sqlite3.connect(backup)
     try:
         assert schema.validate_migration_input(
-            storage_cli.sqlite_support.read_schema_state(backup_connection)
+            sqlite_support.read_schema_state(backup_connection)
         ) == schema.pending(72)
     finally:
         backup_connection.close()
 
     migrated_connection = sqlite3.connect(db)
     try:
-        assert storage_cli.sqlite_support.read_schema_state(migrated_connection).revision == (
+        assert sqlite_support.read_schema_state(migrated_connection).revision == (
             schema.LATEST_REVISION
         )
         assert migrated_connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
@@ -742,7 +744,7 @@ def test_storage_migrate_refuses_to_overwrite_same_revision_writes_on_retry(
     connection = sqlite3.connect(db)
     try:
         assert connection.execute("SELECT value FROM app_data").fetchone() == ("new",)
-        assert storage_cli.sqlite_support.read_schema_state(connection).revision == 78
+        assert sqlite_support.read_schema_state(connection).revision == 78
     finally:
         connection.close()
     assert backup.exists()
@@ -915,10 +917,7 @@ def test_storage_migrate_recovers_receipt_after_sqlite_publication(
     receipt = json.loads(durable_receipt.read_text(encoding="utf-8"))
     connection = sqlite3.connect(db)
     try:
-        assert (
-            storage_cli.sqlite_support.read_schema_state(connection).revision
-            == schema.LATEST_REVISION
-        )
+        assert sqlite_support.read_schema_state(connection).revision == schema.LATEST_REVISION
     finally:
         connection.close()
 
@@ -1178,7 +1177,7 @@ def test_session_export_cli_passes_explicit_limits(monkeypatch, tmp_path):
         stream.write('{"type":"session"}\n')
         return 1
 
-    monkeypatch.setattr(storage_cli.jsonl_export, "export_sessions", export)
+    monkeypatch.setattr(jsonl_export, "export_sessions", export)
     limits = SessionExportLimits(max_bytes=128 * 1024 * 1024, max_record_bytes=16 * 1024 * 1024)
     for format in ["json", "jsonl"]:
         output = io.StringIO()

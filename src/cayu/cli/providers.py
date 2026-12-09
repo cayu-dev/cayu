@@ -5,12 +5,11 @@ import asyncio
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
 from cayu._validation import require_durable_clean_nonblank
-from cayu.budgets.pricing import PriceBook, default_price_book
 from cayu.cli._cloud_agent_api import CayuApi, CayuApiError
 from cayu.cli._json_inputs import json_object_file
 from cayu.cli._output import add_output_options, output_destination, terminal_safe
@@ -25,22 +24,12 @@ from cayu.cli.project import (
     project_context,
     resolve_project,
 )
-from cayu.runtime._model_check import (
-    MODEL_CHECK_API_PATH,
-    MODEL_CHECK_NAME_MAX_CHARS,
-    MODEL_CHECK_SCHEMA_VERSION,
-    MODEL_CHECK_TIMEOUT_SECONDS,
-    ModelCheckRequest,
-    ModelCheckResult,
-    ModelCheckRouteError,
-    PriceBookSource,
-    check_model,
-    resolve_model_check_route,
-)
+
+if TYPE_CHECKING:
+    from cayu.budgets.pricing import PriceBook
+    from cayu.runtime._model_check import ModelCheckResult, PriceBookSource
 
 _NOT_RUN_CODE = "MODEL_CHECK_NOT_RUN"
-# A Cloud Agent's check can take its whole deadline before it answers.
-_APPLICATION_TIMEOUT_SECONDS = MODEL_CHECK_TIMEOUT_SECONDS + 15.0
 
 
 def add_providers_parser(subparsers: Any) -> None:
@@ -101,11 +90,15 @@ def add_providers_parser(subparsers: Any) -> None:
 
 
 def model_argument(value: str) -> str:
+    from cayu.runtime._model_check import MODEL_CHECK_NAME_MAX_CHARS
+
     # Model and provider names are bounded as a Cayu server's check bounds them.
     return _clean_argument(value, "model", max_chars=MODEL_CHECK_NAME_MAX_CHARS)
 
 
 def provider_argument(value: str) -> str:
+    from cayu.runtime._model_check import MODEL_CHECK_NAME_MAX_CHARS
+
     return _clean_argument(value, "provider", max_chars=MODEL_CHECK_NAME_MAX_CHARS)
 
 
@@ -150,6 +143,8 @@ def run_model_check(
     Exits 0 when the model answered, 1 when it didn't, and 2 when the check didn't run.
     """
 
+    from cayu.runtime._model_check import ModelCheckRouteError
+
     as_json = output_format == "json"
     if application is None:
         if context is not None:
@@ -186,6 +181,12 @@ def run_model_check(
 
 
 async def _check(target: str | None, *, model: str, provider_name: str | None) -> ModelCheckResult:
+    from cayu.runtime._model_check import (
+        MODEL_CHECK_TIMEOUT_SECONDS,
+        check_model,
+        resolve_model_check_route,
+    )
+
     project = resolve_project(target, command="cayu providers check")
     pricing, price_book_source = _price_book(
         None
@@ -233,11 +234,19 @@ def _check_on_application(
 ) -> ModelCheckResult:
     """Have the Cloud Agent ``application`` run the check through its own Cayu API."""
 
+    from cayu.runtime._model_check import (
+        MODEL_CHECK_API_PATH,
+        MODEL_CHECK_TIMEOUT_SECONDS,
+        ModelCheckRequest,
+        ModelCheckResult,
+    )
+
     request = ModelCheckRequest(model=model, provider=provider_name)
     from cayu.cli._cloud_agent_api import open_cloud_agent_api
 
+    # A Cloud Agent's check can take its whole deadline before it answers.
     api = open_cloud_agent_api(
-        application, context=context, timeout_seconds=_APPLICATION_TIMEOUT_SECONDS
+        application, context=context, timeout_seconds=MODEL_CHECK_TIMEOUT_SECONDS + 15.0
     )
     try:
         # A route every Cayu serves finds the Agent's API first, so an Agent whose
@@ -286,6 +295,8 @@ def _price_book(
 ) -> tuple[PriceBook, PriceBookSource]:
     """The project's `[tool.cayu.serve].price_book`, else Cayu's bundled book."""
 
+    from cayu.budgets.pricing import PriceBook, default_price_book
+
     serve = None if configured is None else configured.config.get("serve")
     path = serve.get("price_book") if isinstance(serve, dict) else None
     if configured is None or path is None:
@@ -304,6 +315,8 @@ def _price_book(
 
 def _render_not_run(message: str, *, as_json: bool, category: str | None = None) -> None:
     """Report a check that didn't run; ``category`` is the Agent API's, with --application."""
+
+    from cayu.runtime._model_check import MODEL_CHECK_SCHEMA_VERSION
 
     if as_json:
         error = {"code": _NOT_RUN_CODE, "message": message}

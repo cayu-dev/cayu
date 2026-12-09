@@ -18,7 +18,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from cayu.cli.dev_postgres import POSTGRES_IMAGE
-from cayu.cli.scaffold_app_database import APP_DATABASE
 from cayu.cli.scaffold_plan import ORGANIZATIONS, ApplicationPlan, CiName
 
 CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
@@ -196,6 +195,8 @@ def generated_ci_choice(agents_md: str | None) -> CiName:
 def ci_guidance(plan: ApplicationPlan, files: Mapping[str, str]) -> str:
     """The README and AGENTS.md section that describes the workflow, if there is one."""
 
+    from cayu.cli.scaffold_app_database import APP_DATABASE
+
     if plan.ci == "none":
         return ""
     web = (
@@ -263,6 +264,8 @@ def _has_smoke_test(files: Mapping[str, str]) -> bool:
 
 
 def _github_workflow(plan: ApplicationPlan, files: Mapping[str, str]) -> str:
+    from cayu.cli.scaffold_app_database import APP_DATABASE
+
     steps = [
         f"      - uses: {_CHECKOUT}\n",
         f'      - uses: {_SETUP_UV}\n        with:\n          version: "{_UV_VERSION}"\n',

@@ -16,16 +16,19 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from cayu.cli import dev_postgres
-from cayu.cli.dev_postgres import TEST_SERVER_VARIABLE, DevPostgres, DevPostgresError
 from cayu.testing.postgres import ScratchDatabaseError, database_environment, scratch_database
+
+if TYPE_CHECKING:
+    from cayu.cli.dev_postgres import DevPostgres
 
 _VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def add_dev_parser(subparsers: Any) -> None:
+    from cayu.cli.dev_postgres import TEST_SERVER_VARIABLE
+
     group = subparsers.add_parser(
         "dev",
         help="Local development helpers, such as a throwaway PostgreSQL for the tests.",
@@ -116,6 +119,8 @@ def add_dev_parser(subparsers: Any) -> None:
 
 
 def _add_common(parser: argparse.ArgumentParser) -> None:
+    from cayu.cli.dev_postgres import TEST_SERVER_VARIABLE
+
     _add_project(parser)
     output = parser.add_mutually_exclusive_group()
     output.add_argument(
@@ -141,6 +146,9 @@ def _add_project(parser: argparse.ArgumentParser) -> None:
 
 
 def run_dev(args: argparse.Namespace) -> int:
+    from cayu.cli import dev_postgres
+    from cayu.cli.dev_postgres import DevPostgresError
+
     project = dev_postgres.project_root(args.project)
     try:
         if args.postgres_command == "up":
@@ -156,6 +164,8 @@ def run_dev(args: argparse.Namespace) -> int:
 
 
 def _up(args: argparse.Namespace, project: Path) -> int:
+    from cayu.cli import dev_postgres
+
     server, started = dev_postgres.start(project, port=args.port, timeout=args.timeout)
     if started:
         print(
@@ -179,6 +189,8 @@ def _up(args: argparse.Namespace, project: Path) -> int:
 
 
 def _url(args: argparse.Namespace, project: Path) -> int:
+    from cayu.cli import dev_postgres
+
     server = dev_postgres.find(project)
     if server is None:
         print(
@@ -192,6 +204,8 @@ def _url(args: argparse.Namespace, project: Path) -> int:
 
 
 def _down(project: Path) -> int:
+    from cayu.cli import dev_postgres
+
     removed = dev_postgres.stop(project)
     if removed is None:
         print(f"No PostgreSQL is running for {project}; nothing to remove.", file=sys.stderr)
@@ -201,6 +215,9 @@ def _down(project: Path) -> int:
 
 
 def _scratch(args: argparse.Namespace, project: Path) -> int:
+    from cayu.cli import dev_postgres
+    from cayu.cli.dev_postgres import TEST_SERVER_VARIABLE
+
     command = list(args.scratch_command)
     if command[:1] == ["--"]:
         command = command[1:]

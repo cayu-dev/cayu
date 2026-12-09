@@ -15,24 +15,22 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.parse import quote
 
 from cayu.cli._cloud_agent_api import CayuApi, CayuApiError, CayuApiNotFound
 from cayu.cli.store_targets import SessionStoreBackend, SessionStoreTarget
-from cayu.sessions._call_inspection import redact_inspection_value
-from cayu.sessions._event_loop_lag import read_sessions_event_loop_lag
-from cayu.sessions._rollup import session_timing
-from cayu.sessions.event_queries import EventQuery
-from cayu.sessions.queries import SessionOrder, SessionQuery
-from cayu.sessions.records import EventRecord
-from cayu.sessions.store import SessionStore
 from cayu.tasks._value_filters import TaskValueFilters
-from cayu.tasks.index import TaskCountsCheck, TaskIndexQuery
-from cayu.tasks.progress import TaskProgress, TaskProgressStore, task_progress_record
-from cayu.tasks.queries import TaskOrder, TaskQuery
-from cayu.tasks.records import Task, TaskStatus, task_error_code, task_error_summary
-from cayu.tasks.store import TaskStore
+from cayu.tasks.records import TaskStatus
+
+if TYPE_CHECKING:
+    from cayu.sessions.event_queries import EventQuery
+    from cayu.sessions.queries import SessionQuery
+    from cayu.sessions.records import EventRecord
+    from cayu.sessions.store import SessionStore
+    from cayu.tasks.progress import TaskProgress, TaskProgressStore
+    from cayu.tasks.records import Task
+    from cayu.tasks.store import TaskStore
 
 # The server's task list takes at most this many rows per page (`TaskQuery.limit`).
 MAX_TASK_PAGE = 1000
@@ -155,6 +153,7 @@ class SQLiteProgressReader:
         import sqlite3
 
         from cayu.storage._task_progress_schema import TASK_PROGRESS_TABLE
+        from cayu.tasks.progress import task_progress_record
 
         def read() -> tuple[Any, ...] | None:
             connection = sqlite3.connect(f"{self._path.resolve().as_uri()}?mode=ro", uri=True)
@@ -206,6 +205,9 @@ class StoreTaskReader:
         return None if progress is None else progress.model_dump(mode="json")
 
     async def list_tasks(self, request: TaskListRequest) -> list[dict[str, Any]]:
+        from cayu.tasks.index import TaskIndexQuery
+        from cayu.tasks.queries import TaskOrder, TaskQuery
+
         query = TaskQuery(
             status=request.status,
             types=request.matched_types or None,
@@ -272,6 +274,8 @@ class StoreTaskReader:
         return dict(await fenced_tasks_report(self._store))
 
     async def latest_tasks(self, request: TaskLatestRequest) -> list[dict[str, Any]]:
+        from cayu.tasks.queries import TaskQuery
+
         tasks = await self._store.latest_tasks(
             TaskQuery(
                 types=request.types or None,
@@ -296,11 +300,15 @@ class StoreTaskReader:
             query = query.model_copy(update={"cursor": page.next_cursor})
 
     async def session_timing(self, session_id: str) -> dict[str, Any] | None:
+        from cayu.sessions._rollup import session_timing
+
         if self._sessions is None or await self._sessions.load(session_id) is None:
             return None
         return (await session_timing(self._sessions, session_id)).model_dump(mode="json")
 
     async def event_loop_lag(self, session_ids: Sequence[str]) -> dict[str, Any] | None:
+        from cayu.sessions._event_loop_lag import read_sessions_event_loop_lag
+
         if self._sessions is None:
             return None
         return await read_sessions_event_loop_lag(self._sessions, session_ids)
@@ -320,6 +328,8 @@ class ApiTaskReader:
         self.source = source
 
     async def list_tasks(self, request: TaskListRequest) -> list[dict[str, Any]]:
+        from cayu.tasks.queries import TaskOrder
+
         types = request.matched_types
         query: dict[str, str | list[str]] = {
             key: value
@@ -389,6 +399,8 @@ class ApiTaskReader:
         return self._task_list(body)
 
     async def check_task_counts(self) -> dict[str, Any]:
+        from cayu.tasks.index import TaskCountsCheck
+
         try:
             body = self._api.get("/tasks/counts/check", resource="tasks")
         except CayuApiNotFound:
@@ -472,6 +484,7 @@ class ApiTaskReader:
 
     async def event_loop_lag(self, session_ids: Sequence[str]) -> dict[str, Any] | None:
         from cayu.cli._agent_session_reader import AgentSessionReader
+        from cayu.sessions._event_loop_lag import read_sessions_event_loop_lag
 
         try:
             return await read_sessions_event_loop_lag(
@@ -522,6 +535,8 @@ class _SkipMissingSessions:
 
 def task_session_query(task: dict[str, Any]) -> SessionQuery:
     """The first page of the sessions run under ``task``, oldest first."""
+
+    from cayu.sessions.queries import SessionOrder, SessionQuery
 
     created = _instant(task.get("created_at"))
     return SessionQuery(
@@ -608,11 +623,15 @@ def _redacted(value: Any, _field: str) -> Any:
     """A local task's input or metadata as `cayu task show` prints it, so a hidden value
     never selects a task."""
 
+    from cayu.sessions._call_inspection import redact_inspection_value
+
     return redact_inspection_value(value)
 
 
 def task_projection(task: Task, *, detail: bool = False) -> dict[str, Any]:
     """A local task in the server's public task shape (list row, or detail)."""
+
+    from cayu.tasks.records import task_error_code, task_error_summary
 
     row: dict[str, Any] = {
         "id": task.id,

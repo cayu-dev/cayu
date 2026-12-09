@@ -26,9 +26,6 @@ from math import isfinite
 
 import httpx
 
-from cayu.human_attention_handoff import TOKEN_ENVIRONMENT
-from cayu.releases import RELEASE_ID_ENV
-
 DRAIN_URL_ENVIRONMENT = "CAYU_WORKER_DRAIN_URL"
 #: How often the worker asks.
 POLL_SECONDS = 30.0
@@ -60,6 +57,9 @@ async def watch_cloud_drain(
     question (HTTP 404, a control plane that predates it). Run it as a task beside the worker
     and cancel it when the worker stops.
     """
+
+    from cayu.human_attention_handoff import TOKEN_ENVIRONMENT
+    from cayu.releases import RELEASE_ID_ENV
 
     url = environ.get(DRAIN_URL_ENVIRONMENT, "").strip()
     token = environ.get(TOKEN_ENVIRONMENT, "").strip()

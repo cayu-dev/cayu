@@ -17,17 +17,17 @@ import sqlite3
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import SecretStr
 
 from cayu.runtime.public_authority import (
     PUBLIC_AUTHORITY_ALIAS_ACTIVE_KEY_ID_ENV,
     PUBLIC_AUTHORITY_ALIAS_KEYS_ENV,
-    PublicAuthorityAliasKeyring,
-    _base64url_encode,
-    _require_key_id,
 )
+
+if TYPE_CHECKING:
+    from cayu.runtime.public_authority import PublicAuthorityAliasKeyring
 
 _KEY_BYTES = 32
 _DEFAULT_KEY_ID = "primary"
@@ -300,6 +300,8 @@ class _EnvFileRefused(ValueError):
 
 
 def _key_id(value: str) -> str:
+    from cayu.runtime.public_authority import _require_key_id
+
     try:
         return _require_key_id(value, field_name="key_id")
     except ValueError as exc:
@@ -310,6 +312,8 @@ def _key_id(value: str) -> str:
 
 
 def _generate_keyring(key_id: str) -> PublicAuthorityAliasKeyring:
+    from cayu.runtime.public_authority import PublicAuthorityAliasKeyring, _base64url_encode
+
     # The keyring validates the key ID and the encoding, so the printed values are
     # exactly what public_authority_alias_codec_from_environment() accepts.
     key = _base64url_encode(secrets.token_bytes(_KEY_BYTES))

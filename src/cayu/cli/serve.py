@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from ipaddress import ip_address
 from pathlib import Path
-from typing import Any, NoReturn, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 from cayu._development_people import (
     DEVELOPMENT_ROLES,
@@ -28,8 +28,6 @@ from cayu._operator_credentials import (
     OPERATOR_PASSWORD_VARIABLE,
     OPERATOR_USERNAME_VARIABLE,
 )
-from cayu.cli._process_logging import configure_process_logging
-from cayu.cli._project_evals import load_project_eval_targets
 from cayu.cli._targets import TargetResolutionError, load_target
 from cayu.cli.project import (
     CayuProject,
@@ -40,12 +38,10 @@ from cayu.cli.project import (
     project_context,
     resolve_project,
 )
-from cayu.cli.project_control_plane import (
-    build_project_control_plane_context,
-    close_project_control_plane_context,
-)
-from cayu.project_control_plane import ProjectControlPlaneContext
-from cayu.sessions.records import SessionStatus
+
+if TYPE_CHECKING:
+    from cayu.project_control_plane import ProjectControlPlaneContext
+    from cayu.sessions.records import SessionStatus
 
 
 class ServeError(ValueError):
@@ -269,6 +265,9 @@ def serve_project_control_plane(
     can't be loaded is reported and left out; the Agent still serves.
     """
 
+    from cayu.cli._project_evals import load_project_eval_targets
+    from cayu.cli.project_control_plane import build_project_control_plane_context
+
     def report(reference: str, reason: str) -> None:
         print(
             f"warning: eval target {reference} is not served: {reason}",
@@ -297,6 +296,7 @@ def _build_serve_app(
     ``identity_proxy`` is what ``start_serve_identity_proxy(args)`` returned, before
     any project code was imported.
     """
+
     server_module = importlib.import_module("cayu.server")
     service_mode = "development" if args.dev else "production"
     auth_target = serve_auth_target(args, settings.auth_target)
@@ -725,6 +725,9 @@ def _include_router(
 
 
 def run_serve(args: argparse.Namespace) -> int:
+    from cayu.cli._process_logging import configure_process_logging
+    from cayu.cli.project_control_plane import close_project_control_plane_context
+
     project_control_plane: ProjectControlPlaneContext | None = None
     exit_code = 0
     try:
@@ -940,6 +943,8 @@ def _with_identity_proxy(
 
 
 def _serve_settings(root: Path) -> _ServeSettings:
+    from cayu.sessions.records import SessionStatus
+
     discovered = discover_cayu_project_configuration(
         discovery_keys=("factory",),
         start=root,

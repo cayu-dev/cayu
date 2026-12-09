@@ -53,7 +53,6 @@ from cayu.cli._cloud_evals import (
     _run_summary,
     _text,
 )
-from cayu.cli._cloud_settings import _cell, _table
 from cayu.cli._eval_curation import _diagnosed_refusal, _page, _query
 
 # The dashboard's launch settings defaults (`DEFAULT_SCENARIO_SETTINGS`).
@@ -1092,6 +1091,8 @@ def _artifact_reference(value: str) -> tuple[str, str]:
 
 
 def render_scenarios(answer: Mapping[str, Any]) -> str:
+    from cayu.cli._cloud_settings import _cell, _table
+
     listed = answer["result"]
     if not listed["items"]:
         return "No saved scenarios."

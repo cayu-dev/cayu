@@ -13,17 +13,15 @@ from __future__ import annotations
 import argparse
 import json
 from datetime import UTC, datetime
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import quote
 
 from cayu.cli._output import print_table, terminal_safe
 from cayu.cli._read_targets import ReadTarget
-from cayu.tasks._failure_scrub import (
-    MAX_TASK_FAILURE_SCRUB_PAGE,
-    TaskFailureScrub,
-    failure_text_redaction,
-    scrub_result_row,
-)
+from cayu.tasks._failure_scrub import MAX_TASK_FAILURE_SCRUB_PAGE
+
+if TYPE_CHECKING:
+    from cayu.tasks._failure_scrub import TaskFailureScrub
 
 CLI_SCHEMA_VERSION = "1"
 #: Sweep pages a single command follows before it stops and says how to continue.
@@ -104,6 +102,8 @@ class _StoreScrubber:
         self.source = source
 
     def _scrub(self, dry_run: bool) -> TaskFailureScrub:
+        from cayu.tasks._failure_scrub import TaskFailureScrub, failure_text_redaction
+
         return TaskFailureScrub(
             redact=failure_text_redaction(),
             scrubbed_at=datetime.now(UTC),
@@ -111,6 +111,8 @@ class _StoreScrubber:
         )
 
     async def scrub(self, task_id: str, *, dry_run: bool) -> dict[str, Any]:
+        from cayu.tasks._failure_scrub import scrub_result_row
+
         try:
             result = await self._store.scrub_task_failure_text(task_id, self._scrub(dry_run))
         except KeyError:
@@ -120,6 +122,8 @@ class _StoreScrubber:
     async def sweep(
         self, *, dry_run: bool, after: str | None
     ) -> tuple[list[dict[str, Any]], int, str | None]:
+        from cayu.tasks._failure_scrub import scrub_result_row
+
         task_ids = await self._store.list_task_ids_with_failure_text(
             after_task_id=after, limit=MAX_TASK_FAILURE_SCRUB_PAGE
         )

@@ -51,8 +51,6 @@ from cayu.cli._cloud_evals import (
     _run_summary,
     _text,
 )
-from cayu.cli._cloud_settings import _cell, _table
-from cayu.cli._eval_calibration import _json_object
 from cayu.cli._eval_curation import _diagnosed_refusal, _suite_identity
 
 # The dashboard's new suite (`newEvalSuiteDraft`): one simple case with sample input and the
@@ -330,6 +328,8 @@ def run_suite_command(
 def _draft_from_file(path: Path) -> dict[str, Any]:
     """The draft a file holds; a saved revision's JSON becomes its draft, as Edit suite makes
     it."""
+
+    from cayu.cli._eval_calibration import _json_object
 
     document = _json_object(path, "--file")
     if "revision" not in document:
@@ -802,6 +802,8 @@ def _profile_expectation(value: str) -> dict[str, Any]:
 
 
 def render_targets(answer: Mapping[str, Any]) -> str:
+    from cayu.cli._cloud_settings import _cell, _table
+
     result = answer["result"]
     rows = []
     reasons = []

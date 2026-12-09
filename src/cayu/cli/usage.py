@@ -9,12 +9,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from cayu.cli._cloud_reference import APPLICATION_HELP
 from cayu.cli._output import add_output_options, print_table, terminal_safe
 from cayu.cli._read_targets import ReadTarget, _positive_seconds, run_read_command
 
 
 def add_usage_parser(subparsers: Any) -> None:
+    from cayu.cli._cloud_reference import APPLICATION_HELP
+
     parser = subparsers.add_parser(
         "usage",
         help="Inspect event-window usage and session starts.",

@@ -9,71 +9,25 @@ import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
-from cayu.applications import CayuApp
-from cayu.cli._eval_memory_key import (
-    MEMORY_EVIDENCE_KEY_METADATA,
-    MemoryEvidenceKeyRequired,
-    eval_memory_evidence_key,
-)
 from cayu.cli._output import add_output_options, terminal_safe
 from cayu.cli._targets import TargetResolutionError, load_target
 from cayu.cli.project import project_context, resolve_eval_project
-from cayu.evals._admission import LaunchAdmission, admission_scope
-from cayu.evals.corpus import (
-    EvalCorpusDocument,
-    eval_corpus_inspection_to_json,
-    inspect_eval_corpus,
-    load_eval_corpus,
-    merge_eval_corpus_files,
-)
-from cayu.evals.execution import (
-    CorpusExecutionResult,
-    CorpusTarget,
-    WorkflowEvalTarget,
-    _validate_corpus_target_compatibility,
-)
-from cayu.evals.execution_comparison import compare_eval_results
-from cayu.evals.execution_reporting import (
-    CORPUS_EXECUTION_RESULT_MAX_JSON_BYTES,
-    corpus_execution_comparison_to_json,
-    corpus_execution_result_to_json,
-    eval_result_report_to_json,
-    load_corpus_execution_result,
-    render_corpus_execution_comparison_html,
-    render_corpus_execution_html,
-    render_eval_result_html,
-)
-from cayu.evals.memory_reporting import (
-    MEMORY_EXPERIMENT_REPORT_MAX_BYTES,
-    MemoryExperimentReport,
-    build_memory_experiment_report,
-    memory_experiment_report_from_json,
-    memory_experiment_report_to_json,
-    memory_experiment_request_from_json,
-    render_memory_experiment_report_html,
-)
-from cayu.evals.models import EvalRun, EvalStatus, candidate_run_failure_text
-from cayu.evals.reporting import (
-    compare_eval_runs,
-    comparison_to_json,
-    eval_run_to_json,
-    load_eval_run,
-    render_comparison_html,
-    render_html_report,
-)
-from cayu.evals.result_presentation import (
-    EVAL_RESULT_REPORT_MAX_BYTES,
-    eval_result_report_from_json,
-    present_eval_result,
-)
-from cayu.evals.results import CapturedEvaluationResultV1, captured_evaluation_result_from_json
-from cayu.evals.runner import EvalPlan, EvalSuite, run_eval_plan
-from cayu.runtime._process_workers import positive_process_count
+
+if TYPE_CHECKING:
+    from cayu.evals._admission import LaunchAdmission
+    from cayu.evals.corpus import EvalCorpusDocument
+    from cayu.evals.execution import CorpusExecutionResult
+    from cayu.evals.memory_reporting import MemoryExperimentReport
+    from cayu.evals.models import EvalRun, EvalStatus
+    from cayu.evals.results import CapturedEvaluationResultV1
+    from cayu.evals.runner import EvalPlan
 
 
 def add_eval_parser(subparsers: Any) -> None:
+    from cayu.runtime._process_workers import positive_process_count
+
     eval_parser = subparsers.add_parser(
         "eval",
         help="Run and report Cayu runtime-native evals.",
@@ -149,7 +103,7 @@ def add_eval_parser(subparsers: Any) -> None:
     from cayu.cli._benchmark_campaigns import add_benchmark_arguments
 
     add_benchmark_arguments(run, inner)
-    from cayu.cli._eval_reporting import add_report_arguments
+    from cayu.cli._eval_report_arguments import add_report_arguments
 
     add_report_arguments(run, inner)
 
@@ -295,6 +249,7 @@ def add_eval_parser(subparsers: Any) -> None:
 
 def run_eval_command(args: argparse.Namespace) -> int:
     from cayu.cli import _eval_curation as curation
+    from cayu.cli._eval_memory_key import MemoryEvidenceKeyRequired
 
     if args.eval_command in curation.COMMANDS:
         return curation.run_curation_command(args)
@@ -362,6 +317,7 @@ def run_eval_command(args: argparse.Namespace) -> int:
 
 
 async def _inspect_process(args: argparse.Namespace) -> int:
+    from cayu.evals.models import EvalStatus, candidate_run_failure_text
     from cayu.evals.process_inspection import inspect_process_eval_run
 
     if args.output is not None and Path(args.output).resolve().is_relative_to(
@@ -492,6 +448,7 @@ def _inspection_text(value: str) -> str:
 async def _run(args: argparse.Namespace) -> int:
     from cayu.cli._benchmark_campaigns import require_package_for_benchmark_options, run_benchmark
     from cayu.cli._eval_reporting import prepare_report_request
+    from cayu.evals._admission import LaunchAdmission, admission_scope
 
     if getattr(args, "package", None) is not None:
         prepare_report_request(args)
@@ -503,11 +460,21 @@ async def _run(args: argparse.Namespace) -> int:
 
 
 async def _run_with_admission(args: argparse.Namespace, admission: LaunchAdmission) -> int:
+    from cayu.cli._eval_memory_key import MEMORY_EVIDENCE_KEY_METADATA, eval_memory_evidence_key
     from cayu.cli._eval_reporting import (
         finish_report,
         prepare_report_request,
         report_request_context,
     )
+    from cayu.evals.corpus import load_eval_corpus
+    from cayu.evals.execution import CorpusExecutionResult
+    from cayu.evals.execution_reporting import (
+        corpus_execution_result_to_json,
+        render_corpus_execution_html,
+    )
+    from cayu.evals.models import EvalRun
+    from cayu.evals.reporting import eval_run_to_json, render_html_report
+    from cayu.evals.runner import run_eval_plan
 
     project = resolve_eval_project(args.target)
     label = (
@@ -663,6 +630,8 @@ async def _run_with_admission(args: argparse.Namespace, admission: LaunchAdmissi
 def _with_memory_key(metadata: dict[str, Any], source: str | None) -> dict[str, Any]:
     """Record which memory evidence key a memory project's run used."""
 
+    from cayu.cli._eval_memory_key import MEMORY_EVIDENCE_KEY_METADATA
+
     if source is None:
         return metadata
     return {**metadata, MEMORY_EVIDENCE_KEY_METADATA: {"source": source}}
@@ -691,6 +660,21 @@ async def _load_eval_plan(target: str, *, label: str) -> EvalPlan:
 
 
 def _report(args: argparse.Namespace) -> int:
+    from cayu.evals.execution import CorpusExecutionResult
+    from cayu.evals.execution_reporting import (
+        eval_result_report_to_json,
+        render_corpus_execution_html,
+        render_eval_result_html,
+    )
+    from cayu.evals.memory_reporting import (
+        MemoryExperimentReport,
+        memory_experiment_report_to_json,
+        render_memory_experiment_report_html,
+    )
+    from cayu.evals.models import EvalRun
+    from cayu.evals.reporting import eval_run_to_json, render_html_report
+    from cayu.evals.results import CapturedEvaluationResultV1
+
     if (Path(args.input) / "campaign.json").is_file():
         from cayu.cli._benchmark_campaigns import _protect_outputs, benchmark_protected_stores
         from cayu.evals.benchmark_inspection import (
@@ -743,6 +727,14 @@ def _report(args: argparse.Namespace) -> int:
 
 
 def _memory_report(args: argparse.Namespace) -> int:
+    from cayu.evals.memory_reporting import (
+        MEMORY_EXPERIMENT_REPORT_MAX_BYTES,
+        build_memory_experiment_report,
+        memory_experiment_report_to_json,
+        memory_experiment_request_from_json,
+        render_memory_experiment_report_html,
+    )
+
     with Path(args.input).open("rb") as handle:
         request = memory_experiment_request_from_json(
             handle.read(MEMORY_EXPERIMENT_REPORT_MAX_BYTES + 1)
@@ -758,6 +750,17 @@ def _memory_report(args: argparse.Namespace) -> int:
 
 
 def _compare(args: argparse.Namespace) -> int:
+    from cayu.evals.execution import CorpusExecutionResult
+    from cayu.evals.execution_comparison import compare_eval_results
+    from cayu.evals.execution_reporting import (
+        corpus_execution_comparison_to_json,
+        render_corpus_execution_comparison_html,
+    )
+    from cayu.evals.models import EvalRun, EvalStatus
+    from cayu.evals.reporting import compare_eval_runs, comparison_to_json, render_comparison_html
+    from cayu.evals.result_presentation import present_eval_result
+    from cayu.evals.results import CapturedEvaluationResultV1
+
     if (Path(args.baseline) / "campaign.json").is_file() or (
         Path(args.current) / "campaign.json"
     ).is_file():
@@ -914,6 +917,8 @@ def _inconclusive(reasons: Sequence[str], *, summary: str | None = None) -> int:
 
 
 def _status_exit_code(status: EvalStatus | str) -> int:
+    from cayu.evals.models import EvalStatus
+
     value = status.value if isinstance(status, EvalStatus) else status
     if value == "passed":
         return 0
@@ -925,6 +930,18 @@ def _status_exit_code(status: EvalStatus | str) -> int:
 def _load_saved_eval_result(
     path: str,
 ) -> EvalRun | CorpusExecutionResult | CapturedEvaluationResultV1 | MemoryExperimentReport:
+    from cayu.evals.execution_reporting import (
+        CORPUS_EXECUTION_RESULT_MAX_JSON_BYTES,
+        load_corpus_execution_result,
+    )
+    from cayu.evals.memory_reporting import memory_experiment_report_from_json
+    from cayu.evals.reporting import load_eval_run
+    from cayu.evals.result_presentation import (
+        EVAL_RESULT_REPORT_MAX_BYTES,
+        eval_result_report_from_json,
+    )
+    from cayu.evals.results import captured_evaluation_result_from_json
+
     result_path = Path(path)
     with result_path.open("rb") as handle:
         raw = handle.read(
@@ -950,6 +967,12 @@ def _load_saved_eval_result(
 
 
 def _validate_corpus(args: argparse.Namespace) -> int:
+    from cayu.evals.corpus import (
+        eval_corpus_inspection_to_json,
+        inspect_eval_corpus,
+        load_eval_corpus,
+    )
+
     _reject_output_path_aliases(
         outputs=(("--output", args.output),),
         protected=(("corpus input", args.corpus),),
@@ -972,6 +995,8 @@ def _validate_corpus(args: argparse.Namespace) -> int:
 async def _validate_corpus_for_target(corpus: EvalCorpusDocument, target: str) -> str:
     """Compile every runnable suite against the trusted target an eval plan returns."""
 
+    from cayu.evals.execution import _validate_corpus_target_compatibility
+
     project = resolve_eval_project(target, command="cayu eval validate")
     with project_context(project.root):
         plan = await _load_eval_plan(project.target, label="Command-line eval target")
@@ -986,6 +1011,12 @@ async def _validate_corpus_for_target(corpus: EvalCorpusDocument, target: str) -
 
 
 def _inspect_corpus(args: argparse.Namespace) -> int:
+    from cayu.evals.corpus import (
+        eval_corpus_inspection_to_json,
+        inspect_eval_corpus,
+        load_eval_corpus,
+    )
+
     _reject_output_path_aliases(
         outputs=(("--output", args.output),),
         protected=(("corpus input", args.corpus),),
@@ -1001,6 +1032,12 @@ def _inspect_corpus(args: argparse.Namespace) -> int:
 
 
 def _merge_corpora(args: argparse.Namespace) -> int:
+    from cayu.evals.corpus import (
+        eval_corpus_inspection_to_json,
+        inspect_eval_corpus,
+        merge_eval_corpus_files,
+    )
+
     _reject_output_path_aliases(
         outputs=(("--output", args.output),),
         protected=(
@@ -1053,6 +1090,9 @@ def _corpus_inspection_table(inspection: Any) -> str:
 
 
 def _coerce_plan(value: Any) -> EvalPlan:
+    from cayu.evals.execution import WorkflowEvalTarget
+    from cayu.evals.runner import EvalPlan
+
     if type(value) is EvalPlan:
         if value.corpus_target is not None:
             return EvalPlan(
@@ -1110,6 +1150,9 @@ def _coerce_plan(value: Any) -> EvalPlan:
 
 
 def _validate_plan(app: Any, suite: Any) -> EvalPlan:
+    from cayu.applications import CayuApp
+    from cayu.evals.runner import EvalPlan, EvalSuite
+
     if not isinstance(app, CayuApp):
         raise TypeError("Eval plan app must be a CayuApp.")
     if type(suite) is not EvalSuite:
@@ -1118,6 +1161,9 @@ def _validate_plan(app: Any, suite: Any) -> EvalPlan:
 
 
 def _validate_corpus_plan(target: Any, execution_profile_policy: Any = None) -> EvalPlan:
+    from cayu.evals.execution import CorpusTarget
+    from cayu.evals.runner import EvalPlan
+
     if type(target) is not CorpusTarget:
         raise TypeError("Eval plan corpus_target must be an exact CorpusTarget.")
     return EvalPlan(corpus_target=target, execution_profile_policy=execution_profile_policy)
@@ -1126,6 +1172,9 @@ def _validate_corpus_plan(target: Any, execution_profile_policy: Any = None) -> 
 def _validate_workflow_plan(
     target: Any, suite: Any = None, execution_profile_policy: Any = None
 ) -> EvalPlan:
+    from cayu.evals.execution import WorkflowEvalTarget
+    from cayu.evals.runner import EvalPlan, EvalSuite
+
     if type(target) is not WorkflowEvalTarget:
         raise TypeError("Eval plan workflow_target must be an exact WorkflowEvalTarget.")
     if suite is not None and type(suite) is not EvalSuite:

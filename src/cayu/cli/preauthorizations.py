@@ -19,9 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from cayu.approvals.authorization_grants import TOOL_AUTHORIZATION_GRANT_MAX_LIFETIME_SECONDS
 from cayu.cli._output import add_output_options, output_destination
-from cayu.cli.inbox import _local_reviewer, _plain, _print_json, _print_table
 from cayu.cli.project import (
     ProjectError,
     build_project_app,
@@ -41,6 +39,8 @@ class PreauthorizationError(Exception):
 
 def add_preauthorizations_parser(subparsers: Any) -> None:
     """Register ``cayu preauthorizations``."""
+
+    from cayu.approvals.authorization_grants import TOOL_AUTHORIZATION_GRANT_MAX_LIFETIME_SECONDS
 
     parser = subparsers.add_parser(
         "preauthorizations",
@@ -164,6 +164,7 @@ async def _run(args: argparse.Namespace) -> int:
     from cayu.cli._cloud_api import CloudApiError
     from cayu.cli._cloud_auth import CloudAuthError
     from cayu.cli.cloud import CloudCommandError
+    from cayu.cli.inbox import _local_reviewer, _print_json, _print_table
 
     try:
         request = _request(args)
@@ -338,6 +339,8 @@ def _cloud_call(
 
 
 def _error(args: argparse.Namespace, code: str, message: str) -> int:
+    from cayu.cli.inbox import _plain, _print_json
+
     if args.output_format == "json":
         _print_json({"error": {"code": code, "message": message}})
     else:
@@ -358,6 +361,8 @@ def _row(view: dict[str, Any]) -> dict[str, Any]:
 
 
 def _print_view(view: dict[str, Any]) -> None:
+    from cayu.cli.inbox import _plain
+
     record = view.get("preauthorization") or {}
     use = record.get("use") or {}
     lines: list[tuple[str, object]] = [

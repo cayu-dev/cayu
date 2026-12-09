@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from importlib.resources import files
 from importlib.resources.abc import Traversable
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from cayu._dashboard_artifacts import (
     BUNDLE_MANIFEST_NAME,
@@ -33,8 +33,6 @@ from cayu._dashboard_artifacts import (
     validate_generated_source_inventory,
 )
 from cayu._server_contract_version import SERVER_CONTRACT_VERSION
-from cayu.cli import _guarded_tree_publication as _tree_publication
-from cayu.cli._dashboard_parts import add_parts_parser, run_dashboard_parts
 from cayu.cli._guarded_tree_publication import (
     DestinationPolicy,
     GuardedTreePublicationError,
@@ -42,6 +40,9 @@ from cayu.cli._guarded_tree_publication import (
     publish_guarded_tree,
     validate_guarded_tree_files,
 )
+
+if TYPE_CHECKING:
+    from cayu.cli import _guarded_tree_publication as _tree_publication
 
 _MANIFEST_KEYS = {
     "artifact_version",
@@ -87,6 +88,8 @@ class _StagingGuard:
         )
 
     def assert_unchanged(self, path: Path | None = None) -> None:
+        from cayu.cli import _guarded_tree_publication as _tree_publication
+
         candidate = self.path if path is None else path
         try:
             _reject_link_components(candidate)
@@ -152,6 +155,9 @@ class _BundleResource:
 
 def add_dashboard_parser(subparsers: Any) -> None:
     """Register the ``dashboard eject``, ``upgrade`` and ``parts`` command group."""
+
+    from cayu.cli._dashboard_parts import add_parts_parser
+
     dashboard = subparsers.add_parser(
         "dashboard",
         help="Manage the bundled Cayu Developer dashboard source.",
@@ -194,6 +200,9 @@ def add_dashboard_parser(subparsers: Any) -> None:
 
 def run_dashboard(args: argparse.Namespace) -> int:
     """Dispatch a parsed ``dashboard`` invocation."""
+
+    from cayu.cli._dashboard_parts import run_dashboard_parts
+
     if args.dashboard_command == "parts":
         return run_dashboard_parts(args)
     if args.dashboard_command == "upgrade":
@@ -234,6 +243,7 @@ def eject_dashboard_source(
     expected_server_contract_version: str = SERVER_CONTRACT_VERSION,
 ) -> DashboardEjectResult:
     """Validate and atomically materialize the packaged editable dashboard source."""
+
     artifact = load_dashboard_source(
         bundle_bytes=bundle_bytes,
         expected_cayu_version=expected_cayu_version,
@@ -611,6 +621,8 @@ def _validate_path_topology(paths: list[str], *, label: str) -> None:
 
 
 def _is_unsafe_windows_archive_component(component: str) -> bool:
+    from cayu.cli import _guarded_tree_publication as _tree_publication
+
     return _tree_publication._is_unsafe_windows_component(component)
 
 

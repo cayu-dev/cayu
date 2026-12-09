@@ -45,8 +45,6 @@ from cayu.cli._cloud_evals import (
     _text,
 )
 from cayu.cli._eval_curation import _assertion
-from cayu.cli._eval_scenarios import _LIMITS
-from cayu.evals.trial_policy import EvalSuiteTrialPolicyV1
 
 # The dashboard's Run on current app defaults (`DEFAULT_FRESH_EXECUTION`).
 DEFAULT_TRIALS = 1
@@ -154,6 +152,8 @@ def _add_draft_options(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_run_options(parser: argparse.ArgumentParser) -> None:
+    from cayu.cli._eval_scenarios import _LIMITS
+
     for option, default, noun in (
         ("--trials", DEFAULT_TRIALS, "Trials"),
         ("--max-concurrency", DEFAULT_MAX_CONCURRENCY, "Trials running at once"),
@@ -399,6 +399,9 @@ def _run(
     continue command then stops at `_capture_changed`.
     """
 
+    from cayu.cli._eval_scenarios import _LIMITS
+    from cayu.evals.trial_policy import EvalSuiteTrialPolicyV1
+
     candidate = checked["candidate"]
     conversion = checked["runnable_conversion"]
     if conversion.get("available") is not True:
@@ -583,6 +586,8 @@ def _command(
 
 def _settings_arguments(args: argparse.Namespace) -> list[str]:
     """The run options that send the same settings again; defaults are left out."""
+
+    from cayu.cli._eval_scenarios import _LIMITS
 
     arguments: list[str] = []
     for option, value, default in (

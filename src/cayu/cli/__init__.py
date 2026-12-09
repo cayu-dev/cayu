@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
+from typing import NamedTuple
 
 from cayu._version import package_version
 
@@ -48,96 +50,252 @@ def _run_version(args: argparse.Namespace) -> int:
     return 0
 
 
-def _command_specs() -> tuple[
-    tuple[
-        str,
-        Callable[[argparse._SubParsersAction], None],
-        Callable[[argparse.Namespace], int],
-    ],
-    ...,
+class _Command(NamedTuple):
+    """One ``cayu`` command: where its parser and runner live, and its one-line help.
+
+    The help is the same text the command's module gives ``add_parser``; it is kept here
+    so ``cayu --help`` can list every command without importing any of them.
+    """
+
+    module: str
+    add_parser: str
+    runner: str
+    help: str
+
+
+_COMMANDS: dict[str, _Command] = {
+    "agent": _Command(
+        "cayu.cli.agent", "add_agent_parser", "run_agent", "Manage portable Cayu agents."
+    ),
+    "artifact": _Command(
+        "cayu.cli.artifact",
+        "add_artifact_parser",
+        "run_artifact",
+        "Inspect an agent's saved files.",
+    ),
+    "auth": _Command(
+        "cayu.cli.auth", "add_auth_parser", "run_auth", "Manage local provider sign-ins."
+    ),
+    "check": _Command(
+        "cayu.cli.check",
+        "add_check_parser",
+        "run_check",
+        "Validate a booted Cayu project with actionable diagnostics.",
+    ),
+    "cloud": _Command("cayu.cli.cloud", "add_cloud_parser", "run_cloud", "Manage Cayu Cloud."),
+    "console": _Command(
+        "cayu.cli.console",
+        "add_console_parser",
+        "run_console",
+        "Open an IPython console with a booted Cayu application.",
+    ),
+    "dashboard": _Command(
+        "cayu.cli.dashboard",
+        "add_dashboard_parser",
+        "run_dashboard",
+        "Manage the bundled Cayu Developer dashboard source.",
+    ),
+    "data-move": _Command(
+        "cayu.cli.data_move",
+        "add_data_move_parser",
+        "run_data_move_command",
+        "Run a data move: copy or reshape records, item by item, safe to run again.",
+    ),
+    "dev": _Command(
+        "cayu.cli.dev",
+        "add_dev_parser",
+        "run_dev",
+        "Local development helpers, such as a throwaway PostgreSQL for the tests.",
+    ),
+    "diagnostics": _Command(
+        "cayu.cli.diagnostics",
+        "add_diagnostics_parser",
+        "run_diagnostics",
+        "Read live diagnostics from a running Cayu server.",
+    ),
+    "doctor": _Command(
+        "cayu.cli._doctor_arguments",
+        "add_doctor_parser",
+        "run_doctor",
+        "Write a bounded, redacted diagnostic support bundle.",
+    ),
+    "environment": _Command(
+        "cayu.cli.environment",
+        "add_environment_parser",
+        "run_environment",
+        "Inspect an agent's environments.",
+    ),
+    "eval": _Command(
+        "cayu.cli.evals",
+        "add_eval_parser",
+        "run_eval_command",
+        "Run and report Cayu runtime-native evals.",
+    ),
+    "execution-profile": _Command(
+        "cayu.cli.execution_profile",
+        "add_execution_profile_parser",
+        "run_execution_profile",
+        "Predict whether stored sessions resume on this release.",
+    ),
+    "generate": _Command(
+        "cayu.cli._generate_arguments",
+        "add_generate_parser",
+        "run_generate",
+        "Plan or add reviewable generated Cayu application slices.",
+    ),
+    "grants": _Command(
+        "cayu.cli.grants",
+        "add_grants_parser",
+        "run_grants",
+        "List, inspect and revoke remembered approvals.",
+    ),
+    "guide": _Command(
+        "cayu.cli.guide",
+        "add_guide_parser",
+        "run_guide",
+        "Print package-shipped Cayu application guidance.",
+    ),
+    "inbox": _Command(
+        "cayu.cli.inbox",
+        "add_inbox_parser",
+        "run_inbox",
+        "Review and decide what an agent is waiting on a person for.",
+    ),
+    "inspect": _Command(
+        "cayu.cli.inspect",
+        "add_inspect_parser",
+        "run_inspect",
+        "Describe a booted Cayu project without running it.",
+    ),
+    "keys": _Command(
+        "cayu.cli.keys",
+        "add_keys_parser",
+        "run_keys",
+        "Generate and check keys that Cayu reads from the environment.",
+    ),
+    "knowledge": _Command(
+        "cayu.cli.knowledge",
+        "add_knowledge_parser",
+        "run_knowledge",
+        "Inspect and add knowledge, keep or drop proposals, archive kept entries, "
+        "and prune expired ones.",
+    ),
+    "lambda-microvm": _Command(
+        "cayu.cli.lambda_microvm",
+        "add_lambda_microvm_parser",
+        "run_lambda_microvm",
+        "Manage AWS Lambda MicroVM support artifacts.",
+    ),
+    "memberships": _Command(
+        "cayu.cli.memberships",
+        "add_memberships_parser",
+        "run_memberships",
+        "List, add and remove the members of an application's organizations.",
+    ),
+    "new": _Command(
+        "cayu.cli.scaffold", "add_new_parser", "run_new", "Scaffold a new Cayu agent project."
+    ),
+    "objectives": _Command(
+        "cayu.cli.objectives",
+        "add_objectives_parser",
+        "run_objectives",
+        "Validate the project's objectives and improvement evals.",
+    ),
+    "preauthorizations": _Command(
+        "cayu.cli.preauthorizations",
+        "add_preauthorizations_parser",
+        "run_preauthorizations",
+        "Authorize one exact tool call for a task before it runs.",
+    ),
+    "providers": _Command(
+        "cayu.cli.providers",
+        "add_providers_parser",
+        "run_providers",
+        "Check the model providers a Cayu project registers.",
+    ),
+    "recovery": _Command(
+        "cayu.cli.recovery",
+        "add_recovery_parser",
+        "run_recovery",
+        "Plan and execute bounded recovery through the registered application.",
+    ),
+    "serve": _Command(
+        "cayu.cli.serve",
+        "add_serve_parser",
+        "run_serve",
+        "Serve a configured Cayu project's API and Developer dashboard.",
+    ),
+    "session": _Command(
+        "cayu.cli.session",
+        "add_session_parser",
+        "run_session",
+        "Inspect durable sessions, start or continue one, and resolve provider work.",
+    ),
+    "storage": _Command(
+        "cayu.cli.storage",
+        "add_storage_parser",
+        "run_storage",
+        "Inspect, migrate, and export Cayu storage.",
+    ),
+    "task": _Command(
+        "cayu.cli.task", "add_task_parser", "run_task", "Inspect and control durable tasks."
+    ),
+    "tools": _Command(
+        "cayu.cli.tools",
+        "add_tools_parser",
+        "run_tools",
+        "Work with an agent's tools from the terminal.",
+    ),
+    "usage": _Command(
+        "cayu.cli.usage",
+        "add_usage_parser",
+        "run_usage",
+        "Inspect event-window usage and session starts.",
+    ),
+    "worker": _Command(
+        "cayu.cli.worker",
+        "add_worker_parser",
+        "run_worker",
+        "Run a configured Cayu worker entrypoint.",
+    ),
+}
+
+
+def _load_command(
+    name: str,
+) -> tuple[
+    Callable[[argparse._SubParsersAction], None],
+    Callable[[argparse.Namespace], int],
 ]:
-    from cayu.cli.agent import add_agent_parser, run_agent
-    from cayu.cli.artifact import add_artifact_parser, run_artifact
-    from cayu.cli.auth import add_auth_parser, run_auth
-    from cayu.cli.check import add_check_parser, run_check
-    from cayu.cli.cloud import add_cloud_parser, run_cloud
-    from cayu.cli.console import add_console_parser, run_console
-    from cayu.cli.dashboard import add_dashboard_parser, run_dashboard
-    from cayu.cli.data_move import add_data_move_parser, run_data_move_command
-    from cayu.cli.dev import add_dev_parser, run_dev
-    from cayu.cli.diagnostics import add_diagnostics_parser, run_diagnostics
-    from cayu.cli.doctor import add_doctor_parser, run_doctor
-    from cayu.cli.environment import add_environment_parser, run_environment
-    from cayu.cli.evals import add_eval_parser, run_eval_command
-    from cayu.cli.execution_profile import (
-        add_execution_profile_parser,
-        run_execution_profile,
-    )
-    from cayu.cli.generate import add_generate_parser, run_generate
-    from cayu.cli.grants import add_grants_parser, run_grants
-    from cayu.cli.guide import add_guide_parser, run_guide
-    from cayu.cli.inbox import add_inbox_parser, run_inbox
-    from cayu.cli.inspect import add_inspect_parser, run_inspect
-    from cayu.cli.keys import add_keys_parser, run_keys
-    from cayu.cli.knowledge import add_knowledge_parser, run_knowledge
-    from cayu.cli.lambda_microvm import add_lambda_microvm_parser, run_lambda_microvm
-    from cayu.cli.memberships import add_memberships_parser, run_memberships
-    from cayu.cli.objectives import add_objectives_parser, run_objectives
-    from cayu.cli.preauthorizations import (
-        add_preauthorizations_parser,
-        run_preauthorizations,
-    )
-    from cayu.cli.providers import add_providers_parser, run_providers
-    from cayu.cli.recovery import add_recovery_parser, run_recovery
-    from cayu.cli.scaffold import add_new_parser, run_new
-    from cayu.cli.serve import add_serve_parser, run_serve
-    from cayu.cli.session import add_session_parser, run_session
-    from cayu.cli.storage import add_storage_parser, run_storage
-    from cayu.cli.task import add_task_parser, run_task
-    from cayu.cli.tools import add_tools_parser, run_tools
-    from cayu.cli.usage import add_usage_parser, run_usage
-    from cayu.cli.worker import add_worker_parser, run_worker
-
-    return (
-        ("agent", add_agent_parser, run_agent),
-        ("artifact", add_artifact_parser, run_artifact),
-        ("auth", add_auth_parser, run_auth),
-        ("check", add_check_parser, run_check),
-        ("cloud", add_cloud_parser, run_cloud),
-        ("console", add_console_parser, run_console),
-        ("dashboard", add_dashboard_parser, run_dashboard),
-        ("data-move", add_data_move_parser, run_data_move_command),
-        ("dev", add_dev_parser, run_dev),
-        ("diagnostics", add_diagnostics_parser, run_diagnostics),
-        ("doctor", add_doctor_parser, run_doctor),
-        ("environment", add_environment_parser, run_environment),
-        ("eval", add_eval_parser, run_eval_command),
-        ("execution-profile", add_execution_profile_parser, run_execution_profile),
-        ("generate", add_generate_parser, run_generate),
-        ("grants", add_grants_parser, run_grants),
-        ("guide", add_guide_parser, run_guide),
-        ("inbox", add_inbox_parser, run_inbox),
-        ("inspect", add_inspect_parser, run_inspect),
-        ("keys", add_keys_parser, run_keys),
-        ("knowledge", add_knowledge_parser, run_knowledge),
-        ("lambda-microvm", add_lambda_microvm_parser, run_lambda_microvm),
-        ("memberships", add_memberships_parser, run_memberships),
-        ("new", add_new_parser, run_new),
-        ("objectives", add_objectives_parser, run_objectives),
-        ("preauthorizations", add_preauthorizations_parser, run_preauthorizations),
-        ("providers", add_providers_parser, run_providers),
-        ("recovery", add_recovery_parser, run_recovery),
-        ("serve", add_serve_parser, run_serve),
-        ("session", add_session_parser, run_session),
-        ("storage", add_storage_parser, run_storage),
-        ("task", add_task_parser, run_task),
-        ("tools", add_tools_parser, run_tools),
-        ("usage", add_usage_parser, run_usage),
-        ("worker", add_worker_parser, run_worker),
-    )
+    command = _COMMANDS[name]
+    module = importlib.import_module(command.module)
+    return getattr(module, command.add_parser), getattr(module, command.runner)
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _selected_command(arguments: Sequence[str]) -> str | None:
+    """The command ``arguments`` name, found the way argparse finds it.
+
+    The top-level parser has only flag options, so the command is the first token
+    that is not an option, or the token after ``--``.
+    """
+
+    for index, token in enumerate(arguments):
+        if token == "--":
+            return arguments[index + 1] if index + 1 < len(arguments) else None
+        if not token.startswith("-"):
+            return token
+    return None
+
+
+def _build_parser(commands: Iterable[str] | None = None) -> argparse.ArgumentParser:
+    """The ``cayu`` parser, with every command's own parser or only ``commands``'.
+
+    A command left out still appears, with its help, in ``cayu --help`` and in the
+    choices argparse reports, but its module is not imported; parsing a command line
+    that names it would find no options, so pass every command a line can name.
+    """
+
+    loaded = set(_COMMANDS) if commands is None else set(commands) & set(_COMMANDS)
     parser = argparse.ArgumentParser(
         prog="cayu",
         description="Build, evaluate and operate agents with the Cayu Python framework.",
@@ -157,7 +315,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     version_parser.set_defaults(_runner=_run_version)
 
-    for name, add_parser, runner in _command_specs():
+    for name, command in _COMMANDS.items():
+        if name not in loaded:
+            subparsers.add_parser(name, help=command.help)
+            continue
+        add_parser, runner = _load_command(name)
         add_parser(subparsers)
         subparsers.choices[name].set_defaults(_runner=runner)
 
@@ -198,7 +360,8 @@ def _run_command(arguments: list[str]) -> int:
 
     from cayu.cli._cursor_arguments import attach_cursor_values
 
-    parser = _build_parser()
+    selected = _selected_command(arguments)
+    parser = _build_parser(() if selected is None else (selected,))
     args = parser.parse_args(attach_cursor_values(parser, arguments))
     runner = getattr(args, "_runner", None)
     if runner is not None:

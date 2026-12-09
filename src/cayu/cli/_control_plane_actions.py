@@ -13,29 +13,19 @@ from typing import Any
 from urllib.parse import quote
 
 from cayu._validation import require_durable_clean_nonblank, require_durable_nonblank
-from cayu.cli._cloud_agent_api import (
-    CayuApi,
-    CayuApiError,
-    add_wake_options,
-)
-from cayu.cli._cloud_private_state import write_private_json
-from cayu.cli._cloud_reference import APPLICATION_HELP
+from cayu.cli._cloud_agent_api import CayuApi, CayuApiError, add_wake_options
 from cayu.cli._json_inputs import json_object_file
 from cayu.cli._output import add_output_options, output_destination, terminal_safe
 from cayu.cli._read_targets import _positive_seconds
-from cayu.cli.diagnostics import (
-    DEFAULT_AUTHORIZATION_ENV,
-    DEFAULT_SERVER_URL,
-    read_authorization,
-    request_cost_endpoint,
-)
-from cayu.cli.session import _redact_sensitive
 
 
 def add_action_target_options(
     parser: argparse.ArgumentParser, *, output_format: str = "table"
 ) -> None:
     """Add ``--server-url``/``--application`` and the output options (default ``output_format``)."""
+
+    from cayu.cli._cloud_reference import APPLICATION_HELP
+    from cayu.cli.diagnostics import DEFAULT_AUTHORIZATION_ENV, DEFAULT_SERVER_URL
 
     target = parser.add_mutually_exclusive_group()
     target.add_argument(
@@ -54,6 +44,8 @@ def add_action_target_options(
 
 
 def open_action_api(args: argparse.Namespace) -> CayuApi:
+    from cayu.cli.diagnostics import read_authorization, request_cost_endpoint
+
     if args.application is not None:
         name = require_durable_clean_nonblank(args.application, "application")
         from cayu.cli._cloud_agent_api import open_cloud_agent_api
@@ -88,10 +80,14 @@ def require_operation_id(value: str) -> str:
 def action_server_url(args: argparse.Namespace) -> str:
     """The running server an action without ``--application`` reaches."""
 
+    from cayu.cli.diagnostics import DEFAULT_SERVER_URL
+
     return args.server_url or DEFAULT_SERVER_URL
 
 
 def _receipt_identity(value: Any) -> bool:
+    from cayu.cli.session import _redact_sensitive
+
     if not isinstance(value, str):
         return False
     try:
@@ -103,6 +99,9 @@ def _receipt_identity(value: Any) -> bool:
 
 def _mutation_result(args: argparse.Namespace, body: dict[str, Any], result: Any) -> dict[str, Any]:
     """Validate evidence of success before rendering structural IDs or user content."""
+
+    from cayu.cli.session import _redact_sensitive
+
     invalid = CayuApiError("outcome_unknown", "The mutation returned an unusable receipt.")
     if not isinstance(result, dict):
         raise invalid
@@ -325,6 +324,8 @@ def _replay_request(
     whose answer was lost then returns the task it created instead of a conflict. A request
     the server refused outright is dropped, so the next try asks for a fresh offer.
     """
+
+    from cayu.cli._cloud_private_state import write_private_json
 
     try:
         kept = json.loads(record.read_text(encoding="utf-8"))

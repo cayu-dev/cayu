@@ -33,7 +33,6 @@ from cayu.cli._bounded_command import (
     BoundedCommandTimeoutError,
     run_bounded_command,
 )
-from cayu.cli._constant_branches import ConstantBranchError, simplify_constant_branches
 from cayu.cli._guarded_tree_publication import (
     DestinationPolicy,
     GuardedTreePublicationError,
@@ -41,16 +40,6 @@ from cayu.cli._guarded_tree_publication import (
     publish_guarded_tree,
 )
 from cayu.cli._identity import identity_markdown
-from cayu.cli._release_check import _is_terminal, describe_newer_release, newer_release
-from cayu.cli.scaffold_app_database import APP_DATABASE, app_database_files
-from cayu.cli.scaffold_ci import CI_WORKFLOW_PATH, ci_files, ci_guidance
-from cayu.cli.scaffold_convention import (
-    application_guidance,
-    capability_card,
-    convention_files,
-    local_database_path,
-    scaffold_contract,
-)
 from cayu.cli.scaffold_plan import (
     ADAPTERS,
     CAPABILITIES,
@@ -67,8 +56,6 @@ from cayu.cli.scaffold_plan import (
     preset_spec,
     removed_capability_files,
 )
-from cayu.cli.scaffold_remembered_approvals import remembered_approvals_files
-from cayu.cli.scaffold_web_app import web_app_project_files
 from cayu.workspaces.local import LocalWorkspace
 
 _NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
@@ -2753,6 +2740,8 @@ def _root_conftest(plan: ApplicationPlan) -> str:
 
 
 def add_new_parser(subparsers: argparse._SubParsersAction) -> None:
+    from cayu.cli.scaffold_ci import CI_WORKFLOW_PATH
+
     parser = subparsers.add_parser(
         "new",
         help="Scaffold a new Cayu agent project.",
@@ -2959,6 +2948,8 @@ def project_files(
 ) -> dict[str, str]:
     """Render every project file, keeping only the selected capability branches."""
 
+    from cayu.cli._constant_branches import ConstantBranchError, simplify_constant_branches
+
     if application_plan is None:
         application_plan = normalize_application_plan(
             name=name,
@@ -3033,6 +3024,8 @@ def _rendered_project_files(
     without_capabilities: tuple[str, ...] = (),
     application_plan: ApplicationPlan | None = None,
 ) -> dict[str, str]:
+    from cayu.cli.scaffold_ci import ci_files, ci_guidance
+
     if application_plan is None:
         application_plan = normalize_application_plan(
             name=name,
@@ -3073,6 +3066,17 @@ def _rendered_preset_files(
     coding_command_authority: str | None,
     application_plan: ApplicationPlan,
 ) -> dict[str, str]:
+    from cayu.cli.scaffold_app_database import APP_DATABASE, app_database_files
+    from cayu.cli.scaffold_convention import (
+        application_guidance,
+        capability_card,
+        convention_files,
+        local_database_path,
+        scaffold_contract,
+    )
+    from cayu.cli.scaffold_remembered_approvals import remembered_approvals_files
+    from cayu.cli.scaffold_web_app import web_app_project_files
+
     plan = application_plan
     resolved_agent_name = plan.agent_name
     provider = plan.provider_alias
@@ -3792,6 +3796,8 @@ def _render_new_receipt(
     plan: ApplicationPlan,
     coding_toolchain: str | None,
 ) -> None:
+    from cayu.cli.scaffold_ci import CI_WORKFLOW_PATH
+
     print(f"Scaffolded {target}/ — Cayu application convention {plan.convention}")
     print(f"  Plan: preset={plan.preset} provider={plan.provider} execution={plan.execution}")
     capabilities = ", ".join(plan.capabilities) if plan.capabilities else "none"
@@ -3887,6 +3893,8 @@ def _new_command_arguments(args: argparse.Namespace, *, name: str) -> list[str]:
 def _newer_release_notice(args: argparse.Namespace, *, name: str) -> dict[str, str] | None:
     """Warn on stderr when PyPI has a newer Cayu than the one scaffolding."""
 
+    from cayu.cli._release_check import describe_newer_release, newer_release
+
     # A source checkout scaffolds projects that point at the checkout itself.
     if _cayu_source_checkout() is not None:
         return None
@@ -3918,6 +3926,8 @@ def _confirm_older_release(installed: str) -> bool:
 
 def run_new(args: argparse.Namespace) -> int:
     """Plan, render, validate, and atomically publish one Cayu application."""
+
+    from cayu.cli._release_check import _is_terminal
 
     discovered = _run_new_discovery(args)
     if discovered is not None:

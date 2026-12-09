@@ -7,17 +7,12 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cayu.cli._output import add_output_options, output_destination
-from cayu.evals.objectives import (
-    PROJECT_IMPROVEMENT_DOCUMENT_SCHEMA_VERSION,
-    ProjectImprovementDeclaration,
-    ProjectImprovementError,
-    discover_project_improvement,
-    project_improvement_document,
-    validate_project_improvement,
-)
+
+if TYPE_CHECKING:
+    from cayu.evals.objectives import ProjectImprovementDeclaration
 
 _COMMAND_FAILED = "OBJECTIVES_COMMAND_FAILED"
 
@@ -51,6 +46,12 @@ def add_objectives_parser(subparsers: Any) -> None:
 
 
 def run_objectives(args: argparse.Namespace) -> int:
+    from cayu.evals.objectives import (
+        ProjectImprovementError,
+        discover_project_improvement,
+        validate_project_improvement,
+    )
+
     start = Path.cwd() if args.project is None else Path(args.project)
     declaration: ProjectImprovementDeclaration | None = None
     try:
@@ -99,6 +100,8 @@ def _report(
     declaration: ProjectImprovementDeclaration,
     problems: tuple[str, ...],
 ) -> str:
+    from cayu.evals.objectives import project_improvement_document
+
     if args.output_format == "json":
         return _json(project_improvement_document(declaration, problems))
     if problems:
@@ -112,6 +115,8 @@ def _report(
 
 
 def _error_report(args: argparse.Namespace, message: str) -> str:
+    from cayu.evals.objectives import PROJECT_IMPROVEMENT_DOCUMENT_SCHEMA_VERSION
+
     if args.output_format != "json":
         return ""
     return _json(

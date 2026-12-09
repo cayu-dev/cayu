@@ -7,15 +7,9 @@ import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
-from cayu.cli._knowledge_readers import (
-    MAX_KNOWLEDGE_PAGE,
-    ApiKnowledgeReader,
-    KnowledgeListRequest,
-    KnowledgeReader,
-    open_store_knowledge_reader,
-)
+from cayu.cli._knowledge_readers import MAX_KNOWLEDGE_PAGE
 from cayu.cli._output import (
     add_output_options,
     note,
@@ -23,14 +17,11 @@ from cayu.cli._output import (
     terminal_safe,
 )
 from cayu.cli._read_targets import ReadTarget, add_read_target_options, run_read_command
-from cayu.cli.session import _parse_labels, _redact_sensitive
 from cayu.knowledge.records import KnowledgeStatus
-from cayu.storage.knowledge_review import (
-    DEFAULT_KNOWLEDGE_CLUSTER_ENTRIES as DEFAULT_GROUPED_PROPOSALS,
-)
-from cayu.storage.knowledge_review import (
-    MAX_KNOWLEDGE_CLUSTER_ENTRIES as MAX_GROUPED_PROPOSALS,
-)
+from cayu.storage.knowledge_review import MAX_KNOWLEDGE_CLUSTER_ENTRIES as MAX_GROUPED_PROPOSALS
+
+if TYPE_CHECKING:
+    from cayu.cli._knowledge_readers import KnowledgeListRequest, KnowledgeReader
 
 CLI_SCHEMA_VERSION = "1"
 _PREVIEW_CHARS = 60
@@ -39,6 +30,10 @@ _LISTED_STATUSES = (KnowledgeStatus.ACTIVE, KnowledgeStatus.PENDING, KnowledgeSt
 
 def add_knowledge_parser(subparsers: Any) -> None:
     """Register the ``cayu knowledge`` command group."""
+
+    from cayu.storage.knowledge_review import (
+        DEFAULT_KNOWLEDGE_CLUSTER_ENTRIES as DEFAULT_GROUPED_PROPOSALS,
+    )
 
     knowledge = subparsers.add_parser(
         "knowledge",
@@ -443,6 +438,8 @@ async def _run_knowledge_command(args: argparse.Namespace, target: ReadTarget) -
 def open_knowledge_reader(target: ReadTarget) -> KnowledgeReader:
     """The knowledge reader for a resolved ``--sqlite``/``--postgres``/``--application``."""
 
+    from cayu.cli._knowledge_readers import ApiKnowledgeReader, open_store_knowledge_reader
+
     if target.server_url is not None:
         from cayu.cli._cloud_agent_api import CayuApi
         from cayu.cli.diagnostics import read_authorization
@@ -469,6 +466,9 @@ def open_knowledge_reader(target: ReadTarget) -> KnowledgeReader:
 
 
 def _list_request(args: argparse.Namespace, **page: Any) -> KnowledgeListRequest:
+    from cayu.cli._knowledge_readers import KnowledgeListRequest
+    from cayu.cli.session import _parse_labels
+
     namespace = None if args.namespace is None else args.namespace.strip() or None
     return KnowledgeListRequest(
         status=KnowledgeStatus(args.status),
@@ -480,6 +480,8 @@ def _list_request(args: argparse.Namespace, **page: Any) -> KnowledgeListRequest
 
 
 async def _list_entries(args: argparse.Namespace, reader: KnowledgeReader) -> int:
+    from cayu.cli.session import _redact_sensitive
+
     if args.group:
         if args.full:
             raise ValueError("--group lists previews; it takes no --full.")
@@ -543,6 +545,8 @@ def _print_full(entries: list[dict[str, Any]]) -> None:
 
 
 async def _export_entries(args: argparse.Namespace, reader: KnowledgeReader) -> int:
+    from cayu.cli.session import _redact_sensitive
+
     """Every page of the listing, each entry with its text, one JSON line each."""
 
     cursor: str | None = None
@@ -577,6 +581,8 @@ async def _export_entries(args: argparse.Namespace, reader: KnowledgeReader) -> 
 
 
 async def _list_clusters(args: argparse.Namespace, reader: KnowledgeReader) -> int:
+    from cayu.cli.session import _redact_sensitive
+
     if args.status != KnowledgeStatus.PENDING.value:
         raise ValueError("--group lists pending proposals: add --status pending.")
     if args.cursor is not None:
@@ -616,6 +622,8 @@ async def _list_clusters(args: argparse.Namespace, reader: KnowledgeReader) -> i
 
 
 async def _show_entry(args: argparse.Namespace, reader: KnowledgeReader) -> int:
+    from cayu.cli.session import _redact_sensitive
+
     entry = await reader.load_entry(args.entry_id)
     if entry is None:
         raise ValueError(f"Knowledge entry not found: {args.entry_id}")

@@ -27,24 +27,11 @@ from pathlib import Path
 from typing import Any, Protocol, cast
 from urllib.parse import quote
 
-from cayu.cli._knowledge_readers import _NO_KNOWLEDGE_STORE
 from cayu.cli._output import add_output_options, output_destination, print_table, terminal_safe
 from cayu.cli._read_targets import ReadTarget, add_read_target_options, run_read_command
-from cayu.cli.knowledge import _bounded_int, _revision
-from cayu.cli.session import _redact_sensitive, _safe_error
+from cayu.cli.knowledge import _bounded_int
 from cayu.cli.store_targets import SessionStoreTarget
-from cayu.knowledge._flag_settlement import (
-    KnowledgeSettlementRefused,
-    confirm_knowledge_entry,
-    revise_knowledge_entry,
-)
-from cayu.knowledge._flag_views import (
-    MAX_LISTED_KNOWLEDGE_FLAGS,
-    NO_KNOWLEDGE_FLAGS,
-    knowledge_flag_detail,
-    list_reviewed_knowledge_flags,
-    summarize_knowledge_flags,
-)
+from cayu.knowledge._flag_views import MAX_LISTED_KNOWLEDGE_FLAGS
 
 SCHEMA_VERSION = "1"
 _OLDER_CAYU = "runs a Cayu without knowledge flags; deploy it with a newer Cayu."
@@ -54,6 +41,7 @@ def add_knowledge_flag_parsers(commands: Any) -> None:
     """Register ``flags``, ``confirm`` and ``edit`` under ``cayu knowledge``."""
 
     from cayu.cli._control_plane_actions import add_action_target_options
+    from cayu.cli.knowledge import _revision
 
     flags = commands.add_parser(
         "flags",
@@ -251,6 +239,9 @@ class _StoreFlagReader:
         )
 
     async def list_flags(self, args: argparse.Namespace) -> dict[str, Any]:
+        from cayu.cli.session import _redact_sensitive
+        from cayu.knowledge._flag_views import list_reviewed_knowledge_flags
+
         return await list_reviewed_knowledge_flags(
             self._notices,
             self._load,
@@ -264,11 +255,16 @@ class _StoreFlagReader:
         )
 
     async def summary(self, namespace: str | None) -> dict[str, Any]:
+        from cayu.knowledge._flag_views import summarize_knowledge_flags
+
         return await summarize_knowledge_flags(self._notices, self._load, namespace=namespace)
 
     async def show(
         self, entry_id: str, revision: int | None, reasons: list[str]
     ) -> dict[str, Any] | None:
+        from cayu.cli.session import _redact_sensitive
+        from cayu.knowledge._flag_views import knowledge_flag_detail
+
         return await knowledge_flag_detail(
             self._notices,
             self._load,
@@ -294,6 +290,8 @@ class _ApiFlagReader:
 
     def _get(self, path: str, query: dict[str, Any] | None = None) -> Any:
         from cayu.cli._cloud_agent_api import CayuApiError, CayuApiNotFound
+        from cayu.cli._knowledge_readers import _NO_KNOWLEDGE_STORE
+        from cayu.knowledge._flag_views import NO_KNOWLEDGE_FLAGS
 
         try:
             body = self._api.get(path, query=query, resource="knowledge flags")
@@ -472,6 +470,8 @@ def _payload(source: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
 
 
 def _print_json(payload: dict[str, Any]) -> None:
+    from cayu.cli.session import _redact_sensitive
+
     print(json.dumps(_redact_sensitive(payload), ensure_ascii=False, sort_keys=True))
 
 
@@ -546,6 +546,8 @@ def _age(seconds: object) -> str:
 
 
 def _print_detail(args: argparse.Namespace, source: dict[str, Any], body: dict[str, Any]) -> int:
+    from cayu.cli.session import _redact_sensitive
+
     if args.output_format == "json":
         _print_json(_payload(source, body))
         return 0
@@ -698,7 +700,13 @@ def _settle_locally(args: argparse.Namespace, body: dict[str, Any]) -> dict[str,
 
     import asyncio
 
+    from cayu.cli.session import _redact_sensitive, _safe_error
     from cayu.cli.store_targets import resolve_session_store_target
+    from cayu.knowledge._flag_settlement import (
+        KnowledgeSettlementRefused,
+        confirm_knowledge_entry,
+        revise_knowledge_entry,
+    )
 
     target = resolve_session_store_target(sqlite=args.sqlite, postgres=args.postgres)
     by = _local_person()
@@ -758,6 +766,7 @@ def _local_person() -> str:
 
 def _checked_result(args: argparse.Namespace, result: Any) -> dict[str, Any]:
     from cayu.cli._cloud_agent_api import CayuApiError
+    from cayu.cli.session import _redact_sensitive
 
     invalid = CayuApiError("outcome_unknown", "The mutation returned an unusable receipt.")
     if (
@@ -780,6 +789,8 @@ def _checked_result(args: argparse.Namespace, result: Any) -> dict[str, Any]:
 def _run_mutation(args: argparse.Namespace) -> int:
     from cayu.cli._cloud_agent_api import CayuApiError
     from cayu.cli._control_plane_actions import _output_aliases_input, open_action_api
+    from cayu.cli.session import _safe_error
+    from cayu.knowledge._flag_settlement import KnowledgeSettlementRefused
 
     api = None
     try:

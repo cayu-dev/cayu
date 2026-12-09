@@ -19,7 +19,7 @@ import tempfile
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from cayu._dashboard_artifacts import (
     PARTS_NAME_PATTERN,
@@ -28,7 +28,9 @@ from cayu._dashboard_artifacts import (
     parts_tarball_name,
     validate_parts_tarball,
 )
-from cayu.runtime.checks import DiagnosticSeverity, ProjectDiagnostic
+
+if TYPE_CHECKING:
+    from cayu.runtime.checks import ProjectDiagnostic
 
 DEFAULT_DESTINATION = Path("web/vendor")
 _LOCKFILE = "web/package-lock.json"
@@ -202,6 +204,8 @@ def run_dashboard_parts(args: argparse.Namespace) -> int:
 
 def dashboard_parts_findings(root: Path) -> tuple[ProjectDiagnostic, ...]:
     """Warn when the web app's lockfile resolves the parts to another Cayu version."""
+
+    from cayu.runtime.checks import DiagnosticSeverity, ProjectDiagnostic
 
     lockfile = root / _LOCKFILE
     if not lockfile.is_file():

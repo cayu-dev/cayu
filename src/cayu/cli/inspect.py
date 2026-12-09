@@ -4,14 +4,14 @@ import argparse
 import asyncio
 import json
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from cayu.cli._check_keys import lent_memory_evidence_key, lent_memory_key_diagnostic
 from cayu.cli._output import add_output_options, output_destination
 from cayu.cli.project import ProjectError, build_project_app, project_context, resolve_project
-from cayu.cli.scaffold_check import check_scaffold_capabilities
-from cayu.runtime.checks import ProjectDiagnostic
-from cayu.runtime.manifest import APP_MANIFEST_SCHEMA_VERSION, AppManifest
+
+if TYPE_CHECKING:
+    from cayu.runtime.checks import ProjectDiagnostic
+    from cayu.runtime.manifest import AppManifest
 
 # The most fenced tasks `cayu inspect --fenced-tasks` lists.
 _FENCED_TASK_LIMIT = 200
@@ -63,6 +63,10 @@ def run_inspect(args: argparse.Namespace) -> int:
 
 
 def _run_inspect(args: argparse.Namespace) -> int:
+    from cayu.cli._check_keys import lent_memory_evidence_key
+    from cayu.cli.scaffold_check import check_scaffold_capabilities
+    from cayu.runtime.manifest import APP_MANIFEST_SCHEMA_VERSION
+
     try:
         project = resolve_project(args.target, command="cayu inspect")
         # Describing the app and reading its task store derive no memory evidence,
@@ -142,6 +146,8 @@ def _lent_key_notices(lent: bool, output_format: str) -> tuple[ProjectDiagnostic
     """Say when the app was built with a lent memory evidence key, so nobody takes it
     for a configured one: on stderr for a person, as a diagnostic in JSON."""
 
+    from cayu.cli._check_keys import lent_memory_key_diagnostic
+
     if not lent:
         return ()
     notice = lent_memory_key_diagnostic(deploy=False, command="cayu inspect")
@@ -170,6 +176,8 @@ def _print_json(
 def _inspect_retry_key(
     app: Any, retry_key: str, output_format: str, notices: tuple[ProjectDiagnostic, ...]
 ) -> int:
+    from cayu.runtime.manifest import APP_MANIFEST_SCHEMA_VERSION
+
     async def load() -> Any:
         try:
             if app.task_store is None or not app.task_store.supports_task_retry_keys:
@@ -227,6 +235,7 @@ def _inspect_retry_key(
 def _inspect_fenced_tasks(
     app: Any, output_format: str, notices: tuple[ProjectDiagnostic, ...]
 ) -> int:
+    from cayu.runtime.manifest import APP_MANIFEST_SCHEMA_VERSION
     from cayu.tasks.abandoned import (
         abandoned_task_settlement,
         has_cancellation_fence,

@@ -13,14 +13,10 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
 
 from cayu.cli._output import add_output_options, output_destination
-from cayu.runtime.request_costs import (
-    DEFAULT_REQUEST_COST_WINDOW_SECONDS,
-    MAX_REQUEST_COST_WINDOW_SECONDS,
-    RequestCostSummary,
-)
 
 if TYPE_CHECKING:
     from cayu.cli._read_targets import ReadTarget
+    from cayu.runtime.request_costs import RequestCostSummary
 
 CLI_SCHEMA_VERSION = "1"
 DEFAULT_SERVER_URL = "http://127.0.0.1:8000"
@@ -38,6 +34,8 @@ class DiagnosticsError(RuntimeError):
 
 
 def add_diagnostics_parser(subparsers: Any) -> None:
+    from cayu.runtime.request_costs import DEFAULT_REQUEST_COST_WINDOW_SECONDS
+
     parser = subparsers.add_parser(
         "diagnostics",
         help="Read live diagnostics from a running Cayu server.",
@@ -233,6 +231,8 @@ def _run_requests(args: argparse.Namespace) -> int:
 
 
 def duration_seconds(value: str) -> float:
+    from cayu.runtime.request_costs import MAX_REQUEST_COST_WINDOW_SECONDS
+
     match = _DURATION_PATTERN.fullmatch(value.strip())
     if match is None:
         raise argparse.ArgumentTypeError("duration must look like 90s, 5m, or 1h.")
@@ -280,6 +280,8 @@ def fetch_request_cost_summary(
     timeout_seconds: float = _REQUEST_TIMEOUT_SECONDS,
 ) -> RequestCostSummary:
     import httpx
+
+    from cayu.runtime.request_costs import RequestCostSummary
 
     headers = {"Accept": "application/json"}
     if authorization is not None:
@@ -336,6 +338,7 @@ def fetch_cloud_request_cost_summary(
     """
 
     from cayu.cli._cloud_agent_api import DEFAULT_WAKE_TIMEOUT_SECONDS, open_cloud_agent_api
+    from cayu.runtime.request_costs import RequestCostSummary
 
     name = application.strip()
     if not name:

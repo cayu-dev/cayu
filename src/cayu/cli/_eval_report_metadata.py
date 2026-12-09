@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from cayu.evals.reported import EvalReportOrigin
+if TYPE_CHECKING:
+    from cayu.evals.reported import EvalReportOrigin
 
 _FIELDS = (
     "provider",
@@ -31,6 +33,8 @@ def add_metadata_arguments(parser):
 
 
 def report_origin(args) -> EvalReportOrigin:
+    from cayu.evals.reported import EvalReportOrigin
+
     values = {}
     sources = {}
     if os.environ.get("GITHUB_ACTIONS") == "true":

@@ -9,7 +9,7 @@ import sys
 import time
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from cayu.cli._cloud_agent_api import CayuApiError
 from cayu.cli._output import (
@@ -24,27 +24,12 @@ from cayu.cli._read_targets import (
     add_read_target_options,
     run_read_command,
 )
-from cayu.cli._task_readers import (
-    MAX_TASK_PAGE,
-    MAX_TASK_SESSIONS,
-    ApiTaskReader,
-    TaskLatestRequest,
-    TaskListRequest,
-    TaskReader,
-    open_store_task_reader,
-)
-from cayu.cli.session import _redact_sensitive, print_timing_totals
-from cayu.sessions._event_loop_lag import event_loop_lag_text
-from cayu.sessions._label_filter_syntax import parse_label_filters
-from cayu.sessions._rollup import SessionTiming, add_session_timings
 from cayu.tasks._value_filters import TaskValueFilters
-from cayu.tasks.cancellation import (
-    TaskCancellationReconciliationEventType,
-    TaskRetryCancellationReconciliationEventType,
-)
-from cayu.tasks.queries import latest_tasks_key_path, task_input_key
 from cayu.tasks.records import TaskStatus
-from cayu.tasks.restart import WORKER_LOSS_FENCE_CODES
+
+if TYPE_CHECKING:
+    from cayu.cli._task_readers import TaskReader
+    from cayu.sessions._rollup import SessionTiming
 
 CLI_SCHEMA_VERSION = "1"
 # A retry series has at most 100 attempts (`TaskRetryPolicy.max_attempts`).
@@ -84,12 +69,6 @@ _WORKER_LOSS_EVIDENCE_PREFIXES = (
 _SESSION_RUN_EVIDENCE = frozenset(
     {WorkerLossEvidence.SESSION_INTERRUPTED, WorkerLossEvidence.TASK_ENDED}
 )
-_RECONCILED_EVENT_TYPES = frozenset(
-    {
-        TaskCancellationReconciliationEventType.RECONCILED.value,
-        TaskRetryCancellationReconciliationEventType.RECONCILED.value,
-    }
-)
 
 #: ``cayu task wait`` exit codes. 1 remains any other error and 2 an argparse usage error.
 EXIT_TASK_COMPLETED = 0
@@ -114,6 +93,8 @@ _ACTIONS = frozenset({"create", "graph-create", "block", "hold", "cancel", "resu
 
 def add_task_parser(subparsers: Any) -> None:
     """Register the ``cayu task`` command group."""
+
+    from cayu.cli._task_readers import MAX_TASK_PAGE
 
     task = subparsers.add_parser(
         "task",
@@ -495,6 +476,8 @@ _FINISHED_STATUSES = (
 
 
 def _latest_by_argument(value: str) -> str:
+    from cayu.tasks.queries import latest_tasks_key_path
+
     try:
         latest_tasks_key_path(value)
     except ValueError as exc:
@@ -528,6 +511,8 @@ def _value_filters(pairs: list[tuple[str, str]], flag: str) -> dict[str, str]:
 
 
 def run_task(args: argparse.Namespace) -> int:
+    from cayu.sessions._label_filter_syntax import parse_label_filters
+
     if args.task_command in _ACTIONS:
         from cayu.cli._control_plane_actions import run_action
 
@@ -583,6 +568,8 @@ async def _run_task_command(args: argparse.Namespace, target: ReadTarget) -> int
 def open_task_reader(target: ReadTarget) -> TaskReader:
     """The task reader for a resolved ``--sqlite``/``--postgres``/``--application``."""
 
+    from cayu.cli._task_readers import ApiTaskReader, open_store_task_reader
+
     if target.server_url is not None:
         from cayu.cli._cloud_agent_api import CayuApi
         from cayu.cli.diagnostics import read_authorization
@@ -609,6 +596,9 @@ def open_task_reader(target: ReadTarget) -> TaskReader:
 
 
 async def _list_tasks(args: argparse.Namespace, reader: TaskReader) -> int:
+    from cayu.cli._task_readers import TaskListRequest
+    from cayu.cli.session import _redact_sensitive
+
     rows = await reader.list_tasks(
         TaskListRequest(
             status=None if args.status is None else TaskStatus(args.status),
@@ -653,6 +643,10 @@ async def _list_tasks(args: argparse.Namespace, reader: TaskReader) -> int:
 
 
 async def _latest_tasks(args: argparse.Namespace, reader: TaskReader) -> int:
+    from cayu.cli._task_readers import TaskLatestRequest
+    from cayu.cli.session import _redact_sensitive
+    from cayu.tasks.queries import latest_tasks_key_path, task_input_key
+
     limit = args.limit or (1 if args.by is None else 50)
     rows = await reader.latest_tasks(
         TaskLatestRequest(
@@ -853,6 +847,9 @@ async def _wait_for_task(args: argparse.Namespace, reader: TaskReader) -> int:
 
 
 async def _task_payload(reader: TaskReader, task: dict[str, Any]) -> dict[str, Any]:
+    from cayu.cli._task_readers import MAX_TASK_SESSIONS
+    from cayu.cli.session import _redact_sensitive
+
     session_id = task.get("session_id")
     linked = await reader.task_session_ids(task)
     linked_ids, more = linked or ([], False)
@@ -893,6 +890,8 @@ async def _task_timing(
     (an Agent whose Cayu predates the link can't), and ``untimed_session_ids`` the sessions
     whose breakdown the source didn't report.
     """
+
+    from cayu.sessions._rollup import SessionTiming, add_session_timings
 
     timings: list[SessionTiming] = []
     untimed: list[str] = []
@@ -983,6 +982,8 @@ def cancellation_summary(task: dict[str, Any]) -> dict[str, Any] | None:
     ``error_code`` has ``fenced_by`` ``None`` once its task is settled.
     """
 
+    from cayu.tasks.restart import WORKER_LOSS_FENCE_CODES
+
     status = task.get("status")
     reason = task.get("status_reason")
     requested = status in _CANCELLATION_REQUEST_STATUSES and reason in _CANCELLATION_REQUEST_REASONS
@@ -1033,6 +1034,11 @@ def _worker_loss(task: dict[str, Any], reconciliation: dict[str, Any]) -> dict[s
     An application that settles a task itself may record other evidence (``other``).
     """
 
+    from cayu.tasks.cancellation import (
+        TaskCancellationReconciliationEventType,
+        TaskRetryCancellationReconciliationEventType,
+    )
+
     worker_id = _text(reconciliation.get("original_worker_id"))
     lease_expired_at = _text(reconciliation.get("original_lease_expires_at"))
     if worker_id is None or lease_expired_at is None:
@@ -1050,11 +1056,15 @@ def _worker_loss(task: dict[str, Any], reconciliation: dict[str, Any]) -> dict[s
     session_run = kind in _SESSION_RUN_EVIDENCE
     actor = _object(reconciliation.get("reconciled_by"))
     events = reconciliation.get("events")
+    reconciled_event_types = {
+        TaskCancellationReconciliationEventType.RECONCILED.value,
+        TaskRetryCancellationReconciliationEventType.RECONCILED.value,
+    }
     settled = next(
         (
             event
             for event in map(_object, events if isinstance(events, list) else ())
-            if event.get("type") in _RECONCILED_EVENT_TYPES
+            if event.get("type") in reconciled_event_types
         ),
         {},
     )
@@ -1230,6 +1240,8 @@ def task_progress_text(progress: dict[str, Any]) -> str:
 
 
 def _print_task(payload: dict[str, Any]) -> None:
+    from cayu.sessions._event_loop_lag import event_loop_lag_text
+
     task = payload["task"]
     fields = (
         "id",
@@ -1310,6 +1322,9 @@ def _print_task(payload: dict[str, Any]) -> None:
 
 
 def _print_task_timing(timing: object, task_id: str) -> None:
+    from cayu.cli._task_readers import MAX_TASK_SESSIONS
+    from cayu.cli.session import print_timing_totals
+
     if not isinstance(timing, dict):
         return
     data = cast("dict[str, Any]", timing)
@@ -1334,6 +1349,8 @@ def _print_task_timing(timing: object, task_id: str) -> None:
 
 
 def _page_limit(value: str) -> int:
+    from cayu.cli._task_readers import MAX_TASK_PAGE
+
     limit = _nonnegative_int(value)
     if not 1 <= limit < MAX_TASK_PAGE:
         raise argparse.ArgumentTypeError(f"must be between 1 and {MAX_TASK_PAGE - 1}")

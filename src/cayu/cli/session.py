@@ -12,56 +12,33 @@ import unicodedata
 from collections.abc import Callable
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
 
 from cayu._validation import compact_json_utf8_size
-from cayu.budgets.pricing import PriceBook, default_price_book, load_price_book
 from cayu.cli._output import add_output_options, output_destination, print_table, terminal_safe
-from cayu.cli._session_reader import (
-    OWNER_LOST_STATUSES,
-    SessionReader,
-    StoreSessionReader,
-    TranscriptEntry,
-    aggregate_usage_cli_payload,
-    owner_lost_sessions,
-)
-from cayu.cli._workflow_run import SessionUsage as WorkflowSessionUsage
-from cayu.cli._workflow_run import read_workflow_run, run_status, session_ended_at, step_times
-from cayu.cli.storage import _sanitize
 from cayu.cli.store_targets import (
     SessionStoreBackend,
     SessionStoreTarget,
     SessionStoreTargetError,
     resolve_session_store_target,
 )
-from cayu.events import EventType
-from cayu.events import _validate_custom_event_type as validate_custom_event_type
-from cayu.runtime.public_authority import public_authority_alias_codec_from_environment
-from cayu.sessions._call_inspection import InspectionWindow
-from cayu.sessions._call_inspection import redact_inspection_value as _redact_sensitive
-from cayu.sessions._call_inspection import truncate_utf8 as _truncate_utf8
-from cayu.sessions._event_loop_lag import event_loop_lag_text
-from cayu.sessions._rollup import (
-    RollupGroup,
-    SessionRollupQuery,
-    merge_groups,
-    rollup_grouping,
-    top_failure_kinds,
-)
-from cayu.sessions.event_queries import EventOrder, EventQuery
-from cayu.sessions.interactions import InteractionStatus
-from cayu.sessions.queries import SessionOrder, SessionQuery
-from cayu.sessions.records import EventRecord, SessionStatus
-from cayu.sessions.rollover import SessionRollover
-from cayu.sessions.store import SessionStore
-from cayu.sessions.transcript_queries import TranscriptQuery
-from cayu.storage import SQLiteSessionStore
-from cayu.storage import migrations as schema
-from cayu.storage._event_chain_heads import MAX_EVENT_CHAIN_HEADS_PAGE
+from cayu.sessions.records import SessionStatus
+
+if TYPE_CHECKING:
+    from cayu.budgets.pricing import PriceBook
+    from cayu.cli._session_reader import SessionReader, TranscriptEntry
+    from cayu.cli._workflow_run import SessionUsage as WorkflowSessionUsage
+    from cayu.events import EventType
+    from cayu.sessions._call_inspection import InspectionWindow
+    from cayu.sessions._rollup import RollupGroup
+    from cayu.sessions.queries import SessionQuery
+    from cayu.sessions.records import EventRecord
+    from cayu.sessions.rollover import SessionRollover
+    from cayu.sessions.store import SessionStore
 
 FORMAT_CHOICES = ("json", "table", "jsonl")
 CLI_SCHEMA_VERSION = "9"
@@ -80,9 +57,6 @@ EXIT_CHAIN_BROKEN = 5
 _UNFINISHED_SESSION_STATUSES = frozenset(
     {SessionStatus.PENDING.value, SessionStatus.RUNNING.value, SessionStatus.INTERRUPTING.value}
 )
-_UNFINISHED_INTERACTION_STATUSES = frozenset(
-    {InteractionStatus.ACTIVE.value, InteractionStatus.PAUSED.value}
-)
 
 
 class SessionOutputUnavailable(ValueError):
@@ -94,8 +68,18 @@ class SessionOutputUnavailable(ValueError):
         self.exit_code = exit_code
 
 
+def _redact_sensitive(value: Any, *, key: str | None = None) -> Any:
+    """Redact credentials and sensitive keys from a value before it is printed."""
+
+    from cayu.sessions._call_inspection import redact_inspection_value
+
+    return redact_inspection_value(value, key=key)
+
+
 def add_session_parser(subparsers: Any) -> None:
     """Register the singular ``cayu session`` command group."""
+
+    from cayu.storage._event_chain_heads import MAX_EVENT_CHAIN_HEADS_PAGE
 
     session = subparsers.add_parser(
         "session",
@@ -788,6 +772,8 @@ def run_session(args: argparse.Namespace) -> int:
 def _run_session(args: argparse.Namespace) -> int:
     """Run after the optional output destination owns stdout."""
 
+    from cayu.cli._session_reader import StoreSessionReader
+
     if args.session_command == "workspace":
         from cayu.cli._session_workspace import run_session_workspace
 
@@ -928,6 +914,7 @@ def _roll_over_cloud_session(args: argparse.Namespace) -> SessionRollover:
 
     from cayu.cli._cloud_agent_api import CayuApiError, CayuApiNotFound
     from cayu.cli._control_plane_actions import open_action_api
+    from cayu.sessions.rollover import SessionRollover
 
     try:
         api = open_action_api(args)
@@ -1102,6 +1089,7 @@ async def _delete_local_sessions(args: argparse.Namespace, body: dict[str, Any])
         resolve_project,
     )
     from cayu.sessions.bulk_deletion import delete_sessions
+    from cayu.sessions.queries import SessionQuery
 
     try:
         actor = ResolutionActor(
@@ -1405,6 +1393,8 @@ async def _run_session_command(
     args: argparse.Namespace,
     open_reader: Callable[[], SessionReader],
 ) -> int:
+    from cayu.cli._session_reader import StoreSessionReader
+
     reader = open_reader()
     try:
         if args.session_command == "list":
@@ -1478,6 +1468,10 @@ async def _run_session_command(
 
 
 def _open_read_only_store(target: SessionStoreTarget) -> SessionStore:
+    from cayu.runtime.public_authority import public_authority_alias_codec_from_environment
+    from cayu.storage import SQLiteSessionStore
+    from cayu.storage import migrations as schema
+
     if target.backend is SessionStoreBackend.SQLITE:
         if target.sqlite_path is None:
             raise AssertionError("Resolved SQLite target has no path.")
@@ -1500,6 +1494,9 @@ def _open_read_only_store(target: SessionStoreTarget) -> SessionStore:
 
 
 async def _list_sessions(args: argparse.Namespace, reader: SessionReader) -> int:
+    from cayu.cli._session_reader import StoreSessionReader
+    from cayu.sessions.queries import SessionOrder, SessionQuery
+
     labels = _parse_labels(args.label)
     local = isinstance(reader, StoreSessionReader)
     if args.price_book is not None and not (args.overview and local):
@@ -1564,6 +1561,8 @@ async def _list_sessions(args: argparse.Namespace, reader: SessionReader) -> int
 async def _list_owner_lost_sessions(
     args: argparse.Namespace, reader: SessionReader, query: SessionQuery
 ) -> int:
+    from cayu.cli._session_reader import OWNER_LOST_STATUSES, owner_lost_sessions
+
     if args.overview or args.offset or args.cursor is not None:
         raise ValueError("--owner-lost can't be combined with --overview, --offset or --cursor.")
     page = await owner_lost_sessions(
@@ -1675,6 +1674,9 @@ _ROLLUP_PAGE_SESSIONS = {"local": 200, "cloud": 25}
 
 
 async def _session_rollup(args: argparse.Namespace, reader: SessionReader) -> int:
+    from cayu.cli._session_reader import StoreSessionReader
+    from cayu.sessions._rollup import SessionRollupQuery, merge_groups
+
     page_size = _ROLLUP_PAGE_SESSIONS[
         "local" if isinstance(reader, StoreSessionReader) else "cloud"
     ]
@@ -1753,6 +1755,9 @@ async def _session_forks(args: argparse.Namespace, reader: SessionReader) -> int
 
 def _rollup_row(group: RollupGroup, *, priced: bool = True) -> dict[str, Any]:
     """One group's row; when the Agent priced nothing, every model call counts as unpriced."""
+
+    from cayu.cli._session_reader import aggregate_usage_cli_payload
+    from cayu.sessions._rollup import top_failure_kinds
 
     return {
         "key": group.key,
@@ -1864,6 +1869,8 @@ def _duration_text(milliseconds: int) -> str:
 
 
 async def _show_session(args: argparse.Namespace, reader: SessionReader) -> int:
+    from cayu.sessions._event_loop_lag import event_loop_lag_text
+
     payload = {
         "schema_version": CLI_SCHEMA_VERSION,
         **await reader.overview(args.session_id),
@@ -2045,6 +2052,8 @@ def _phase_work_text(phase: dict[str, Any]) -> str | None:
 
 
 async def _session_workflow(args: argparse.Namespace, reader: SessionReader) -> int:
+    from cayu.cli._workflow_run import read_workflow_run, run_status, session_ended_at, step_times
+
     pricing = _price_book(args)
     run = await read_workflow_run(
         reader,
@@ -2145,6 +2154,8 @@ async def _session_workflow(args: argparse.Namespace, reader: SessionReader) -> 
 
 
 def _workflow_usage_fields(usage: WorkflowSessionUsage | None, *, priced: bool) -> dict[str, Any]:
+    from cayu.cli._session_reader import aggregate_usage_cli_payload
+
     if usage is None:
         # A gated-loop item whose child a step row covers, or a child that wasn't found.
         return dict.fromkeys(
@@ -2313,6 +2324,8 @@ async def _session_interactions(args: argparse.Namespace, reader: SessionReader)
 
 
 async def _session_usage(args: argparse.Namespace, reader: SessionReader) -> int:
+    from cayu.cli._session_reader import aggregate_usage_cli_payload
+
     await reader.require_session(args.session_id)
     result = await reader.model_calls(
         args.session_id,
@@ -2373,6 +2386,8 @@ def _add_price_book_option(parser: argparse.ArgumentParser) -> None:
 
 
 def _price_book(args: argparse.Namespace) -> PriceBook:
+    from cayu.budgets.pricing import default_price_book, load_price_book
+
     if args.price_book is None:
         return default_price_book()
     try:
@@ -2417,6 +2432,8 @@ def _cost_total_text(cost: dict[str, str] | None, unpriced: int | None) -> str:
 
 
 def _inspection_window(args: argparse.Namespace) -> InspectionWindow:
+    from cayu.sessions._call_inspection import InspectionWindow
+
     return InspectionWindow(
         after_sequence=args.after_sequence,
         before_sequence=args.before_sequence,
@@ -2669,6 +2686,8 @@ def _runner_commands_cell(call: dict[str, Any]) -> str | None:
 
 
 async def _session_events(args: argparse.Namespace, reader: SessionReader) -> int:
+    from cayu.sessions.event_queries import EventOrder, EventQuery
+
     labels = _parse_labels(args.label)
     if args.session_id is None and args.task is None and not labels:
         raise ValueError("Give a session id, --task or --label.")
@@ -2742,6 +2761,8 @@ async def _session_events(args: argparse.Namespace, reader: SessionReader) -> in
 
 
 def _event_row(record: EventRecord, *, payload_limit: int | None) -> dict[str, Any]:
+    from cayu.sessions._call_inspection import truncate_utf8 as _truncate_utf8
+
     event = record.event
     payload_bytes = compact_json_utf8_size(event.payload)
     row: dict[str, Any] = {
@@ -2771,6 +2792,10 @@ async def _session_output(args: argparse.Namespace, reader: SessionReader) -> in
     """Print the last structured output validated in the session's latest (or the named)
     interaction: the answer to the request that started it."""
 
+    from cayu.events import EventType
+    from cayu.sessions.event_queries import EventOrder, EventQuery
+    from cayu.sessions.interactions import InteractionStatus
+
     session_id = args.session_id
     status = await reader.session_status(session_id)
     if status in _UNFINISHED_SESSION_STATUSES:
@@ -2783,7 +2808,7 @@ async def _session_output(args: argparse.Namespace, reader: SessionReader) -> in
     interaction_id = args.interaction_id or (latest[0]["interaction_id"] if latest else None)
     if latest and interaction_id == latest[0]["interaction_id"]:
         interaction_status = latest[0]["status"]
-        if interaction_status in _UNFINISHED_INTERACTION_STATUSES:
+        if interaction_status in {InteractionStatus.ACTIVE.value, InteractionStatus.PAUSED.value}:
             raise SessionOutputUnavailable(
                 "SESSION_NOT_FINISHED",
                 f"Session {session_id} hasn't finished: it is {status} and its latest "
@@ -2857,6 +2882,8 @@ async def _session_output(args: argparse.Namespace, reader: SessionReader) -> in
 
 
 async def _session_transcript(args: argparse.Namespace, reader: SessionReader) -> int:
+    from cayu.sessions.transcript_queries import TranscriptQuery
+
     await reader.require_session(args.session_id)
     page = await reader.query_transcript(
         TranscriptQuery(
@@ -2928,6 +2955,8 @@ def _transcript_row(
     sizes: bool,
     content_limit: int | None,
 ) -> dict[str, Any]:
+    from cayu.sessions._call_inspection import truncate_utf8 as _truncate_utf8
+
     serialized = {"role": entry.role, "content": entry.content}
     retained_parts = entry.content[:_MAX_TRANSCRIPT_SUMMARY_PARTS]
     part_sizes = [
@@ -2967,6 +2996,8 @@ def _transcript_row(
 
 
 def _message_preview(serialized: dict[str, Any], *, max_bytes: int) -> str:
+    from cayu.sessions._call_inspection import truncate_utf8 as _truncate_utf8
+
     previews: list[str] = []
     content = serialized["content"]
     for raw_part in content[:_MAX_TRANSCRIPT_SUMMARY_PARTS]:
@@ -3029,6 +3060,8 @@ def _window_instant(value: str) -> datetime:
 
 
 def _group_by_argument(value: str) -> str:
+    from cayu.sessions._rollup import rollup_grouping
+
     try:
         rollup_grouping(value)
     except ValueError as exc:
@@ -3132,6 +3165,8 @@ def _display_value(value: object) -> str:
 
 
 def _safe_error(message: str, dsn: str | None) -> str:
+    from cayu.cli.storage import _sanitize
+
     return message if dsn is None else _sanitize(message, dsn)
 
 
@@ -3203,6 +3238,9 @@ def _bounded_content_bytes(value: str, *, kind: str) -> int:
 
 
 def _event_types_argument(value: str) -> list[EventType | str]:
+    from cayu.events import EventType
+    from cayu.events import _validate_custom_event_type as validate_custom_event_type
+
     selected: list[EventType | str] = []
     for item in value.split(","):
         item = item.strip()

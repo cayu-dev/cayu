@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import argparse
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from cayu.budgets.pricing import PriceBook
-from cayu.cli._session_reader import SessionReader, aggregate_usage_cli_payload
-from cayu.sessions.fork_comparison import MAX_COMPARED_FORKS
+if TYPE_CHECKING:
+    from cayu.budgets.pricing import PriceBook
+    from cayu.cli._session_reader import SessionReader
 
 TABLE_HEADERS = (
     "session_id",
@@ -24,6 +24,11 @@ TABLE_HEADERS = (
     "paths",
     "verification",
 )
+
+
+# `cayu.sessions.fork_comparison.MAX_COMPARED_FORKS`, written out so building the parser
+# does not import the comparison; a test keeps them equal.
+HELP_MAX_COMPARED_FORKS = 200
 
 
 def add_session_forks_parser(
@@ -45,7 +50,7 @@ def add_session_forks_parser(
         "--limit",
         type=limit_type,
         default=50,
-        help=f"The most forks to show (at most {MAX_COMPARED_FORKS}).",
+        help=f"The most forks to show (at most {HELP_MAX_COMPARED_FORKS}).",
     )
     add_price_book_option(parser)
     add_output_options(parser)
@@ -55,6 +60,9 @@ async def session_forks_payload(
     args: argparse.Namespace, reader: SessionReader, pricing: PriceBook
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """The JSON payload and the table rows for one comparison, from any target."""
+
+    from cayu.cli._session_reader import aggregate_usage_cli_payload
+    from cayu.sessions.fork_comparison import MAX_COMPARED_FORKS
 
     if args.limit > MAX_COMPARED_FORKS:
         raise ValueError(f"--limit must be at most {MAX_COMPARED_FORKS}.")

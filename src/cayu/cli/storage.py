@@ -24,26 +24,21 @@ from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from glob import escape as glob_escape
 from pathlib import Path
-from typing import Any, TextIO, cast
+from typing import TYPE_CHECKING, Any, TextIO, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from cayu._filesystem_lock import cooperative_path_lock
 from cayu._version import package_version
-from cayu.build_provenance import current_runtime_build_provenance
 from cayu.cli._output import add_output_options, terminal_safe
-from cayu.cli._storage_projection_checks import add_check_trace_parser, run_check_trace
 from cayu.cli.store_targets import (
     SessionStoreBackend,
     SessionStoreTargetError,
     resolve_session_store_target,
 )
-from cayu.runtime.public_authority import public_authority_alias_codec_from_environment
-from cayu.sessions.exports import SessionExportLimits
-from cayu.storage import _disk_space as disk_space
-from cayu.storage import _sqlite_connection as sqlite_connection
-from cayu.storage import _sqlite_support as sqlite_support
-from cayu.storage import jsonl_export, migration_authority
-from cayu.storage import migrations as schema
+
+if TYPE_CHECKING:
+    from cayu.sessions.exports import SessionExportLimits
+    from cayu.storage import migrations as schema
 
 _SUBCOMMANDS = (
     ("status", "Show the database schema revision and any pending migrations."),
@@ -78,6 +73,9 @@ _RFC3339_UTC_TIMESTAMP = re.compile(
 
 def add_storage_parser(subparsers: Any) -> None:
     """Register the ``storage`` command group on an argparse subparsers object."""
+
+    from cayu.cli._storage_projection_checks import add_check_trace_parser
+
     storage = subparsers.add_parser(
         "storage",
         help="Inspect, migrate, and export Cayu storage.",
@@ -269,6 +267,10 @@ def _add_reset_aliases_parser(inner: Any) -> None:
 
 def run_storage(args: argparse.Namespace) -> int:
     """Dispatch a parsed ``storage`` invocation; return a process exit code."""
+
+    from cayu.cli._storage_projection_checks import run_check_trace
+    from cayu.storage import migrations as schema
+
     if args.storage_command == "reset-aliases":
         return _reset_aliases(args)
     try:
@@ -651,6 +653,8 @@ def _status_payload(
     target_source: str,
     migration: dict[str, object] | None = None,
 ) -> dict[str, Any]:
+    from cayu.storage import migrations as schema
+
     pending = schema.pending(state.revision)
     payload: dict[str, Any] = {
         "schema_version": "1",
@@ -688,6 +692,8 @@ def _assess_migration(
     its path, not the partially advanced live revision, decides which breaking
     acknowledgements the resuming invocation must repeat.
     """
+
+    from cayu.storage import migrations as schema
 
     assessment: dict[str, object] = {
         "need": "up_to_date",
@@ -809,6 +815,8 @@ def _print_status(
     *,
     stream: TextIO,
 ) -> None:
+    from cayu.storage import migrations as schema
+
     if state.revision == schema.UNINITIALIZED:
         print(f"{backend} ({target}): uninitialized — no Cayu schema yet", file=stream)
     else:
@@ -834,6 +842,9 @@ def _print_status(
 
 
 def _status(args: argparse.Namespace) -> int:
+    from cayu.runtime.public_authority import public_authority_alias_codec_from_environment
+    from cayu.storage import migrations as schema
+
     if args.sqlite is not None:
         path = Path(args.sqlite)
         state = _read_sqlite_schema_state(path)
@@ -915,6 +926,8 @@ def _status(args: argparse.Namespace) -> int:
 
 
 def _pending_receipt_input_state(receipt: dict[str, object]) -> schema.SchemaState:
+    from cayu.storage import migrations as schema
+
     revision = receipt.get("input_revision")
     compatible_from = receipt.get("input_compatible_from")
     if type(revision) is not int or type(compatible_from) is not int:
@@ -924,6 +937,9 @@ def _pending_receipt_input_state(receipt: dict[str, object]) -> schema.SchemaSta
 
 def _sqlite_input_empty(path: Path, state: schema.SchemaState) -> bool:
     """Whether a SQLite target has no Cayu schema at all (nothing to back up)."""
+
+    from cayu.storage import _sqlite_connection as sqlite_connection
+    from cayu.storage import migrations as schema
 
     if state.revision != schema.UNINITIALIZED:
         return False
@@ -943,6 +959,8 @@ def _sqlite_input_empty(path: Path, state: schema.SchemaState) -> bool:
 async def _postgres_input_empty(cur: Any, state: schema.SchemaState) -> bool:
     """Whether a Postgres target has no Cayu relation in its current schema."""
 
+    from cayu.storage import migrations as schema
+
     if state.revision != schema.UNINITIALIZED:
         return False
     await cur.execute(
@@ -957,6 +975,8 @@ async def _postgres_input_empty(cur: Any, state: schema.SchemaState) -> bool:
 
 
 def _table_prefix_pattern() -> str:
+    from cayu.storage import migrations as schema
+
     escaped = schema.TABLE_PREFIX.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return f"{escaped}%"
 
@@ -965,6 +985,9 @@ def _run_postgres(run: Any, args: argparse.Namespace) -> Any:
     """Run a postgres coroutine, converting connection errors to a clean,
     DSN-redacted stderr message (``None`` signals failure). Schema-compatibility
     errors propagate to the top-level handler unchanged."""
+
+    from cayu.storage import migrations as schema
+
     try:
         return asyncio.run(run())
     except schema.SchemaError:
@@ -1035,7 +1058,12 @@ def _migrate_sqlite_locked(
     pending_receipt_path: Path,
     durable_receipt_path: Path,
 ) -> int:
-    from cayu.storage import SQLiteSessionStore
+    from cayu.build_provenance import current_runtime_build_provenance
+    from cayu.runtime.public_authority import public_authority_alias_codec_from_environment
+    from cayu.storage import SQLiteSessionStore, migration_authority
+    from cayu.storage import _sqlite_connection as sqlite_connection
+    from cayu.storage import _sqlite_support as sqlite_support
+    from cayu.storage import migrations as schema
 
     if path.is_symlink():
         raise ValueError("SQLite migration target must not be a symbolic link.")
@@ -1276,6 +1304,11 @@ def _migrate_sqlite_locked(
 
 
 def _migrate_postgres(args: argparse.Namespace) -> int:
+    from cayu.build_provenance import current_runtime_build_provenance
+    from cayu.runtime.public_authority import public_authority_alias_codec_from_environment
+    from cayu.storage import migration_authority
+    from cayu.storage import migrations as schema
+
     if args.backup is not None:
         raise ValueError("--backup is only valid with --sqlite.")
     if _backup_dir_arg(args) is not None:
@@ -1473,6 +1506,8 @@ def _migration_progress(
     database itself has reached that revision.
     """
 
+    from cayu.storage import migrations as schema
+
     if not getattr(args, "progress", False):
         return contextlib.nullcontext()
     staged = backend == "sqlite"
@@ -1511,6 +1546,11 @@ def _preflight_sqlite_migration(
     codec: Any,
     args: argparse.Namespace,
 ) -> schema.SchemaState:
+    from cayu.storage import _sqlite_connection as sqlite_connection
+    from cayu.storage import _sqlite_support as sqlite_support
+    from cayu.storage import migration_authority
+    from cayu.storage import migrations as schema
+
     if not path.exists():
         state = schema.SchemaState(
             revision=schema.UNINITIALIZED,
@@ -1542,6 +1582,8 @@ def _validate_breaking_acknowledgements(
     planned: tuple[schema.Revision, ...],
     acknowledged: list[int],
 ) -> None:
+    from cayu.storage import migrations as schema
+
     required = (
         ()
         if state.revision == schema.UNINITIALIZED
@@ -1573,6 +1615,8 @@ def _validate_recall_reset_input(
     planned: tuple[schema.Revision, ...],
     requested: bool,
 ) -> None:
+    from cayu.storage import migrations as schema
+
     if not requested:
         return
     if not (69 <= state.revision < 73 and any(revision.revision == 73 for revision in planned)):
@@ -1591,6 +1635,8 @@ async def _preflight_postgres_migration(
     """Run every read-only migration check before the first schema write."""
 
     from cayu.storage import _postgres_base as postgres_base
+    from cayu.storage import migration_authority
+    from cayu.storage import migrations as schema
 
     planned = schema.validate_migration_input(state)
     _validate_breaking_acknowledgements(state, planned, args.acknowledge_breaking)
@@ -1776,6 +1822,8 @@ def _validate_postgres_migration_receipt(
     target: str,
     operation_sha256: str,
 ) -> dict[str, object]:
+    from cayu.storage import migrations as schema
+
     receipt = dict(value)
     recorded_digest = receipt.pop("receipt_sha256", None)
     calculated_digest = hashlib.sha256(
@@ -1811,6 +1859,10 @@ def _validate_postgres_migration_receipt(
 
 
 def _read_sqlite_schema_state(path: Path) -> schema.SchemaState:
+    from cayu.storage import _sqlite_connection as sqlite_connection
+    from cayu.storage import _sqlite_support as sqlite_support
+    from cayu.storage import migrations as schema
+
     if not path.exists():
         return schema.SchemaState(revision=schema.UNINITIALIZED, compatible_from=0)
     connection = sqlite_connection.connect(path, read_only=True)
@@ -1829,6 +1881,8 @@ def _recover_sqlite_migration_receipt(
     output_format: str,
     output: str | None,
 ) -> int | dict[str, object] | None:
+    from cayu.storage import migrations as schema
+
     existing = tuple(
         receipt_path
         for receipt_path in (pending_receipt_path, durable_receipt_path)
@@ -2004,6 +2058,8 @@ def _require_sqlite_migration_space(
 ) -> None:
     """Refuse a SQLite migration whose backup and migrated copy may not fit on disk."""
 
+    from cayu.storage import _disk_space as disk_space
+
     if args.backup is not None:
         backup_directory = Path(args.backup).parent
     else:
@@ -2038,6 +2094,9 @@ def _require_sqlite_migration_space(
 
 
 def _sqlite_alias_backfill_pending(path: Path, codec: Any) -> bool:
+    from cayu.storage import _sqlite_connection as sqlite_connection
+    from cayu.storage import migration_authority
+
     connection = sqlite_connection.connect(path, read_only=True)
     try:
         return migration_authority.sqlite_public_authority_backfill_pending(connection, codec)
@@ -2154,6 +2213,8 @@ def _sqlite_migration_lock(path: Path, source_existed: bool) -> Iterator[None]:
 
 
 def _write_sqlite_snapshot(source: Path | None, destination: Path) -> None:
+    from cayu.storage import _sqlite_connection as sqlite_connection
+
     target = sqlite3.connect(destination)
     try:
         if source is None:
@@ -2173,6 +2234,9 @@ def _write_sqlite_snapshot(source: Path | None, destination: Path) -> None:
 def _validate_sqlite_migration_result(
     path: Path,
 ) -> tuple[schema.SchemaState, dict[str, object]]:
+    from cayu.storage import _sqlite_connection as sqlite_connection
+    from cayu.storage import _sqlite_support as sqlite_support
+
     connection = sqlite_connection.connect(path, read_only=True)
     try:
         state = sqlite_support.read_schema_state(connection)
@@ -2250,6 +2314,8 @@ def _migration_receipt(
     migration_inputs: dict[str, object],
     operation_sha256: str | None = None,
 ) -> dict[str, object]:
+    from cayu.storage import migrations as schema
+
     migration_identity = {
         "backend": backend,
         "latest_revision": schema.LATEST_REVISION,
@@ -2458,6 +2524,9 @@ class _JsonArrayStream:
 
 
 def _export(args: argparse.Namespace) -> int:
+    from cayu.sessions.exports import SessionExportLimits
+    from cayu.storage import migrations as schema
+
     overrides = {
         field: value
         for field, value in (
@@ -2637,6 +2706,7 @@ def _prune_policy(args: argparse.Namespace) -> Any:
 def _eval_store_for(session_store: Any) -> Any:
     """The eval store that shares the session store's target, as the control plane uses."""
 
+    from cayu.storage import migrations as schema
     from cayu.storage.postgres import PostgresSessionStore
     from cayu.storage.sqlite import SQLiteSessionStore
 
@@ -2660,6 +2730,7 @@ async def _close_quietly(store: Any) -> None:
 
 def _prune(args: argparse.Namespace) -> int:
     from cayu.runtime.storage_retention import apply_storage_retention
+    from cayu.storage import migrations as schema
 
     if getattr(args, "vacuum", False) and not args.apply:
         raise ValueError("--vacuum requires --apply.")
@@ -2763,6 +2834,8 @@ def vacuum_sqlite_database(path: Path, *, busy_timeout_ms: int = 30_000) -> dict
     finishes, so writers wait up to ``busy_timeout_ms``.
     """
 
+    from cayu.storage import _disk_space as disk_space
+
     if not path.is_file():
         raise RuntimeError(f"SQLite database not found for VACUUM: {path}")
     before = disk_space.sqlite_file_set_bytes(path)
@@ -2860,6 +2933,8 @@ def _render_prune(
 async def _export_sessions(
     store: Any, *, stream: TextIO, output_format: str, limits: SessionExportLimits | None = None
 ) -> int:
+    from cayu.storage import jsonl_export
+
     if output_format == "jsonl":
         return await jsonl_export.export_sessions(store, stream=stream, limits=limits)
     adapter = _JsonArrayStream(stream)
@@ -2869,6 +2944,8 @@ async def _export_sessions(
 
 
 async def _export_tasks(store: Any, *, stream: TextIO, output_format: str) -> int:
+    from cayu.storage import jsonl_export
+
     if output_format == "jsonl":
         return await jsonl_export.export_tasks(store, stream=stream)
     adapter = _JsonArrayStream(stream)
@@ -2899,6 +2976,9 @@ async def _ensure_store_ready_for_export(store: Any) -> None:
 
 
 def _session_store(args: argparse.Namespace, *, read_only: bool = False) -> Any:
+    from cayu.runtime.public_authority import public_authority_alias_codec_from_environment
+    from cayu.storage import migrations as schema
+
     # Export reads; validate (don't create) so it never mutates the database.
     # ``read_only`` also skips alias-key reconciliation, for pure checks.
     if args.sqlite is not None:
@@ -2921,6 +3001,8 @@ def _session_store(args: argparse.Namespace, *, read_only: bool = False) -> Any:
 
 
 def _task_store(args: argparse.Namespace) -> Any:
+    from cayu.storage import migrations as schema
+
     if args.sqlite is not None:
         from cayu.storage import SQLiteTaskStore
 

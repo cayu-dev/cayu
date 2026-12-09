@@ -40,7 +40,6 @@ from uuid import uuid4
 from cayu.cli._cloud_agent_api import CayuApi, CayuApiError, CayuApiNotFound, add_wake_options
 from cayu.cli._output import add_output_options, note, terminal_safe
 from cayu.cli._read_targets import _positive_seconds
-from cayu.cli._session_start import _failure_text
 
 if TYPE_CHECKING:
     from cayu.cli._cloud_agent_call import AgentSignIn
@@ -516,6 +515,8 @@ class _Run:
         self.failure: str | None = None
 
     def observe(self, frame: dict[str, Any] | None) -> None:
+        from cayu.cli._session_start import _failure_text
+
         if frame is None:
             return
         data = frame["data"] if isinstance(frame.get("data"), dict) else {}
@@ -646,6 +647,8 @@ def _admitted_interaction(api: CayuApi, session_id: str, operation: str | None) 
 
 
 def _failure(api: CayuApi, session_id: str) -> str:
+    from cayu.cli._session_start import _failure_text
+
     try:
         failed = _events(api, session_id, "session.failed", 1)
     except CayuApiError:

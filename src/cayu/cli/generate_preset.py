@@ -30,7 +30,6 @@ from cayu.cli._generator_transaction import (
     generator_planning_guard,
     recover_generator_transaction,
 )
-from cayu.cli._output import add_output_options
 from cayu.cli.generate import (
     GENERATOR_PLAN_SCHEMA_VERSION,
     GeneratorApplyError,
@@ -54,8 +53,6 @@ from cayu.cli.scaffold_check import _scaffold_contract
 from cayu.cli.scaffold_ci import generated_ci_choice
 from cayu.cli.scaffold_convention import _creation_command, local_database_path
 from cayu.cli.scaffold_plan import (
-    ADAPTERS,
-    PRESETS,
     ApplicationPlan,
     ScaffoldPlanError,
     declared_capabilities,
@@ -92,55 +89,6 @@ class PresetConversionPlan(BaseModel):
     conflicts: tuple[dict[str, str], ...] = ()
     notes: tuple[str, ...] = ()
     verification_commands: tuple[str, ...] = ()
-
-
-def add_preset_parser(generators: argparse._SubParsersAction) -> None:
-    parser = generators.add_parser(
-        "preset",
-        help="Convert this scaffolded project to another preset, such as coding with Docker.",
-        description=(
-            "Convert this scaffolded project to another preset with the same templates "
-            "`cayu new` uses. Files you changed are never overwritten: they are reported "
-            "as conflicts and nothing is written. Use `--dry-run` to review the plan."
-        ),
-    )
-    parser.add_argument(
-        "preset",
-        choices=tuple(spec.name for spec in PRESETS),
-        help="Target preset.",
-    )
-    parser.add_argument(
-        "--execution",
-        choices=tuple(spec.name for spec in ADAPTERS if spec.kind == "execution"),
-        help="Target execution adapter (default: the project's declared execution).",
-    )
-    parser.add_argument(
-        "--provider",
-        choices=tuple(spec.name for spec in ADAPTERS if spec.kind == "provider"),
-        help="Target provider adapter (default: the project's declared provider).",
-    )
-    parser.add_argument(
-        "--with",
-        dest="with_capabilities",
-        action="append",
-        default=[],
-        metavar="CAPABILITY",
-        help="Enable a maintained optional capability, as with `cayu new`.",
-    )
-    parser.add_argument(
-        "--without",
-        dest="without_capabilities",
-        action="append",
-        default=[],
-        metavar="CAPABILITY",
-        help="Turn off a default capability of the target preset, as with `cayu new`.",
-    )
-    parser.add_argument(
-        "--agent-name",
-        help="Registered first-agent name (default: the name in agents/agent.py).",
-    )
-    parser.add_argument("--dry-run", action="store_true", help="Plan without writes.")
-    add_output_options(parser)
 
 
 def run_generate_preset(args: argparse.Namespace) -> int:

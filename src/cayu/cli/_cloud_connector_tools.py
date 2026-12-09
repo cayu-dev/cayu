@@ -14,15 +14,16 @@ import argparse
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient
 from cayu.cli._cloud_reference import APPLICATION_HELP
 from cayu.cli._cloud_settings import _cell, _table
 from cayu.cli._json_inputs import json_object_file
-from cayu.connections import _tool_catalog
-from cayu.connections._tool_catalog import Catalog, ConnectorToolsError
+
+if TYPE_CHECKING:
+    from cayu.connections._tool_catalog import Catalog
 
 
 def add_connector_tools_parser(
@@ -76,6 +77,8 @@ def add_run_tool_parser(actions: argparse._SubParsersAction[argparse.ArgumentPar
 def connector_tools_command(
     arguments: argparse.Namespace, client: CloudApiClient
 ) -> dict[str, Any]:
+    from cayu.connections import _tool_catalog
+
     catalog = _catalog(client, arguments.toolset)
     _tool_catalog.save(_tool_catalog.cache_path(catalog.toolset), catalog.document)
     outcome: dict[str, Any] = {"operation": "connectors.tools", "result": dict(catalog.document)}
@@ -106,6 +109,9 @@ def run_tool_command(
 
 
 def _catalog(client: CloudApiClient, toolset: str) -> Catalog:
+    from cayu.connections import _tool_catalog
+    from cayu.connections._tool_catalog import ConnectorToolsError
+
     if not _tool_catalog.TOOLSET_PATTERN.fullmatch(toolset):
         raise ValueError(f"{toolset!r} isn't a toolset id.")
     document = client.request("GET", f"/v1/connector-tools/{toolset}")

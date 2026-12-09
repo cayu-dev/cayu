@@ -14,11 +14,16 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, ParamSpec, TypeVar
+from typing import Literal, ParamSpec, TypeVar
 
 from pydantic import BaseModel, ConfigDict
 
 from cayu.agents import AgentAuthoringState
+from cayu.cli._generate_arguments import (
+    SLICE_APPLICATION_ENVIRONMENT,
+    SLICE_NO_ENVIRONMENT,
+)
+from cayu.cli._generate_arguments import add_generate_parser as add_generate_parser
 from cayu.cli._generator_transaction import (
     GeneratorTransactionEdit,
     GeneratorTransactionError,
@@ -31,7 +36,7 @@ from cayu.cli._generator_transaction import (
     recover_generator_transaction,
     validate_generator_transaction_collection_bounds,
 )
-from cayu.cli._output import add_output_options, output_destination
+from cayu.cli._output import output_destination
 from cayu.cli.project import ProjectError, resolve_project
 from cayu.cli.scaffold import (
     GENERATED_AGENT_CONFIG_END,
@@ -50,9 +55,6 @@ from cayu.runtime.manifest import APP_MANIFEST_SCHEMA_VERSION
 
 _IDENTIFIER_RE = re.compile(r"[a-z][a-z0-9_]*")
 GENERATOR_PLAN_SCHEMA_VERSION = APP_MANIFEST_SCHEMA_VERSION
-# `cayu generate slice --environment` values that are not environment names.
-SLICE_NO_ENVIRONMENT = "none"
-SLICE_APPLICATION_ENVIRONMENT = "default"
 _P = ParamSpec("_P")
 _PlanT = TypeVar("_PlanT", bound="GeneratorPlan | ServiceContextMigrationPlan")
 
@@ -141,89 +143,6 @@ def _guarded_generator_plan(
             return function(*args, **kwargs)
 
     return guarded
-
-
-def add_generate_parser(subparsers: Any) -> None:
-    parser = subparsers.add_parser(
-        "generate",
-        help="Plan or add reviewable generated Cayu application slices.",
-        description=(
-            "Plan or add reviewable generated Cayu application slices. "
-            "Use `--dry-run` to inspect the plan without writing files."
-        ),
-    )
-    generators = parser.add_subparsers(dest="generate_command", required=True)
-    slice_parser = generators.add_parser(
-        "slice",
-        help="Add one agent, typed tool, runtime test, and trajectory eval.",
-        description=(
-            "Add one agent, typed tool, runtime test, and trajectory eval. "
-            "Finish the generated tracer bullet, then run its verification commands."
-        ),
-    )
-    slice_parser.add_argument("name", help="snake_case agent/slice name.")
-    slice_parser.add_argument("--tool", required=True, help="snake_case tool name.")
-    slice_parser.add_argument(
-        "--effect",
-        choices=("none", "idempotent", "external"),
-        required=True,
-        help="Declared ToolEffect. See `cayu guide tool-effects` for the decision table.",
-    )
-    slice_parser.add_argument(
-        "--environment",
-        default=SLICE_NO_ENVIRONMENT,
-        metavar="NAME",
-        help=(
-            "Environment the new agent's runs use when a request names none: "
-            f"'{SLICE_NO_ENVIRONMENT}' (default) registers it with NO_ENVIRONMENT, so "
-            "this tool-only agent gets no workspace, runner or sandbox; "
-            f"'{SLICE_APPLICATION_ENVIRONMENT}' keeps the application default "
-            "environment; any other value names a registered environment."
-        ),
-    )
-    slice_parser.add_argument("--dry-run", action="store_true", help="Plan without writes.")
-    add_output_options(slice_parser)
-    tool_parser = generators.add_parser(
-        "tool",
-        help="Attach the first generated tool tracer bullet to the starter agent.",
-        description=(
-            "Attach the first generated tool tracer bullet to the starter agent. "
-            "Finish its domain behavior, then run `cayu check`."
-        ),
-    )
-    tool_parser.add_argument("name", help="snake_case tool name.")
-    tool_parser.add_argument(
-        "--agent",
-        required=True,
-        help="Existing scaffolded starter agent name.",
-    )
-    tool_parser.add_argument(
-        "--effect",
-        choices=("none", "idempotent", "external"),
-        required=True,
-        help="Declared ToolEffect. See `cayu guide tool-effects` for the decision table.",
-    )
-    tool_parser.add_argument("--dry-run", action="store_true", help="Plan without writes.")
-    add_output_options(tool_parser)
-    service_context_parser = generators.add_parser(
-        "service-context",
-        help="Migrate a generated maintained service to Cayu project context assembly.",
-        description=(
-            "Safely add the framework-owned project_context pass-through required for "
-            "zero-code Developer dashboard features. Customized factories receive manual "
-            "guidance."
-        ),
-    )
-    service_context_parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Plan without writes.",
-    )
-    add_output_options(service_context_parser)
-    # Imported here: generate_preset builds on this module's plan models.
-    from cayu.cli.generate_preset import add_preset_parser
-
-    add_preset_parser(generators)
 
 
 def run_generate(args: argparse.Namespace) -> int:

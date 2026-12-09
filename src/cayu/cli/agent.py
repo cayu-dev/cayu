@@ -5,25 +5,10 @@ import asyncio
 import json
 from hashlib import sha256
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from cayu.snapshots.base import (
-    AgentSnapshotAccess,
-    AgentSnapshotRef,
-    AgentSnapshotRetentionClass,
-    AgentSnapshotSubject,
-    SQLiteAgentSnapshotStore,
-)
-from cayu.snapshots.bundles import (
-    AgentBundleCoordinator,
-    AgentBundleError,
-    AgentSnapshotProfile,
-    FileSystemAgentSnapshotObjectStore,
-)
-from cayu.snapshots.containers import (
-    inspect_agent_bundle_container,
-    pack_agent_bundle,
-    unpack_agent_bundle_container,
-)
+if TYPE_CHECKING:
+    from cayu.snapshots.base import AgentSnapshotSubject
 
 _SUBJECT_DOCUMENT_MAX_BYTES = 64 * 1024
 
@@ -51,6 +36,9 @@ def _derived_operation_id(kind: str, material: dict[str, str]) -> str:
 
 
 def _load_subject(path: Path) -> AgentSnapshotSubject:
+    from cayu.snapshots.base import AgentSnapshotSubject
+    from cayu.snapshots.bundles import AgentBundleError
+
     with path.open("rb") as stream:
         document = stream.read(_SUBJECT_DOCUMENT_MAX_BYTES + 1)
     if len(document) > _SUBJECT_DOCUMENT_MAX_BYTES:
@@ -59,6 +47,9 @@ def _load_subject(path: Path) -> AgentSnapshotSubject:
 
 
 def add_agent_parser(subparsers: argparse._SubParsersAction) -> None:
+    from cayu.snapshots.base import AgentSnapshotRetentionClass
+    from cayu.snapshots.bundles import AgentSnapshotProfile
+
     agent = subparsers.add_parser(
         "agent",
         help="Manage portable Cayu agents.",
@@ -196,6 +187,13 @@ def _print_inspection(inspection, *, as_json: bool) -> None:
 
 
 async def _export_container(args: argparse.Namespace) -> int:
+    from cayu.snapshots.base import AgentSnapshotAccess, AgentSnapshotRef, SQLiteAgentSnapshotStore
+    from cayu.snapshots.bundles import (
+        AgentBundleCoordinator,
+        AgentSnapshotProfile,
+        FileSystemAgentSnapshotObjectStore,
+    )
+
     output = args.output.resolve()
     access = AgentSnapshotAccess(
         snapshot=AgentSnapshotRef(snapshot_root=args.snapshot_root),
@@ -226,6 +224,9 @@ async def _export_container(args: argparse.Namespace) -> int:
 
 
 async def _import_container(args: argparse.Namespace) -> int:
+    from cayu.snapshots.base import AgentSnapshotRetentionClass, SQLiteAgentSnapshotStore
+    from cayu.snapshots.bundles import AgentBundleCoordinator, FileSystemAgentSnapshotObjectStore
+
     source = args.source.resolve()
     subject_path = args.subject.resolve()
     subject = _load_subject(subject_path)
@@ -255,6 +256,13 @@ async def _import_container(args: argparse.Namespace) -> int:
 
 
 def run_agent(args: argparse.Namespace) -> int:
+    from cayu.snapshots.bundles import AgentBundleError
+    from cayu.snapshots.containers import (
+        inspect_agent_bundle_container,
+        pack_agent_bundle,
+        unpack_agent_bundle_container,
+    )
+
     if args.agent_command != "bundle":
         raise RuntimeError(f"unsupported agent command: {args.agent_command}")
     try:

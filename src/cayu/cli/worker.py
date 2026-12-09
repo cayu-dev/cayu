@@ -15,49 +15,26 @@ from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
-from cayu.applications import CayuApp
-from cayu.approvals.authorization_grant_hosting import (
-    STARTUP_RECONCILIATION_SECONDS,
-    reconcile_hosted_tool_authorization_grants,
-)
-from cayu.cli._process_logging import configure_process_logging
 from cayu.cli._targets import TargetResolutionError, load_target
-from cayu.cli._worker_drain import DrainRequest, drain_notice, watch_cloud_drain
+from cayu.cli._worker_drain import DrainRequest, watch_cloud_drain
 from cayu.cli.project import (
     _discover_configured_project,
     build_project_app,
     close_project_app,
     project_context,
 )
-from cayu.cli.project_control_plane import project_eval_worker
-from cayu.runtime._process_workers import (
-    ProcessWorkerCommand,
-    available_cpu_count,
-    positive_process_count,
-    process_worker_environment,
-    supervise_process_workers,
-    supervisor_watchdog,
-    watch_supervisor,
-)
+from cayu.runtime._process_workers import available_cpu_count, supervise_process_workers
 from cayu.runtime.orphaned_sessions import (
     DEFAULT_ORPHANED_SESSION_INACTIVE_AFTER_SECONDS,
-    DEFAULT_ORPHANED_SESSION_RECONCILE_INTERVAL_SECONDS,
     run_orphaned_session_reconciliation,
 )
-from cayu.tasks.abandoned import (
-    CLOUD_EXIT_SETTLEMENT_ENV,
-    MAX_ABANDONED_RESTARTS_ENV,
-    RECONCILE_ABANDONED_AFTER_ENV,
-    RESTART_ABANDONED_ENV,
-    cloud_exit_settlement_enabled,
-)
-from cayu.tasks.records import TASK_MAX_RESTARTS_LIMIT
-from cayu.tasks.until_idle import TaskWorkerIdleResult, _worker_until_idle_requested
 
 if TYPE_CHECKING:
+    from cayu.applications import CayuApp
     from cayu.cli._worker_evals import WorkerEvals
     from cayu.project_control_plane import ProjectControlPlaneContext
     from cayu.server.evals_worker import EvalRunCoordinator
+    from cayu.tasks.until_idle import TaskWorkerIdleResult
 
 # A worker that used its whole grace still lets the app seal and report.
 _MIN_APP_SHUTDOWN_SECONDS = 0.1
@@ -157,6 +134,8 @@ def parse_worker_arguments(arguments: Sequence[str]) -> argparse.Namespace:
 def add_worker_arguments(parser: argparse.ArgumentParser) -> None:
     """Add the `cayu worker` arguments to `parser`."""
 
+    from cayu.runtime.orphaned_sessions import DEFAULT_ORPHANED_SESSION_RECONCILE_INTERVAL_SECONDS
+
     parser.add_argument("name", help="Worker name from [tool.cayu.workers].")
     parser.add_argument(
         "--processes",
@@ -248,11 +227,23 @@ def add_worker_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def run_worker(args: argparse.Namespace) -> int:
+    from cayu.runtime._process_workers import supervisor_watchdog
+
     with supervisor_watchdog(args.shutdown_grace_seconds):
         return _run_worker(args)
 
 
 def _run_worker(args: argparse.Namespace) -> int:
+    from cayu.cli._process_logging import configure_process_logging
+    from cayu.runtime._process_workers import ProcessWorkerCommand, process_worker_environment
+    from cayu.runtime.orphaned_sessions import DEFAULT_ORPHANED_SESSION_RECONCILE_INTERVAL_SECONDS
+    from cayu.tasks.abandoned import (
+        CLOUD_EXIT_SETTLEMENT_ENV,
+        MAX_ABANDONED_RESTARTS_ENV,
+        RECONCILE_ABANDONED_AFTER_ENV,
+        RESTART_ABANDONED_ENV,
+    )
+
     try:
         project = resolve_worker_project(args.name)
         # Before the project is imported, so what it logs while starting is kept.
@@ -360,6 +351,8 @@ def _run_worker(args: argparse.Namespace) -> int:
 
 
 def _worker_evals(root: Path, name: str, app: CayuApp) -> WorkerEvals | None:
+    from cayu.cli.project_control_plane import project_eval_worker
+
     if project_eval_worker(root) != name:
         return None
     try:
@@ -381,6 +374,8 @@ def worker_process_plan(
 
     Raises `WorkerError` for the combinations the command refuses.
     """
+
+    from cayu.tasks.abandoned import RECONCILE_ABANDONED_AFTER_ENV, cloud_exit_settlement_enabled
 
     requested = _requested_processes(getattr(args, "processes", None), project, environment)
     reconciles = getattr(args, "reconcile_abandoned_after_seconds", None) is not None or bool(
@@ -570,6 +565,14 @@ async def _invoke_worker(
     ``eval_context`` closes its eval store in this loop, which its connections belong to.
     """
 
+    from cayu.approvals.authorization_grant_hosting import (
+        STARTUP_RECONCILIATION_SECONDS,
+        reconcile_hosted_tool_authorization_grants,
+    )
+    from cayu.cli._worker_drain import drain_notice
+    from cayu.runtime._process_workers import watch_supervisor
+    from cayu.tasks.until_idle import _worker_until_idle_requested
+
     stop = asyncio.Event()
     drain_requested = False
     signal_received = asyncio.Event()
@@ -758,6 +761,8 @@ async def _invoke_worker(
 
 
 def _idle_result(outcome: object, name: str) -> TaskWorkerIdleResult:
+    from cayu.tasks.until_idle import TaskWorkerIdleResult
+
     if not isinstance(outcome, TaskWorkerIdleResult):
         raise WorkerError(
             f"Worker {name!r} doesn't support --until-idle: when "
@@ -806,6 +811,8 @@ async def _until_idle_with_evals(
 
 def _process_count(value: str) -> int | str:
     """``auto``, or a whole number of processes from 1 to 256."""
+
+    from cayu.runtime._process_workers import positive_process_count
 
     if value.strip().lower() == _AUTO:
         return _AUTO
@@ -860,6 +867,8 @@ def _inactive_seconds(value: str) -> int:
 
 
 def _restart_count(value: str) -> int:
+    from cayu.tasks.records import TASK_MAX_RESTARTS_LIMIT
+
     try:
         count = int(value)
     except ValueError:

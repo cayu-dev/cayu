@@ -24,8 +24,6 @@ from cayu.cli._output import (
     terminal_safe,
 )
 from cayu.cli._read_targets import ReadTarget, add_read_target_options, run_read_command
-from cayu.cli.knowledge import _revision
-from cayu.cli.session import _redact_sensitive
 
 SCHEMA_VERSION = "1"
 
@@ -34,6 +32,7 @@ def add_knowledge_outcome_parsers(commands: Any) -> None:
     """Register ``outcomes report`` and ``outcomes list`` under ``cayu knowledge``."""
 
     from cayu.cli._control_plane_actions import add_action_target_options
+    from cayu.cli.knowledge import _revision
 
     outcomes = commands.add_parser(
         "outcomes",
@@ -109,6 +108,8 @@ def run_knowledge_outcomes(args: argparse.Namespace) -> int:
 
 
 def _ref(value: str) -> dict[str, Any]:
+    from cayu.cli.knowledge import _revision
+
     entry_id, _, revision = value.rpartition("@")
     if not entry_id.strip():
         raise argparse.ArgumentTypeError("must be ENTRY_ID@REVISION")
@@ -118,6 +119,7 @@ def _ref(value: str) -> dict[str, Any]:
 def _report(args: argparse.Namespace) -> int:
     from cayu.cli._cloud_agent_api import CayuApiError
     from cayu.cli._control_plane_actions import open_action_api
+    from cayu.cli.session import _redact_sensitive
 
     body: dict[str, Any] = {"session_id": args.session, "key": args.key, "kind": args.kind}
     if args.entry:
@@ -151,6 +153,8 @@ def _report(args: argparse.Namespace) -> int:
 
 
 async def _list(args: argparse.Namespace, target: ReadTarget) -> int:
+    from cayu.cli.session import _redact_sensitive
+
     if target.store is not None:
         body = await _list_local(args, target)
     else:

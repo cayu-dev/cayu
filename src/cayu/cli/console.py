@@ -4,21 +4,15 @@ import argparse
 import importlib
 import sys
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import cayu
-from cayu.applications import CayuApp
-from cayu.cli.project import (
-    CayuProject as ConsoleProject,
-)
-from cayu.cli.project import (
-    ProjectError as ConsoleError,
-)
-from cayu.cli.project import (
-    build_project_app,
-    project_context,
-    resolve_project,
-)
+from cayu.cli.project import CayuProject as ConsoleProject
+from cayu.cli.project import ProjectError as ConsoleError
+from cayu.cli.project import build_project_app, project_context, resolve_project
+
+if TYPE_CHECKING:
+    from cayu.applications import CayuApp
 
 
 def add_console_parser(subparsers: Any) -> None:

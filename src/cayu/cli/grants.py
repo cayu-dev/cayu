@@ -15,17 +15,8 @@ import asyncio
 import sys
 from typing import Any
 
-from cayu.approvals.authorization_grants import TOOL_AUTHORIZATION_GRANT_MAX_LIST
 from cayu.cli._inbox_client import InboxClient, InboxClientError
 from cayu.cli._output import output_destination
-from cayu.cli.inbox import (
-    _add_target_options,
-    _inbox,
-    _limit,
-    _plain,
-    _print_json,
-    _print_table,
-)
 from cayu.cli.project import ProjectError
 
 _STATUSES = ("staged", "active", "abandoned", "revoked")
@@ -36,6 +27,9 @@ _DEFAULT_LIMIT = 100
 
 def add_grants_parser(subparsers: Any) -> None:
     """Register ``cayu grants``."""
+
+    from cayu.approvals.authorization_grants import TOOL_AUTHORIZATION_GRANT_MAX_LIST
+    from cayu.cli.inbox import _add_target_options, _limit
 
     grants = subparsers.add_parser(
         "grants",
@@ -152,6 +146,7 @@ async def _run(args: argparse.Namespace) -> int:
     from cayu.cli._cloud_api import CloudApiError
     from cayu.cli._cloud_auth import CloudAuthError
     from cayu.cli.cloud import CloudCommandError
+    from cayu.cli.inbox import _inbox
 
     try:
         if args.application is not None and args.reviewer is not None:
@@ -188,6 +183,8 @@ async def _run(args: argparse.Namespace) -> int:
 
 
 def _error(args: argparse.Namespace, code: str, message: str) -> None:
+    from cayu.cli.inbox import _plain, _print_json
+
     if args.output_format == "json":
         _print_json({"error": {"code": code, "message": message}})
         return
@@ -209,6 +206,8 @@ def _views(answer: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 async def _list(args: argparse.Namespace, inbox: InboxClient) -> int:
+    from cayu.cli.inbox import _plain, _print_json, _print_table
+
     query: dict[str, Any] = {"limit": args.limit}
     if args.status:
         query["status"] = list(dict.fromkeys(args.status))
@@ -269,6 +268,8 @@ def _sampled(rate: object) -> str:
 
 
 async def _show(args: argparse.Namespace, inbox: InboxClient) -> int:
+    from cayu.cli.inbox import _print_json
+
     view = await inbox.grant(args.grant_id)
     if args.output_format == "json":
         _print_json({"where": inbox.where, **view})
@@ -278,6 +279,8 @@ async def _show(args: argparse.Namespace, inbox: InboxClient) -> int:
 
 
 def _print_grant(view: dict[str, Any]) -> None:
+    from cayu.cli.inbox import _plain
+
     grant = _mapping(view.get("grant"))
     scope = _mapping(grant.get("scope"))
     boundary = _mapping(grant.get("boundary"))
@@ -330,6 +333,8 @@ def _matcher(matcher: dict[str, Any]) -> str:
 
 
 async def _uses(args: argparse.Namespace, inbox: InboxClient) -> int:
+    from cayu.cli.inbox import _plain, _print_json, _print_table
+
     answer = await inbox.grant_uses(args.grant_id, limit=args.limit, cursor=args.cursor)
     uses = [use for use in answer.get("uses", []) if isinstance(use, dict)]
     cursor = answer.get("next_cursor")
@@ -361,6 +366,8 @@ async def _uses(args: argparse.Namespace, inbox: InboxClient) -> int:
 
 
 async def _revoke(args: argparse.Namespace, inbox: InboxClient) -> int:
+    from cayu.cli.inbox import _plain, _print_json
+
     view = await inbox.revoke_grant(args.grant_id, reason=args.reason)
     grant = _mapping(view.get("grant"))
     if view.get("effective_status") != "revoked":

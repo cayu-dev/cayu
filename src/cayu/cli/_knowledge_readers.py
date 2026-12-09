@@ -22,22 +22,13 @@ from urllib.parse import quote
 from cayu.cli._cloud_agent_api import CayuApi, CayuApiError, CayuApiNotFound
 from cayu.cli.store_targets import SessionStoreBackend, SessionStoreTarget
 from cayu.knowledge._list_text import MAX_TEXT_PAGE_BYTES, fit_texts, text_fields
-from cayu.knowledge.base import KnowledgeStore
-from cayu.knowledge.records import (
-    KnowledgeChunk,
-    KnowledgeEntry,
-    KnowledgeStatus,
-    current_knowledge_validity,
-    knowledge_confirmer_json,
-    knowledge_validity_json,
-)
-from cayu.knowledge.scopes import KnowledgeAccessScope
-from cayu.knowledge.search import (
-    KnowledgeListQuery,
-    decode_knowledge_list_cursor,
-    encode_knowledge_list_cursor,
-)
-from cayu.notices import NoticeStore
+from cayu.knowledge.records import KnowledgeStatus
+
+if TYPE_CHECKING:
+    from cayu.knowledge.base import KnowledgeStore
+    from cayu.knowledge.records import KnowledgeChunk, KnowledgeEntry
+    from cayu.knowledge.scopes import KnowledgeAccessScope
+    from cayu.notices import NoticeStore
 
 if TYPE_CHECKING:
     from cayu.sessions.store import SessionStore
@@ -130,6 +121,12 @@ class StoreKnowledgeReader:
         self._sessions: SessionStore | None = None
 
     async def list_entries(self, request: KnowledgeListRequest) -> KnowledgePage:
+        from cayu.knowledge.search import (
+            KnowledgeListQuery,
+            decode_knowledge_list_cursor,
+            encode_knowledge_list_cursor,
+        )
+
         if request.cursor is not None:
             try:
                 decode_knowledge_list_cursor(request.cursor)
@@ -266,6 +263,12 @@ class StoreKnowledgeReader:
         return await workflow.archived_decision(entry)
 
     async def load_entry(self, entry_id: str) -> dict[str, Any] | None:
+        from cayu.knowledge.records import (
+            current_knowledge_validity,
+            knowledge_confirmer_json,
+            knowledge_validity_json,
+        )
+
         entry = await self._store.get_entry(entry_id, access_scope=self._scope)
         if entry is None:
             return None
@@ -547,6 +550,7 @@ def open_store_knowledge_reader(target: SessionStoreTarget) -> StoreKnowledgeRea
     """Open the knowledge store in ``target``'s database read-only, seeing every entry."""
 
     from cayu.cli._task_readers import _session_store
+    from cayu.knowledge.scopes import KnowledgeAccessScope
     from cayu.storage import migrations as schema
 
     scope = KnowledgeAccessScope.privileged()

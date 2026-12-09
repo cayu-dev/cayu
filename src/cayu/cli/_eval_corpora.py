@@ -20,7 +20,6 @@ from urllib.parse import quote
 
 from cayu.cli._cloud_agent_api import CayuApi
 from cayu.cli._cloud_evals import MAX_LIST_LIMIT, CloudEvalError, _eval_revision, _list_limit, _text
-from cayu.cli._cloud_settings import _cell, _table
 from cayu.cli._eval_curation import _page, _query
 
 
@@ -167,6 +166,8 @@ def _download(api: CayuApi, args: argparse.Namespace) -> dict[str, Any]:
 
 
 def render_corpora(answer: Mapping[str, Any]) -> str:
+    from cayu.cli._cloud_settings import _cell, _table
+
     listed = answer["result"]
     if not listed["items"]:
         return "No saved corpora."

@@ -11,17 +11,19 @@ import time
 import webbrowser
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
 from cayu.providers.openai_subscription import (
-    HttpxOpenAISubscriptionOAuthTransport,
     OpenAISubscriptionAuthError,
     OpenAISubscriptionAuthStore,
-    OpenAISubscriptionCredentials,
-    build_openai_subscription_authorize_url,
-    openai_subscription_credentials_from_token_response,
 )
+
+if TYPE_CHECKING:
+    from cayu.providers.openai_subscription import (
+        HttpxOpenAISubscriptionOAuthTransport,
+        OpenAISubscriptionCredentials,
+    )
 
 _CALLBACK_PORT = 1455
 _CALLBACK_PATH = "/auth/callback"
@@ -84,6 +86,8 @@ def add_auth_parser(subparsers: argparse._SubParsersAction) -> None:
 
 
 def run_auth(args: argparse.Namespace) -> int:
+    from cayu.providers.openai_subscription import HttpxOpenAISubscriptionOAuthTransport
+
     if args.auth_provider != "openai" or args.auth_action is None:
         print("Usage: cayu auth openai {login,status,logout}", file=sys.stderr)
         return 2
@@ -195,6 +199,11 @@ def _browser_login(
     transport: HttpxOpenAISubscriptionOAuthTransport,
     open_browser: bool,
 ) -> OpenAISubscriptionCredentials:
+    from cayu.providers.openai_subscription import (
+        build_openai_subscription_authorize_url,
+        openai_subscription_credentials_from_token_response,
+    )
+
     verifier = secrets.token_urlsafe(64)
     challenge = (
         base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
@@ -245,6 +254,10 @@ def _device_login(
     *,
     transport: HttpxOpenAISubscriptionOAuthTransport,
 ) -> OpenAISubscriptionCredentials:
+    from cayu.providers.openai_subscription import (
+        openai_subscription_credentials_from_token_response,
+    )
+
     initiation = transport.request_device_authorization()
     device_auth_id = _required_response_string(initiation, "device_auth_id")
     user_code = _required_response_string(initiation, "user_code")

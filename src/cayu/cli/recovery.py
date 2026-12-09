@@ -7,7 +7,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
@@ -19,24 +19,22 @@ from cayu.cli.project import (
     project_context,
     resolve_project,
 )
-from cayu.sessions.records import SessionStatus
-from cayu.sessions.recovery import (
-    RECOVERY_PLAN_MAX_CONCURRENCY,
-    RECOVERY_PLAN_MAX_INSPECTIONS,
-    RECOVERY_PLAN_MAX_ITEMS,
-    RecoveryDecision,
-    RecoveryExecutionRequest,
-    RecoveryPlan,
-    RecoveryPlanBounds,
-    RecoveryPlanRequest,
-    RecoveryPlanSelection,
-)
+
+if TYPE_CHECKING:
+    from cayu.sessions.recovery import RecoveryDecision
 
 _MAX_PLAN_FILE_BYTES = 16 * 1024 * 1024
 _MAX_DECISIONS_FILE_BYTES = 2 * 1024 * 1024
 
 
 def add_recovery_parser(subparsers: Any) -> None:
+    from cayu.sessions.records import SessionStatus
+    from cayu.sessions.recovery import (
+        RECOVERY_PLAN_MAX_CONCURRENCY,
+        RECOVERY_PLAN_MAX_INSPECTIONS,
+        RECOVERY_PLAN_MAX_ITEMS,
+    )
+
     recovery = subparsers.add_parser(
         "recovery",
         help="Plan and execute bounded recovery through the registered application.",
@@ -156,6 +154,16 @@ def run_recovery(args: argparse.Namespace) -> int:
 
 
 async def _run_recovery(args: argparse.Namespace) -> int:
+    from cayu.sessions.records import SessionStatus
+    from cayu.sessions.recovery import (
+        RecoveryDecision,
+        RecoveryExecutionRequest,
+        RecoveryPlan,
+        RecoveryPlanBounds,
+        RecoveryPlanRequest,
+        RecoveryPlanSelection,
+    )
+
     if args.recovery_command == "plan":
         request = RecoveryPlanRequest(
             selection=RecoveryPlanSelection(
@@ -241,10 +249,14 @@ def _nonnegative_int(value: str) -> int:
 
 
 def _bounded_item_limit(value: str) -> int:
+    from cayu.sessions.recovery import RECOVERY_PLAN_MAX_ITEMS
+
     return _bounded_int(value, maximum=RECOVERY_PLAN_MAX_ITEMS, field_name="limit")
 
 
 def _bounded_inspection_limit(value: str) -> int:
+    from cayu.sessions.recovery import RECOVERY_PLAN_MAX_INSPECTIONS
+
     return _bounded_int(
         value,
         maximum=RECOVERY_PLAN_MAX_INSPECTIONS,
@@ -253,6 +265,8 @@ def _bounded_inspection_limit(value: str) -> int:
 
 
 def _bounded_concurrency(value: str) -> int:
+    from cayu.sessions.recovery import RECOVERY_PLAN_MAX_CONCURRENCY
+
     return _bounded_int(
         value,
         maximum=RECOVERY_PLAN_MAX_CONCURRENCY,

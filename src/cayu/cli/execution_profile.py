@@ -16,12 +16,11 @@ import asyncio
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from cayu._version import package_version
-from cayu.build_provenance import current_runtime_build_provenance
 from cayu.cli._output import add_output_options, output_destination
 from cayu.cli.project import (
     ProjectError,
@@ -30,20 +29,10 @@ from cayu.cli.project import (
     project_context,
     resolve_project,
 )
-from cayu.environments.base import NO_ENVIRONMENT
-from cayu.execution_profiles import (
-    ExecutionProfileAdmissionBoundary,
-    ExecutionProfileIdentity,
-    ExecutionProfileIdentityStrength,
-    predict_execution_profile_admission,
-)
-from cayu.runtime._execution_profile_comparison import (
-    ComparedSessionNotFound,
-    SessionExecutionProfileUnavailable,
-    SessionRegistrationMissing,
-)
-from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
-from cayu.sessions._model_failover import ModelTarget
+from cayu.execution_profiles import ExecutionProfileAdmissionBoundary, ExecutionProfileIdentity
+
+if TYPE_CHECKING:
+    from cayu.runtime._execution_profile_comparison import SessionRegistrationMissing
 
 SCHEMA_VERSION = "1"
 
@@ -207,6 +196,8 @@ def _add_target_argument(parser: argparse.ArgumentParser) -> None:
 def _new_run_environment(app: Any, agent_name: str) -> str | None:
     """Return the environment a new run of the agent gets: its own default, else the app's."""
 
+    from cayu.environments.base import NO_ENVIRONMENT
+
     try:
         agent_default = app._get_registered_agent(agent_name).default_environment_name
     except KeyError:
@@ -263,6 +254,8 @@ def _run_candidates(args: argparse.Namespace) -> int:
 
 
 def _run_predict(args: argparse.Namespace) -> int:
+    from cayu.execution_profiles import predict_execution_profile_admission
+
     try:
         raw = sys.stdin.read() if args.input == "-" else Path(args.input).read_text("utf-8")
         entries = _PredictionInput.model_validate_json(raw).sessions
@@ -337,6 +330,12 @@ def _run_predict(args: argparse.Namespace) -> int:
 
 
 def _run_compare(args: argparse.Namespace) -> int:
+    from cayu.execution_profiles import (
+        ExecutionProfileIdentityStrength,
+        predict_execution_profile_admission,
+    )
+    from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
+
     try:
         project = resolve_project(args.target, command="cayu execution-profile compare")
         with project_context(project.root):
@@ -440,6 +439,12 @@ def _strength(component: Any) -> str | None:
 async def _resolve_comparison(app: Any, session_id: str) -> Any:
     """Build the candidate Runtime would compare at the session's next boundary."""
 
+    from cayu.runtime._execution_profile_comparison import (
+        ComparedSessionNotFound,
+        SessionExecutionProfileUnavailable,
+        SessionRegistrationMissing,
+    )
+
     try:
         try:
             return await app._compare_session_execution_profile(session_id)
@@ -503,6 +508,8 @@ async def _resolve_each_candidate(
     app: Any,
     requests: list[_CandidateKey],
 ) -> tuple[dict[_CandidateKey, Any], list[dict[str, Any]]]:
+    from cayu.sessions._model_failover import ModelTarget
+
     resolved: dict[_CandidateKey, Any] = {}
     errors: list[dict[str, Any]] = []
     for key in requests:
@@ -540,6 +547,8 @@ async def _resolve_each_candidate(
 
 
 def _header(app: Any) -> dict[str, Any]:
+    from cayu.build_provenance import current_runtime_build_provenance
+
     identity = app.execution_profile_policy_identity
     return {
         "schema_version": SCHEMA_VERSION,

@@ -63,7 +63,6 @@ from cayu.cli._cloud_evals import (
     render_run_detail,
     render_runs,
 )
-from cayu.cli._cloud_settings import _cell, _table
 from cayu.cli._output import output_destination
 
 COMMANDS = frozenset(
@@ -972,6 +971,8 @@ def _assertion(value: str) -> dict[str, Any]:
 
 
 def render_suites(answer: Mapping[str, Any]) -> str:
+    from cayu.cli._cloud_settings import _cell, _table
+
     listed = answer["result"]
     if not listed["items"]:
         return "No eval suites."
@@ -992,6 +993,8 @@ def render_suites(answer: Mapping[str, Any]) -> str:
 
 
 def render_suite(answer: Mapping[str, Any]) -> str:
+    from cayu.cli._cloud_settings import _cell, _table
+
     result = answer["result"]
     suite, cases, runs = result["suite"], result["cases"], result["runs"]
     lines = [

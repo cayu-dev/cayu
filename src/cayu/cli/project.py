@@ -12,12 +12,14 @@ from importlib.abc import MetaPathFinder
 from importlib.machinery import ModuleSpec, PathFinder
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from cayu.applications import CayuApp
 from cayu.cli._targets import TargetResolutionError, load_target
-from cayu.project_control_plane import ProjectControlPlaneContext
 from cayu.runtime.application_lifecycle import DEFAULT_APPLICATION_SHUTDOWN_TIMEOUT_SECONDS
+
+if TYPE_CHECKING:
+    from cayu.applications import CayuApp
+    from cayu.project_control_plane import ProjectControlPlaneContext
 
 
 @dataclass(frozen=True)
@@ -294,6 +296,13 @@ def resolve_eval_project(
 
 @contextmanager
 def project_context(root: Path) -> Iterator[None]:
+    # Import the runtime a project command uses before the project folder goes first on
+    # sys.path. A module it first imported inside this context would be dropped on exit
+    # if the project has a top-level module named like a standard-library one (an
+    # `http/` package, say), and the runtime would then hold a copy that is reloaded.
+    import cayu.applications
+    import cayu.project_control_plane  # noqa: F401
+
     original_cwd = Path.cwd()
     root = root.resolve()
     root_text = os.fspath(root)
@@ -390,6 +399,8 @@ def build_project_app(target: str, *, command: str = "Project") -> CayuApp:
         raise ProjectError(
             f"{command} factory returned an awaitable; async factories are not supported."
         )
+    from cayu.applications import CayuApp
+
     if not isinstance(app, CayuApp):
         raise ProjectError(f"{command} factory must return a CayuApp.")
     return app
@@ -404,6 +415,7 @@ def build_project_service(
 ):
     """Build one maintained public service using its explicit profile parameter."""
 
+    from cayu.project_control_plane import ProjectControlPlaneContext
     from cayu.server import ServiceMode
     from cayu.server.service import _is_maintained_service
 
