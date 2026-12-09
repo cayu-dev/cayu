@@ -2482,14 +2482,16 @@ async def _interrupt_child_session(
     *,
     runtime: SubagentRuntime,
     child_session_id: str,
-    child_task: asyncio.Task[_SubagentResult],
+    child_task: asyncio.Task[Any],
+    reason: str = "Parent session interrupted during subagent call.",
+    source: str = "subagent_tool",
 ) -> None:
     try:
         async for _event in runtime.interrupt_session(
             InterruptSessionRequest(
                 session_id=child_session_id,
-                reason="Parent session interrupted during subagent call.",
-                metadata={"source": "subagent_tool"},
+                reason=reason,
+                metadata={"source": source},
             )
         ):
             pass

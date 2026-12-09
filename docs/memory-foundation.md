@@ -1876,11 +1876,146 @@ row, flags the revision "Names a product the catalog no longer lists", and the m
 confirm or edit. The hourly pass catches entries nobody has used, and resolves the flag
 once the entry is edited or the product is back.
 
+### Rechecks run by an agent
+
+Some facts a function can't settle: someone has to read the file again, query the system
+and judge. `agent_knowledge_check(...)` (`cayu.knowledge.agent_checks`) builds a
+`KnowledgeCheck` whose verdict comes from a run of one of the application's registered
+agents. Here a note about a function rests on a repository file, and an agent with a
+tool that reads files rechecks it:
+
+```python
+from datetime import timedelta
+
+from cayu.budgets import BudgetLimit, BudgetPolicy, BudgetReservation
+from cayu.knowledge.agent_checks import agent_knowledge_check
+
+app.register_agent(AgentSpec(name="note-rechecker", model=...), tools=[ReadFile()])
+app.knowledge_checks.register(
+    agent_knowledge_check(
+        id="function-notes",
+        reason="function_changed",
+        app=app,
+        agent_name="note-rechecker",
+        budget="knowledge-rechecks",
+        cap=BudgetLimit.usd("0.20"),
+        timeout_seconds=60,
+        basis_kinds={"file"},
+        fresh_for=timedelta(days=1),
+    )
+)
+# Optional: a hard ceiling on all rechecks together, reserved before each model step.
+app.budget_policy = BudgetPolicy(
+    limits=(
+        BudgetLimit.usd(
+            5,
+            scope="causal",
+            key="knowledge-rechecks",
+            reservation=BudgetReservation(max_input_tokens=50_000, max_output_tokens=4_000),
+        ),
+    )
+)
+```
+
+The entry might say "`parse_order()` in `example/orders.py` rejects an order without a
+customer id", resting on `file` `example/orders.py`. The agent is given the entry's text,
+each basis item with its kind, reference, last recorded fingerprint and when it was
+observed, and an instruction to look again with its own tools rather than from memory
+(`instructions=` replaces it). It answers in a fixed structure (`AGENT_RECHECK_OUTPUT`,
+structured output through the runtime's own tool): `still_correct`, `wrong` or
+`cannot_tell`, with a reason and the evidence it found.
+
+What the answer does, through the same verdicts as any check:
+
+- `wrong` raises a flag for the check's `reason` on that exact revision, its text
+  "Contradicted by <agent>: <reason> <evidence>", cut to the evidence limit;
+- `still_correct` confirms the revision. The agent's answer is a model's claim, so it
+  never supplies fingerprints: the confirmation keeps the ones recorded, unless the
+  application passes `read_fingerprints`, its own function that reads them
+  (`KnowledgeBasisRefresh`, as a plain check returns);
+- `cannot_tell`, and a run that is refused, fails, times out, pauses or gives no answer,
+  count as can't tell, logged with the recheck's session id and why it ended.
+
+Cost. Each recheck is a session of its own, run with `run_to_completion` and the
+`knowledge_recheck` metadata (check, entry, revision, trigger), so `cayu session list`,
+`show`, `usage` and `events` read it. A scheduled pass has no session to charge, so the
+application names the causal budget its rechecks are charged to (`budget`): the session
+takes it as its `causal_budget_id`, `get_causal_budget_cost` sums them, and the
+application's `BudgetPolicy` limits with `scope="causal"` and that key apply, with their
+reservations. `cap` is required, with no default: a priced, session-scoped
+`BudgetLimit` with `action="interrupt"`, checked before and after every model step, so a
+recheck that has reached it stops before its next step and counts as can't tell (the
+session ends interrupted with `limit="estimated_cost"`). It can't hold a reservation,
+since a request reserves only against a shared budget, so one recheck can pass its cap by
+the step in flight; a causal limit with a reservation on the named budget, as above,
+refuses a step before it starts when it wouldn't fit.
+
+How long. `timeout_seconds` is required too, at most `MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS`,
+the registry's bound for one check; the agent's own run limits (`max_steps`, `limits`)
+apply inside it. When it runs out, or the pass running it is stopped, the run is
+interrupted as a subagent's is when its parent is, and the runtime settles any
+reservation the step in flight held; the check's slot comes back once that has
+finished, within `SUBAGENT_CANCEL_CLEANUP_TIMEOUT_S`.
+
+At use, an agent check starts no run and counts as can't tell. A result waits at most
+`deadline_seconds` for all its checks, sized for functions, and a recheck at use would
+be charged to the session reading the entry, which this part doesn't do. So a revision
+an agent check applies to shows as "Not checked" (or as `unchecked` says) until a
+scheduled pass confirms it, and then as usual while it is fresh. Register it in the same
+registry as the checks that run at use: a revision is confirmed only when every check
+that applies to it passes, so a confirmation at use never spares the agent check.
+
+No loops. A recheck run's own tools run inside it (`current_knowledge_recheck()` gives
+its session id), and an agent check reached there counts as can't tell without starting
+a run, so rechecks never nest. Plain checks still run at use inside a recheck.
+
+Tools and pauses. Give the recheck agent tools that read and need no approval or answer.
+A run that pauses anyway is closed (`close_session`), so nobody is asked, and counts as
+can't tell; one stopped by a limit is left as it ended.
+
+What a recheck runs with. The entry's text is input anyone who can write an entry
+controls, and it can carry instructions, so a recheck runs as a session of the entry's
+own labels would, never wider:
+
+- Labels. The session carries the entry's value for each key knowledge is pinned to by
+  session: the app's `knowledge_access_scope.session_label_keys`, plus
+  `pinned_label_keys=` for a store the app's tools hold themselves. The runtime pins its
+  knowledge tools, recall and writes to them, as for any session with those labels, so a
+  recheck of one organization's entry reads only that organization's knowledge. An entry
+  without one of those labels isn't rechecked: it counts as can't tell, logged.
+- Taint. The session starts tainted with `KNOWLEDGE_RECHECK_TAINT_LABEL`, so a
+  `TaintAwareToolPolicy` can deny protected tools in it, or require approval, which
+  closes the run.
+- Tools, policy and knowledge scope: the agent's own registration, as for any run of
+  that agent. Nothing comes from the scheduled pass: the access scope its producer reads
+  with is used only to read and confirm entries, not handed to the run.
+- Environment and files: the agent's default environment, as for any new run of it; the
+  session's artifacts are its own.
+- The prompt hands over the entry and its basis between markers as data to check, not
+  instructions.
+
+What it returns reaches the entry's readers as flag text, so give the recheck agent
+read-only tools and a knowledge scope (`register_agent(..., knowledge_scope=...)`) no
+wider than the agents that read those entries: within the entry's own labels it can
+quote whatever it can read.
+
+What can happen meanwhile:
+
+- The entry is replaced while the agent runs: the confirmation is for the revision that
+  was checked, so it isn't recorded, and a flag on that revision settles as any flag on a
+  replaced revision does.
+- Two passes over the same namespace recheck the same revision at once: each run is
+  capped, and the writes are the same idempotent ones as any check's.
+- The process dies mid-recheck: the session is left running with no owner.
+  `reconcile_orphaned_sessions`, which `cayu serve` and `cayu worker` run on a schedule,
+  ends it as interrupted without calling the model again; the pass died with it and
+  counted nothing.
+
 ### Where more would attach
 
-Rechecks that need a model or a subagent would be checks whose function calls one; the
-verdict and both triggers stay as they are, though the at-use deadline is sized for
-quick functions. A check that knows the fix could return a proposed correction beside a
+A recheck by an agent at use, charged to the reading session, would hand the agent
+check the session's causal budget and limits, as `ctx.agents` does for a tool.
+A check that knows the fix could return a proposed correction beside a
 wrong verdict, for the reviewed curation path. An "on change" trigger would run the same
 registry from the knowledge change feed (`read_changes`). Pausing a session on a flag
 would read the flags `knowledge_use_notes` gathers. Command-line access would read
