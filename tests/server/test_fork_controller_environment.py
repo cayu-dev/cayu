@@ -189,6 +189,46 @@ def test_a_total_from_the_environment_shares_the_per_fork_reservation() -> None:
         )
 
 
+def test_a_total_epoch_from_the_environment_names_the_totals_ledger(environ) -> None:
+    variables = {
+        "CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS": "true",
+        "CAYU_FORK_CONTROLLER_FORK_BUDGET_USD": "2.50",
+        "CAYU_FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS": "200000",
+        "CAYU_FORK_CONTROLLER_FORK_RESERVATION_OUTPUT_TOKENS": "16000",
+        "CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD": "20",
+    }
+    assert "CAYU_FORK_CONTROLLER_TOTAL_BUDGET_EPOCH" in FORK_CONTROLLER_ENVIRONMENT_VARIABLES
+    without = fork_controller_from_environment(_environment(**variables))
+    assert without is not None and without.controller.total_budget_epoch is None
+    configured = fork_controller_from_environment(
+        _environment(**variables, CAYU_FORK_CONTROLLER_TOTAL_BUDGET_EPOCH=" period-2 ")
+    )
+    assert configured is not None
+    assert configured.controller.total_budget_epoch == "period-2"
+    with pytest.raises(ValueError, match="TOTAL_BUDGET_EPOCH needs CAYU_FORK_CONTROLLER_TOTAL"):
+        fork_controller_from_environment(
+            _environment(CAYU_FORK_CONTROLLER_TOTAL_BUDGET_EPOCH="period-2")
+        )
+    for blank in ("", "  "):
+        with pytest.raises(ValueError, match="total_budget_epoch"):
+            fork_controller_from_environment(
+                _environment(**variables, CAYU_FORK_CONTROLLER_TOTAL_BUDGET_EPOCH=blank)
+            )
+
+    # The enrollment route tells the controller which ledger it is charging.
+    environ(_environment(**variables, CAYU_FORK_CONTROLLER_TOTAL_BUDGET_EPOCH="period-2"))
+    app = _app()
+    host = FastAPI()
+    mount_cayu(host, app, access=AuthenticatedAccess(dependency=_operator), dashboard=False)
+    response = TestClient(host).get("/cayu/api/fork-controller/enrollment", headers=_bearer(TOKEN))
+    assert response.status_code == 200
+    assert response.json()["total_budget_limit"] == {
+        "max_estimated_cost": "20",
+        "currency": "USD",
+        "epoch": "period-2",
+    }
+
+
 def test_a_price_book_from_the_environment_prices_both_caps(tmp_path) -> None:
     from cayu.budgets import ModelPrice, PriceBook, default_price_book, dump_price_book
 

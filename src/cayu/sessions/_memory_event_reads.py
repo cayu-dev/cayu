@@ -300,6 +300,7 @@ async def read_cost_accounting(
     previous: CostAccountingSnapshot | None = None,
     fork_lineage_owner: str | None = None,
     without_reservation_for: str | None = None,
+    reserved_for: str | None = None,
 ) -> CostAccountingSnapshot:
     from cayu.runtime._cost_accounting import (
         COST_ACCOUNTING_PAGE_SIZE,
@@ -315,11 +316,14 @@ async def read_cost_accounting(
     query = cost_accounting_query(query)
     pending = cost_pending_events(query, additional_events)
     event_types = frozenset(str(kind) for kind in query.event_types)
-    fork_lineage_owner, without_reservation_for = require_cost_read_filters(
-        fork_lineage_owner, without_reservation_for
+    fork_lineage_owner, without_reservation_for, reserved_for = require_cost_read_filters(
+        fork_lineage_owner, without_reservation_for, reserved_for
     )
-    require_no_pending_for_reservation_filter(without_reservation_for, additional_events)
-    filtered = fork_lineage_owner is not None or without_reservation_for is not None
+    require_no_pending_for_reservation_filter(
+        without_reservation_for, additional_events, reserved_for
+    )
+    reservation_filter = without_reservation_for or reserved_for
+    filtered = fork_lineage_owner is not None or reservation_filter is not None
     if filtered:
         # A filtered read never refreshes another read's snapshot.
         previous = None
@@ -340,17 +344,18 @@ async def read_cost_accounting(
 
         reserved: dict[str, frozenset[str]] = {}
 
-        def unreserved(event: Event) -> bool:
-            if without_reservation_for is None:
+        def reservation_matches(event: Event) -> bool:
+            if reservation_filter is None:
                 return True
             attempts = reserved.get(event.session_id)
             if attempts is None:
                 attempts = reserved_attempts(
                     state.session_event_records.get(event.session_id, ()),
-                    without_reservation_for,
+                    reservation_filter,
                 )
                 reserved[event.session_id] = attempts
-            return event.payload.get("model_attempt_id") not in attempts
+            has_reservation = event.payload.get("model_attempt_id") in attempts
+            return has_reservation if reserved_for is not None else not has_reservation
 
         pending = tuple(event for event in pending if in_lineage(event.session_id))
         if query.causal_budget_id is not None:
@@ -419,7 +424,7 @@ async def read_cost_accounting(
                             record, reducer.source_query, event_types, frozenset()
                         )
                         and session_matches(record)
-                        and unreserved(record.event)
+                        and reservation_matches(record.event)
                     ):
                         reducer.add(record.sequence, record.event)
         snapshot = reducer.snapshot()

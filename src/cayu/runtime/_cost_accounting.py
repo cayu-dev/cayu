@@ -99,9 +99,9 @@ def cost_accounting_query(query: EventQuery) -> EventQuery:
 
 
 def require_cost_read_filters(
-    fork_lineage_owner: object, without_reservation_for: object
-) -> tuple[str | None, str | None]:
-    """Validate a cost read's optional lineage owner and reservation filter."""
+    fork_lineage_owner: object, without_reservation_for: object, reserved_for: object = None
+) -> tuple[str | None, str | None, str | None]:
+    """Validate a cost read's optional lineage owner and reservation filters."""
 
     from cayu.execution_units import BudgetLimitIdentity
     from cayu.sessions.fork_overlays import validate_fork_controller_name
@@ -116,14 +116,24 @@ def require_cost_read_filters(
         without_reservation_for = BudgetLimitIdentity(
             budget_limit_id=without_reservation_for
         ).budget_limit_id
-    return fork_lineage_owner, without_reservation_for
+    if reserved_for is not None:
+        if type(reserved_for) is not str:
+            raise TypeError("reserved_for must be a budget limit id.")
+        reserved_for = BudgetLimitIdentity(budget_limit_id=reserved_for).budget_limit_id
+        if without_reservation_for is not None:
+            raise ValueError("A cost read takes reserved_for or without_reservation_for, not both.")
+    return fork_lineage_owner, without_reservation_for, reserved_for
 
 
 def require_no_pending_for_reservation_filter(
-    without_reservation_for: str | None, additional_events: tuple[Event, ...]
+    without_reservation_for: str | None,
+    additional_events: tuple[Event, ...],
+    reserved_for: str | None = None,
 ) -> None:
     if without_reservation_for is not None and additional_events:
         raise ValueError("A read without_reservation_for counts durable evidence only.")
+    if reserved_for is not None and additional_events:
+        raise ValueError("A read reserved_for counts durable evidence only.")
 
 
 def cost_pending_events(query: EventQuery, events: tuple[Event, ...]) -> tuple[Event, ...]:

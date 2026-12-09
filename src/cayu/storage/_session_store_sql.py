@@ -847,13 +847,14 @@ def fork_lineage_owner_clause(controller: str, *, dialect: SessionStoreSqlDialec
 
 
 def without_reservation_clause(
-    budget_limit_id: str, *, dialect: SessionStoreSqlDialect
+    budget_limit_id: str, *, dialect: SessionStoreSqlDialect, has_reservation: bool = False
 ) -> SqlClause:
     """True for a cost event whose model attempt has no accepted reservation for the limit.
 
     Mirrors ``reserved_attempts``: the reservation is a ``budget.reserved``
     event in the same session naming the limit and the event's model attempt.
-    A cost event without a model attempt never has one.
+    A cost event without a model attempt never has one. ``has_reservation``
+    inverts the clause: true only for a cost event whose attempt has one.
     """
 
     if dialect.contains_style == "sqlite_nocase_like":
@@ -867,7 +868,7 @@ def without_reservation_clause(
         )
         cost_attempt = "(cayu_events.event -> 'payload' ->> 'model_attempt_id')"
     sql = (
-        "NOT EXISTS (SELECT 1 FROM cayu_events AS reserved "
+        ("EXISTS" if has_reservation else "NOT EXISTS") + " (SELECT 1 FROM cayu_events AS reserved "
         "WHERE reserved.session_id = cayu_events.session_id "
         f"AND reserved.event_type = {dialect.placeholder} "
         f"AND {reserved.format('budget_limit_id')} = {dialect.placeholder} "
@@ -882,6 +883,7 @@ def cost_read_filter_clauses(
     fork_lineage_owner: str | None,
     without_reservation_for: str | None,
     dialect: SessionStoreSqlDialect,
+    reserved_for: str | None = None,
 ) -> tuple[tuple[SqlClause, ...], SqlClause | None]:
     """Validate a cost read's optional filters and compile them.
 
@@ -891,8 +893,8 @@ def cost_read_filter_clauses(
 
     from cayu.runtime._cost_accounting import require_cost_read_filters
 
-    fork_lineage_owner, without_reservation_for = require_cost_read_filters(
-        fork_lineage_owner, without_reservation_for
+    fork_lineage_owner, without_reservation_for, reserved_for = require_cost_read_filters(
+        fork_lineage_owner, without_reservation_for, reserved_for
     )
     lineage = (
         None
@@ -906,6 +908,9 @@ def cost_read_filter_clauses(
             None
             if without_reservation_for is None
             else without_reservation_clause(without_reservation_for, dialect=dialect),
+            None
+            if reserved_for is None
+            else without_reservation_clause(reserved_for, dialect=dialect, has_reservation=True),
         )
         if clause is not None
     )

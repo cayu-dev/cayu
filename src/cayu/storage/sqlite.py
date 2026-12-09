@@ -7013,6 +7013,7 @@ class SQLiteSessionStore(
         previous: CostAccountingSnapshot | None = None,
         fork_lineage_owner: str | None = None,
         without_reservation_for: str | None = None,
+        reserved_for: str | None = None,
     ) -> CostAccountingSnapshot:
         return await session_queries.read_cost_accounting(
             self._run_read,
@@ -7027,6 +7028,7 @@ class SQLiteSessionStore(
             cost_authority=self._cost_accounting_authority,
             fork_lineage_owner=fork_lineage_owner,
             without_reservation_for=without_reservation_for,
+            reserved_for=reserved_for,
         )
 
     async def event_exists(self, query: EventQuery) -> bool:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import aclosing, suppress
 from decimal import Decimal
 
@@ -140,6 +141,7 @@ def test_the_enrollment_shows_the_total_without_its_price_book(session_store_cas
     assert enrollment.total_budget_limit.model_dump() == {
         "max_estimated_cost": Decimal("12.50"),
         "currency": "USD",
+        "epoch": None,
     }
 
 
@@ -558,3 +560,255 @@ def test_auxiliary_inference_runs_under_the_total(session_store_case):
     assert result.payload.get("is_error") is not True
     assert again[-1].type is EventType.SESSION_COMPLETED
     assert len(provider.requests) == 5
+
+
+def test_an_epoch_names_its_own_ledger_and_no_epoch_keeps_the_old_one() -> None:
+    from cayu.budgets import default_price_book
+    from cayu.budgets.base import (
+        _effective_budget_limits,
+        fork_controller_total_epoch,
+        fork_controller_total_namespace,
+        fork_controller_total_owner,
+    )
+    from cayu.fork_controllers import (
+        ForkController,
+        fork_controller_total_budget_limits,
+        priced_fork_controller,
+    )
+
+    def enroll(amount: str = "5", **options):
+        return ForkController(
+            name="evaluator",
+            subjects=(SUBJECT,),
+            agents=("assistant",),
+            allow_model_runs=True,
+            fork_budget_limit=fork_budget_limit(),
+            total_budget_limit=total_budget_limit(amount),
+            **options,
+        )
+
+    [plain] = fork_controller_total_budget_limits(enroll())
+    # Without an epoch the identity is exactly what ledgers already hold: the
+    # namespace releases before epochs existed built, through the same hashing.
+    before_epochs = "fork_controller_total:" + json.dumps(
+        ["evaluator", "USD"], separators=(",", ":")
+    )
+    assert plain.identity_namespace == before_epochs
+    assert fork_controller_total_namespace("evaluator", "USD") == before_epochs
+    [unchanged] = _effective_budget_limits(
+        (total_budget_limit("5"),), identity_namespace=before_epochs
+    )
+    assert plain.budget_limit_id == unchanged.budget_limit_id
+    [first] = fork_controller_total_budget_limits(enroll(total_budget_epoch="period-1"))
+    [second] = fork_controller_total_budget_limits(enroll(total_budget_epoch="period-2"))
+    [raised] = fork_controller_total_budget_limits(enroll("50", total_budget_epoch="period-1"))
+    assert first.identity_namespace == 'fork_controller_total:["evaluator","USD","period-1"]'
+    assert len({plain.budget_limit_id, first.budget_limit_id, second.budget_limit_id}) == 3
+    # Within an epoch the amount still leaves the identity alone.
+    assert raised.budget_limit_id == first.budget_limit_id
+    # The controller owns its total whatever the epoch.
+    assert {fork_controller_total_owner(limit) for limit in (plain, first, second)} == {"evaluator"}
+    assert [fork_controller_total_epoch(limit) for limit in (plain, first, second)] == [
+        None,
+        "period-1",
+        "period-2",
+    ]
+    # Repricing the caps keeps the epoch and so the ledger.
+    repriced = priced_fork_controller(enroll(total_budget_epoch="period-1"), default_price_book())
+    assert repriced.total_budget_epoch == "period-1"
+    [kept] = fork_controller_total_budget_limits(repriced)
+    assert kept.budget_limit_id == first.budget_limit_id
+
+    with pytest.raises(ValueError, match="total_budget_epoch needs total_budget_limit"):
+        ForkController(
+            name="evaluator",
+            subjects=(SUBJECT,),
+            agents=("assistant",),
+            total_budget_epoch="period-1",
+        )
+    for malformed in ("", "  ", "grant@fork-controller:1", "x" * 1000, 1):
+        with pytest.raises(ValueError, match="total_budget_epoch"):
+            enroll(total_budget_epoch=malformed)
+
+
+def test_the_enrollment_shows_the_totals_epoch(session_store_case):
+    async def scenario(store):
+        app, _journal = _host_app(
+            store,
+            ScriptedProvider([]),
+            total_budget_limit=total_budget_limit("12.50"),
+            total_budget_epoch="period-7",
+        )
+        return app.fork_controller_access(SUBJECT).enrollment()
+
+    enrollment = _in_store(session_store_case, scenario)
+    assert enrollment.total_budget_limit is not None
+    assert enrollment.total_budget_limit.model_dump() == {
+        "max_estimated_cost": Decimal("12.50"),
+        "currency": "USD",
+        "epoch": "period-7",
+    }
+
+
+def test_each_epoch_starts_its_total_from_nothing(session_store_case):
+    async def scenario(store, ledger):
+        toolset, _server = _controller_toolset()
+        # Before any total, fork A spends 0.15 that no ledger entry holds.
+        before, _journal = _host_app(
+            store,
+            ScriptedProvider([_completed("closed"), _completed("before")]),
+            toolset=toolset,
+            budget_ledger=ledger,
+        )
+        await _run_trunk(before)
+        controller = before.fork_controller_access(SUBJECT)
+        for fork in ("fork-a", "fork-b", "fork-c"):
+            await _drain(controller.fork(_fork_request(fork)))
+        await _drain(controller.resume(_invocation("fork-a")))
+
+        # The first period's total: spend from before it had an epoch doesn't count.
+        toolset, _server = _controller_toolset()
+        first_provider = ScriptedProvider([_completed("one"), _completed("two")])
+        first, _journal = _host_app(
+            store,
+            first_provider,
+            toolset=toolset,
+            total_budget_limit=total_budget_limit(),
+            total_budget_epoch="period-1",
+            budget_ledger=ledger,
+        )
+        controller = first.fork_controller_access(SUBJECT)
+        spent = await _drain(controller.resume(_invocation("fork-a")))
+        used_up = await _drain(controller.resume(_invocation("fork-b")))
+        stopped = await _drain(controller.resume(_invocation("fork-c")))
+
+        # The next period's total starts from nothing, for the same controller and forks.
+        toolset, _server = _controller_toolset()
+        second_provider = ScriptedProvider([_completed("fresh")])
+        second, _journal = _host_app(
+            store,
+            second_provider,
+            toolset=toolset,
+            total_budget_limit=total_budget_limit(),
+            total_budget_epoch="period-2",
+            budget_ledger=ledger,
+        )
+        fresh = await _drain(second.fork_controller_access(SUBJECT).resume(_invocation("fork-c")))
+        return spent, used_up, stopped, fresh, first_provider, second_provider
+
+    spent, used_up, stopped, fresh, first_provider, second_provider = _with_ledger(
+        session_store_case, scenario
+    )
+    assert spent[-1].type is EventType.SESSION_COMPLETED
+    assert _limit_reached(used_up)
+    [reached] = _limit_reached(stopped)
+    assert reached.payload["actual"] == TOTAL
+    assert len(first_provider.requests) == 2
+    assert fresh[-1].type is EventType.SESSION_COMPLETED
+    assert len(second_provider.requests) == 1
+
+
+def test_a_request_from_an_earlier_epoch_settles_against_its_own_ledger(session_store_case):
+    async def scenario(store, ledger):
+        toolset, _server = _controller_toolset()
+        provider = GatedProvider([_completed("closed"), _completed("held")], hold=1)
+        first, _journal = _host_app(
+            store,
+            provider,
+            toolset=toolset,
+            total_budget_limit=total_budget_limit("0.15"),
+            total_budget_epoch="period-1",
+            budget_ledger=ledger,
+        )
+        await _run_trunk(first)
+        controller = first.fork_controller_access(SUBJECT)
+        await _drain(controller.fork(_fork_request("fork-a")))
+        await _drain(controller.fork(_fork_request("fork-b")))
+        # Fork A's request holds the whole first total when the next period starts.
+        held = asyncio.create_task(_drain(controller.resume(_invocation("fork-a"))))
+        await asyncio.wait_for(provider.holding.wait(), timeout=30)
+        toolset, _server = _controller_toolset()
+        second_provider = ScriptedProvider([_completed("fresh")])
+        second, _journal = _host_app(
+            store,
+            second_provider,
+            toolset=toolset,
+            total_budget_limit=total_budget_limit("0.15"),
+            total_budget_epoch="period-2",
+            budget_ledger=ledger,
+        )
+        try:
+            fresh = await _drain(
+                second.fork_controller_access(SUBJECT).resume(_invocation("fork-b"))
+            )
+        finally:
+            provider.release.set()
+        finished = await held
+        settled = {
+            record.event.payload["budget_limit_id"]
+            for record in await store.query_events(
+                EventQuery(session_id="fork-a", event_type=EventType.BUDGET_RECONCILED)
+            )
+        }
+        return fresh, finished, settled, _total_id(first), _total_id(second), second_provider
+
+    fresh, finished, settled, first_id, second_id, second_provider = _with_ledger(
+        session_store_case, scenario
+    )
+    # The new total did not count fork A's reservation under the old one: fork
+    # B's step ran, and its own spend then used the new total up.
+    assert EventType.MODEL_COMPLETED in {event.type for event in fresh}
+    assert len(second_provider.requests) == 1
+    assert EventType.MODEL_COMPLETED in {event.type for event in finished}
+    assert first_id in settled and second_id not in settled
+
+
+def test_reserved_for_reads_only_attempts_that_reserved_against_the_limit(session_store_case):
+    from cayu.events import Event
+
+    async def scenario(store):
+        toolset, _server = _controller_toolset()
+        provider = ScriptedProvider([_completed(text) for text in ("trunk", "fork", "under")])
+        app, _journal = _host_app(store, provider, toolset=toolset)
+        await _run_trunk(app)
+        controller = app.fork_controller_access(SUBJECT)
+        await _drain(controller.fork(_fork_request("fork-a")))
+        await _drain(controller.resume(_invocation("fork-a")))
+        await _drain(
+            app.run(
+                RunRequest(
+                    agent_name=HOST_AGENT,
+                    session_id="under-fork-a",
+                    parent_session_id="fork-a",
+                    messages=[Message.text("user", "Investigate.")],
+                )
+            )
+        )
+        cap_id = await _cap_id(app, "fork-a")
+        # Only fork A's own step reserved against its per-fork cap.
+        reserved = await store.read_cost_accounting(
+            EventQuery(), FAKE_PRICES, fork_lineage_owner=CONTROLLER, reserved_for=cap_id
+        )
+        [completed] = [
+            record.event
+            for record in await store.query_events(
+                EventQuery(session_id="fork-a", event_type=EventType.MODEL_COMPLETED)
+            )
+        ]
+        pending: Event = completed.model_copy(update={"id": "pending-fork-a"})
+        with pytest.raises(ValueError, match="durable evidence only"):
+            await store.read_cost_accounting(
+                EventQuery(), FAKE_PRICES, additional_events=(pending,), reserved_for=cap_id
+            )
+        with pytest.raises(ValueError, match="not both"):
+            await store.read_cost_accounting(
+                EventQuery(),
+                FAKE_PRICES,
+                reserved_for=cap_id,
+                without_reservation_for=cap_id,
+            )
+        return reserved
+
+    reserved = _in_store(session_store_case, scenario)
+    assert reserved.totals.total_cost == Decimal("0.15")
+    assert reserved.cursor is None

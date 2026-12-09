@@ -99,6 +99,7 @@ controller's own bearer token, never the Developer dashboard login.
 | `CAYU_FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS` | The cap's reservation: the most input tokens one model step may use. |
 | `CAYU_FORK_CONTROLLER_FORK_RESERVATION_OUTPUT_TOKENS` | The cap's reservation: the most output tokens one model step may use. |
 | `CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD` | Optional. The [controller total](#a-total-across-the-controllers-forks) in US dollars. Needs the three cap variables and shares their reservation and price book. |
+| `CAYU_FORK_CONTROLLER_TOTAL_BUDGET_EPOCH` | Optional. The total's [epoch](#a-new-total-for-each-period): a name for the period the total is for. Each epoch charges its own ledger, so changing it starts the total from nothing. Needs `TOTAL_BUDGET_USD`. |
 | `CAYU_FORK_CONTROLLER_PRICE_BOOK` | Optional. The path to a price-book JSON file (as `dump_price_book` writes and `load_price_book` reads) that prices both the per-fork cap and the total instead of the bundled book and any Gateway prices. It is read once at startup. Needs the three cap variables. |
 
 ```bash
@@ -120,7 +121,8 @@ curl -H "Authorization: Bearer $token" http://127.0.0.1:8000/api/fork-controller
   variable, any of these variables set without a name, an empty list entry, a
   repeated or malformed digest, an unknown mode or `ALLOW_MODEL_RUNS` value,
   `ALLOW_MODEL_RUNS=true` without all three cap variables, a malformed cap or
-  total, `TOTAL_BUDGET_USD` or `PRICE_BOOK` without the cap variables, a price
+  total, `TOTAL_BUDGET_USD` or `PRICE_BOOK` without the cap variables,
+  `TOTAL_BUDGET_EPOCH` without `TOTAL_BUDGET_USD` or blank, a price
   book that can't be read or isn't valid, a
   durable session store without a durable budget ledger when model runs are on, an
   unregistered specialist, an unknown host tool, or a name or subject already
@@ -180,7 +182,8 @@ controller name, the authenticated subject, `mode`, the enrolled `agents`,
 `host_tools`, `served_tools` (the names of the tools the controller
 serves), `allow_model_runs`, `fork_budget_limit` (the cap's
 `max_estimated_cost` and `currency`, without the price book, or `None`) and
-`total_budget_limit` (the controller total in the same form, or `None`). It
+`total_budget_limit` (the controller total in the same form plus its `epoch`,
+which is `None` without one, or `None` without a total). It
 describes only the caller's own enrollment. Other controllers,
 other subjects of the same controller and agents outside the enrollment never
 appear.
@@ -463,17 +466,56 @@ It applies on top of the per-fork cap, through the same entrances and checks:
   lineage has a model attempt that did not reserve against it, for example
   because the host added the total later, the controller's forks fail closed
   with `ForkControllerDenied` instead of running under a total they could
-  jointly pass. To start a new total over such forks, enroll the controller
-  under a new name.
+  jointly pass. To start a new total over such forks, give the total an
+  epoch (below) or enroll the controller under a new name.
 - Choose its reservation as for the per-fork cap. A total smaller than one
   reservation stops every fork before its first step. When the total's
   reservation is tighter than the per-fork cap's, each request is held to the
   tighter of the two.
 
+#### A new total for each period
+
+Some hosts grant a total for a period and later grant a new one: the first
+ends when it expires or is spent, and the next should start from nothing. The
+ledger identity leaves out the amount on purpose, so raising the total alone
+would keep counting the old period's spend. Set `total_budget_epoch` to a name
+for the period instead, and change it when a new period starts:
+
+```python
+ForkController(
+    name="evaluator",
+    subjects=("svc:evaluator",),
+    agents=("assistant",),
+    allow_model_runs=True,
+    fork_budget_limit=BudgetLimit.usd(2, reservation=step),
+    total_budget_limit=BudgetLimit.usd(20, reservation=step),
+    total_budget_epoch="period-2",
+)
+```
+
+- Each epoch keys its own ledger entry by the controller, currency and epoch.
+  The check before each step counts only the lineage's model attempts that
+  reserved against that entry, so spend under an earlier epoch, or before the
+  total had an epoch, never counts against the new one, and the
+  `ForkControllerDenied` check for spend before the total was set does not
+  apply.
+- The controller stays the same: its forks, lineage, token, reach and per-fork
+  caps don't change, and its forks keep running under the new total.
+- A request that reserved under an earlier epoch settles against that epoch's
+  ledger entry, even when it finishes after the epoch changed.
+- The epoch is validated like the controller name and needs
+  `total_budget_limit`. Repricing the caps, as `cap_pricing` does, keeps it.
+- A total without an epoch keeps the identity it had before epochs existed,
+  so adding this option changes no existing ledger. Setting an epoch on a
+  total that had none starts a new ledger, just as changing the epoch does.
+- `controller.enrollment().total_budget_limit.epoch` says which ledger the
+  controller is charging.
+
 `SessionStore.read_cost_accounting(..., fork_lineage_owner="compass")` gives
-the same lineage-wide reading the check uses, on every built-in store, and
+the same lineage-wide reading the check uses, on every built-in store,
 `without_reservation_for=<budget_limit_id>` narrows a read to model attempts
-that never reserved against that limit.
+that never reserved against that limit, and `reserved_for=<budget_limit_id>`
+to those that did.
 
 ## Reading sessions and events
 

@@ -4969,6 +4969,7 @@ class SessionStore(ABC):
         previous: CostAccountingSnapshot | None = None,
         fork_lineage_owner: str | None = None,
         without_reservation_for: str | None = None,
+        reserved_for: str | None = None,
     ) -> CostAccountingSnapshot:
         """Price a stable snapshot with bounded working memory plus requested output.
 
@@ -4978,8 +4979,10 @@ class SessionStore(ABC):
         that controller owns, judged as ``resolve_fork_lineage`` does.
         ``without_reservation_for`` counts only model attempts that have no
         accepted ``budget.reserved`` event for that budget limit id, and takes
-        no ``additional_events``. A filtered read ignores ``previous`` and
-        returns no refresh cursor.
+        no ``additional_events``. ``reserved_for`` is its opposite: it counts
+        only model attempts that have one, also takes no ``additional_events``,
+        and can't be combined with ``without_reservation_for``. A filtered read
+        ignores ``previous`` and returns no refresh cursor.
         """
         raise NotImplementedError("This SessionStore does not support bounded cost accounting.")
 

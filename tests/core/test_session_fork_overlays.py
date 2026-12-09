@@ -296,6 +296,7 @@ def _host_app(
     allow_model_runs: bool = True,
     budget_limit: BudgetLimit | None = None,
     total_budget_limit: BudgetLimit | None = None,
+    total_budget_epoch: str | None = None,
     **app_options: Any,
 ) -> tuple[CayuApp, PostJournal]:
     if enroll and allow_model_runs and "budget_ledger" not in app_options:
@@ -325,6 +326,7 @@ def _host_app(
                 allow_model_runs=allow_model_runs,
                 fork_budget_limit=(fork_budget_limit() if budget_limit is None else budget_limit),
                 total_budget_limit=total_budget_limit,
+                total_budget_epoch=total_budget_epoch,
                 **allowance,
             )
         )

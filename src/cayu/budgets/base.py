@@ -3327,36 +3327,54 @@ def _is_fork_controller_session_cap_namespace(namespace: str) -> bool:
 _FORK_CONTROLLER_TOTAL_NAMESPACE_PREFIX = "fork_controller_total:"
 
 
-def fork_controller_total_namespace(controller: str, currency: str) -> str:
+def fork_controller_total_namespace(
+    controller: str, currency: str, epoch: str | None = None
+) -> str:
     """Name the one ledger identity a controller's total shares across its lineage.
 
-    The controller and currency are JSON-encoded, so no controller name can
-    make the namespace ambiguous. Every session of the lineage gets the same
-    identity, so the ledger counts all of their reservations against one total.
+    The controller, currency and optional epoch are JSON-encoded, so no name
+    can make the namespace ambiguous. Every session of the lineage gets the
+    same identity, so the ledger counts all of their reservations against one
+    total. Without an epoch the identity is ``[controller, currency]``; each
+    epoch names a separate ledger entry for the same controller.
     """
 
     controller = require_clean_nonblank(controller, "controller")
     currency = require_clean_nonblank(currency, "currency")
-    return _FORK_CONTROLLER_TOTAL_NAMESPACE_PREFIX + json.dumps(
-        [controller, currency], separators=(",", ":")
+    parts = [controller, currency]
+    if epoch is not None:
+        parts.append(require_clean_nonblank(epoch, "epoch"))
+    return _FORK_CONTROLLER_TOTAL_NAMESPACE_PREFIX + json.dumps(parts, separators=(",", ":"))
+
+
+def _fork_controller_total_identity(limit: BudgetLimit) -> tuple[str, str | None] | None:
+    if type(limit) is not _EffectiveBudgetLimit or limit.scope != "session":
+        return None
+    namespace = limit.identity_namespace
+    if not namespace.startswith(_FORK_CONTROLLER_TOTAL_NAMESPACE_PREFIX):
+        return None
+    controller, _currency, *epoch = json.loads(
+        namespace.removeprefix(_FORK_CONTROLLER_TOTAL_NAMESPACE_PREFIX)
     )
+    return controller, (epoch[0] if epoch else None)
 
 
 def fork_controller_total_owner(limit: BudgetLimit) -> str | None:
     """The controller whose lineage total ``limit`` is, or ``None`` for any other limit.
 
     Only the runtime builds a total, so a caller's plain ``BudgetLimit`` never matches.
+    The owner is the controller whatever the total's epoch.
     """
 
-    if type(limit) is not _EffectiveBudgetLimit or limit.scope != "session":
-        return None
-    namespace = limit.identity_namespace
-    if not namespace.startswith(_FORK_CONTROLLER_TOTAL_NAMESPACE_PREFIX):
-        return None
-    controller, _currency = json.loads(
-        namespace.removeprefix(_FORK_CONTROLLER_TOTAL_NAMESPACE_PREFIX)
-    )
-    return controller
+    identity = _fork_controller_total_identity(limit)
+    return None if identity is None else identity[0]
+
+
+def fork_controller_total_epoch(limit: BudgetLimit) -> str | None:
+    """The epoch of a controller total built with one, or ``None``."""
+
+    identity = _fork_controller_total_identity(limit)
+    return None if identity is None else identity[1]
 
 
 def budget_limits_for_session(

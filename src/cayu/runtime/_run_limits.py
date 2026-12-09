@@ -71,6 +71,7 @@ from cayu.budgets.base import (
     budget_reservation_payload,
     budget_settlement_id,
     events_for_budget_window,
+    fork_controller_total_epoch,
     fork_controller_total_owner,
     has_deferred_contextual_price,
     model_completion_budget_settlements,
@@ -1483,7 +1484,12 @@ class RunLimitController:
             cast("str | None", owner), session.id, session.instance_id
         )
         for limit in limits:
-            if (lineage_owner := fork_controller_total_owner(limit)) is not None:
+            if (
+                lineage_owner := fork_controller_total_owner(limit)
+            ) is not None and fork_controller_total_epoch(limit) is None:
+                # An epoch's total counts only what reserved against its own
+                # ledger entry, so spend outside it is another period's, never
+                # this one's: there is nothing for the ledger to miss.
                 await self._require_total_holds_lineage_spend(lineage_owner, limit)
         return limits
 
@@ -1519,7 +1525,8 @@ class RunLimitController:
             raise ForkControllerDenied(
                 "The controller's forks spent before its total_budget_limit was set, so the "
                 "budget ledger cannot hold that spend against the total; they cannot run "
-                "under it. Enroll the controller under a new name to start a new total."
+                "under it. Give the total an epoch, or enroll the controller under a new "
+                "name, to start a new total."
             )
 
     def known_fork_lineage_budget_limits(
@@ -2252,7 +2259,20 @@ class RunLimitController:
         lineage_owner = fork_controller_total_owner(limit)
 
         async def read(previous: CostAccountingSnapshot | None) -> CostAccountingSnapshot:
-            if lineage_owner is not None:
+            if lineage_owner is not None and fork_controller_total_epoch(limit) is not None:
+                # An epoch's total counts the lineage's model attempts that
+                # reserved against its own ledger entry, so another epoch's
+                # spend, even a fork's still settling, never counts here. The
+                # in-flight attempt is held by its reservation in the ledger.
+                since, until = limit.window.bounds(now)
+                snapshot = await self._session_store.read_cost_accounting(
+                    EventQuery(since=since, until=until),
+                    limit.pricing,
+                    currency=limit.currency,
+                    fork_lineage_owner=lineage_owner,
+                    reserved_for=_effective_budget_limit_id(limit),
+                )
+            elif lineage_owner is not None:
                 # A controller's total counts every session its fork lineage
                 # owns, so a session-scoped read would see only this one.
                 since, until = limit.window.bounds(now)

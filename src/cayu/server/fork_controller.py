@@ -755,6 +755,7 @@ _FORK_BUDGET_VARIABLES = (
     FORK_CONTROLLER_FORK_RESERVATION_OUTPUT_TOKENS_VARIABLE,
 )
 FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE = "CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD"
+FORK_CONTROLLER_TOTAL_BUDGET_EPOCH_VARIABLE = "CAYU_FORK_CONTROLLER_TOTAL_BUDGET_EPOCH"
 FORK_CONTROLLER_PRICE_BOOK_VARIABLE = "CAYU_FORK_CONTROLLER_PRICE_BOOK"
 #: The variables ``fork_controller_from_environment`` reads, all reserved for it.
 FORK_CONTROLLER_ENVIRONMENT_VARIABLES = (
@@ -766,6 +767,7 @@ FORK_CONTROLLER_ENVIRONMENT_VARIABLES = (
     FORK_CONTROLLER_ALLOW_MODEL_RUNS_VARIABLE,
     *_FORK_BUDGET_VARIABLES,
     FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE,
+    FORK_CONTROLLER_TOTAL_BUDGET_EPOCH_VARIABLE,
     FORK_CONTROLLER_PRICE_BOOK_VARIABLE,
 )
 #: A controller enrolled from the environment acts as ``fork-controller:<name>``.
@@ -876,6 +878,19 @@ def _environment_total_budget_limit(
         raise ValueError(f"The controller total is invalid: {exc}") from None
 
 
+def _environment_total_budget_epoch(configured: Mapping[str, str]) -> str | None:
+    """Read the total's epoch, which names the ledger the total charges."""
+
+    if FORK_CONTROLLER_TOTAL_BUDGET_EPOCH_VARIABLE not in configured:
+        return None
+    if FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE not in configured:
+        raise ValueError(
+            f"{FORK_CONTROLLER_TOTAL_BUDGET_EPOCH_VARIABLE} needs "
+            f"{FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE}, the total whose ledger it names."
+        )
+    return configured[FORK_CONTROLLER_TOTAL_BUDGET_EPOCH_VARIABLE].strip()
+
+
 def fork_controller_from_environment(
     environ: Mapping[str, str] | None = None,
 ) -> EnvironmentForkController | None:
@@ -898,7 +913,9 @@ def fork_controller_from_environment(
     stops the fork, and the enrollment reports its agent ``model_unpriced``.
     ``_TOTAL_BUDGET_USD`` optionally caps what all of the controller's forks
     spend together; it needs the per-fork cap and shares its reservation and
-    price book. The controller acts
+    price book. ``_TOTAL_BUDGET_EPOCH`` optionally names the period the total
+    is for: each epoch charges its own ledger, so a new epoch starts the total
+    from nothing. It needs ``_TOTAL_BUDGET_USD``. The controller acts
     as subject ``fork-controller:<name>``. Any malformed or partial
     configuration raises, and errors never include digests. ``environ``
     replaces ``os.environ``.
@@ -948,6 +965,7 @@ def fork_controller_from_environment(
             allow_model_runs=allow_model_runs == "true",
             fork_budget_limit=fork_budget_limit,
             total_budget_limit=_environment_total_budget_limit(configured, fork_budget_limit),
+            total_budget_epoch=_environment_total_budget_epoch(configured),
         )
     except (TypeError, ValueError) as exc:
         raise ValueError(f"The CAYU_FORK_CONTROLLER_* enrollment is invalid: {exc}") from None
@@ -1072,6 +1090,7 @@ __all__ = [
     "FORK_CONTROLLER_PRICE_BOOK_VARIABLE",
     "FORK_CONTROLLER_TOKENS_VARIABLE",
     "FORK_CONTROLLER_TOKEN_SHA256_VARIABLE",
+    "FORK_CONTROLLER_TOTAL_BUDGET_EPOCH_VARIABLE",
     "FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE",
     "EnvironmentForkController",
     "ForkControllerBearerAuth",

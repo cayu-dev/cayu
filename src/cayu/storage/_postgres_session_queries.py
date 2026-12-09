@@ -703,6 +703,7 @@ async def read_cost_accounting(
     cost_authority: CostAccountingAuthority,
     fork_lineage_owner: str | None = None,
     without_reservation_for: str | None = None,
+    reserved_for: str | None = None,
 ) -> CostAccountingSnapshot:
     from cayu.runtime._cost_accounting import (
         COST_ACCOUNTING_PAGE_SIZE,
@@ -726,8 +727,11 @@ async def read_cost_accounting(
         fork_lineage_owner=fork_lineage_owner,
         without_reservation_for=without_reservation_for,
         dialect=SQL_DIALECT,
+        reserved_for=reserved_for,
     )
-    require_no_pending_for_reservation_filter(without_reservation_for, additional_events)
+    require_no_pending_for_reservation_filter(
+        without_reservation_for, additional_events, reserved_for
+    )
     if filters:
         # A filtered read never refreshes another read's snapshot.
         previous = None
