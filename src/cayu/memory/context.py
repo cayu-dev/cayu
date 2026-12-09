@@ -3086,7 +3086,13 @@ _RecallPresentation = tuple[KnowledgeUseNotes, str | None]
 def _notes_for_items(notes: KnowledgeUseNotes, items: Iterable[Any]) -> KnowledgeUseNotes:
     """``notes`` narrowed to the revisions ``items`` show."""
 
-    if not notes.flags and not notes.unchecked and not notes.withheld and not notes.unrecheckable:
+    if (
+        not notes.flags
+        and not notes.unchecked
+        and not notes.withheld
+        and not notes.unrecheckable
+        and not notes.rechecking
+    ):
         return notes
     return notes.narrowed(
         ref for item in items if (ref := _recalled_knowledge_ref(item)) is not None

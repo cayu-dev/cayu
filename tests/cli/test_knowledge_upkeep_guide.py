@@ -75,6 +75,9 @@ def test_the_guide_states_the_defaults_the_code_has(capsys) -> None:
     assert 'The entry is shown marked "Not checked"' in guide
     assert checks.fresh_for == timedelta(hours=1)
     assert '| How long "still correct" lasts | One hour |' in guide
+    assert checks.while_rechecking == "wait"
+    assert "| While a recheck at use runs | The model waits for the verdict |" in guide
+    assert "answering while a recheck runs" not in guide
     assert checks.wrong == "propose"
     entry = KnowledgeEntry(id="tone", kind="preference", text="Short answers.")
     assert not any(checks.is_exempt(entry, trigger) for trigger in (None, "at_use"))

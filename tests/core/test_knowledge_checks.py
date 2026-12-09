@@ -1247,7 +1247,9 @@ def test_a_check_with_no_time_left_is_not_started() -> None:
         )
         checks = KnowledgeChecks([KnowledgeCheck(id="c", reasons=frozenset({"c"}), run=check)])
         loop = asyncio.get_running_loop()
-        verdict = await _run_check(checks, checks.checks[0], subject, deadline=loop.time())
+        verdict = await _run_check(
+            checks, checks.checks[0], subject, reader=None, deadline=loop.time()
+        )
         return verdict, checks.health()
 
     verdict, health = asyncio.run(run())

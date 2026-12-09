@@ -701,3 +701,14 @@ async def test_tenants_with_the_same_entry_id_never_share_a_recheck() -> None:
     assert len(await list_knowledge_flags(notices["globex"])) == 1
     assert await stores["acme"].read_confirmation("parse-note", access_scope=SCOPE) is not None
     assert await stores["globex"].read_confirmation("parse-note", access_scope=SCOPE) is None
+
+
+async def test_an_agent_check_off_at_use_is_not_left_running_in_the_background() -> None:
+    app = _app(_scripted())
+    off = _check(app)
+    on = _check(app, id="file-notes-at-use", reason="function_changed_now", at_use="budget")
+    checks = KnowledgeChecks([off, on], while_rechecking="proceed")
+    # Off at use it answers "can't tell" at once: the use takes that answer, so its entry
+    # is "Not checked", not "Being rechecked" with nothing running.
+    assert not checks._proceeds(off)
+    assert checks._proceeds(on)

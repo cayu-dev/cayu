@@ -366,6 +366,7 @@ with no outcome reported, nothing here runs.
 | Checks at use | On once a check is registered | `KnowledgeChecks(at_use=False)`; a tool's `checks=False`; `AutomaticRecallContextPolicy(check_knowledge=False)` |
 | Exemptions | None: every check runs on every entry it applies to | `KnowledgeChecks(exempt_kinds=[...])` and `exempt=` (a rule over the entry) on every trigger; `exempt_at_use=` at use only. Flags already raised still show |
 | A recheck that can't finish | The entry is shown marked "Not checked" | `KnowledgeChecks(unchecked="silent")` says nothing; `unchecked="withhold"` hides its text |
+| While a recheck at use runs | The model waits for the verdict | `KnowledgeChecks(while_rechecking="proceed")`, or a check's own `while_rechecking`: the entry is shown at once, marked "Being rechecked" |
 | How long "still correct" lasts | One hour | `KnowledgeChecks(fresh_for=...)`, or a check's own `fresh_for` (`"every_use"` to always run) |
 | Scheduled rechecks | Off | A worker running `run_knowledge_flag_maintenance_worker` |
 | Agent rechecks at use | Off: not checked, nothing spent | `agent_knowledge_check(at_use="budget" or "session", at_use_wait_seconds=...)` |
@@ -376,8 +377,7 @@ with no outcome reported, nothing here runs.
 
 Not built yet: a check publishing the correction it knows without review (a correction always
 waits for a person, also where new knowledge is kept without review), an agent recheck
-carrying a correction, answering while a recheck runs, and pausing a session to ask a
-person about a flag.
+carrying a correction, and pausing a session to ask a person about a flag.
 
 ## Reference
 

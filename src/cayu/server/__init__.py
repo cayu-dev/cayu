@@ -1188,6 +1188,7 @@ _SHUTDOWN_STEP_LOG_SUBJECTS = {
     "verified_completions": "Completion verification and result resolution",
     "event_watchers": "Event watcher deliveries",
     "session_operations": "Detached session writes",
+    "knowledge_rechecks": "Knowledge rechecks left running after a use",
     "mcp_toolsets": "MCP toolset refreshes",
     "runtime_timing": "Runtime timing delivery",
     "owned_resources": "Application-owned resources",

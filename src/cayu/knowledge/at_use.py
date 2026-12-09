@@ -25,7 +25,9 @@ when a caller passes the store it read with and checks are bound
 (``knowledge_checks_scope``). A wrong verdict shows as a flag; a revision no check could
 judge is marked :data:`KNOWLEDGE_UNCHECKED_LINE`, or listed without its text
 (:data:`KNOWLEDGE_WITHHELD_LINE`). With no checks registered nothing more is read and the
-notes are what they were.
+notes are what they were. A revision shown while its check runs on in the background
+(``KnowledgeChecks(while_rechecking="proceed")``) is marked
+:data:`KNOWLEDGE_RECHECKING_LINE`, its text shown.
 
 A revision a registered check found wrong (an open flag of a reason a check owns) is also
 withheld when the application asks for it: with ``KnowledgeChecks(wrong="propose")``, the
@@ -86,6 +88,17 @@ KNOWLEDGE_WITHHELD_LINE = (
     "Withheld: this could not be checked against what it rests on just now, so its text "
     "is not shown."
 )
+#: What the model reads after results with a revision a check is still running on. It
+#: promises no later mark: with flags hidden, what the check finds may never be shown.
+KNOWLEDGE_RECHECKING_NOTE = (
+    "Results marked 'Being rechecked' are shown before their check finished; rely on "
+    "them with care."
+)
+#: The line marking a revision shown while a check of it runs on in the background.
+KNOWLEDGE_RECHECKING_LINE = (
+    "Being rechecked: this is being compared with what it rests on now and may turn out "
+    "to be out of date."
+)
 #: The line marking a revision that doesn't say what it rests on, for a reader that asks.
 KNOWLEDGE_UNRECHECKABLE_NOTE = (
     "Not recheckable: it doesn't say what it rests on, so nothing notices if it stops being true."
@@ -93,7 +106,12 @@ KNOWLEDGE_UNRECHECKABLE_NOTE = (
 #: Every line that marks a revision for a check, or for having nothing a check could use,
 #: rather than a flag. A revision carries at most one of them.
 KNOWLEDGE_CHECK_LINES = frozenset(
-    {KNOWLEDGE_UNCHECKED_LINE, KNOWLEDGE_WITHHELD_LINE, KNOWLEDGE_UNRECHECKABLE_NOTE}
+    {
+        KNOWLEDGE_UNCHECKED_LINE,
+        KNOWLEDGE_WITHHELD_LINE,
+        KNOWLEDGE_UNRECHECKABLE_NOTE,
+        KNOWLEDGE_RECHECKING_LINE,
+    }
 )
 #: How the line starts that stands in for the text of a revision a check found wrong.
 KNOWLEDGE_WRONG_PREFIX = "Withheld, found out of date: "
@@ -202,10 +220,11 @@ class KnowledgeUseNotes:
     holds the revisions that say nothing they rest on, for a reader that marks them
     (:meth:`marking_unrecheckable`). ``wrong`` holds the revisions a check found wrong
     that are withheld for it, each also in ``withheld``, with what stands in for the text;
-    its line takes the place of the withheld one.
+    its line takes the place of the withheld one. ``rechecking`` holds the revisions
+    shown while a check of them runs on in the background.
 
-    A revision shows at most one of these marks: withheld, then not checked, then not
-    recheckable. Both of the last two tell the model to rely on it with care; "Not
+    A revision shows at most one of these marks: withheld, then not checked, then being
+    rechecked, then not recheckable. Both of the last two tell the model to rely on it with care; "Not
     checked" is the one that stays true, since a check that judges revisions without a
     basis (``without_basis``) may be what didn't finish, and then "Not recheckable"
     would wrongly say nothing can check it. Flags are shown beside any of them, the one
@@ -219,6 +238,7 @@ class KnowledgeUseNotes:
     unchecked: frozenset[KnowledgeRevisionRef] = frozenset()
     withheld: frozenset[KnowledgeRevisionRef] = frozenset()
     unrecheckable: frozenset[KnowledgeRevisionRef] = frozenset()
+    rechecking: frozenset[KnowledgeRevisionRef] = frozenset()
     wrong: Mapping[KnowledgeRevisionRef, KnowledgeWrongNote] = field(
         default_factory=lambda: MappingProxyType({})
     )
@@ -233,7 +253,8 @@ class KnowledgeUseNotes:
         self, ref: KnowledgeRevisionRef, redact: Callable[[str], str] | None = None
     ) -> list[str]:
         """The one line marking ``ref`` for a check, if any: found out of date (with
-        ``redact`` applied to what it quotes), withheld, not checked, or not recheckable."""
+        ``redact`` applied to what it quotes), withheld, not checked, being rechecked, or
+        not recheckable."""
 
         if self.quiet:
             return []
@@ -243,6 +264,8 @@ class KnowledgeUseNotes:
             return [KNOWLEDGE_WITHHELD_LINE]
         if ref in self.unchecked:
             return [KNOWLEDGE_UNCHECKED_LINE]
+        if ref in self.rechecking:
+            return [KNOWLEDGE_RECHECKING_LINE]
         if ref in self.unrecheckable:
             return [KNOWLEDGE_UNRECHECKABLE_NOTE]
         return []
@@ -259,12 +282,14 @@ class KnowledgeUseNotes:
         return KnowledgeRevisionRef(entry_id=note.proposal_id, revision=note.proposal_revision)
 
     def check_state(self, ref: KnowledgeRevisionRef) -> str | None:
-        """``"withheld"``, ``"not_checked"`` or ``None``."""
+        """``"withheld"``, ``"not_checked"``, ``"rechecking"`` or ``None``."""
 
         if ref in self.withheld:
             return "withheld"
         if ref in self.unchecked:
             return "not_checked"
+        if ref in self.rechecking:
+            return "rechecking"
         return None
 
     @property
@@ -285,6 +310,7 @@ class KnowledgeUseNotes:
             unchecked=self.unchecked & shown,
             withheld=self.withheld & shown,
             unrecheckable=self.unrecheckable & shown,
+            rechecking=self.rechecking & shown,
             wrong=MappingProxyType({ref: note for ref, note in self.wrong.items() if ref in shown}),
             quiet=self.quiet,
         )
@@ -328,16 +354,19 @@ class KnowledgeUseNotes:
             parts.append(KNOWLEDGE_FLAGS_UNAVAILABLE_NOTE)
         if self.unchecked:
             parts.append(KNOWLEDGE_UNCHECKED_NOTE)
+        if self.rechecking - self.withheld - self.unchecked:
+            parts.append(KNOWLEDGE_RECHECKING_NOTE)
         return " ".join(parts) or None
 
 
 NO_KNOWLEDGE_USE_NOTES = KnowledgeUseNotes()
 #: Every note :attr:`KnowledgeUseNotes.note` can be.
 KNOWLEDGE_USE_NOTE_TEXTS = frozenset(
-    " ".join(part for part in (first, second) if part)
+    " ".join(part for part in (first, second, third) if part)
     for first in (None, KNOWLEDGE_FLAG_NOTE, KNOWLEDGE_FLAGS_UNAVAILABLE_NOTE)
     for second in (None, KNOWLEDGE_UNCHECKED_NOTE)
-    if first or second
+    for third in (None, KNOWLEDGE_RECHECKING_NOTE)
+    if first or second or third
 )
 
 
@@ -475,6 +504,8 @@ async def knowledge_use_notes(
         flags=MappingProxyType(_shown(shown)),
         flags_unavailable=unavailable,
         unchecked=unchecked if display == "mark" else frozenset(),
+        # Shown while its check runs on; "silent" says nothing about what isn't judged yet.
+        rechecking=frozenset(verdicts.rechecking) if display == "mark" else frozenset(),
         withheld=(unchecked if display == "withhold" else frozenset()) | frozenset(wrong),
         wrong=MappingProxyType(wrong),
     )
@@ -613,6 +644,8 @@ __all__ = [
     "KNOWLEDGE_CORRECTION_INFIX",
     "KNOWLEDGE_FLAGS_UNAVAILABLE_NOTE",
     "KNOWLEDGE_FLAG_NOTE",
+    "KNOWLEDGE_RECHECKING_LINE",
+    "KNOWLEDGE_RECHECKING_NOTE",
     "KNOWLEDGE_UNCHECKED_LINE",
     "KNOWLEDGE_UNCHECKED_NOTE",
     "KNOWLEDGE_UNRECHECKABLE_NOTE",

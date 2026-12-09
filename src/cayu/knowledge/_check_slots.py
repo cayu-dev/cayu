@@ -56,6 +56,16 @@ class CheckSlots:
             self._closed = True
         self._wake()
 
+    def try_acquire(self) -> bool:
+        """Take a slot if one is free now, without waiting; ``False`` when closed or none
+        is free."""
+
+        with self._lock:
+            if self._closed or self._held >= self._limit:
+                return False
+            self._held += 1
+            return True
+
     async def acquire(self, timeout: float) -> bool:
         """Take a slot, waiting at most ``timeout`` seconds; ``False`` when closed or none
         came free in time."""

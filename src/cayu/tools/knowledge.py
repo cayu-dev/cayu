@@ -3620,6 +3620,11 @@ class _ScopedKnowledgeStoreHandle:
     def bound_access_scope(self) -> KnowledgeAccessScope:
         return copy_knowledge_access_scope(self._access_scope)
 
+    def knowledge_check_identity(self) -> tuple[Any, KnowledgeAccessScope]:
+        """The store and scope a knowledge check run reads and records through."""
+
+        return self._store, self._access_scope
+
     def supported_search_modes(self):
         supported = getattr(self._store, "supported_search_modes", None)
         if not callable(supported):

@@ -199,6 +199,7 @@ def test_idle_app_settles_and_the_context_manager_is_aclose() -> None:
             "verified_completions",
             "event_watchers",
             "session_operations",
+            "knowledge_rechecks",
             "mcp_toolsets",
             "runtime_timing",
         ]

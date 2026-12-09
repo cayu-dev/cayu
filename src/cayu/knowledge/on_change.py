@@ -328,7 +328,7 @@ class _ChangeRun:
             return "cannot_tell" if failed else "skipped"
         # Every applicable check, whatever its freshness or flags: the source changed.
         verdicts = await _run_checks(
-            self.checks, applicable, subject, wait_until=ends, turns=self.turns
+            self.checks, applicable, subject, reader=self.reader, wait_until=ends, turns=self.turns
         )
         ran = list(zip(applicable, verdicts, strict=True))
         settled = not failed and not _disagree(ran, subject.ref)

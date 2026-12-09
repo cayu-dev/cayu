@@ -1970,6 +1970,71 @@ pass deadline, which then leaves the scan incomplete. The change trigger reports
 `skipped`. At use, a revision past the 100 checked per result, or one whose entry wasn't
 read by the deadline, counts as not checked before its exemption is known.
 
+### Not waiting for a recheck
+
+By default the model waits for the checks at use, as above. An application whose checks
+are slow can let it proceed instead: `KnowledgeChecks(while_rechecking="proceed")`, or
+`KnowledgeCheck(while_rechecking=...)` for one check, which overrides the registry's (a
+cheap check can keep the model waiting while a slow one lets it proceed). The model then
+sees the entry's text at once with the line "Being rechecked: this is being compared with
+what it rests on now and may turn out to be out of date.", the result ends with a note
+saying so, and tool results carry `check: "rechecking"` on the item. The check finishes in
+the background and its verdict is recorded as a waited one would be: a flag, a proposed
+correction, a confirmation. A later use sees it: any knowledge tool that shows the
+revision again, and the next interaction's recall, mark it "May be out of date" (or
+withhold it, or show its correction), unless flags are hidden; the note promises the
+model no later mark for that reason. What recall already put in front of the model in the
+current interaction stays as it was: recall freezes its projection, and its deltas follow
+changes to knowledge, which a flag is not.
+
+The background run takes a slot as any check does, but only one that is free at that
+moment: with none free the entry is marked "Not checked" as with a waited check that got
+no slot, and nothing is queued.
+A check with its own `at_use_wait_seconds`, such as an agent's recheck, holds one of the
+scheduled slots too while it runs on, as it does when the use waits for it, so such checks
+never take more than the scheduled share.
+An agent's recheck that doesn't run at use (no `at_use=`) isn't left running: it answers
+"can't tell" at once, and its entry is "Not checked".
+It runs within the check's own timeout
+(`check_timeout_seconds`, or the check's `timeout_seconds`), not the result's deadline. A
+check already running on the same revision, for any use, waited or not, or for the
+scheduled pass, isn't started again; the entry is marked being rechecked and that run
+records the verdict. The same revision means the same store read under the same access
+scope: entry ids are unique only within one store, so a revision with the same id and
+number in another store, or read under another scope, is checked on its own, and what the
+registry remembers of one run (a session's verdict, a kept wrong verdict) is never used
+for the other. What it remembers for a store is forgotten once that store object is freed, and a
+store opened later never finds it, wherever it is allocated. A store that can't be weakly
+referenced shares no run and has nothing remembered. A revision with some checks waited for and some proceeding waits for
+the first, shows the second as being rechecked, and is confirmed only once all of them
+found it still correct. A fresh revision runs only its `EVERY_USE` checks, as before; an
+`EVERY_USE` check that proceeds starts a run on each use unless one is in flight, so a
+use never waits for it and the flag it raises shows from the next use on.
+
+The run records in the reader's scope, at the runner's time of the use, for the session
+that triggered it, keeping only the session's id: the session may have ended by then.
+When the revision was edited, archived or deleted meanwhile, nothing is recorded: the
+verdict was about a revision no longer shown. A run cancelled, or lost with its process,
+records nothing, and the next use starts again. `KnowledgeChecks.health()` counts these
+runs in `rechecking` (their checks are in `running` too). `CayuApp.aclose` cancels the runs
+the app started and waits for them to end (the `knowledge_rechecks` shutdown step), and
+`KnowledgeChecks.close()` cancels every run of the registry. Without `CayuApp`, the
+`KnowledgeCheckBinding` that started them stops them with `await
+binding.rechecks.drain(timeout_s)`.
+
+Where a run's wrong verdict is kept: with a notice store bound (an app with one; every
+generated project has one), its flag is kept there, as at any use. Without one, the
+registry keeps the wrong verdicts of these runs itself, by check and exact revision,
+within the same bound as the verdicts it remembers per session
+(`MAX_REMEMBERED_SESSION_VERDICTS`), so every later use in the process shows the flag (and
+withholds the revision, or shows its proposed correction, as `wrong=` says) until a check
+finds that revision still correct; a revision that moves on is checked afresh. They are
+lost with the process, and a scheduled pass, which needs a notice store, never reads them.
+
+Proceeding shows an entry no check has judged yet, which `unchecked="withhold"` exists to
+prevent, so the registry refuses the two together, also for a check registered later.
+With `unchecked="silent"` nothing is said about a recheck still running either.
+
 ### How long "still correct" lasts
 
 A revision isn't rechecked on every use. One decision covers it: the checks that apply

@@ -1136,6 +1136,8 @@ class CayuApp(
             writer=self if notice_store is not None else None,
             show_flags=show_knowledge_flags,
         )
+        # Its rechecks left running after a use are drained at shutdown.
+        self._knowledge_check_binding = knowledge_check_binding
         if event_watcher_store is not None and not isinstance(
             event_watcher_store,
             EventWatcherStore,
@@ -5614,6 +5616,14 @@ class CayuApp(
                     lambda budget: self.drain_event_watchers(timeout_s=budget),
                 ),
                 ShutdownStepSpec("session_operations", session_operations),
+                # Cancelling records nothing, so this runs even after the deadline is used
+                # up: no recheck this app started may outlive it.
+                ShutdownStepSpec(
+                    "knowledge_rechecks",
+                    self._knowledge_check_binding.rechecks.drain,
+                    floor_protected=True,
+                    seal=self._knowledge_check_binding.rechecks.seal,
+                ),
                 # Runs even after the deadline is used up: otherwise a host that
                 # never retries would keep the caller's toolsets owned.
                 ShutdownStepSpec("mcp_toolsets", self._release_mcp_toolsets, floor_protected=True),
@@ -5644,6 +5654,8 @@ class CayuApp(
             late["verified_completions"] = "late_work"
         if self._event_watcher_supervisor.pending:
             late["event_watchers"] = "late_work"
+        if self._knowledge_check_binding.rechecks.busy:
+            late["knowledge_rechecks"] = "late_work"
         if self._agent_registry.mcp_refreshes_pending:
             late["mcp_toolsets"] = "late_work"
         if self._model_step_executor.provider_reconciliations_pending:
