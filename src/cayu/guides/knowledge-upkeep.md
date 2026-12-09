@@ -81,20 +81,12 @@ asks it of the model's new notes only.
 ## Keep flags where people can find them
 
 A flag says one exact revision may no longer hold, and why. It is an inbox notice, so it
-is kept only when the app has a notice store, and a generated project doesn't pass one.
-Add it where `build_app()` builds the `CayuApp`, in the project's database, and hand it to
-the app to close:
-
-```python
-from cayu.storage.notices_sqlite import SQLiteNoticeStore
-
-from configuration.storage import LOCAL_DATABASE_PATH
-
-notices = SQLiteNoticeStore(LOCAL_DATABASE_PATH)
-app = CayuApp(..., notice_store=notices, owned_resources=(..., notices))
-```
-
-On PostgreSQL use `PostgresNoticeStore` from `cayu.storage.notices_postgres`. Without a
+is kept only when the app has a notice store.
+A generated project has one with no wiring: `open_application_stores(...)` builds it in
+the project's database beside the other stores (in the SQLite file, or on PostgreSQL's
+shared pool, so it adds no connections), and a `CayuApp` built on those stores uses it.
+An app that builds its stores another way passes `CayuApp(notice_store=...)`;
+`open_application_stores(..., notices=False)` builds none. Without a
 notice store a check's verdict is still shown to the model, but no flag is kept for a
 person, and `cayu knowledge flags list` through the agent says it keeps none.
 

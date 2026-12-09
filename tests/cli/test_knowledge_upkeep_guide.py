@@ -104,3 +104,19 @@ def test_a_generated_project_points_to_the_guide_and_turns_nothing_on() -> None:
     app = CayuApp()
     namespace["register_knowledge_checks"](app)  # type: ignore[operator]
     assert app.knowledge_checks.check_for_reason("valid_until_passed") is not None
+
+
+def test_the_guide_says_a_generated_project_keeps_flags_with_no_wiring(capsys) -> None:
+    import inspect
+
+    from cayu.storage import open_application_stores
+
+    guide = " ".join(_guide(capsys).split())
+    assert inspect.signature(open_application_stores).parameters["notices"].default is True
+    assert "A generated project has one with no wiring" in guide
+    assert "`open_application_stores(..., notices=False)` builds none" in guide
+    assert "SQLiteNoticeStore(" not in guide
+
+    maintenance = project_files("acme-desk")["knowledge/maintenance.py"]
+    assert "notice store open_application_stores builds" in maintenance
+    assert "only when the app has a notice store" not in maintenance

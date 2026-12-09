@@ -11,6 +11,7 @@ from cayu.cli.project import project_context
 from cayu.sessions import SessionQuery
 from cayu.storage import PostgresKnowledgeStore, PostgresSessionStore, PostgresTaskStore
 from cayu.storage.migrations import SchemaMode
+from cayu.storage.notices_postgres import PostgresNoticeStore
 from cayu.tasks import TaskCreate, TaskQuery
 
 
@@ -43,7 +44,13 @@ def test_generated_project_runs_on_migrated_postgres_from_the_database_url(
             application = importlib.import_module("app").build_app()
             assert isinstance(application.session_store, PostgresSessionStore)
             assert isinstance(application.task_store, PostgresTaskStore)
-            active_stores = [application.session_store, application.task_store]
+            # Knowledge flags and other notices are kept on the same pool.
+            assert isinstance(application.notice_store, PostgresNoticeStore)
+            active_stores = [
+                application.session_store,
+                application.task_store,
+                application.notice_store,
+            ]
             if preset != "service":
                 assert isinstance(application.knowledge_store, PostgresKnowledgeStore)
                 active_stores.append(application.knowledge_store)

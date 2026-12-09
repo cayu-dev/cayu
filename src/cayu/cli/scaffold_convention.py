@@ -2305,7 +2305,8 @@ _OWNERSHIP_FILES: dict[str, str] = {
         "tell. Example: flag entries whose valid-until date has passed. Call\n"
         "register_knowledge_checks(app) where the app is built; every path that\n"
         "shows kept knowledge to the model then runs the checks first. Flags are kept\n"
-        "for people only when the app has a notice store. See\n"
+        "for people in the notice store open_application_stores builds beside the\n"
+        "project's other stores. See\n"
         "`uv run --no-sync cayu guide knowledge-upkeep`.\n"
         '"""\n'
         "\n"

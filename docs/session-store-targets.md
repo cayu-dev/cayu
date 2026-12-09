@@ -89,6 +89,14 @@ restarted `cayu serve` or worker does not deliver old events again. Pass
 `open_application_stores(..., event_watchers=False)` to build none and keep the
 in-memory default.
 
+They also include a notice store in the same database
+(`ApplicationStores.notice_store`): a `SQLiteNoticeStore` in the SQLite file, or a
+`PostgresNoticeStore` on the shared pool, so it adds no connections. A `CayuApp`
+built on those stores' session store without its own `notice_store` uses it, so the
+app's inbox notices and knowledge flags are kept. It raises nothing itself. Pass
+`CayuApp(notice_store=...)` to use another store, or
+`open_application_stores(..., notices=False)` to build none.
+
 `ApplicationStores.knowledge_store_for(scope)` builds another knowledge store
 bound to `scope` in the same database, for an application that keeps several
 knowledge namespaces with their own access scopes: a `SQLiteKnowledgeStore` in

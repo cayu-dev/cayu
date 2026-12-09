@@ -113,6 +113,8 @@ ledger in the same database (`ApplicationStores.budget_ledger`), which a
 `budget_ledger`, and a durable event watcher store
 (`ApplicationStores.event_watcher_store`) used the same way unless the app is
 given its own `event_watcher_store`; `event_watchers=False` leaves it out.
+A notice store (`ApplicationStores.notice_store`) is recorded the same way, unless the
+app is given its own `notice_store`; `notices=False` leaves it out.
 Per-run overrides
 remain at the invocation boundary. Schema versions and internal validation
 ceilings remain feature-owned contracts rather than application settings.

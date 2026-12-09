@@ -60,6 +60,7 @@ def test_service_shutdown_closes_the_stores_build_service_opened(tmp_path: Path)
         assert (project / "data" / "cayu.db").is_file()
         assert _open(app.session_store._connection)
         assert _open(service.product_store._connection)
+        assert _open(app.notice_store._connection)
         _serve_and_stop(service)
 
     outcome = app.shutdown_outcome
@@ -68,6 +69,7 @@ def test_service_shutdown_closes_the_stores_build_service_opened(tmp_path: Path)
     assert not _open(app.session_store._connection)
     assert not _open(app.task_store._connection)
     assert not _open(service.product_store._connection)
+    assert not _open(app.notice_store._connection)
 
 
 def test_service_shutdown_leaves_injected_stores_open(tmp_path: Path) -> None:

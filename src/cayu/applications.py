@@ -63,6 +63,7 @@ from cayu._application_session_rollover import SessionRolloverEntrances
 from cayu._application_task_types import ApplicationTaskTypes
 from cayu._application_workflow_entrances import WorkflowEntrances
 from cayu._event_schema import private_event_linkage_value
+from cayu._store_notices import resolve_notice_store
 from cayu._task_wait import collect_failures, combine_drain_results, wait_until_idle
 from cayu._validation import (
     canonical_bounded_durable_json_bytes,
@@ -1111,6 +1112,9 @@ class CayuApp(
             raise TypeError("task_progress_store must be a TaskProgressStore.")
         if notice_store is not None and not isinstance(notice_store, NoticeStore):
             raise TypeError("notice_store must be a NoticeStore.")
+        # Without its own, an app on a session store from ``open_application_stores``
+        # keeps its notices in the notice store built beside it (``cayu._store_notices``).
+        notice_store = resolve_notice_store(notice_store, session_store)
         if type(show_knowledge_flags) is not bool:
             raise TypeError("show_knowledge_flags must be a bool.")
         # Knowledge tools and automatic recall mark revisions with open flags from the
