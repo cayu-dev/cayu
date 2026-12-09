@@ -1888,6 +1888,99 @@ would read the flags `knowledge_use_notes` gathers. Command-line access would re
 threads Cayu manages would wrap a sync function in an async one that runs it within the
 registry's slots, keeping a thread that outlives its timeout counted until it ends.
 
+## Flagging knowledge when work that relied on it is rejected
+
+An entry used in work a person then rejected is probably wrong. Cayu records which exact
+revisions each session was shown: every `knowledge.lookup` event (from `search_knowledge`
+and automatic recall) carries the `revisions` it returned beside the `entry_ids`. The
+application says when a piece of work was rejected or corrected, and decides how many
+separate outcomes flag a revision (`cayu.knowledge.outcomes`). Nothing is inferred: with
+no outcome reported, nothing here runs and nothing is read.
+
+A pricing assistant keeps guidance such as "offer returning customers a 10% discount",
+and reviewers sometimes override its recommendation. One override proves little, so the
+application flags the guidance once reviewers overrode recommendations that used it on
+two different orders:
+
+```python
+from cayu.knowledge.outcomes import RejectedWorkFlags, report_knowledge_outcome
+
+overrides = RejectedWorkFlags(
+    knowledge_store,
+    app.session_store,
+    app.notice_store,
+    outcomes=2,  # the application's number; Cayu has none
+    namespace="pricing",
+    access_scope=scope,
+    kinds={"overridden"},
+    reason="overridden",
+    writer=app,
+)
+
+# When a reviewer overrides the recommendation for an order:
+outcome = await report_knowledge_outcome(
+    app,
+    session_id=recommendation.session_id,  # the session that did the work
+    key=f"order-{order.id}",               # what makes it one separate outcome
+    kind="overridden",
+    evidence="The reviewer removed the discount.",
+)
+await overrides.flag(outcome.refs)
+```
+
+`report_knowledge_outcome` records the outcome as a `custom.cayu.knowledge.outcome`
+event on the session that did the work, so it needs no storage of its own and goes when
+the session's events go. It counts against every revision the session's searches
+returned, or against `refs=[KnowledgeRevisionRef(...)]` when the application knows which
+entries the work relied on. Reports with the same `key` are one outcome: two rejections
+of the same order count once, rejections of two orders count twice. `kind` is a code of
+the application's (`rejected` by default), so rules can count different outcomes:
+a review application can flag a suppression note on the first confirmed finding that
+contradicts it with a second rule, `outcomes=1, kinds={"contradicted"},
+reason="contradicted"`, and report the finding with `refs` naming the note. `evidence` is
+shown on the flag, to people and to the model, so it should say what happened without
+copying private content.
+
+`RejectedWorkFlags` flags a revision once `outcomes` separate outcomes of its `kinds`
+(every kind by default) count against it, through the [flag record](#knowledge-flags),
+for its `reason` (`rejected_work` by default; each rule needs its own), with the outcomes
+as the flag's text, newest first. It flags only a revision that is current, active and in
+its namespace; a new revision starts with no outcomes. `flag(refs)` raises the flags due
+on those revisions at once. `overrides.producer()` is the same rule as a producer for
+[the maintenance pass](#keeping-flags-in-step-with-checks), which counts outcomes reported
+anywhere (the route and the CLI below raise no flag themselves), and resolves the rule's
+flags once their revision is edited or retired. Each count reads the retained outcome
+events, so its cost grows with the outcomes reported, not with knowledge use.
+
+Confirming the flag "still correct" keeps the outcomes counted so far from raising it
+again on that revision. Outcomes reported after the confirmation are added to its text,
+and once they alone reach `outcomes`, the flag opens again as a new inbox item: the
+person answered the evidence they saw, and the same amount of new evidence asks again.
+Opening it again is conditional on the confirmed occurrence the rule read
+(`raise_knowledge_flag(..., reopen=N)`), so two reports or passes deciding at once open
+one new item.
+
+Two reports at once both record before they count, so the later count sees both. A
+report naming a session that showed no knowledge records an outcome that counts against
+nothing. A lookup recorded before lookups carried revisions names no revision, so such a
+session needs `refs`. Automatic recall records every entry its searches returned,
+including candidates it didn't admit into the context, so naming `refs` is more exact
+when the application knows them. Cayu doesn't count its own signals (a denied tool
+approval, a failed eval) as outcomes.
+
+```bash
+cayu knowledge outcomes report --session SESSION_ID --key order-1042 --kind overridden \
+  --evidence "The reviewer removed the discount."
+cayu knowledge outcomes report --session SESSION_ID --key finding-7 --kind contradicted \
+  --entry rounding-note@3
+cayu knowledge outcomes list discount-guidance            # every outcome on the entry
+cayu knowledge outcomes list discount-guidance --revision 2 --json
+```
+
+`outcomes report` goes through the running agent (`--server-url`, `--application NAME`)
+and needs full access; `outcomes list` reads a local store (`--sqlite`, `--postgres`, or
+the project's store) or the agent.
+
 ## Bounded maintenance planning and independent evaluation
 
 `KnowledgeMaintenancePlanningWorkflow` is the read-only semantic boundary after

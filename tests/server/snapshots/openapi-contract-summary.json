@@ -23222,6 +23222,27 @@
       "title": "OptionalSurfaceCapability",
       "type": "object"
     },
+    "OutcomeRevision": {
+      "additionalProperties": false,
+      "properties": {
+        "entry_id": {
+          "title": "Entry Id",
+          "type": "string"
+        },
+        "revision": {
+          "maximum": 2147483647.0,
+          "minimum": 1.0,
+          "title": "Revision",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "entry_id",
+        "revision"
+      ],
+      "title": "OutcomeRevision",
+      "type": "object"
+    },
     "PeerContentPart": {
       "additionalProperties": false,
       "description": "Attributed, non-executable content delivered by another participant.",
@@ -27131,6 +27152,56 @@
         "mode"
       ],
       "title": "ReleaseSharedAllocationBody",
+      "type": "object"
+    },
+    "ReportKnowledgeOutcomeRequest": {
+      "additionalProperties": false,
+      "description": "Work done in ``session_id`` was rejected or corrected.\n\n``refs`` names the revisions it relied on (default: every revision the session was\nshown); ``key`` is what makes it one separate outcome; ``kind`` is the application's\ncode for it.",
+      "properties": {
+        "evidence": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Evidence"
+        },
+        "key": {
+          "title": "Key",
+          "type": "string"
+        },
+        "kind": {
+          "default": "rejected",
+          "title": "Kind",
+          "type": "string"
+        },
+        "refs": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/components/schemas/OutcomeRevision"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Refs"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "key"
+      ],
+      "title": "ReportKnowledgeOutcomeRequest",
       "type": "object"
     },
     "ReportedCostObservation": {
@@ -41681,6 +41752,34 @@
         }
       }
     },
+    "/api/knowledge/outcomes": {
+      "post": {
+        "operation_id": "report_knowledge_outcome_route_api_knowledge_outcomes_post",
+        "parameters": [],
+        "request_body": {
+          "content": {
+            "application/json": {
+              "$ref": "#/components/schemas/ReportKnowledgeOutcomeRequest"
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {}
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/knowledge/pending": {
       "get": {
         "operation_id": "list_pending_knowledge_api_knowledge_pending_get",
@@ -42184,6 +42283,58 @@
                 }
               ],
               "title": "Reason"
+            }
+          },
+          {
+            "in": "query",
+            "name": "revision",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 2147483647,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Revision"
+            }
+          }
+        ],
+        "request_body": {
+          "content": {}
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {}
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/knowledge/{entry_id}/outcomes": {
+      "get": {
+        "operation_id": "knowledge_entry_outcomes_api_knowledge__entry_id__outcomes_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Entry Id",
+              "type": "string"
             }
           },
           {

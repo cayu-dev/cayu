@@ -137,6 +137,8 @@
   "GET /api/knowledge/{entry_id}/flags name=knowledge_entry_flags class=_BoundedControlPlaneRequestRoute GET=knowledge_entry_flags_api_knowledge__entry_id__flags_get",
   "POST /api/knowledge/{entry_id}/confirm name=confirm_knowledge class=_BoundedControlPlaneRequestRoute POST=confirm_knowledge_api_knowledge__entry_id__confirm_post",
   "POST /api/knowledge/{entry_id}/revise name=revise_knowledge class=_BoundedControlPlaneRequestRoute POST=revise_knowledge_api_knowledge__entry_id__revise_post",
+  "POST /api/knowledge/outcomes name=report_knowledge_outcome_route class=_BoundedControlPlaneRequestRoute POST=report_knowledge_outcome_route_api_knowledge_outcomes_post",
+  "GET /api/knowledge/{entry_id}/outcomes name=knowledge_entry_outcomes class=_BoundedControlPlaneRequestRoute GET=knowledge_entry_outcomes_api_knowledge__entry_id__outcomes_get",
   "POST /api/inbox/{item_id}/settle name=settle_inbox_item class=_BoundedControlPlaneRequestRoute POST=settle_inbox_item_api_inbox__item_id__settle_post",
   "POST /api/sessions/{session_id}/messages name=enqueue_session_message class=PrivateSessionMessageRoute POST=enqueue_session_message_api_sessions__session_id__messages_post",
   "GET /api/sessions/{session_id}/messages name=inspect_session_messages class=PrivateSessionMessageRoute GET=inspect_session_messages_api_sessions__session_id__messages_get",

@@ -810,7 +810,11 @@ class SearchKnowledgeTool(Tool):
         for ref, payload in zip(refs, hits, strict=True):
             _attach_flag_payloads(payload, notes, ref, self._flags, redactor)
             _attach_check_payload(payload, notes, ref)
-        await record_knowledge_lookup(query.namespace, tuple(hit.entry.id for hit in filtered_hits))
+        await record_knowledge_lookup(
+            query.namespace,
+            tuple(ref.entry_id for ref in refs),
+            revisions=tuple(ref.revision for ref in refs),
+        )
         filtered_count = len(result.hits) - len(filtered_hits)
         min_score_applied = _min_score_applied(
             result.hits,

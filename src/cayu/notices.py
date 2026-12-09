@@ -301,18 +301,31 @@ class NoticeStore(ABC):
         *,
         text: str | None = None,
         severity: NoticeSeverity = "warning",
+        reopen: int | None = None,
     ) -> Notice:
-        """Open the notice, or update the open or acknowledged occurrence of it."""
+        """Open the notice, or update the open or acknowledged occurrence of it.
+
+        ``reopen`` names an acknowledged occurrence: while the notice is still that
+        occurrence, raising opens the next one instead of updating it, in the same
+        transaction. So callers that decided at once to ask again open one occurrence.
+        """
 
         key = notice_key(key)
         title = _text(title, "title")
         text = None if text is None else _text(text, "text")
         if severity not in NOTICE_SEVERITIES:
             raise ValueError(f"severity must be one of {', '.join(NOTICE_SEVERITIES)}.")
+        if reopen is not None and (type(reopen) is not int or reopen < 1):
+            raise ValueError("reopen must name an occurrence: a whole number of at least 1.")
 
         def change(current: Notice | None) -> Notice | None:
             now = _now()
-            if current is not None and current.status != "resolved":
+            asked_again = (
+                current is not None
+                and current.status == "acknowledged"
+                and current.occurrence == reopen
+            )
+            if current is not None and current.status != "resolved" and not asked_again:
                 updated = _fitted(
                     current.model_copy(update={"title": title, "text": text, "severity": severity}),
                     _CUTTABLE,

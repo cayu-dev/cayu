@@ -362,6 +362,7 @@ _FULL_ACCESS_MUTATIONS: dict[str, frozenset[tuple[str, str]]] = {
             ("POST", "/knowledge/prune"),
             ("POST", "/knowledge/{entry_id}/retire"),
             ("POST", "/knowledge/{entry_id}/revise"),
+            ("POST", "/knowledge/outcomes"),
             ("POST", "/provider-operations/resolve"),
             ("POST", "/resume"),
             ("POST", "/run"),

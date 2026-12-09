@@ -49,7 +49,7 @@ from cayu.execution_units import (
 )
 from cayu.knowledge.at_use import knowledge_flags_scope
 from cayu.knowledge.checks import KnowledgeCheckBinding, knowledge_checks_scope
-from cayu.knowledge.usage import knowledge_lookup_scope
+from cayu.knowledge.usage import knowledge_lookup_payload, knowledge_lookup_scope
 from cayu.mcp.tools import McpToolAdapter
 from cayu.notices import NoticeStore
 from cayu.runners._cleanup import (
@@ -1158,7 +1158,9 @@ class ToolInvocation:
         )
         tool_context = invocation_resources.context
 
-        async def observe_knowledge_lookup(namespace: str, entry_ids: tuple[str, ...]) -> None:
+        async def observe_knowledge_lookup(
+            namespace: str, entry_ids: tuple[str, ...], revisions: tuple[int, ...] | None
+        ) -> None:
             from cayu.resource_access import _runtime_owned_store_access
 
             # Counting the lookup is Cayu's bookkeeping, not the tool's: under a resource
@@ -1171,7 +1173,7 @@ class ToolInvocation:
                         agent_name=registered_agent.spec.name,
                         environment_name=environment_name,
                         tool_name=effective_tool_call.name,
-                        payload={"namespace": namespace, "entry_ids": list(entry_ids)},
+                        payload=knowledge_lookup_payload(namespace, entry_ids, revisions),
                     )
                 )
             dispatch.events.append(lookup_event)

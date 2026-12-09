@@ -250,7 +250,10 @@ await app.resolve_notice("nightly-scan")  # once a scan succeeds again
 Both are idempotent by `key`, so the application can call them on every run. Raising a
 notice that is open, or that a person acknowledged, updates its title, text and severity
 and keeps it one item; raising it after it was resolved opens a new `occurrence`, which
-is a new item with a new `id`. Resolving a resolved or unknown notice changes nothing.
+is a new item with a new `id`. To ask again about something a person acknowledged,
+pass `reopen=` with the acknowledged occurrence: while the notice is still that occurrence,
+raising opens the next one, in the same transaction, so callers that decided at once open
+one. Resolving a resolved or unknown notice changes nothing.
 `PostgresNoticeStore` (`cayu.storage.notices_postgres`) shares notices between workers,
 `InMemoryNoticeStore` (`cayu.notices`) is for tests, and any `NoticeStore` works.
 

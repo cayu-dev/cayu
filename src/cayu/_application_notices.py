@@ -38,17 +38,23 @@ class NoticeEntrances:
         *,
         text: str | None = None,
         severity: NoticeSeverity = "warning",
+        reopen: int | None = None,
     ) -> Notice:
         """Tell a person about something, with no session to pause: an inbox notice.
 
         Idempotent by ``key``: raising an open or acknowledged notice updates it, and
-        raising a resolved one opens a new occurrence (``cayu.notices``). Title and text
+        raising a resolved one opens a new occurrence (``cayu.notices``), as does
+        ``reopen`` while the notice is still that acknowledged occurrence. Title and text
         pass through the app's secret redactor before the store sees them, so a cut to
         fit the record never keeps part of a secret the redactor would have hidden.
         """
 
         notice = await self._require_notice_store().raise_notice(
-            key, _redacted(self, title), text=_redacted(self, text), severity=severity
+            key,
+            _redacted(self, title),
+            text=_redacted(self, text),
+            severity=severity,
+            reopen=reopen,
         )
         self._notices_changed()
         return notice

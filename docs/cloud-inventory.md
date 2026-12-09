@@ -137,11 +137,11 @@ searches count terminal calls, with failed calls also counted as failures.
 
 Knowledge lookups count each distinct entry one search returned. Both
 `search_knowledge` and automatic knowledge recall record content-free
-`knowledge.lookup` events with only the namespace and entry ids. Application tools
-that search a store themselves can call
-`await cayu.knowledge.usage.record_knowledge_lookup(namespace, entry_ids)` after a
-search; outside a Runtime context it does nothing. Pass only returned ids, never
-queries or text.
+`knowledge.lookup` events with only the namespace, the entry ids and the revision
+returned for each. Application tools that search a store themselves can call
+`await cayu.knowledge.usage.record_knowledge_lookup(namespace, entry_ids,
+revisions=...)` after a search; outside a Runtime context it does nothing. Pass only
+returned ids and revisions, never queries or text. Cloud receives the ids only.
 
 Each report names the same `store_id` as the registration and is counted against
 that store's cursor, so every event is counted once across retries, restarts,

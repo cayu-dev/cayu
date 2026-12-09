@@ -1355,6 +1355,16 @@ cayu knowledge confirm ENTRY_ID --revision 3 --sqlite app.db
 cayu knowledge edit ENTRY_ID --revision 3 --file returns.md
 ```
 
+[Knowledge outcomes](memory-foundation.md#flagging-knowledge-when-work-that-relied-on-it-is-rejected)
+have two routes, both for full access only, since an outcome names a session and what it
+was shown. `POST /api/knowledge/outcomes` with `{"session_id": "...", "key": "...",
+"kind"?: "rejected", "refs"?: [{"entry_id": "...", "revision": N}], "evidence"?: "..."}`
+records that the session's work was rejected or corrected, against `refs` or every
+revision the session was shown, and returns the `outcome`; it answers 404 for an unknown
+session and raises no flag itself. `GET /api/knowledge/{entry_id}/outcomes` (optional
+`revision`) lists the retained outcomes on an entry, oldest first, reading the entry
+through the review scope and the inbox access rule.
+
 Prune removes the entries whose `expires_at` has passed, through `POST /api/knowledge/prune`.
 It needs `--dry-run`, which prints how many it would remove and changes nothing, or
 `--apply`. To prune on a schedule instead, see the `knowledge` field of

@@ -3201,7 +3201,7 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
     policies[EventType.CONTEXT_OVERFLOW_FAILED] = overflow_policy
 
     policies[EventType.KNOWLEDGE_LOOKUP] = _observed_policy(
-        "namespace entry_ids model_step_id execution_profile_fingerprint",
+        "namespace entry_ids revisions model_step_id execution_profile_fingerprint",
         authority_keys={"execution_profile_fingerprint"},
         public_authority_keys=_EXECUTION_PROFILE_PUBLIC_AUTHORITY_KEYS,
         untrusted_container_keys={"entry_ids"},

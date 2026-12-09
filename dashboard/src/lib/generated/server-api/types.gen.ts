@@ -18033,6 +18033,20 @@ export type OptionalSurfaceCapability = {
 };
 
 /**
+ * OutcomeRevision
+ */
+export type OutcomeRevision = {
+    /**
+     * Entry Id
+     */
+    entry_id: string;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
  * PairedCostAttempt
  *
  * One attributable provider attempt and its provider-reported cost evidence.
@@ -20670,6 +20684,38 @@ export type ReleaseSharedAllocationBody = {
      * `copy_back` reconnects, copies the work back to the source workspace and disposes of the allocation; `discard` disposes of it without copying anything back.
      */
     mode: 'copy_back' | 'discard';
+};
+
+/**
+ * ReportKnowledgeOutcomeRequest
+ *
+ * Work done in ``session_id`` was rejected or corrected.
+ *
+ * ``refs`` names the revisions it relied on (default: every revision the session was
+ * shown); ``key`` is what makes it one separate outcome; ``kind`` is the application's
+ * code for it.
+ */
+export type ReportKnowledgeOutcomeRequest = {
+    /**
+     * Evidence
+     */
+    evidence?: string | null;
+    /**
+     * Key
+     */
+    key: string;
+    /**
+     * Kind
+     */
+    kind?: string;
+    /**
+     * Refs
+     */
+    refs?: Array<OutcomeRevision> | null;
+    /**
+     * Session Id
+     */
+    session_id: string;
 };
 
 /**
@@ -32228,6 +32274,29 @@ export type KeptKnowledgeEntryApiKnowledgeKeptEntryIdGetResponses = {
 
 export type KeptKnowledgeEntryApiKnowledgeKeptEntryIdGetResponse = KeptKnowledgeEntryApiKnowledgeKeptEntryIdGetResponses[keyof KeptKnowledgeEntryApiKnowledgeKeptEntryIdGetResponses];
 
+export type ReportKnowledgeOutcomeRouteApiKnowledgeOutcomesPostData = {
+    body: ReportKnowledgeOutcomeRequest;
+    path?: never;
+    query?: never;
+    url: '/api/knowledge/outcomes';
+};
+
+export type ReportKnowledgeOutcomeRouteApiKnowledgeOutcomesPostErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ReportKnowledgeOutcomeRouteApiKnowledgeOutcomesPostError = ReportKnowledgeOutcomeRouteApiKnowledgeOutcomesPostErrors[keyof ReportKnowledgeOutcomeRouteApiKnowledgeOutcomesPostErrors];
+
+export type ReportKnowledgeOutcomeRouteApiKnowledgeOutcomesPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: unknown;
+};
+
 export type ListPendingKnowledgeApiKnowledgePendingGetData = {
     body?: never;
     path?: never;
@@ -32498,6 +32567,39 @@ export type KnowledgeEntryFlagsApiKnowledgeEntryIdFlagsGetErrors = {
 export type KnowledgeEntryFlagsApiKnowledgeEntryIdFlagsGetError = KnowledgeEntryFlagsApiKnowledgeEntryIdFlagsGetErrors[keyof KnowledgeEntryFlagsApiKnowledgeEntryIdFlagsGetErrors];
 
 export type KnowledgeEntryFlagsApiKnowledgeEntryIdFlagsGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: unknown;
+};
+
+export type KnowledgeEntryOutcomesApiKnowledgeEntryIdOutcomesGetData = {
+    body?: never;
+    path: {
+        /**
+         * Entry Id
+         */
+        entry_id: string;
+    };
+    query?: {
+        /**
+         * Revision
+         */
+        revision?: number | null;
+    };
+    url: '/api/knowledge/{entry_id}/outcomes';
+};
+
+export type KnowledgeEntryOutcomesApiKnowledgeEntryIdOutcomesGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type KnowledgeEntryOutcomesApiKnowledgeEntryIdOutcomesGetError = KnowledgeEntryOutcomesApiKnowledgeEntryIdOutcomesGetErrors[keyof KnowledgeEntryOutcomesApiKnowledgeEntryIdOutcomesGetErrors];
+
+export type KnowledgeEntryOutcomesApiKnowledgeEntryIdOutcomesGetResponses = {
     /**
      * Successful Response
      */

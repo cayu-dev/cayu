@@ -94,7 +94,13 @@ class NoticeWriter(Protocol):
     """
 
     async def raise_notice(
-        self, key: str, title: str, *, text: str | None = None, severity: NoticeSeverity = "warning"
+        self,
+        key: str,
+        title: str,
+        *,
+        text: str | None = None,
+        severity: NoticeSeverity = "warning",
+        reopen: int | None = None,
     ) -> Notice: ...
 
     async def resolve_notice(self, key: str) -> Notice | None: ...
@@ -173,11 +179,16 @@ async def raise_knowledge_flag(
     *,
     text: str | None = None,
     severity: NoticeSeverity = "warning",
+    reopen: int | None = None,
 ) -> KnowledgeFlag:
-    """Flag ``ref`` for ``reason``. Idempotent: an open or acknowledged flag is updated."""
+    """Flag ``ref`` for ``reason``. Idempotent: an open or acknowledged flag is updated.
+
+    ``reopen`` names an acknowledged occurrence to ask about again: while the flag is
+    still that occurrence, it opens as a new one (``NoticeStore.raise_notice``).
+    """
 
     notice = await notices.raise_notice(
-        knowledge_flag_key(ref, reason), title, text=text, severity=severity
+        knowledge_flag_key(ref, reason), title, text=text, severity=severity, reopen=reopen
     )
     return KnowledgeFlag(ref=ref, reason=reason, notice=notice)
 

@@ -1601,14 +1601,16 @@ _CONTEXT_RECALL_TELEMETRY_PUBLISHER: ContextVar[_ContextRecallTelemetryPublisher
 def _context_recall_telemetry_publisher_scope(
     publisher: _ContextRecallTelemetryPublisher | None,
 ) -> Iterator[None]:
-    from cayu.knowledge.usage import knowledge_lookup_scope
+    from cayu.knowledge.usage import knowledge_lookup_payload, knowledge_lookup_scope
 
-    async def publish_lookup(namespace: str, entry_ids: tuple[str, ...]) -> None:
+    async def publish_lookup(
+        namespace: str, entry_ids: tuple[str, ...], revisions: tuple[int, ...] | None
+    ) -> None:
         if publisher is not None:
             await publisher(
                 ContextRecallTelemetry(
                     event_type=EventType.KNOWLEDGE_LOOKUP,
-                    payload={"namespace": namespace, "entry_ids": list(entry_ids)},
+                    payload=knowledge_lookup_payload(namespace, entry_ids, revisions),
                 )
             )
 

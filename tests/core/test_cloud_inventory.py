@@ -685,14 +685,14 @@ def test_search_and_automatic_recall_record_ids_only():
         await store.create_entry(KnowledgeEntry(id="entry", text="private invoice document"))
         observed = []
 
-        async def observe(namespace, ids):
-            observed.append((namespace, ids))
+        async def observe(namespace, ids, revisions):
+            observed.append((namespace, ids, revisions))
 
         ctx = ToolContext(session_id="session", knowledge_store=store, knowledge_access_scope=SCOPE)
         with knowledge_lookup_scope(observe):
             result = await SearchKnowledgeTool().run(ctx, {"query": "invoice"})
         assert not result.is_error
-        assert observed == [("default", ("entry",))]
+        assert observed == [("default", ("entry",), (1,))]
         telemetry = []
 
         async def publish(value):
@@ -703,7 +703,11 @@ def test_search_and_automatic_recall_record_ids_only():
             await source._observed_search(KnowledgeQuery(text="invoice"), access_scope=SCOPE)
         assert len(telemetry) == 1
         assert telemetry[0].event_type == EventType.KNOWLEDGE_LOOKUP
-        assert telemetry[0].payload == {"namespace": "default", "entry_ids": ["entry"]}
+        assert telemetry[0].payload == {
+            "namespace": "default",
+            "entry_ids": ["entry"],
+            "revisions": [1],
+        }
         assert "invoice" not in json.dumps(telemetry[0].payload)
 
     asyncio.run(scenario())
