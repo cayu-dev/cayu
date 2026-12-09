@@ -30924,6 +30924,73 @@
         "title": "KeptKnowledgeListResponse",
         "type": "object"
       },
+      "KnowledgeChangeRequest": {
+        "additionalProperties": false,
+        "description": "A source that changed, named as a basis item names it, and how long to work on it.\n\n``fingerprint`` is the source's new fingerprint, when it has one. ``after`` is a\n``resume_after`` from an earlier answer, to go on where it stopped.",
+        "properties": {
+          "after": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "After"
+          },
+          "deadline_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "integer"
+              }
+            ],
+            "gt": 0,
+            "le": 86400.0,
+            "title": "Deadline Seconds"
+          },
+          "fingerprint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fingerprint"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "namespace": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Namespace"
+          },
+          "reference": {
+            "title": "Reference",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "reference",
+          "deadline_seconds"
+        ],
+        "title": "KnowledgeChangeRequest",
+        "type": "object"
+      },
       "KnowledgeReviewDecisionRequest": {
         "additionalProperties": false,
         "description": "An optional body for `approve` and `reject`: why the reviewer decided so.",
@@ -61349,6 +61416,47 @@
           }
         },
         "summary": "Archived Knowledge Entry"
+      }
+    },
+    "/api/knowledge/changed": {
+      "post": {
+        "description": "Recheck the current entries that rest on ``kind``/``reference`` now, and say what\nbecame of them. With no check registered it reads nothing and says so.",
+        "operationId": "knowledge_source_changed_api_knowledge_changed_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KnowledgeChangeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Knowledge Source Changed Api Knowledge Changed Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Knowledge Source Changed"
       }
     },
     "/api/knowledge/flags": {

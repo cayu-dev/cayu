@@ -29,6 +29,11 @@ def _entry_matches_query(entry: KnowledgeEntry, query: KnowledgeQuery) -> bool:
 
 
 def _entry_matches_list_query(entry: KnowledgeEntry, query: KnowledgeListQuery) -> bool:
+    if query.basis_kind is not None and not any(
+        item.kind == query.basis_kind and item.reference == query.basis_reference
+        for item in entry.basis
+    ):
+        return False
     return _entry_matches_metadata(
         entry,
         namespace=query.namespace,

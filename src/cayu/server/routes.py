@@ -219,9 +219,8 @@ from cayu.server._kept_knowledge import (
     reviewed_decision_revision,
 )
 from cayu.server._knowledge_additions import register_knowledge_addition
-from cayu.server._knowledge_flags import register_knowledge_flags
-from cayu.server._knowledge_outcomes import register_knowledge_outcomes
 from cayu.server._knowledge_preview import knowledge_preview
+from cayu.server._knowledge_routes import register_knowledge_routes
 from cayu.server._memory_report_routes import register_memory_report_routes
 from cayu.server._model_check_routes import register_model_check_route
 from cayu.server._provider_setup_errors import provider_setup_http_error
@@ -9959,16 +9958,15 @@ def create_router(
         optional_auth_context=optional_auth_context,
         serialize_entry=_serialize_knowledge_entry_base,
     )
-    for register_knowledge in (register_knowledge_flags, register_knowledge_outcomes):
-        register_knowledge(
-            bounded_control_plane_router,
-            app=cayu_app,
-            protected=protected,
-            workflow=_knowledge_review_workflow,
-            gate=inbox_gate,
-            optional_auth_context=optional_auth_context,
-            control_plane_roles=role_policy if isinstance(role_policy, ControlPlaneRoles) else None,
-        )
+    register_knowledge_routes(
+        bounded_control_plane_router,
+        app=cayu_app,
+        protected=protected,
+        workflow=_knowledge_review_workflow,
+        gate=inbox_gate,
+        optional_auth_context=optional_auth_context,
+        control_plane_roles=role_policy if isinstance(role_policy, ControlPlaneRoles) else None,
+    )
 
     register_inbox_routes(
         router,

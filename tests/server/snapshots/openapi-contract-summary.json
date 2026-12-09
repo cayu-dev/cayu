@@ -20845,6 +20845,73 @@
       "title": "KeptKnowledgeListResponse",
       "type": "object"
     },
+    "KnowledgeChangeRequest": {
+      "additionalProperties": false,
+      "description": "A source that changed, named as a basis item names it, and how long to work on it.\n\n``fingerprint`` is the source's new fingerprint, when it has one. ``after`` is a\n``resume_after`` from an earlier answer, to go on where it stopped.",
+      "properties": {
+        "after": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "After"
+        },
+        "deadline_seconds": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "gt": 0,
+          "le": 86400.0,
+          "title": "Deadline Seconds"
+        },
+        "fingerprint": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Fingerprint"
+        },
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        },
+        "namespace": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Namespace"
+        },
+        "reference": {
+          "title": "Reference",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "reference",
+        "deadline_seconds"
+      ],
+      "title": "KnowledgeChangeRequest",
+      "type": "object"
+    },
     "KnowledgeReviewDecisionRequest": {
       "additionalProperties": false,
       "description": "An optional body for `approve` and `reject`: why the reviewer decided so.",
@@ -41529,6 +41596,38 @@
             "content": {
               "application/json": {
                 "$ref": "#/components/schemas/ArchivedKnowledgeDetailResponse"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/knowledge/changed": {
+      "post": {
+        "operation_id": "knowledge_source_changed_api_knowledge_changed_post",
+        "parameters": [],
+        "request_body": {
+          "content": {
+            "application/json": {
+              "$ref": "#/components/schemas/KnowledgeChangeRequest"
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "additionalProperties": true,
+                "title": "Response Knowledge Source Changed Api Knowledge Changed Post",
+                "type": "object"
               }
             }
           },

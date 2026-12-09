@@ -28,7 +28,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from cayu.applications import CayuApp
-    from cayu.server.proxy_identity import ControlPlaneRoles
     from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 
 NonBlankString = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -62,11 +61,9 @@ def register_knowledge_outcomes(
     workflow: Callable[[], KnowledgeReviewWorkflow],
     gate: InboxAccessGate,
     optional_auth_context: Any,
-    control_plane_roles: ControlPlaneRoles | None = None,
 ) -> None:
     # Both routes are full access only: they stay off the read-and-decide allowlist, which
-    # ``control_plane_roles`` enforces for every route, so nothing here reads it.
-    del control_plane_roles
+    # the server's role policy enforces for every route.
     auth_default = cast("AuthContext | None", optional_auth_context)
 
     def row(outcome: KnowledgeOutcome) -> dict[str, Any]:

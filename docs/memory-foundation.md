@@ -1541,8 +1541,8 @@ before: the same tool and recall output, and no extra reads.
 
 A check is an async function given a `KnowledgeCheckSubject`: one exact
 revision (`entry`), its `validity` as last confirmed (`current_knowledge_validity`, so the
-basis carries the latest confirmed fingerprints), the `trigger` (`"at_use"` or
-`"scheduled"`) and `checked_at`, the runner's time. It returns a `KnowledgeCheckVerdict`:
+basis carries the latest confirmed fingerprints), the `trigger` (`"at_use"`,
+`"scheduled"` or `"on_change"`) and `checked_at`, the runner's time. It returns a `KnowledgeCheckVerdict`:
 
 - `KnowledgeCheckVerdict.still_correct(refreshed=[...])`: the entry holds. `refreshed`
   optionally gives newer fingerprints (`KnowledgeBasisRefresh(kind, reference,
@@ -1876,6 +1876,94 @@ row, flags the revision "Names a product the catalog no longer lists", and the m
 confirm or edit. The hourly pass catches entries nobody has used, and resolves the flag
 once the entry is edited or the product is back.
 
+### When a source changes
+
+The application often knows the moment a source changes: this month's price list is
+replaced by next month's, a file in a repository changes in a push, a supplier's feed
+sends an update. It says so with `recheck_knowledge_on_change` (`cayu.knowledge.on_change`),
+naming the source as a basis item names it, by kind and reference, and optionally with the
+source's new fingerprint:
+
+```python
+from cayu.knowledge.on_change import recheck_knowledge_on_change
+
+
+async def price_list_replaced(event):  # the application's upload handler
+    report = await recheck_knowledge_on_change(
+        app.knowledge_checks,
+        store,
+        app,  # raises the flags, so the human-attention handoff hears of them
+        kind="price_list",
+        reference=event.list_name,  # "prices/2026-12"
+        fingerprint=event.etag,
+        access_scope=scope,
+        namespace="pricing",
+        deadline_seconds=20,  # within the handler's own timeout
+    )
+    if not report.complete:
+        await later(report.resume_after)  # go on with after=report.resume_after
+```
+
+Only current, active revisions whose basis has an item with that kind and reference are
+looked at, within the access scope, and `namespace` and `labels` when given; the others
+aren't read or checked. The stores find them with a list filter
+(`KnowledgeListQuery(basis_kind=..., basis_reference=...)`), the same on all three, with no
+schema change: the list walks the entries in its namespace and status in order and looks
+up each one's basis by its key. Each found revision runs every registered check that
+applies to it, at once: freshness windows, a confirmation from a moment ago and this
+session's verdicts don't spare it, since the application has just said the source
+changed. The verdicts do what they do elsewhere: still correct records a confirmation, a
+wrong verdict raises a flag on that revision, and can't tell is counted. A person's
+"still correct" on a reason the check finds again stands, and counts as the check saying
+so. An open flag raised earlier stays until a scheduled pass that finds the cause gone
+resolves it, or a person settles it.
+
+With `fingerprint`, a revision whose recorded fingerprint for that item already equals it
+is current and isn't checked, and a confirmation records it, so reporting the same change
+twice checks nothing the first report confirmed. A fingerprint a check refreshes itself
+wins over the reported one.
+
+It is bounded the way a scheduled pass is. Its checks take the scheduled share of the
+registry's slots (half of `max_concurrency`, at least one), so checks at use keep the rest,
+and it works on as many entries at once as that share. `deadline_seconds` has no default,
+because only the caller knows how long it may wait: no entry is started after it, slot
+waits are cut at it, and a run takes at most the deadline plus one check timeout, beyond
+store calls in flight. Entries are read one page at a time, so a source with many
+entries resting on it costs memory for one page.
+
+The returned `KnowledgeChangeRecheck` says what happened: `resting`, how many entries rest
+on the source within the scope from where it started; of those it reached, `confirmed`,
+`flagged` and `cannot_tell` (together `checked`), `already_current`, `skipped` (exempt, or
+no check applies) and `replaced` (edited, archived or removed after it was found, so
+neither flagged nor confirmed: an edit starts unconfirmed, and checks at use judge it);
+and `not_reached`, the entries it didn't start before the deadline. Then `complete` is
+false and `resume_after` is a list cursor after the last entry started; pass it back as
+`after` to go on. With no check registered it reads nothing and returns
+`checks_registered=False`.
+
+A report while a check at use or a scheduled pass runs on the same revision runs the
+checks again beside it: a flag is keyed by revision and reason, and a confirmation never
+moves back in time, so both writes are the ones either would make alone, and the last
+stands. Two reports of the same source at once do the same work twice within the same
+share of slots. An entry that couldn't be told, or wasn't reached, keeps its last
+confirmation, so checks at use may count it fresh until its window passes; report the
+change again, or keep `fresh_for` short for sources that change without notice.
+
+The same runs through `POST /api/knowledge/changed` with `{"kind": "...", "reference":
+"...", "fingerprint"?: "...", "namespace"?: "...", "deadline_seconds": N, "after"?:
+"..."}`, which uses the application's registered checks within the server's knowledge
+scope, namespace and labels, raises flags through the app, needs full access, and answers
+the report; and from the command line:
+
+```bash
+# A push changed a file: recheck what rests on it, on a running agent.
+cayu knowledge changed file docs/returns.md --fingerprint 3f2a91c --deadline-seconds 20 \
+  --application my-agent
+# The same on a local store, with the application's checks.
+cayu knowledge changed price_list prices/2026-12 --deadline-seconds 60 \
+  --sqlite app.db --checks my_agent.knowledge:checks
+```
+
 ### Rechecks run by an agent
 
 Some facts a function can't settle: someone has to read the file again, query the system
@@ -2016,8 +2104,7 @@ What can happen meanwhile:
 A recheck by an agent at use, charged to the reading session, would hand the agent
 check the session's causal budget and limits, as `ctx.agents` does for a tool.
 A check that knows the fix could return a proposed correction beside a
-wrong verdict, for the reviewed curation path. An "on change" trigger would run the same
-registry from the knowledge change feed (`read_changes`). Pausing a session on a flag
+wrong verdict, for the reviewed curation path. Pausing a session on a flag
 would read the flags `knowledge_use_notes` gathers. Command-line access would read
 `KnowledgeChecks` and the flags as `cayu knowledge flags` does. Blocking checks run on
 threads Cayu manages would wrap a sync function in an async one that runs it within the

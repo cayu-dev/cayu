@@ -15221,6 +15221,41 @@ export type KeptKnowledgeListResponse = {
 };
 
 /**
+ * KnowledgeChangeRequest
+ *
+ * A source that changed, named as a basis item names it, and how long to work on it.
+ *
+ * ``fingerprint`` is the source's new fingerprint, when it has one. ``after`` is a
+ * ``resume_after`` from an earlier answer, to go on where it stopped.
+ */
+export type KnowledgeChangeRequest = {
+    /**
+     * After
+     */
+    after?: string | null;
+    /**
+     * Deadline Seconds
+     */
+    deadline_seconds: number | number;
+    /**
+     * Fingerprint
+     */
+    fingerprint?: string | null;
+    /**
+     * Kind
+     */
+    kind: string;
+    /**
+     * Namespace
+     */
+    namespace?: string | null;
+    /**
+     * Reference
+     */
+    reference: string;
+};
+
+/**
  * KnowledgeReviewDecisionRequest
  *
  * An optional body for `approve` and `reject`: why the reviewer decided so.
@@ -32158,6 +32193,35 @@ export type ArchivedKnowledgeEntryApiKnowledgeArchivedEntryIdGetResponses = {
 };
 
 export type ArchivedKnowledgeEntryApiKnowledgeArchivedEntryIdGetResponse = ArchivedKnowledgeEntryApiKnowledgeArchivedEntryIdGetResponses[keyof ArchivedKnowledgeEntryApiKnowledgeArchivedEntryIdGetResponses];
+
+export type KnowledgeSourceChangedApiKnowledgeChangedPostData = {
+    body: KnowledgeChangeRequest;
+    path?: never;
+    query?: never;
+    url: '/api/knowledge/changed';
+};
+
+export type KnowledgeSourceChangedApiKnowledgeChangedPostErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type KnowledgeSourceChangedApiKnowledgeChangedPostError = KnowledgeSourceChangedApiKnowledgeChangedPostErrors[keyof KnowledgeSourceChangedApiKnowledgeChangedPostErrors];
+
+export type KnowledgeSourceChangedApiKnowledgeChangedPostResponses = {
+    /**
+     * Response Knowledge Source Changed Api Knowledge Changed Post
+     *
+     * Successful Response
+     */
+    200: {
+        [key: string]: unknown;
+    };
+};
+
+export type KnowledgeSourceChangedApiKnowledgeChangedPostResponse = KnowledgeSourceChangedApiKnowledgeChangedPostResponses[keyof KnowledgeSourceChangedApiKnowledgeChangedPostResponses];
 
 export type ListKnowledgeFlagsRouteApiKnowledgeFlagsGetData = {
     body?: never;

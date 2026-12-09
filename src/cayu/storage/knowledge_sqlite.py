@@ -6201,6 +6201,20 @@ def _knowledge_list_filter_sql(query: KnowledgeListQuery) -> tuple[str, list[obj
         source_id=query.source_id,
         include_expired=query.include_expired,
     )
+    if query.basis_kind is not None:
+        # One revision's basis is at most MAX_KNOWLEDGE_BASIS_ITEMS items, read by its key.
+        where_sql += """
+            AND EXISTS (
+                SELECT 1
+                FROM cayu_knowledge_revision_validity AS validity,
+                     json_each(validity.basis_json) AS basis_item
+                WHERE validity.entry_id = e.id
+                  AND validity.entry_revision = e.revision
+                  AND json_extract(basis_item.value, '$.kind') = ?
+                  AND json_extract(basis_item.value, '$.reference') = ?
+            )
+        """
+        params.extend([query.basis_kind, query.basis_reference])
     if query.cursor is not None:
         importance, updated_at, entry_id = decode_knowledge_list_cursor(query.cursor)
         timestamp = sqlite_records.format_datetime(updated_at)

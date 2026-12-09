@@ -246,6 +246,7 @@ def order_alone_count_sql(
         or query.impact_targets
         or query.source_type is not None
         or query.source_id is not None
+        or query.basis_kind is not None
     ):
         return None
     conditions, params = _listed_conditions(

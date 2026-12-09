@@ -20,6 +20,7 @@ from cayu.knowledge.records import (
     DEFAULT_KNOWLEDGE_LIMIT,
     DEFAULT_KNOWLEDGE_MAX_BYTES,
     DEFAULT_KNOWLEDGE_NAMESPACE,
+    KnowledgeBasisItem,
     KnowledgeChunk,
     KnowledgeEntry,
     KnowledgeStatus,
@@ -271,6 +272,10 @@ class KnowledgeListQuery(BaseModel):
     impact_targets: list[str] = Field(default_factory=list)
     source_type: str | None = None
     source_id: str | None = None
+    #: Only entries whose current revision rests on this source: a basis item with this
+    #: kind and reference (``KnowledgeBasisItem``). Give both or neither.
+    basis_kind: str | None = None
+    basis_reference: str | None = None
     include_expired: bool = False
     group_by: KnowledgeListGroup | None = None
     cursor: str | None = None
@@ -343,6 +348,19 @@ class KnowledgeListQuery(BaseModel):
         if not value:
             raise ValueError(f"`{info.field_name}` cannot be empty.")
         return list(dict.fromkeys(value))
+
+    @model_validator(mode="after")
+    def validate_basis(self) -> KnowledgeListQuery:
+        if (self.basis_kind is None) != (self.basis_reference is None):
+            raise ValueError("`basis_kind` and `basis_reference` go together.")
+        if self.basis_kind is not None and self.basis_reference is not None:
+            # The same bounds as a basis item's.
+            KnowledgeBasisItem(
+                kind=self.basis_kind,
+                reference=self.basis_reference,
+                observed_at=datetime(2000, 1, 1, tzinfo=UTC),
+            )
+        return self
 
 
 def encode_knowledge_list_cursor(entry: KnowledgeEntry) -> str:
@@ -720,6 +738,8 @@ def copy_knowledge_list_query(query: KnowledgeListQuery) -> KnowledgeListQuery:
         impact_targets=list(query.impact_targets),
         source_type=query.source_type,
         source_id=query.source_id,
+        basis_kind=query.basis_kind,
+        basis_reference=query.basis_reference,
         include_expired=query.include_expired,
         group_by=query.group_by,
         cursor=query.cursor,

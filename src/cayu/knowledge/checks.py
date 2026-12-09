@@ -104,8 +104,9 @@ from cayu.notices import Notice, NoticeStore
 _LOG = logging.getLogger(__name__)
 
 KnowledgeCheckOutcome = Literal["still_correct", "wrong", "cannot_tell"]
-#: When a check runs: just before the model sees the entry, or in the maintenance pass.
-KnowledgeCheckTrigger = Literal["at_use", "scheduled"]
+#: When a check runs: just before the model sees the entry, in the maintenance pass, or
+#: because the application said a source the entry rests on changed.
+KnowledgeCheckTrigger = Literal["at_use", "scheduled", "on_change"]
 #: What the model is shown for an entry no check could judge just now.
 KnowledgeUncheckedDisplay = Literal["mark", "silent", "withhold"]
 #: A freshness that reruns a check on every use.

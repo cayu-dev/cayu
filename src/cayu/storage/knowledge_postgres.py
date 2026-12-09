@@ -7234,6 +7234,18 @@ def _postgres_knowledge_list_filter_sql(
         source_id=query.source_id,
         include_expired=query.include_expired,
     )
+    if query.basis_kind is not None:
+        # One revision's basis is at most MAX_KNOWLEDGE_BASIS_ITEMS items, read by its key.
+        where_sql += """
+            AND EXISTS (
+                SELECT 1
+                FROM cayu_knowledge_revision_validity AS validity
+                WHERE validity.entry_id = e.id
+                  AND validity.entry_revision = e.revision
+                  AND validity.basis_json @> %s::jsonb
+            )
+        """
+        params.append(json.dumps([{"kind": query.basis_kind, "reference": query.basis_reference}]))
     if query.cursor is not None:
         importance, updated_at, entry_id = decode_knowledge_list_cursor(query.cursor)
         where_sql += """
