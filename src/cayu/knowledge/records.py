@@ -910,6 +910,47 @@ def validity_for_new_text(entry: KnowledgeEntry) -> dict[str, Any]:
     }
 
 
+def validity_for_merged_text(sources: Sequence[KnowledgeEntry]) -> dict[str, Any]:
+    """The validity fields of a revision whose new text merges ``sources``' text.
+
+    The merged text rests on everything its sources rest on: one item for each ``kind``
+    and ``reference`` any source names, in the order first named. As with
+    :func:`validity_for_new_text`, nobody has checked the new text against any version,
+    so every fingerprint is cleared and the revision starts unconfirmed; sources that
+    disagree about an item's fingerprint therefore never lend the merged text the newer
+    one. An item named by several sources takes the earliest ``observed_at`` among them,
+    and the revision the earliest ``valid_until``: the merged text holds only while all
+    of it holds. A union beyond the bounds on one basis is refused, never cut short.
+    """
+
+    items: dict[tuple[str, str], KnowledgeBasisItem] = {}
+    for source in sources:
+        for item in source.basis:
+            key = (item.kind, item.reference)
+            known = items.get(key)
+            if known is None or item.observed_at < known.observed_at:
+                items[key] = item.model_copy(update={"fingerprint": None})
+    if len(items) > MAX_KNOWLEDGE_BASIS_ITEMS:
+        raise ValueError(
+            f"The merged entries rest on {len(items)} distinct items together, and a "
+            f"basis holds at most {MAX_KNOWLEDGE_BASIS_ITEMS} (MAX_KNOWLEDGE_BASIS_ITEMS); "
+            "merge fewer entries at once."
+        )
+    try:
+        basis = copy_knowledge_basis(list(items.values()))
+    except ValueError as error:
+        raise ValueError(
+            "The merged entries' basis together exceeds the bounds on one basis "
+            f"({error}); merge fewer entries at once."
+        ) from None
+    dates = [source.valid_until for source in sources if source.valid_until is not None]
+    return {
+        "basis": basis,
+        "valid_until": min(dates) if dates else None,
+        "last_confirmed_at": None,
+    }
+
+
 def copy_knowledge_revision_refs(
     value: Sequence[KnowledgeRevisionRef],
 ) -> tuple[KnowledgeRevisionRef, ...]:

@@ -53,6 +53,7 @@ from cayu.knowledge.publication_contracts import prepare_knowledge_publication
 from cayu.knowledge.records import (
     MAX_KNOWLEDGE_REVISION,
     KnowledgeActorType,
+    KnowledgeBasisRequirement,
     KnowledgeChunk,
     KnowledgeEntry,
     KnowledgeEvidence,
@@ -61,6 +62,8 @@ from cayu.knowledge.records import (
     KnowledgeRevisionRef,
     KnowledgeStatus,
     copy_knowledge_revision_ref,
+    require_knowledge_basis,
+    validity_for_merged_text,
 )
 from cayu.knowledge.relations import KnowledgeRelation, KnowledgeRelationKind
 from cayu.knowledge.scopes import (
@@ -557,6 +560,7 @@ class KnowledgeMaintenanceProposalPublisher:
             proposal_id=proposal_id,
             processed_at=proposed_at,
             config=self._config,
+            basis_requirement=getattr(self._store, "basis_requirement", None),
         )
         proposal = _build_proposal(
             accepted_plan,
@@ -811,8 +815,18 @@ def _build_pending_replacement(
     proposal_id: str,
     processed_at: datetime,
     config: KnowledgeMaintenanceProposalPublisherConfig,
+    basis_requirement: KnowledgeBasisRequirement | None = None,
 ) -> KnowledgeIndexResult:
     first = candidates[0].entry
+    kind = accepted_plan.plan.replacement.kind
+    sources = [candidate.entry for candidate in candidates]
+    # Under the application's basis rule a replacement that needs a basis rests on all
+    # of its text: a source that says nothing it rests on would leave part of it
+    # unrecheckable behind a basis that looks complete. Exempt kinds rest on nothing a
+    # check could read again, so they never block.
+    if basis_requirement is not None and kind not in basis_requirement.exempt_kinds:
+        for source in sources:
+            require_knowledge_basis(basis_requirement, source)
     expirations = [candidate.entry.expires_at for candidate in candidates]
     expires_at = (
         min(value for value in expirations if value is not None)
@@ -834,7 +848,7 @@ def _build_pending_replacement(
             entry_id=entry_id,
             namespace=first.namespace,
             labels=dict(first.labels),
-            kind=accepted_plan.plan.replacement.kind,
+            kind=kind,
             visibility=first.visibility,
             status=KnowledgeStatus.PENDING,
             created_by_type=KnowledgeActorType.APP,
@@ -844,6 +858,7 @@ def _build_pending_replacement(
             aspects=list(accepted_plan.plan.replacement.aspects),
             impact_targets=list(accepted_plan.plan.replacement.impact_targets),
             expires_at=expires_at,
+            **validity_for_merged_text(sources),
             title=accepted_plan.plan.replacement.title,
             metadata=metadata,
             chunk_metadata={

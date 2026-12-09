@@ -1496,8 +1496,9 @@ Under the rule a store refuses a revision with no `basis` when:
 
 - it starts an entry. That includes a proposal waiting for review: it is refused when it
   is proposed, not when someone keeps it, so a reviewer never holds one that can't be
-  kept, and a maintenance replacement (a merge proposes a new entry, which carries no
-  basis today, so maintenance merges are refused while the rule is on);
+  kept, and a maintenance replacement, which rests on what its sources rest on (see
+  "What a maintenance replacement rests on"), so a merge of entries that say what they
+  rest on is written;
 - it replaces a revision that had a basis: an edit can't drop it. An edit that keeps it
   (`cayu knowledge edit` and the Knowledge area's correction keep the references and
   `valid_until`) is written.
@@ -2526,6 +2527,58 @@ contract. Breaking storage revision 67 adds only the new proposal-publication re
 Existing knowledge revisions are retained, but no proposal, accepted plan, or receipt is
 inferred or backfilled from them. Pre-67 workers cannot share the migrated store; there is
 no dual-write path, legacy proposal interpretation, or compatibility wrapper.
+
+### What a maintenance replacement rests on
+
+The publisher gives the pending replacement what the text it merges rests on,
+`validity_for_merged_text(sources)` (`cayu.knowledge.records`), worked out from the exact
+source revisions the proposal binds:
+
+- `basis` is the union of the sources' items, one per `kind` and `reference`, in the
+  order the sources first name them, whatever each source's disposition: a source the
+  replacement contradicts is about the same things.
+- Every fingerprint is cleared and the replacement starts unconfirmed, as for any new
+  text (`validity_for_new_text`): nobody has checked the merged text against any version
+  yet, so the next check looks at each source again. That also settles sources that
+  disagree about an item's fingerprint. A disagreement means one of them was checked
+  against an older state of that thing; carrying the newer fingerprint would let a check
+  that compares fingerprints pass the text taken from the older source without looking,
+  and carrying the older one would only claim a check nobody made of the merged text.
+- An item several sources name keeps the earliest `observed_at` among them, so a check
+  that asks whether a source changed since it was observed counts from the oldest
+  observation behind any part of the text.
+- `valid_until` is the earliest of the sources': the merged text holds only while all of
+  it holds.
+
+The basis comes from the source revisions as written, not from their later
+confirmations, so equivalent attempts still publish the same bytes; a confirmation only
+moves observations later, and fingerprints are cleared anyway. Approval, by
+`KnowledgeReviewWorkflow.decide_maintenance(...)` or `KnowledgeMaintenanceGovernor`,
+activates the replacement with that same basis, and still requires every source to be
+the active revision the proposal binds: a source that moved since publication makes the
+approval stale instead of keeping a basis worked out from text that is no longer
+current. Archived sources keep their own basis. Every maintenance replacement is
+published this way, whether it merges several entries, rewrites one (`supersedes`), or
+derives from or contradicts them.
+
+A union beyond the bounds on one basis (`MAX_KNOWLEDGE_BASIS_ITEMS` items,
+`MAX_KNOWLEDGE_BASIS_JSON_BYTES` canonical bytes) is refused with a `ValueError` that
+names the bound, before anything is written; no item is dropped. Merge fewer entries at
+once.
+
+When the store requires a basis ("Requiring a basis") and the replacement's kind is not
+exempt, a source that says nothing it rests on refuses the merge with
+`KnowledgeBasisRequired` naming that source, and nothing is written. The others' items
+would look like a complete basis while part of the merged text rests on nothing a check
+could read, so a passing recheck would vouch for that part too. Give that source a
+revision that says what it rests on and route the merge again. A source of an exempt
+kind never blocks, since by the application's own rule it rests on nothing a check could
+read again, and a replacement of an exempt kind needs no basis and carries what its
+sources have. Without the rule, sources without a basis merge as before.
+
+An application that writes its own pending replacement for a directly constructed
+`KnowledgeMaintenanceProposal` can give it the same fields with
+`validity_for_merged_text(...)` on the source revisions it binds.
 
 ## Policy-governed maintenance authority
 
