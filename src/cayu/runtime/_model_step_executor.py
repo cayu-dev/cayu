@@ -139,6 +139,7 @@ from cayu.execution_units import (
     copy_model_step_identity,
 )
 from cayu.knowledge.at_use import knowledge_flags_scope
+from cayu.knowledge.checks import KnowledgeCheckBinding, knowledge_checks_scope
 from cayu.knowledge.scopes import agent_knowledge_lineage_for_session
 from cayu.memory.evidence import ContextExposure, ContextExposureEvidenceKind, ContextExposureState
 from cayu.messages import (
@@ -948,9 +949,12 @@ class ModelStepExecutor:
         ]
         | None = None,
         knowledge_flags: NoticeStore | None = None,
+        knowledge_checks: KnowledgeCheckBinding | None = None,
     ) -> None:
         # Where automatic recall reads knowledge flags (``cayu.knowledge.at_use``).
         self._knowledge_flags = knowledge_flags
+        # The application's checks, run on what recall shows (``cayu.knowledge.checks``).
+        self._knowledge_checks = knowledge_checks
         self._automatic_compaction = automatic_compaction
         self._session_store = session_store
         self._cache_affinity = SessionCacheAffinity(session_store)
@@ -3445,6 +3449,7 @@ class ModelStepRun:
                 knowledge_store=self._knowledge_store,
                 knowledge_access_scope=self._knowledge_access_scope,
                 knowledge_flags=self._executor._knowledge_flags,
+                knowledge_checks=self._executor._knowledge_checks,
                 agent_knowledge_scope=agent_knowledge_lineage_for_session(
                     self._session.metadata, self._registered_agent.knowledge_scope
                 ),
@@ -4826,6 +4831,7 @@ class ModelStepRun:
                 knowledge_store=self._knowledge_store,
                 knowledge_access_scope=self._knowledge_access_scope,
                 knowledge_flags=self._executor._knowledge_flags,
+                knowledge_checks=self._executor._knowledge_checks,
                 agent_knowledge_scope=agent_knowledge_lineage_for_session(
                     self._session.metadata, self._registered_agent.knowledge_scope
                 ),
@@ -6048,6 +6054,7 @@ async def _build_context(
     request_metadata: dict[str, Any],
     pressure_overhead: ContextPressureOverhead,
     knowledge_flags: NoticeStore | None = None,
+    knowledge_checks: KnowledgeCheckBinding | None = None,
     count_input_tokens: Callable[[list[Message]], Awaitable[int | None]] | None,
     build_cache_prefix_request: Callable[[list[Message]], Awaitable[ModelRequest]] | None,
     secret_redactor: SecretRedactor,
@@ -6133,6 +6140,7 @@ async def _build_context(
                 _automatic_compaction_runner_scope(run_compaction),
                 memory_evidence_key_scope(evidence_key),
                 knowledge_flags_scope(knowledge_flags),
+                knowledge_checks_scope(knowledge_checks),
             ):
                 result = await context_policy.build_with_checkpoint(
                     request,

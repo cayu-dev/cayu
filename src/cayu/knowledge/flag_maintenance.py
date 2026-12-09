@@ -40,6 +40,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import random
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -47,6 +48,7 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
+from cayu._resource_access_errors import ResourceAccessDenied
 from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.flags import (
     KnowledgeFlag,
@@ -70,12 +72,24 @@ from cayu.knowledge.maintenance import (
     KnowledgeMaintenanceSignalKind,
 )
 from cayu.knowledge.maintenance_contracts import MAX_KNOWLEDGE_MAINTENANCE_SOURCES
-from cayu.knowledge.records import KnowledgeEntry, KnowledgeRevisionRef, KnowledgeStatus
-from cayu.knowledge.scopes import KnowledgeAccessScope
+from cayu.knowledge.records import (
+    KnowledgeEntry,
+    KnowledgeEntryReadLimitExceeded,
+    KnowledgeRevisionRef,
+    KnowledgeStatus,
+)
+from cayu.knowledge.scopes import KnowledgeAccessDenied, KnowledgeAccessScope
 from cayu.knowledge.search import KnowledgeListQuery, encode_knowledge_list_cursor
 from cayu.notices import NoticeSeverity, NoticeStore
 
 _LOG = logging.getLogger(__name__)
+#: Most entries one pass reads to settle flags its scan didn't cover; the rest wait for the
+#: next pass (``KnowledgeFlagMaintenanceResult.settling_truncated``).
+MAX_KNOWLEDGE_FLAG_SETTLE_READS = 500
+#: Most flagged entries one pass asks the store whether they exist at all.
+MAX_KNOWLEDGE_FLAG_EXISTENCE_CHECKS = 2000
+_SETTLE_CONCURRENCY = 8
+_SETTLE_READ_BYTES = 64 * 1024
 FindingKind = Literal["exact_reference", "contradiction", "expiry", "low_usage"]
 _ROUTE_CHUNK = MAX_KNOWLEDGE_MAINTENANCE_SOURCES
 # Omissions that mean the finding was checked and doesn't hold (the revision changed, left
@@ -139,12 +153,19 @@ class KnowledgeFlagFinding(BaseModel):
 
 class KnowledgeFlagScan(BaseModel):
     """What one producer found. ``complete=False`` says it didn't check everything it
-    owns, so its earlier flags stay as they are."""
+    owns, so its earlier flags stay as they are.
+
+    ``covered`` names the entries the scan looked at. The pass resolves a flag of the
+    producer's that is still on a current revision only when the scan covered that entry;
+    without ``covered`` it assumes the scan covered every entry in the pass's namespace,
+    labels and access scope, and nothing outside them.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     findings: tuple[KnowledgeFlagFinding, ...] = ()
     complete: bool = True
+    covered: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -175,6 +196,9 @@ class KnowledgeFlagMaintenanceResult:
     unchecked: tuple[KnowledgeFlagFinding, ...] = ()
     #: Producers whose check wasn't complete; their earlier flags were left as they were.
     incomplete: tuple[str, ...] = ()
+    #: Whether more entries had flags to settle than one pass reads
+    #: (``MAX_KNOWLEDGE_FLAG_SETTLE_READS``); the rest wait for the next pass.
+    settling_truncated: bool = False
 
 
 def _signal_id(producer: KnowledgeFlagProducer, finding: KnowledgeFlagFinding) -> str:
@@ -208,6 +232,7 @@ class KnowledgeFlagMaintenance:
                 owners[reason] = producer.id
         if len({producer.id for producer in producers}) != len(producers):
             raise ValueError("Producer ids must be unique.")
+        self._store = store
         self._notices = notices
         self._writer: NoticeWriter = writer or notices
         self._namespace = namespace
@@ -247,9 +272,11 @@ class KnowledgeFlagMaintenance:
         at = now or datetime.now(UTC)
         found: list[tuple[KnowledgeFlagProducer, KnowledgeFlagFinding]] = []
         complete: list[KnowledgeFlagProducer] = []
+        covered: dict[str, frozenset[str] | None] = {}
         incomplete: list[str] = []
         for producer in self._producers:
             scan = await producer.scan()
+            covered[producer.id] = scan.covered
             for finding in scan.findings:
                 if finding.reason not in producer.reasons:
                     raise ValueError(
@@ -269,23 +296,130 @@ class KnowledgeFlagMaintenance:
             for f in confirmed
         ]
         keep = {(f.ref, f.reason) for f in (*confirmed, *unchecked)}
-        owned = {reason for producer in complete for reason in producer.reasons}
-        resolved = []
-        if owned:
+        coverage = {
+            reason: covered[producer.id] for producer in complete for reason in producer.reasons
+        }
+        resolved: list[KnowledgeFlag] = []
+        truncated = False
+        if coverage:
+            settle: list[KnowledgeFlag] = []
+            to_read: dict[str, list[KnowledgeFlag]] = {}
             for flag in await list_knowledge_flags(
                 self._notices, statuses=("open", "acknowledged")
             ):
-                if flag.reason in owned and (flag.ref, flag.reason) not in keep:
-                    done = await resolve_knowledge_flag(self._writer, flag.ref, flag.reason)
-                    if done is not None:
-                        resolved.append(done)
+                if flag.reason not in coverage or (flag.ref, flag.reason) in keep:
+                    continue
+                covered_ids = coverage[flag.reason]
+                if covered_ids is not None and flag.ref.entry_id in covered_ids:
+                    # The scan read this entry in the pass's scope and didn't find it again.
+                    settle.append(flag)
+                else:
+                    to_read.setdefault(flag.ref.entry_id, []).append(flag)
+            # No state is kept between passes, so each starts at a random point: entries
+            # this pass can never settle don't take the same budget every time.
+            candidates = list(to_read)
+            if candidates:
+                start = random.randrange(len(candidates))
+                candidates = candidates[start:] + candidates[:start]
+            limit = asyncio.Semaphore(_SETTLE_CONCURRENCY)
+
+            async def exists(entry_id: str) -> bool | None:
+                async with limit:
+                    return await self._exists(entry_id)
+
+            # The cheap question first: an entry that is gone settles without a read.
+            asked = candidates[:MAX_KNOWLEDGE_FLAG_EXISTENCE_CHECKS]
+            answers = await asyncio.gather(*(exists(entry_id) for entry_id in asked))
+            gone = {
+                entry_id for entry_id, answer in zip(asked, answers, strict=True) if answer is False
+            }
+            for entry_id in gone:
+                settle += to_read[entry_id]
+            remaining = [entry_id for entry_id in candidates if entry_id not in gone]
+            entry_ids = remaining[:MAX_KNOWLEDGE_FLAG_SETTLE_READS]
+            truncated = len(candidates) > len(asked) or len(remaining) > len(entry_ids)
+
+            async def state(entry_id: str) -> KnowledgeEntry | None:
+                async with limit:
+                    return await self._entry_state(entry_id)
+
+            states = await asyncio.gather(*(state(entry_id) for entry_id in entry_ids))
+            for entry_id, entry_state in zip(entry_ids, states, strict=True):
+                settle += [
+                    flag
+                    for flag in to_read[entry_id]
+                    if self._settled(flag, entry_state, coverage[flag.reason])
+                ]
+            for flag in settle:
+                done = await resolve_knowledge_flag(self._writer, flag.ref, flag.reason)
+                if done is not None:
+                    resolved.append(done)
         return KnowledgeFlagMaintenanceResult(
             raised=tuple(raised),
             resolved=tuple(resolved),
             rejected=tuple(rejected),
             unchecked=tuple(unchecked),
             incomplete=tuple(incomplete),
+            settling_truncated=truncated,
         )
+
+    async def _entry_state(self, entry_id: str) -> KnowledgeEntry | None:
+        """The entry's current revision when this pass's access scope reads it, or
+        ``None`` (outside its scope, or gone, which ``_exists`` tells apart)."""
+
+        try:
+            entry = await self._store.get_entry(
+                entry_id, max_bytes=_SETTLE_READ_BYTES, access_scope=self._access_scope
+            )
+        except KnowledgeEntryReadLimitExceeded:
+            # A large entry: read it whole, which only the bounded few need.
+            try:
+                entry = await self._store.get_entry(entry_id, access_scope=self._access_scope)
+            except (KnowledgeAccessDenied, ResourceAccessDenied, KeyError):
+                return None
+        except (KnowledgeAccessDenied, ResourceAccessDenied, KeyError):
+            return None
+        if isinstance(entry, KnowledgeEntry) and entry.id == entry_id:
+            return entry
+        return None
+
+    async def _exists(self, entry_id: str) -> bool | None:
+        """Whether any entry has ``entry_id`` at all, when the store can say; it says
+        nothing else about the entry."""
+
+        exists = getattr(self._store, "_entry_exists_for_maintenance", None)
+        if not callable(exists):
+            return None
+        try:
+            answer = await exists(entry_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None
+        return answer if isinstance(answer, bool) else None
+
+    def _settled(
+        self,
+        flag: KnowledgeFlag,
+        entry: KnowledgeEntry | None,
+        covered: frozenset[str] | None,
+    ) -> bool:
+        """Whether this pass may resolve ``flag``, which its producer no longer finds, on
+        an entry that still exists (entries that are gone were settled before).
+
+        Only for an entry in the pass's namespace and labels that its access scope reads;
+        a flag elsewhere belongs to another pass, or to checks run at use. There, a flag on
+        a revision that is no longer current or active is settled, and one on the current
+        revision only when the scan covered the entry.
+        """
+
+        if not isinstance(entry, KnowledgeEntry) or entry.namespace != self._namespace:
+            return False
+        if any(entry.labels.get(key) != value for key, value in self._labels.items()):
+            return False
+        if entry.revision != flag.ref.revision or entry.status is not KnowledgeStatus.ACTIVE:
+            return True
+        return covered is None or entry.id in covered
 
     async def _route(
         self, found: list[tuple[KnowledgeFlagProducer, KnowledgeFlagFinding]], at: datetime
@@ -548,7 +682,11 @@ def unused_knowledge(
                     threshold_at=threshold,
                 )
             )
-        return KnowledgeFlagScan(findings=tuple(findings), complete=complete)
+        return KnowledgeFlagScan(
+            findings=tuple(findings),
+            complete=complete,
+            covered=frozenset(entry.id for entry in entries),
+        )
 
     return KnowledgeFlagProducer(
         id="cayu.unused-knowledge", version="1", reasons=frozenset({reason}), scan=scan
@@ -556,6 +694,8 @@ def unused_knowledge(
 
 
 __all__ = [
+    "MAX_KNOWLEDGE_FLAG_EXISTENCE_CHECKS",
+    "MAX_KNOWLEDGE_FLAG_SETTLE_READS",
     "KnowledgeFlagFinding",
     "KnowledgeFlagMaintenance",
     "KnowledgeFlagMaintenanceResult",

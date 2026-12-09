@@ -344,6 +344,7 @@ from cayu.fork_controllers import (
 from cayu.knowledge._publication import KnowledgePublicationScope
 from cayu.knowledge.access import child_request_from_parent, pinned_label_keys
 from cayu.knowledge.base import KnowledgeStore
+from cayu.knowledge.checks import KnowledgeCheckBinding, KnowledgeChecks
 from cayu.knowledge.scopes import (
     KnowledgeAccessScope,
     copy_knowledge_access_scope,
@@ -983,6 +984,7 @@ class CayuApp(
         task_progress_store: TaskProgressStore | None = None,
         notice_store: NoticeStore | None = None,
         show_knowledge_flags: bool = True,
+        knowledge_checks: KnowledgeChecks | None = None,
         knowledge_store: KnowledgeStore | None = None,
         knowledge_access_scope: KnowledgeAccessScope | None = None,
         knowledge_review_namespace: str | None = None,
@@ -1114,6 +1116,19 @@ class CayuApp(
         # Knowledge tools and automatic recall mark revisions with open flags from the
         # notice store (``cayu.knowledge.at_use``) unless the application turns it off.
         knowledge_flag_store = notice_store if show_knowledge_flags else None
+        if knowledge_checks is not None and not isinstance(knowledge_checks, KnowledgeChecks):
+            raise TypeError("knowledge_checks must be KnowledgeChecks or None.")
+        # The application's checks run on entries just before the model sees them
+        # (``cayu.knowledge.checks``); with none registered nothing more is read.
+        self._knowledge_checks = knowledge_checks or KnowledgeChecks()
+        # Only a registry the app made is closed with it; a given one may outlive the app.
+        self._owns_knowledge_checks = knowledge_checks is None
+        knowledge_check_binding = KnowledgeCheckBinding(
+            self._knowledge_checks,
+            notices=notice_store,
+            writer=self if notice_store is not None else None,
+            show_flags=show_knowledge_flags,
+        )
         if event_watcher_store is not None and not isinstance(
             event_watcher_store,
             EventWatcherStore,
@@ -1565,6 +1580,7 @@ class CayuApp(
             tool_timeout_seconds=self._tool_timeout_seconds,
             strict_common_budget_admission=self.enable_common_root_budget_binding,
             knowledge_flags=knowledge_flag_store,
+            knowledge_checks=knowledge_check_binding,
         )
 
         self._terminal_finalization = TerminalEvidenceFinalization(
@@ -1650,6 +1666,7 @@ class CayuApp(
             ),
             peer_exposure_guard=self._acquire_peer_exposure_for_model_attempt,
             knowledge_flags=knowledge_flag_store,
+            knowledge_checks=knowledge_check_binding,
         )
 
         self._tool_round_executor = ToolRoundExecutor(
@@ -5407,10 +5424,15 @@ class CayuApp(
         Returns the outcome; it never raises merely because work is unfinished.
         A settled outcome is final. After an incomplete or failed outcome a later
         call runs another attempt. Caller-supplied stores and providers stay open;
-        only ``owned_resources`` are closed, and only once everything settled.
+        only ``owned_resources`` are closed, and only once everything settled. Knowledge
+        checks the app created stop taking work then (``KnowledgeChecks.close``); a
+        registry passed in stays open.
         """
 
-        return await self._shutdown.aclose(timeout_s=timeout_s)
+        outcome = await self._shutdown.aclose(timeout_s=timeout_s)
+        if outcome.settled and self._owns_knowledge_checks:
+            self._knowledge_checks.close()
+        return outcome
 
     async def __aenter__(self) -> Self:
         if self.lifecycle_state != "open":
@@ -6337,6 +6359,13 @@ class CayuApp(
         """The knowledge store this app was built with, or ``None``."""
 
         return self._knowledge_store
+
+    @property
+    def knowledge_checks(self) -> KnowledgeChecks:
+        """The checks run on kept knowledge (``cayu.knowledge.checks``); register more with
+        ``app.knowledge_checks.register(check)``."""
+
+        return self._knowledge_checks
 
     @_tracked_entrance
     async def unregister_environment(self, name: str) -> None:

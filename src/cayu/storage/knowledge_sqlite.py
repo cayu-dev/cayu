@@ -103,7 +103,7 @@ from cayu.knowledge.activation_contracts import (
     copy_knowledge_activation_authority,
     copy_knowledge_activation_receipt,
 )
-from cayu.knowledge.base import KnowledgeStore
+from cayu.knowledge.base import KnowledgeStore, _entry_existence_hidden
 from cayu.knowledge.changes import (
     KnowledgeChange,
     KnowledgeChangeBatch,
@@ -2653,6 +2653,17 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                     ),
                 )
         return confirmation
+
+    async def _entry_exists_for_maintenance(self, entry_id: str) -> bool | None:
+        if _entry_existence_hidden():
+            return None
+        clean_id = _knowledge_entry_id(entry_id)
+        async with self._lock:
+            with sqlite_connection._transaction(self._connection, begin_immediate=False):
+                row = self._connection.execute(
+                    "SELECT 1 FROM cayu_knowledge_entries WHERE id = ? LIMIT 1", (clean_id,)
+                ).fetchone()
+        return row is not None
 
     @runtime_knowledge_operation("read")
     async def read_confirmation(

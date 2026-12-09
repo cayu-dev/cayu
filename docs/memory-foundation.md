@@ -1169,7 +1169,8 @@ fit and `read_knowledge` shows them.
 
 All of these paths gather what to say about a revision in one function,
 `cayu.knowledge.at_use.knowledge_use_notes`, called with the exact revisions just before
-they are shown. Checks that should run at that moment belong there.
+they are shown. The application's checks run there too; see
+[Checking knowledge against what it rests on](#checking-knowledge-against-what-it-rests-on).
 
 ### Keeping flags in step with checks
 
@@ -1237,7 +1238,23 @@ checks need. A producer that couldn't check everything it owns returns
 `KnowledgeFlagScan(..., complete=False)`, and its earlier flags stay as they are; so do
 the flags of findings a routing budget left unchecked. The pass resolves a flag only for a
 reason one of its producers owns, so reason codes must be unique to one producer of one
-pass. A finding is confirmed as `exact_reference` by default; `kind="expiry"` also
+pass. A scan says which entries it covered (`KnowledgeFlagScan(covered=...)`): the pass
+resolves a flag on a covered entry outright (covered entries must be ones the scan read in
+the pass's scope); on any other entry, a flag on an edited, retired or soft-deleted
+revision only when the entry is in the pass's own namespace, labels and access scope, and
+a flag on an entry that no longer exists at all (hard deleted, erased or pruned) always.
+The memory, SQLite and PostgreSQL stores answer that question for maintenance only,
+saying nothing else about the entry and nothing inside a member's run; another store
+can't say and keeps such a flag. An id erased and then reused by a new entry exists
+again, so flags on the erased entry stay until a person settles them. A scan without
+`covered` is taken to cover the pass's namespace, labels and scope. So flags raised
+elsewhere (another pass, or checks at use) on entries that still exist are never resolved
+by this one. Each pass first asks which flagged entries still exist, for up to
+`MAX_KNOWLEDGE_FLAG_EXISTENCE_CHECKS` of them (2,000), and settles the ones that are gone;
+then it reads up to `MAX_KNOWLEDGE_FLAG_SETTLE_READS` of the rest (500, eight at a time,
+small reads first). Both start at a random point in the list, so entries a pass can't
+settle (outside its scope) don't take the same budget every time. Past either bound the
+result says `settling_truncated`, and the rest wait for a later pass. A finding is confirmed as `exact_reference` by default; `kind="expiry"` also
 checks the entry's `expires_at`, and `kind="low_usage"` its creation, revision and
 last-use times, against `threshold_at`. When outside data contradicts one revision,
 `kind="contradiction"` with `evidence=KnowledgeContradictionEvidence(source=...,
@@ -1430,6 +1447,360 @@ Entries without a basis are recalled normally. With
 `SearchKnowledgeTool(mark_unrecheckable=True)` and `ReadKnowledgeTool(mark_unrecheckable=True)`
 the tools also tell the model which entries don't say what they rest on, so nothing
 notices when they stop being true (`recheckable: false` in the structured result).
+
+## Checking knowledge against what it rests on
+
+A basis says what an entry rests on; a check is what looks at those sources again. Cayu
+runs the checks; each application writes its own, since only it knows how to read its
+sources (`cayu.knowledge.checks`). With no check registered, knowledge is used exactly as
+before: the same tool and recall output, and no extra reads.
+
+### Registering a check
+
+A check is an async function given a `KnowledgeCheckSubject`: one exact
+revision (`entry`), its `validity` as last confirmed (`current_knowledge_validity`, so the
+basis carries the latest confirmed fingerprints), the `trigger` (`"at_use"` or
+`"scheduled"`) and `checked_at`, the runner's time. It returns a `KnowledgeCheckVerdict`:
+
+- `KnowledgeCheckVerdict.still_correct(refreshed=[...])`: the entry holds. `refreshed`
+  optionally gives newer fingerprints (`KnowledgeBasisRefresh(kind, reference,
+  fingerprint)`) for basis items the check looked at;
+- `KnowledgeCheckVerdict.wrong(reason, evidence, title=None)`: it no longer holds, for a
+  reason code the check owns, with `KnowledgeContradictionEvidence(source=..., summary=...)`
+  naming the source and saying what it shows, without copying private content;
+- `KnowledgeCheckVerdict.cannot_tell()`.
+
+Checks are async: `run` is a coroutine function, a `functools.partial` of one, or an
+object with an async `__call__`; anything else is refused when the check is built. A
+check that has to block wraps the blocking part itself, for example in
+`asyncio.to_thread`. A thread blocked there can't be cancelled: it runs on after the
+check's timeout, outside the registry's bound, so keep such work bounded by its own
+timeout too.
+
+A note the model wrote rests on what the model said it rests on, so a check should treat
+each `reference` as untrusted input, as it would any value from the model, before
+looking it up.
+
+A `KnowledgeCheck` wraps the function with a stable `id`, the reason codes it owns, and
+what it applies to: `basis_kinds`, `entry_kinds`, `namespaces` (each `None` for any) and an
+`applies(subject)` predicate. It runs only on active entries it applies to; an entry
+without a basis is skipped unless the check sets `without_basis=True`. Checks are
+registered in a `KnowledgeChecks`, which refuses a second check with the same id or a
+reason code another check owns, the rule the flag pass already enforces; so the reason on
+a flag tells which check raised it (`checks.check_for_reason(reason)`). The flag's key
+doesn't name the check: `knowledge-flag:<entry>@<revision>:<reason>` is kept as it is.
+
+Pass the registry to the app, or register on it later:
+
+```python
+app = CayuApp(..., notice_store=notices, knowledge_checks=KnowledgeChecks([catalog_check]))
+app.knowledge_checks.register(valid_until_check())
+```
+
+Without `CayuApp`, bind the registry where knowledge is shown with
+`knowledge_checks_scope(checks, notices=notices, writer=notices)`, or pass
+`checks=KnowledgeCheckBinding(...)` to `knowledge_use_notes`.
+
+### What a verdict does
+
+- Still correct counts toward a confirmation (`confirm_entry`), recorded at the runner's
+  time with the refreshed fingerprints of items the revision already rests on (others are
+  ignored). Only the runner supplies times; the model has no say. A revision is confirmed
+  only when every check that applies to it ran just now and found it still correct: a
+  verdict remembered from earlier in the session never counts, and neither does a check
+  with an open flag on it.
+- Wrong raises a flag on that exact revision through `raise_knowledge_flag` (through the
+  app, when there is one, so the human-attention handoff hears of it). Its title is the
+  verdict's (or "No longer matches what it rests on") and its text "Contradicted by
+  <source>: <summary>". The model then sees "May be out of date", as with any flag. A
+  person's "still correct" on the same revision and reason stands: raising again keeps
+  the flag acknowledged, and it isn't shown. Without a notice store the flag isn't kept,
+  but the result still shows it. Once a check has found a revision wrong, every later
+  use marks it until the flag is acknowledged or resolved, unless flags are turned off:
+  with no flag store bound for display (only `knowledge_checks_scope`), the checks' own
+  notice store is read for it, and shows every open flag there on the revisions shown,
+  whoever raised it, as any flag store does; a tool reading another flag store also shows
+  the open flags the checks raised in theirs.
+- Can't tell, which is also what a check that raises, times out, returns something else,
+  names a reason it doesn't own, finds no free slot, or whose `applies` predicate raises
+  counts as (each logged), marks the entry "Not checked: whether this still holds could
+  not be checked just now." and the result ends with a note saying so.
+  `KnowledgeChecks(unchecked="silent")` says nothing. `unchecked="withhold"` lists the
+  entry with a "Withheld: ..." line and nothing of its content: search and list keep its
+  id, revision, namespace, kind, visibility and status, so the model can refer to it, and
+  leave out its title, preview, labels, aspects, impact targets and source fields, and
+  its score, rank and match reason, which are computed from its text against what the
+  model asked; `read_knowledge` leaves out its chunks and what it rests on;
+  `find_knowledge` its title and score; recall its text. Tool results carry
+  `check: "not_checked"` or `"withheld"` on such items. Where a withheld item falls in
+  the order of results, and whether it matched the filters asked for, still show: an
+  accepted residual.
+
+Only the current revision is ever checked. An older revision the model asks
+`read_knowledge` for counts as can't tell when a check would judge it (worked out on that
+revision, `applies` included, without running the check; an `applies` that raises counts
+as would), so in withhold mode it is withheld too: nothing could ever clear it. An older
+revision no check applies to is shown as it is.
+
+A revision one check found wrong and another couldn't judge is marked not checked (or
+withheld) as well as flagged. With flags turned off, a wrong verdict alone shows nothing,
+as the application chose, but it never makes a revision another check couldn't judge
+look checked.
+
+A failing check never fails the tool or the recall that triggered it. The model can't
+confirm an entry the checks judge either: where `RememberKnowledgePolicy(corroborate_kept=True)`
+would let `remember_knowledge` record a confirmation of known text, it doesn't for an
+entry a registered check applies to, and says that the application's checks decide;
+when the revision's stored confirmation already records the fingerprints it gave (a
+retry whose first attempt landed), it says so instead.
+Without a stored mark of who confirmed, any other confirmation (a person's, the
+application's re-index through `KnowledgeIndexer`) still counts as fresh.
+
+### The two triggers
+
+At use, the checks run inside `knowledge_use_notes`, on exactly the revisions about to be
+shown, on every path that shows kept knowledge: `search_knowledge`, `read_knowledge`,
+`list_knowledge`, `find_knowledge`, and automatic recall with its memory deltas and
+re-anchors. Each revision is read through the store and access scope of the read that
+found it, so a check never runs on, confirms or flags an entry that caller couldn't read.
+The flags already on the revisions are read first, within the flag lookup's own deadline
+(`DEFAULT_KNOWLEDGE_FLAG_LOOKUP_SECONDS`), so flags are as reliable as without checks;
+then the model waits for the verdicts, each check bounded by `check_timeout_seconds`
+(1 s) and the whole result by `deadline_seconds` (2 s). Revisions not settled by the
+deadline count as can't tell, and a slow store is cut off rather than waited for. At most
+100 revisions are checked per result. A tool given its own flag store, other than the
+application's, reads it once, alongside the checks. So one result waits at most the flag
+lookup's deadline plus the check deadline (4 s with the defaults), and never more.
+
+`max_concurrency` (8) bounds the checks one registry runs at once in the whole process,
+across every result, session and event loop. At use a check waits for a free slot until
+its result's deadline; in the scheduled pass, for at most
+`SCHEDULED_KNOWLEDGE_CHECK_SLOT_WAIT_SECONDS` (60 s). Its own timeout starts once it holds
+the slot, and at use is cut to what is left of the deadline; with less than
+`MIN_KNOWLEDGE_CHECK_SECONDS` (50 ms) left then, it gives the slot back, isn't started and
+counts as can't tell. A timeout or deadline below that floor is refused when the check or
+registry is built. The log tells the cases apart: no slot before the deadline, a slot too
+late to run, or timed out while running (a slow source).
+
+What bounds what:
+
+- **Checks**: the slots. A scheduled check takes one of the scheduled slots first (half
+  of `max_concurrency`, at least one), then a shared one, so with two or more slots the
+  scheduled pass never holds more than half of them and checks at use always find room
+  beside it. With `max_concurrency=1` the scheduled share is that one slot, shared with
+  checks at use, which then may wait behind a scheduled check. Within one result or one
+  pass, at most `max_concurrency` checks wait for or hold a slot at once; the rest wait
+  their turn inside the result, so many checks don't all crowd the shared slots.
+- **Store calls at use**: a result makes at most `max_concurrency` store calls at once.
+  Its revisions don't wait for each other's checks, so a revision no check applies to,
+  or a fresh one, is settled without waiting behind any check.
+- **A result**: its deadline. Under contention, checks that get no slot before it are
+  can't tell. With the defaults (8 slots, 1 s per check, 2 s per result), a result's
+  checks fit when its revisions times their applicable checks, divided by the free
+  slots, times how long one check takes, stays within 2 s.
+- **A scheduled pass**: it works on as many entries at once as the scheduled slots, and
+  starts no entry after `pass_deadline_seconds` (15 minutes by default). A pass cut
+  short is incomplete, so nothing is resolved on its strength, and each pass starts at a
+  random point, so later passes reach what one missed. Slot waits are cut at the
+  deadline, so a pass takes at most its deadline plus one check timeout, beyond store
+  calls in flight, which aren't timed, as in any flag pass.
+
+A check runs as a task holding its slot until it ends. When its time is up the
+task is cancelled and the result goes on without waiting for it; the slot comes back
+when the task ends. A check that catches the cancellation and keeps going keeps its slot
+until it ends, so such checks can take at most `max_concurrency` slots, and
+`KnowledgeChecks.health()` shows them in `running` (with `scheduled_running`, `waiting`
+callers, the bounds and whether the registry is closed). Writes the checks cause (a confirmation, a flag) happen after the
+verdicts, in the same work the deadline cuts off: one still in flight then is cancelled
+and not waited for, and if it lands anyway it is the same idempotent write a later use
+would make (a flag keyed by revision and reason, a confirmation that never moves back in
+time).
+
+`CayuApp.aclose` closes a registry the app created once shutdown settled; one passed in
+stays open for whoever else uses it (`KnowledgeChecks.close()` closes it by hand). A
+closed registry starts no check, and each counts as can't tell.
+
+Recall freezes what the checks said in its projection, as it does flags: later steps of
+the interaction, and rebuilding the context from its checkpoint, render the same bytes
+without rerunning them or writing again. The marks never make a recall fail or break its
+budgets: if they don't fit, the knowledge is shown unmarked first, a withheld entry stays
+withheld, and as a last resort it is withheld without its line, which is never larger
+than the entry it replaces.
+
+The switches are separate. Flags: `CayuApp(show_knowledge_flags=False)`,
+`AutomaticRecallContextPolicy(show_knowledge_flags=False)` and a tool's `flags=False`
+hide flags, including the ones checks raise, and nothing else. Checks:
+`KnowledgeChecks(at_use=False)` stops them at use for the whole app (the schedule stays),
+`AutomaticRecallContextPolicy(check_knowledge=False)` for one recall policy, and a tool's
+`checks=False` for that tool. With checks on and flags hidden, a wrong verdict still
+raises its flag for the inbox, and can't-tell marks and withholding still apply.
+
+On a schedule, `knowledge_check_producer(checks, store, notices, namespace=...,
+access_scope=...)` is a producer for `KnowledgeFlagMaintenance`, so the same checks run
+from `run_knowledge_flag_maintenance_worker`. Each pass reads up to `max_entries` active
+entries (1,000) in its namespace, labels and access scope, and decides for each revision
+as at use, except that a check with a flag of its own on the revision always reruns, to
+see whether the cause is gone. A wrong verdict becomes a `contradiction` finding with its
+evidence, which the router confirms against the current revision; a check that can't
+tell (or whose `applies` raises) keeps the flags it raised on that revision; the pass
+resolves the others it no longer finds. It resolves only flags on entries it covered:
+the scan reports the entries it read (`KnowledgeFlagScan.covered`), and a flag on any
+other entry that still exists, such as one raised at use in another namespace, is left
+alone, whether open or acknowledged; a flag on an entry that no longer exists anywhere is
+resolved. Past `max_entries` the scan is incomplete and resolves nothing. Two
+passes for two namespaces can share one registry. Passes running at once on the same
+namespace raise and resolve idempotently; when their verdicts differ the last write
+stands until the next pass.
+
+`exempt_kinds=[...]` and `exempt=lambda entry: ...` keep entries out of both triggers; a
+scheduled pass keeps their flags as they are.
+
+### How long "still correct" lasts
+
+A revision isn't rechecked on every use. One decision covers it: the checks that apply
+to it are worked out, and it is fresh while its latest confirmation is younger than the
+shortest window among those with one (`fresh_for`, each check's own or the registry's).
+A check with `EVERY_USE` (`"every_use"`) has no window: it runs on every use on its own,
+fresh or not, and never makes the others run. A fresh revision runs only its `EVERY_USE`
+checks. When it isn't fresh, every applicable check runs, except:
+
+- one with a flag of its own reasons on the revision, open or acknowledged: the open flag
+  is already shown, and an acknowledged one is a person's "still correct" for that
+  reason, which counts as the check saying so;
+- one that gave a verdict earlier in the same session, younger than that same window.
+  That memory is per process, keyed by session, check and exact revision, holds the time
+  of the verdict, and is bounded (`MAX_REMEMBERED_SESSION_VERDICTS`, oldest dropped
+  first); so a long session rechecks once the window passes.
+
+A confirmation, with the fingerprints the checks refreshed, is recorded only when the
+revision wasn't fresh and every applicable check, `EVERY_USE` ones included, ran then and
+found it still correct (or has a person's "still correct" on its reason), and none said
+wrong, couldn't tell or has an open flag on it. `EVERY_USE` means a check is never
+skipped, not that what it finds is dropped: a revision only `EVERY_USE` checks apply to is
+confirmed when they all pass, so their refreshed fingerprints are kept, and it still
+never counts as fresh for them. To spare a busy entry a write on every use, such a
+revision isn't confirmed again within `CONFIRMATION_REWRITE_SECONDS` (60 s) of its last
+confirmation unless a fingerprint changed; that never lets a check be skipped. Two checks
+that pass but refresh the same basis item to different fingerprints disagree about the
+source: the revision counts as can't tell (marked, silent or withheld), isn't confirmed,
+and a warning names the two checks and the item's kind. So a cheap check with a short window can't keep a revision fresh for a
+costlier one with a longer window that would now find it wrong: both run whenever the
+shorter window has passed. An `EVERY_USE` check that finds the revision wrong keeps it
+from being confirmed but doesn't make the others run while the revision is fresh, nor
+resets their window.
+
+The default window is one hour: within a session nothing is rechecked anyway, so it
+mostly decides how quickly a change in a source reaches other conversations, and an hour
+keeps that short while sparing a busy application the same lookup for every
+conversation. Raise it when sources change rarely or checks are costly. A confirmation
+dated a little ahead of this host's clock counts as now. `EVERY_USE` checks keep no
+session memory.
+
+### The check Cayu ships
+
+`valid_until_check()` flags an entry once its `valid_until` has passed, with the reason
+`valid_until_passed`, the title "Its valid-until date has passed" and the date as evidence.
+It needs no basis and no application code, and applies only to entries whose
+`valid_until` is at or before the runner's time, so it says nothing about the rest. It runs
+on every use. Like any check it is registered by the application; nothing runs it by
+default. The router's `expiry` finding is about `expires_at`, retention, so this check's
+findings are contradictions.
+
+### A worked example
+
+A support application keeps answers that name products, each resting on the product's
+catalog row. Its check confirms each row still exists:
+
+```python
+from datetime import timedelta
+
+from cayu.knowledge.checks import (
+    KnowledgeBasisRefresh,
+    KnowledgeCheck,
+    KnowledgeChecks,
+    KnowledgeCheckVerdict,
+    knowledge_check_producer,
+    valid_until_check,
+)
+from cayu.knowledge.flag_maintenance import (
+    KnowledgeFlagMaintenance,
+    run_knowledge_flag_maintenance_worker,
+)
+from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
+
+
+async def product_rows_exist(subject):
+    refreshed = []
+    for item in subject.validity.basis:
+        if item.kind != "catalog_row":
+            continue
+        try:
+            row = await catalog.get(item.reference)  # the application's own client
+        except CatalogUnavailable:
+            return KnowledgeCheckVerdict.cannot_tell()
+        if row is None:
+            return KnowledgeCheckVerdict.wrong(
+                "catalog_row_removed",
+                KnowledgeContradictionEvidence(
+                    source="product-catalog", summary=f"{item.reference} is no longer listed."
+                ),
+                title="Names a product the catalog no longer lists",
+            )
+        refreshed.append(
+            KnowledgeBasisRefresh(
+                kind=item.kind, reference=item.reference, fingerprint=row.updated_at
+            )
+        )
+    return KnowledgeCheckVerdict.still_correct(refreshed)
+
+
+checks = KnowledgeChecks(
+    [
+        KnowledgeCheck(
+            id="catalog-rows",
+            reasons={"catalog_row_removed"},
+            run=product_rows_exist,
+            basis_kinds={"catalog_row"},
+        ),
+        valid_until_check(),
+    ],
+    fresh_for=timedelta(hours=6),
+)
+app = CayuApp(..., knowledge_store=store, notice_store=notices, knowledge_checks=checks)
+
+# A worker entrypoint, as with any flag producer:
+maintenance = KnowledgeFlagMaintenance(
+    store,
+    notices,
+    writer=app,
+    namespace="support",
+    access_scope=scope,
+    producers=[
+        knowledge_check_producer(
+            checks, store, notices, namespace="support", access_scope=scope
+        )
+    ],
+)
+await run_knowledge_flag_maintenance_worker(maintenance, stop, interval_seconds=3600)
+```
+
+When a product is retired, the next answer that would show the entry first checks the
+row, flags the revision "Names a product the catalog no longer lists", and the model reads
+"May be out of date" with the evidence; the inbox has the same flag for a person to
+confirm or edit. The hourly pass catches entries nobody has used, and resolves the flag
+once the entry is edited or the product is back.
+
+### Where more would attach
+
+Rechecks that need a model or a subagent would be checks whose function calls one; the
+verdict and both triggers stay as they are, though the at-use deadline is sized for
+quick functions. A check that knows the fix could return a proposed correction beside a
+wrong verdict, for the reviewed curation path. An "on change" trigger would run the same
+registry from the knowledge change feed (`read_changes`). Pausing a session on a flag
+would read the flags `knowledge_use_notes` gathers. Command-line access would read
+`KnowledgeChecks` and the flags as `cayu knowledge flags` does. Blocking checks run on
+threads Cayu manages would wrap a sync function in an async one that runs it within the
+registry's slots, keeping a thread that outlives its timeout counted until it ends.
 
 ## Bounded maintenance planning and independent evaluation
 

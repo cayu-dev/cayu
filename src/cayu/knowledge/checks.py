@@ -1,0 +1,1683 @@
+"""Checks an application registers to compare kept knowledge with what it rests on.
+
+An entry says what it rests on (``basis``) and until when it holds (``valid_until``), but
+nothing in the store notices when a source changes. A check is the application's own
+function that looks at one exact revision and its sources and says whether it still
+holds::
+
+    from cayu.knowledge.checks import KnowledgeCheck, KnowledgeChecks, KnowledgeCheckVerdict
+    from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
+
+
+    async def product_still_listed(subject):
+        rows = [item for item in subject.validity.basis if item.kind == "catalog_row"]
+        for item in rows:
+            row = await catalog.get(item.reference)
+            if row is None:
+                return KnowledgeCheckVerdict.wrong(
+                    "catalog_row_removed",
+                    KnowledgeContradictionEvidence(
+                        source="product-catalog", summary=f"{item.reference} is no longer listed."
+                    ),
+                )
+        return KnowledgeCheckVerdict.still_correct()
+
+
+    checks = KnowledgeChecks(
+        [
+            KnowledgeCheck(
+                id="catalog-rows",
+                reasons={"catalog_row_removed"},
+                run=product_still_listed,
+                basis_kinds={"catalog_row"},
+            )
+        ]
+    )
+    app = CayuApp(..., knowledge_checks=checks)
+
+A verdict is one of three. Still correct records a confirmation of the revision
+(``KnowledgeStore.confirm_entry``) with the time taken by the runner, never one from the
+model. Wrong raises a flag on that exact revision (``cayu.knowledge.flags``) for a reason
+the check owns, with the evidence as its text, so the model sees "May be out of date". Can't
+tell (also what a check that raises or times out counts as) marks the entry "Not checked"
+by default; ``KnowledgeChecks(unchecked="silent")`` says nothing and
+``unchecked="withhold"`` keeps the entry's text from the model.
+
+Checks run at two moments, both off until a check is registered: at use, just before
+entries reach the model (``cayu.knowledge.at_use.knowledge_use_notes``), and on a schedule
+through the flag maintenance pass (:func:`knowledge_check_producer`). A revision is fresh,
+and runs no check, while its latest confirmation is younger than the shortest window of
+the checks that apply to it; otherwise every applicable check runs, but for one with an
+open or acknowledged flag of its own on the revision, or a verdict in the same session
+younger than that window. It is confirmed only when every applicable check ran then and
+found it still correct.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import inspect
+import logging
+import random
+import re
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+
+from cayu._resource_access_errors import ResourceAccessDenied
+from cayu._validation import require_durable_clean_nonblank
+from cayu.knowledge._check_slots import CheckSlots
+from cayu.knowledge.flag_maintenance import (
+    KnowledgeFlagFinding,
+    KnowledgeFlagProducer,
+    KnowledgeFlagScan,
+    _active_entries,
+)
+from cayu.knowledge.flags import (
+    KnowledgeFlag,
+    NoticeWriter,
+    current_knowledge_flags,
+    knowledge_flag_key,
+    knowledge_flag_reason,
+    raise_knowledge_flag,
+)
+from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
+from cayu.knowledge.records import (
+    KnowledgeBasisItem,
+    KnowledgeConfirmation,
+    KnowledgeEntry,
+    KnowledgeRevisionRef,
+    KnowledgeStatus,
+    KnowledgeValidity,
+    current_knowledge_validity,
+)
+from cayu.knowledge.scopes import KnowledgeAccessDenied, KnowledgeAccessScope
+from cayu.notices import Notice, NoticeStore
+
+_LOG = logging.getLogger(__name__)
+
+KnowledgeCheckOutcome = Literal["still_correct", "wrong", "cannot_tell"]
+#: When a check runs: just before the model sees the entry, or in the maintenance pass.
+KnowledgeCheckTrigger = Literal["at_use", "scheduled"]
+#: What the model is shown for an entry no check could judge just now.
+KnowledgeUncheckedDisplay = Literal["mark", "silent", "withhold"]
+#: A freshness that reruns a check on every use.
+EVERY_USE: Literal["every_use"] = "every_use"
+
+#: How long a confirmation spares a revision from being rechecked, across sessions.
+DEFAULT_KNOWLEDGE_CHECK_FRESHNESS = timedelta(hours=1)
+#: How long the model waits, in total, for the checks on one result.
+DEFAULT_KNOWLEDGE_CHECK_DEADLINE_SECONDS = 2.0
+#: How long one check may take on one revision.
+DEFAULT_KNOWLEDGE_CHECK_TIMEOUT_SECONDS = 1.0
+#: How many revisions are checked at once.
+DEFAULT_KNOWLEDGE_CHECK_CONCURRENCY = 8
+#: Most revisions one result checks; the rest are treated as not checked.
+MAX_KNOWLEDGE_CHECKS_PER_USE = 100
+#: Most verdicts kept per process for "already checked in this session".
+MAX_REMEMBERED_SESSION_VERDICTS = 4096
+#: Bounds on what a check is and says.
+MAX_KNOWLEDGE_CHECK_ID_BYTES = 128
+MAX_KNOWLEDGE_CHECK_TITLE_BYTES = 200
+MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS = 60.0
+#: Least time worth starting a check with; with less left it is can't tell, unstarted.
+MIN_KNOWLEDGE_CHECK_SECONDS = 0.05
+#: For a revision only EVERY_USE checks apply to, how long a confirmation with the same
+#: fingerprints stands before passing checks record it again.
+CONFIRMATION_REWRITE_SECONDS = 60.0
+#: How long a check in the scheduled pass waits for a registry slot.
+SCHEDULED_KNOWLEDGE_CHECK_SLOT_WAIT_SECONDS = 60.0
+#: After this long a scheduled pass starts no more entries and reports itself incomplete.
+DEFAULT_KNOWLEDGE_CHECK_PASS_DEADLINE_SECONDS = 15 * 60.0
+#: The title of a flag a check raises without a title of its own.
+DEFAULT_KNOWLEDGE_CHECK_FLAG_TITLE = "No longer matches what it rests on"
+
+_CHECK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*\Z")
+
+
+def _bounded_text(value: object, field_name: str, max_bytes: int) -> str:
+    if type(value) is not str:
+        raise TypeError(f"{field_name} must be a string.")
+    value = require_durable_clean_nonblank(value, field_name)
+    if len(value.encode("utf-8")) > max_bytes:
+        raise ValueError(f"{field_name} must be at most {max_bytes} UTF-8 bytes.")
+    return value
+
+
+class KnowledgeBasisRefresh(BaseModel):
+    """A newer fingerprint for one item the revision already rests on.
+
+    The runner dates it when it records the confirmation; a check never says when.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    kind: str
+    reference: str
+    fingerprint: str | None = None
+
+    @model_validator(mode="after")
+    def validate_item(self) -> KnowledgeBasisRefresh:
+        # The same bounds as a basis item.
+        KnowledgeBasisItem(
+            kind=self.kind,
+            reference=self.reference,
+            fingerprint=self.fingerprint,
+            observed_at=datetime(2000, 1, 1, tzinfo=UTC),
+        )
+        return self
+
+
+class KnowledgeCheckVerdict(BaseModel):
+    """What one check found about one revision. Build it with the class methods."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    outcome: KnowledgeCheckOutcome
+    #: Still correct: newer fingerprints for basis items the check looked at.
+    refreshed: tuple[KnowledgeBasisRefresh, ...] = ()
+    #: Wrong: a reason code the check owns, the outside evidence and an optional title.
+    reason: str | None = None
+    evidence: KnowledgeContradictionEvidence | None = None
+    title: str | None = None
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value: str | None) -> str | None:
+        return None if value is None else knowledge_flag_reason(value)
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _bounded_text(value, "title", MAX_KNOWLEDGE_CHECK_TITLE_BYTES)
+
+    @model_validator(mode="after")
+    def validate_outcome(self) -> KnowledgeCheckVerdict:
+        wrong = self.outcome == "wrong"
+        if wrong != (self.reason is not None) or wrong != (self.evidence is not None):
+            raise ValueError(
+                "reason and evidence are required for a wrong verdict, and only there."
+            )
+        if self.title is not None and not wrong:
+            raise ValueError("Only a wrong verdict has a title.")
+        if self.refreshed and self.outcome != "still_correct":
+            raise ValueError("Only a still-correct verdict refreshes fingerprints.")
+        return self
+
+    @classmethod
+    def still_correct(
+        cls, refreshed: Iterable[KnowledgeBasisRefresh] = ()
+    ) -> KnowledgeCheckVerdict:
+        return cls(outcome="still_correct", refreshed=tuple(refreshed))
+
+    @classmethod
+    def wrong(
+        cls,
+        reason: str,
+        evidence: KnowledgeContradictionEvidence,
+        *,
+        title: str | None = None,
+    ) -> KnowledgeCheckVerdict:
+        """``evidence`` names the source and says what it shows, without private content;
+        it is the flag's text, which the inbox and the model read."""
+
+        return cls(outcome="wrong", reason=reason, evidence=evidence, title=title)
+
+    @classmethod
+    def cannot_tell(cls) -> KnowledgeCheckVerdict:
+        return cls(outcome="cannot_tell")
+
+
+CANNOT_TELL = KnowledgeCheckVerdict.cannot_tell()
+
+
+@dataclass(frozen=True)
+class KnowledgeCheckSubject:
+    """What a check is given: one revision, with its basis as last confirmed."""
+
+    entry: KnowledgeEntry
+    #: ``current_knowledge_validity(entry, latest confirmation)``.
+    validity: KnowledgeValidity
+    trigger: KnowledgeCheckTrigger
+    #: The runner's time; a still-correct verdict is recorded at it.
+    checked_at: datetime
+
+    @property
+    def ref(self) -> KnowledgeRevisionRef:
+        return KnowledgeRevisionRef(entry_id=self.entry.id, revision=self.entry.revision)
+
+
+#: An async check: called with the subject, it returns an awaitable of the verdict.
+KnowledgeCheckFunction = Callable[[KnowledgeCheckSubject], Awaitable[KnowledgeCheckVerdict]]
+KnowledgeCheckFreshness = timedelta | Literal["every_use"]
+
+
+def _string_set(value: object, field_name: str) -> frozenset[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, str) or not isinstance(value, Iterable):
+        raise TypeError(f"{field_name} must be a collection of strings or None.")
+    items: list[str] = []
+    for item in value:
+        if type(item) is not str or not item.strip():
+            raise ValueError(f"{field_name} must name only non-blank strings.")
+        items.append(item)
+    if not items:
+        raise ValueError(f"{field_name} must name at least one string.")
+    return frozenset(items)
+
+
+def _freshness(value: object, field_name: str) -> KnowledgeCheckFreshness:
+    if value == EVERY_USE:
+        return EVERY_USE
+    if not isinstance(value, timedelta) or value < timedelta(0):
+        raise ValueError(f"{field_name} must be a non-negative timedelta or 'every_use'.")
+    return value
+
+
+def _seconds(value: object, field_name: str, *, maximum: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise TypeError(f"{field_name} must be a number.")
+    # Below the floor a check would never be started (MIN_KNOWLEDGE_CHECK_SECONDS).
+    if not MIN_KNOWLEDGE_CHECK_SECONDS <= float(value) <= maximum:
+        raise ValueError(
+            f"{field_name} must be at least {MIN_KNOWLEDGE_CHECK_SECONDS} and at most "
+            f"{maximum} seconds."
+        )
+    return float(value)
+
+
+@dataclass(frozen=True)
+class KnowledgeCheck:
+    """One registered check: what it judges, the reason codes it owns, and how to run it.
+
+    It runs only on active entries it applies to: in ``namespaces``, of ``entry_kinds``,
+    resting on at least one item of ``basis_kinds`` (each ``None`` for any), and passing
+    ``applies``. An entry without a basis is skipped unless ``without_basis`` is set.
+    ``timeout_seconds`` and ``fresh_for`` override the registry's for this check.
+
+    ``run`` must be async: a coroutine function, a ``functools.partial`` of one, or an
+    object with an async ``__call__``. A check that blocks wraps its blocking part itself,
+    for example in ``asyncio.to_thread``; a thread blocked there can't be cancelled, so it
+    runs on after the check's timeout, outside the registry's bound.
+    """
+
+    id: str
+    reasons: frozenset[str]
+    run: KnowledgeCheckFunction
+    version: str = "1"
+    basis_kinds: frozenset[str] | None = None
+    entry_kinds: frozenset[str] | None = None
+    namespaces: frozenset[str] | None = None
+    applies: Callable[[KnowledgeCheckSubject], bool] | None = None
+    without_basis: bool = False
+    timeout_seconds: float | None = None
+    fresh_for: KnowledgeCheckFreshness | None = None
+
+    def __post_init__(self) -> None:
+        identity = _bounded_text(self.id, "id", MAX_KNOWLEDGE_CHECK_ID_BYTES)
+        if _CHECK_ID.match(identity) is None:
+            raise ValueError("id must be letters, digits, '_', '.', ':' and '-'.")
+        _bounded_text(self.version, "version", MAX_KNOWLEDGE_CHECK_ID_BYTES)
+        reasons = _string_set(self.reasons, "reasons")
+        if reasons is None:
+            raise ValueError("A check must own at least one reason code.")
+        for reason in reasons:
+            knowledge_flag_reason(reason)
+        if not callable(self.run) or not _is_async(self.run):
+            raise TypeError(
+                "run must be an async function (or a functools.partial of one, or an object "
+                "with an async __call__). Wrap blocking code yourself, for example with "
+                "asyncio.to_thread; a thread blocked there can't be cancelled."
+            )
+        if self.applies is not None and not callable(self.applies):
+            raise TypeError("applies must be callable or None.")
+        if type(self.without_basis) is not bool:
+            raise TypeError("without_basis must be a bool.")
+        object.__setattr__(self, "reasons", reasons)
+        for name in ("basis_kinds", "entry_kinds", "namespaces"):
+            object.__setattr__(self, name, _string_set(getattr(self, name), name))
+        if self.timeout_seconds is not None:
+            object.__setattr__(
+                self,
+                "timeout_seconds",
+                _seconds(
+                    self.timeout_seconds,
+                    "timeout_seconds",
+                    maximum=MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS,
+                ),
+            )
+        if self.fresh_for is not None:
+            object.__setattr__(self, "fresh_for", _freshness(self.fresh_for, "fresh_for"))
+
+    def _may_apply(self, entry: KnowledgeEntry) -> bool:
+        """Whether the entry's own fields admit it, before its confirmation is read."""
+
+        if self.namespaces is not None and entry.namespace not in self.namespaces:
+            return False
+        if self.entry_kinds is not None and entry.kind not in self.entry_kinds:
+            return False
+        if not entry.basis:
+            return self.without_basis
+        return self.basis_kinds is None or any(
+            item.kind in self.basis_kinds for item in entry.basis
+        )
+
+    def applies_to(
+        self, subject: KnowledgeCheckSubject, *, any_status: bool = False
+    ) -> bool | None:
+        """Whether this check judges ``subject``; ``None`` when ``applies`` failed, which
+        the runner treats as can't tell rather than as no. Only active entries are judged,
+        unless ``any_status`` (an older revision, whose status is its own)."""
+
+        if not self._may_apply(subject.entry):
+            return False
+        if not any_status and subject.entry.status is not KnowledgeStatus.ACTIVE:
+            return False
+        if self.applies is None:
+            return True
+        try:
+            return self.applies(subject) is True
+        except Exception:
+            _LOG.exception("Knowledge check %r failed to say whether it applies.", self.id)
+            return None
+
+
+class KnowledgeChecks:
+    """The checks an application registers, and how and when they run.
+
+    ``at_use`` runs them just before entries reach the model; turn it off to keep only the
+    scheduled pass. ``unchecked`` is what the model sees for an entry no check could judge
+    just now: ``"mark"`` (a "Not checked" line), ``"silent"`` or ``"withhold"`` (the entry is
+    listed without its text). ``fresh_for`` is how long a confirmation spares a revision
+    from being rechecked across sessions (``"every_use"`` to always recheck);
+    ``deadline_seconds`` bounds the wait for one result, ``check_timeout_seconds`` one check
+    on one revision, and ``max_concurrency`` the checks this registry runs at once in the
+    whole process (beyond it a check waits for a slot until its deadline). ``exempt_kinds``
+    and ``exempt`` keep entries out of every check. ``clock`` is the runner's time, which
+    confirmations are recorded at. :meth:`close` stops new checks; ``CayuApp.aclose`` calls
+    it for a registry the app created.
+    """
+
+    def __init__(
+        self,
+        checks: Iterable[KnowledgeCheck] = (),
+        *,
+        at_use: bool = True,
+        unchecked: KnowledgeUncheckedDisplay = "mark",
+        fresh_for: KnowledgeCheckFreshness = DEFAULT_KNOWLEDGE_CHECK_FRESHNESS,
+        deadline_seconds: float = DEFAULT_KNOWLEDGE_CHECK_DEADLINE_SECONDS,
+        check_timeout_seconds: float = DEFAULT_KNOWLEDGE_CHECK_TIMEOUT_SECONDS,
+        max_concurrency: int = DEFAULT_KNOWLEDGE_CHECK_CONCURRENCY,
+        exempt_kinds: Iterable[str] = (),
+        exempt: Callable[[KnowledgeEntry], bool] | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        if type(at_use) is not bool:
+            raise TypeError("at_use must be a bool.")
+        if unchecked not in ("mark", "silent", "withhold"):
+            raise ValueError("unchecked must be 'mark', 'silent' or 'withhold'.")
+        if type(max_concurrency) is not int or not 1 <= max_concurrency <= 64:
+            raise ValueError("max_concurrency must be an int between 1 and 64.")
+        if exempt is not None and not callable(exempt):
+            raise TypeError("exempt must be callable or None.")
+        if clock is not None and not callable(clock):
+            raise TypeError("clock must be callable or None.")
+        self.at_use = at_use
+        self.unchecked: KnowledgeUncheckedDisplay = unchecked
+        self.fresh_for = _freshness(fresh_for, "fresh_for")
+        self.deadline_seconds = _seconds(
+            deadline_seconds, "deadline_seconds", maximum=MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS
+        )
+        self.check_timeout_seconds = _seconds(
+            check_timeout_seconds,
+            "check_timeout_seconds",
+            maximum=MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS,
+        )
+        self.max_concurrency = max_concurrency
+        self.exempt_kinds = (
+            _string_set(list(exempt_kinds), "exempt_kinds") if exempt_kinds else None
+        )
+        self._exempt = exempt
+        self._clock = clock
+        self._checks: dict[str, KnowledgeCheck] = {}
+        self._owners: dict[str, str] = {}
+        self._session_verdicts: OrderedDict[tuple[str, str, KnowledgeRevisionRef], _Remembered] = (
+            OrderedDict()
+        )
+        self._slots = CheckSlots(max_concurrency)
+        # Scheduled checks take a slot of these first, then a shared one, so with two or
+        # more slots at most half ever run scheduled work and checks at use find room. With
+        # one slot the scheduled share is that slot, shared with checks at use.
+        self._scheduled_slots = CheckSlots(max(1, max_concurrency // 2))
+        for check in checks:
+            self.register(check)
+
+    def register(self, check: KnowledgeCheck) -> KnowledgeCheck:
+        """Add ``check``. Ids are unique, and each reason code belongs to one check."""
+
+        if not isinstance(check, KnowledgeCheck):
+            raise TypeError("check must be a KnowledgeCheck.")
+        if check.id in self._checks:
+            raise ValueError(f"A check with id {check.id!r} is already registered.")
+        for reason in check.reasons:
+            if reason in self._owners:
+                raise ValueError(
+                    f"Reason {reason!r} belongs to both {self._owners[reason]!r} and {check.id!r}."
+                )
+        self._checks[check.id] = check
+        for reason in check.reasons:
+            self._owners[reason] = check.id
+        return check
+
+    @property
+    def checks(self) -> tuple[KnowledgeCheck, ...]:
+        return tuple(self._checks.values())
+
+    @property
+    def reasons(self) -> frozenset[str]:
+        """Every reason code the registered checks own."""
+
+        return frozenset(self._owners)
+
+    def check_for_reason(self, reason: str) -> KnowledgeCheck | None:
+        """The check that owns ``reason``: which check raised a flag with that reason."""
+
+        owner = self._owners.get(reason)
+        return None if owner is None else self._checks[owner]
+
+    def now(self) -> datetime:
+        return datetime.now(UTC) if self._clock is None else self._clock()
+
+    def is_exempt(self, entry: KnowledgeEntry) -> bool:
+        if self.exempt_kinds is not None and entry.kind in self.exempt_kinds:
+            return True
+        if self._exempt is None:
+            return False
+        try:
+            return self._exempt(entry) is True
+        except Exception:
+            # Fail closed: an entry the application can't classify isn't checked.
+            _LOG.exception("The knowledge check exemption failed; not checking %r.", entry.id)
+            return True
+
+    def _fresh_for(self, check: KnowledgeCheck) -> KnowledgeCheckFreshness:
+        return self.fresh_for if check.fresh_for is None else check.fresh_for
+
+    def _timeout(self, check: KnowledgeCheck) -> float:
+        return (
+            self.check_timeout_seconds if check.timeout_seconds is None else check.timeout_seconds
+        )
+
+    def close(self) -> None:
+        """Run no more checks: each is can't tell from now on. ``CayuApp.aclose`` calls
+        this for a registry the app created, never for one it was given."""
+
+        self._slots.close()
+        self._scheduled_slots.close()
+
+    def health(self) -> KnowledgeCheckHealth:
+        """How many checks run now (and how many of those are scheduled), how many callers
+        wait for a slot, and the bounds."""
+
+        return KnowledgeCheckHealth(
+            running=self._slots.held,
+            scheduled_running=self._scheduled_slots.held,
+            waiting=self._slots.waiting + self._scheduled_slots.waiting,
+            max_concurrency=self._slots.limit,
+            max_scheduled=self._scheduled_slots.limit,
+            closed=self._slots.closed,
+        )
+
+    def _windowed(self, checks: Iterable[KnowledgeCheck]) -> list[KnowledgeCheck]:
+        return [check for check in checks if self._fresh_for(check) != EVERY_USE]
+
+    def _window(self, applicable: Iterable[KnowledgeCheck]) -> timedelta | None:
+        """How long a revision these checks apply to stays fresh: the shortest window
+        among those that have one (``EVERY_USE`` checks run each time on their own), or
+        ``None`` when none has one."""
+
+        shortest: timedelta | None = None
+        for check in self._windowed(applicable):
+            window = self._fresh_for(check)
+            assert isinstance(window, timedelta)
+            shortest = window if shortest is None else min(shortest, window)
+        return shortest
+
+    @staticmethod
+    def _within(at: datetime | None, window: timedelta | None, now: datetime) -> bool:
+        if at is None or window is None:
+            return False
+        # A time a little ahead of this clock counts as now, never as later.
+        return now - min(at, now) < window
+
+    def _remembered(
+        self,
+        session_id: str | None,
+        check: KnowledgeCheck,
+        ref: KnowledgeRevisionRef,
+        window: timedelta | None,
+        now: datetime,
+    ) -> _Remembered | None:
+        """This session's verdict, while it is younger than the revision's window."""
+
+        if session_id is None or window is None:
+            return None
+        key = (session_id, check.id, ref)
+        found = self._session_verdicts.get(key)
+        if found is None:
+            return None
+        if not self._within(found.at, window, now):
+            del self._session_verdicts[key]
+            return None
+        self._session_verdicts.move_to_end(key)
+        return found
+
+    def _remember(
+        self,
+        session_id: str | None,
+        check: KnowledgeCheck,
+        ref: KnowledgeRevisionRef,
+        remembered: _Remembered,
+    ) -> None:
+        if session_id is None or self._fresh_for(check) == EVERY_USE:
+            return
+        key = (session_id, check.id, ref)
+        self._session_verdicts[key] = remembered
+        self._session_verdicts.move_to_end(key)
+        while len(self._session_verdicts) > MAX_REMEMBERED_SESSION_VERDICTS:
+            self._session_verdicts.popitem(last=False)
+
+
+@dataclass(frozen=True)
+class KnowledgeCheckHealth:
+    """A registry's checks right now, for health reporting. ``running`` includes checks
+    whose result stopped waiting for them but that haven't ended yet (one that ignores
+    cancellation keeps its slot until it does)."""
+
+    running: int
+    scheduled_running: int
+    waiting: int
+    max_concurrency: int
+    max_scheduled: int
+    closed: bool
+
+
+@dataclass(frozen=True)
+class _Remembered:
+    #: When the check gave the verdict.
+    at: datetime
+    #: The flag a wrong verdict raised (or would have, without a notice store).
+    flag: KnowledgeFlag | None = None
+
+
+# ---------------------------------------------------------------------------
+# Binding for the at-use trigger
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class KnowledgeCheckBinding:
+    """What the at-use trigger needs besides the reader: the checks, where flags are kept
+    (``notices``) and what raises them (``writer``, such as the ``CayuApp``, so the
+    human-attention handoff hears of them; the notice store when ``None``)."""
+
+    checks: KnowledgeChecks
+    notices: NoticeStore | None = None
+    writer: NoticeWriter | None = None
+    #: Whether a wrong verdict is shown as a flag; ``CayuApp(show_knowledge_flags=False)``
+    #: turns it off. The flag is still raised for the inbox either way.
+    show_flags: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.checks, KnowledgeChecks):
+            raise TypeError("checks must be KnowledgeChecks.")
+        if self.notices is not None and not isinstance(self.notices, NoticeStore):
+            raise TypeError("notices must be a NoticeStore or None.")
+
+    @property
+    def active(self) -> bool:
+        """Whether entries are checked at use: the trigger is on and a check is registered."""
+
+        return self.checks.at_use and bool(self.checks._checks)
+
+
+_BINDING: ContextVar[KnowledgeCheckBinding | None] = ContextVar(
+    "cayu_knowledge_check_binding", default=None
+)
+
+
+@contextmanager
+def knowledge_checks_scope(
+    checks: KnowledgeChecks | KnowledgeCheckBinding | None,
+    *,
+    notices: NoticeStore | None = None,
+    writer: NoticeWriter | None = None,
+) -> Iterator[None]:
+    """Check entries shown in this context with ``checks`` before the model sees them.
+
+    The runtime binds the application's checks while tools run and context is built; use
+    this to do the same without ``CayuApp``. ``None`` binds nothing.
+    """
+
+    binding: KnowledgeCheckBinding | None
+    if checks is None or isinstance(checks, KnowledgeCheckBinding):
+        binding = checks
+    else:
+        binding = KnowledgeCheckBinding(checks, notices=notices, writer=writer)
+    token = _BINDING.set(binding)
+    try:
+        yield
+    finally:
+        _BINDING.reset(token)
+
+
+def current_knowledge_checks() -> KnowledgeCheckBinding | None:
+    """The checks bound by :func:`knowledge_checks_scope`, if any."""
+
+    return _BINDING.get()
+
+
+class _ScopedReader:
+    """A knowledge store's reads and confirmations under one access scope."""
+
+    def __init__(self, store: Any, access_scope: KnowledgeAccessScope | None) -> None:
+        self._store = store
+        self._scope = access_scope
+
+    async def get_entry(self, entry_id: str, *, revision: int | None = None) -> Any:
+        return await self._store.get_entry(entry_id, revision=revision, access_scope=self._scope)
+
+    async def read_confirmation(self, entry_id: str, *, revision: int | None = None) -> Any:
+        read = getattr(self._store, "read_confirmation", None)
+        if not callable(read):
+            return None
+        return await read(entry_id, revision=revision, access_scope=self._scope)
+
+    async def confirm_entry(self, entry_id: str, **kwargs: Any) -> Any:
+        confirm = getattr(self._store, "confirm_entry", None)
+        if not callable(confirm):
+            raise NotImplementedError("This knowledge store doesn't record confirmations.")
+        return await confirm(entry_id, access_scope=self._scope, **kwargs)
+
+
+class _LimitedReader:
+    """A reader whose store calls take turns through ``limit``, so a result makes only a
+    few at once while its checks run outside it."""
+
+    def __init__(self, knowledge: Any, limit: asyncio.Semaphore) -> None:
+        self._knowledge = knowledge
+        self._limit = limit
+
+    async def get_entry(self, entry_id: str, **kwargs: Any) -> Any:
+        async with self._limit:
+            return await self._knowledge.get_entry(entry_id, **kwargs)
+
+    async def read_confirmation(self, entry_id: str, **kwargs: Any) -> Any:
+        read = getattr(self._knowledge, "read_confirmation", None)
+        if not callable(read):
+            return None
+        async with self._limit:
+            return await read(entry_id, **kwargs)
+
+    async def confirm_entry(self, entry_id: str, **kwargs: Any) -> Any:
+        confirm = getattr(self._knowledge, "confirm_entry", None)
+        if not callable(confirm):
+            raise NotImplementedError("This knowledge store doesn't record confirmations.")
+        async with self._limit:
+            return await confirm(entry_id, **kwargs)
+
+
+def scoped_knowledge_reader(store: Any, access_scope: KnowledgeAccessScope | None) -> Any:
+    """``store``'s reads and confirmations made with ``access_scope``, for the checks run
+    on what a read under that scope is about to show."""
+
+    return _ScopedReader(store, access_scope)
+
+
+# ---------------------------------------------------------------------------
+# Running checks
+# ---------------------------------------------------------------------------
+
+
+def _is_async(function: Any) -> bool:
+    while isinstance(function, functools.partial):
+        function = function.func
+    return inspect.iscoroutinefunction(function) or inspect.iscoroutinefunction(
+        type(function).__call__
+    )
+
+
+async def _call(check: KnowledgeCheck, subject: KnowledgeCheckSubject) -> Any:
+    result = check.run(subject)
+    if inspect.isawaitable(result):
+        result = await result
+    return result
+
+
+def _finished(
+    checks: KnowledgeChecks, check_id: str, scheduled: bool, task: asyncio.Task[Any]
+) -> None:
+    """A check's task ended, however late: give its slots back and consume its outcome. A
+    check its result had stopped waiting for that then failed is logged, as nothing else
+    will see it."""
+
+    checks._slots.release()
+    if scheduled:
+        checks._scheduled_slots.release()
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None and task in _ABANDONED:
+        _LOG.warning(
+            "Knowledge check %r failed after its result stopped waiting: %s",
+            check_id,
+            type(error).__name__,
+        )
+
+
+async def _run_check(
+    checks: KnowledgeChecks,
+    check: KnowledgeCheck,
+    subject: KnowledgeCheckSubject,
+    *,
+    deadline: float | None = None,
+    wait_until: float | None = None,
+) -> KnowledgeCheckVerdict:
+    """``check``'s verdict on ``subject``; can't tell, logged, when it gets no slot in
+    time, fails, times out, returns something else or names a reason it doesn't own.
+
+    At use (``deadline`` given, loop time) it waits for a registry slot until the
+    deadline. Scheduled (no ``deadline``) it first takes one of the scheduled slots, at
+    most half of all, then a shared one, waiting at most
+    ``SCHEDULED_KNOWLEDGE_CHECK_SLOT_WAIT_SECONDS`` and never past ``wait_until``. Its own
+    timeout starts once it holds the slot, cut at use to what is left before
+    ``deadline``; with less than ``MIN_KNOWLEDGE_CHECK_SECONDS`` left then, the slots go
+    back and it isn't started. It runs as a task that holds its slots until it ends. When
+    its time is up the task is cancelled and not waited for: the slots come back when it
+    ends, so a check that ignores cancellation keeps them, and shows in
+    ``health().running``, until it does.
+    """
+
+    loop = asyncio.get_running_loop()
+    scheduled = deadline is None
+    until = loop.time() + SCHEDULED_KNOWLEDGE_CHECK_SLOT_WAIT_SECONDS if scheduled else deadline
+    assert until is not None
+    if wait_until is not None:
+        until = min(until, wait_until)
+    got = await _take_slots(checks, scheduled, until)
+    if not got:
+        _LOG.warning(
+            "Knowledge check %r got no slot before its deadline on %s@%d.",
+            check.id,
+            subject.entry.id,
+            subject.entry.revision,
+        )
+        return CANNOT_TELL
+    budget = checks._timeout(check)
+    if deadline is not None:
+        budget = min(budget, deadline - loop.time())
+    if budget < MIN_KNOWLEDGE_CHECK_SECONDS:
+        _give_slots(checks, scheduled)
+        _LOG.warning(
+            "Knowledge check %r got a slot too late to run before its deadline on %s@%d.",
+            check.id,
+            subject.entry.id,
+            subject.entry.revision,
+        )
+        return CANNOT_TELL
+    ends = loop.time() + budget
+    task = loop.create_task(_call(check, subject))
+    task.add_done_callback(functools.partial(_finished, checks, check.id, scheduled))
+    try:
+        done, _ = await asyncio.wait({task}, timeout=ends - loop.time())
+    except asyncio.CancelledError:
+        task.cancel()
+        _ABANDONED.add(task)
+        task.add_done_callback(_ABANDONED.discard)
+        raise
+    if not done:
+        task.cancel()
+        _ABANDONED.add(task)
+        task.add_done_callback(_ABANDONED.discard)
+        _LOG.warning(
+            "Knowledge check %r timed out while running on %s@%d.",
+            check.id,
+            subject.entry.id,
+            subject.entry.revision,
+        )
+        return CANNOT_TELL
+    if task.cancelled() or task.exception() is not None:
+        _LOG.error(
+            "Knowledge check %r failed on %s@%d.",
+            check.id,
+            subject.entry.id,
+            subject.entry.revision,
+            exc_info=None if task.cancelled() else task.exception(),
+        )
+        return CANNOT_TELL
+    verdict = task.result()
+    if not isinstance(verdict, KnowledgeCheckVerdict):
+        _LOG.error(
+            "Knowledge check %r returned %s, not a verdict.", check.id, type(verdict).__name__
+        )
+        return CANNOT_TELL
+    if verdict.outcome == "wrong" and verdict.reason not in check.reasons:
+        _LOG.error("Knowledge check %r found reason %r it doesn't own.", check.id, verdict.reason)
+        return CANNOT_TELL
+    return verdict
+
+
+async def _take_slots(checks: KnowledgeChecks, scheduled: bool, until: float) -> bool:
+    """Take a shared slot, and first a scheduled one for scheduled work, waiting no later
+    than ``until`` (loop time). Always in that order, and a scheduled slot taken is given
+    back on every path that ends without both."""
+
+    loop = asyncio.get_running_loop()
+
+    def left() -> float:
+        return until - loop.time()
+
+    if left() < MIN_KNOWLEDGE_CHECK_SECONDS:
+        return False
+    if not scheduled:
+        return await checks._slots.acquire(left())
+    if not await checks._scheduled_slots.acquire(left()):
+        return False
+    try:
+        if await checks._slots.acquire(left()):
+            return True
+    except BaseException:
+        checks._scheduled_slots.release()
+        raise
+    checks._scheduled_slots.release()
+    return False
+
+
+def _give_slots(checks: KnowledgeChecks, scheduled: bool) -> None:
+    checks._slots.release()
+    if scheduled:
+        checks._scheduled_slots.release()
+
+
+async def _run_checks(
+    checks: KnowledgeChecks,
+    to_run: Sequence[KnowledgeCheck],
+    subject: KnowledgeCheckSubject,
+    *,
+    deadline: float | None = None,
+    wait_until: float | None = None,
+    turns: asyncio.Semaphore | None = None,
+) -> list[KnowledgeCheckVerdict]:
+    """Run ``to_run`` on ``subject`` together. ``turns`` is the result's or pass's own cap
+    on its checks waiting for or holding a slot, taken around each check run only, so at
+    most that many of them wait on the shared slots at once."""
+
+    async def one(check: KnowledgeCheck) -> KnowledgeCheckVerdict:
+        if turns is None:
+            return await _run_check(
+                checks, check, subject, deadline=deadline, wait_until=wait_until
+            )
+        async with turns:
+            return await _run_check(
+                checks, check, subject, deadline=deadline, wait_until=wait_until
+            )
+
+    return list(await asyncio.gather(*(one(check) for check in to_run)))
+
+
+def _partition(
+    checks: KnowledgeChecks, subject: KnowledgeCheckSubject
+) -> tuple[list[KnowledgeCheck], list[KnowledgeCheck]]:
+    """The checks that apply to ``subject``, and those whose ``applies`` failed."""
+
+    applicable: list[KnowledgeCheck] = []
+    failed: list[KnowledgeCheck] = []
+    for check in checks.checks:
+        verdict = check.applies_to(subject)
+        if verdict is None:
+            failed.append(check)
+        elif verdict:
+            applicable.append(check)
+    return applicable, failed
+
+
+def _finding(
+    check: KnowledgeCheck, ref: KnowledgeRevisionRef, verdict: KnowledgeCheckVerdict
+) -> KnowledgeFlagFinding:
+    assert verdict.reason is not None and verdict.evidence is not None
+    return KnowledgeFlagFinding(
+        ref=ref,
+        reason=verdict.reason,
+        title=verdict.title or DEFAULT_KNOWLEDGE_CHECK_FLAG_TITLE,
+        kind="contradiction",
+        evidence=verdict.evidence,
+    )
+
+
+def _refresh_conflict(
+    ran: Sequence[tuple[KnowledgeCheck, KnowledgeCheckVerdict]],
+) -> tuple[str, str, str] | None:
+    """Two still-correct checks that refreshed one basis item to different fingerprints:
+    they disagree about the source, so neither can confirm it. Their ids and the item's
+    kind, or ``None``."""
+
+    seen: dict[tuple[str, str], tuple[str, str | None]] = {}
+    for check, verdict in ran:
+        if verdict.outcome != "still_correct":
+            continue
+        for refresh in verdict.refreshed:
+            key = (refresh.kind, refresh.reference)
+            earlier = seen.setdefault(key, (check.id, refresh.fingerprint))
+            if earlier[1] != refresh.fingerprint:
+                return earlier[0], check.id, refresh.kind
+    return None
+
+
+def _disagree(
+    ran: Sequence[tuple[KnowledgeCheck, KnowledgeCheckVerdict]], ref: KnowledgeRevisionRef
+) -> bool:
+    conflict = _refresh_conflict(ran)
+    if conflict is None:
+        return False
+    _LOG.warning(
+        "Knowledge checks %r and %r refreshed the same %s item of %s@%d differently; "
+        "counting it as not checked.",
+        conflict[0],
+        conflict[1],
+        conflict[2],
+        ref.entry_id,
+        ref.revision,
+    )
+    return True
+
+
+def _refreshed_basis(
+    validity: KnowledgeValidity,
+    verdicts: Sequence[KnowledgeCheckVerdict],
+    at: datetime,
+) -> list[KnowledgeBasisItem] | None:
+    """The refreshed items, dated ``at``, limited to what the revision rests on."""
+
+    known = {(item.kind, item.reference) for item in validity.basis}
+    items: dict[tuple[str, str], KnowledgeBasisItem] = {}
+    for verdict in verdicts:
+        for refresh in verdict.refreshed:
+            key = (refresh.kind, refresh.reference)
+            if key not in known:
+                # A confirmation refreshes what the revision rests on; it never adds to it.
+                _LOG.warning(
+                    "A knowledge check refreshed %s %r, which %s@%d doesn't rest on; ignored.",
+                    refresh.kind,
+                    refresh.reference,
+                    validity.entry_id,
+                    validity.entry_revision,
+                )
+                continue
+            items[key] = KnowledgeBasisItem(
+                kind=refresh.kind,
+                reference=refresh.reference,
+                fingerprint=refresh.fingerprint,
+                observed_at=at,
+            )
+    return list(items.values()) or None
+
+
+async def _confirm(
+    knowledge: Any,
+    validity: KnowledgeValidity,
+    verdicts: Sequence[KnowledgeCheckVerdict],
+    at: datetime,
+    *,
+    every_use_only: bool = False,
+) -> KnowledgeConfirmation | None:
+    """Record that the checks found ``validity``'s revision still correct.
+
+    For a revision only ``EVERY_USE`` checks apply to (which nothing ever counts as fresh,
+    so a confirmation can't make a check be skipped), a write that would change nothing
+    that matters is left out: one confirmed less than ``CONFIRMATION_REWRITE_SECONDS``
+    ago, with the same fingerprints. A changed fingerprint is always written.
+    """
+
+    confirm = getattr(knowledge, "confirm_entry", None)
+    if not callable(confirm):
+        return None
+    basis = _refreshed_basis(validity, verdicts, at)
+    if every_use_only and _unchanged(validity, basis, at):
+        return None
+    try:
+        return await confirm(
+            validity.entry_id,
+            expected_revision=validity.entry_revision,
+            confirmed_at=at,
+            basis=basis,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        # Changed meanwhile, not ours to confirm, or a store without confirmations.
+        _LOG.info(
+            "Knowledge checks found %s@%d still correct but couldn't record it: %s",
+            validity.entry_id,
+            validity.entry_revision,
+            type(error).__name__,
+        )
+        return None
+
+
+def _unchanged(
+    validity: KnowledgeValidity, basis: list[KnowledgeBasisItem] | None, at: datetime
+) -> bool:
+    last = validity.last_confirmed_at
+    if last is None or at - min(last, at) >= timedelta(seconds=CONFIRMATION_REWRITE_SECONDS):
+        return False
+    stored = {(item.kind, item.reference): item.fingerprint for item in validity.basis}
+    return all(stored.get((item.kind, item.reference)) == item.fingerprint for item in basis or ())
+
+
+def _unrecorded_flag(finding: KnowledgeFlagFinding, at: datetime) -> KnowledgeFlag:
+    """The flag a wrong verdict shows when there is no notice store to keep it in."""
+
+    notice = Notice(
+        key=knowledge_flag_key(finding.ref, finding.reason),
+        occurrence=1,
+        status="open",
+        severity=finding.severity,
+        title=finding.title,
+        text=finding.flag_text,
+        raised_at=at,
+        updated_at=at,
+    )
+    return KnowledgeFlag(ref=finding.ref, reason=finding.reason, notice=notice)
+
+
+async def _raise(
+    binding: KnowledgeCheckBinding, finding: KnowledgeFlagFinding, at: datetime
+) -> KnowledgeFlag:
+    writer = binding.writer if binding.writer is not None else binding.notices
+    if writer is None:
+        return _unrecorded_flag(finding, at)
+    try:
+        return await raise_knowledge_flag(
+            writer,
+            finding.ref,
+            finding.reason,
+            finding.title,
+            text=finding.flag_text,
+            severity=finding.severity,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        _LOG.warning(
+            "A knowledge check found %s@%d out of date but the flag couldn't be raised: %s",
+            finding.ref.entry_id,
+            finding.ref.revision,
+            type(error).__name__,
+        )
+        return _unrecorded_flag(finding, at)
+
+
+# Checks cut off by a deadline, kept referenced until their cancellation lands.
+_ABANDONED: set[asyncio.Future[Any]] = set()
+
+
+@dataclass
+class KnowledgeAtUseVerdicts:
+    """What the checks run at use found about the revisions about to be shown.
+
+    ``flags`` are the open flags the checks raised (or found from this session's
+    verdicts); ``unchecked`` the revisions no check could judge just now. ``existing`` is
+    the open and acknowledged flags read before checking, by revision, or ``None`` when
+    that read failed.
+    """
+
+    flags: dict[KnowledgeRevisionRef, list[KnowledgeFlag]] = field(default_factory=dict)
+    unchecked: set[KnowledgeRevisionRef] = field(default_factory=set)
+    existing: Mapping[KnowledgeRevisionRef, list[KnowledgeFlag]] | None = None
+
+
+async def _older_revision_unchecked(
+    checks: KnowledgeChecks, knowledge: Any, ref: KnowledgeRevisionRef
+) -> bool:
+    """Whether an older revision the caller is shown counts as not checked: checks would
+    judge it, but only a current revision is ever checked, so nothing can clear it."""
+
+    try:
+        older = await knowledge.get_entry(ref.entry_id, revision=ref.revision)
+    except (KnowledgeAccessDenied, ResourceAccessDenied, KeyError):
+        return False
+    if (
+        not isinstance(older, KnowledgeEntry)
+        or older.id != ref.entry_id
+        or older.revision != ref.revision
+        or checks.is_exempt(older)
+        or not any(check._may_apply(older) for check in checks.checks)
+    ):
+        return False
+    # Whether a check would judge that revision, applies predicate included, without
+    # running it; one that can't say counts as one that would.
+    subject = KnowledgeCheckSubject(
+        entry=older,
+        validity=await _validity(knowledge, older),
+        trigger="at_use",
+        checked_at=checks.now(),
+    )
+    return any(check.applies_to(subject, any_status=True) is not False for check in checks.checks)
+
+
+async def _validity(knowledge: Any, entry: KnowledgeEntry) -> KnowledgeValidity:
+    try:
+        confirmation = await knowledge.read_confirmation(entry.id, revision=entry.revision)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        confirmation = None
+    if not isinstance(confirmation, KnowledgeConfirmation) or (
+        confirmation.entry_id != entry.id or confirmation.entry_revision != entry.revision
+    ):
+        confirmation = None
+    return current_knowledge_validity(entry, confirmation)
+
+
+async def _check_one_at_use(
+    binding: KnowledgeCheckBinding,
+    ref: KnowledgeRevisionRef,
+    *,
+    knowledge: Any,
+    session_id: str | None,
+    existing: Mapping[KnowledgeRevisionRef, list[KnowledgeFlag]] | None,
+    now: datetime,
+    deadline: float,
+    turns: asyncio.Semaphore | None = None,
+) -> tuple[list[KnowledgeFlag], bool]:
+    """The open flags to show for ``ref`` and whether it counts as not checked.
+
+    ``existing`` is the open and acknowledged flags already raised, or ``None`` when there
+    is no notice store or it couldn't be read.
+
+    One decision covers the revision. The checks that apply to it are worked out first; it
+    is fresh while a confirmation is younger than the shortest window among those with a
+    window. A fresh revision runs only its ``EVERY_USE`` checks. Otherwise every applicable
+    check runs, except one whose own flag is on the revision or whose verdict this session
+    is younger than that window. A confirmation is recorded only when the revision wasn't
+    fresh and every applicable check with a window ran now and found it still correct, or
+    has a person's "still correct" (an acknowledged flag) for its reason, and no check said
+    wrong or couldn't tell.
+    """
+
+    checks = binding.checks
+    # Read under the caller's scope: a revision it can't read is neither checked nor told.
+    try:
+        entry = await knowledge.get_entry(ref.entry_id)
+    except (KnowledgeAccessDenied, ResourceAccessDenied, KeyError):
+        return [], False
+    if not isinstance(entry, KnowledgeEntry) or entry.id != ref.entry_id:
+        return [], False
+    if entry.revision != ref.revision:
+        # Only the current revision is checked: flags or confirmations on an older one,
+        # which a model could ask to read, would only add noise for whoever answers them.
+        return [], await _older_revision_unchecked(checks, knowledge, ref)
+    if (
+        entry.status is not KnowledgeStatus.ACTIVE
+        or checks.is_exempt(entry)
+        or not any(check._may_apply(entry) for check in checks.checks)
+    ):
+        return [], False
+    validity = await _validity(knowledge, entry)
+    subject = KnowledgeCheckSubject(
+        entry=entry, validity=validity, trigger="at_use", checked_at=now
+    )
+    applicable, failed = _partition(checks, subject)
+    if not applicable:
+        return [], bool(failed)
+    windowed = checks._windowed(applicable)
+    window = checks._window([*applicable, *failed])
+    fresh = (
+        not failed and bool(windowed) and checks._within(validity.last_confirmed_at, window, now)
+    )
+    flagged = {flag.reason: flag for flag in (existing or {}).get(ref, ())}
+    shown: list[KnowledgeFlag] = []
+    to_run: list[KnowledgeCheck] = []
+    accepted = 0
+    blocked = False
+    for check in applicable:
+        has_window = check in windowed
+        if fresh and has_window:
+            continue
+        own = _own_flags(check, flagged)
+        if own:
+            # An open flag is shown by the flag lookup; an acknowledged one is a person's
+            # "still correct" for that reason, which counts like the check saying so.
+            # Either way the check isn't rerun.
+            if any(flag.status == "open" for flag in own):
+                blocked = True
+            else:
+                accepted += 1
+            continue
+        remembered = checks._remembered(session_id, check, ref, window, now)
+        if remembered is not None and remembered.flag is not None and existing is not None:
+            # This session found it wrong, and the flag it raised has since been resolved:
+            # whoever resolved it found the cause gone, so check again.
+            remembered = None
+        if remembered is not None:
+            if remembered.flag is not None:
+                blocked = True
+                if remembered.flag.status == "open":
+                    shown.append(remembered.flag)
+            continue
+        to_run.append(check)
+    # A revision some check couldn't judge counts as not checked even when another found
+    # it wrong: with flags hidden, nothing else would keep it from looking checked.
+    unsure = bool(failed)
+    if not to_run:
+        return shown, unsure
+    verdicts = await _run_checks(checks, to_run, subject, deadline=deadline, turns=turns)
+    for check, verdict in zip(to_run, verdicts, strict=True):
+        if verdict.outcome == "wrong":
+            flag = await _raise(binding, _finding(check, ref, verdict), now)
+            checks._remember(session_id, check, ref, _Remembered(now, flag))
+            blocked = True
+            if flag.status == "open":
+                shown.append(flag)
+        elif verdict.outcome == "still_correct":
+            checks._remember(session_id, check, ref, _Remembered(now))
+        else:
+            unsure = True
+    if _disagree(list(zip(to_run, verdicts, strict=True)), ref):
+        unsure = True
+    # Confirmed when every applicable check ran now and found it still correct (or has a
+    # person's "still correct" for its reason), EVERY_USE checks included: they are never
+    # skipped, but what they find is recorded. A verdict remembered from earlier in the
+    # session never counts, and a fresh revision isn't confirmed again, so its window
+    # isn't reset.
+    if not fresh and not blocked and not unsure and len(to_run) + accepted == len(applicable):
+        await _confirm(
+            knowledge, validity, verdicts, now, every_use_only=not windowed and not failed
+        )
+    return shown, unsure
+
+
+async def check_knowledge_at_use(
+    binding: KnowledgeCheckBinding,
+    refs: Sequence[KnowledgeRevisionRef],
+    *,
+    knowledge: Any,
+    session_id: str | None,
+    flag_timeout_seconds: float = 2.0,
+) -> KnowledgeAtUseVerdicts:
+    """Run the bound checks on exactly ``refs``, within the binding's deadline.
+
+    The flags already raised on them are read first, within ``flag_timeout_seconds`` (the
+    same budget the flag lookup has without checks); the checks' own deadline starts after
+    it. Never raises but for cancellation: a revision whose checks didn't finish by the
+    deadline, or failed, counts as not checked.
+    """
+
+    checks = binding.checks
+    wanted = list(dict.fromkeys(refs))
+    result = KnowledgeAtUseVerdicts(existing={})
+    if not wanted:
+        return result
+    loop = asyncio.get_running_loop()
+    now = checks.now()
+    checked, beyond = wanted[:MAX_KNOWLEDGE_CHECKS_PER_USE], wanted[MAX_KNOWLEDGE_CHECKS_PER_USE:]
+    result.unchecked.update(beyond)
+    existing: dict[KnowledgeRevisionRef, list[KnowledgeFlag]] | None = None
+    result.existing = None
+    if binding.notices is not None:
+        try:
+            async with asyncio.timeout(flag_timeout_seconds):
+                existing = await current_knowledge_flags(
+                    binding.notices, wanted, statuses=("open", "acknowledged")
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            # Raising is idempotent and keeps a person's answer, so checking without
+            # knowing the flags already raised is safe; only the marks need saying.
+            _LOG.warning(
+                "Knowledge flags could not be read before checking: %s", type(error).__name__
+            )
+        else:
+            result.existing = existing
+    deadline = loop.time() + checks.deadline_seconds
+    # Store calls go a few at a time; the checks are bounded across the whole process by
+    # the registry's slots. A revision no check applies to, or a fresh one, never waits
+    # behind another revision's checks.
+    limited = _LimitedReader(knowledge, asyncio.Semaphore(checks.max_concurrency))
+    # At most this many of the result's checks wait for or hold a slot at once.
+    turns = asyncio.Semaphore(checks.max_concurrency)
+
+    async def one(ref: KnowledgeRevisionRef) -> tuple[list[KnowledgeFlag], bool]:
+        try:
+            return await _check_one_at_use(
+                binding,
+                ref,
+                knowledge=limited,
+                session_id=session_id,
+                existing=existing,
+                now=now,
+                deadline=deadline,
+                turns=turns,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            _LOG.warning(
+                "Knowledge checks failed on %s@%d: %s",
+                ref.entry_id,
+                ref.revision,
+                type(error).__name__,
+            )
+            return [], True
+
+    tasks = {asyncio.ensure_future(one(ref)): ref for ref in checked}
+    try:
+        done, pending = await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()))
+    except asyncio.CancelledError:
+        for task in tasks:
+            task.cancel()
+        raise
+    for task in pending:
+        # Not awaited: a store slow to notice the cancellation mustn't hold up the result.
+        task.cancel()
+        _ABANDONED.add(task)
+        task.add_done_callback(_ABANDONED.discard)
+        result.unchecked.add(tasks[task])
+    if pending:
+        _LOG.warning("Knowledge checks on %d revisions passed their deadline.", len(pending))
+    for task in done:
+        ref = tasks[task]
+        flags, unsure = task.result()
+        if flags:
+            result.flags[ref] = flags
+        if unsure:
+            result.unchecked.add(ref)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# The scheduled trigger
+# ---------------------------------------------------------------------------
+
+
+def knowledge_check_producer(
+    checks: KnowledgeChecks,
+    store: Any,
+    notices: NoticeStore,
+    *,
+    namespace: str,
+    access_scope: KnowledgeAccessScope,
+    labels: dict[str, str] | None = None,
+    max_entries: int = 1000,
+    pass_deadline_seconds: float = DEFAULT_KNOWLEDGE_CHECK_PASS_DEADLINE_SECONDS,
+    id: str = "cayu.knowledge-checks",
+    version: str = "1",
+) -> KnowledgeFlagProducer:
+    """A producer for ``KnowledgeFlagMaintenance`` that runs the registered checks.
+
+    Each pass reads up to ``max_entries`` active entries in ``namespace`` and ``labels``,
+    runs the checks that apply to each and are due (no confirmation within their
+    freshness, or a flag of their own to recheck), records a confirmation when every check
+    run on a revision finds it still correct, and finds each wrong verdict as a
+    ``contradiction`` with its evidence. A check that can't tell, or wasn't due, keeps the
+    flags it raised on that revision; the pass resolves the others it no longer finds.
+    Past ``max_entries`` the scan is incomplete and resolves nothing. Register the checks
+    before building it: the producer owns the reasons they own then.
+
+    Its checks take at most half the registry's slots (the scheduled share; with one slot,
+    that slot, shared with checks at use), so with two or more slots checks at use always
+    find room; it works on as many entries at once as that share. A check
+    waits for a slot at most ``SCHEDULED_KNOWLEDGE_CHECK_SLOT_WAIT_SECONDS``, never past
+    the pass's deadline, then runs within its own timeout; a check that ignores
+    cancellation isn't waited for. No entry is started after ``pass_deadline_seconds``
+    (15 minutes by default): the scan is then incomplete, so nothing is resolved on its
+    strength, and each pass starts at a random point so the next one reaches what this
+    one missed. Slot waits are cut at the deadline, so a pass takes at most the deadline
+    plus one check timeout, beyond store calls in flight, which aren't timed here, as in
+    any flag pass.
+    """
+
+    if not isinstance(checks, KnowledgeChecks):
+        raise TypeError("checks must be KnowledgeChecks.")
+    if not isinstance(notices, NoticeStore):
+        raise TypeError("notices must be a NoticeStore.")
+    if type(max_entries) is not int or not 1 <= max_entries <= 100_000:
+        raise ValueError("max_entries must be an int between 1 and 100000.")
+    reasons = checks.reasons
+    if not reasons:
+        raise ValueError("Register at least one check before building its producer.")
+    pass_deadline = _seconds(pass_deadline_seconds, "pass_deadline_seconds", maximum=86_400)
+    scope_labels = dict(labels or {})
+    reader = scoped_knowledge_reader(store, access_scope)
+
+    async def scan() -> KnowledgeFlagScan:
+        now = checks.now()
+        entries, complete = await _active_entries(
+            store,
+            namespace=namespace,
+            labels=scope_labels,
+            access_scope=access_scope,
+            max_entries=max_entries,
+        )
+        existing: dict[KnowledgeRevisionRef, dict[str, KnowledgeFlag]] = {}
+        found_flags = await current_knowledge_flags(
+            notices,
+            [KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision) for entry in entries],
+            statuses=("open", "acknowledged"),
+        )
+        for listed in found_flags.values():
+            for flag in listed:
+                if flag.reason in reasons:
+                    existing.setdefault(flag.ref, {})[flag.reason] = flag
+        loop = asyncio.get_running_loop()
+        ends = loop.time() + pass_deadline
+        # As many entries at once as the scheduled share of the slots runs checks for.
+        limit = asyncio.Semaphore(checks._scheduled_slots.limit)
+        turns = asyncio.Semaphore(checks.max_concurrency)
+        # No state is kept between passes, so each starts at a random point: entries a
+        # pass ran out of time for come early in a later one.
+        if entries:
+            start = random.randrange(len(entries))
+            entries = entries[start:] + entries[:start]
+
+        async def one(entry: KnowledgeEntry) -> list[KnowledgeFlagFinding] | None:
+            async with limit:
+                if loop.time() >= ends:
+                    return None
+                return await _scan_entry(checks, entry, reader, existing, now, ends, turns)
+
+        found = await asyncio.gather(*(one(entry) for entry in entries))
+        scanned = [
+            entry for entry, listed in zip(entries, found, strict=True) if listed is not None
+        ]
+        if len(scanned) < len(entries):
+            _LOG.warning(
+                "The knowledge check pass reached its deadline after %d of %d entries.",
+                len(scanned),
+                len(entries),
+            )
+        return KnowledgeFlagScan(
+            findings=tuple(finding for listed in found if listed for finding in listed),
+            complete=complete and len(scanned) == len(entries),
+            covered=frozenset(entry.id for entry in scanned),
+        )
+
+    return KnowledgeFlagProducer(id=id, version=version, reasons=reasons, scan=scan)
+
+
+def _kept(flags: Iterable[KnowledgeFlag]) -> list[KnowledgeFlagFinding]:
+    """Findings that keep flags as they are, for a check that couldn't say this time."""
+
+    return [
+        KnowledgeFlagFinding(
+            ref=flag.ref,
+            reason=flag.reason,
+            title=flag.title,
+            text=flag.text,
+            severity=flag.notice.severity,
+        )
+        for flag in flags
+    ]
+
+
+def _own_flags(check: KnowledgeCheck, flagged: Mapping[str, KnowledgeFlag]) -> list[KnowledgeFlag]:
+    return [flagged[reason] for reason in sorted(check.reasons) if reason in flagged]
+
+
+async def _scan_entry(
+    checks: KnowledgeChecks,
+    entry: KnowledgeEntry,
+    reader: Any,
+    existing: Mapping[KnowledgeRevisionRef, Mapping[str, KnowledgeFlag]],
+    now: datetime,
+    wait_until: float | None = None,
+    turns: asyncio.Semaphore | None = None,
+) -> list[KnowledgeFlagFinding]:
+    """The findings for one current revision, by the same decision as at use, except that a
+    check with a flag of its own on the revision always reruns to see if the cause is gone."""
+
+    ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
+    flagged = existing.get(ref, {})
+    if checks.is_exempt(entry):
+        return _kept(flagged.values())
+    validity = await _validity(reader, entry)
+    subject = KnowledgeCheckSubject(
+        entry=entry, validity=validity, trigger="scheduled", checked_at=now
+    )
+    applicable, failed = _partition(checks, subject)
+    # A check that couldn't say whether it applies keeps its flags, as if it couldn't tell.
+    findings = [finding for check in failed for finding in _kept(_own_flags(check, flagged))]
+    if not applicable:
+        return findings
+    windowed = checks._windowed(applicable)
+    window = checks._window([*applicable, *failed])
+    fresh = (
+        not failed and bool(windowed) and checks._within(validity.last_confirmed_at, window, now)
+    )
+    # A fresh revision runs its EVERY_USE checks and the checks with a flag of their own on
+    # it, to see whether the cause is gone; otherwise every applicable check runs.
+    to_run = [
+        check
+        for check in applicable
+        if not fresh or check not in windowed or _own_flags(check, flagged)
+    ]
+    if not to_run:
+        return findings
+    verdicts = await _run_checks(checks, to_run, subject, wait_until=wait_until, turns=turns)
+    # Confirmed when every applicable check ran now (EVERY_USE ones included) and found it
+    # still correct, or wrong only on a reason a person said is still correct.
+    settled = not failed and len(to_run) == len(applicable)
+    for check, verdict in zip(to_run, verdicts, strict=True):
+        if verdict.outcome == "wrong":
+            findings.append(_finding(check, ref, verdict))
+            accepted = flagged.get(verdict.reason or "")
+            # A person's "still correct" on this reason counts as the check saying so.
+            if accepted is None or accepted.status != "acknowledged":
+                settled = False
+        elif verdict.outcome == "cannot_tell":
+            findings += _kept(_own_flags(check, flagged))
+            settled = False
+    ran = list(zip(to_run, verdicts, strict=True))
+    if _disagree(ran, ref):
+        # As if both couldn't tell: no confirmation, and their flags stay.
+        settled = False
+        findings += [
+            finding
+            for check, verdict in ran
+            if verdict.outcome == "still_correct"
+            for finding in _kept(_own_flags(check, flagged))
+        ]
+    if settled:
+        await _confirm(reader, validity, verdicts, now, every_use_only=not windowed)
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# The check Cayu ships
+# ---------------------------------------------------------------------------
+
+
+def valid_until_check(
+    *,
+    reason: str = "valid_until_passed",
+    id: str = "cayu.valid-until",
+) -> KnowledgeCheck:
+    """A check that flags an entry once its ``valid_until`` has passed.
+
+    It needs no basis and no application code, and applies only to entries whose
+    ``valid_until`` is at or before the runner's time, so it says nothing about the others.
+    It runs on every use; once it has flagged a revision the flag shows until the entry
+    is edited or retired, or a person confirms it.
+    """
+
+    knowledge_flag_reason(reason)
+
+    def passed(subject: KnowledgeCheckSubject) -> bool:
+        until = subject.validity.valid_until
+        return until is not None and until <= subject.checked_at
+
+    async def run(subject: KnowledgeCheckSubject) -> KnowledgeCheckVerdict:
+        until = subject.validity.valid_until
+        assert until is not None
+        return KnowledgeCheckVerdict.wrong(
+            reason,
+            KnowledgeContradictionEvidence(
+                source="valid_until",
+                summary=f"It was expected to hold until {until.isoformat()}, which has passed.",
+            ),
+            title="Its valid-until date has passed",
+        )
+
+    return KnowledgeCheck(
+        id=id,
+        reasons=frozenset({reason}),
+        run=run,
+        applies=passed,
+        without_basis=True,
+        fresh_for=EVERY_USE,
+    )
+
+
+__all__ = [
+    "CONFIRMATION_REWRITE_SECONDS",
+    "DEFAULT_KNOWLEDGE_CHECK_CONCURRENCY",
+    "DEFAULT_KNOWLEDGE_CHECK_DEADLINE_SECONDS",
+    "DEFAULT_KNOWLEDGE_CHECK_FLAG_TITLE",
+    "DEFAULT_KNOWLEDGE_CHECK_FRESHNESS",
+    "DEFAULT_KNOWLEDGE_CHECK_PASS_DEADLINE_SECONDS",
+    "DEFAULT_KNOWLEDGE_CHECK_TIMEOUT_SECONDS",
+    "EVERY_USE",
+    "MAX_KNOWLEDGE_CHECKS_PER_USE",
+    "MAX_REMEMBERED_SESSION_VERDICTS",
+    "MIN_KNOWLEDGE_CHECK_SECONDS",
+    "SCHEDULED_KNOWLEDGE_CHECK_SLOT_WAIT_SECONDS",
+    "KnowledgeAtUseVerdicts",
+    "KnowledgeBasisRefresh",
+    "KnowledgeCheck",
+    "KnowledgeCheckBinding",
+    "KnowledgeCheckFunction",
+    "KnowledgeCheckHealth",
+    "KnowledgeCheckOutcome",
+    "KnowledgeCheckSubject",
+    "KnowledgeCheckTrigger",
+    "KnowledgeCheckVerdict",
+    "KnowledgeChecks",
+    "KnowledgeUncheckedDisplay",
+    "check_knowledge_at_use",
+    "current_knowledge_checks",
+    "knowledge_check_producer",
+    "knowledge_checks_scope",
+    "scoped_knowledge_reader",
+    "valid_until_check",
+]

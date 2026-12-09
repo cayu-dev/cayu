@@ -374,3 +374,53 @@ async def test_requests_stay_within_a_small_router_config_and_the_signal_limit()
     )
     result = await small.run(now=NOW)
     assert len(result.raised) == 21 and result.unchecked == ()
+
+
+def _based(entry_id: str, *, text: str = "Knowledge", items: int = 1) -> KnowledgeEntry:
+    from cayu.knowledge.records import KnowledgeBasisItem
+
+    return entry(entry_id).model_copy(
+        update={
+            "text": text,
+            "basis": [
+                KnowledgeBasisItem(
+                    kind="catalog_row",
+                    reference=f"products/{index:04d}/" + "x" * 180,
+                    fingerprint="v1",
+                    observed_at=OLD,
+                )
+                for index in range(items)
+            ],
+        }
+    )
+
+
+async def test_a_finding_on_an_entry_with_a_basis_is_routed_and_flagged() -> None:
+    # The router once counted such an entry without its basis and failed the whole pass.
+    store = await seeded(_based("returns"), entry("shipping"))
+    notices = InMemoryNoticeStore()
+    result = await maintenance(store, notices, Catalog(["returns", "shipping"]).producer()).run(
+        now=NOW
+    )
+    assert sorted(flag.ref.entry_id for flag in result.raised) == ["returns", "shipping"]
+
+
+async def test_a_large_entry_with_a_large_basis_is_routed_alone() -> None:
+    # Within the shared request's byte budget without its basis, beyond it with it.
+    big = _based("returns", text="Knowledge. " * 22_900, items=50)
+    store = await seeded(big, entry("shipping"))
+    notices = InMemoryNoticeStore()
+    result = await maintenance(store, notices, Catalog(["returns", "shipping"]).producer()).run(
+        now=NOW
+    )
+    assert result.unchecked == ()
+    assert sorted(flag.ref.entry_id for flag in result.raised) == ["returns", "shipping"]
+
+
+async def test_a_pass_resolves_nothing_outside_its_namespace() -> None:
+    store = await seeded(entry("returns"), entry("elsewhere", namespace="other"))
+    notices = InMemoryNoticeStore()
+    await raise_knowledge_flag(notices, ref("elsewhere"), "sku_discontinued", "Raised elsewhere")
+    result = await maintenance(store, notices, Catalog([]).producer()).run(now=NOW)
+    assert result.resolved == ()
+    assert [flag.ref.entry_id for flag in await list_knowledge_flags(notices)] == ["elsewhere"]

@@ -54,7 +54,7 @@ from cayu.knowledge.activation_contracts import (
     copy_knowledge_activation_authority,
     copy_knowledge_activation_receipt,
 )
-from cayu.knowledge.base import KnowledgeStore
+from cayu.knowledge.base import KnowledgeStore, _entry_existence_hidden
 from cayu.knowledge.changes import (
     MAX_KNOWLEDGE_CHANGE_SEQUENCE,
     KnowledgeChange,
@@ -2885,6 +2885,11 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         )
         self._confirmations[(confirmation.entry_id, confirmation.entry_revision)] = confirmation
         return confirmation.model_copy(deep=True)
+
+    async def _entry_exists_for_maintenance(self, entry_id: str) -> bool | None:
+        if _entry_existence_hidden():
+            return None
+        return _knowledge_entry_id(entry_id) in self._current_revisions
 
     @runtime_knowledge_operation("read")
     async def read_confirmation(

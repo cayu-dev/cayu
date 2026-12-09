@@ -112,7 +112,7 @@ from cayu.knowledge.activation_contracts import (
     copy_knowledge_activation_authority,
     copy_knowledge_activation_receipt,
 )
-from cayu.knowledge.base import KnowledgeStore
+from cayu.knowledge.base import KnowledgeStore, _entry_existence_hidden
 from cayu.knowledge.changes import (
     KnowledgeChange,
     KnowledgeChangeBatch,
@@ -3237,6 +3237,18 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                 await conn.rollback()
                 raise
         return confirmation
+
+    async def _entry_exists_for_maintenance(self, entry_id: str) -> bool | None:
+        if _entry_existence_hidden():
+            return None
+        clean_id = _knowledge_entry_id(entry_id)
+        await self._ensure_ready()
+        async with self._connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT 1 FROM cayu_knowledge_entries WHERE id = %s LIMIT 1", (clean_id,)
+            )
+            row = await cur.fetchone()
+        return row is not None
 
     @runtime_knowledge_operation("read")
     async def read_confirmation(

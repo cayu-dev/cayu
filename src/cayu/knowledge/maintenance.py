@@ -1023,8 +1023,17 @@ class KnowledgeMaintenanceRouter:
                 elif entry_bytes is None:
                     available_bytes += reserved_bytes
                 else:
-                    payload_bytes[entry_id] = entry_bytes
-                    available_bytes += reserved_bytes - entry_bytes
+                    # The store's read limit counts the entry without what it rests on; the
+                    # routed payload, and so this budget, count all of it.
+                    assert entry is not None
+                    routed_bytes = _routed_entry_payload_bytes(entry)
+                    if routed_bytes > reserved_bytes:
+                        entries[entry_id] = None
+                        budget_limited.add(entry_id)
+                        available_bytes += reserved_bytes
+                    else:
+                        payload_bytes[entry_id] = routed_bytes
+                        available_bytes += reserved_bytes - routed_bytes
         for entry_id in entry_ids[next_entry_index:]:
             entries[entry_id] = None
             budget_limited.add(entry_id)
@@ -1517,6 +1526,16 @@ def _candidate_payload_bytes(
             },
             "knowledge maintenance routed payload",
         )
+    )
+
+
+def _routed_entry_payload_bytes(entry: KnowledgeEntry) -> int:
+    """``entry``'s size as a routed candidate carries it, with its basis and validity."""
+
+    if not entry.basis and entry.valid_until is None and entry.last_confirmed_at is None:
+        return knowledge_entry_payload_bytes(entry)
+    return len(
+        canonical_durable_json_bytes(entry.model_dump(mode="json"), "knowledge maintenance entry")
     )
 
 

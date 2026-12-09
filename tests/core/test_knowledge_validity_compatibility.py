@@ -300,3 +300,88 @@ def test_a_kept_entry_is_confirmed_only_where_notes_may_corroborate_kept_knowled
     allowed, entry, confirmation = asyncio.run(run(True))
     assert allowed.structured["confirmed"] is True, allowed.content
     assert entry.revision == 2 and confirmation is not None
+
+
+def test_where_the_applications_checks_judge_an_entry_the_model_cannot_confirm_it() -> None:
+    from cayu.knowledge.checks import (
+        KnowledgeCheck,
+        KnowledgeChecks,
+        KnowledgeCheckVerdict,
+        knowledge_checks_scope,
+    )
+
+    async def still_correct(_subject):
+        return KnowledgeCheckVerdict.still_correct()
+
+    checks = KnowledgeChecks(
+        [
+            KnowledgeCheck(
+                id="files",
+                reasons=frozenset({"file_changed"}),
+                run=still_correct,
+                basis_kinds=frozenset({"file"}),
+            )
+        ]
+    )
+
+    async def run():
+        store = InMemoryKnowledgeStore(access_scope=_SCOPE)
+        tool = RememberKnowledgeTool(policy=RememberKnowledgePolicy(corroborate_kept=True))
+        first = await _remember(store, tool, dict(_NOTE))
+        entry_id = first.structured["entry"]["entry_id"]
+        await KnowledgeReviewWorkflow(store).approve(
+            entry_id, operation_id="keep-it", reviewer_identity="reviewer", reviewer_version="1"
+        )
+        with knowledge_checks_scope(checks):
+            again = await _remember(store, tool, dict(_NOTE))
+        entry = await store.get_entry(entry_id)
+        return again, await store.read_confirmation(entry_id, revision=entry.revision)
+
+    refused, confirmation = asyncio.run(run())
+    assert refused.structured["confirmed"] is False
+    assert "knowledge checks decide" in refused.content
+    assert confirmation is None
+
+
+def test_a_retry_under_checks_reports_the_confirmation_its_first_attempt_recorded() -> None:
+    from cayu.knowledge.checks import (
+        KnowledgeCheck,
+        KnowledgeChecks,
+        KnowledgeCheckVerdict,
+        knowledge_checks_scope,
+    )
+
+    async def still_correct(_subject):
+        return KnowledgeCheckVerdict.still_correct()
+
+    checks = KnowledgeChecks(
+        [
+            KnowledgeCheck(
+                id="files",
+                reasons=frozenset({"file_changed"}),
+                run=still_correct,
+                basis_kinds=frozenset({"file"}),
+            )
+        ]
+    )
+
+    async def run():
+        store = InMemoryKnowledgeStore(access_scope=_SCOPE)
+        tool = RememberKnowledgeTool(policy=RememberKnowledgePolicy(corroborate_kept=True))
+        first = await _remember(store, tool, dict(_NOTE))
+        entry_id = first.structured["entry"]["entry_id"]
+        await KnowledgeReviewWorkflow(store).approve(
+            entry_id, operation_id="keep-it", reviewer_identity="reviewer", reviewer_version="1"
+        )
+        # The first attempt lands with no checks bound; the retry runs under them.
+        landed = await _remember(store, tool, dict(_NOTE))
+        with knowledge_checks_scope(checks):
+            retried = await _remember(store, tool, dict(_NOTE))
+        return landed, retried
+
+    landed, retried = asyncio.run(run())
+    assert landed.structured["confirmed"] is True
+    assert retried.structured["confirmed"] is True, retried.content
+    assert retried.structured["confirmation_recorded"] is False
+    assert "nothing new was recorded" in retried.content
+    assert "was recorded as a confirmation" not in retried.content

@@ -20,7 +20,12 @@ shown, unmarked, and the result says once that flags couldn't be checked
 (:data:`KNOWLEDGE_FLAGS_UNAVAILABLE_NOTE`); the lookup never fails the tool or the recall.
 
 :func:`knowledge_use_notes` is the one point where notes about a revision are gathered
-just before use, so checks that run at that moment belong there too.
+just before use, so the application's checks (``cayu.knowledge.checks``) run there too,
+when a caller passes the store it read with and checks are bound
+(``knowledge_checks_scope``). A wrong verdict shows as a flag; a revision no check could
+judge is marked :data:`KNOWLEDGE_UNCHECKED_LINE`, or listed without its text
+(:data:`KNOWLEDGE_WITHHELD_LINE`). With no checks registered nothing more is read and the
+notes are what they were.
 """
 
 from __future__ import annotations
@@ -33,6 +38,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
+from cayu.knowledge.checks import (
+    KnowledgeCheckBinding,
+    check_knowledge_at_use,
+    current_knowledge_checks,
+)
 from cayu.knowledge.flags import KnowledgeFlag, current_knowledge_flags
 from cayu.knowledge.records import KnowledgeRevisionRef
 from cayu.notices import NoticeStore
@@ -48,6 +58,20 @@ KNOWLEDGE_FLAGS_UNAVAILABLE_NOTE = (
     "Knowledge flags could not be checked just now, so results that may be out of date "
     "are not marked."
 )
+#: What the model reads after results with a revision no check could judge just now.
+KNOWLEDGE_UNCHECKED_NOTE = (
+    "Results marked 'Not checked' could not be compared with what they rest on just now; "
+    "rely on them with care."
+)
+#: The line marking a revision no check could judge just now.
+KNOWLEDGE_UNCHECKED_LINE = "Not checked: whether this still holds could not be checked just now."
+#: The line standing in for the text of a revision withheld because it couldn't be checked.
+KNOWLEDGE_WITHHELD_LINE = (
+    "Withheld: this could not be checked against what it rests on just now, so its text "
+    "is not shown."
+)
+#: Every line that marks a revision for a check rather than a flag.
+KNOWLEDGE_CHECK_LINES = frozenset({KNOWLEDGE_UNCHECKED_LINE, KNOWLEDGE_WITHHELD_LINE})
 #: How long one lookup may take before the knowledge is shown without its flags.
 DEFAULT_KNOWLEDGE_FLAG_LOOKUP_SECONDS = 2.0
 #: Most flags shown for one revision; the rest are counted.
@@ -89,15 +113,42 @@ class KnowledgeUseNotes:
 
     ``flags`` holds the open flags by revision; revisions with none are left out.
     ``flags_unavailable`` says the lookup failed or timed out, so nothing is marked.
+    ``unchecked`` holds the revisions no check could judge just now, to be marked, and
+    ``withheld`` those to be shown without their text for that reason.
     """
 
     flags: Mapping[KnowledgeRevisionRef, tuple[KnowledgeFlag, ...]] = field(
         default_factory=lambda: MappingProxyType({})
     )
     flags_unavailable: bool = False
+    unchecked: frozenset[KnowledgeRevisionRef] = frozenset()
+    withheld: frozenset[KnowledgeRevisionRef] = frozenset()
+    #: Withheld revisions are shown without their text but also without the line that
+    #: says so: the last resort when even that line doesn't fit a budget.
+    quiet: bool = False
 
     def flags_for(self, ref: KnowledgeRevisionRef) -> tuple[KnowledgeFlag, ...]:
         return self.flags.get(ref, ())
+
+    def check_lines(self, ref: KnowledgeRevisionRef) -> list[str]:
+        """The line a check left on ``ref``, if any: not checked, or withheld."""
+
+        if self.quiet:
+            return []
+        if ref in self.withheld:
+            return [KNOWLEDGE_WITHHELD_LINE]
+        if ref in self.unchecked:
+            return [KNOWLEDGE_UNCHECKED_LINE]
+        return []
+
+    def check_state(self, ref: KnowledgeRevisionRef) -> str | None:
+        """``"withheld"``, ``"not_checked"`` or ``None``."""
+
+        if ref in self.withheld:
+            return "withheld"
+        if ref in self.unchecked:
+            return "not_checked"
+        return None
 
     @property
     def flagged(self) -> bool:
@@ -105,18 +156,71 @@ class KnowledgeUseNotes:
 
         return any(self.flags.values())
 
+    def narrowed(self, refs: Iterable[KnowledgeRevisionRef]) -> KnowledgeUseNotes:
+        """These notes for only ``refs``."""
+
+        shown = set(refs)
+        return KnowledgeUseNotes(
+            flags=MappingProxyType(
+                {ref: flags for ref, flags in self.flags.items() if ref in shown}
+            ),
+            flags_unavailable=self.flags_unavailable,
+            unchecked=self.unchecked & shown,
+            withheld=self.withheld & shown,
+            quiet=self.quiet,
+        )
+
+    def withheld_only(self, *, quiet: bool = False) -> KnowledgeUseNotes:
+        """These notes without any mark or note: what stays when marks don't fit. A
+        withheld revision stays withheld, with its line unless ``quiet``."""
+
+        if not self.withheld:
+            return NO_KNOWLEDGE_USE_NOTES
+        return KnowledgeUseNotes(withheld=self.withheld, quiet=quiet)
+
     @property
     def note(self) -> str | None:
         """The one line that ends a result, or ``None`` when nothing needs saying."""
 
+        parts = []
         if self.flagged:
-            return KNOWLEDGE_FLAG_NOTE
-        if self.flags_unavailable:
-            return KNOWLEDGE_FLAGS_UNAVAILABLE_NOTE
-        return None
+            parts.append(KNOWLEDGE_FLAG_NOTE)
+        elif self.flags_unavailable:
+            parts.append(KNOWLEDGE_FLAGS_UNAVAILABLE_NOTE)
+        if self.unchecked:
+            parts.append(KNOWLEDGE_UNCHECKED_NOTE)
+        return " ".join(parts) or None
 
 
 NO_KNOWLEDGE_USE_NOTES = KnowledgeUseNotes()
+#: Every note :attr:`KnowledgeUseNotes.note` can be.
+KNOWLEDGE_USE_NOTE_TEXTS = frozenset(
+    " ".join(part for part in (first, second) if part)
+    for first in (None, KNOWLEDGE_FLAG_NOTE, KNOWLEDGE_FLAGS_UNAVAILABLE_NOTE)
+    for second in (None, KNOWLEDGE_UNCHECKED_NOTE)
+    if first or second
+)
+
+
+async def _open_flags(
+    flags: NoticeStore, wanted: list[KnowledgeRevisionRef], timeout_seconds: float
+) -> dict[KnowledgeRevisionRef, list[KnowledgeFlag]] | None:
+    """The open flags on ``wanted``, or ``None`` when the store failed or was too slow."""
+
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            return await current_knowledge_flags(flags, wanted)
+    except Exception as error:
+        _LOG.warning(
+            "Knowledge flags could not be read for %d revisions; showing them unmarked: %s",
+            len(wanted),
+            type(error).__name__,
+        )
+        return None
+
+
+def _shown(found: Mapping[KnowledgeRevisionRef, Iterable[KnowledgeFlag]]) -> dict:
+    return {ref: tuple(listed) for ref, listed in found.items() if listed}
 
 
 async def knowledge_use_notes(
@@ -124,29 +228,110 @@ async def knowledge_use_notes(
     *,
     flags: NoticeStore | None,
     timeout_seconds: float = DEFAULT_KNOWLEDGE_FLAG_LOOKUP_SECONDS,
+    knowledge: object | None = None,
+    session_id: str | None = None,
+    checks: KnowledgeCheckBinding | None = None,
+    show_flags: bool = True,
 ) -> KnowledgeUseNotes:
     """Notes on exactly these revisions, read once just before they are shown.
 
     With no ``flags`` store, or no revisions, there is nothing to read and the result is
     empty, so output is the same as without flags. A failing or slow store gives
     ``flags_unavailable=True`` instead of raising; cancellation still propagates.
+
+    ``knowledge`` is the store the caller read the revisions with, bound to the caller's
+    access scope; given one, the bound checks (``checks``, or the ones
+    ``knowledge_checks_scope`` binds) run on the revisions first, within their own
+    deadline, and ``session_id`` lets a verdict stand for the rest of the session. A wrong
+    verdict shows as a flag unless flags are turned off (``show_flags=False`` here, or
+    the binding's ``show_flags``), also when there is no ``flags`` store to read.
     """
 
     wanted = list(dict.fromkeys(refs))
-    if flags is None or not wanted:
-        return NO_KNOWLEDGE_USE_NOTES
+    binding = checks if checks is not None else current_knowledge_checks()
+    if binding is None or knowledge is None or not binding.active or not wanted:
+        if flags is None or not wanted:
+            return NO_KNOWLEDGE_USE_NOTES
+        found = await _open_flags(flags, wanted, timeout_seconds)
+        if found is None:
+            return KnowledgeUseNotes(flags_unavailable=True)
+        return KnowledgeUseNotes(flags=MappingProxyType(_shown(found)))
+
+    showing = show_flags and binding.show_flags
+    if showing and flags is None:
+        # Flags are shown, but nothing bound a store to read them from: the checks' own
+        # notice store is read instead, so a revision a check found wrong stays marked on
+        # every later use. Every open flag there on the revisions shown is shown, whoever
+        # raised it, as with any flag store.
+        flags = binding.notices
+    # A tool's own flag store is read once, alongside the checks rather than after them,
+    # so the result waits at most the binding's flag read plus the longer of the checks'
+    # deadline and this read.
+    own_read = (
+        asyncio.ensure_future(_open_flags(flags, wanted, timeout_seconds))
+        if showing and flags is not None and flags is not binding.notices
+        else None
+    )
     try:
-        async with asyncio.timeout(timeout_seconds):
-            found = await current_knowledge_flags(flags, wanted)
-    except Exception as error:
-        _LOG.warning(
-            "Knowledge flags could not be read for %d revisions; showing them unmarked: %s",
-            len(wanted),
-            type(error).__name__,
+        verdicts = await check_knowledge_at_use(
+            binding,
+            wanted,
+            knowledge=knowledge,
+            session_id=session_id,
+            flag_timeout_seconds=timeout_seconds,
         )
-        return KnowledgeUseNotes(flags_unavailable=True)
+    except BaseException:
+        if own_read is not None:
+            own_read.cancel()
+        raise
+    shown: dict[KnowledgeRevisionRef, list[KnowledgeFlag]] = {}
+    unavailable = False
+    if not showing:
+        pass
+    elif flags is None:
+        shown = {ref: list(raised) for ref, raised in verdicts.flags.items()}
+    else:
+        found: dict[KnowledgeRevisionRef, list[KnowledgeFlag]] | None
+        if flags is binding.notices:
+            # The checks already read the flags on these revisions from this store, under
+            # their deadline; a failed read is not tried twice.
+            found = (
+                None
+                if verdicts.existing is None
+                else {
+                    ref: [flag for flag in listed if flag.status == "open"]
+                    for ref, listed in verdicts.existing.items()
+                }
+            )
+        else:
+            assert own_read is not None
+            found = await own_read
+        unavailable = found is None
+        shown = {ref: list(listed) for ref, listed in (found or {}).items()}
+        if flags is not binding.notices and verdicts.existing is not None:
+            # The display store is another one: the open flags the checks raised in
+            # theirs are shown too, so a check's verdict never depends on which store a
+            # tool reads.
+            owned = binding.checks.reasons
+            for ref, listed in verdicts.existing.items():
+                current = shown.setdefault(ref, [])
+                known = {flag.reason for flag in current}
+                current += [
+                    flag
+                    for flag in listed
+                    if flag.status == "open" and flag.reason in owned and flag.reason not in known
+                ]
+        for ref, raised in verdicts.flags.items():
+            listed = shown.setdefault(ref, [])
+            known = {flag.reason for flag in listed}
+            listed += [flag for flag in raised if flag.reason not in known]
+    display = binding.checks.unchecked
+    unchecked = frozenset(verdicts.unchecked)
     return KnowledgeUseNotes(
-        flags=MappingProxyType({ref: tuple(listed) for ref, listed in found.items() if listed})
+        flags=MappingProxyType(_shown(shown)),
+        flags_unavailable=unavailable,
+        unchecked=unchecked if display == "mark" else frozenset(),
+        withheld=unchecked if display == "withhold" else frozenset(),
     )
 
 
@@ -179,8 +364,13 @@ def knowledge_flag_lines(titles_and_texts: Iterable[tuple[str, str | None]]) -> 
 
 __all__ = [
     "DEFAULT_KNOWLEDGE_FLAG_LOOKUP_SECONDS",
+    "KNOWLEDGE_CHECK_LINES",
     "KNOWLEDGE_FLAGS_UNAVAILABLE_NOTE",
     "KNOWLEDGE_FLAG_NOTE",
+    "KNOWLEDGE_UNCHECKED_LINE",
+    "KNOWLEDGE_UNCHECKED_NOTE",
+    "KNOWLEDGE_USE_NOTE_TEXTS",
+    "KNOWLEDGE_WITHHELD_LINE",
     "MAX_SHOWN_FLAGS_PER_REVISION",
     "MAX_SHOWN_FLAG_TEXT_BYTES",
     "MAX_SHOWN_FLAG_TITLE_BYTES",

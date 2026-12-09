@@ -90,6 +90,14 @@ def _intersect_resource_knowledge_scope(scope):
     return intersect_scope(scope)
 
 
+def _entry_existence_hidden() -> bool:
+    """Whether ``entry_exists`` must not answer: inside a member's run."""
+
+    from cayu.resource_access import current_binding
+
+    return current_binding() is not None
+
+
 class KnowledgeStore(ABC):
     """Searchable knowledge contract."""
 
@@ -631,6 +639,19 @@ class KnowledgeStore(ABC):
         """
 
         raise NotImplementedError("This KnowledgeStore does not record confirmations.")
+
+    async def _entry_exists_for_maintenance(self, entry_id: str) -> bool | None:
+        """For knowledge maintenance only: whether any entry has ``entry_id``, in any scope
+        and status; ``None`` when the store can't say, and always inside a member's run.
+
+        It ignores access scopes on purpose, so it is not part of the store's public
+        surface and no scoped handle offers it. A flag pass uses it to tell an entry that
+        is gone (erased, hard deleted or pruned) from one outside its scope, and resolves
+        flags only on the former. An id erased and then reused by a new entry exists
+        again, so flags on the erased entry's revisions stay until a person settles them.
+        """
+
+        return None
 
     async def read_confirmation(
         self,

@@ -10,7 +10,6 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from hashlib import sha256
 from itertools import islice
-from types import MappingProxyType
 from typing import Any, cast
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
@@ -42,8 +41,9 @@ from cayu.context.base import (
 from cayu.context.plan import PlanContextPolicy
 from cayu.events import EventType
 from cayu.knowledge.at_use import (
+    KNOWLEDGE_CHECK_LINES,
     KNOWLEDGE_FLAG_NOTE,
-    KNOWLEDGE_FLAGS_UNAVAILABLE_NOTE,
+    KNOWLEDGE_USE_NOTE_TEXTS,
     MAX_SHOWN_FLAGS_PER_REVISION,
     NO_KNOWLEDGE_USE_NOTES,
     KnowledgeUseNotes,
@@ -53,6 +53,7 @@ from cayu.knowledge.at_use import (
 )
 from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.changes import KnowledgeChangeBatch
+from cayu.knowledge.checks import current_knowledge_checks, scoped_knowledge_reader
 from cayu.knowledge.indexing import KnowledgeIndexReadinessBatch, KnowledgeIndexState
 from cayu.knowledge.records import (
     DEFAULT_KNOWLEDGE_NAMESPACE,
@@ -175,9 +176,7 @@ _MAX_RUNTIME_AUTHORED_ANCHORS = 32
 _RECALL_FLAGS_OMITTED_NOTE = (
     "Some recalled knowledge carries flags that did not fit here; read_knowledge shows them."
 )
-_RECALL_FLAG_NOTES = frozenset(
-    {KNOWLEDGE_FLAG_NOTE, KNOWLEDGE_FLAGS_UNAVAILABLE_NOTE, _RECALL_FLAGS_OMITTED_NOTE}
-)
+_RECALL_FLAG_NOTES = frozenset({*KNOWLEDGE_USE_NOTE_TEXTS, _RECALL_FLAGS_OMITTED_NOTE})
 _MAX_PROJECTION_BYTES = 1_000_000
 _DEFAULT_PROJECTION_BYTES = 128_000
 # Room for the manifest notice, digests and tags around the admitted contribution.
@@ -370,6 +369,7 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
         max_projection_bytes: int | None = None,
         retain_earlier_recall: bool = True,
         show_knowledge_flags: bool = True,
+        check_knowledge: bool = True,
     ) -> None:
         if base_policy is None:
             base_policy = DefaultContextPolicy()
@@ -396,6 +396,8 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
             raise TypeError("retain_earlier_recall must be a bool.")
         if type(show_knowledge_flags) is not bool:
             raise TypeError("show_knowledge_flags must be a bool.")
+        if type(check_knowledge) is not bool:
+            raise TypeError("check_knowledge must be a bool.")
 
         copied_policy = AutomaticRecallPolicy.model_validate(
             admission_policy.model_dump(mode="python")
@@ -491,6 +493,9 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
         #: Mark recalled revisions that carry open knowledge flags, read from the notice
         #: store the runtime binds (``cayu.knowledge.at_use``).
         self.show_knowledge_flags = show_knowledge_flags
+        #: Run the application's knowledge checks on recalled revisions
+        #: (``cayu.knowledge.checks``); independent of the flags.
+        self.check_knowledge = check_knowledge
         if copied_custom:
             # Validate global names, channel ownership and engine ceilings before
             # any factory runs. Missing-store declarations have identical lanes.
@@ -574,6 +579,7 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
             # Present only when disabled so existing frames keep their identity.
             **({} if self.retain_earlier_recall else {"retain_earlier_recall": False}),
             **({} if self.show_knowledge_flags else {"show_knowledge_flags": False}),
+            **({} if self.check_knowledge else {"check_knowledge": False}),
         }
 
     def configuration_fingerprint(self) -> str:
@@ -586,14 +592,34 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
             )
         ).hexdigest()
 
-    async def _knowledge_use_notes(self, items: Iterable[Any]) -> KnowledgeUseNotes:
+    async def _knowledge_use_notes(
+        self, items: Iterable[Any], request: ContextRequest
+    ) -> KnowledgeUseNotes:
         """Notes on the knowledge revisions among recalled ``items``, read just before they
-        are rendered: one bounded lookup per recall, never failing it."""
+        are rendered: one bounded lookup per recall, never failing it. The application's
+        checks run on them under the recall's own knowledge scope."""
 
-        if not self.show_knowledge_flags:
+        checks = current_knowledge_checks()
+        checking = (
+            self.check_knowledge
+            and checks is not None
+            and checks.active
+            and request.knowledge_store is not None
+        )
+        if not self.show_knowledge_flags and not checking:
             return NO_KNOWLEDGE_USE_NOTES
         refs = [ref for item in items if (ref := _recalled_knowledge_ref(item)) is not None]
-        return await knowledge_use_notes(refs, flags=current_knowledge_flag_store())
+        return await knowledge_use_notes(
+            refs,
+            flags=current_knowledge_flag_store() if self.show_knowledge_flags else None,
+            knowledge=(
+                scoped_knowledge_reader(request.knowledge_store, _knowledge_access_scope(request))
+                if checking
+                else None
+            ),
+            session_id=request.session.id,
+            show_flags=self.show_knowledge_flags,
+        )
 
     def _base_manifest_fits(self, manifest_text: str | None) -> bool:
         """Whether a base recall manifest fits the projection and cumulative delta budgets."""
@@ -1115,7 +1141,7 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
                 store=request.session_store,
                 receipt=receipt,
             )
-            notes = await self._knowledge_use_notes(_contribution_items(contribution))
+            notes = await self._knowledge_use_notes(_contribution_items(contribution), request)
             # The knowledge matters more than its marks: when the marked projection breaks
             # a projection or cumulative budget, show the knowledge unmarked and say so,
             # or with no note at all when even that note doesn't fit. Marks are never the
@@ -1556,7 +1582,7 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
                 - sum(item["emitted_estimated_tokens"] for item in copied_delta_state["deltas"]),
             )
             candidates = eligible[: min(policy.max_items_per_delta, remaining_item_count)]
-            delta_notes = await self._knowledge_use_notes(candidates)
+            delta_notes = await self._knowledge_use_notes(candidates, request)
             selected, exhausted_disposition, delta_presentation = _fit_delta_projection_items(
                 candidates,
                 eligible_count=len(eligible),
@@ -2103,7 +2129,7 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
             selected = list(eligible[: min(policy.max_items_per_reanchor, remaining_item_count)])
             trigger: MemoryDeltaTrigger | None = None
             exhausted_disposition: MemoryReanchorRefreshDisposition | None = None
-            reanchor_notes = await self._knowledge_use_notes(selected)
+            reanchor_notes = await self._knowledge_use_notes(selected, request)
             reanchor_presentation: _RecallPresentation = (NO_KNOWLEDGE_USE_NOTES, None)
             while selected:
                 selected_prior = [
@@ -2984,12 +3010,10 @@ _RecallPresentation = tuple[KnowledgeUseNotes, str | None]
 def _notes_for_items(notes: KnowledgeUseNotes, items: Iterable[Any]) -> KnowledgeUseNotes:
     """``notes`` narrowed to the revisions ``items`` show."""
 
-    if not notes.flags:
+    if not notes.flags and not notes.unchecked and not notes.withheld:
         return notes
-    refs = {ref for item in items if (ref := _recalled_knowledge_ref(item)) is not None}
-    return KnowledgeUseNotes(
-        flags=MappingProxyType({ref: flags for ref, flags in notes.flags.items() if ref in refs}),
-        flags_unavailable=notes.flags_unavailable,
+    return notes.narrowed(
+        ref for item in items if (ref := _recalled_knowledge_ref(item)) is not None
     )
 
 
@@ -3001,34 +3025,47 @@ def _recall_presentations(
     The knowledge matters more than its marks: when the marked form breaks a budget, the
     items are shown unmarked with a note that their flags didn't fit, and then with no
     note at all, before any item is dropped. Marks are never the reason knowledge is lost.
+    An item withheld because it couldn't be checked stays withheld in every form.
     """
 
     shown = _notes_for_items(notes, items)
+    plain = shown.withheld_only()
     attempts: list[_RecallPresentation] = [(shown, None)]
     if shown.flagged:
-        attempts += [
-            (NO_KNOWLEDGE_USE_NOTES, _RECALL_FLAGS_OMITTED_NOTE),
-            (NO_KNOWLEDGE_USE_NOTES, None),
-        ]
+        attempts += [(plain, _RECALL_FLAGS_OMITTED_NOTE), (plain, None)]
     elif shown.note is not None:
-        attempts.append((NO_KNOWLEDGE_USE_NOTES, None))
+        attempts.append((plain, None))
+    if shown.withheld:
+        # Without its line a withheld item is no larger than its unmarked form, so this
+        # fits wherever the knowledge would have.
+        attempts.append((shown.withheld_only(quiet=True), None))
     return attempts
 
 
 def _with_recalled_flags(
     payload: dict[str, Any], item: Any, notes: KnowledgeUseNotes, redactor: SecretRedactor
 ) -> dict[str, Any]:
-    # Only a flagged item gains `flags`, so recall without flags renders as it always has.
+    # Only a flagged or checked item gains `flags`, so recall without either renders as it
+    # always has.
     ref = _recalled_knowledge_ref(item)
-    flags = () if ref is None else notes.flags_for(ref)
-    if flags:
-        payload["flags"] = knowledge_flag_lines(
-            (
-                redactor.redact_text(flag.title),
-                None if flag.text is None else redactor.redact_text(flag.text),
-            )
-            for flag in flags
+    if ref is None:
+        return payload
+    lines = knowledge_flag_lines(
+        (
+            redactor.redact_text(flag.title),
+            None if flag.text is None else redactor.redact_text(flag.text),
         )
+        for flag in notes.flags_for(ref)
+    )
+    lines += notes.check_lines(ref)
+    if ref in notes.withheld:
+        # Listed, so the model knows it exists, but without what it says.
+        if "text" in payload:
+            payload.update(text="", text_complete=False)
+        if "preview" in payload:
+            payload.update(preview=None, preview_complete=False)
+    if lines:
+        payload["flags"] = lines
     return payload
 
 
@@ -5298,20 +5335,20 @@ def _is_valid_projected_focus(value: Any, coverage_truncated: bool) -> bool:
 
 
 def _is_valid_projected_flags(value: dict[str, Any]) -> bool:
-    """An item's optional ``flags``: the lines marking its revision possibly out of date."""
+    """An item's optional ``flags``: the lines marking its revision possibly out of date,
+    then at most one a check left (not checked, or withheld)."""
 
     if "flags" not in value:
         return True
     flags = value["flags"]
-    return (
-        type(flags) is list
-        and 1 <= len(flags) <= MAX_SHOWN_FLAGS_PER_REVISION + 1
-        and all(
-            _is_nonblank_string(line)
-            and line.startswith("May be out of date: ")
-            and len(line.encode("utf-8")) <= 2_000
-            for line in flags
-        )
+    if type(flags) is not list or not flags:
+        return False
+    marks = flags[:-1] if flags[-1] in KNOWLEDGE_CHECK_LINES else flags
+    return len(marks) <= MAX_SHOWN_FLAGS_PER_REVISION + 1 and all(
+        _is_nonblank_string(line)
+        and line.startswith("May be out of date: ")
+        and len(line.encode("utf-8")) <= 2_000
+        for line in marks
     )
 
 

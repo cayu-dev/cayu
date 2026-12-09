@@ -48,6 +48,7 @@ from cayu.execution_units import (
     copy_tool_round_identity,
 )
 from cayu.knowledge.at_use import knowledge_flags_scope
+from cayu.knowledge.checks import KnowledgeCheckBinding, knowledge_checks_scope
 from cayu.knowledge.usage import knowledge_lookup_scope
 from cayu.mcp.tools import McpToolAdapter
 from cayu.notices import NoticeStore
@@ -233,9 +234,12 @@ class ToolInvocation:
         tool_timeout_seconds: float | None,
         strict_common_budget_admission: bool = False,
         knowledge_flags: NoticeStore | None = None,
+        knowledge_checks: KnowledgeCheckBinding | None = None,
     ) -> None:
         # Where knowledge tools read flags unless given their own (``cayu.knowledge.at_use``).
         self._knowledge_flags = knowledge_flags
+        # The application's checks, run on what knowledge tools show (``cayu.knowledge.checks``).
+        self._knowledge_checks = knowledge_checks
         self._session_store = session_store
         self._event_writer = event_writer
         self._auxiliary_inference = auxiliary_inference
@@ -1902,6 +1906,7 @@ class ToolInvocation:
             with (
                 knowledge_lookup_scope(observe_knowledge_lookup),
                 knowledge_flags_scope(self._knowledge_flags),
+                knowledge_checks_scope(self._knowledge_checks),
             ):
                 execution_outcome = await dispatch.run()
             dispatch_completed = True

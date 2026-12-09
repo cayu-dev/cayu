@@ -40,7 +40,9 @@ from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
 from cayu.tools.display import ToolDisplay
 from cayu.tools.knowledge import (
     RememberKnowledgePolicy,
+    _attach_check_payload,
     _attach_flag_payloads,
+    _check_arguments,
     _checked_flag_store,
     _copy_remember_knowledge_policy,
     _flag_lines,
@@ -51,6 +53,7 @@ from cayu.tools.knowledge import (
     _optional_positive_int,
     _policy_for_running_agent,
     _require_arg_string,
+    _require_bool,
     _require_knowledge_store,
     _validate_bounded_positive_int,
 )
@@ -132,14 +135,20 @@ class FindKnowledgeTool(Tool):
         max_candidates: int = DEFAULT_FIND_KNOWLEDGE_MAX_CANDIDATES,
         max_terminal_payload_bytes: int | None = None,
         flags: NoticeStore | Literal[False] | None = None,
+        checks: bool = True,
     ) -> None:
         """``policy`` is the ``remember_knowledge`` policy whose scope to look in (pass
         the same one). ``similarity`` defaults to ``LexicalKnowledgeSimilarity`` scoped on
         the policy's copied and required labels. ``flags`` marks kept entries whose
         revision carries an open knowledge flag: ``None`` uses the application's notice
-        store when the runtime binds one, ``False`` shows none."""
+        store when the runtime binds one, ``False`` shows none. ``checks=False``
+        runs none of the application's knowledge checks (``cayu.knowledge.checks``) on
+        what it shows; ``flags`` doesn't affect them."""
 
         self._flags = _checked_flag_store(flags)
+        # The application's checks run on what this tool shows unless ``checks=False``;
+        # independent of ``flags`` (``cayu.knowledge.checks``).
+        self._run_checks = _require_bool(checks, "checks")
         super().__init__(
             spec=spec_with_terminal_payload_bound(
                 type(self).spec if spec is None else spec,
@@ -180,6 +189,8 @@ class FindKnowledgeTool(Tool):
         }
         if isinstance(self._flags, NoticeStore):
             material["knowledge_flags"] = True
+        if not self._run_checks:
+            material["knowledge_checks"] = False
         return material
 
     @property
@@ -264,11 +275,16 @@ class FindKnowledgeTool(Tool):
             for entry in matched
             if entry.status is KnowledgeStatus.ACTIVE
         }
-        notes = await knowledge_use_notes(kept.values(), flags=_flag_store(self._flags))
+        notes = await knowledge_use_notes(
+            kept.values(),
+            flags=_flag_store(self._flags),
+            **_check_arguments(self._run_checks, self._flags, store, ctx),
+        )
         for row in rows:
             ref = kept.get(row["entry_id"])
             if ref is not None:
                 _attach_flag_payloads(row, notes, ref, self._flags, redactor)
+                _attach_check_payload(row, notes, ref)
         return ToolResult(
             content=_format_matches(
                 rows, kept, compared=len(entries), more=more, notes=notes, redactor=redactor
@@ -361,13 +377,14 @@ def _format_matches(
         for row in rows:
             sources = "1 source" if row["sources"] == 1 else f"{row['sources']} sources"
             title = row["title"] if row["title"] is not None else "(no title)"
+            score = "" if row.get("score") is None else f", score {row['score']}"
             lines.append(
-                f"- {row['entry_id']} ({row['status']}, {row['kind']}, {sources}, "
-                f"score {row['score']}): {title}"
+                f"- {row['entry_id']} ({row['status']}, {row['kind']}, {sources}{score}): {title}"
             )
             ref = kept.get(row["entry_id"])
             if ref is not None:
-                lines.extend(f"  {line}" for line in _flag_lines(notes.flags_for(ref), redactor))
+                marks = [*_flag_lines(notes.flags_for(ref), redactor), *notes.check_lines(ref)]
+                lines.extend(f"  {line}" for line in marks)
         lines.append("Unreviewed proposals are unchecked; read a kept entry with read_knowledge.")
     if more:
         lines.append(
