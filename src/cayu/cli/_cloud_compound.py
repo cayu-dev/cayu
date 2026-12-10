@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import quote
@@ -206,6 +207,8 @@ def add_compound_parser(
         description=(
             "One mission: Cloud's record of it and Compound's status. A mission whose root "
             "turns are failing (hosted.root_failure) is also named on standard error."
+            " commands.evaluations lists the Cloud evaluations of the Release it improves, "
+            "where its own evaluations are."
         ),
     ).add_argument("mission_id")
 
@@ -353,10 +356,13 @@ def compound_command(
     is_transient: Callable[[CloudApiError], bool],
     transient_limit: int,
     validate_wait: Callable[[float, float], None],
+    recovery_arguments: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Run one `cayu cloud compound` command and return its JSON answer.
 
     ``application_id`` is the Agent `--application` names, already resolved, or None.
+    ``recovery_arguments`` are the command's own `--context`, `--api-key-file` and
+    `--organization`, which the commands it prints repeat.
     """
 
     action = arguments.compound_command
@@ -402,7 +408,10 @@ def compound_command(
         failure = root_failure(detail)
         if failure is not None:
             print(_root_failure_line(arguments.mission_id, failure), file=sys.stderr)
-        return _answer(action, detail)
+        listing = evaluations_command(detail, recovery_arguments)
+        if listing is None:
+            return _answer(action, detail)
+        return {**_answer(action, detail), "commands": {"evaluations": listing}}
     if action == "watch":
         validate_wait(arguments.poll_seconds, arguments.wait_seconds)
         return _answer(
@@ -581,6 +590,26 @@ def _watch(
                 f"{arguments.wait_seconds:g} seconds; run watch again to keep waiting.",
             )
         _sleep(min(arguments.poll_seconds, remaining))
+
+
+def evaluations_command(detail: dict[str, Any], recovery_arguments: Sequence[str]) -> str | None:
+    """The command that lists the Cloud evaluations of the Release a mission improves, newest
+    first: its own are among them, each with a runner and created after the mission. Cloud
+    records no mission on an evaluation, so nothing narrower names them. None when the
+    mission's record lacks its Agent or Release."""
+
+    application_id = detail.get("application_id")
+    release_id = detail.get("source_release_id")
+    if not (isinstance(application_id, str) and application_id):
+        return None
+    if not (isinstance(release_id, str) and release_id):
+        return None
+    return shlex.join(
+        [
+            *("cayu", "cloud", *recovery_arguments, "eval", "runs", "list"),
+            *("--application", application_id, "--release", release_id),
+        ]
+    )
 
 
 def _root_failure_line(mission_id: str, failure: dict[str, Any]) -> str:

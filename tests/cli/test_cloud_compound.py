@@ -1072,6 +1072,50 @@ def test_status_says_nothing_more_while_the_root_succeeds(
     assert capsys.readouterr().err == ""
 
 
+def test_status_names_the_command_that_lists_the_missions_evaluations(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    detail = {
+        **_detail("running"),
+        "application_id": "month-end-close",
+        "source_release_id": "dep_example",
+        "created_at": "2026-12-01T19:00:00+00:00",
+    }
+    cloud({("GET", _MISSION): httpx.Response(200, json=detail)})
+
+    code, output = _run(["status", "mis_1"], capsys)
+
+    assert code == 0, output
+    assert output["result"] == detail
+    assert output["commands"] == {
+        "evaluations": "cayu cloud eval runs list --application month-end-close "
+        "--release dep_example"
+    }
+
+
+def test_status_names_no_evaluations_command_without_the_missions_release(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    detail = {**_detail("running"), "application_id": "month-end-close"}
+    cloud({("GET", _MISSION): httpx.Response(200, json=detail)})
+
+    code, output = _run(["status", "mis_1"], capsys)
+
+    assert code == 0, output
+    assert "commands" not in output
+
+
+def test_evaluations_command_repeats_where_the_status_command_acted() -> None:
+    detail = {"application_id": "my agent", "source_release_id": "dep_example"}
+
+    assert _cloud_compound.evaluations_command(
+        detail, ("--context", "staging", "--organization", "org_example")
+    ) == (
+        "cayu cloud --context staging --organization org_example eval runs list "
+        "--application 'my agent' --release dep_example"
+    )
+
+
 def test_watch_reports_a_failing_root_and_its_recovery(
     cloud, capsys: pytest.CaptureFixture[str], clock: _Clock
 ) -> None:

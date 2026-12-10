@@ -746,6 +746,107 @@ def test_a_status_filter_reads_further_pages_until_it_has_enough(
     assert [query.get("cursor") for query in queries] == [None, "c1", "c2"]
 
 
+def _mission_runs(cloud: _EvaluationsCloud, monkeypatch: pytest.MonkeyPatch) -> list[dict]:
+    """A Release's evaluations: two a mission submitted (with a runner) and a corpus run.
+    Returns the list queries Cloud got."""
+
+    from cayu.cli._cloud_api import CloudApiError
+
+    arena = {"kind": "arena", "invocation_sha256": "0" * 64}
+    items = [
+        {"id": "evl_running", "status": "running", "trials": 1, "trials_finished": 0},
+        {"id": "evl_killed", "status": "completed", "trials": 2, "trials_finished": 2},
+        {"id": "evl_unread", "status": "completed", "trials": 1, "trials_finished": 1},
+        {"id": "evl_passed", "status": "completed", "trials": 1, "trials_finished": 1},
+        {"id": "evl_corpus", "status": "completed", "trials": 1, "trials_finished": 1},
+    ]
+    for item in items[:4]:
+        item["runner"] = arena
+    receipts = {
+        "evl_killed": [
+            {"trial": 0, "exit_code": -9, "timed_out": False, "outputs": []},
+            {"trial": 1, "exit_code": 0, "timed_out": True, "outputs": []},
+        ],
+        "evl_passed": [{"trial": 0, "exit_code": 0, "timed_out": False, "outputs": []}],
+    }
+    queries: list[dict] = []
+    original = cloud.request
+
+    def listed(method: str, path: str, **options: Any) -> dict[str, Any]:
+        if "/evaluations" not in path:
+            return original(method, path, **options)
+        assert method == "GET", path
+        if path.endswith("/evaluations"):
+            queries.append(dict(options.get("query") or {}))
+            return {"items": items, "next_cursor": None}
+        evaluation_id = path.removesuffix("/receipt").rpartition("/")[2]
+        assert path.endswith("/receipt") and evaluation_id != "evl_running", path
+        if evaluation_id == "evl_unread":
+            raise CloudApiError("api_error", "Cayu Cloud API returned HTTP 404.", status_code=404)
+        return {"status": "completed", "runner_results": receipts.get(evaluation_id, [])}
+
+    monkeypatch.setattr(cloud, "request", listed)
+    return queries
+
+
+def test_runs_list_shows_trials_and_a_missions_runner_exits_of_one_release(
+    cloud: _EvaluationsCloud, capsys: pytest.CaptureFixture[str], monkeypatch
+) -> None:
+    queries = _mission_runs(cloud, monkeypatch)
+
+    code, listed, _ = _eval(
+        capsys, "runs", "list", "--application", _AGENT, "--release", "dep_example"
+    )
+
+    assert code == 0, listed
+    assert queries == [{"limit": "20", "release_id": "dep_example"}]
+    shown = {
+        item["id"]: (
+            item["trials_finished"],
+            item["trials"],
+            item["runner_kind"],
+            item["runner_results"],
+        )
+        for item in listed["result"]["items"]
+    }
+    assert shown == {
+        "evl_running": (0, 1, "arena", None),
+        "evl_killed": (
+            2,
+            2,
+            "arena",
+            [
+                {"trial": 0, "exit_code": -9, "timed_out": False},
+                {"trial": 1, "exit_code": 0, "timed_out": True},
+            ],
+        ),
+        "evl_unread": (1, 1, "arena", None),
+        "evl_passed": (1, 1, "arena", [{"trial": 0, "exit_code": 0, "timed_out": False}]),
+        "evl_corpus": (1, 1, None, None),
+    }
+
+    assert main(["cloud", "eval", "runs", "list", "--application", _AGENT]) == 0
+    rows = {
+        line.split()[0]: " ".join(line.split()[1:]) for line in capsys.readouterr().out.splitlines()
+    }
+    assert rows["RUN"].startswith("STATUS TRIALS RUNNER SUITE")
+    assert rows["evl_running"].startswith("running 0/1 arena -")
+    assert rows["evl_killed"].startswith("completed 2/2 arena: exit -9 (2 of 2 failed)")
+    assert rows["evl_unread"].startswith("completed 1/1 arena: receipt unread")
+    assert rows["evl_passed"].startswith("completed 1/1 arena: exit 0")
+    assert rows["evl_corpus"].startswith("completed 1/1 - -")
+
+
+def test_runs_list_release_is_isolated_only(
+    cloud: _EvaluationsCloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, refused, _ = _eval(
+        capsys, "runs", "list", "--application", _AGENT, "--on", "live", "--release", "dep_x"
+    )
+    assert code == 2 and "--release" in refused["error"]["message"]
+    assert not [request for request in cloud.requests if "/evaluations" in request]
+
+
 def test_a_run_without_parallel_trials_sends_none_and_says_so_when_asked(
     tmp_path: Path, cloud: _EvaluationsCloud, capsys: pytest.CaptureFixture[str]
 ) -> None:

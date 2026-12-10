@@ -215,11 +215,18 @@ def run_isolated(
 
 
 def list_isolated(
-    client: CloudApiClient, application_id: str, *, limit: int, status: str | None
+    client: CloudApiClient,
+    application_id: str,
+    *,
+    limit: int,
+    status: str | None,
+    release_id: str | None = None,
 ) -> dict[str, Any]:
     """The Agent's newest ``limit`` evaluations, of ``status`` when given, in the shape `runs
     list` prints. Cloud filters by nothing but Release, so a status filter reads further pages
-    until it has ``limit`` runs or the list ends (at most ``MAX_PAGES`` pages)."""
+    until it has ``limit`` runs or the list ends (at most ``MAX_PAGES`` pages).
+    ``release_id`` is that Release filter. A finished run with a runner (a Compound mission's)
+    gets its runner results from its receipt: its status says only that each trial ended."""
 
     path = f"/v1/applications/{quote(application_id, safe='')}/evaluations"
     items: list[dict[str, Any]] = []
@@ -228,6 +235,8 @@ def list_isolated(
         query = {"limit": str(PAGE_LIMIT if status is not None else min(limit, PAGE_LIMIT))}
         if cursor is not None:
             query["cursor"] = cursor
+        if release_id is not None:
+            query["release_id"] = release_id
         page = client.request("GET", path, query=query)
         for item in page.get("items") or []:
             if isinstance(item, dict) and (status is None or item.get("status") == status):
@@ -238,7 +247,7 @@ def list_isolated(
             break
     return {
         "on": "isolated",
-        "items": [_listed(item) for item in items[:limit]],
+        "items": [_listed(client, application_id, item) for item in items[:limit]],
         "has_more": len(items) > limit or cursor is not None,
     }
 
@@ -554,10 +563,12 @@ def _is_count(value: object) -> bool:
     return type(value) is int and value >= 0
 
 
-def _listed(item: Mapping[str, Any]) -> dict[str, Any]:
+def _listed(client: CloudApiClient, application_id: str, item: Mapping[str, Any]) -> dict[str, Any]:
     suite = item.get("suite")
     if not isinstance(suite, dict):
         suite = {}
+    runner = item.get("runner")
+    runner_kind = runner.get("kind") if isinstance(runner, dict) else None
     return {
         "id": item.get("id"),
         "on": "isolated",
@@ -566,7 +577,45 @@ def _listed(item: Mapping[str, Any]) -> dict[str, Any]:
         "release_id": item.get("release_id"),
         "created_at": item.get("created_at"),
         "failure": item.get("failure"),
+        "trials": item.get("trials") if _is_count(item.get("trials")) else None,
+        "trials_finished": (
+            item.get("trials_finished") if _is_count(item.get("trials_finished")) else None
+        ),
+        "runner_kind": runner_kind if isinstance(runner_kind, str) else None,
+        "runner_results": (
+            _runner_results(client, application_id, item.get("id"))
+            if runner is not None and item.get("status") in TERMINAL
+            else None
+        ),
     }
+
+
+def _runner_results(
+    client: CloudApiClient, application_id: str, evaluation_id: object
+) -> list[dict[str, Any]] | None:
+    """Each trial's runner exit, as the run's receipt records it; None when it can't be read,
+    so one unreadable receipt leaves the rest of the list as it is."""
+
+    if not isinstance(evaluation_id, str) or not is_isolated_run(evaluation_id):
+        return None
+    try:
+        receipt = client.request(
+            "GET", _evaluation_path(application_id, evaluation_id) + "/receipt"
+        )
+    except CloudApiError:
+        return None
+    results = receipt.get("runner_results")
+    if not isinstance(results, list):
+        return None
+    return [
+        {
+            "trial": result.get("trial"),
+            "exit_code": result.get("exit_code"),
+            "timed_out": result.get("timed_out"),
+        }
+        for result in results
+        if isinstance(result, dict)
+    ]
 
 
 def _selected_release(

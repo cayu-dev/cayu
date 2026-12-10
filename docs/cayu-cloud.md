@@ -2750,6 +2750,13 @@ only; `--max-parallel-trials` and `--max-run-cost` are isolated only.
 
 `runs list` lists the Agent's isolated evaluations, newest first; `runs show` and `runs cancel`
 take an isolated run's id (`evl_...`), and any other id as the live Agent's own run.
+`runs list --release RELEASE` lists only that Release's. Each run shows its trials finished of
+those requested and, for a run with a runner (a Compound mission's evaluations have an `arena`
+one), each finished run's runner exits from its receipt, such as `arena: exit -9 (1 of 1
+failed)`: Cloud decides no verdict from a runner's exit, so such a run can be `completed` with
+every runner failed. `--json` gives them as `trials`, `trials_finished`, `runner_kind` and
+`runner_results` (each trial's `exit_code` and `timed_out`; null for a run without a runner, one
+not finished, or one whose receipt couldn't be read).
 
 `completed` says only that every trial produced a result, so the status line also counts the
 incomplete cases (`completed, 2 of 3 cases incomplete`), and each case with incomplete trials
@@ -5183,6 +5190,16 @@ cayu cloud compound changes pull MISSION_ID CHANGE_ID
   person. Its answer's `root_failing` is true when it returned with the root failing that
   long, whatever else the mission waits on, so a script can tell it from a request or a
   change waiting for review.
+- **When a mission's evaluations fail.** A mission scores each candidate with Cayu Cloud
+  evaluations of the Release it improves. When it makes no progress, `status MISSION_ID` gives
+  its evaluation counts, and `requests list MISSION_ID` what it asks; their `evidence_refs` are
+  Compound's own receipt ids, which `eval runs show` doesn't take. The status's
+  `commands.evaluations` is the next step, `cayu cloud eval runs list --application AGENT
+  --release RELEASE`: the Release's evaluations, newest first, each with its status, trials and
+  runner exits. The mission's own are those with an `arena` runner created since its
+  `created_at`; `cayu cloud eval runs show --application AGENT EVALUATION_ID` shows one. Cloud
+  doesn't record which mission submitted an evaluation, so two missions open on the same
+  Release can't be told apart this way.
 - **Reviewing.** `candidates list|show` and `decisions` read what it tried and why it kept
   or dropped each. `changes list|show` reads the changes it kept; `changes approve` makes a
   candidate Release of one, promotable for `--expires-in-seconds` (7 days by default) with

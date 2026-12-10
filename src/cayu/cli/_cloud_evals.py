@@ -338,6 +338,11 @@ def add_eval_parser(
     )
     listing.add_argument("--status", choices=RUN_STATUSES)
     listing.add_argument(
+        "--release",
+        metavar="RELEASE",
+        help="Isolated only: only the evaluations of this Release.",
+    )
+    listing.add_argument(
         "--limit",
         type=_list_limit,
         default=DEFAULT_LIST_LIMIT,
@@ -486,13 +491,21 @@ def _isolated_runs(
     command = arguments.eval_runs_command
     if command == "list":
         if arguments.on != "isolated":
+            if arguments.release is not None:
+                raise CloudEvalError(
+                    "invalid_input", "--release lists isolated runs: leave out --on live."
+                )
             return None
         if arguments.target_key is not None:
             raise CloudEvalError(
                 "invalid_input", "--target-key lists the live Agent's runs: pass --on live."
             )
         return isolated.list_isolated(
-            client, application_id, limit=arguments.limit, status=arguments.status
+            client,
+            application_id,
+            limit=arguments.limit,
+            status=arguments.status,
+            release_id=arguments.release,
         )
     if not isolated.is_isolated_run(arguments.run_id):
         return None
@@ -1818,12 +1831,14 @@ def render_runs(answer: Mapping[str, Any]) -> str:
         if not items:
             return f"No isolated eval runs for {_cell(listed['application_id'])}."
         lines = _table(
-            ("RUN", "STATUS", "SUITE", "RELEASE", "CREATED"),
+            ("RUN", "STATUS", "TRIALS", "RUNNER", "SUITE", "RELEASE", "CREATED"),
             [
                 (
                     _cell(item["id"]),
                     _cell(item["status"])
                     + (f" ({_cell(item['failure'].get('code'))})" if item.get("failure") else ""),
+                    _trials_cell(item),
+                    _runner_cell(item),
                     _cell(item["suite_id"]),
                     _cell(item["release_id"]),
                     _cell(item["created_at"]),
@@ -1852,6 +1867,39 @@ def render_runs(answer: Mapping[str, Any]) -> str:
     if listed["has_more"]:
         lines.append(f"Showing the newest {len(items)}; pass a larger --limit for more.")
     return "\n".join(lines)
+
+
+def _trials_cell(item: Mapping[str, Any]) -> str:
+    """Trials finished of those requested, as Cloud counts them."""
+
+    finished, requested = item.get("trials_finished"), item.get("trials")
+    if finished is None or requested is None:
+        return "-"
+    return f"{finished}/{requested}"
+
+
+def _runner_cell(item: Mapping[str, Any]) -> str:
+    """A finished run's runner exits: Cloud records them and decides nothing from them, so a
+    run can be `completed` while every runner failed."""
+
+    kind = item.get("runner_kind")
+    if kind is None:
+        return "-"
+    results = item.get("runner_results")
+    if item.get("status") not in TERMINAL_RUN_STATUSES:
+        return _cell(kind)
+    if results is None:
+        return f"{_cell(kind)}: receipt unread"
+    if not results:
+        return f"{_cell(kind)}: no result"
+    failed = [
+        result for result in results if result.get("exit_code") != 0 or result.get("timed_out")
+    ]
+    if not failed:
+        return f"{_cell(kind)}: exit 0"
+    first = failed[0]
+    why = "timed out" if first.get("timed_out") else f"exit {_cell(first.get('exit_code'))}"
+    return f"{_cell(kind)}: {why} ({len(failed)} of {len(results)} failed)"
 
 
 def render_run_detail(answer: Mapping[str, Any]) -> str:
