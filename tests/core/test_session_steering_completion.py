@@ -224,7 +224,15 @@ def test_stop_and_completion_have_one_winner(store_factory, final_tool, queued, 
                             )
                             == 1
                         )
-                        assert len(provider.requests) == (1 if final_tool else 2) + 2
+                        # The on-idle message joins the resumed turn's first request.
+                        assert len(provider.requests) == (1 if final_tool else 2) + 1
+                        resumed_texts = [
+                            part.text
+                            for message in provider.requests[-1].messages
+                            for part in message.content
+                            if hasattr(part, "text")
+                        ]
+                        assert resumed_texts[-2:] == ["continue", "Help with another order"]
                         assert (await store.load(session_id)).status == SessionStatus.COMPLETED
                         assert tool.calls == 1
                         assert await controller.stop_after_current_tool_round(stop) == receipt

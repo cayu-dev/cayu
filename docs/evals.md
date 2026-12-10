@@ -3283,6 +3283,15 @@ approve/deny choice or reusable authorization. `scenario_from_corpus_case(...)`
 provides the explicit corpus-v2 bridge for runnable cases, while captured-only
 cases fail until input is authored.
 
+The runner queues queued inputs in their listed order. A `next_turn` ("Next
+turn") step listed before any `on_idle` step is queued as the run starts and
+joins its first model step. An `on_idle` ("When idle") step, and every step
+listed after it, including later `next_turn` steps, is held until the first
+completed model step of a run or resume and then arrives at the next boundary.
+Approval and `ask_user` resolutions continue their turn, so steps after them
+are queued at once. If a run or resume fails before any model step completes,
+held steps count as not reached and the failed run is graded.
+
 Scenario JSON is strict, deterministic, content-revisioned, and capped at 8
 MiB. Event, message, part, text, JSON-part, artifact, secret, and aggregate
 artifact-byte limits are validated before persistence. Built-in stores expose

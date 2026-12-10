@@ -48,6 +48,16 @@ enqueue. A target configured with `SessionMessageAccessPolicy`
 requires future explicit application-owned context integration; without it,
 scenario queued input fails closed. Scenario data and launch authorization do
 not supply session-message context or bypass the policy.
+The scenario runner queues queued-input steps in order. In a run or resume
+stream, which starts a new turn, it holds an `on_idle` ("When idle") step, and
+every step after it, until the stream's first completed model step (which may be
+a tool call), so the step arrives after that model step instead of joining it.
+Approval and user-input resolutions continue their turn and do no first-step
+delivery, so they queue such steps at once. A scenario keeps each step's order
+and delivery mode, not its timing: a source session whose on-idle input joined
+its first model step replays with that input one model step later. If a run or
+resume fails before any model step completes, the held steps count as not
+reached and the failed run is graded.
 
 All HTTP session-message operations require authentication **and** this scoped
 policy, including ordinary enqueue. This is an intentional pre-release change:

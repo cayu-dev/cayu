@@ -3345,8 +3345,18 @@ Acceptance atomically inserts the queue row and its `session.message.queued`
 event. `next_turn` input becomes eligible only after the current assistant turn
 finishes, including all of its model/tool rounds; it is not injected between a
 tool result and the assistant response that consumes it. `on_idle` input becomes
-eligible only when the runtime would otherwise
-complete the session. At either boundary, queued `next_turn` messages have
+eligible when the runtime would otherwise
+complete the session. A new turn (a run, or a resume that does not continue a
+pending tool round, model recovery or foreground continuation) also reads the
+queue when it prepares its
+first model step: `on_idle` input queued before that point, including input
+queued as the turn's first event arrives, joins that step after the turn's own
+input. A session stopped at its step limit with on-idle input queued therefore
+delivers it once, at the start of the resumed turn. Input queued after the
+first model step is prepared waits for the turn's end. A task work attempt does
+no first-step delivery, and neither do approval and user-input resolutions,
+which continue their turn. At either boundary,
+queued `next_turn` messages have
 priority over `on_idle` messages and each mode preserves store-assigned FIFO
 order. A drain fixes its maximum eligible ordering key before reading its first
 batch, then uses batches of at most 100, so messages accepted during a drain

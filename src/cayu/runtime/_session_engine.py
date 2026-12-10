@@ -8094,7 +8094,9 @@ class SessionEngine(BeforeStopPolicies):
                         registered_agent=registered_agent,
                         environment_name=environment_name,
                         messages=messages,
-                        include_on_idle=False,
+                        # A new turn starts idle: on-idle input queued before it
+                        # joins its first step instead of waiting for its end.
+                        include_on_idle=True,
                         continue_active_interaction=True,
                         invocation_context=invocation_context,
                     )

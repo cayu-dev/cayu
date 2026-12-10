@@ -118,7 +118,6 @@ async def test_live_producer_preserves_original_invocation_and_registration_repl
     provider._batches = (
         *provider._batches,
         (ModelStreamEvent.text_delta("successor answer"), ModelStreamEvent.completed()),
-        *((ModelStreamEvent.text_delta("queued answer"), ModelStreamEvent.completed()),) * queued,
     )
     events = [event async for event in app.resume(followup, context=CONTEXT)]
     from cayu.events import EventType
@@ -128,9 +127,9 @@ async def test_live_producer_preserves_original_invocation_and_registration_repl
         for event in events
         if event.type in (EventType.SESSION_FAILED, EventType.SESSION_INTERRUPTED)
     ]
-    # The explicit follow-up and (when present) the queued input each execute
-    # once; neither is another invocation of the registered producer.
-    assert len(provider.requests) == 2 + int(queued)
+    # The explicit follow-up executes once, and the queued input (when present)
+    # joins its first request; neither is another invocation of the producer.
+    assert len(provider.requests) == 2
     assert await app.retain_producer_completion(command, context=CONTEXT) == completion
     assert await native_stores[1]._read_native_producer_release(command) == release
     assert await app.settle_producer_output(command, context=CONTEXT) == final

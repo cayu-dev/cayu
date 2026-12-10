@@ -49,7 +49,7 @@ from cayu.sessions.messaging import SessionMessageQuery
 from cayu.sessions.requests import RunRequest
 from cayu.storage.evals_sqlite import SQLiteEvalStore
 from cayu.storage.sqlite import SQLiteSessionStore
-from cayu.tools.base import Tool, ToolContext, ToolResult, ToolSpec
+from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
 from cayu.tools.policy import AlwaysRequireApprovalToolPolicy
 from cayu.tools.user_input import UserInputTool
 
@@ -1215,5 +1215,293 @@ def test_scenario_approval_checkpoint_recovers_after_sqlite_coordinator_restart(
         finally:
             await second_runtime_store.close()
             await second_store.close()
+
+    asyncio.run(exercise())
+
+
+class _RecordingAnswerProvider(_ApprovalProvider):
+    def __init__(self, *, fail_first: bool = False) -> None:
+        super().__init__(request_approval=False)
+        self.texts: list[list[str]] = []
+        self.fail_first = fail_first
+
+    async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
+        self.texts.append(
+            [
+                part.text
+                for message in request.messages
+                for part in message.content
+                if hasattr(part, "text")
+            ]
+        )
+        if self.fail_first:
+            raise RuntimeError("provider unavailable")
+        async for event in super().stream(request):
+            yield event
+
+
+async def _run_queued_text_scenario(provider, steps):
+    """Run initial input "first" followed by ``(delivery_mode, text)`` queued steps."""
+
+    target = _approval_target(provider)
+
+    def text_input(text: str) -> ScenarioInputV2:
+        return ScenarioInputV2.create(
+            (ScenarioUserMessageV2.create((ScenarioTextPartV2(text=text),)),)
+        )
+
+    scenario = EvalScenarioDocumentV2.create(
+        id="queued-steps",
+        target_key="assistant.default",
+        name="Queued steps",
+        events=(
+            ScenarioInitialInputEventV2(sequence=0, id="initial", input=text_input("first")),
+            *(
+                ScenarioQueuedInputEventV2(
+                    sequence=index,
+                    id=f"step-{index}",
+                    input=text_input(text),
+                    delivery_mode=mode,
+                )
+                for index, (mode, text) in enumerate(steps, start=1)
+            ),
+        ),
+    )
+    preflight = await preflight_eval_scenario(
+        scenario,
+        target,
+        ScenarioLaunchSettingsV2(timeout_seconds=30),
+        actor_authorized=True,
+    )
+    assert preflight.binding is not None
+    binding = preflight.binding
+    corpus = corpus_for_eval_scenario(scenario, binding, target)
+    compiled = compile_corpus_suite(corpus, target, "scenario")
+    store = InMemoryEvalStore()
+    await store.save_scenario(scenario, redact_json=target.app.redact_json)
+    await store.save_corpus(corpus, redact_json=target.app.redact_json)
+    request = EvalRunRequest(
+        run_id="scenario-queued-steps",
+        idempotency_key="sha256:" + "7" * 64,
+        corpus_revision=corpus.revision,
+        target_key=target.key,
+        suite_id="scenario",
+        suite_revision=compiled.run_contract.suite_revision,
+        max_concurrency=1,
+        invocation=EvalRunInvocation(
+            max_steps=binding.max_steps,
+            limits=binding.operator_run_limits,
+            cost_budget=binding.cost_budget,
+            scenario=EvalScenarioRunInvocation(
+                scenario_revision=scenario.revision,
+                binding_revision=binding.revision,
+                environment_name=binding.environment_name,
+                trials=binding.trials,
+                timeout_seconds=binding.timeout_seconds,
+            ),
+        ),
+    )
+    await store.admit_run(request, redact_json=target.app.redact_json)
+    claimed = await store.claim_run(target_key=target.key, lease_seconds=30)
+    assert claimed is not None
+    result = await run_compiled_eval_scenario(
+        target,
+        compiled,
+        scenario,
+        binding,
+        store=store,
+        claim=claimed.claim,
+        max_concurrency=1,
+        poll_seconds=0.001,
+    )
+    run = await store.load_run(request.run_id)
+    assert run is not None and run.scenario_progress is not None
+    return result, run.scenario_progress.trials
+
+
+def test_scenario_on_idle_step_arrives_after_the_first_answer() -> None:
+    async def exercise() -> None:
+        provider = _RecordingAnswerProvider()
+        result, _ = await _run_queued_text_scenario(provider, [("on_idle", "after the answer")])
+
+        assert result.run.status == "passed"
+        # A "When idle" step arrives after the first completed model step,
+        # never in the first model request.
+        assert len(provider.texts) == 2
+        assert "after the answer" not in provider.texts[0]
+        assert provider.texts[1][-1] == "after the answer"
+
+    asyncio.run(exercise())
+
+
+def test_scenario_steps_after_an_on_idle_step_wait_with_it() -> None:
+    async def exercise() -> None:
+        provider = _RecordingAnswerProvider()
+        await _run_queued_text_scenario(
+            provider, [("on_idle", "idle step"), ("next_turn", "later next-turn step")]
+        )
+
+        # Steps keep their listed order: the next-turn step listed after the
+        # on-idle step is held with it, then delivered first at the boundary.
+        assert len(provider.texts) == 2
+        assert provider.texts[0][-1] == "first"
+        assert provider.texts[1][-2:] == ["later next-turn step", "idle step"]
+
+    asyncio.run(exercise())
+
+
+def test_scenario_failing_first_model_step_grades_the_held_on_idle_step_as_unreached() -> None:
+    async def exercise() -> None:
+        provider = _RecordingAnswerProvider(fail_first=True)
+        result, trials = await _run_queued_text_scenario(provider, [("on_idle", "never sent")])
+
+        # The session failed before any model step completed: the trial is
+        # graded as a failed run, not reported as a harness error.
+        assert len(provider.texts) == 1
+        assert result.run.status == "failed"
+        assert [trial.phase for trial in trials] == [EvalScenarioTrialPhase.COMPLETED]
+        assert trials[0].failure_code is None
+
+    asyncio.run(exercise())
+
+
+class _FinalReviewTool(_ReviewTool):
+    spec = _ReviewTool.spec.model_copy(update={"effect": ToolEffect.IDEMPOTENT})
+
+
+def test_scenario_on_idle_step_after_an_approval_that_ends_the_turn_is_delivered() -> None:
+    async def exercise() -> None:
+        # The first request calls the approval-gated tool; after approval that
+        # tool's result ends the turn, so the resolution stream has no model
+        # step. The on-idle step must still reach the agent at idle.
+        provider = _RecordingAnswerProvider()
+        provider.request_approval = True
+        app = CayuApp(enable_logging=False)
+        app.register_provider(provider, default=True)
+        app.register_agent(
+            AgentSpec(name="assistant", model="scenario-model"),
+            tools=[_FinalReviewTool()],
+            tool_policy=AlwaysRequireApprovalToolPolicy(),
+        )
+        target = CorpusTarget(
+            key="assistant.default",
+            app=app,
+            request_base=RunRequest(
+                agent_name="assistant",
+                messages=[],
+                max_steps=8,
+                tool_completion={"tool_names": ["review_action"]},
+            ),
+            application_release_id="release-current",
+        )
+
+        def text_input(text: str) -> ScenarioInputV2:
+            return ScenarioInputV2.create(
+                (ScenarioUserMessageV2.create((ScenarioTextPartV2(text=text),)),)
+            )
+
+        scenario = EvalScenarioDocumentV2.create(
+            id="approval-then-idle",
+            target_key="assistant.default",
+            name="Approval then idle",
+            events=(
+                ScenarioInitialInputEventV2(sequence=0, id="initial", input=text_input("first")),
+                ScenarioApprovalCheckpointEventV2(
+                    sequence=1, id="review-approval", tool_name="review_action", occurrence=1
+                ),
+                ScenarioQueuedInputEventV2(
+                    sequence=2,
+                    id="idle-after-approval",
+                    input=text_input("after the approved tool"),
+                    delivery_mode="on_idle",
+                ),
+            ),
+        )
+        preflight = await preflight_eval_scenario(
+            scenario, target, ScenarioLaunchSettingsV2(timeout_seconds=30), actor_authorized=True
+        )
+        assert preflight.binding is not None
+        binding = preflight.binding
+        corpus = corpus_for_eval_scenario(scenario, binding, target)
+        compiled = compile_corpus_suite(corpus, target, "scenario")
+
+        class ApprovalObservedEvalStore(InMemoryEvalStore):
+            def __init__(self):
+                super().__init__()
+                self.approval_ready = asyncio.Event()
+
+            async def update_scenario_trial(self, claim, trial):
+                record = await super().update_scenario_trial(claim, trial)
+                if trial.phase == EvalScenarioTrialPhase.AWAITING_APPROVAL:
+                    self.approval_ready.set()
+                return record
+
+        store = ApprovalObservedEvalStore()
+        await store.save_scenario(scenario, redact_json=target.app.redact_json)
+        await store.save_corpus(corpus, redact_json=target.app.redact_json)
+        request = EvalRunRequest(
+            run_id="scenario-approval-then-idle",
+            idempotency_key="sha256:" + "6" * 64,
+            corpus_revision=corpus.revision,
+            target_key=target.key,
+            suite_id="scenario",
+            suite_revision=compiled.run_contract.suite_revision,
+            max_concurrency=1,
+            invocation=EvalRunInvocation(
+                max_steps=binding.max_steps,
+                limits=binding.operator_run_limits,
+                cost_budget=binding.cost_budget,
+                scenario=EvalScenarioRunInvocation(
+                    scenario_revision=scenario.revision,
+                    binding_revision=binding.revision,
+                    environment_name=binding.environment_name,
+                    trials=binding.trials,
+                    timeout_seconds=binding.timeout_seconds,
+                ),
+            ),
+        )
+        await store.admit_run(request, redact_json=target.app.redact_json)
+        lease = await store.claim_run(target_key=target.key, lease_seconds=30)
+        assert lease is not None
+        execution = asyncio.create_task(
+            run_compiled_eval_scenario(
+                target,
+                compiled,
+                scenario,
+                binding,
+                store=store,
+                claim=lease.claim,
+                max_concurrency=1,
+                poll_seconds=0.001,
+            )
+        )
+        try:
+            await asyncio.wait_for(store.approval_ready.wait(), 30)
+        finally:
+            if not store.approval_ready.is_set():
+                execution.cancel()
+                await asyncio.gather(execution, return_exceptions=True)
+        run = await store.load_run(request.run_id)
+        assert run is not None and run.scenario_progress is not None
+        await store.submit_scenario_approval(
+            request.run_id,
+            EvalScenarioApprovalSubmission(
+                expected_progress_revision=run.scenario_progress.revision,
+                trial_number=1,
+                event_id="review-approval",
+                decision="approve",
+                actor_id="reviewer",
+            ),
+        )
+        await asyncio.wait_for(execution, 30)
+
+        assert len(provider.texts) == 2
+        assert "after the approved tool" not in provider.texts[0]
+        assert provider.texts[1][-1] == "after the approved tool"
+        session_id = f"{lease.claim.run_id}-scenario-{lease.claim.epoch}-1"
+        page = await target.app.session_store.inspect_session_messages(
+            SessionMessageQuery(session_id=session_id)
+        )
+        assert [record.status for record in page.records] == ["delivered"]
 
     asyncio.run(exercise())

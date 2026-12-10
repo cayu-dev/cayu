@@ -928,21 +928,18 @@ async def deliver_queued_session_messages(
                     "FROM cayu_session_message_queue"
                 ).fetchone()
                 boundary = boundary_row["boundary"]
+            # One read: next-turn rows, or on-idle rows only when no next-turn
+            # row is eligible, so a batch never mixes the two modes.
             rows = connection.execute(
                 "SELECT * FROM cayu_session_message_queue "
+                "WHERE session_id = ? AND status = 'queued' AND ordering_key <= ? "
+                "AND (delivery_mode = 'next_turn' OR (? AND delivery_mode = 'on_idle' "
+                "AND NOT EXISTS (SELECT 1 FROM cayu_session_message_queue "
                 "WHERE session_id = ? AND status = 'queued' "
-                "AND delivery_mode = 'next_turn' AND ordering_key <= ? "
+                "AND delivery_mode = 'next_turn' AND ordering_key <= ?))) "
                 "ORDER BY ordering_key ASC LIMIT ?",
-                (session_id, boundary, limit),
+                (session_id, boundary, include_on_idle, session_id, boundary, limit),
             ).fetchall()
-            if not rows and include_on_idle:
-                rows = connection.execute(
-                    "SELECT * FROM cayu_session_message_queue "
-                    "WHERE session_id = ? AND status = 'queued' "
-                    "AND delivery_mode = 'on_idle' AND ordering_key <= ? "
-                    "ORDER BY ordering_key ASC LIMIT ?",
-                    (session_id, boundary, limit),
-                ).fetchall()
             reject_only_more = False
             if reject_only:
                 # Eligible rows remain pending. Scan in bounded pages so they cannot hide

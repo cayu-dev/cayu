@@ -445,11 +445,19 @@ class _ScenarioTrialDriver:
         await self._update(EvalScenarioTrialPhase.RUNNING)
         await self._require_expected_execution_profile()
 
-    async def _enqueue_ready_steps(self) -> None:
+    async def _enqueue_ready_steps(self, *, answered: bool) -> None:
+        """Queue consecutive queued-input steps, in order.
+
+        A new turn reads on-idle input when it prepares its first model step,
+        so an on-idle step (and every step after it) waits for the stream's
+        first completed model step, which may be a tool call.
+        """
         events = self.scenario.events
         while self.next_sequence < len(events):
             event = events[self.next_sequence]
             if type(event) is not ScenarioQueuedInputEventV2:
+                return
+            if not answered and event.delivery_mode == SessionMessageDeliveryMode.ON_IDLE:
                 return
             messages = _scenario_messages(event.input, self.scenario, self.binding)
             for message_index, message in enumerate(messages):
@@ -468,12 +476,24 @@ class _ScenarioTrialDriver:
             self.next_sequence += 1
             await self._update(EvalScenarioTrialPhase.RUNNING)
 
-    async def _drain(self, stream: AsyncIterator[Event]) -> AsyncIterator[Event]:
+    async def _drain(
+        self, stream: AsyncIterator[Event], *, starts_turn: bool
+    ) -> AsyncIterator[Event]:
+        """Queue ready steps as the stream runs.
+
+        Only a stream that starts a new turn delivers queued input before its
+        first model step, so only it holds on-idle steps. Approval and
+        user-input resolutions continue their turn and take them at once.
+        """
         first = True
+        answered = not starts_turn
         async for event in stream:
             if first:
                 first = False
-                await self._enqueue_ready_steps()
+                await self._enqueue_ready_steps(answered=answered)
+            if not answered and event.type is EventType.MODEL_COMPLETED:
+                answered = True
+                await self._enqueue_ready_steps(answered=True)
             yield event
 
     async def _wait_for_approval(
@@ -703,6 +723,7 @@ class _ScenarioTrialDriver:
                     if type(step) is not ScenarioApprovalCheckpointEventV2:
                         self._unexpected("Durable scenario checkpoint is not an approval event.")
                     stream = await self._wait_for_approval(step, checkpoint_persisted=True)
+                    starts_turn = False
                 else:
                     if type(step) is not ScenarioResumedInputEventV2:
                         self._unexpected("Durable scenario checkpoint is not a resumed event.")
@@ -711,6 +732,7 @@ class _ScenarioTrialDriver:
                         if step.resume_kind == "user_input"
                         else await self._resume_stream(step, checkpoint_persisted=True)
                     )
+                    starts_turn = step.resume_kind != "user_input"
             else:
                 initial_messages = _scenario_messages(
                     compiled.initial.input,
@@ -738,8 +760,9 @@ class _ScenarioTrialDriver:
                     request,
                     expected_execution_profile=self.expected_execution_profile,
                 )
+                starts_turn = True
             while True:
-                async for emitted in self._drain(stream):
+                async for emitted in self._drain(stream, starts_turn=starts_turn):
                     yield emitted
                 session = await self.target.app.session_store.load(self.session_id)
                 if session is None:
@@ -750,14 +773,26 @@ class _ScenarioTrialDriver:
                     await self._update(EvalScenarioTrialPhase.COMPLETED)
                     return
                 step = self.scenario.events[self.next_sequence]
+                if (
+                    type(step) is ScenarioQueuedInputEventV2
+                    and step.delivery_mode == SessionMessageDeliveryMode.ON_IDLE
+                    and starts_turn
+                    and session.status is SessionStatus.FAILED
+                ):
+                    # The new turn failed before any model step completed, so
+                    # its held steps were never reached; grade the failed run.
+                    await self._update(EvalScenarioTrialPhase.COMPLETED)
+                    return
                 if type(step) is ScenarioApprovalCheckpointEventV2:
                     stream = await self._wait_for_approval(step)
+                    starts_turn = False
                 elif type(step) is ScenarioResumedInputEventV2:
                     stream = (
                         await self._user_input_stream(step)
                         if step.resume_kind == "user_input"
                         else await self._resume_stream(step)
                     )
+                    starts_turn = step.resume_kind != "user_input"
                 elif type(step) is ScenarioQueuedInputEventV2:
                     self._unexpected("Queued scenario input was not accepted by an active run.")
                 else:
