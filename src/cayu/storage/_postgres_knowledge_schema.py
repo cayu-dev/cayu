@@ -335,6 +335,27 @@ async def _validate_knowledge_publication_access_snapshot_column(
         )
 
 
+async def _validate_knowledge_check_renewals_table(cur: Any) -> None:
+    """Refuse a database at the check-renewals revision that lacks the table this binary
+    reads and writes, rather than failing on every renewal later."""
+
+    await cur.execute(
+        """
+            SELECT 1
+            FROM information_schema.tables
+            WHERE table_schema = current_schema()
+              AND table_name = 'cayu_knowledge_check_renewals'
+            """
+    )
+    if await cur.fetchone() is None:
+        raise RuntimeError(
+            "The Postgres database is at revision 168 or later but has no "
+            "cayu_knowledge_check_renewals table, which revision 168 creates. Create it "
+            "with the revision-168 DDL in cayu.storage._knowledge_validity_schema, or "
+            "recreate the database."
+        )
+
+
 async def _validate_knowledge_revision_schema(
     cur: Any,
     *,

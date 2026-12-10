@@ -73,8 +73,18 @@ def test_the_guide_states_the_defaults_the_code_has(capsys) -> None:
     assert checks.at_use is True
     assert checks.unchecked == "mark"
     assert 'The entry is shown marked "Not checked"' in guide
-    assert checks.fresh_for == timedelta(hours=1)
-    assert '| How long "still correct" lasts | One hour |' in guide
+    assert checks.fresh_for is None
+    assert checks.plain_floor == timedelta(seconds=60)
+    assert checks.recheck_floor == timedelta(minutes=10)
+    assert checks.unwatched_floor == timedelta(hours=1)
+    assert (
+        '| How long "still correct" lasts | Until what the entry rests on changes: plain checks '
+        "run on every use (resting a minute after a confirmation, an hour on a scheduled "
+        "pass), agent rechecks only after a change (not within ten minutes of a "
+        "confirmation); with no "
+        "fingerprint, up to a day within a session and at least an hour (a day on a scheduled "
+        "pass) |"
+    ) in guide
     assert checks.while_rechecking == "wait"
     assert "| While a recheck at use runs | The model waits for the verdict |" in guide
     assert "answering while a recheck runs" not in guide

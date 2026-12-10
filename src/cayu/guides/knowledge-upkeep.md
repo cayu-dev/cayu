@@ -231,9 +231,19 @@ of its own.
 
 **At use.** Once a check is registered, it runs on the exact revisions about to be shown,
 on every path that shows kept knowledge, before the model sees them. Each check is bounded
-by a timeout and each result by a deadline; a revision confirmed within the last hour
-(`fresh_for`) isn't checked again. `KnowledgeChecks(at_use=False)` keeps only the other
-triggers.
+by a timeout and each result by a deadline. A plain check runs on every use, so a changed
+source is caught soon, but not again within a minute of a confirmation
+(`plain_floor`). A check run by an agent costs a model run, so it runs only when the
+entry isn't confirmed yet or a plain check, which runs first, refreshed one of its
+fingerprints to another value, couldn't tell, or newly found it wrong; and never twice
+within ten minutes (`recheck_floor`); a change seen sooner shows the entry as "Not
+checked" until then. For it to be spared, a plain check must return the
+fingerprints it read (`still_correct(refreshed=[...])`), in the same format your
+`read_fingerprints` gives. An entry whose fingerprints no plain check returns can't be
+seen to change: a recheck there holds in the session for up to a day and for at least an hour
+(`unwatched_floor`). `fresh_for` sets a time window instead, of at most that long: a check
+whose watched basis kind just changed runs inside it.
+`KnowledgeChecks(at_use=False)` keeps only the other triggers.
 `KnowledgeChecks(exempt_at_use=...)` does the same for the entries it names, such as one
 that is costly to recheck and used constantly.
 
@@ -424,7 +434,7 @@ the `flag_knowledge` call's result with the reason the model gave (`reason_text`
 | Exemptions | None: every check runs on every entry it applies to | `KnowledgeChecks(exempt_kinds=[...])` and `exempt=` (a rule over the entry) on every trigger; `exempt_at_use=` at use only. Flags already raised still show |
 | A recheck that can't finish | The entry is shown marked "Not checked" | `KnowledgeChecks(unchecked="silent")` says nothing; `unchecked="withhold"` hides its text |
 | While a recheck at use runs | The model waits for the verdict | `KnowledgeChecks(while_rechecking="proceed")`, or a check's own `while_rechecking`: the entry is shown at once, marked "Being rechecked" |
-| How long "still correct" lasts | One hour | `KnowledgeChecks(fresh_for=...)`, or a check's own `fresh_for` (`"every_use"` to always run) |
+| How long "still correct" lasts | Until what the entry rests on changes: plain checks run on every use (resting a minute after a confirmation, an hour on a scheduled pass), agent rechecks only after a change (not within ten minutes of a confirmation); with no fingerprint, up to a day within a session and at least an hour (a day on a scheduled pass) | `KnowledgeChecks(fresh_for=timedelta(...))` for a time window (at most that long: a check whose watched basis kind just changed runs inside it), or a check's own `fresh_for` (`"every_use"`, `"until_changed"` or a `timedelta`); `KnowledgeChecks(plain_floor=..., recheck_floor=..., unwatched_floor=...)` |
 | Scheduled rechecks | Off | A worker running `run_knowledge_flag_maintenance_worker` |
 | Agent rechecks at use | Off: not checked, nothing spent | `agent_knowledge_check(at_use="budget" or "session", at_use_wait_seconds=...)` |
 | Entries with no basis | Used normally | `KnowledgeBasisRequirement` on the store; `mark_unrecheckable=True` on a tool or recall marks them "Not recheckable" |

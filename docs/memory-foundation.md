@@ -1090,8 +1090,10 @@ A person answers a flag in one of three ways:
   records a confirmation of that exact revision (`confirm_entry`) at the time the server,
   or the command on a local store, takes, and acknowledges the revision's flags in the
   person's name. A person hasn't re-read the sources, so no fingerprint is refreshed; the
-  confirmation counts toward "still correct" as a check's does, so checks with a
-  `fresh_for` window skip the revision until it passes. An entry with no flag can be
+  confirmation counts toward "still correct" as a check's does: an agent's recheck is
+  spared while the plain checks find what the revision rests on unchanged, so a source
+  that changed still brings it back, and checks with a `fresh_for` window skip the
+  revision until it passes. An entry with no flag can be
   confirmed too. `cayu inbox acknowledge` on the notice acknowledges the flag only. Raising
   the same flag again keeps it acknowledged, so a confirmed revision isn't flagged again
   for the same reason;
@@ -1671,7 +1673,8 @@ when the revision's stored confirmation already records the fingerprints it gave
 retry whose first attempt landed), it says so instead.
 Who made each confirmation is recorded (`last_confirmed_by`, under "Confirming an entry"),
 but freshness doesn't look at it: any other confirmation (a person's, the application's
-re-index through `KnowledgeIndexer`) still counts as fresh.
+re-index through `KnowledgeIndexer`) counts the same (see the section on how long "still
+correct" lasts).
 
 ### When the fix is known
 
@@ -1932,6 +1935,16 @@ What bounds what:
   checks at use, which then may wait behind a scheduled check. Within one result or one
   pass, at most `max_concurrency` checks wait for or hold a slot at once; the rest wait
   their turn inside the result, so many checks don't all crowd the shared slots.
+- **Rechecks on one revision**: the `UNTIL_CHANGED` checks a revision needs run as one
+  group, so their verdicts land in one record and a change they all watch can settle.
+  The group takes a slot for each of them at once, or none: waited for, it waits for all
+  of them; left running in the background, it starts whole or not at all, and the entry
+  is then "Not checked" and tried again on a later use. While any of them runs on the
+  revision, the group counts as running. More of them than `max_concurrency` on every
+  revision they may share (none with its own `applies`, `namespaces` or `entry_kinds`)
+  is refused when they are registered; a larger group found at use is logged once and
+  its checks take turns in every slot there is, as a scheduled group larger than the
+  scheduled share does in that share.
 - **Store calls at use**: a result makes at most `max_concurrency` store calls at once.
   Its revisions don't wait for each other's checks, so a revision no check applies to,
   or a fresh one, is settled without waiting behind any check.
@@ -2076,9 +2089,9 @@ model no later mark for that reason. What recall already put in front of the mod
 current interaction stays as it was: recall freezes its projection, and its deltas follow
 changes to knowledge, which a flag is not.
 
-The background run takes a slot as any check does, but only one that is free at that
-moment: with none free the entry is marked "Not checked" as with a waited check that got
-no slot, and nothing is queued.
+The background run takes its slots as any check does, but only ones free at that moment,
+and the revision's rechecks take theirs together: with not enough free the entry is
+marked "Not checked" as with a waited check that got no slot, and nothing is queued.
 A check with its own `at_use_wait_seconds`, such as an agent's recheck, holds one of the
 scheduled slots too while it runs on, as it does when the use waits for it, so such checks
 never take more than the scheduled share.
@@ -2096,9 +2109,21 @@ for the other. What it remembers for a store is forgotten once that store object
 store opened later never finds it, wherever it is allocated. A store that can't be weakly
 referenced shares no run and has nothing remembered. A revision with some checks waited for and some proceeding waits for
 the first, shows the second as being rechecked, and is confirmed only once all of them
-found it still correct. A fresh revision runs only its `EVERY_USE` checks, as before; an
+found it still correct. A fresh revision runs only its `EVERY_USE` checks (and those whose
+watched item just changed); an
 `EVERY_USE` check that proceeds starts a run on each use unless one is in flight, so a
 use never waits for it and the flag it raises shows from the next use on.
+
+The floors (see the section on how long "still correct" lasts) decide whether a check
+runs at all, before it is started either way: a plain check resting under `plain_floor`
+isn't started, and a recheck held by `recheck_floor` after a change isn't left running
+either, so the entry is marked "Not checked", not being rechecked. On a revision an
+agent's recheck applies to, the plain checks are the evidence its decision needs, so they
+are waited for even when set to proceed; the recheck itself proceeds. A recheck left
+running remembers its verdict in the session with the fingerprints its use saw, for up to
+a day, as a waited one does, and its confirmation is written by the same rules, so the
+floors count from it. One that gets no slot or runs out of time records nothing: the entry
+is marked not checked, and the next use decides again.
 
 The run records in the reader's scope, at the runner's time of the use, for the session
 that triggered it, keeping only the session's id: the session may have ended by then.
@@ -2119,6 +2144,21 @@ within the same bound as the verdicts it remembers per session
 withholds the revision, or shows its proposed correction, as `wrong=` says) until a check
 finds that revision still correct; a revision that moves on is checked afresh. They are
 lost with the process, and a scheduled pass, which needs a notice store, never reads them.
+With the default freshness, nothing else settles such a verdict, so it spares a plain
+check on the default freshness that found it for an hour. An `UNTIL_CHANGED` recheck is
+never spared by a flag without a notice store, its own or another check's: only
+`recheck_floor`, counted from when it found the revision wrong, holds it, and past that a
+change runs it. After an hour a kept verdict's check is due again, whatever else would
+spare it. Its flag still shows until that
+run returns a verdict (meanwhile, for a rerun left running), but no longer counts as a flag
+on the revision, and what the run finds is shown. A check that finds the
+revision still correct, waited for or not, drops the kept verdict, and it no longer
+blocks anything in that use: the confirmation, or the background run's record, is written
+as if it had never been kept. An explicit
+`EVERY_USE` check reruns on every use, and one with a window is spared within it, as
+before. A wrong verdict a use waited for is kept the same way, so other sessions see it
+too, and the plain floor is never recorded by a use in which a check found the revision
+wrong or a wrong verdict (kept, or remembered in the session) still stands.
 
 Proceeding shows an entry no check has judged yet, which `unchecked="withhold"` exists to
 prevent, so the registry refuses the two together, also for a check registered later.
@@ -2126,44 +2166,181 @@ With `unchecked="silent"` nothing is said about a recheck still running either.
 
 ### How long "still correct" lasts
 
-A revision isn't rechecked on every use. One decision covers it: the checks that apply
-to it are worked out, and it is fresh while its latest confirmation is younger than the
-shortest window among those with one (`fresh_for`, each check's own or the registry's).
-A check with `EVERY_USE` (`"every_use"`) has no window: it runs on every use on its own,
-fresh or not, and never makes the others run. A fresh revision runs only its `EVERY_USE`
-checks. When it isn't fresh, every applicable check runs, except:
+Comparing a fingerprint is cheap; a real recheck, a model run, is not. So by default
+"still correct" lasts until what the entry rests on changes, and each check's freshness
+(`fresh_for`) says how it takes part:
+
+- A plain check (an application function) runs on every use (`EVERY_USE`), so a changed
+  source is caught soon. It is what watches the fingerprints: it looks at the source and
+  says still correct, with the fingerprint it found (`refreshed`), wrong, or can't tell.
+  So it doesn't run on every one of many uses at once, it rests while the revision was
+  confirmed within `KnowledgeChecks(plain_floor=...)` (a minute), or its plain checks
+  found nothing changed within that time in this process, for that store; on a scheduled
+  pass it rests while the revision was confirmed within the hour, since use covers the
+  entries people use. A check given `fresh_for=EVERY_USE` explicitly never rests. A
+  confirmation by plain checks alone that changes no fingerprint isn't rewritten until
+  it is an hour old, so a popular entry doesn't cost a write a minute.
+- An agent's recheck (`agent_knowledge_check`) runs only when what the revision rests on
+  changed (`UNTIL_CHANGED`). The plain checks run first. The recheck stands, which counts
+  as it saying still correct, when the revision is confirmed, nothing is new, and every
+  fingerprinted item it looks at (its `basis_kinds`) was refreshed just now by a plain
+  check that found it still correct, to the fingerprint the confirmation records. Only
+  that positive evidence counts: a plain check that passes without refreshing an item, or
+  covers another kind, or didn't run, shows nothing about it. It runs when the revision has
+  no confirmation yet, when a plain check refreshed one of its items to another
+  fingerprint, ran and couldn't tell, or found it wrong where no flag of that reason was
+  raised yet. A plain check that never ran (no slot, out of time) is not news, and while
+  it covers an item nothing else refreshed, the recheck is spared: nothing is known
+  either way, and a source that always times out doesn't pay for a recheck per session.
+  A finding
+  repeated on a flag already raised is nothing new either: the flag is shown, and a
+  recheck could neither clear it nor confirm the revision, so none is paid for. That
+  holds only with a notice store, where a person settles the flag; without one no flag
+  spares a recheck. An open
+  flag of a reason no check owns (one the model raised with `flag_knowledge`, say) doesn't
+  make the recheck run either: it waits for a person to settle it, or for a plain check
+  to see what the entry rests on change.
+- `recheck_floor` (ten minutes) is the least time after a confirmation before a recheck
+  on that revision runs again. It counts from the stored confirmation, so it holds across
+  sessions and processes. A recheck that can't tell writes no confirmation, so it may run
+  again on the next use. A source whose fingerprint changes on every read (an ETag, a
+  hash that includes a time) would otherwise rerun the recheck on every use; it reruns at
+  most once per floor after each confirmation, and a warning is logged once when a fingerprint changes again within
+  minutes of a confirmation. A change seen within the floor isn't trusted silently: the
+  revision is marked "Not checked" (or as `unchecked` says) until the recheck may run. The
+  application's `read_fingerprints` must give fingerprints in the plain check's format,
+  or the two keep disagreeing about the source.
+- A revision none of whose fingerprinted items a plain check refreshed can't be seen to
+  change: it records no fingerprint, or no plain check covers those items. At use, a
+  recheck there stands in the session that ran it for up to a day (sessions can run for
+  months, so it lapses then and the next use rechecks; a wrong one lapses after an hour, as
+  a kept one does), and while the confirmation is
+  younger than `KnowledgeChecks(unwatched_floor=...)` (an hour), so a popular entry costs
+  at most about one recheck an hour, and a new session after that rechecks on first use. The session memory is per process and bounded
+  (`MAX_REMEMBERED_SESSION_VERDICTS`); losing it to eviction or a move to another worker
+  costs at most one rerun, and only after that floor. A scheduled pass, which has no
+  session, reruns it once the confirmation is a day old, sized for a model run per
+  entry. At use, a recheck the application didn't turn
+  on at use (no `at_use`) would only count as can't tell, so it follows the scheduled
+  pass: the revision isn't marked "Not checked" while that confirmation is younger than
+  the same day.
+
+At use, a plain check left to its default that gets no slot or runs out of time on a
+revision confirmed within the last hour doesn't mark it "Not checked": the
+recent confirmation stands. The revision isn't confirmed again then.
+
+A confirmation is a confirmation whoever made it: a person's (`cayu knowledge confirm`),
+which refreshes no fingerprint, stands for a recheck exactly as the checks' own does, and
+a source that changed since still brings the recheck back. If a plain check had already
+seen a new fingerprint when the person confirmed, the confirmation still records the old
+one, so the next plain check sees a change and the recheck runs once more (within
+`recheck_floor` of the person's confirmation, it waits). Where a recheck stands, its
+confirmation isn't rewritten: the time and the confirmer stay those of whoever really
+confirmed it, the model or a person; when a fingerprint of an item outside the
+recheck's kinds changed, the new fingerprints are written with that same time and
+confirmer. A revision a check found wrong is never in that case: a correction a check
+publishes starts the new revision unconfirmed, so its first use runs the recheck once. An
+agent's verdict remembered in a session is tied to the
+fingerprints the plain checks saw then, so a source that changes mid-session brings it
+back too. The scheduled pass decides the same way, except that a check with a flag of its
+own on the revision always reruns there, to see whether the cause is gone (an agent
+recheck whose flag a person acknowledged included); a change report
+(`recheck_knowledge_on_change`) runs every check, as below.
+
+A plain check that is costly to run can be treated as a recheck with
+`fresh_for=UNTIL_CHANGED`. An agent check can't be `EVERY_USE`, which would pay for a run
+on every use and every pass; `KnowledgeChecks(fresh_for="every_use")` applies to the plain
+checks only, and agent rechecks keep `UNTIL_CHANGED`.
+
+A time window stays an option: `KnowledgeChecks(fresh_for=timedelta(...))` for every check
+that doesn't set its own, plain and agent checks alike, or a check's own
+`fresh_for=timedelta(...)`. A window means at most that long: a change runs every check
+that watches it, so a check with a window that the checks that ran just saw an item it
+watches (its `basis_kinds`) change runs in the same record, inside its window. Whichever
+batch finds the change (the plain checks, a recheck, or a check that change woke), the
+checks it wakes run until nothing new wakes, within the deadline. One with
+no `basis_kinds` watches nothing and keeps its pure time window. With windows, one decision
+covers the revision: it is fresh while every check that applies to it and has a window
+was last renewed (see below) within the shortest of those windows. An `EVERY_USE` check runs
+on every use on its own, fresh or not, and never makes the others run. A fresh revision
+runs only its `EVERY_USE` checks (and its `UNTIL_CHANGED` checks, decided as above). When
+it isn't fresh, every applicable check runs, except:
 
 - one with a flag of its own reasons on the revision, open or acknowledged: the open flag
   is already shown, and an acknowledged one is a person's "still correct" for that
   reason, which counts as the check saying so;
-- one that gave a verdict earlier in the same session, younger than that same window.
+- one that gave a verdict earlier in the same session, younger than that same window,
+  unless an item it watches just changed, as above.
   That memory is per process, keyed by session, check and exact revision, holds the time
   of the verdict, and is bounded (`MAX_REMEMBERED_SESSION_VERDICTS`, oldest dropped
   first); so a long session rechecks once the window passes.
 
 A confirmation, with the fingerprints the checks refreshed, is recorded only when the
 revision wasn't fresh and every applicable check, `EVERY_USE` ones included, ran then and
-found it still correct (or has a person's "still correct" on its reason), and none said
-wrong, couldn't tell or has an open flag on it. `EVERY_USE` means a check is never
-skipped, not that what it finds is dropped: a revision only `EVERY_USE` checks apply to is
-confirmed when they all pass, so their refreshed fingerprints are kept, and it still
-never counts as fresh for them. To spare a busy entry a write on every use, such a
-revision isn't confirmed again within `CONFIRMATION_REWRITE_SECONDS` (60 s) of its last
-confirmation unless a fingerprint changed; that never lets a check be skipped. Two checks
-that pass but refresh the same basis item to different fingerprints disagree about the
-source: the revision counts as can't tell (marked, silent or withheld), isn't confirmed,
-and a warning names the two checks and the item's kind. So a cheap check with a short window can't keep a revision fresh for a
-costlier one with a longer window that would now find it wrong: both run whenever the
-shorter window has passed. An `EVERY_USE` check that finds the revision wrong keeps it
-from being confirmed but doesn't make the others run while the revision is fresh, nor
-resets their window.
+found it still correct (or has a person's "still correct" on its reason, or is an
+`UNTIL_CHANGED` check whose confirmation stands because nothing changed), and none said
+wrong, couldn't tell or has an open flag on it. A recheck spared by the session's memory
+or by a floor doesn't count, so the checks that ran never reset the time it
+waits for. `EVERY_USE` means a check is never skipped, not that what it finds is dropped:
+a revision only `EVERY_USE` checks apply to is confirmed when they all pass, so their
+refreshed fingerprints are kept, and it still never counts as fresh for them. To spare a
+busy entry a write on every use, such a revision (or one whose recheck stands) isn't
+confirmed again within `CONFIRMATION_REWRITE_SECONDS` (60 s) of its last confirmation
+unless a fingerprint changed; that never lets a check be skipped. Two checks that pass
+but refresh the same basis item to different fingerprints disagree about the source: the
+revision counts as can't tell (marked, silent or withheld), isn't confirmed, and a warning
+names the two checks and the item's kind. So a cheap check with a short window can't keep
+a revision fresh for a costlier one with a longer window that would now find it wrong:
+both run whenever the shorter window has passed. An `EVERY_USE` check that finds the
+revision wrong keeps it from being confirmed but doesn't make windowed checks run while
+the revision is fresh, nor resets their window.
 
-The default window is one hour: within a session nothing is rechecked anyway, so it
-mostly decides how quickly a change in a source reaches other conversations, and an hour
-keeps that short while sparing a busy application the same lookup for every
-conversation. Raise it when sources change rarely or checks are costly. A confirmation
-dated a little ahead of this host's clock counts as now. `EVERY_USE` checks keep no
-session memory.
+Each check also renews itself. A new confirmation is written only when every applicable
+check ran and found the revision still correct in the same pass, or carries a person's
+"still correct" for its reason, which counts as the check saying so; a check that stood
+on unchanged fingerprints or was spared never makes one.
+Otherwise each check that ran and found it still correct records only its own renewal, by
+check id, kept apart from confirmations (`KnowledgeStore.record_check_renewals` and
+`read_check_renewals`): a renewal is never a confirmation, so it never sets or moves one,
+and `last_confirmed_at` and the model's "Last confirmed" come only from a real one. The
+fingerprints every watching recheck judged move on the real confirmation, keeping its
+time and confirmer; with none yet, they wait for one. A check with no renewal of its own
+and no real confirmation counts as never run, so a recheck in that state always runs. A
+plain check that saw a fingerprint a recheck
+hasn't judged yet records no renewal, so it keeps reporting that change. A check's freshness counts from its own renewal or the
+confirmation's time, whichever is later: windows, `recheck_floor`, the unwatched floor and
+the plain floor alike. So a windowed check that ran while a recheck stood isn't due again
+until its window passes or an item it watches changes. A check that didn't run never
+renews itself through another's run, and a stored fingerprint moves only once every
+applicable check that watches it judged the change in that record, whatever its
+freshness: by running and finding it still correct, by standing on it, or through a
+person's "still correct". A check with no `basis_kinds` watches every kind if it is an
+`UNTIL_CHANGED` recheck and none otherwise. A check that was held by its floor, spared,
+got no slot or is still running leaves the fingerprints it watches as they were, so the
+change stays visible until it has judged it, and a stored fingerprint is never a change
+some watching check didn't see (a change report naming it is then already current); a
+held recheck on a scheduled pass counts as can't tell. A withheld change is always
+visible and always due: a check with a window or on the plain floor that watches it and
+didn't judge it (cut short by the deadline, can't tell, or spared while the change was
+found in the background) is due on the next use or pass whatever its window or floor,
+kept per store and scope in the process so it outlives the session, and the use that
+withheld it doesn't show the entry as checked (a background run's use already showed it
+as being rechecked). A recheck sees the unjudged change again by itself, within its own
+floor. A check whose flag shows (an open flag of its own, or a kept wrong verdict with no
+notice store) is never owed a change nor rerun for one, at use, in the background or on a
+pass, and one that gets such a flag drops out of what is owed. At use one gate decides
+it before any other: a check with an open flag of its own, or with no notice store a
+wrong verdict kept within its spare, never enters a run (the first batch, the ones a
+change wakes, the ones owed, the recheck group), its flag shows, and it blocks a
+confirmation, a fresh window or not. A check with a flag of its own isn't rerun for it, so it never
+holds a window open for the others. Renewals are kept for the checks only: they are in
+no confirmation, API reply or CLI output. A renewal with nothing changed isn't
+written again within an hour for a plain check on the default freshness, or
+`CONFIRMATION_REWRITE_SECONDS` for an explicit `EVERY_USE`; a window or a recheck records
+each run.
+
+A confirmation dated a little ahead of this host's clock counts as now. `EVERY_USE` checks
+keep no session memory.
 
 ### The check Cayu ships
 
@@ -2257,7 +2434,9 @@ When a product is retired, the next answer that would show the entry first check
 row, flags the revision "Names a product the catalog no longer lists", and the model reads
 "May be out of date" with the evidence; the inbox has the same flag for a person to
 confirm or edit. The hourly pass catches entries nobody has used, and resolves the flag
-once the entry is edited or the product is back.
+once the entry is edited or the product is back. The example sets a six-hour window, so a
+confirmed row isn't looked up again for six hours; without `fresh_for` the check would
+run on every use and every pass, as a plain check does by default.
 
 ### When a source changes
 
@@ -2329,8 +2508,10 @@ checks again beside it: a flag is keyed by revision and reason, and a confirmati
 moves back in time, so both writes are the ones either would make alone, and the last
 stands. Two reports of the same source at once do the same work twice within the same
 share of slots. An entry that couldn't be told, or wasn't reached, keeps its last
-confirmation, so checks at use may count it fresh until its window passes; report the
-change again, or keep `fresh_for` short for sources that change without notice.
+confirmation. With the default freshness the plain checks at use compare the source
+again on the next use, and an agent's recheck runs once they see it changed; with a
+`fresh_for` window, checks at use may count it fresh until the window passes, so report
+the change again, or keep the window short for sources that change without notice.
 
 The same runs through `POST /api/knowledge/changed` with `{"kind": "...", "reference":
 "...", "fingerprint"?: "...", "namespace"?: "...", "deadline_seconds": N, "after"?:
@@ -2356,8 +2537,6 @@ agents. Here a note about a function rests on a repository file, and an agent wi
 tool that reads files rechecks it:
 
 ```python
-from datetime import timedelta
-
 from cayu.budgets import BudgetLimit, BudgetPolicy, BudgetReservation
 from cayu.knowledge.agent_checks import agent_knowledge_check
 
@@ -2375,7 +2554,6 @@ app.knowledge_checks.register(
         ),
         timeout_seconds=60,
         basis_kinds={"file"},
-        fresh_for=timedelta(days=1),
     )
 )
 # Optional: a hard ceiling on all rechecks together, reserved before each model step.
@@ -2468,7 +2646,15 @@ and says who pays, since who should pay for a recheck at use is the application'
 Either way `cap` bounds each recheck. With `at_use` unset the check starts no run at use,
 spends nothing and counts as can't tell: the revision shows as "Not checked" (or as
 `unchecked` says) until a scheduled pass or a change confirms it, and then as usual
-while it is fresh.
+while the confirmation stands (see the section on how long "still correct" lasts).
+
+How often. An agent check's `fresh_for` defaults to `UNTIL_CHANGED`: it runs when the
+revision isn't confirmed, or when the plain checks that apply to it, which run first,
+don't show the file unchanged, and not within `recheck_floor` of its last confirmation. Give the revision a
+plain check that reads the file's digest and returns it as `refreshed`, with
+`read_fingerprints` giving the same digest so a recheck records it, and a recheck is paid
+for only after the file changed. A `timedelta` gives it a time window instead;
+`"every_use"` is refused.
 
 The model waits for the verdict. A result waits at most the registry's
 `deadline_seconds` (`DEFAULT_KNOWLEDGE_CHECK_DEADLINE_SECONDS`, two seconds) for all its

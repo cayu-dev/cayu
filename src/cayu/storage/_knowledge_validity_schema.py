@@ -79,12 +79,43 @@ POSTGRES_KNOWLEDGE_CONFIRMER_DDL: tuple[str, ...] = (
     "ALTER TABLE cayu_knowledge_confirmations ADD COLUMN IF NOT EXISTS confirmed_by_json JSONB",
 )
 
+#: The storage revision that adds ``cayu_knowledge_check_renewals``: by revision, when each
+#: registered check last found it still correct on its own, a JSON object of check id to
+#: time. A renewal is no confirmation, so it lives in a table of its own and never sets a
+#: confirmation's time.
+KNOWLEDGE_CHECK_RENEWALS_REVISION = 168
+
+SQLITE_KNOWLEDGE_CHECK_RENEWALS_DDL = """
+    CREATE TABLE IF NOT EXISTS cayu_knowledge_check_renewals (
+        entry_id TEXT NOT NULL,
+        entry_revision INTEGER NOT NULL,
+        renewed_json TEXT NOT NULL CHECK (json_valid(renewed_json)),
+        PRIMARY KEY (entry_id, entry_revision),
+        FOREIGN KEY (entry_id, entry_revision)
+            REFERENCES cayu_knowledge_revisions(entry_id, revision) ON DELETE CASCADE
+    );
+"""
+
+POSTGRES_KNOWLEDGE_CHECK_RENEWALS_DDL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS cayu_knowledge_check_renewals (
+        entry_id TEXT NOT NULL,
+        entry_revision INTEGER NOT NULL,
+        renewed_json JSONB NOT NULL,
+        PRIMARY KEY (entry_id, entry_revision),
+        FOREIGN KEY (entry_id, entry_revision)
+            REFERENCES cayu_knowledge_revisions(entry_id, revision) ON DELETE CASCADE
+    )""",
+)
+
 
 __all__ = [
+    "KNOWLEDGE_CHECK_RENEWALS_REVISION",
     "KNOWLEDGE_CONFIRMER_REVISION",
     "KNOWLEDGE_VALIDITY_REVISION",
+    "POSTGRES_KNOWLEDGE_CHECK_RENEWALS_DDL",
     "POSTGRES_KNOWLEDGE_CONFIRMER_DDL",
     "POSTGRES_KNOWLEDGE_VALIDITY_DDL",
+    "SQLITE_KNOWLEDGE_CHECK_RENEWALS_DDL",
     "SQLITE_KNOWLEDGE_CONFIRMER_ADDED_COLUMNS",
     "SQLITE_KNOWLEDGE_VALIDITY_DDL",
 ]

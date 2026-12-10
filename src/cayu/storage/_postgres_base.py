@@ -47,6 +47,7 @@ from cayu.storage._collaboration_schema import validate_postgres_collaboration_s
 from cayu.storage._collaboration_wait_schema import validate_postgres_wait_discovery
 from cayu.storage._context_selection_schema import validate_postgres_context_selection_schema
 from cayu.storage._diagnostic_inspection import current_diagnostic_store_inspection
+from cayu.storage._knowledge_validity_schema import KNOWLEDGE_CHECK_RENEWALS_REVISION
 from cayu.storage._participant_bindings_schema import validate_postgres_participant_bindings
 from cayu.storage._postgres_migration_locks import MigrationLockRetry, set_migration_lock_timeout
 from cayu.storage._product_operation_schema import validate_postgres_product_operation_schema
@@ -1048,6 +1049,12 @@ class _PostgresStoreBase:
                             await postgres_knowledge_schema._validate_knowledge_publication_access_snapshot_column(
                                 cur
                             )
+                        if self._min_required_revision >= KNOWLEDGE_CHECK_RENEWALS_REVISION:
+                            await (
+                                postgres_knowledge_schema._validate_knowledge_check_renewals_table(
+                                    cur
+                                )
+                            )
                         if self._min_required_revision >= 42:
                             await postgres_knowledge_schema._validate_knowledge_revision_schema(
                                 cur,
@@ -1479,6 +1486,8 @@ class _PostgresStoreBase:
             await postgres_knowledge_schema._validate_knowledge_publication_access_snapshot_column(
                 cur
             )
+        if self._min_required_revision >= KNOWLEDGE_CHECK_RENEWALS_REVISION:
+            await postgres_knowledge_schema._validate_knowledge_check_renewals_table(cur)
         if self._min_required_revision >= 42:
             await postgres_knowledge_schema._validate_knowledge_revision_schema(
                 cur,

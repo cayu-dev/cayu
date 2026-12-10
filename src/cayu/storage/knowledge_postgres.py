@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, LiteralString, cast
@@ -22,7 +22,7 @@ from cayu.knowledge.access import runtime_knowledge_operation
 from cayu.storage import _knowledge_order_schema as knowledge_order_schema
 from cayu.storage import _postgres_base as postgres_base
 from cayu.storage import _postgres_support as pg_support
-from cayu.storage._knowledge_validity_schema import KNOWLEDGE_CONFIRMER_REVISION
+from cayu.storage._knowledge_validity_schema import KNOWLEDGE_CHECK_RENEWALS_REVISION
 
 if TYPE_CHECKING:
     from cayu.knowledge.maintenance_governance import (
@@ -70,7 +70,11 @@ from cayu.knowledge._access_rules import (
     _require_knowledge_successor_access,
     _require_session_label_keys,
 )
-from cayu.knowledge._confirmation_rules import _confirmation_arguments, _knowledge_confirmation
+from cayu.knowledge._confirmation_rules import (
+    _confirmation_arguments,
+    _knowledge_check_renewals,
+    _knowledge_confirmation,
+)
 from cayu.knowledge._maintenance_rules import (
     _knowledge_maintenance_successors,
     _require_knowledge_maintenance_current_entries,
@@ -199,6 +203,7 @@ from cayu.knowledge.records import (
     _copy_entry_evidence,
     _knowledge_entry_id,
     _knowledge_publication_operation_id,
+    _knowledge_renewals,
     _knowledge_semantic_watch_identity,
     _next_knowledge_revision,
     _require_entry_validity_not_future,
@@ -478,8 +483,8 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
 
     # Lists drive from cayu_knowledge_entry_order.
     # What revisions rest on, and their confirmations, live in revision-166 tables.
-    # Who made a confirmation is a revision-167 column.
-    _min_required_revision = KNOWLEDGE_CONFIRMER_REVISION
+    # Who made a confirmation is a revision-167 column; check renewals, a revision-168 table.
+    _min_required_revision = KNOWLEDGE_CHECK_RENEWALS_REVISION
     # Inspection (`cayu knowledge`) reads through a store whose every transaction is read-only.
     _supports_read_only = True
 
@@ -3284,6 +3289,85 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
             if entry is None:
                 return None
             return await self._load_confirmation(cur, entry.id, entry.revision)
+
+    @runtime_knowledge_operation("modify")
+    async def record_check_renewals(
+        self,
+        entry_id: str,
+        *,
+        expected_revision: int,
+        renewed: Mapping[str, datetime],
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> dict[str, datetime]:
+        scope = self._operation_access_scope(access_scope)
+        clean_id = _knowledge_entry_id(entry_id)
+        _validate_knowledge_revision(expected_revision, "expected_revision")
+        await self._ensure_ready()
+        async with self._connection() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    await _lock_knowledge_entry(cur, clean_id)
+                    current = await self._load_entry(cur, clean_id)
+                    merged = _knowledge_check_renewals(
+                        scope,
+                        clean_id,
+                        current,
+                        expected_revision=expected_revision,
+                        renewed=renewed,
+                        previous=await self._load_check_renewals(cur, clean_id, expected_revision),
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO cayu_knowledge_check_renewals (
+                            entry_id, entry_revision, renewed_json
+                        )
+                        VALUES (%s, %s, %s::jsonb)
+                        ON CONFLICT (entry_id, entry_revision) DO UPDATE SET
+                            renewed_json = EXCLUDED.renewed_json
+                        """,
+                        (clean_id, expected_revision, _renewed_json(merged) or "{}"),
+                    )
+                await conn.commit()
+            except Exception:
+                await conn.rollback()
+                raise
+        return merged
+
+    @runtime_knowledge_operation("read")
+    async def read_check_renewals(
+        self,
+        entry_id: str,
+        *,
+        revision: int | None = None,
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> dict[str, datetime]:
+        scope = self._review_read_access_scope(access_scope)
+        clean_id = _knowledge_entry_id(entry_id)
+        if revision is not None:
+            _validate_knowledge_revision(revision, "revision")
+        await self._ensure_ready()
+        async with self._connection() as conn, conn.cursor() as cur:
+            await _begin_knowledge_read_snapshot(cur)
+            entry = await self._load_entry_in_scope(cur, clean_id, scope, revision=revision)
+            if entry is None:
+                return {}
+            return await self._load_check_renewals(cur, entry.id, entry.revision)
+
+    async def _load_check_renewals(
+        self, cur: Any, entry_id: str, revision: int
+    ) -> dict[str, datetime]:
+        await cur.execute(
+            """
+            SELECT renewed_json
+            FROM cayu_knowledge_check_renewals
+            WHERE entry_id = %s AND entry_revision = %s
+            """,
+            (entry_id, revision),
+        )
+        row = await cur.fetchone()
+        if row is None or row[0] is None:
+            return {}
+        return _knowledge_renewals(_renewed_from_json(row[0]))
 
     @runtime_knowledge_operation("read")
     async def read_changes(
@@ -6982,6 +7066,20 @@ def _basis_json(basis: list[KnowledgeBasisItem]) -> str:
 
 def _confirmer_json(confirmer: KnowledgeConfirmer | None) -> str | None:
     return None if confirmer is None else pg_support._dumps(confirmer.model_dump(mode="json"))
+
+
+def _renewed_json(renewed: Mapping[str, datetime]) -> str | None:
+    if not renewed:
+        return None
+    return pg_support._dumps({check_id: at.isoformat() for check_id, at in sorted(renewed.items())})
+
+
+def _renewed_from_json(value: Any) -> dict[str, Any]:
+    """A confirmation's per-check renewals; empty when it has none (NULL)."""
+
+    if value is None:
+        return {}
+    return json.loads(value) if isinstance(value, str) else dict(value)
 
 
 def _confirmer_from_json(value: Any) -> KnowledgeConfirmer | None:

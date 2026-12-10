@@ -3675,6 +3675,22 @@ class _ScopedKnowledgeStoreHandle:
             return await read(entry_id, **kwargs)
         return await read(entry_id, access_scope=self._access_scope, **kwargs)
 
+    async def read_check_renewals(self, entry_id, **kwargs):
+        read = getattr(self._store, "read_check_renewals", None)
+        if not callable(read):
+            return {}
+        if self._scope_is_store_bound:
+            return await read(entry_id, **kwargs)
+        return await read(entry_id, access_scope=self._access_scope, **kwargs)
+
+    async def record_check_renewals(self, entry_id, **kwargs):
+        record = getattr(self._store, "record_check_renewals", None)
+        if not callable(record):
+            raise NotImplementedError("This knowledge store doesn't record check renewals.")
+        if self._scope_is_store_bound:
+            return await record(entry_id, **kwargs)
+        return await record(entry_id, access_scope=self._access_scope, **kwargs)
+
     async def create_entry(self, entry, chunks=None):
         # Only a correction a knowledge check proposes for review is written this way.
         if self._scope_is_store_bound:

@@ -1358,6 +1358,23 @@ def _raise_revision_44_sqlite_schema_error(name: str) -> NoReturn:
     )
 
 
+def _validate_knowledge_check_renewals_table(connection: sqlite3.Connection) -> None:
+    """Refuse a database at the check-renewals revision that lacks the table this binary
+    reads and writes, rather than failing on every renewal later."""
+
+    found = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'cayu_knowledge_check_renewals'"
+    ).fetchone()
+    if found is None:
+        raise RuntimeError(
+            "The SQLite database is at revision 168 or later but has no "
+            "cayu_knowledge_check_renewals table, which revision 168 creates. Create it "
+            "with the revision-168 DDL in cayu.storage._knowledge_validity_schema, or "
+            "recreate the database."
+        )
+
+
 def _validate_knowledge_publication_access_snapshot_column(
     connection: sqlite3.Connection,
 ) -> None:

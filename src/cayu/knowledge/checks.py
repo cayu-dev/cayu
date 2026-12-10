@@ -47,21 +47,46 @@ by default; ``KnowledgeChecks(unchecked="silent")`` says nothing and
 
 Checks run at two moments, both off until a check is registered: at use, just before
 entries reach the model (``cayu.knowledge.at_use.knowledge_use_notes``), and on a schedule
-through the flag maintenance pass (:func:`knowledge_check_producer`). A revision is fresh,
-and runs no check, while its latest confirmation is younger than the shortest window of
-the checks that apply to it; otherwise every applicable check runs, but for one with an
-open or acknowledged flag of its own on the revision, or a verdict in the same session
-younger than that window. It is confirmed only when every applicable check ran then and
-found it still correct.
+through the flag maintenance pass (:func:`knowledge_check_producer`).
+
+How long "still correct" lasts is each check's freshness (``fresh_for``). By default a
+plain check is cheap, comparing what the revision rests on with the source, so it runs on
+every use (``EVERY_USE``), but not again while the revision was confirmed within
+``plain_floor`` (a minute; an hour on a scheduled pass).
+An agent's recheck (``cayu.knowledge.agent_checks``) is costly, so it runs only when what
+the revision rests on changed (``UNTIL_CHANGED``): the plain checks run first, and when
+nothing is new and every fingerprinted item the recheck looks at was just refreshed to the
+fingerprint recorded, the confirmation stands for the recheck. Only that positive evidence
+counts: a revision whose items no plain check refreshed can't be seen to change, and a
+recheck there stands in the session that ran it for up to a day, and while the confirmation is
+younger than ``unwatched_floor`` (an hour; a day on a scheduled pass, or at use for a
+recheck that doesn't run at use). A recheck never reruns within ``recheck_floor`` (ten
+minutes) of the stored confirmation (one that can't tell writes none, so it may run again
+on the next use); a change seen within it marks the revision "Not
+checked" until the recheck may run. An explicit ``EVERY_USE`` runs on every use, with no
+floor. A ``timedelta`` (the registry's or the check's) keeps a time window instead, of at
+most that long: a revision is fresh, and runs none of the checks with a window, while its
+latest confirmation is younger than the shortest window; a verdict in the same session
+younger than that window stands too. A change runs every check that watches it, though:
+one spared by its window (or the plain floor, or the session's memory) whose watched
+kind (``basis_kinds``) any check that ran just saw change runs in the same record, until
+nothing new wakes. One with no ``basis_kinds`` keeps its pure time window. A stored
+fingerprint moves only once every check watching it judged the change, and a change one
+of them hasn't judged is always visible (the entry isn't shown as checked) and always due
+(that check runs on the next use, whatever its window or floor). A check with an open or acknowledged flag of its own on the
+revision isn't rerun at use. A revision is confirmed only when every applicable check ran
+then and found it still correct, or stands.
 
 At use the model waits for the verdicts by default. With ``while_rechecking="proceed"`` it
 is shown the entry at once, marked as being rechecked, and the check finishes in the
-background; its verdict is recorded the same way, for later uses to see.
+background; its verdict is recorded the same way, for later uses to see. The floors decide
+whether a check runs at all, before it is started either way.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import inspect
 import logging
@@ -69,12 +94,20 @@ import random
 import re
 import threading
 from collections import Counter, OrderedDict
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
@@ -153,11 +186,42 @@ KnowledgeWrongHandling = Literal["propose", "correct", "withhold"]
 #: Whether the model waits for a check at use, or is shown the entry marked as being
 #: rechecked and carries on while the check finishes in the background.
 KnowledgeWhileRechecking = Literal["wait", "proceed"]
-#: A freshness that reruns a check on every use.
+#: A freshness that reruns a check on every use. The default for a plain check.
 EVERY_USE: Literal["every_use"] = "every_use"
+#: A freshness under which a check's "still correct" lasts until what the revision rests
+#: on changes, as the ``EVERY_USE`` checks see it. The default for an agent's recheck.
+UNTIL_CHANGED: Literal["until_changed"] = "until_changed"
 
-#: How long a confirmation spares a revision from being rechecked, across sessions.
-DEFAULT_KNOWLEDGE_CHECK_FRESHNESS = timedelta(hours=1)
+#: ``plain_floor``: how long a confirmation (or, in this process, plain checks that just
+#: found nothing changed) spares a revision's plain checks that set no freshness, at use.
+DEFAULT_PLAIN_FLOOR = timedelta(seconds=60)
+#: ``recheck_floor``: least time after a confirmation before an ``UNTIL_CHANGED`` check on
+#: that revision runs again, counted from the stored confirmation. A recheck that can't
+#: tell writes no confirmation, so it may run again on the next use.
+DEFAULT_RECHECK_FLOOR = timedelta(minutes=10)
+#: ``unwatched_floor``: for a revision whose change no plain check can show, how long a
+#: confirmation spares an ``UNTIL_CHANGED`` check at use, across sessions.
+DEFAULT_UNWATCHED_FLOOR = timedelta(hours=1)
+#: The plain floor on a scheduled pass: use covers the entries people use.
+_PLAIN_FLOOR_SCHEDULED = timedelta(hours=1)
+#: The unwatched floor on a scheduled pass, and at use for a recheck that doesn't run at
+#: use: sized for a model run per entry.
+_UNWATCHED_FLOOR_SCHEDULED = timedelta(days=1)
+#: At use, a plain check that couldn't run (no slot, out of time) on a revision confirmed
+#: within this doesn't mark it "Not checked".
+_NOT_RUN_GRACE = timedelta(hours=1)
+#: With no notice store, how long a wrong verdict a recheck left running kept spares the
+#: check that found it, on the default freshness or a recheck: nothing else settles it.
+_KEPT_WRONG_FOR = timedelta(hours=1)
+#: A plain-only confirmation with unchanged fingerprints isn't rewritten until it is this
+#: old (an explicit ``EVERY_USE`` keeps ``CONFIRMATION_REWRITE_SECONDS``).
+_PLAIN_REWRITE_SECONDS = 3600.0
+#: A fingerprint that changes again within this of a confirmation is logged once: a
+#: source whose fingerprint changes on every read reruns the recheck every
+#: ``recheck_floor``.
+NOISY_FINGERPRINT_SECONDS = 300.0
+#: Most revisions kept per process for "plain checks just found nothing changed".
+MAX_REMEMBERED_WATCHED = 4096
 #: How long the model waits, in total, for the checks on one result.
 DEFAULT_KNOWLEDGE_CHECK_DEADLINE_SECONDS = 2.0
 #: How long one check may take on one revision.
@@ -336,6 +400,10 @@ class KnowledgeCheckVerdict(BaseModel):
 
 
 CANNOT_TELL = KnowledgeCheckVerdict.cannot_tell()
+#: Can't tell because the check never ran to the end: no slot, too late to start, or out
+#: of time. Kept apart (by identity) from a check that ran and couldn't tell, so it isn't
+#: taken for news about the source.
+_NOT_RUN = KnowledgeCheckVerdict(outcome="cannot_tell")
 
 
 @dataclass(frozen=True)
@@ -356,7 +424,7 @@ class KnowledgeCheckSubject:
 
 #: An async check: called with the subject, it returns an awaitable of the verdict.
 KnowledgeCheckFunction = Callable[[KnowledgeCheckSubject], Awaitable[KnowledgeCheckVerdict]]
-KnowledgeCheckFreshness = timedelta | Literal["every_use"]
+KnowledgeCheckFreshness = timedelta | Literal["every_use", "until_changed"]
 
 
 #: One run of a check: the check's id, the exact revision, and the store and access scope
@@ -436,8 +504,18 @@ def _string_set(value: object, field_name: str) -> frozenset[str] | None:
 def _freshness(value: object, field_name: str) -> KnowledgeCheckFreshness:
     if value == EVERY_USE:
         return EVERY_USE
+    if value == UNTIL_CHANGED:
+        return UNTIL_CHANGED
     if not isinstance(value, timedelta) or value < timedelta(0):
-        raise ValueError(f"{field_name} must be a non-negative timedelta or 'every_use'.")
+        raise ValueError(
+            f"{field_name} must be a non-negative timedelta, 'every_use' or 'until_changed'."
+        )
+    return value
+
+
+def _window_length(value: object, field_name: str) -> timedelta:
+    if not isinstance(value, timedelta) or value < timedelta(0):
+        raise ValueError(f"{field_name} must be a non-negative timedelta.")
     return value
 
 
@@ -468,9 +546,12 @@ class KnowledgeCheck:
     It runs only on active entries it applies to: in ``namespaces``, of ``entry_kinds``,
     resting on at least one item of ``basis_kinds`` (each ``None`` for any), and passing
     ``applies``. An entry without a basis is skipped unless ``without_basis`` is set.
-    ``timeout_seconds`` and ``fresh_for`` override the registry's for this check, and so
-    does ``while_rechecking``: a cheap check can keep the model waiting for its verdict
-    while a slow one lets it proceed.
+    ``timeout_seconds``, ``fresh_for`` and ``while_rechecking`` override the registry's
+    for this check: a cheap check can keep the model waiting for its verdict while a slow
+    one lets it proceed. With no ``fresh_for`` set, a plain check runs on every use
+    (``EVERY_USE``) and an agent's recheck only when what the revision rests on changed
+    (``UNTIL_CHANGED``). Give a plain check that is costly to run
+    ``fresh_for=UNTIL_CHANGED`` to treat it as a recheck.
     ``at_use_wait_seconds`` is how long a result waits for this check at use, from when
     its checks start, in place of the registry's ``deadline_seconds`` (at most
     ``MAX_KNOWLEDGE_CHECK_AT_USE_WAIT_SECONDS``): for a check, such as an agent's, that
@@ -620,11 +701,27 @@ class KnowledgeChecks:
     ``at_use`` runs them just before entries reach the model; turn it off to keep only the
     scheduled pass. ``unchecked`` is what the model sees for an entry no check could judge
     just now: ``"mark"`` (a "Not checked" line), ``"silent"`` or ``"withhold"`` (the entry is
-    listed without its text). ``fresh_for`` is how long a confirmation spares a revision
-    from being rechecked across sessions (``"every_use"`` to always recheck);
+    listed without its text). ``fresh_for`` is how long a confirmation spares the checks
+    that don't set their own: ``None`` (the default) picks by check, ``EVERY_USE`` for a
+    plain check and ``UNTIL_CHANGED`` for an agent's recheck; a ``timedelta`` or either
+    value applies to all of them, except that ``EVERY_USE`` never applies to an agent's
+    recheck, which keeps ``UNTIL_CHANGED``. The floors bound how often the default
+    freshness runs checks, each counted from the revision's stored confirmation:
+    ``plain_floor`` spares plain checks that set no freshness, at use (an explicit
+    ``EVERY_USE`` is never spared; a scheduled pass uses an hour); ``recheck_floor`` is
+    the least time after a confirmation before an ``UNTIL_CHANGED`` check runs again (one
+    that can't tell writes no confirmation, so it may run again on the next use);
+    ``unwatched_floor``
+    spares one at use on a revision whose change no plain check can show (a day on a
+    scheduled pass). The module docstring says when each runs.
     ``deadline_seconds`` bounds the wait for one result, ``check_timeout_seconds`` one check
     on one revision, and ``max_concurrency`` the checks this registry runs at once in the
-    whole process (beyond it a check waits for a slot until its deadline). ``exempt_kinds``
+    whole process (beyond it a check waits for a slot until its deadline). The
+    ``UNTIL_CHANGED`` checks one revision needs run as a group, so their verdicts land in
+    one record: slots for all of them are taken at once, or none. More of them than
+    ``max_concurrency`` on every revision they may share (no ``applies``, ``namespaces``
+    or ``entry_kinds`` of their own) is refused when they are registered; a larger group
+    found at use is logged once and takes turns in every slot there is. ``exempt_kinds``
     and ``exempt`` keep entries out of every check on every trigger, and
     ``exempt_at_use`` only at use (:meth:`is_exempt`). ``clock`` is the runner's time, which
     confirmations are recorded at. :meth:`close` stops new checks; ``CayuApp.aclose`` calls
@@ -665,7 +762,10 @@ class KnowledgeChecks:
         unchecked: KnowledgeUncheckedDisplay = "mark",
         wrong: KnowledgeWrongHandling = "propose",
         while_rechecking: KnowledgeWhileRechecking = "wait",
-        fresh_for: KnowledgeCheckFreshness = DEFAULT_KNOWLEDGE_CHECK_FRESHNESS,
+        fresh_for: KnowledgeCheckFreshness | None = None,
+        plain_floor: timedelta = DEFAULT_PLAIN_FLOOR,
+        recheck_floor: timedelta = DEFAULT_RECHECK_FLOOR,
+        unwatched_floor: timedelta = DEFAULT_UNWATCHED_FLOOR,
         deadline_seconds: float = DEFAULT_KNOWLEDGE_CHECK_DEADLINE_SECONDS,
         check_timeout_seconds: float = DEFAULT_KNOWLEDGE_CHECK_TIMEOUT_SECONDS,
         max_concurrency: int = DEFAULT_KNOWLEDGE_CHECK_CONCURRENCY,
@@ -698,7 +798,26 @@ class KnowledgeChecks:
         self.wrong: KnowledgeWrongHandling = wrong
         self.while_rechecking = _while_rechecking(while_rechecking)
         _refuse_proceeding_withheld(unchecked, self.while_rechecking)
-        self.fresh_for = _freshness(fresh_for, "fresh_for")
+        self.fresh_for: KnowledgeCheckFreshness | None = (
+            None if fresh_for is None else _freshness(fresh_for, "fresh_for")
+        )
+        self.plain_floor = _window_length(plain_floor, "plain_floor")
+        self.recheck_floor = _window_length(recheck_floor, "recheck_floor")
+        self.unwatched_floor = _window_length(unwatched_floor, "unwatched_floor")
+        # Revisions whose plain checks just found nothing changed, in this process, by the
+        # store and scope read through (``_reader_identity``): they spare the plain checks
+        # for ``plain_floor`` where no confirmation was written (a recheck's confirmation
+        # that stands isn't rewritten).
+        self._watched_at: OrderedDict[
+            tuple[tuple[int, str | None], KnowledgeRevisionRef], datetime
+        ] = OrderedDict()
+        # Checks a withheld change is waiting on (_owe_watchers), by the same key: due on
+        # the next use or pass, whatever their window or floor, until they judge it.
+        self._owed: OrderedDict[
+            tuple[tuple[int, str | None], KnowledgeRevisionRef], frozenset[str]
+        ] = OrderedDict()
+        self._noisy_warned: set[tuple[str, str, str]] = set()
+        self._group_warned = False
         self.deadline_seconds = _seconds(
             deadline_seconds, "deadline_seconds", maximum=MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS
         )
@@ -753,6 +872,22 @@ class KnowledgeChecks:
                 raise ValueError(
                     f"Reason {reason!r} belongs to both {self._owners[reason]!r} and {check.id!r}."
                 )
+        # Rechecks that apply wherever their basis kinds do may all apply to one revision
+        # (it can rest on an item of every kind), and run there as one group.
+        everywhere = [
+            known
+            for known in [*self._checks.values(), check]
+            if self._fresh_for(known) == UNTIL_CHANGED
+            and known.applies is None
+            and known.namespaces is None
+            and known.entry_kinds is None
+        ]
+        if len(everywhere) > self.max_concurrency:
+            raise ValueError(
+                f"{len(everywhere)} until-changed checks may apply to one revision, where they "
+                f"run together, but max_concurrency is {self.max_concurrency}: raise "
+                "max_concurrency, or narrow where they apply."
+            )
         self._checks[check.id] = check
         for reason in check.reasons:
             self._owners[reason] = check.id
@@ -803,7 +938,283 @@ class KnowledgeChecks:
         return False
 
     def _fresh_for(self, check: KnowledgeCheck) -> KnowledgeCheckFreshness:
-        return self.fresh_for if check.fresh_for is None else check.fresh_for
+        if check.fresh_for is not None:
+            return check.fresh_for
+        agent = _is_agent_recheck(check)
+        if self.fresh_for is not None and not (agent and self.fresh_for == EVERY_USE):
+            return self.fresh_for
+        return UNTIL_CHANGED if agent else EVERY_USE
+
+    def _plain_default(self, check: KnowledgeCheck) -> bool:
+        """Whether ``check`` runs on every use only by default, so the plain floors spare
+        it: a plain check with no freshness of its own, in a registry with none."""
+
+        return check.fresh_for is None and self.fresh_for is None and not _is_agent_recheck(check)
+
+    def _until_changed(self, checks: Iterable[KnowledgeCheck]) -> list[KnowledgeCheck]:
+        return [check for check in checks if self._fresh_for(check) == UNTIL_CHANGED]
+
+    @staticmethod
+    def _renewed_at(check: KnowledgeCheck, validity: KnowledgeValidity) -> datetime | None:
+        """When ``check`` last found the revision still correct, as far as is recorded:
+        its own renewal (``read_check_renewals``) or the real confirmation's time,
+        whichever is later. Each check's freshness counts from this."""
+
+        own = validity.renewed.get(check.id)
+        confirmed = validity.last_confirmed_at
+        if own is None or confirmed is None:
+            return own or confirmed
+        return max(own, confirmed)
+
+    def _plain_renewed_at(
+        self, applicable: Iterable[KnowledgeCheck], validity: KnowledgeValidity
+    ) -> datetime | None:
+        """When the plain checks on the default freshness were last all renewed: the
+        earliest of their renewals, or the confirmation's time when none applies."""
+
+        times = [
+            self._renewed_at(check, validity) for check in applicable if self._plain_default(check)
+        ]
+        if not times:
+            return validity.last_confirmed_at
+        if any(at is None for at in times):
+            return None
+        return min(at for at in times if at is not None)
+
+    def _windowed_renewed_at(
+        self, windowed: Iterable[KnowledgeCheck], validity: KnowledgeValidity
+    ) -> datetime | None:
+        """When the checks with a window were last all renewed: the earliest of their
+        renewals, as one window decision covers them."""
+
+        times = [self._renewed_at(check, validity) for check in windowed]
+        if not times or any(at is None for at in times):
+            return None
+        return min(at for at in times if at is not None)
+
+    def _renewal_current(
+        self, check: KnowledgeCheck, validity: KnowledgeValidity, now: datetime
+    ) -> bool:
+        """Whether ``check``'s recorded renewal is recent enough that a renewal with
+        nothing changed needn't be written again: an hour for a plain check on the
+        default freshness, ``CONFIRMATION_REWRITE_SECONDS`` for an explicit
+        ``EVERY_USE``; a check with a window, or a recheck, records each run."""
+
+        if self._plain_default(check):
+            seconds = _PLAIN_REWRITE_SECONDS
+        elif self._fresh_for(check) == EVERY_USE:
+            seconds = CONFIRMATION_REWRITE_SECONDS
+        else:
+            return False
+        return self._within(self._renewed_at(check, validity), timedelta(seconds=seconds), now)
+
+    def _recently_watched(
+        self,
+        identity: tuple[int, str | None] | None,
+        ref: KnowledgeRevisionRef,
+        renewed_at: datetime | None,
+        floor: timedelta,
+        now: datetime,
+    ) -> bool:
+        """Whether the plain checks were renewed within ``floor`` (``renewed_at``, from
+        :meth:`_plain_renewed_at`), or found nothing changed within it in this process,
+        read through the store and scope ``identity`` names (``_reader_identity``)."""
+
+        if self._within(renewed_at, floor, now):
+            return True
+        self._purge_freed()
+        if identity is None:
+            return False
+        key = (identity, ref)
+        seen = self._watched_at.get(key)
+        if seen is None:
+            return False
+        if not self._within(seen, floor, now):
+            del self._watched_at[key]
+            return False
+        return True
+
+    def _owed_checks(
+        self, identity: tuple[int, str | None] | None, ref: KnowledgeRevisionRef
+    ) -> frozenset[str]:
+        """The checks a withheld change on ``ref`` waits on, read through ``identity``."""
+
+        self._purge_freed()
+        if identity is None:
+            return frozenset()
+        return self._owed.get((identity, ref), frozenset())
+
+    def _owe(
+        self,
+        identity: tuple[int, str | None] | None,
+        ref: KnowledgeRevisionRef,
+        owed: Iterable[str],
+        settled: Iterable[str],
+    ) -> None:
+        """Make ``owed`` due on ``ref`` and drop ``settled`` (those that judged it)."""
+
+        self._purge_freed()
+        if identity is None:
+            return
+        key = (identity, ref)
+        now_owed = (self._owed.get(key, frozenset()) - frozenset(settled)) | frozenset(owed)
+        if not now_owed:
+            self._owed.pop(key, None)
+            return
+        self._owed[key] = now_owed
+        self._owed.move_to_end(key)
+        while len(self._owed) > MAX_REMEMBERED_WATCHED:
+            self._owed.popitem(last=False)
+
+    def _watched_now(
+        self, identity: tuple[int, str | None], ref: KnowledgeRevisionRef, now: datetime
+    ) -> None:
+        self._purge_freed()
+        key = (identity, ref)
+        self._watched_at[key] = now
+        self._watched_at.move_to_end(key)
+        while len(self._watched_at) > MAX_REMEMBERED_WATCHED:
+            self._watched_at.popitem(last=False)
+
+    def _recheck_standing(
+        self,
+        check: KnowledgeCheck,
+        validity: KnowledgeValidity,
+        *,
+        refreshed: Mapping[tuple[str, str], str | None],
+        news: bool,
+        shown_wrong: bool,
+        recent: bool,
+        not_run: Sequence[KnowledgeCheck],
+        trigger: KnowledgeCheckTrigger,
+        now: datetime,
+    ) -> Literal["run", "stands", "spared", "held"]:
+        """The one decision for an ``UNTIL_CHANGED`` check without a flag of its own on
+        the revision, at use and on a scheduled pass alike. ``shown_wrong``: a plain
+        check's open, unacknowledged flag in the notice store is shown (or found again
+        with nothing new); a recheck could neither clear it nor confirm the revision,
+        whatever changed, so none is paid for until that flag is settled. With no notice
+        store nothing settles a flag, so the caller never passes it. Otherwise
+        :meth:`_until_changed_standing`."""
+
+        if shown_wrong and not news:
+            return "spared"
+        return self._until_changed_standing(
+            check,
+            validity,
+            refreshed=refreshed,
+            news=news,
+            recent=recent,
+            not_run=not_run,
+            trigger=trigger,
+            now=now,
+        )
+
+    def _until_changed_standing(
+        self,
+        check: KnowledgeCheck,
+        validity: KnowledgeValidity,
+        *,
+        refreshed: Mapping[tuple[str, str], str | None],
+        news: bool,
+        recent: bool,
+        not_run: Sequence[KnowledgeCheck] = (),
+        trigger: KnowledgeCheckTrigger,
+        now: datetime,
+    ) -> Literal["run", "stands", "spared", "held"]:
+        """Whether an ``UNTIL_CHANGED`` check without a flag of its own on the revision
+        runs, from what the plain checks that ran just now found: ``refreshed``, the
+        fingerprints they refreshed while finding it still correct, ``news``, whether any
+        of them found it wrong anew or ran and couldn't tell, and ``not_run``, those that
+        never ran (no slot, out of time).
+
+        ``"stands"``: the revision is confirmed, nothing is new, and every fingerprinted
+        item the check looks at (its ``basis_kinds``) was refreshed just now to the
+        fingerprint recorded; that counts as the check saying still correct. Positive
+        evidence only: a plain check that passed without refreshing an item shows nothing
+        about it, and the revision is then unwatched for this check.
+        ``"spared"``: it doesn't run and doesn't count toward a new confirmation, so the
+        time isn't reset: the revision was confirmed (or watched) within the plain floor
+        (``recent``); a plain check covering an item it lacks evidence for never ran, so
+        nothing is known either way; or the stored confirmation is younger than
+        ``recheck_floor``, or, unwatched, younger than the unwatched floor.
+        ``"held"``: something changed, but the last recheck is younger than
+        ``recheck_floor``; it doesn't run, and at use the revision is marked not checked.
+        At use, the session's own verdict is looked at before this."""
+
+        confirmed_at = self._renewed_at(check, validity)
+        if confirmed_at is None:
+            return "run"
+        items = [
+            item
+            for item in validity.basis
+            if item.fingerprint is not None
+            and (check.basis_kinds is None or item.kind in check.basis_kinds)
+        ]
+        keys = [(item.kind, item.reference) for item in items]
+        changed = news or any(
+            key in refreshed and refreshed[key] != item.fingerprint
+            for key, item in zip(keys, items, strict=True)
+        )
+        if recent and not changed:
+            # A change an explicit EVERY_USE check saw within the floor still counts.
+            return "spared"
+        if not changed:
+            unseen = [item for item, key in zip(items, keys, strict=True) if key not in refreshed]
+            if items and not unseen:
+                return "stands"
+            if any(
+                plain.basis_kinds is None or item.kind in plain.basis_kinds
+                for item in unseen
+                for plain in not_run
+            ):
+                return "spared"
+        if self._within(confirmed_at, self.recheck_floor, now):
+            return "held" if changed else "spared"
+        if changed:
+            return "run"
+        floor = (
+            self.unwatched_floor
+            if trigger == "at_use" and _runs_at_use(check)
+            else _UNWATCHED_FLOOR_SCHEDULED
+        )
+        return "spared" if self._within(confirmed_at, floor, now) else "run"
+
+    def _warn_if_noisy(
+        self,
+        validity: KnowledgeValidity,
+        verdicts: Iterable[KnowledgeCheckVerdict],
+        now: datetime,
+    ) -> None:
+        """Log once per item when a fingerprint changed since a confirmation only minutes
+        old: a source whose fingerprint changes on every read (a timestamped hash) makes
+        every use look like a change."""
+
+        last = validity.last_confirmed_at
+        if last is None or now - min(last, now) >= timedelta(seconds=NOISY_FINGERPRINT_SECONDS):
+            return
+        stored = {(item.kind, item.reference): item.fingerprint for item in validity.basis}
+        for verdict in verdicts:
+            if verdict.outcome != "still_correct":
+                continue
+            for refresh in verdict.refreshed:
+                key = (refresh.kind, refresh.reference)
+                if key not in stored or stored[key] in (None, refresh.fingerprint):
+                    continue
+                warned = (validity.entry_id, refresh.kind, refresh.reference)
+                if warned in self._noisy_warned:
+                    continue
+                if len(self._noisy_warned) < MAX_REMEMBERED_WATCHED:
+                    self._noisy_warned.add(warned)
+                _LOG.warning(
+                    "The fingerprint of %s %r under %s changed again within %d minutes of "
+                    "a confirmation. If it changes without the source changing, each use "
+                    "looks like a change, and rechecks run again once recheck_floor has passed.",
+                    refresh.kind,
+                    refresh.reference,
+                    validity.entry_id,
+                    int(NOISY_FINGERPRINT_SECONDS // 60),
+                )
 
     def _timeout(self, check: KnowledgeCheck) -> float:
         return (
@@ -834,17 +1245,42 @@ class KnowledgeChecks:
             self._in_flight[key] += 1
         return functools.partial(self._land, key)
 
-    def _claim(self, key: _RunKey | None) -> Callable[[], None] | None:
-        """Like :meth:`_fly`, but ``None`` when a run of that check on that revision is in
-        flight already. A run with no key is never found in flight."""
+    def _claim(self, keys: Iterable[_RunKey | None]) -> Callable[[], None] | None:
+        """Like :meth:`_fly` for every key at once, but ``None`` when a run of any of them
+        is in flight already: a group in flight counts for every check in it. A run with
+        no key is never found in flight."""
 
-        if key is None:
-            return _nothing
+        counted = [key for key in keys if key is not None]
         with self._flight_lock:
-            if self._in_flight[key]:
+            if any(self._in_flight[key] for key in counted):
                 return None
-            self._in_flight[key] += 1
-        return functools.partial(self._land, key)
+            for key in counted:
+                self._in_flight[key] += 1
+
+        def land() -> None:
+            for key in counted:
+                self._land(key)
+
+        return land
+
+    def _group_slots(self, size: int, scheduled: bool) -> int:
+        """The slots a group of ``size`` checks takes together: one each, or, when there
+        aren't that many, every slot there is (the scheduled share for scheduled work), in
+        which its checks take turns. A group larger than ``max_concurrency`` is a
+        configuration registration couldn't refuse; it is logged once."""
+
+        limit = self._scheduled_slots.limit if scheduled else self.max_concurrency
+        if size <= limit:
+            return size
+        if size > self.max_concurrency and not self._group_warned:
+            self._group_warned = True
+            _LOG.warning(
+                "%d knowledge checks run together on one revision, more than max_concurrency "
+                "(%d): they take turns in the slots there are, so each waits longer.",
+                size,
+                self.max_concurrency,
+            )
+        return limit
 
     def _land(self, key: _RunKey) -> None:
         with self._flight_lock:
@@ -865,6 +1301,10 @@ class KnowledgeChecks:
             key for key in self._session_verdicts if not STORE_TOKENS.live(_token_of(key[1]))
         ]:
             del self._session_verdicts[session_key]
+        for watched in [key for key in self._watched_at if not STORE_TOKENS.live(key[0][0])]:
+            del self._watched_at[watched]
+        for owed in [key for key in self._owed if not STORE_TOKENS.live(key[0][0])]:
+            del self._owed[owed]
 
     def _kept_wrong(self, key: _RunKey | None) -> _Remembered | None:
         self._purge_freed()
@@ -915,12 +1355,12 @@ class KnowledgeChecks:
         )
 
     def _windowed(self, checks: Iterable[KnowledgeCheck]) -> list[KnowledgeCheck]:
-        return [check for check in checks if self._fresh_for(check) != EVERY_USE]
+        return [check for check in checks if isinstance(self._fresh_for(check), timedelta)]
 
     def _window(self, applicable: Iterable[KnowledgeCheck]) -> timedelta | None:
         """How long a revision these checks apply to stays fresh: the shortest window
-        among those that have one (``EVERY_USE`` checks run each time on their own), or
-        ``None`` when none has one."""
+        among those that have one (``EVERY_USE`` checks run each time on their own, and
+        ``UNTIL_CHANGED`` ones when it changed), or ``None`` when none has one."""
 
         shortest: timedelta | None = None
         for check in self._windowed(applicable):
@@ -943,20 +1383,35 @@ class KnowledgeChecks:
         ref: KnowledgeRevisionRef,
         window: timedelta | None,
         now: datetime,
+        basis: _BasisSeen | None = None,
         *,
         reader: Any,
     ) -> _Remembered | None:
-        """This session's verdict, while it is younger than the revision's window."""
+        """This session's verdict, while it is younger than the revision's window; for an
+        ``UNTIL_CHANGED`` check, while what the revision rests on is as it was then
+        (``basis``, the fingerprints seen now) and for at most a day."""
 
         self._purge_freed()
         run = _run_key(check, ref, reader)
-        if session_id is None or window is None or run is None:
+        until_changed = self._fresh_for(check) == UNTIL_CHANGED
+        if session_id is None or run is None or (window is None and not until_changed):
             return None
         key = (session_id, run)
         found = self._session_verdicts.get(key)
         if found is None:
             return None
-        if not self._within(found.at, window, now):
+        # Sessions can run for months: an UNTIL_CHANGED verdict also lapses after a day,
+        # the same ceiling a recheck that doesn't run at use has.
+        # A wrong one lapses after an hour, as a wrong verdict a recheck left running keeps.
+        if (
+            (
+                found.basis != basis
+                or not self._within(found.at, _UNWATCHED_FLOOR_SCHEDULED, now)
+                or (found.flag is not None and not self._within(found.at, _KEPT_WRONG_FOR, now))
+            )
+            if until_changed
+            else not self._within(found.at, window, now)
+        ):
             del self._session_verdicts[key]
             return None
         self._session_verdicts.move_to_end(key)
@@ -999,12 +1454,18 @@ class KnowledgeCheckHealth:
     rechecking: int
 
 
+#: The fingerprints of what a revision rests on, by kind and reference, as one use saw them.
+_BasisSeen = tuple[tuple[tuple[str, str], str | None], ...]
+
+
 @dataclass(frozen=True)
 class _Remembered:
     #: When the check gave the verdict.
     at: datetime
     #: The flag a wrong verdict raised (or would have, without a notice store).
     flag: KnowledgeFlag | None = None
+    #: For an ``UNTIL_CHANGED`` check, the fingerprints the verdict was given with.
+    basis: _BasisSeen | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1159,6 +1620,18 @@ class _ScopedReader:
             raise NotImplementedError("This knowledge store doesn't record confirmations.")
         return await confirm(entry_id, access_scope=self._scope, **kwargs)
 
+    async def read_check_renewals(self, entry_id: str, *, revision: int | None = None) -> Any:
+        read = getattr(self._store, "read_check_renewals", None)
+        if not callable(read):
+            return {}
+        return await read(entry_id, revision=revision, access_scope=self._scope)
+
+    async def record_check_renewals(self, entry_id: str, **kwargs: Any) -> Any:
+        record = getattr(self._store, "record_check_renewals", None)
+        if not callable(record):
+            raise NotImplementedError("This knowledge store doesn't record check renewals.")
+        return await record(entry_id, access_scope=self._scope, **kwargs)
+
     async def create_entry(self, entry: Any, chunks: Any = None) -> Any:
         return await self._store.create_entry(entry, chunks, access_scope=self._scope)
 
@@ -1212,6 +1685,20 @@ class _LimitedReader:
         async with self._limit:
             return await confirm(entry_id, **kwargs)
 
+    async def read_check_renewals(self, entry_id: str, **kwargs: Any) -> Any:
+        read = getattr(self._knowledge, "read_check_renewals", None)
+        if not callable(read):
+            return {}
+        async with self._limit:
+            return await read(entry_id, **kwargs)
+
+    async def record_check_renewals(self, entry_id: str, **kwargs: Any) -> Any:
+        record = getattr(self._knowledge, "record_check_renewals", None)
+        if not callable(record):
+            raise NotImplementedError("This knowledge store doesn't record check renewals.")
+        async with self._limit:
+            return await record(entry_id, **kwargs)
+
     async def create_entry(self, entry: Any, chunks: Any = None) -> Any:
         async with self._limit:
             return await self._knowledge.create_entry(entry, chunks)
@@ -1256,6 +1743,33 @@ def _is_async(function: Any) -> bool:
     )
 
 
+def _is_agent_recheck(check: KnowledgeCheck) -> bool:
+    # Imported here: the agent checks build on this module.
+    from cayu.knowledge.agent_checks import AgentRecheck
+
+    return isinstance(check.run, AgentRecheck)
+
+
+def _runs_at_use(check: KnowledgeCheck) -> bool:
+    """Whether ``check`` can judge a revision at use: an agent's recheck the application
+    didn't turn on at use counts as can't tell there without starting a run."""
+
+    return not _is_agent_recheck(check) or getattr(check.run, "at_use", None) is not None
+
+
+def _basis_seen(
+    validity: KnowledgeValidity, verdicts: Iterable[KnowledgeCheckVerdict] = ()
+) -> _BasisSeen:
+    """The fingerprints of what the revision rests on: as last confirmed, with those the
+    still-correct ``verdicts`` refreshed just now in their place."""
+
+    seen = {(item.kind, item.reference): item.fingerprint for item in validity.basis}
+    for key, fingerprint in _refreshed_now(verdicts).items():
+        if key in seen:
+            seen[key] = fingerprint
+    return tuple(sorted(seen.items(), key=lambda item: item[0]))
+
+
 async def _call(check: KnowledgeCheck, subject: KnowledgeCheckSubject) -> Any:
     result = check.run(subject)
     if inspect.isawaitable(result):
@@ -1263,16 +1777,12 @@ async def _call(check: KnowledgeCheck, subject: KnowledgeCheckSubject) -> Any:
     return result
 
 
-def _finished(
-    checks: KnowledgeChecks, check_id: str, scheduled: bool, task: asyncio.Task[Any]
-) -> None:
-    """A check's task ended, however late: give its slots back and consume its outcome. A
-    check its result had stopped waiting for that then failed is logged, as nothing else
-    will see it."""
+def _finished(release: Callable[[], None], check_id: str, task: asyncio.Task[Any]) -> None:
+    """A check's task ended, however late: give its slot back (``release``) and consume
+    its outcome. A check its result had stopped waiting for that then failed is logged,
+    as nothing else will see it."""
 
-    checks._slots.release()
-    if scheduled:
-        checks._scheduled_slots.release()
+    release()
     if task.cancelled():
         return
     error = task.exception()
@@ -1284,86 +1794,130 @@ def _finished(
         )
 
 
-async def _run_check(
+async def _run_group(
     checks: KnowledgeChecks,
-    check: KnowledgeCheck,
+    group: Sequence[KnowledgeCheck],
     subject: KnowledgeCheckSubject,
     *,
     reader: Any,
     deadline: float | None = None,
     wait_until: float | None = None,
-) -> KnowledgeCheckVerdict:
-    """``check``'s verdict on ``subject``; can't tell, logged, when it gets no slot in
-    time, fails, times out, returns something else or names a reason it doesn't own.
+    turns: asyncio.Semaphore | None = None,
+) -> list[KnowledgeCheckVerdict]:
+    """The verdicts of ``group`` on ``subject``, run together: slots for all of them are
+    taken at once (:meth:`KnowledgeChecks._group_slots`), or none, and then each is
+    can't tell without having run. Each is can't tell, logged, when it fails, times out,
+    returns something else or names a reason it doesn't own.
 
-    At use (``deadline`` given, loop time) it waits for a registry slot until the
-    deadline. Scheduled (no ``deadline``) it first takes one of the scheduled slots, at
-    most half of all, then a shared one, waiting at most
-    ``SCHEDULED_KNOWLEDGE_CHECK_SLOT_WAIT_SECONDS`` and never past ``wait_until``. Its own
-    timeout starts once it holds the slot, cut at use to what is left before
-    ``deadline``; with less than ``MIN_KNOWLEDGE_CHECK_SECONDS`` left then, the slots go
-    back and it isn't started. It runs as a task that holds its slots until it ends. When
-    its time is up the task is cancelled and not waited for: the slots come back when it
-    ends, so a check that ignores cancellation keeps them, and shows in
-    ``health().running``, until it does.
+    At use (``deadline`` given, loop time) it waits for the slots until the deadline.
+    Scheduled (no ``deadline``) it first takes as many of the scheduled slots, at most
+    half of all, then shared ones, waiting at most
+    ``SCHEDULED_KNOWLEDGE_CHECK_SLOT_WAIT_SECONDS`` and never past ``wait_until``. Each
+    check's own timeout starts when it gets its turn in the slots (at once, unless the
+    group takes turns in fewer slots than checks), cut at use to what is left before
+    ``deadline``; with less than
+    ``MIN_KNOWLEDGE_CHECK_SECONDS`` left then, the slots go back and none is started.
+    Each runs as a task, and the slots come back as the tasks end, so a check that
+    ignores cancellation keeps its slot, and shows in ``health().running``, until it does.
 
     At use, a check with its own ``at_use_wait_seconds`` has that long from when the
-    result's checks started in place of the registry's ``deadline_seconds``, and takes
-    a scheduled slot first, as scheduled work does, so checks that take that long hold
-    at most the scheduled share and the other checks at use find room.
+    result's checks started in place of the registry's ``deadline_seconds``, and its
+    group takes scheduled slots first, as scheduled work does, so checks that take that
+    long hold at most the scheduled share and the other checks at use find room. Such a
+    group takes none of the result's ``turns``; any other takes one.
     """
 
     loop = asyncio.get_running_loop()
     scheduled = deadline is None
-    if deadline is not None and check.at_use_wait_seconds is not None:
-        deadline += check.at_use_wait_seconds - checks.deadline_seconds
+    if deadline is not None:
+        deadline += max(
+            0.0
+            if check.at_use_wait_seconds is None
+            else check.at_use_wait_seconds - checks.deadline_seconds
+            for check in group
+        )
     # Scheduled work, and checks allowed to wait longer at use, share the scheduled slots.
-    share = scheduled or check.at_use_wait_seconds is not None
+    share = scheduled or any(check.at_use_wait_seconds is not None for check in group)
     until = loop.time() + SCHEDULED_KNOWLEDGE_CHECK_SLOT_WAIT_SECONDS if scheduled else deadline
     assert until is not None
     if wait_until is not None:
         until = min(until, wait_until)
-    got = await _take_slots(checks, share, until)
-    if not got:
-        _LOG.warning(
-            "Knowledge check %r got no slot before its deadline on %s@%d.",
-            check.id,
-            subject.entry.id,
-            subject.entry.revision,
+    size = checks._group_slots(len(group), share)
+    turn = turns if turns is not None and (scheduled or not share) else contextlib.nullcontext()
+    names = ", ".join(repr(check.id) for check in group)
+    async with turn:
+        got = await _take_slots(checks, share, until, size)
+        left = None if deadline is None else deadline - loop.time()
+        if got and left is not None and left < MIN_KNOWLEDGE_CHECK_SECONDS:
+            _give_slots(checks, share, size)
+            got = False
+        if not got:
+            _LOG.warning(
+                "Knowledge check %s got no slot before its deadline on %s@%d.",
+                names,
+                subject.entry.id,
+                subject.entry.revision,
+            )
+            return [_NOT_RUN] * len(group)
+        # Each check's own timeout starts with its turn (_verdict); until then the group
+        # is bounded by the deadline at use, or by its checks' timeouts run back to back.
+        ends = loop.time() + (
+            sum(checks._timeout(check) for check in group) if left is None else left
         )
-        return CANNOT_TELL
-    budget = checks._timeout(check)
-    if deadline is not None:
-        budget = min(budget, deadline - loop.time())
-    if budget < MIN_KNOWLEDGE_CHECK_SECONDS:
-        _give_slots(checks, share)
-        _LOG.warning(
-            "Knowledge check %r got a slot too late to run before its deadline on %s@%d.",
-            check.id,
-            subject.entry.id,
-            subject.entry.revision,
-        )
-        return CANNOT_TELL
-    task = _launch(checks, check, subject, share)
-    landed = checks._fly(_run_key(check, subject.ref, reader))
-    try:
-        return await _verdict(check, subject, task, loop.time() + budget)
-    finally:
-        landed()
+        started = _launch(checks, group, subject, share, size, ends)
+        landings = [checks._fly(_run_key(check, subject.ref, reader)) for check in group]
+        try:
+            return list(await asyncio.gather(*(_verdict(checks, run, subject) for run in started)))
+        finally:
+            for landed in landings:
+                landed()
+
+
+class _Started(NamedTuple):
+    """A check started in its group's slots: its task, when it got its turn there (loop
+    time, set then), and the group's bound on it (loop time)."""
+
+    check: KnowledgeCheck
+    task: asyncio.Task[Any]
+    begun: asyncio.Future[float]
+    ends: float
 
 
 def _launch(
     checks: KnowledgeChecks,
-    check: KnowledgeCheck,
+    group: Sequence[KnowledgeCheck],
     subject: KnowledgeCheckSubject,
     scheduled: bool,
-) -> asyncio.Task[Any]:
-    """Start ``check`` on ``subject`` as a task that holds the slots already taken for it
-    until it ends."""
+    size: int,
+    ends: float,
+) -> list[_Started]:
+    """Start ``group`` on ``subject`` as tasks in the ``size`` slots already taken for
+    it, each check taking its turn at one, within ``ends``. A slot goes back as soon as
+    fewer of the group's tasks are left than slots held, so none is held for nothing."""
 
-    task = asyncio.get_running_loop().create_task(_call(check, subject))
-    task.add_done_callback(functools.partial(_finished, checks, check.id, scheduled))
-    return task
+    turn = asyncio.Semaphore(size)
+    held = {"slots": size, "left": len(group)}
+
+    def ended() -> None:
+        held["left"] -= 1
+        if held["slots"] > held["left"]:
+            held["slots"] -= 1
+            _give_slots(checks, scheduled)
+
+    loop = asyncio.get_running_loop()
+
+    async def call(check: KnowledgeCheck, begun: asyncio.Future[float]) -> Any:
+        async with turn:
+            begun.set_result(loop.time())
+            return await _call(check, subject)
+
+    started = []
+    for check in group:
+        begun: asyncio.Future[float] = loop.create_future()
+        task = loop.create_task(call(check, begun))
+        task.add_done_callback(functools.partial(_finished, ended, check.id))
+        started.append(_Started(check, task, begun, ends))
+    return started
 
 
 def _abandon(task: asyncio.Task[Any]) -> None:
@@ -1373,14 +1927,22 @@ def _abandon(task: asyncio.Task[Any]) -> None:
 
 
 async def _verdict(
-    check: KnowledgeCheck, subject: KnowledgeCheckSubject, task: asyncio.Task[Any], ends: float
+    checks: KnowledgeChecks, run: _Started, subject: KnowledgeCheckSubject
 ) -> KnowledgeCheckVerdict:
-    """The verdict of ``check``'s ``task`` by ``ends`` (loop time); can't tell, logged,
-    when it times out, fails, returns something else or names a reason it doesn't own.
-    The task is cancelled and not waited for once its time is up."""
+    """The verdict of a started check; can't tell, logged, when it times out, fails,
+    returns something else or names a reason it doesn't own. Its own timeout starts when
+    it gets its turn in the group's slots, never past the group's bound (``run.ends``,
+    loop time). The task is cancelled and not waited for once its time is up."""
 
+    check, task, begun, ends = run
     loop = asyncio.get_running_loop()
     try:
+        if not begun.done():
+            await asyncio.wait(
+                {begun, task}, timeout=ends - loop.time(), return_when=asyncio.FIRST_COMPLETED
+            )
+        if begun.done():
+            ends = min(ends, begun.result() + checks._timeout(check))
         done, _ = await asyncio.wait({task}, timeout=ends - loop.time())
     except asyncio.CancelledError:
         _abandon(task)
@@ -1393,7 +1955,7 @@ async def _verdict(
             subject.entry.id,
             subject.entry.revision,
         )
-        return CANNOT_TELL
+        return _NOT_RUN
     if task.cancelled() or task.exception() is not None:
         _LOG.error(
             "Knowledge check %r failed on %s@%d.",
@@ -1415,10 +1977,12 @@ async def _verdict(
     return verdict
 
 
-async def _take_slots(checks: KnowledgeChecks, scheduled: bool, until: float) -> bool:
-    """Take a shared slot, and first a scheduled one for scheduled work, waiting no later
-    than ``until`` (loop time). Always in that order, and a scheduled slot taken is given
-    back on every path that ends without both."""
+async def _take_slots(
+    checks: KnowledgeChecks, scheduled: bool, until: float, count: int = 1
+) -> bool:
+    """Take ``count`` shared slots, and first as many scheduled ones for scheduled work,
+    waiting no later than ``until`` (loop time). Always in that order, and scheduled slots
+    taken are given back on every path that ends without both."""
 
     loop = asyncio.get_running_loop()
 
@@ -1428,23 +1992,48 @@ async def _take_slots(checks: KnowledgeChecks, scheduled: bool, until: float) ->
     if left() < MIN_KNOWLEDGE_CHECK_SECONDS:
         return False
     if not scheduled:
-        return await checks._slots.acquire(left())
-    if not await checks._scheduled_slots.acquire(left()):
+        return await checks._slots.acquire(left(), count)
+    if not await checks._scheduled_slots.acquire(left(), count):
         return False
     try:
-        if await checks._slots.acquire(left()):
+        if await checks._slots.acquire(left(), count):
             return True
     except BaseException:
-        checks._scheduled_slots.release()
+        checks._scheduled_slots.release(count)
         raise
-    checks._scheduled_slots.release()
+    checks._scheduled_slots.release(count)
     return False
 
 
-def _give_slots(checks: KnowledgeChecks, scheduled: bool) -> None:
-    checks._slots.release()
+def _try_slots(checks: KnowledgeChecks, scheduled: bool, count: int) -> bool:
+    """Take ``count`` slots as :func:`_take_slots` does, but only if they are free now."""
+
+    if scheduled and not checks._scheduled_slots.try_acquire(count):
+        return False
+    if checks._slots.try_acquire(count):
+        return True
     if scheduled:
-        checks._scheduled_slots.release()
+        checks._scheduled_slots.release(count)
+    return False
+
+
+def _give_slots(checks: KnowledgeChecks, scheduled: bool, count: int = 1) -> None:
+    checks._slots.release(count)
+    if scheduled:
+        checks._scheduled_slots.release(count)
+
+
+def _groups(
+    checks: KnowledgeChecks, to_run: Sequence[KnowledgeCheck]
+) -> list[list[KnowledgeCheck]]:
+    """``to_run`` as the groups that take their slots together: its ``UNTIL_CHANGED``
+    checks as one, so their verdicts land in one record, and each other check alone."""
+
+    grouped = checks._until_changed(to_run)
+    groups = [[check] for check in to_run if check not in grouped]
+    if grouped:
+        groups.append(grouped)
+    return groups
 
 
 async def _run_checks(
@@ -1457,27 +2046,38 @@ async def _run_checks(
     wait_until: float | None = None,
     turns: asyncio.Semaphore | None = None,
 ) -> list[KnowledgeCheckVerdict]:
-    """Run ``to_run`` on ``subject`` together. ``turns`` is the result's or pass's own cap
-    on its checks waiting for or holding a slot, taken around each check run only, so at
-    most that many of them wait on the shared slots at once. ``reader`` is what the
-    caller reads and records through, which says which runs are the same work.
+    """Run ``to_run`` on ``subject`` together, in ``to_run``'s order: its ``UNTIL_CHANGED``
+    checks as one group, each other check on its own (:func:`_run_group`). ``turns`` is
+    the result's or pass's own cap on its groups waiting for or holding slots, so at most
+    that many of them wait on the shared slots at once. ``reader`` is what the caller
+    reads and records through, which says which runs are the same work.
 
-    At use, a check with its own ``at_use_wait_seconds`` takes no turn: the scheduled
-    slots bound how many of those run, and their waiters hold nothing, so they never use
-    up the turns the result's other checks need. Their number is bounded by the
+    At use, a group with a check with its own ``at_use_wait_seconds`` takes no turn: the
+    scheduled slots bound how many of those run, and their waiters hold nothing, so they
+    never use up the turns the result's other checks need. Their number is bounded by the
     revisions one result checks (``MAX_KNOWLEDGE_CHECKS_PER_USE``) times such checks."""
 
-    async def one(check: KnowledgeCheck) -> KnowledgeCheckVerdict:
-        if turns is None or (deadline is not None and check.at_use_wait_seconds is not None):
-            return await _run_check(
-                checks, check, subject, reader=reader, deadline=deadline, wait_until=wait_until
+    groups = _groups(checks, to_run)
+    found = await asyncio.gather(
+        *(
+            _run_group(
+                checks,
+                group,
+                subject,
+                reader=reader,
+                deadline=deadline,
+                wait_until=wait_until,
+                turns=turns,
             )
-        async with turns:
-            return await _run_check(
-                checks, check, subject, reader=reader, deadline=deadline, wait_until=wait_until
-            )
-
-    return list(await asyncio.gather(*(one(check) for check in to_run)))
+            for group in groups
+        )
+    )
+    verdicts = {
+        check.id: verdict
+        for group, listed in zip(groups, found, strict=True)
+        for check, verdict in zip(group, listed, strict=True)
+    }
+    return [verdicts[check.id] for check in to_run]
 
 
 def _partition(
@@ -1584,27 +2184,32 @@ async def _confirm(
     at: datetime,
     *,
     every_use_only: bool = False,
+    rewrite_seconds: float = CONFIRMATION_REWRITE_SECONDS,
     confirmed_by: KnowledgeConfirmer | None = None,
+    confirmed_at: datetime | None = None,
 ) -> KnowledgeConfirmation | None:
     """Record that the checks found ``validity``'s revision still correct.
 
     For a revision only ``EVERY_USE`` checks apply to (which nothing ever counts as fresh,
     so a confirmation can't make a check be skipped), a write that would change nothing
-    that matters is left out: one confirmed less than ``CONFIRMATION_REWRITE_SECONDS``
-    ago, with the same fingerprints. A changed fingerprint is always written.
+    that matters is left out: one confirmed less than ``rewrite_seconds`` ago
+    (``CONFIRMATION_REWRITE_SECONDS``, or an hour for plain checks on the default
+    freshness), with the same fingerprints. A changed fingerprint is always written.
+    Refreshed items are dated ``at``; the confirmation is dated ``confirmed_at`` when
+    given (to keep an earlier one's time), else ``at``.
     """
 
     confirm = getattr(knowledge, "confirm_entry", None)
     if not callable(confirm):
         return None
     basis = _refreshed_basis(validity, verdicts, at)
-    if every_use_only and _unchanged(validity, basis, at):
+    if every_use_only and _unchanged(validity, basis, at, rewrite_seconds):
         return None
     try:
         return await confirm(
             validity.entry_id,
             expected_revision=validity.entry_revision,
-            confirmed_at=at,
+            confirmed_at=at if confirmed_at is None else confirmed_at,
             basis=basis,
             confirmed_by=confirmed_by,
         )
@@ -1619,6 +2224,289 @@ async def _confirm(
             type(error).__name__,
         )
         return None
+
+
+def _refreshed_now(
+    verdicts: Iterable[KnowledgeCheckVerdict],
+) -> dict[tuple[str, str], str | None]:
+    """The fingerprints still-correct ``verdicts`` refreshed, by kind and reference."""
+
+    refreshed: dict[tuple[str, str], str | None] = {}
+    for verdict in verdicts:
+        if verdict.outcome != "still_correct":
+            continue
+        for refresh in verdict.refreshed:
+            refreshed[(refresh.kind, refresh.reference)] = refresh.fingerprint
+    return refreshed
+
+
+def _changed_kinds(
+    validity: KnowledgeValidity, verdicts: Iterable[KnowledgeCheckVerdict]
+) -> frozenset[str]:
+    """The kinds of the items whose fingerprint the still-correct ``verdicts`` just found
+    changed from the one stored."""
+
+    stored = {(item.kind, item.reference): item.fingerprint for item in validity.basis}
+    return frozenset(
+        key[0]
+        for key, fingerprint in _refreshed_now(verdicts).items()
+        if key in stored and stored[key] != fingerprint
+    )
+
+
+def _watching(
+    checks: KnowledgeChecks, spared: Iterable[KnowledgeCheck], changed: frozenset[str]
+) -> list[KnowledgeCheck]:
+    """The checks spared by their freshness (a window, the plain floor, the session's
+    memory) that watch a kind that just changed: a change runs every check that watches
+    it, so a window means at most that long. One with no ``basis_kinds`` watches nothing
+    and keeps its pure time window."""
+
+    return [
+        check for check in spared if check.basis_kinds is not None and check.basis_kinds & changed
+    ]
+
+
+def _judged_verdicts(
+    verdicts: Sequence[KnowledgeCheckVerdict], unjudged: Sequence[KnowledgeCheck]
+) -> list[KnowledgeCheckVerdict]:
+    """``verdicts`` without the refreshed fingerprints of items a check in ``unjudged``
+    watches (its ``basis_kinds``; every kind for an ``UNTIL_CHANGED`` check with none,
+    and none for any other check with none).
+
+    The one rule for moving a stored fingerprint: it moves only once every applicable
+    check that watches it judged the change in this record, whatever its freshness, by
+    running and finding it still correct, by standing on it unchanged, or through a
+    person's "still correct". One that was held, spared, got no slot or is still running
+    hasn't, so the fingerprint stays as it was, and the change stays visible until it has
+    judged it: a stored fingerprint is never a change some watching check didn't see."""
+
+    if not unjudged:
+        return list(verdicts)
+    if any(check.basis_kinds is None for check in unjudged):
+        kept: frozenset[str] | None = None
+    else:
+        kept = frozenset(kind for check in unjudged for kind in (check.basis_kinds or frozenset()))
+    filtered: list[KnowledgeCheckVerdict] = []
+    for verdict in verdicts:
+        if verdict.outcome != "still_correct" or not verdict.refreshed:
+            filtered.append(verdict)
+            continue
+        refreshed = [
+            refresh
+            for refresh in verdict.refreshed
+            if kept is not None and refresh.kind not in kept
+        ]
+        filtered.append(KnowledgeCheckVerdict.still_correct(refreshed))
+    return filtered
+
+
+def _owe_watchers(
+    checks: KnowledgeChecks,
+    knowledge: Any,
+    validity: KnowledgeValidity,
+    ran: Sequence[tuple[KnowledgeCheck, KnowledgeCheckVerdict]],
+    applicable: Iterable[KnowledgeCheck],
+    judged: Collection[str],
+    flagged: Collection[str] = (),
+) -> bool:
+    """The other half of the invariant (``_judged_verdicts``): a withheld change is always
+    visible and always due. A check that watches a kind ``ran`` just found changed, but
+    didn't judge the change (spared, cut short by the deadline, can't tell, or never
+    started), is owed it: due on the next use or pass, whatever its window or floor, until
+    it judges it; and the caller doesn't show the revision as checked meanwhile (returns
+    ``True``). Kept by the store and scope read through, so it outlives the session.
+    A recheck isn't owed: the change stays stored as unjudged, so it sees it again, within
+    its own floor. Nor is a check whose flag shows: one that found the revision wrong now,
+    or one with an open flag of its own on it (``flagged``, a kept wrong verdict included
+    with no notice store), which is never rerun for a change; such a check drops out of
+    what is owed."""
+
+    changed = _changed_kinds(validity, [verdict for _, verdict in ran])
+    verdicts = {check.id: verdict for check, verdict in ran}
+    owed = [
+        check.id
+        for check in _watching(checks, applicable, changed)
+        if check.id not in judged
+        and check.id not in flagged
+        and checks._fresh_for(check) != UNTIL_CHANGED
+        and getattr(verdicts.get(check.id), "outcome", None) != "wrong"
+    ]
+    ref = KnowledgeRevisionRef(entry_id=validity.entry_id, revision=validity.entry_revision)
+    checks._owe(_reader_identity(knowledge), ref, owed, settled=[*verdicts, *flagged])
+    return bool(owed)
+
+
+async def _wake_watchers(
+    checks: KnowledgeChecks,
+    spared: Sequence[KnowledgeCheck],
+    validity: KnowledgeValidity,
+    ran: Sequence[tuple[KnowledgeCheck, KnowledgeCheckVerdict]],
+    run: Callable[[list[KnowledgeCheck]], Awaitable[None]],
+) -> None:
+    """Run each of ``spared`` that watches a kind the verdicts in ``ran`` found changed,
+    then those the new verdicts wake, until nothing new wakes: a change runs every check
+    that watches it, whichever batch found it. ``run`` runs a batch and adds its verdicts
+    to ``ran``, within the caller's deadline; a woken check it couldn't run is owed the
+    change (_owe_watchers)."""
+
+    woken: set[str] = set()
+    while True:
+        done = {check.id for check, _ in ran} | woken
+        batch = [
+            check
+            for check in _watching(checks, spared, _changed_kinds(validity, [v for _, v in ran]))
+            if check.id not in done
+        ]
+        if not batch:
+            return
+        woken.update(check.id for check in batch)
+        await run(batch)
+
+
+def _plain_floor_earned(
+    checks: KnowledgeChecks,
+    applicable: Iterable[KnowledgeCheck],
+    ran: Sequence[tuple[KnowledgeCheck, KnowledgeCheckVerdict]],
+    validity: KnowledgeValidity,
+    judged: Collection[str],
+    flagged: Collection[str] = (),
+) -> bool:
+    """Whether the plain floor may count from now for a revision: every applicable plain
+    check on the default freshness judged it in this record (``judged``: ran and found it
+    still correct, or carries a person's "still correct") or is spared by its own open
+    flag (``flagged``), at least one of them ran, and what they found changed nothing.
+    The floor spares all of them, so it is never earned by some while others never ran."""
+
+    plain = [verdict for check, verdict in ran if checks._plain_default(check)]
+    return (
+        bool(plain)
+        and all(
+            check.id in judged or check.id in flagged
+            for check in applicable
+            if checks._plain_default(check)
+        )
+        and _basis_seen(validity, plain) == _basis_seen(validity)
+    )
+
+
+async def _record_judgements(
+    checks: KnowledgeChecks,
+    knowledge: Any,
+    validity: KnowledgeValidity,
+    ran: Sequence[tuple[KnowledgeCheck, KnowledgeCheckVerdict]],
+    at: datetime,
+    *,
+    applicable: Sequence[KnowledgeCheck],
+    unjudged: Sequence[KnowledgeCheck] = (),
+    acknowledged: Collection[str] = (),
+) -> KnowledgeConfirmation | None:
+    """Record what the checks that ran found, for a caller that found nothing wrong and
+    nothing it couldn't tell. The one place the rules live, so the waited use, the run
+    left in the background and the scheduled pass can't record differently:
+
+    - A new confirmation, at ``at``, only when every one of ``applicable`` ran and found
+      the revision still correct in this record, or carries a person's "still correct"
+      for its reason (``acknowledged``, by check id), which counts as the check saying
+      so. A check that stood on unchanged fingerprints, was spared by a window or a
+      floor, or didn't run for any other reason never makes one: it keeps its own time.
+    - Otherwise each check records only what it did itself: one that ran and found it
+      still correct records its own renewal (``renewed``), and the confirmation keeps
+      its own time and confirmer.
+    - A stored fingerprint moves only once every applicable check that watches it judged
+      the change, whatever its freshness; ``unjudged`` are those that haven't
+      (``_judged_verdicts``).
+    - A plain check whose observed fingerprint is withheld that way isn't renewed: its
+      floor would hide the change it has to keep reporting until the recheck judged it.
+    - A renewal with nothing changed is left out while each check's is recent
+      (``_renewal_current``).
+    - Renewals are kept apart from confirmations (``record_check_renewals``): with no
+      confirmation yet none is made, so ``last_confirmed_at`` and what the model is told
+      come only from a real one, and a recheck with no renewal of its own and no real
+      confirmation counts as never run."""
+
+    raw = [verdict for _, verdict in ran]
+    # A check with no basis kinds watches every kind if it is a recheck, and none if not.
+    verdicts = _judged_verdicts(
+        raw,
+        [
+            check
+            for check in unjudged
+            if check.basis_kinds is not None or checks._fresh_for(check) == UNTIL_CHANGED
+        ],
+    )
+    passed = {check.id for check, verdict in ran if verdict.outcome == "still_correct"}
+    if not unjudged and passed | set(acknowledged) >= {check.id for check in applicable}:
+        plain = all(checks._plain_default(check) for check, _ in ran)
+        every_use_only = all(checks._fresh_for(check) == EVERY_USE for check in applicable)
+        return await _confirm(
+            knowledge,
+            validity,
+            verdicts,
+            at,
+            every_use_only=every_use_only,
+            rewrite_seconds=_PLAIN_REWRITE_SECONDS if plain else CONFIRMATION_REWRITE_SECONDS,
+            confirmed_by=_checks_confirmer(ran),
+        )
+    stored = {(item.kind, item.reference): item.fingerprint for item in validity.basis}
+    renewing: list[KnowledgeCheck] = []
+    for (check, verdict), judged in zip(ran, verdicts, strict=True):
+        if verdict.outcome != "still_correct":
+            continue
+        if checks._fresh_for(check) != UNTIL_CHANGED:
+            kept = {(refresh.kind, refresh.reference) for refresh in judged.refreshed}
+            if any(
+                (refresh.kind, refresh.reference) in stored
+                and (refresh.kind, refresh.reference) not in kept
+                and refresh.fingerprint != stored[(refresh.kind, refresh.reference)]
+                for refresh in verdict.refreshed
+            ):
+                # It saw a change a recheck hasn't judged: no floor, keep reporting it.
+                continue
+        renewing.append(check)
+    if not renewing:
+        return None
+    changed = _basis_seen(validity, verdicts) != _basis_seen(validity)
+    if not changed and all(checks._renewal_current(check, validity, at) for check in renewing):
+        return None
+    confirmation = None
+    if changed and validity.last_confirmed_at is not None:
+        # The fingerprints every watching recheck judged move on the real confirmation,
+        # which keeps its own time and confirmer. With none yet, they wait for one.
+        confirmation = await _confirm(
+            knowledge,
+            validity,
+            verdicts,
+            at,
+            confirmed_by=validity.last_confirmed_by,
+            confirmed_at=validity.last_confirmed_at,
+        )
+    await _renew(knowledge, validity, {check.id: at for check in renewing})
+    return confirmation
+
+
+async def _renew(
+    knowledge: Any, validity: KnowledgeValidity, renewed: Mapping[str, datetime]
+) -> None:
+    """Record the checks' own renewals (``read_check_renewals``), apart from any
+    confirmation: a renewal never sets or moves a confirmation's time."""
+
+    record = getattr(knowledge, "record_check_renewals", None)
+    if not callable(record):
+        return
+    try:
+        await record(
+            validity.entry_id, expected_revision=validity.entry_revision, renewed=dict(renewed)
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        _LOG.info(
+            "Knowledge checks renewed themselves on %s@%d but couldn't record it: %s",
+            validity.entry_id,
+            validity.entry_revision,
+            type(error).__name__,
+        )
 
 
 def _checks_confirmer(
@@ -1640,10 +2528,13 @@ def _checks_confirmer(
 
 
 def _unchanged(
-    validity: KnowledgeValidity, basis: list[KnowledgeBasisItem] | None, at: datetime
+    validity: KnowledgeValidity,
+    basis: list[KnowledgeBasisItem] | None,
+    at: datetime,
+    rewrite_seconds: float = CONFIRMATION_REWRITE_SECONDS,
 ) -> bool:
     last = validity.last_confirmed_at
-    if last is None or at - min(last, at) >= timedelta(seconds=CONFIRMATION_REWRITE_SECONDS):
+    if last is None or at - min(last, at) >= timedelta(seconds=rewrite_seconds):
         return False
     stored = {(item.kind, item.reference): item.fingerprint for item in validity.basis}
     return all(stored.get((item.kind, item.reference)) == item.fingerprint for item in basis or ())
@@ -1925,7 +2816,21 @@ async def _validity(knowledge: Any, entry: KnowledgeEntry) -> KnowledgeValidity:
         confirmation.entry_id != entry.id or confirmation.entry_revision != entry.revision
     ):
         confirmation = None
-    return current_knowledge_validity(entry, confirmation)
+    read = getattr(knowledge, "read_check_renewals", None)
+    renewed: Any = {}
+    if callable(read):
+        try:
+            renewed = await read(entry.id, revision=entry.revision)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            renewed = {}
+    try:
+        return current_knowledge_validity(
+            entry, confirmation, renewed if isinstance(renewed, Mapping) else None
+        )
+    except ValueError:
+        return current_knowledge_validity(entry, confirmation)
 
 
 async def _check_one_at_use(
@@ -1958,11 +2863,16 @@ async def _check_one_at_use(
     One decision covers the revision. The checks that apply to it are worked out first; it
     is fresh while a confirmation is younger than the shortest window among those with a
     window. A fresh revision runs only its ``EVERY_USE`` checks. Otherwise every applicable
-    check runs, except one whose own flag is on the revision or whose verdict this session
-    is younger than that window. A confirmation is recorded only when the revision wasn't
-    fresh and every applicable check with a window ran now and found it still correct, or
-    has a person's "still correct" (an acknowledged flag) for its reason, and no check said
-    wrong or couldn't tell.
+    check with a window or ``EVERY_USE`` runs, except one whose own flag is on the revision
+    or whose verdict this session is younger than that window. ``UNTIL_CHANGED`` checks are
+    decided after those have run (:meth:`KnowledgeChecks._until_changed_standing`): one runs
+    when nothing confirmed the revision, when the checks that just ran saw something it
+    rests on change (or couldn't tell, or found it wrong), or, when nothing watches its
+    fingerprints, on its first use in this session. A confirmation is recorded only when
+    the revision wasn't fresh and every applicable check ran now and found it still
+    correct, has a person's "still correct" (an acknowledged flag) for its reason, or is an
+    ``UNTIL_CHANGED`` check whose "still correct" stands because nothing changed, and no
+    check said wrong or couldn't tell.
     """
 
     checks = binding.checks
@@ -2002,79 +2912,293 @@ async def _check_one_at_use(
         return [], bool(failed)
     windowed = checks._windowed(applicable)
     window = checks._window([*applicable, *failed])
-    fresh = (
-        not failed and bool(windowed) and checks._within(validity.last_confirmed_at, window, now)
-    )
+    # Fresh while every check with a window was renewed within the shortest window.
     flagged = {flag.reason: flag for flag in (existing or {}).get(ref, ())}
+    # Fresh while every check with a window was renewed within the shortest window. One
+    # with a flag of its own isn't rerun for it (a person's "still correct", or an open
+    # flag already shown), so it never renews and never holds the window open.
+    renewing = [check for check in windowed if not _own_flags(check, flagged)]
+    fresh = (
+        not failed
+        and bool(renewing)
+        and checks._within(checks._windowed_renewed_at(renewing, validity), window, now)
+    )
+    until_changed = checks._until_changed(applicable)
+    identity = _reader_identity(knowledge)
+    plain_renewed = checks._plain_renewed_at(applicable, validity)
+    # Renewed (or watched in this process) within the plain floor: plain checks that set
+    # no freshness, and rechecks, don't run.
+    recent = not failed and checks._recently_watched(
+        identity, ref, plain_renewed, checks.plain_floor, now
+    )
+    # Renewed within the grace: such a plain check that couldn't run (no slot, out of
+    # time) doesn't mark the revision "Not checked".
+    graced = not failed and checks._within(plain_renewed, _NOT_RUN_GRACE, now)
     shown: list[KnowledgeFlag] = []
-    to_run: list[KnowledgeCheck] = []
-    accepted = 0
-    blocked = False
-    for check in applicable:
-        has_window = check in windowed
-        kept = (
-            checks._kept_wrong(_run_key(check, ref, knowledge)) if binding.notices is None else None
-        )
-        if kept is not None and kept.flag is not None:
-            # A recheck left running found it wrong, with no notice store to keep its
-            # flag: the registry kept it, and it shows on every use until a check finds
-            # the revision still correct or the revision moves on.
-            blocked = True
-            shown.append(kept.flag)
-            if has_window and checks._within(kept.at, window, now):
-                continue
-        if fresh and has_window:
-            continue
-        own = _own_flags(check, flagged)
-        if own:
-            # An open flag is shown by the flag lookup; an acknowledged one is a person's
-            # "still correct" for that reason, which counts like the check saying so.
-            # Either way the check isn't rerun.
-            if any(flag.status == "open" for flag in own):
-                blocked = True
-            else:
-                accepted += 1
-            continue
-        remembered = checks._remembered(session_id, check, ref, window, now, reader=knowledge)
-        if remembered is not None and remembered.flag is not None and existing is not None:
-            # This session found it wrong, and the flag it raised has since been resolved:
-            # whoever resolved it found the cause gone, so check again.
-            remembered = None
-        if remembered is not None:
-            if remembered.flag is not None:
-                blocked = True
-                if remembered.flag.status == "open" and kept is None:
-                    shown.append(remembered.flag)
-            continue
-        to_run.append(check)
+    # The checks whose flag on the revision is in force (open, kept, remembered or found
+    # now): any blocks a confirmation. One whose run now finds the revision still correct
+    # drops out, so a superseded kept verdict never blocks one.
+    blockers: set[str] = set()
     # A revision some check couldn't judge counts as not checked even when another found
     # it wrong: with flags hidden, nothing else would keep it from looking checked.
     unsure = bool(failed)
-    if not to_run:
-        return shown, unsure
-    proceeding = [check for check in to_run if checks._proceeds(check)]
-    waiting = [check for check in to_run if check not in proceeding]
-    verdicts = await _run_checks(
-        checks, waiting, subject, reader=knowledge, deadline=deadline, turns=turns
-    )
+    # Something new about the source: a check found it wrong, or ran and couldn't tell.
+    news = bool(failed)
+    # A plain check that didn't run within the grace: not marked, but not confirmed.
+    incomplete = False
+    ran: list[tuple[KnowledgeCheck, KnowledgeCheckVerdict]] = []
     wrong: list[tuple[KnowledgeCheck, KnowledgeCheckVerdict]] = []
-    for check, verdict in zip(waiting, verdicts, strict=True):
-        if verdict.outcome == "wrong":
-            flag = await _raise(binding, _finding(check, ref, verdict), now)
-            checks._remember(session_id, check, ref, _Remembered(now, flag), reader=knowledge)
-            blocked = True
-            if flag.status == "open":
-                shown.append(flag)
-                # A person's "still correct" on this reason (an acknowledged flag) stands:
-                # nothing is proposed against it.
-                wrong.append((check, verdict))
-        elif verdict.outcome == "still_correct":
-            checks._remember(session_id, check, ref, _Remembered(now), reader=knowledge)
+    proceeding: list[KnowledgeCheck] = []
+    later: list[KnowledgeCheck] = []
+    seen: _BasisSeen | None = None
+    kept_flags: dict[str, _Remembered] = {}
+    # The rechecks that judged the revision in this use: ran and found it still correct,
+    # stood on it unchanged, or carry a person's "still correct". Only those let a stored
+    # fingerprint they watch move (_judged_verdicts).
+    judged_ids: set[str] = set()
+    # Checks with a person's "still correct" (an acknowledged flag of their own).
+    acked_ids: set[str] = set()
+    # Checks with an open flag of their own, shown and not rerun.
+    own_open: set[str] = set()
+    # Checks spared by this session's still-correct verdict.
+    remembered_correct: set[str] = set()
+    # Checks whose kept wrong verdict has expired: due now, whatever else would spare them,
+    # with that verdict's flag shown until their run returns a verdict.
+    due: dict[str, KnowledgeFlag] = {}
+    # Those of them whose wrong verdict (found now, kept, or this session's) is in force:
+    # the plain floor is never recorded then. Another check's open flag doesn't stop it.
+    wrong_by: set[str] = set()
+
+    def keep_shown(check: KnowledgeCheck) -> bool:
+        """Show the wrong verdict kept for ``check`` with no notice store to keep its flag
+        (it shows on every use until a check finds the revision still correct or the
+        revision moves on); whether that verdict also spares the check: for an hour on the
+        default freshness (as an open flag of its own would, but nothing settles this
+        one), and within its window as a remembered verdict does. An explicit
+        ``EVERY_USE`` check reruns. A recheck is never spared by a flag here, only by
+        ``recheck_floor`` from when it found the revision wrong; past it, a change runs it.
+
+        On the default freshness and for a recheck, a kept verdict an hour old makes its
+        own check due (``due``). Its flag is still shown until that run returns a verdict
+        (a rerun left running in the background shows it meanwhile, as before), but it no
+        longer counts as a flag on the revision: it neither blocks a confirmation nor
+        spares a recheck as already shown."""
+
+        kept = (
+            checks._kept_wrong(_run_key(check, ref, knowledge)) if binding.notices is None else None
+        )
+        if kept is None or kept.flag is None:
+            return False
+        default = checks._plain_default(check) or check in until_changed
+        if default and not checks._within(kept.at, _KEPT_WRONG_FOR, now):
+            kept_flags[check.id] = kept
+            due[check.id] = kept.flag
+            shown.append(kept.flag)
+            return False
+        kept_flags[check.id] = kept
+        blockers.add(check.id)
+        wrong_by.add(check.id)
+        shown.append(kept.flag)
+        if check in until_changed:
+            return checks._within(kept.at, checks.recheck_floor, now)
+        return default or (check in windowed and checks._within(kept.at, window, now))
+
+    def own_flag(check: KnowledgeCheck) -> bool:
+        """Whether a flag of ``check``'s own is on the revision. An open flag is shown by
+        the flag lookup; an acknowledged one is a person's "still correct" for that
+        reason, which counts like the check saying so. Either way the check isn't rerun."""
+
+        own = _own_flags(check, flagged)
+        if not own:
+            return False
+        if any(flag.status == "open" for flag in own):
+            blockers.add(check.id)
+            own_open.add(check.id)
         else:
-            unsure = True
-    ran = list(zip(waiting, verdicts, strict=True))
+            judged_ids.add(check.id)
+            acked_ids.add(check.id)
+        return True
+
+    def remembered(check: KnowledgeCheck, basis: _BasisSeen | None = None) -> bool:
+        """Whether this session's verdict stands for ``check``; a wrong one is shown."""
+
+        found = checks._remembered(session_id, check, ref, window, now, basis, reader=knowledge)
+        if found is not None and found.flag is not None and existing is not None:
+            # This session found it wrong, and the flag it raised has since been resolved:
+            # whoever resolved it found the cause gone, so check again.
+            found = None
+        if found is None:
+            return False
+        if found.flag is not None:
+            blockers.add(check.id)
+            wrong_by.add(check.id)
+            if found.flag.status == "open" and check.id not in kept_flags:
+                shown.append(found.flag)
+        else:
+            remembered_correct.add(check.id)
+        return True
+
+    def flag_held(check: KnowledgeCheck) -> bool:
+        """The one gate before any run list (first, spared and so woken, owed, the
+        recheck group): whether a flag of ``check``'s own keeps it from running now. An
+        open one in the notice store, or with none a wrong verdict kept within its spare
+        (:func:`keep_shown`), is shown and blocks a confirmation; an acknowledged one is a
+        person's "still correct". Called once per check, before any freshness shortcut."""
+
+        return keep_shown(check) or own_flag(check)
+
+    async def run(to_run: list[KnowledgeCheck], basis: _BasisSeen | None = None) -> None:
+        """Run ``to_run``: the ones that proceed are left to the background, the others
+        waited for. On a revision a recheck applies to, the plain checks are its evidence,
+        so they are waited for even when they would proceed. The rechecks (``basis``
+        given) are one group, left to the background only when every one proceeds."""
+
+        nonlocal unsure, news, incomplete
+        if basis is not None:
+            go = list(to_run) if all(checks._proceeds(check) for check in to_run) else []
+        else:
+            go = [] if until_changed else [check for check in to_run if checks._proceeds(check)]
+        proceeding.extend(go)
+        waiting = [check for check in to_run if check not in go]
+        if not waiting:
+            return
+        verdicts = await _run_checks(
+            checks, waiting, subject, reader=knowledge, deadline=deadline, turns=turns
+        )
+        for check, verdict in zip(waiting, verdicts, strict=True):
+            ran.append((check, verdict))
+            kept = kept_flags.get(check.id)
+            if kept is not None and verdict.outcome != "cannot_tell" and kept.flag in shown:
+                # A check whose kept verdict was shown (one that reruns on every use, or is
+                # due again) returned a verdict: that is what the use shows now.
+                shown.remove(kept.flag)
+            if verdict.outcome == "wrong":
+                news = True
+                wrong_by.add(check.id)
+                flag = await _raise(binding, _finding(check, ref, verdict), now)
+                checks._remember(
+                    session_id, check, ref, _Remembered(now, flag, basis), reader=knowledge
+                )
+                if binding.notices is None:
+                    # No notice store keeps the flag for other sessions: the registry
+                    # keeps it, as for a check left running, so every later use shows it.
+                    checks._keep_wrong(_run_key(check, ref, knowledge), _Remembered(now, flag))
+                blockers.add(check.id)
+                if flag.status == "open":
+                    shown.append(flag)
+                    # A person's "still correct" on this reason (an acknowledged flag)
+                    # stands: nothing is proposed against it.
+                    wrong.append((check, verdict))
+            elif verdict.outcome == "still_correct":
+                judged_ids.add(check.id)
+                checks._remember(
+                    session_id, check, ref, _Remembered(now, basis=basis), reader=knowledge
+                )
+                if binding.notices is None:
+                    # Found still correct: a wrong verdict kept for it no longer stands,
+                    # and no longer blocks anything.
+                    checks._keep_wrong(_run_key(check, ref, knowledge), None)
+                    blockers.discard(check.id)
+                    wrong_by.discard(check.id)
+            elif verdict is _NOT_RUN and graced and checks._plain_default(check):
+                incomplete = True
+            else:
+                unsure = True
+                # A check that never ran says nothing about the source.
+                news = news or verdict is not _NOT_RUN
+
+    # Checks a change withheld earlier waits on: due now, whatever would spare them.
+    owed = checks._owed_checks(identity, ref)
+    first: list[KnowledgeCheck] = []
+    # Spared by their freshness (a window, the plain floor, the session's memory): run
+    # after all when the checks that ran saw an item they watch change (_watching).
+    spared: list[KnowledgeCheck] = []
+    for check in applicable:
+        # A recheck, kept verdict included, is decided once the plain checks have run.
+        if check in until_changed or flag_held(check):
+            continue
+        if check.id not in due and check.id not in owed:
+            # Owed a change, or due again: run, whatever spares it.
+            if (fresh and check in windowed) or (recent and checks._plain_default(check)):
+                spared.append(check)
+                continue
+            if remembered(check):
+                if check.id in remembered_correct:
+                    spared.append(check)
+                continue
+        first.append(check)
+    if first:
+        await run(first)
+    await _wake_watchers(checks, spared, validity, ran, run)
+    verdicts = [verdict for _, verdict in ran]
+    checks._warn_if_noisy(validity, verdicts, now)
+    if until_changed:
+        # Decided on what the plain checks just found (see _until_changed_standing).
+        seen = _basis_seen(validity, verdicts)
+        refreshed = _refreshed_now(verdicts)
+        news = news or _refresh_conflict(ran) is not None
+        # Already shown as out of date by a flag in the notice store: a recheck could
+        # neither clear that flag nor confirm the revision. With no notice store nothing
+        # settles a flag, so none spares a recheck; a change runs it.
+        shown_wrong = bool(blockers) and binding.notices is not None
+        for check in until_changed:
+            if flag_held(check):
+                continue
+            if check.id in due:
+                # Its kept wrong verdict expired: rechecked now, whatever else would spare it.
+                later.append(check)
+                continue
+            if remembered(check, seen):
+                continue
+            standing = checks._recheck_standing(
+                check,
+                validity,
+                refreshed=refreshed,
+                news=news,
+                shown_wrong=shown_wrong,
+                recent=recent,
+                not_run=[plain for plain, verdict in ran if verdict is _NOT_RUN],
+                trigger="at_use",
+                now=now,
+            )
+            if standing == "stands":
+                judged_ids.add(check.id)
+            elif standing == "held":
+                # Something it rests on changed, and the last recheck is too recent to
+                # run another: shown as not checked rather than trusted silently.
+                unsure = True
+            elif standing == "run":
+                later.append(check)
+    if later:
+        await run(later, seen)
+        await _wake_watchers(checks, spared, validity, ran, run)
+    if not ran and not proceeding:
+        return shown, unsure
     if _disagree(ran, ref):
         unsure = True
+    # A check whose own flag shows (open, or kept with no notice store) is never owed.
+    showing = own_open | {check_id for check_id in kept_flags if check_id not in due}
+    if _owe_watchers(checks, knowledge, validity, ran, applicable, judged_ids, showing):
+        # A change some watching check hasn't judged: not shown as checked.
+        unsure = True
+    if (
+        identity is not None
+        # A windowed check spared as fresh, or another check's open flag, doesn't stop
+        # it: the floor spares only the default plain checks, and the flag already spares
+        # the recheck.
+        and _plain_floor_earned(checks, applicable, ran, validity, judged_ids, own_open)
+        and not wrong_by
+        and not unsure
+        and not incomplete
+        and not proceeding
+    ):
+        # The plain checks found nothing changed, and nothing in the whole use failed, was
+        # held, was found wrong (now, kept or remembered) or is still running: their floor
+        # counts from now in this process, also where no confirmation may be written (a
+        # recheck remembered in the session never counts toward one, and another check's
+        # open flag in the notice store blocks one). Checks left running record it when
+        # they settle, and only when they found it still correct.
+        checks._watched_now(identity, ref, now)
     if any(verdict.correction is not None for _, verdict in wrong):
         # The verdicts and flags are recorded; what becomes of a correction (asking the
         # application's rule, publishing or proposing) runs to its end on its own, so a
@@ -2082,20 +3206,25 @@ async def _check_one_at_use(
         # deadline and shows what is there by then.
         settling = _start_settling(_settle_corrections(checks, knowledge, entry, wrong, now))
         loop = asyncio.get_running_loop()
-        await asyncio.wait({settling}, timeout=max(0.0, deadline - loop.time()))
+        # Stop a little before the deadline the result waits to, so what was found (the
+        # flags) lands in the result rather than racing its cut-off.
+        left = deadline - loop.time() - MIN_KNOWLEDGE_CHECK_SECONDS
+        await asyncio.wait({settling}, timeout=max(0.0, left))
         if current is not None:
             # Whatever became of it, another run may have published meanwhile: what is
             # shown for the revision follows the entry as it is read again.
             current.pop(ref, None)
     # Confirmed when every applicable check ran now and found it still correct (or has a
-    # person's "still correct" for its reason), EVERY_USE checks included: they are never
-    # skipped, but what they find is recorded. A verdict remembered from earlier in the
-    # session never counts, and a fresh revision isn't confirmed again, so its window
-    # isn't reset.
-    settled = not fresh and not blocked and not unsure and len(to_run) + accepted == len(applicable)
-    every_use_only = not windowed and not failed
+    # person's "still correct" for its reason, or stands because nothing changed),
+    # EVERY_USE checks included: they are never skipped, but what they find is recorded.
+    # A verdict remembered from earlier in the session never counts, and a fresh revision
+    # isn't confirmed again, so its window isn't reset. Checks left running count as
+    # running now: the background run confirms only if they too find it still correct.
+    # What the checks found is recorded, when nothing in the use found the revision
+    # wrong or couldn't tell; _record_judgements alone decides what: a new confirmation,
+    # or each check's own renewal.
+    judged = not blockers and not unsure and not incomplete
     if proceeding:
-        # The checks left running confirm it, if they too find it still correct.
         started = _recheck_in_background(
             binding,
             proceeding,
@@ -2103,20 +3232,29 @@ async def _check_one_at_use(
             knowledge=knowledge if recorder is None else recorder,
             session_id=session_id,
             ran=ran,
-            confirm=settled,
-            every_use_only=every_use_only,
+            # A flag in force blocks the record, unless it is the kept verdict of a check
+            # left running that finds the revision still correct (it then no longer is).
+            record=not unsure and not incomplete,
+            blocked_by=frozenset(blockers),
+            applicable=applicable,
+            basis=seen,
+            judged_ids=frozenset(judged_ids),
+            acknowledged=frozenset(acked_ids),
+            flagged=frozenset(showing),
         )
         if started and rechecking is not None:
             rechecking.add(ref)
         return shown, unsure or not started
-    if settled:
-        await _confirm(
+    if judged and ran:
+        await _record_judgements(
+            checks,
             knowledge,
             validity,
-            verdicts,
+            ran,
             now,
-            every_use_only=every_use_only,
-            confirmed_by=_checks_confirmer(ran),
+            applicable=applicable,
+            unjudged=[check for check in applicable if check.id not in judged_ids],
+            acknowledged=acked_ids,
         )
     return shown, unsure
 
@@ -2129,18 +3267,23 @@ def _recheck_in_background(
     knowledge: Any,
     session_id: str | None,
     ran: Sequence[tuple[KnowledgeCheck, KnowledgeCheckVerdict]],
-    confirm: bool,
-    every_use_only: bool,
+    record: bool,
+    blocked_by: frozenset[str] = frozenset(),
+    applicable: Sequence[KnowledgeCheck] = (),
+    basis: _BasisSeen | None = None,
+    judged_ids: frozenset[str] = frozenset(),
+    acknowledged: frozenset[str] = frozenset(),
+    flagged: frozenset[str] = frozenset(),
 ) -> bool:
     """Leave ``proceeding`` running on ``subject`` after the use; whether every one of
     them is now being rechecked, by a run started here or one already in flight.
 
-    Nothing waits: each check takes a free slot now or isn't started (no slot is waited
-    for, so a burst of uses queues nothing), and runs within its own timeout. A check
-    already running on the revision (waited for, proceeding or scheduled) isn't started
-    again. ``ran`` are the waited verdicts of the same use; with ``confirm`` the run
-    records the confirmation once its own checks also found the revision still correct,
-    and only when it started every check the use left to it.
+    Nothing waits: each group (:func:`_groups`: the rechecks together, each other check
+    alone) takes slots for all of its checks now, or none of it is started (no slot is
+    waited for, so a burst of uses queues nothing), and each runs within its own timeout.
+    While any check of a group runs on the revision (waited for, proceeding or
+    scheduled), the group counts as in flight and isn't started again. ``ran`` are the waited verdicts of the same use;
+    with ``record`` the run records what they and its own checks found.
     """
 
     checks = binding.checks
@@ -2148,37 +3291,33 @@ def _recheck_in_background(
     loop = asyncio.get_running_loop()
     if binding.rechecks.sealed:
         return False
-    started: list[tuple[KnowledgeCheck, asyncio.Task[Any], float]] = []
+    started: list[_Started] = []
     landings: list[Callable[[], None]] = []
     all_started = True
-    none_in_flight = True
-    for check in proceeding:
-        landed = checks._claim(_run_key(check, ref, knowledge))
+    for group in _groups(checks, proceeding):
+        landed = checks._claim(_run_key(check, ref, knowledge) for check in group)
         if landed is None:
-            # Being rechecked already; that run records its own verdict.
-            none_in_flight = False
+            # Being rechecked already; that run records its own verdicts.
             continue
-        # A check allowed to wait longer at use holds a scheduled slot too, here as when
+        # A check allowed to wait longer at use holds scheduled slots too, here as when
         # the use waits for it, so such checks never take more than the scheduled share.
-        share = check.at_use_wait_seconds is not None
-        got = not share or checks._scheduled_slots.try_acquire()
-        if got and not checks._slots.try_acquire():
-            got = False
-            if share:
-                checks._scheduled_slots.release()
-        if not got:
+        share = any(check.at_use_wait_seconds is not None for check in group)
+        size = checks._group_slots(len(group), share)
+        if not _try_slots(checks, share, size):
             landed()
             all_started = False
             _LOG.warning(
-                "Knowledge check %r found no free slot to recheck %s@%d in the background.",
-                check.id,
+                "Knowledge check %s found no free slot to recheck %s@%d in the background.",
+                ", ".join(repr(check.id) for check in group),
                 ref.entry_id,
                 ref.revision,
             )
             continue
         landings.append(landed)
-        task = _launch(checks, check, subject, share)
-        started.append((check, task, loop.time() + checks._timeout(check)))
+        # Each check's own timeout starts with its turn; the group is bounded by its
+        # checks' timeouts run back to back.
+        ends = loop.time() + sum(checks._timeout(check) for check in group)
+        started += _launch(checks, group, subject, share, size, ends)
     if not started:
         return all_started
     run = loop.create_task(
@@ -2189,12 +3328,17 @@ def _recheck_in_background(
             knowledge=knowledge,
             session_id=session_id,
             ran=ran,
-            confirm=confirm and all_started and none_in_flight,
-            every_use_only=every_use_only,
+            record=record,
+            blocked_by=blocked_by,
+            applicable=applicable,
+            basis=basis,
+            judged_ids=judged_ids,
+            acknowledged=acknowledged,
+            flagged=flagged,
         )
     )
     run.add_done_callback(functools.partial(_recheck_ended, started, landings))
-    tasks = [task for _, task, _ in started]
+    tasks = [run.task for run in started]
     if not (binding.rechecks.add(run, tasks) and checks._rechecks.add(run, tasks)):
         # Closed between the look above and now: it records nothing.
         run.cancel()
@@ -2203,7 +3347,7 @@ def _recheck_in_background(
 
 
 def _recheck_ended(
-    started: Sequence[tuple[KnowledgeCheck, asyncio.Task[Any], float]],
+    started: Sequence[_Started],
     landings: Sequence[Callable[[], None]],
     run: asyncio.Task[Any],
 ) -> None:
@@ -2213,8 +3357,8 @@ def _recheck_ended(
 
     for landed in landings:
         landed()
-    for _, task, _ in started:
-        cancel_once(task)
+    for check_run in started:
+        cancel_once(check_run.task)
     if not run.cancelled() and run.exception() is not None:
         _LOG.warning(
             "A knowledge recheck left running after its use failed: %s",
@@ -2224,17 +3368,22 @@ def _recheck_ended(
 
 async def _record_recheck(
     binding: KnowledgeCheckBinding,
-    started: Sequence[tuple[KnowledgeCheck, asyncio.Task[Any], float]],
+    started: Sequence[_Started],
     subject: KnowledgeCheckSubject,
     *,
     knowledge: Any,
     session_id: str | None,
     ran: Sequence[tuple[KnowledgeCheck, KnowledgeCheckVerdict]],
-    confirm: bool,
-    every_use_only: bool,
+    record: bool,
+    blocked_by: frozenset[str] = frozenset(),
+    applicable: Sequence[KnowledgeCheck] = (),
+    basis: _BasisSeen | None = None,
+    judged_ids: frozenset[str] = frozenset(),
+    acknowledged: frozenset[str] = frozenset(),
+    flagged: frozenset[str] = frozenset(),
 ) -> None:
     """Wait for the checks a use left running and record their verdicts as a waited use
-    would, at the use's time and in its reader's scope (``knowledge``). It holds the
+    would, through _record_judgements, when the use found nothing wrong (``record``), at the use's time and in its reader's scope (``knowledge``). It holds the
     session's id, never the session: the session may have ended by now.
 
     A revision that stopped being current or active meanwhile gets nothing: the verdict
@@ -2246,11 +3395,7 @@ async def _record_recheck(
     ref = subject.ref
     now = subject.checked_at
     try:
-        verdicts = list(
-            await asyncio.gather(
-                *(_verdict(check, subject, task, ends) for check, task, ends in started)
-            )
-        )
+        verdicts = list(await asyncio.gather(*(_verdict(checks, run, subject) for run in started)))
         try:
             current = await knowledge.get_entry(ref.entry_id)
         except (KnowledgeAccessDenied, ResourceAccessDenied, KeyError):
@@ -2265,45 +3410,75 @@ async def _record_recheck(
                 ref.entry_id,
                 ref.revision,
             )
-            for check, _, _ in started:
+            for check, *_ in started:
                 checks._keep_wrong(_run_key(check, ref, knowledge), None)
             return
-        background = [
-            (check, verdict) for (check, _, _), verdict in zip(started, verdicts, strict=True)
-        ]
-        settled = confirm
+        background = [(run.check, verdict) for run, verdict in zip(started, verdicts, strict=True)]
+        # Whether every check left running found it still correct.
+        clean = True
         wrong: list[tuple[KnowledgeCheck, KnowledgeCheckVerdict]] = []
         for check, verdict in background:
+            # A recheck's verdict is tied to the fingerprints its use saw, as when waited.
+            seen = basis if checks._fresh_for(check) == UNTIL_CHANGED else None
             if verdict.outcome == "wrong":
                 flag = await _raise(binding, _finding(check, ref, verdict), now)
-                checks._remember(session_id, check, ref, _Remembered(now, flag), reader=knowledge)
+                checks._remember(
+                    session_id, check, ref, _Remembered(now, flag, seen), reader=knowledge
+                )
                 if binding.notices is None:
                     # No later use could read the flag back: nothing kept it.
                     checks._keep_wrong(_run_key(check, ref, knowledge), _Remembered(now, flag))
-                settled = False
+                clean = False
                 if flag.status == "open":
                     # A person's "still correct" on this reason (an acknowledged flag)
                     # stands: nothing is proposed against it.
                     wrong.append((check, verdict))
             elif verdict.outcome == "still_correct":
-                checks._remember(session_id, check, ref, _Remembered(now), reader=knowledge)
+                checks._remember(
+                    session_id, check, ref, _Remembered(now, basis=seen), reader=knowledge
+                )
                 checks._keep_wrong(_run_key(check, ref, knowledge), None)
             else:
-                settled = False
+                clean = False
         if any(verdict.correction is not None for _, verdict in wrong):
             # Every flag is raised first, as at a waited use: a correction that is
             # published moves the entry on, and the other verdicts are about the revision
             # it replaced. Nothing waits on this run, so it settles them to the end.
             await _settle_corrections(checks, knowledge, subject.entry, wrong, now)
         every = [*ran, *background]
-        if settled and not _disagree(every, ref):
-            await _confirm(
+        judged = judged_ids | {
+            check.id for check, verdict in background if verdict.outcome == "still_correct"
+        }
+        # A change found here that a spared check watches makes that check due on the
+        # next use, which runs it (_owe_watchers); the use that left this running already
+        # showed the revision as being rechecked.
+        _owe_watchers(checks, knowledge, subject.validity, every, applicable, judged, flagged)
+        # The use's flags in force, but for the kept verdicts of checks this run found
+        # the revision still correct with (a check that stood never supersedes one).
+        superseded = {
+            check.id for check, verdict in background if verdict.outcome == "still_correct"
+        }
+        if clean and record and blocked_by <= superseded and not _disagree(every, ref):
+            unjudged = [check for check in applicable if check.id not in judged]
+            # As a waited use would: the plain floor counts from here in this process
+            # when every plain check judged it, finding nothing changed, and every
+            # recheck judged it too. One that got no slot never earns it for the others.
+            identity = _reader_identity(knowledge)
+            if (
+                identity is not None
+                and not checks._until_changed(unjudged)
+                and _plain_floor_earned(checks, applicable, every, subject.validity, judged)
+            ):
+                checks._watched_now(identity, ref, now)
+            await _record_judgements(
+                checks,
                 knowledge,
                 subject.validity,
-                [verdict for _, verdict in every],
+                every,
                 now,
-                every_use_only=every_use_only,
-                confirmed_by=_checks_confirmer(every),
+                applicable=applicable,
+                unjudged=unjudged,
+                acknowledged=acknowledged,
             )
     except asyncio.CancelledError:
         raise
@@ -2318,7 +3493,7 @@ async def _record_recheck(
         # Its checks end before it does, so none outlives the application's drain. One
         # already cancelled (by its timeout, or by this run being cancelled) may be cleaning
         # up: it is waited for, not cancelled again.
-        left = [task for _, task, _ in started if not task.done()]
+        left = [run.task for run in started if not run.task.done()]
         for task in left:
             cancel_once(task)
         if left:
@@ -2597,9 +3772,12 @@ async def _scan_entry(
     notices: NoticeStore | None = None,
 ) -> list[KnowledgeFlagFinding]:
     """The findings for one current revision, by the same decision as at use, except that a
-    check with a flag of its own on the revision always reruns to see if the cause is gone.
-    A correction published now raises its flag in ``notices`` first: the pass raises flags
-    only on current revisions, and the flag is the record of what the check found."""
+    check with a flag of its own on the revision always reruns to see if the cause is gone,
+    there is no session, the plain floor is an hour (use covers the entries people use),
+    and an ``UNTIL_CHANGED`` check on a revision whose change nothing shows reruns once
+    its confirmation is a day old. A correction published now raises its flag in
+    ``notices`` first: the pass raises flags only on current revisions, and the flag is
+    the record of what the check found."""
 
     ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
     flagged = existing.get(ref, {})
@@ -2616,42 +3794,146 @@ async def _scan_entry(
         return findings
     windowed = checks._windowed(applicable)
     window = checks._window([*applicable, *failed])
+    # As at use: a check with a flag of its own never holds the window open.
+    renewing = [check for check in windowed if not _own_flags(check, flagged)]
     fresh = (
-        not failed and bool(windowed) and checks._within(validity.last_confirmed_at, window, now)
+        not failed
+        and bool(renewing)
+        and checks._within(checks._windowed_renewed_at(renewing, validity), window, now)
     )
-    # A fresh revision runs its EVERY_USE checks and the checks with a flag of their own on
-    # it, to see whether the cause is gone; otherwise every applicable check runs.
-    to_run = [
-        check
-        for check in applicable
-        if not fresh or check not in windowed or _own_flags(check, flagged)
-    ]
-    if not to_run:
-        return findings
-    verdicts = await _run_checks(
-        checks, to_run, subject, reader=reader, wait_until=wait_until, turns=turns
+    until_changed = checks._until_changed(applicable)
+    # Renewed within the scheduled floor: use covers the entries people use, so plain
+    # checks that set no freshness, and rechecks, wait.
+    recent = not failed and checks._recently_watched(
+        _reader_identity(reader),
+        ref,
+        checks._plain_renewed_at(applicable, validity),
+        _PLAIN_FLOOR_SCHEDULED,
+        now,
     )
-    # Confirmed when every applicable check ran now (EVERY_USE ones included) and found it
-    # still correct, or wrong only on a reason a person said is still correct.
-    settled = not failed and len(to_run) == len(applicable)
+    ran: list[tuple[KnowledgeCheck, KnowledgeCheckVerdict]] = []
     wrong: list[tuple[KnowledgeCheck, KnowledgeCheckVerdict]] = []
     wrong_findings: list[KnowledgeFlagFinding] = []
-    for check, verdict in zip(to_run, verdicts, strict=True):
-        if verdict.outcome == "wrong":
-            findings.append(_finding(check, ref, verdict))
-            accepted = flagged.get(verdict.reason or "")
-            # A person's "still correct" on this reason counts as the check saying so.
-            if accepted is None or accepted.status != "acknowledged":
-                settled = False
-                wrong.append((check, verdict))
-                wrong_findings.append(findings[-1])
-        elif verdict.outcome == "cannot_tell":
-            findings += _kept(_own_flags(check, flagged))
-            settled = False
-    ran = list(zip(to_run, verdicts, strict=True))
+    # Wrong on a reason a person didn't say is still correct, or couldn't tell.
+    unsettled = False
+    # Ran and couldn't tell, or wrong on a reason with no flag yet: something new about
+    # the source. A check that never ran (no slot, out of time) says nothing.
+    news = bool(failed)
+
+    async def run(to_run: list[KnowledgeCheck]) -> None:
+        nonlocal unsettled, news
+        verdicts = await _run_checks(
+            checks, to_run, subject, reader=reader, wait_until=wait_until, turns=turns
+        )
+        for check, verdict in zip(to_run, verdicts, strict=True):
+            ran.append((check, verdict))
+            if verdict.outcome == "wrong":
+                findings.append(_finding(check, ref, verdict))
+                accepted = flagged.get(verdict.reason or "")
+                news = news or accepted is None
+                # A person's "still correct" on this reason counts as the check saying so.
+                if accepted is None or accepted.status != "acknowledged":
+                    unsettled = True
+                    wrong.append((check, verdict))
+                    wrong_findings.append(findings[-1])
+            elif verdict.outcome == "cannot_tell":
+                findings.extend(_kept(_own_flags(check, flagged)))
+                unsettled = True
+                news = news or verdict is not _NOT_RUN
+
+    # A fresh revision runs its EVERY_USE checks and the checks with a flag of their own on
+    # it, to see whether the cause is gone; otherwise every applicable check runs.
+    # UNTIL_CHANGED checks are decided once those have run.
+    # A check a change withheld earlier waits on runs, whatever would spare it.
+    owed = checks._owed_checks(_reader_identity(reader), ref)
+    first = [
+        check
+        for check in applicable
+        if check not in until_changed
+        and (
+            _own_flags(check, flagged)
+            or check.id in owed
+            or (not (fresh and check in windowed) and not (recent and checks._plain_default(check)))
+        )
+    ]
+    if first:
+        await run(first)
+    # As at use: a check spared by its freshness runs when an item it watches changed.
+    spared = [check for check in applicable if check not in until_changed and check not in first]
+    await _wake_watchers(checks, spared, validity, ran, run)
+    checks._warn_if_noisy(validity, [verdict for _, verdict in ran], now)
+    # The checks that judged the revision in this pass (_judged_verdicts).
+    judged_ids: set[str] = set()
+    later: list[KnowledgeCheck] = []
+    if until_changed:
+        # As at use; a finding repeated on a flag already raised is nothing new. A plain
+        # check's open, unacknowledged flag stays shown unless that check now found the
+        # revision still correct (one that got no slot, or couldn't tell, leaves it), so
+        # a recheck could neither clear it nor confirm the revision.
+        found = {check.id: verdict for check, verdict in ran}
+        shown_wrong = any(
+            flag.status == "open"
+            for check in [*applicable, *failed]
+            if check not in until_changed
+            and getattr(found.get(check.id), "outcome", None) != "still_correct"
+            for flag in _own_flags(check, flagged)
+        )
+        refreshed = _refreshed_now([verdict for _, verdict in ran])
+        news = news or _refresh_conflict(ran) is not None
+        for check in until_changed:
+            if _own_flags(check, flagged):
+                later.append(check)
+                continue
+            standing = checks._recheck_standing(
+                check,
+                validity,
+                refreshed=refreshed,
+                news=news,
+                shown_wrong=shown_wrong,
+                recent=recent,
+                not_run=[plain for plain, verdict in ran if verdict is _NOT_RUN],
+                trigger="scheduled",
+                now=now,
+            )
+            if standing == "stands":
+                judged_ids.add(check.id)
+            elif standing == "held":
+                # A change it hasn't judged, inside its floor: as if it couldn't tell, so
+                # nothing is recorded that it would then stand on.
+                unsettled = True
+            elif standing == "run":
+                later.append(check)
+    if later:
+        await run(later)
+        await _wake_watchers(checks, spared, validity, ran, run)
+    if not ran:
+        return findings
+    # A check found wrong again on a reason a person said is still correct.
+    acknowledged = {
+        check.id
+        for check, verdict in ran
+        if verdict.outcome == "wrong"
+        and getattr(flagged.get(verdict.reason or ""), "status", None) == "acknowledged"
+    }
+    # A person's "still correct" judges the revision as the check saying so would.
+    judged_ids |= acknowledged
+    judged_ids.update(check.id for check, verdict in ran if verdict.outcome == "still_correct")
+    open_own = {
+        check.id
+        for check in applicable
+        if any(flag.status == "open" for flag in _own_flags(check, flagged))
+    }
+    if _owe_watchers(checks, reader, validity, ran, applicable, judged_ids, open_own):
+        # A change some watching check hasn't judged: nothing is recorded as if it had.
+        unsettled = True
+    # What the checks that ran found is recorded when none found it wrong (but on a
+    # reason a person said is still correct) or couldn't tell: a new confirmation when
+    # every applicable check judged it now, EVERY_USE ones included, or stands because
+    # nothing changed; otherwise each one's own renewal (_record_judgements).
+    judged = not failed and not unsettled
     if _disagree(ran, ref):
-        # As if both couldn't tell: no confirmation, and their flags stay.
-        settled = False
+        # As if both couldn't tell: nothing is recorded, and their flags stay.
+        judged = False
         findings += [
             finding
             for check, verdict in ran
@@ -2670,14 +3952,16 @@ async def _scan_entry(
         await _settle_corrections(
             checks, reader, entry, wrong, now, flag=None if notices is None else record_all
         )
-    if settled:
-        await _confirm(
+    if judged:
+        await _record_judgements(
+            checks,
             reader,
             validity,
-            verdicts,
+            ran,
             now,
-            every_use_only=not windowed,
-            confirmed_by=_checks_confirmer(ran),
+            applicable=applicable,
+            unjudged=[check for check in applicable if check.id not in judged_ids],
+            acknowledged=acknowledged,
         )
     return findings
 
@@ -2734,15 +4018,18 @@ __all__ = [
     "DEFAULT_KNOWLEDGE_CHECK_CONCURRENCY",
     "DEFAULT_KNOWLEDGE_CHECK_DEADLINE_SECONDS",
     "DEFAULT_KNOWLEDGE_CHECK_FLAG_TITLE",
-    "DEFAULT_KNOWLEDGE_CHECK_FRESHNESS",
     "DEFAULT_KNOWLEDGE_CHECK_PASS_DEADLINE_SECONDS",
     "DEFAULT_KNOWLEDGE_CHECK_TIMEOUT_SECONDS",
+    "DEFAULT_PLAIN_FLOOR",
+    "DEFAULT_RECHECK_FLOOR",
+    "DEFAULT_UNWATCHED_FLOOR",
     "EVERY_USE",
     "MAX_KNOWLEDGE_CHECKS_PER_USE",
     "MAX_KNOWLEDGE_CHECK_AT_USE_WAIT_SECONDS",
     "MAX_REMEMBERED_SESSION_VERDICTS",
     "MIN_KNOWLEDGE_CHECK_SECONDS",
     "SCHEDULED_KNOWLEDGE_CHECK_SLOT_WAIT_SECONDS",
+    "UNTIL_CHANGED",
     "KnowledgeAtUseVerdicts",
     "KnowledgeBasisRefresh",
     "KnowledgeCheck",

@@ -28,7 +28,9 @@ check correct directly (``correct_directly``).
 
 It runs on a scheduled pass and when a source changes. At use it starts no run and counts
 as can't tell, unless the application turns it on for the check and says who pays
-(``at_use="budget"`` or ``"session"``); ``docs/memory-foundation.md`` says how.
+(``at_use="budget"`` or ``"session"``); ``docs/memory-foundation.md`` says how. By default
+it runs only when the revision isn't confirmed yet or the plain checks, which run first,
+see something it rests on change (``UNTIL_CHANGED``), so a run is paid for only then.
 """
 
 from __future__ import annotations
@@ -702,7 +704,13 @@ def agent_knowledge_check(
     ``pinned_label_keys`` for stores the app's tools hold themselves), so its knowledge
     reads, recall and writes see only what a session with those labels would. An entry
     without one of them isn't rechecked and counts as can't tell. ``fresh_for`` can't be
-    ``"every_use"``. The other arguments are those of ``KnowledgeCheck``.
+    ``"every_use"``, and a registry's ``"every_use"`` doesn't apply to it. Left unset (and
+    the registry's unset or ``"every_use"``) it is ``UNTIL_CHANGED``: a recheck runs only
+    when the revision isn't confirmed yet, or the plain checks that apply to it, which run
+    first, don't show every fingerprinted item it looks at unchanged, and never within the
+    registry's ``recheck_floor`` of the last confirmation (see ``cayu.knowledge.checks``).
+    ``read_fingerprints`` must give fingerprints in the plain checks' format. The other
+    arguments are those of ``KnowledgeCheck``.
 
     A wrong answer may carry the corrected entry. The model wrote it in a session tainted
     by the entry's text, so it is only ever proposed for review, whatever the registry's

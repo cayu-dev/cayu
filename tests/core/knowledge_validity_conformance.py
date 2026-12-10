@@ -347,3 +347,64 @@ async def assert_knowledge_confirmer_conformance(store: KnowledgeStore) -> None:
         written.id, expected_revision=1, confirmed_at=_OBSERVED, confirmed_by=person
     )
     assert current_knowledge_validity(written, older).last_confirmed_by is None
+
+
+async def assert_knowledge_renewal_conformance(store: KnowledgeStore) -> None:
+    """Every store keeps, per check, when it last found a revision still correct on its
+    own, apart from confirmations: merged newest-first, never a confirmation, never
+    serialized."""
+
+    entry = _entry("renewal-code", "Refunds settle in five business days.", basis=_code_basis())
+    await store.create_entry(entry, [_chunk(entry)])
+    assert await store.read_check_renewals(entry.id) == {}
+
+    # Renewals alone make no confirmation and set no confirmation time.
+    first = await store.record_check_renewals(
+        entry.id,
+        expected_revision=1,
+        renewed={"window-check": _OBSERVED + timedelta(hours=1)},
+    )
+    assert first == {"window-check": _OBSERVED + timedelta(hours=1)}
+    assert await store.read_confirmation(entry.id) is None
+    stored = await store.get_entry(entry.id)
+    assert stored is not None
+    assert current_knowledge_validity(stored).last_confirmed_at is None
+
+    # They merge by check, the later time winning; an earlier one never moves it back.
+    second = await store.record_check_renewals(
+        entry.id,
+        expected_revision=1,
+        renewed={
+            "window-check": _OBSERVED + timedelta(minutes=30),
+            "recheck": _OBSERVED + timedelta(hours=2),
+        },
+    )
+    expected = {
+        "window-check": _OBSERVED + timedelta(hours=1),
+        "recheck": _OBSERVED + timedelta(hours=2),
+    }
+    assert second == expected
+    assert await store.read_check_renewals(entry.id) == expected
+    assert await store.read_check_renewals(entry.id, revision=1) == expected
+
+    # A real confirmation leaves them as they are, and they never serialize.
+    confirmation = await store.confirm_entry(
+        entry.id, expected_revision=1, confirmed_at=_OBSERVED + timedelta(minutes=90)
+    )
+    assert confirmation.confirmed_at == _OBSERVED + timedelta(minutes=90)
+    assert await store.read_check_renewals(entry.id) == expected
+    validity = current_knowledge_validity(stored, confirmation, expected)
+    assert validity.renewed == expected
+    assert "renewed" not in validity.model_dump(mode="json")
+
+    # A wrong revision and a future renewal are refused, as for a confirmation.
+    with pytest.raises(KnowledgeRevisionConflict):
+        await store.record_check_renewals(
+            entry.id, expected_revision=2, renewed={"recheck": _OBSERVED}
+        )
+    with pytest.raises(ValueError, match="renewed"):
+        await store.record_check_renewals(
+            entry.id,
+            expected_revision=1,
+            renewed={"recheck": datetime.now(UTC) + timedelta(days=1)},
+        )

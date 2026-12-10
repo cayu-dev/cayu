@@ -38,6 +38,7 @@ from cayu.storage._collaboration_schema import validate_sqlite_collaboration_sch
 from cayu.storage._collaboration_wait_schema import validate_sqlite_wait_discovery
 from cayu.storage._context_selection_schema import validate_sqlite_context_selection_schema
 from cayu.storage._diagnostic_inspection import current_diagnostic_store_inspection
+from cayu.storage._knowledge_validity_schema import KNOWLEDGE_CHECK_RENEWALS_REVISION
 from cayu.storage._participant_bindings_schema import validate_sqlite_participant_bindings
 from cayu.storage._product_operation_schema import validate_sqlite_product_operation_schema
 from cayu.storage._redundant_index_schema import (
@@ -1265,6 +1266,8 @@ def reconcile_schema(
         sqlite_task_schema._validate_task_invocation_column(connection)
     if app_min_supported >= 41:
         sqlite_knowledge_schema._validate_knowledge_publication_access_snapshot_column(connection)
+    if app_min_supported >= KNOWLEDGE_CHECK_RENEWALS_REVISION:
+        sqlite_knowledge_schema._validate_knowledge_check_renewals_table(connection)
     if app_min_supported >= 45:
         sqlite_task_schema._validate_task_retry_series_schema(connection)
     if app_min_supported >= 46:

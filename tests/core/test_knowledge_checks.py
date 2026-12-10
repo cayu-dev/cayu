@@ -268,7 +268,7 @@ def test_still_correct_records_a_confirmation_at_the_runners_time() -> None:
         return results, len(catalog.calls), confirmation, before
 
     results, calls, confirmation, before = asyncio.run(run())
-    assert calls == 1
+    assert calls == 1  # the confirmation spares it for a minute (plain_floor)
     assert confirmation is not None and confirmation.confirmed_at >= before
     assert [(item.reference, item.fingerprint) for item in confirmation.basis] == [
         ("products/4411", "v2")
@@ -345,8 +345,9 @@ def test_a_recent_confirmation_spares_the_check_in_another_session() -> None:
     async def run():
         store = await _store()
         catalog = Catalog()
-        await _tools(store, _checks(catalog), None)
-        await _tools(store, _checks(catalog), None, session_id="session_2")
+        hour = timedelta(hours=1)
+        await _tools(store, _checks(catalog, fresh_for=hour), None)
+        await _tools(store, _checks(catalog, fresh_for=hour), None, session_id="session_2")
         spared = len(catalog.calls)
         await _tools(store, _checks(catalog, fresh_for=EVERY_USE), None, session_id="session_3")
         return spared, len(catalog.calls)
@@ -568,7 +569,8 @@ def test_without_a_notice_store_a_wrong_verdict_is_still_shown() -> None:
         store = await _store()
         catalog = Catalog(KnowledgeCheckVerdict.wrong("catalog_row_removed", _EVIDENCE))
         reader = scoped_knowledge_reader(store, _SCOPE)
-        binding = KnowledgeCheckBinding(_checks(catalog))
+        # A window, so the session remembers the wrong verdict.
+        binding = KnowledgeCheckBinding(_checks(catalog, fresh_for=timedelta(hours=1)))
         notices = InMemoryNoticeStore()  # only shown, never written: no writer bound
         first = await knowledge_use_notes(
             [RETURNS], flags=notices, knowledge=reader, session_id="s", checks=binding
@@ -980,6 +982,7 @@ def test_a_persons_still_correct_lets_the_other_checks_go_fresh() -> None:
                 KnowledgeCheck(id="a", reasons=frozenset({"a_bad"}), run=check_a),
                 KnowledgeCheck(id="b", reasons=frozenset({"b_bad"}), run=check_b),
             ],
+            fresh_for=timedelta(hours=1),
             clock=clock,
         )
         binding = KnowledgeCheckBinding(checks, notices=notices)
@@ -1233,7 +1236,7 @@ def test_a_check_with_no_time_left_is_not_started() -> None:
         return KnowledgeCheckVerdict.still_correct()
 
     async def run():
-        from cayu.knowledge.checks import _run_check
+        from cayu.knowledge.checks import _run_group
 
         store, _refs = await _entries_store(1)
         entry = await store.get_entry("e0", access_scope=_SCOPE)
@@ -1247,8 +1250,8 @@ def test_a_check_with_no_time_left_is_not_started() -> None:
         )
         checks = KnowledgeChecks([KnowledgeCheck(id="c", reasons=frozenset({"c"}), run=check)])
         loop = asyncio.get_running_loop()
-        verdict = await _run_check(
-            checks, checks.checks[0], subject, reader=None, deadline=loop.time()
+        [verdict] = await _run_group(
+            checks, checks.checks, subject, reader=None, deadline=loop.time()
         )
         return verdict, checks.health()
 
@@ -1611,7 +1614,9 @@ def _case_checks(case: str, calls: dict, seen: list):
     refresh = KnowledgeCheckVerdict.still_correct(
         [KnowledgeBasisRefresh(kind="catalog_row", reference="products/4411", fingerprint="v2")]
     )
-    w = KnowledgeCheck(id="W", reasons=frozenset({"w_bad"}), run=windowed)
+    w = KnowledgeCheck(
+        id="W", reasons=frozenset({"w_bad"}), run=windowed, fresh_for=timedelta(hours=1)
+    )
 
     def e(verdict):
         return KnowledgeCheck(

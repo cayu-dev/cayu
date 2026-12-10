@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
@@ -793,6 +793,35 @@ class KnowledgeConfirmer(BaseModel):
         return list(dict.fromkeys(_knowledge_activation_identity(item, "checks") for item in value))
 
 
+#: Most per-check renewals one revision keeps (``KnowledgeStore.record_check_renewals``).
+MAX_CONFIRMATION_RENEWALS = 64
+
+
+def _knowledge_renewals(value: object, field_name: str = "renewed") -> dict[str, datetime]:
+    """A copy of a check-id-to-time map, each id a bounded identity and each time UTC."""
+
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError(f"`{field_name}` must map check ids to times.")
+    renewals: dict[str, datetime] = {}
+    for key, at in value.items():
+        check_id = _knowledge_activation_identity(key, field_name)
+        if isinstance(at, str):
+            at = datetime.fromisoformat(at)
+        if not isinstance(at, datetime):
+            raise ValueError(f"`{field_name}` must map check ids to times.")
+        clean = _aware_utc(at, field_name)
+        assert clean is not None
+        renewals[check_id] = clean
+    if len(renewals) > MAX_CONFIRMATION_RENEWALS:
+        # Bounded by keeping the newest, never by refusing: a refusal would lose the
+        # confirmation these renewals come with.
+        newest = sorted(renewals.items(), key=lambda item: item[1], reverse=True)
+        renewals = dict(newest[:MAX_CONFIRMATION_RENEWALS])
+    return renewals
+
+
 class KnowledgeConfirmation(BaseModel):
     """The latest confirmation that one exact revision still holds.
 
@@ -849,6 +878,15 @@ class KnowledgeValidity(BaseModel):
     #: that time was written with the revision or the confirmation names no one. For
     #: people only: the model is never shown it.
     last_confirmed_by: KnowledgeConfirmer | None = None
+    #: By check id, when a registered check last found the revision still correct on its
+    #: own (``KnowledgeStore.read_check_renewals``), kept apart from confirmations: no
+    #: renewal is a confirmation. For the checks only, never serialized.
+    renewed: dict[str, datetime] = Field(default_factory=dict, exclude=True)
+
+    @field_validator("renewed", mode="before")
+    @classmethod
+    def validate_renewed(cls, value: object) -> dict[str, datetime]:
+        return _knowledge_renewals(value)
 
     @property
     def recheckable(self) -> bool:
@@ -860,6 +898,7 @@ class KnowledgeValidity(BaseModel):
 def current_knowledge_validity(
     entry: KnowledgeEntry,
     confirmation: KnowledgeConfirmation | None = None,
+    renewed: Mapping[str, datetime] | None = None,
 ) -> KnowledgeValidity:
     """``entry``'s basis, end date and last confirmation, counting ``confirmation``.
 
@@ -886,6 +925,7 @@ def current_knowledge_validity(
         valid_until=entry.valid_until,
         last_confirmed_at=last_confirmed_at,
         last_confirmed_by=last_confirmed_by,
+        renewed=dict(renewed or {}),
     )
 
 

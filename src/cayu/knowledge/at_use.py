@@ -440,7 +440,8 @@ async def knowledge_use_notes(
     ``knowledge`` is the store the caller read the revisions with, bound to the caller's
     access scope; given one, the bound checks (``checks``, or the ones
     ``knowledge_checks_scope`` binds) run on the revisions first, within their own
-    deadline, and ``session_id`` lets a verdict stand for the rest of the session.
+    deadline, and ``session_id`` lets a verdict stand later in the session (for an
+    agent's recheck on an entry whose changes nothing can see, up to a day).
     With checks off at use, none runs, and the flags they raised still decide what is
     withheld or replaced by a proposed correction. A wrong
     verdict shows as a flag unless flags are turned off (``show_flags=False`` here, or

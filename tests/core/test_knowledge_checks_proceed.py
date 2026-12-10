@@ -939,7 +939,11 @@ def test_a_session_verdict_for_a_freed_store_never_spares_another_stores_check()
     async def run() -> None:
         gate = Gate()
         gate.opened.set()
-        checks = KnowledgeChecks([gate.check()], while_rechecking="proceed")
+        # A window, so the session remembers its verdict (a plain check left to the
+        # default freshness keeps no session memory).
+        checks = KnowledgeChecks(
+            [gate.check(fresh_for=timedelta(hours=1))], while_rechecking="proceed"
+        )
         for turn in range(20):
             store = await _store()
             notes = await _notes(store, KnowledgeCheckBinding(checks), [RETURNS], session_id="s")

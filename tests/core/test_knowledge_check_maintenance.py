@@ -179,9 +179,12 @@ async def test_the_pass_flags_what_is_wrong_and_confirms_what_still_holds(stores
     )
     assert await knowledge.read_confirmation("returns", access_scope=SCOPE) is None
 
-    # The next pass skips what was just confirmed and rechecks what it flagged.
+    # The next pass skips what was just confirmed (within the scheduled plain floor by
+    # default, or a window) and rechecks what it flagged.
     await _pass(knowledge, notices, catalog.checks()).run()
     assert catalog.calls == 3
+    await _pass(knowledge, notices, catalog.checks(fresh_for=timedelta(hours=1))).run()
+    assert catalog.calls == 4
 
     # The catalog can't be reached: the flag stays as it is.
     unreachable = Catalog(None)
@@ -214,7 +217,9 @@ async def test_an_exempt_entry_keeps_its_flags_and_is_not_checked(stores) -> Non
     await _pass(knowledge, notices, Catalog({"products/5000"}).checks()).run()
     exempt = Catalog(set())
     result = await _pass(
-        knowledge, notices, exempt.checks(exempt=lambda entry: entry.id == "returns")
+        knowledge,
+        notices,
+        exempt.checks(exempt=lambda entry: entry.id == "returns", fresh_for=timedelta(hours=1)),
     ).run()
     assert result.resolved == ()
     assert [flag.ref.entry_id for flag in await list_knowledge_flags(notices)] == ["returns"]

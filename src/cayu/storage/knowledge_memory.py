@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -40,7 +40,11 @@ from cayu.knowledge._access_rules import (
     _require_knowledge_successor_access,
     _require_session_label_keys,
 )
-from cayu.knowledge._confirmation_rules import _confirmation_arguments, _knowledge_confirmation
+from cayu.knowledge._confirmation_rules import (
+    _confirmation_arguments,
+    _knowledge_check_renewals,
+    _knowledge_confirmation,
+)
 from cayu.knowledge.access import runtime_knowledge_operation
 from cayu.knowledge.activation_contracts import (
     KnowledgeActivationAuthority,
@@ -318,6 +322,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         self._chunks: dict[tuple[str, int], list[KnowledgeChunk]] = {}
         self._evidence: dict[tuple[str, int], list[KnowledgeEvidence]] = {}
         self._confirmations: dict[tuple[str, int], KnowledgeConfirmation] = {}
+        self._check_renewals: dict[tuple[str, int], dict[str, datetime]] = {}
         self._publication_receipts: dict[str, KnowledgePublicationReceipt] = {}
         self._publication_access: dict[str, _KnowledgeAccessSnapshot] = {}
         self._activation_receipts: dict[str, KnowledgeActivationReceipt] = {}
@@ -653,6 +658,8 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 self._evidence.pop(key, None)
             for key in [key for key in self._confirmations if key[0] == clean_id]:
                 self._confirmations.pop(key, None)
+            for key in [key for key in self._check_renewals if key[0] == clean_id]:
+                self._check_renewals.pop(key, None)
             self._record_change(change, before_entry=entry, after_entry=None)
             return copy_knowledge_entry(entry)
         # The nested operation narrows the presented scope itself; handing it the narrowed
@@ -718,6 +725,8 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 self._evidence.pop(key, None)
             for key in [key for key in self._confirmations if key[0] == entry_id]:
                 self._confirmations.pop(key, None)
+            for key in [key for key in self._check_renewals if key[0] == entry_id]:
+                self._check_renewals.pop(key, None)
             retirement = prepared_retirements.get(entry_id)
             if retirement is not None:
                 self._activation_retirements[entry_id] = retirement
@@ -2899,6 +2908,49 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         )
         self._confirmations[(confirmation.entry_id, confirmation.entry_revision)] = confirmation
         return confirmation.model_copy(deep=True)
+
+    @runtime_knowledge_operation("modify")
+    async def record_check_renewals(
+        self,
+        entry_id: str,
+        *,
+        expected_revision: int,
+        renewed: Mapping[str, datetime],
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> dict[str, datetime]:
+        scope = self._operation_access_scope(access_scope)
+        clean_id = _knowledge_entry_id(entry_id)
+        _validate_knowledge_revision(expected_revision, "expected_revision")
+        current = self._current_entry(clean_id)
+        key = (clean_id, expected_revision)
+        merged = _knowledge_check_renewals(
+            scope,
+            clean_id,
+            current,
+            expected_revision=expected_revision,
+            renewed=renewed,
+            previous=self._check_renewals.get(key, {}),
+        )
+        self._check_renewals[key] = merged
+        return dict(merged)
+
+    @runtime_knowledge_operation("read")
+    async def read_check_renewals(
+        self,
+        entry_id: str,
+        *,
+        revision: int | None = None,
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> dict[str, datetime]:
+        scope = self._review_read_access_scope(access_scope)
+        clean_id = _knowledge_entry_id(entry_id)
+        if revision is not None:
+            _validate_knowledge_revision(revision, "revision")
+        access_now = datetime.now(UTC)
+        entry = self._entry_revision(clean_id, revision)
+        if entry is None or not _knowledge_scope_allows_entry(scope, entry, now=access_now):
+            return {}
+        return dict(self._check_renewals.get((entry.id, entry.revision), {}))
 
     async def _entry_exists_for_maintenance(self, entry_id: str) -> bool | None:
         if _entry_existence_hidden():

@@ -41,8 +41,10 @@ from cayu.storage._knowledge_lookup_schema import (
 )
 from cayu.storage._knowledge_order_schema import SQLITE_KNOWLEDGE_ORDER_DDL
 from cayu.storage._knowledge_validity_schema import (
+    KNOWLEDGE_CHECK_RENEWALS_REVISION,
     KNOWLEDGE_CONFIRMER_REVISION,
     KNOWLEDGE_VALIDITY_REVISION,
+    SQLITE_KNOWLEDGE_CHECK_RENEWALS_DDL,
     SQLITE_KNOWLEDGE_CONFIRMER_ADDED_COLUMNS,
     SQLITE_KNOWLEDGE_VALIDITY_DDL,
 )
@@ -881,6 +883,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     KNOWLEDGE_VALIDITY_REVISION: SQLITE_KNOWLEDGE_VALIDITY_DDL,
     # Who made a confirmation; its column is added by _MIGRATION_ADD_COLUMNS.
     KNOWLEDGE_CONFIRMER_REVISION: "",
+    # Each registered check's own renewals, apart from confirmations.
+    KNOWLEDGE_CHECK_RENEWALS_REVISION: SQLITE_KNOWLEDGE_CHECK_RENEWALS_DDL,
     128: """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE BINARY PRIMARY KEY,
         state_json TEXT NOT NULL

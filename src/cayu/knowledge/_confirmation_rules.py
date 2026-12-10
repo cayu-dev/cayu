@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 
 from cayu.knowledge._access_rules import _require_knowledge_entry_access
@@ -15,6 +15,7 @@ from cayu.knowledge.records import (
     KnowledgeStatus,
     _aware_utc,
     _knowledge_entry_id,
+    _knowledge_renewals,
     _require_not_future,
     _require_validity_not_future,
     _validate_knowledge_revision,
@@ -92,6 +93,44 @@ def _knowledge_confirmation(
         basis=refreshed_knowledge_basis(known, _newer_items(known, basis)),
         confirmed_by=confirmed_by,
     )
+
+
+def _knowledge_check_renewals(
+    scope: KnowledgeAccessScope,
+    entry_id: str,
+    current: KnowledgeEntry | None,
+    *,
+    expected_revision: int,
+    renewed: Mapping[str, datetime],
+    previous: Mapping[str, datetime],
+) -> dict[str, datetime]:
+    """The check renewals to store for ``current``: ``renewed`` (check id to time) merged
+    into ``previous``, the later time winning for each check and the newest kept up to
+    ``MAX_CONFIRMATION_RENEWALS``; or the refusal every store raises. A renewal is no
+    confirmation, so the same entry, access, revision and status rules apply."""
+
+    if current is None:
+        raise KeyError(f"Knowledge entry {entry_id!r} does not exist.")
+    _require_knowledge_entry_access(scope, current, operation="confirm_entry")
+    if current.revision != expected_revision:
+        raise KnowledgeRevisionConflict(
+            entry_id,
+            expected_revision=expected_revision,
+            actual_revision=current.revision,
+        )
+    if current.status not in _CONFIRMABLE_STATUSES:
+        raise ValueError(
+            f"Knowledge entry {entry_id!r} is {current.status.value}; only active or "
+            "pending entries can be renewed."
+        )
+    renewals = _knowledge_renewals(renewed)
+    for at in renewals.values():
+        _require_not_future(at, "renewed")
+    merged = dict(previous)
+    for check_id, at in renewals.items():
+        if check_id not in merged or at > merged[check_id]:
+            merged[check_id] = at
+    return _knowledge_renewals(merged)
 
 
 def _newer_items(

@@ -56,19 +56,19 @@ class CheckSlots:
             self._closed = True
         self._wake()
 
-    def try_acquire(self) -> bool:
-        """Take a slot if one is free now, without waiting; ``False`` when closed or none
-        is free."""
+    def try_acquire(self, count: int = 1) -> bool:
+        """Take ``count`` slots if that many are free now, without waiting; ``False`` (and
+        none taken) when closed or fewer are free."""
 
         with self._lock:
-            if self._closed or self._held >= self._limit:
+            if self._closed or self._held + count > self._limit:
                 return False
-            self._held += 1
+            self._held += count
             return True
 
-    async def acquire(self, timeout: float) -> bool:
-        """Take a slot, waiting at most ``timeout`` seconds; ``False`` when closed or none
-        came free in time."""
+    async def acquire(self, timeout: float, count: int = 1) -> bool:
+        """Take ``count`` slots together, waiting at most ``timeout`` seconds; ``False``
+        (and none taken) when closed or not that many came free in time."""
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, timeout)
@@ -76,8 +76,8 @@ class CheckSlots:
             with self._lock:
                 if self._closed:
                     return False
-                if self._held < self._limit:
-                    self._held += 1
+                if self._held + count <= self._limit:
+                    self._held += count
                     return True
                 if loop.time() >= deadline:
                     return False
@@ -91,11 +91,11 @@ class CheckSlots:
                 if not waiter.done():
                     waiter.cancel()
 
-    def release(self) -> None:
+    def release(self, count: int = 1) -> None:
         with self._lock:
-            if self._held <= 0:
+            if self._held < count:
                 raise RuntimeError("A check slot was released more often than taken.")
-            self._held -= 1
+            self._held -= count
         self._wake()
 
     def _wake(self) -> None:

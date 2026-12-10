@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -64,7 +64,11 @@ from cayu.knowledge._activation_rules import (
     _validate_review_approval_authority,
     _validate_review_approval_scope,
 )
-from cayu.knowledge._confirmation_rules import _confirmation_arguments, _knowledge_confirmation
+from cayu.knowledge._confirmation_rules import (
+    _confirmation_arguments,
+    _knowledge_check_renewals,
+    _knowledge_confirmation,
+)
 from cayu.knowledge._maintenance_rules import (
     _knowledge_maintenance_successors,
     _require_knowledge_maintenance_current_entries,
@@ -190,6 +194,7 @@ from cayu.knowledge.records import (
     _copy_entry_evidence,
     _knowledge_entry_id,
     _knowledge_publication_operation_id,
+    _knowledge_renewals,
     _knowledge_semantic_watch_identity,
     _next_knowledge_revision,
     _require_entry_validity_not_future,
@@ -251,7 +256,7 @@ from cayu.storage._knowledge_closure import (
     KnowledgeClosureQuery,
     copy_knowledge_closure_query,
 )
-from cayu.storage._knowledge_validity_schema import KNOWLEDGE_CONFIRMER_REVISION
+from cayu.storage._knowledge_validity_schema import KNOWLEDGE_CHECK_RENEWALS_REVISION
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage.targets import require_sqlite_store_allowed
 
@@ -270,8 +275,8 @@ _MAINTENANCE_REJECTED_REPLACEMENT_RETIREMENT_TRANSITIONS = frozenset(
 )
 # Lists drive from cayu_knowledge_entry_order.
 # What revisions rest on, and their confirmations, live in revision-166 tables.
-# Who made a confirmation is a revision-167 column.
-_SQLITE_MIN_REQUIRED_REVISION = KNOWLEDGE_CONFIRMER_REVISION
+# Who made a confirmation is a revision-167 column; check renewals, a revision-168 table.
+_SQLITE_MIN_REQUIRED_REVISION = KNOWLEDGE_CHECK_RENEWALS_REVISION
 
 
 class SQLiteKnowledgeStore(KnowledgeStore):
@@ -2667,6 +2672,61 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                     ),
                 )
         return confirmation
+
+    @runtime_knowledge_operation("modify")
+    async def record_check_renewals(
+        self,
+        entry_id: str,
+        *,
+        expected_revision: int,
+        renewed: Mapping[str, datetime],
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> dict[str, datetime]:
+        scope = self._operation_access_scope(access_scope)
+        clean_id = _knowledge_entry_id(entry_id)
+        _validate_knowledge_revision(expected_revision, "expected_revision")
+        async with self._lock:
+            with sqlite_connection._transaction(self._connection):
+                current = self._load_entry_unlocked(clean_id)
+                merged = _knowledge_check_renewals(
+                    scope,
+                    clean_id,
+                    current,
+                    expected_revision=expected_revision,
+                    renewed=renewed,
+                    previous=self._load_check_renewals_unlocked(clean_id, expected_revision),
+                )
+                self._connection.execute(
+                    """
+                    INSERT INTO cayu_knowledge_check_renewals (
+                        entry_id, entry_revision, renewed_json
+                    )
+                    VALUES (?, ?, ?)
+                    ON CONFLICT (entry_id, entry_revision) DO UPDATE SET
+                        renewed_json = excluded.renewed_json
+                    """,
+                    (clean_id, expected_revision, _renewed_json(merged) or "{}"),
+                )
+        return merged
+
+    @runtime_knowledge_operation("read")
+    async def read_check_renewals(
+        self,
+        entry_id: str,
+        *,
+        revision: int | None = None,
+        access_scope: KnowledgeAccessScope | None = None,
+    ) -> dict[str, datetime]:
+        scope = self._review_read_access_scope(access_scope)
+        clean_id = _knowledge_entry_id(entry_id)
+        if revision is not None:
+            _validate_knowledge_revision(revision, "revision")
+        async with self._lock:
+            with sqlite_connection._transaction(self._connection, begin_immediate=False):
+                entry = self._load_entry_in_scope_unlocked(clean_id, scope, revision=revision)
+                if entry is None:
+                    return {}
+                return self._load_check_renewals_unlocked(entry.id, entry.revision)
 
     async def _entry_exists_for_maintenance(self, entry_id: str) -> bool | None:
         if _entry_existence_hidden():
@@ -6170,6 +6230,19 @@ class SQLiteKnowledgeStore(KnowledgeStore):
             ),
         )
 
+    def _load_check_renewals_unlocked(self, entry_id: str, revision: int) -> dict[str, datetime]:
+        row = self._connection.execute(
+            """
+            SELECT renewed_json
+            FROM cayu_knowledge_check_renewals
+            WHERE entry_id = ? AND entry_revision = ?
+            """,
+            (entry_id, revision),
+        ).fetchone()
+        if row is None or row["renewed_json"] is None:
+            return {}
+        return _knowledge_renewals(json.loads(row["renewed_json"]))
+
     def _load_impact_targets_unlocked(self, entry_id: str, revision: int) -> list[str]:
         rows = self._connection.execute(
             """
@@ -6713,6 +6786,14 @@ def _entry_from_row(
 
 def _basis_json(basis: list[KnowledgeBasisItem]) -> str:
     return sqlite_records.json_dumps([item.model_dump(mode="json") for item in basis])
+
+
+def _renewed_json(renewed: Mapping[str, datetime]) -> str | None:
+    if not renewed:
+        return None
+    return sqlite_records.json_dumps(
+        {check_id: at.isoformat() for check_id, at in sorted(renewed.items())}
+    )
 
 
 def _confirmer_json(confirmer: KnowledgeConfirmer | None) -> str | None:

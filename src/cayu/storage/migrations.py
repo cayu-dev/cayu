@@ -37,6 +37,7 @@ from cayu.storage._eval_view_summary_schema import EVAL_VIEW_SUMMARIES_REVISION
 from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
 from cayu.storage._knowledge_lookup_schema import KNOWLEDGE_LOOKUP_TOTALS_REVISION
 from cayu.storage._knowledge_validity_schema import (
+    KNOWLEDGE_CHECK_RENEWALS_REVISION,
     KNOWLEDGE_CONFIRMER_REVISION,
     KNOWLEDGE_VALIDITY_REVISION,
 )
@@ -803,6 +804,16 @@ REVISIONS: tuple[Revision, ...] = (
     # require it.
     Revision(
         revision=KNOWLEDGE_CONFIRMER_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_knowledge_check_renewals keeps, by revision, when each registered check last
+    # found it still correct on its own, apart from confirmations. A table of its own,
+    # because older binaries check the knowledge tables' exact shape; they never read it,
+    # so they keep working, and a check they run counts from the confirmation alone. The
+    # floor stays at revision 161's. Knowledge stores require it.
+    Revision(
+        revision=KNOWLEDGE_CHECK_RENEWALS_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),
