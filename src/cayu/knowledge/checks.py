@@ -1741,9 +1741,17 @@ class _LimitedReader:
     """A reader whose store calls take turns through ``limit``, so a result makes only a
     few at once while its checks run outside it."""
 
-    def __init__(self, knowledge: Any, limit: asyncio.Semaphore) -> None:
+    def __init__(self, knowledge: Any, limit: asyncio.Semaphore, raises: asyncio.Semaphore) -> None:
         self._knowledge = knowledge
         self._limit = limit
+        self._raises = raises
+
+    def turn(self) -> asyncio.Semaphore:
+        """The turns a flag the result raises takes: a limit of its own, as wide as
+        ``limit``, so a slow notice store never holds up the result's knowledge-store
+        calls. Held around that write only, never while a check runs."""
+
+        return self._raises
 
     async def get_entry(self, entry_id: str, **kwargs: Any) -> Any:
         async with self._limit:
@@ -2683,20 +2691,31 @@ def _unrecorded_flag(finding: KnowledgeFlagFinding, at: datetime) -> KnowledgeFl
 
 
 async def _raise(
-    binding: KnowledgeCheckBinding, finding: KnowledgeFlagFinding, at: datetime
+    binding: KnowledgeCheckBinding,
+    finding: KnowledgeFlagFinding,
+    at: datetime,
+    knowledge: Any = None,
 ) -> KnowledgeFlag:
+    """Raise ``finding``'s flag. Given a result's ``_LimitedReader``, the raise takes
+    turns with that result's other raises, so a result with many wrong verdicts makes no
+    more notice writes at once than its ``max_concurrency``."""
+
     writer = binding.writer if binding.writer is not None else binding.notices
     if writer is None:
         return _unrecorded_flag(finding, at)
+    turn: contextlib.AbstractAsyncContextManager[Any] = (
+        knowledge.turn() if isinstance(knowledge, _LimitedReader) else contextlib.nullcontext()
+    )
     try:
-        return await raise_knowledge_flag(
-            writer,
-            finding.ref,
-            finding.reason,
-            finding.title,
-            text=finding.flag_text,
-            severity=finding.severity,
-        )
+        async with turn:
+            return await raise_knowledge_flag(
+                writer,
+                finding.ref,
+                finding.reason,
+                finding.title,
+                text=finding.flag_text,
+                severity=finding.severity,
+            )
     except asyncio.CancelledError:
         raise
     except Exception as error:
@@ -3207,7 +3226,7 @@ async def _check_one_at_use(
             if verdict.outcome == "wrong":
                 news = True
                 wrong_by.add(check.id)
-                flag = await _raise(binding, _finding(check, ref, verdict), now)
+                flag = await _raise(binding, _finding(check, ref, verdict), now, knowledge)
                 checks._remember(
                     session_id, check, ref, _Remembered(now, flag, basis), reader=knowledge
                 )
@@ -3689,8 +3708,13 @@ async def check_knowledge_at_use(
     deadline = loop.time() + checks.deadline_seconds
     # Store calls go a few at a time; the checks are bounded across the whole process by
     # the registry's slots. A revision no check applies to, or a fresh one, never waits
-    # behind another revision's checks.
-    limited = _LimitedReader(knowledge, asyncio.Semaphore(checks.max_concurrency))
+    # behind another revision's checks. The flags the result raises take turns of their own,
+    # as many at once, so neither store waits on the other.
+    limited = _LimitedReader(
+        knowledge,
+        asyncio.Semaphore(checks.max_concurrency),
+        asyncio.Semaphore(checks.max_concurrency),
+    )
     # At most this many of the result's checks wait for or hold a slot at once.
     turns = asyncio.Semaphore(checks.max_concurrency)
 

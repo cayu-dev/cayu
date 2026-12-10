@@ -29,6 +29,7 @@ from cayu.knowledge.checks import (
     KnowledgeChecks,
     KnowledgeCheckSubject,
     KnowledgeCheckVerdict,
+    check_knowledge_at_use,
     knowledge_checks_scope,
     scoped_knowledge_reader,
     valid_until_check,
@@ -692,6 +693,211 @@ def test_a_slow_notice_store_does_not_stall_the_result_or_the_checks() -> None:
     assert elapsed < 6  # not the 10 s the notice store takes
     assert calls == 1 and not notes.unchecked
     assert notes.flags_unavailable and not notes.flagged
+
+
+class _CountingWriter:
+    """Raises flags in ``notices``, counting how many raises are in flight at once."""
+
+    def __init__(self, notices, *, delay: float = 0.01) -> None:
+        self.notices = notices
+        self.delay = delay
+        self.now = 0
+        self.most = 0
+        self.raised = 0
+
+    async def raise_notice(self, key, title, **fields):
+        self.now += 1
+        self.most = max(self.most, self.now)
+        try:
+            await asyncio.sleep(self.delay)
+            return await self.notices.raise_notice(key, title, **fields)
+        finally:
+            self.now -= 1
+            self.raised += 1
+
+    async def resolve_notice(self, key):
+        return await self.notices.resolve_notice(key)
+
+
+def _open_stores(backend, tmp_path, request):
+    if backend == "memory":
+        return InMemoryKnowledgeStore(access_scope=_SCOPE), InMemoryNoticeStore()
+    from cayu.storage import migrations as schema
+
+    if backend == "sqlite":
+        from cayu.storage.knowledge_sqlite import SQLiteKnowledgeStore
+        from cayu.storage.notices_sqlite import SQLiteNoticeStore
+
+        path = tmp_path / "cayu.sqlite"
+        return SQLiteKnowledgeStore(path, access_scope=_SCOPE), SQLiteNoticeStore(str(path))
+    from cayu.storage.knowledge_postgres import PostgresKnowledgeStore
+    from cayu.storage.notices_postgres import PostgresNoticeStore
+
+    dsn = request.getfixturevalue("postgres_test_dsn")
+    return (
+        PostgresKnowledgeStore(
+            dsn, min_size=1, max_size=4, schema_mode=schema.SchemaMode.CREATE, access_scope=_SCOPE
+        ),
+        PostgresNoticeStore(dsn, schema_mode=schema.SchemaMode.CREATE),
+    )
+
+
+async def _index_rows(store, ids) -> list[KnowledgeRevisionRef]:
+    for entry_id in ids:
+        await KnowledgeIndexer(store).index_text(
+            KnowledgeIndexRequest(
+                entry_id=entry_id,
+                text=f"Returns of SKU 4411 take 30 days ({entry_id}).",
+                basis=[
+                    KnowledgeBasisItem(
+                        kind="catalog_row", reference=f"products/{entry_id}", observed_at=_OBSERVED
+                    )
+                ],
+            )
+        )
+    return [KnowledgeRevisionRef(entry_id=entry_id, revision=1) for entry_id in ids]
+
+
+_GONE = KnowledgeCheckVerdict.wrong("catalog_row_removed", _EVIDENCE, title="Gone")
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
+def test_one_result_raises_its_flags_a_few_at_a_time(backend, tmp_path, request) -> None:
+    async def run():
+        store, notices = _open_stores(backend, tmp_path, request)
+        try:
+            refs = await _index_rows(store, [f"row-{index}" for index in range(30)])
+            writer = _CountingWriter(notices)
+            checks = _checks(Catalog(_GONE), max_concurrency=3, deadline_seconds=30)
+            found = await check_knowledge_at_use(
+                KnowledgeCheckBinding(checks, notices=notices, writer=writer),
+                refs,
+                knowledge=scoped_knowledge_reader(store, _SCOPE),
+                session_id="s",
+            )
+            raised = await list_knowledge_flags(notices)
+            return writer, found, raised, refs
+        finally:
+            if backend != "memory":
+                await notices.close()
+                await store.close()
+
+    writer, found, raised, refs = asyncio.run(run())
+    # No more raises at once than the result's store calls, and every flag raised and
+    # shown before the result returns.
+    assert writer.most == 3
+    assert writer.raised == 30
+    assert sorted(flag.ref.entry_id for flag in raised) == sorted(ref.entry_id for ref in refs)
+    assert set(found.flags) == set(refs) and not found.unchecked
+
+
+def test_a_flag_is_raised_while_another_revisions_check_still_runs() -> None:
+    async def run():
+        store = InMemoryKnowledgeStore(access_scope=_SCOPE)
+        refs = await _index_rows(store, ["slow", "gone"])
+        opened = asyncio.Event()
+
+        async def catalog(subject: KnowledgeCheckSubject) -> KnowledgeCheckVerdict:
+            if subject.entry.id == "gone":
+                return _GONE
+            await opened.wait()
+            return KnowledgeCheckVerdict.still_correct()
+
+        checks = KnowledgeChecks(
+            [
+                KnowledgeCheck(
+                    id="catalog-rows",
+                    reasons=frozenset({"catalog_row_removed"}),
+                    run=catalog,
+                    basis_kinds=frozenset({"catalog_row"}),
+                )
+            ],
+            max_concurrency=2,
+            deadline_seconds=30,
+        )
+        notices = InMemoryNoticeStore()
+        writer = _CountingWriter(notices)
+        use = asyncio.ensure_future(
+            check_knowledge_at_use(
+                KnowledgeCheckBinding(checks, notices=notices, writer=writer),
+                refs,
+                knowledge=scoped_knowledge_reader(store, _SCOPE),
+                session_id="s",
+            )
+        )
+        async with asyncio.timeout(10):
+            while writer.raised < 1:
+                await asyncio.sleep(0.01)
+        # The flag landed while the slow check still holds its own turn.
+        assert not opened.is_set() and not use.done()
+        opened.set()
+        return await use, refs
+
+    found, refs = asyncio.run(run())
+    assert list(found.flags) == [refs[1]] and not found.unchecked
+
+
+def test_flag_raises_cut_off_by_the_deadline_leave_their_revisions_unchecked() -> None:
+    async def run():
+        store = InMemoryKnowledgeStore(access_scope=_SCOPE)
+        refs = await _index_rows(store, [f"row-{index}" for index in range(6)])
+        notices = InMemoryNoticeStore()
+        # A notice store far slower than the deadline: raises wait their turn or hang.
+        writer = _CountingWriter(notices, delay=10)
+        checks = _checks(Catalog(_GONE), max_concurrency=2, deadline_seconds=0.5)
+        started = time.monotonic()
+        found = await check_knowledge_at_use(
+            KnowledgeCheckBinding(checks, notices=notices, writer=writer),
+            refs,
+            knowledge=scoped_knowledge_reader(store, _SCOPE),
+            session_id="s",
+        )
+        return found, time.monotonic() - started, writer.most, refs
+
+    found, elapsed, most, refs = asyncio.run(run())
+    assert elapsed < 5  # the deadline, not the 10 s a raise takes
+    assert most == 2
+    assert not found.flags and found.unchecked == set(refs)
+
+
+def test_a_slow_notice_store_leaves_the_results_correct_revisions_checked() -> None:
+    async def run():
+        store = InMemoryKnowledgeStore(access_scope=_SCOPE)
+        refs = await _index_rows(store, ["gone-1", "gone-2", "kept"])
+
+        async def catalog(subject: KnowledgeCheckSubject) -> KnowledgeCheckVerdict:
+            if subject.entry.id == "kept":
+                # Judged after both raises hold every one of their turns.
+                await asyncio.sleep(0.05)
+                return KnowledgeCheckVerdict.still_correct()
+            return _GONE
+
+        checks = KnowledgeChecks(
+            [
+                KnowledgeCheck(
+                    id="catalog-rows",
+                    reasons=frozenset({"catalog_row_removed"}),
+                    run=catalog,
+                    basis_kinds=frozenset({"catalog_row"}),
+                )
+            ],
+            max_concurrency=2,
+            deadline_seconds=1,
+        )
+        notices = InMemoryNoticeStore()
+        writer = _CountingWriter(notices, delay=10)
+        found = await check_knowledge_at_use(
+            KnowledgeCheckBinding(checks, notices=notices, writer=writer),
+            refs,
+            knowledge=scoped_knowledge_reader(store, _SCOPE),
+            session_id="s",
+        )
+        return found, refs
+
+    found, refs = asyncio.run(run())
+    # The raises hang past the deadline; the knowledge-store calls of the revision found
+    # still correct never waited behind them.
+    assert found.unchecked == set(refs[:2]) and not found.flags
 
 
 def _subject_store_entry():
