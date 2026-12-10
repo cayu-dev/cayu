@@ -1,5 +1,47 @@
 # Release notes
 
+## v0.26.1
+
+Upgrade: No migration or configuration change is needed when moving from
+v0.26.0. v0.26.0 was tagged but not published; v0.26.1 carries everything
+listed under it below, so read both when moving from v0.25: run `cayu storage
+migrate` and follow v0.26.0's upgrade summary and Breaking changes. Storage
+stays at revision 167 with compatibility floor 161, so a deploy can be rolled
+back to 0.25 by redeploying it. Server contract stays 94 and app manifest
+schema stays 19. No CLI JSON `schema_version` changed.
+
+### Breaking changes
+
+None.
+
+### Added
+
+- `cayu cloud init` writes `cayu worker NAME --until-idle` for a declared
+  worker whose entrypoint supports it, so Cayu Cloud starts the worker only
+  when its work is due and an idle Agent keeps no worker running. A worker
+  that creates its own tasks when it runs gets the flag only when the project
+  also creates them where a session pauses; otherwise init writes the plain
+  command and a note saying why.
+- `cayu check --deploy` reports a worker that could be started only when work
+  is due but isn't (`WORKER_RUNS_CONTINUOUSLY`, info) and a worker command
+  that uses `--until-idle` on an entrypoint that doesn't support it
+  (`WORKER_UNTIL_IDLE_UNSUPPORTED`, warning). Neither blocks `cayu cloud
+  deploy`.
+
+### Changed
+
+- Projects generated with the long-running preset create a pause's reminder
+  and deadline in whichever process pauses the session, through a
+  `PauseTimers` runtime hook, so a timer worker started only for due tasks
+  finds them. The worker still sweeps once per run for pauses without timers
+  and for stalled sessions.
+
+### Fixed
+
+- The PostgreSQL tests pin their PostgreSQL 16 image by digest, as the
+  PostgreSQL 18 image already was, so a new pgvector release under the same
+  tag no longer changes what the vector tests run against.
+
 ## v0.26.0
 
 Upgrade: Run `cayu storage migrate`: storage goes from revision 165 to 167,
