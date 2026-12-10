@@ -23,14 +23,18 @@ TEST_CONFTEST = _load_test_conftest()
 
 
 def test_postgres_fixture_uses_pgvector_container_image() -> None:
-    assert TEST_CONFTEST._POSTGRES_CONTAINER_IMAGE == "pgvector/pgvector:pg16"
+    image = TEST_CONFTEST._POSTGRES_CONTAINER_IMAGE
+    assert image.startswith("pgvector/pgvector:pg16@sha256:")
+    assert len(image.rsplit("@sha256:", 1)[1]) == 64
 
 
 def test_postgres_version_selects_a_digest_pinned_pgvector_image(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("CAYU_TEST_POSTGRES_VERSION", raising=False)
-    assert TEST_CONFTEST._postgres_container_image() == "pgvector/pgvector:pg16"
+    default_image = TEST_CONFTEST._postgres_container_image()
+    assert default_image == TEST_CONFTEST._POSTGRES_CONTAINER_IMAGE
+    assert default_image.startswith("pgvector/pgvector:pg16@sha256:")
 
     monkeypatch.setenv("CAYU_TEST_POSTGRES_VERSION", " 18 ")
     image = TEST_CONFTEST._postgres_container_image()

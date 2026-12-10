@@ -92,7 +92,12 @@ _REQUIRE_POSTGRES_ENV_VAR = "CAYU_REQUIRE_POSTGRES_TESTS"
 # test-tier requirement above.
 _RUNTIME_REQUIRE_POSTGRES_ENV_VAR = "CAYU_REQUIRE_POSTGRES"
 _REQUIRE_CURRENT_TEST_DURATIONS_ENV_VAR = "CAYU_REQUIRE_CURRENT_TEST_DURATIONS"
-_POSTGRES_CONTAINER_IMAGE = "pgvector/pgvector:pg16"
+# Pinned by digest, as the PostgreSQL 18 image below is: the tag moves to each new
+# pgvector release, and the vector tests assert the index behaviour of the release
+# they were written against (this digest is pgvector 0.8.7).
+_POSTGRES_CONTAINER_IMAGE = (
+    "pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f"
+)
 # CAYU_TEST_POSTGRES_VERSION runs the Postgres tests on another supported major
 # version and fails them if the server is a different one. CI's postgres-18 lane
 # sets 18: PostgreSQL 18 records NOT NULL constraints in pg_constraint.
