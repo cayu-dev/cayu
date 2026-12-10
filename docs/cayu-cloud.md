@@ -5122,6 +5122,34 @@ cayu cloud compound changes pull MISSION_ID CHANGE_ID
   `--acceptance-dimension correctness|cost|time|attention` what it improves. A start whose
   answer was lost is refused with `start_outcome_unknown` on a later try; `--adopt
   MISSION_ID` takes over the mission it submitted.
+- **The brief.** A brief is a JSON object with a non-empty `title` and `requirements`, a list
+  of one or more requirements, each an object with a `kind` and a non-empty `text`:
+
+  ```json
+  {
+    "title": "Fewer manual accruals",
+    "requirements": [
+      {"kind": "improvement", "text": "Reverse last month's accruals before posting."}
+    ]
+  }
+  ```
+
+  A requirement's `kind` is `improvement`, judged by the Release's existing evals and its
+  objectives, or `must_do`, decided by the Arena cases a person confirmed, which it lists in
+  `evidence.cases`. A requirement may also name its `source`, `evidence` and `finding`; one
+  without a `source` is recorded as the starting person's. `agent_id`, the agent the brief is
+  for, is the Agent's id when left out, and `schema_version` is 1, as the web app writes a
+  brief; the CLI sends everything else as written. Instead of a file, `--title TEXT` with
+  `--requirement TEXT` (repeated) writes a brief of improvements. The CLI refuses, before
+  sending anything, a brief that isn't an object, has no `title` or `requirements`, or has a
+  requirement that isn't an object, lacks a `kind` or `text`, or is a `must_do` without
+  `evidence.cases`, naming the field (`invalid_input`). A `kind` it doesn't know is sent as
+  written with a warning on standard error and in the answer's `warnings`, since Compound
+  decides its kinds.
+- **The budget.** Where the install sets no default spend limit (`readiness` shows every limit
+  in `default_budget` null), a start needs `--budget` naming at least one of
+  `max_cost_microunits`, `max_total_tokens` and `max_wall_seconds`, or `--unbounded` where
+  `readiness` shows `allow_unbounded` true; otherwise it is refused with `budget_unbounded`.
 - **Running.** `status` shows the mission and, while it waits for approval, the plan a
   person approves (`compound.approval.plan`, with its `plan_fingerprint`); `approve-plan
   --plan FINGERPRINT` approves that plan, and another fingerprint is refused with

@@ -40,6 +40,10 @@ _HOSTED_ENDED = frozenset({"completed", "failed", "stopped"})
 # many as the CLI rides out brief API outages for, and as many as Compound's default watchdog
 # lets fail with one error before it restarts the root.
 ROOT_FAILURES_NEED_A_PERSON = 5
+# The kinds of requirement a brief holds, as Compound's brief model names them: an improvement
+# is judged by the Release's existing evals and its objectives, and a must-do is decided by the
+# Arena cases a person confirmed, which it lists in its evidence.
+REQUIREMENT_KINDS = ("improvement", "must_do")
 # The commands that change a mission, which belongs to one Organization.
 MISSION_WRITES = ("approve-plan", "steer", "pause", "resume", "stop")
 
@@ -73,7 +77,29 @@ def add_compound_parser(
     )
     start.add_argument("--application", required=True, help="The Agent's name, slug or id.")
     start.add_argument("--release", help="The Release to improve (default: the selected one).")
-    start.add_argument("--brief", required=True, type=Path, help="The mission's brief, as JSON.")
+    asked = start.add_mutually_exclusive_group(required=True)
+    asked.add_argument(
+        "--brief",
+        type=Path,
+        help=(
+            "The mission's brief, as a JSON file: an object with a non-empty title and "
+            "requirements, a list of one or more objects, each with a kind and a non-empty "
+            "text. A kind is improvement (judged by the Release's existing evals and its "
+            "objectives) or must_do (decided by Arena cases a person confirmed, which it lists "
+            "in evidence.cases). A requirement may also name its source (by default, you), "
+            "evidence and finding. agent_id (by default, the Agent's id) and schema_version "
+            '(by default, 1) may be left out. For example: {"title": "Fewer manual accruals", '
+            '"requirements": [{"kind": "improvement", "text": "Reverse last month\'s accruals '
+            'before posting."}]}'
+        ),
+    )
+    asked.add_argument(
+        "--requirement",
+        action="append",
+        metavar="TEXT",
+        help="Instead of --brief: one improvement the mission makes (repeatable). Needs --title.",
+    )
+    start.add_argument("--title", help="With --requirement: the brief's title.")
     start.add_argument(
         "--budget",
         type=Path,
@@ -81,6 +107,9 @@ def add_compound_parser(
             "The mission's resources, as JSON, merged over the install's defaults: for example "
             '{"max_cost_microunits": 50000000, "max_total_tokens": 20000000, '
             '"max_wall_seconds": 86400}. A mission keeps at least one of these limits.'
+            " Where the install sets none (`readiness` shows every limit in default_budget "
+            "null), a start needs --budget naming one, or --unbounded where `readiness` shows "
+            "allow_unbounded true."
         ),
     )
     start.add_argument(
@@ -333,10 +362,10 @@ def compound_command(
     action = arguments.compound_command
     if action == "start":
         assert application_id is not None
-        payload: dict[str, object] = {
-            "application_id": application_id,
-            "brief": _json_file(arguments.brief, "brief"),
-        }
+        brief, warnings = _brief(arguments, application_id)
+        for warning in warnings:
+            print(f"cayu cloud: {terminal_safe(warning)}", file=sys.stderr)
+        payload: dict[str, object] = {"application_id": application_id, "brief": brief}
         if arguments.release is not None:
             payload["release_id"] = arguments.release
         if arguments.budget is not None:
@@ -351,7 +380,8 @@ def compound_command(
             payload["without_pre_spend_approval"] = True
         if arguments.adopt_mission_id is not None:
             payload["adopt_mission_id"] = arguments.adopt_mission_id
-        return _write(client, arguments, "start", "POST", "/v1/compound/missions", payload)
+        started = _write(client, arguments, "start", "POST", "/v1/compound/missions", payload)
+        return {**started, "warnings": warnings} if warnings else started
     if action == "readiness":
         assert application_id is not None
         return _answer(action, client.request("GET", f"{_agent(application_id)}/readiness"))
@@ -597,6 +627,76 @@ def _statuses(detail: dict[str, Any]) -> tuple[object, object]:
 
 def _object(value: object) -> dict[str, Any]:
     return cast("dict[str, Any]", value) if isinstance(value, dict) else {}
+
+
+def _brief(arguments: argparse.Namespace, application_id: str) -> tuple[dict[str, Any], list[str]]:
+    """The brief a start sends and what to warn about it, refusing one that can't start a
+    mission before anything is sent.
+
+    A brief file is sent as written, except that a missing ``agent_id`` is the Agent's id and a
+    missing ``schema_version`` is 1, as the web app writes a brief. With ``--requirement`` the
+    CLI writes the brief the same way, each requirement an improvement. A requirement kind this
+    CLI doesn't know is a warning, not a refusal: Compound decides its kinds, and may add some
+    before this CLI knows them."""
+
+    if arguments.requirement is None:
+        if arguments.title is not None:
+            raise CloudApiError("invalid_input", "--title goes with --requirement, not --brief.")
+        brief = _json_file(arguments.brief, "brief")
+    elif arguments.title is None:
+        raise CloudApiError("invalid_input", "--requirement needs --title, the brief's title.")
+    else:
+        brief = {
+            "title": arguments.title.strip(),
+            "requirements": [
+                {"kind": "improvement", "text": text.strip()} for text in arguments.requirement
+            ],
+        }
+    return {"schema_version": 1, "agent_id": application_id, **brief}, _brief_warnings(brief)
+
+
+def _brief_warnings(brief: dict[str, Any]) -> list[str]:
+    """Refuse a brief Compound can't start a mission from, naming the field; warnings."""
+
+    def refuse(message: str) -> CloudApiError:
+        return CloudApiError("invalid_input", f"The brief's {message}")
+
+    def text(value: object) -> bool:
+        return isinstance(value, str) and bool(value.strip())
+
+    if "agent_id" in brief and not text(brief["agent_id"]):
+        raise refuse("agent_id must be non-empty text; leave it out to use the Agent's id.")
+    if not text(brief.get("title")):
+        raise refuse("title must be non-empty text.")
+    requirements = brief.get("requirements")
+    if not isinstance(requirements, list) or not requirements:
+        raise refuse(
+            'requirements must be a list of one or more requirements, each {"kind": ..., '
+            '"text": ...}.'
+        )
+    known = ", ".join(REQUIREMENT_KINDS)
+    warnings: list[str] = []
+    for index, item in enumerate(requirements):
+        field = f"requirements[{index}]"
+        if not isinstance(item, dict):
+            raise refuse(f"{field} must be a JSON object with a kind and a text.")
+        requirement = _object(item)
+        kind = requirement.get("kind")
+        if not text(kind):
+            raise refuse(f"{field}.kind must be one of {known}.")
+        if not text(requirement.get("text")):
+            raise refuse(f"{field}.text must be non-empty text.")
+        if kind == "must_do" and not _object(requirement.get("evidence")).get("cases"):
+            raise refuse(
+                f"{field} is must_do, so its evidence.cases must list the Arena cases a "
+                "person confirmed that decide it."
+            )
+        if kind not in REQUIREMENT_KINDS:
+            warnings.append(
+                f"The brief's {field}.kind is {kind!r}, which this CLI doesn't know (it knows "
+                f"{known}); it is sent as written, for Compound to accept or refuse."
+            )
+    return warnings
 
 
 def _json_file(path: Path, what: str) -> dict[str, Any]:

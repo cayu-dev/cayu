@@ -23,6 +23,13 @@ _MISSION = f"{_MISSIONS}/mis_1"
 _FINGERPRINT = "a" * 64
 _IDENTITY = httpx.Response(200, json={"organization_id": "org_1"})
 _NAMED = httpx.Response(200, json={"items": [{"id": "org_1", "name": "Acme"}]})
+_BRIEF = {
+    "schema_version": 1,
+    "agent_id": "month-end-close",
+    "title": "Fewer manual accruals",
+    "requirements": [{"kind": "improvement", "text": "Reverse accruals before posting."}],
+}
+_DOCS = Path(__file__).resolve().parents[2] / "docs" / "cayu-cloud.md"
 
 
 def _run(arguments: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, dict[str, Any]]:
@@ -95,7 +102,7 @@ def test_start_resolves_the_agent_and_sends_the_brief_and_budget_under_a_key(
     cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     brief = tmp_path / "brief.json"
-    brief.write_text(json.dumps({"goal": "Fewer manual accruals."}))
+    brief.write_text(json.dumps(_BRIEF))
     budget = tmp_path / "budget.json"
     budget.write_text(json.dumps({"max_cost_microunits": 50_000_000}))
     fake = cloud(
@@ -135,7 +142,7 @@ def test_start_resolves_the_agent_and_sends_the_brief_and_budget_under_a_key(
         _MISSIONS,
         {
             "application_id": "month-end-close",
-            "brief": {"goal": "Fewer manual accruals."},
+            "brief": _BRIEF,
             "budget": {"max_cost_microunits": 50_000_000},
             "acceptance_dimension": "cost",
         },
@@ -217,7 +224,7 @@ def test_a_refused_start_reports_clouds_code_and_message(
     message: str,
 ) -> None:
     brief = tmp_path / "brief.json"
-    brief.write_text(json.dumps({"goal": "Fewer manual accruals."}))
+    brief.write_text(json.dumps(_BRIEF))
     cloud(
         {
             ("GET", _ME): _IDENTITY,
@@ -298,7 +305,7 @@ def test_a_start_refused_for_too_few_sandboxes_without_a_usable_message_says_who
     message: str | None,
 ) -> None:
     brief = tmp_path / "brief.json"
-    brief.write_text(json.dumps({"goal": "Fewer manual accruals."}))
+    brief.write_text(json.dumps(_BRIEF))
     detail: dict[str, object] = {"code": "sandbox_limit_below_mission"}
     if message is not None:
         detail["message"] = message
@@ -344,7 +351,7 @@ def test_a_start_refused_beside_an_open_mission_shows_clouds_own_message(
     cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     brief = tmp_path / "brief.json"
-    brief.write_text(json.dumps({"goal": "Fewer manual accruals."}))
+    brief.write_text(json.dumps(_BRIEF))
     cloud(
         {
             ("GET", _ME): _IDENTITY,
@@ -466,6 +473,283 @@ def test_a_brief_that_is_not_a_json_object_is_refused_before_anything_is_sent(
     assert code == 2
     assert output["error"]["category"] == "invalid_input"
     assert all(request.method == "GET" for request in fake.requests)
+
+
+def _improvement(text: object = "Reverse accruals before posting.") -> dict[str, object]:
+    return {"kind": "improvement", "text": text}
+
+
+@pytest.mark.parametrize(
+    ("brief", "message"),
+    [
+        (
+            {"objective": "Fewer manual accruals."},
+            "The brief's title must be non-empty text.",
+        ),
+        (
+            {"title": "  ", "requirements": [_improvement()]},
+            "The brief's title must be non-empty text.",
+        ),
+        (
+            {"title": "Accruals"},
+            'The brief\'s requirements must be a list of one or more requirements, each {"kind": '
+            '..., "text": ...}.',
+        ),
+        (
+            {"title": "Accruals", "requirements": []},
+            'The brief\'s requirements must be a list of one or more requirements, each {"kind": '
+            '..., "text": ...}.',
+        ),
+        (
+            {"title": "Accruals", "requirements": [_improvement(), "Reverse accruals."]},
+            "The brief's requirements[1] must be a JSON object with a kind and a text.",
+        ),
+        (
+            {"title": "Accruals", "requirements": [{"text": "Reverse accruals."}]},
+            "The brief's requirements[0].kind must be one of improvement, must_do.",
+        ),
+        (
+            {"title": "Accruals", "requirements": [_improvement(" ")]},
+            "The brief's requirements[0].text must be non-empty text.",
+        ),
+        (
+            {"title": "Accruals", "requirements": [{"kind": "must_do", "text": "Reverse."}]},
+            "The brief's requirements[0] is must_do, so its evidence.cases must list the Arena "
+            "cases a person confirmed that decide it.",
+        ),
+        (
+            {"agent_id": "", "title": "Accruals", "requirements": [_improvement()]},
+            "The brief's agent_id must be non-empty text; leave it out to use the Agent's id.",
+        ),
+    ],
+)
+def test_a_wrong_brief_is_refused_by_field_before_anything_is_sent(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    brief: dict[str, object],
+    message: str,
+) -> None:
+    path = tmp_path / "brief.json"
+    path.write_text(json.dumps(brief))
+    fake = cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+        }
+    )
+
+    code, output = _run(["start", "--application", "month-end-close", "--brief", str(path)], capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == "invalid_input"
+    assert output["error"]["message"] == message
+    assert all(request.method == "GET" for request in fake.requests)
+
+
+@pytest.mark.parametrize(
+    ("brief", "sent"),
+    [
+        (_BRIEF, _BRIEF),
+        (
+            {
+                "title": "Accruals",
+                "requirements": [
+                    {"kind": "must_do", "text": "Reverse.", "evidence": {"cases": ["case-x"]}}
+                ],
+            },
+            {
+                "schema_version": 1,
+                "agent_id": "month-end-close",
+                "title": "Accruals",
+                "requirements": [
+                    {"kind": "must_do", "text": "Reverse.", "evidence": {"cases": ["case-x"]}}
+                ],
+            },
+        ),
+        (
+            {**_BRIEF, "agent_id": "close-helper", "schema_version": 2},
+            {**_BRIEF, "agent_id": "close-helper", "schema_version": 2},
+        ),
+    ],
+    ids=["complete", "agent-and-version-left-out", "own-agent-and-version"],
+)
+def test_a_brief_is_sent_as_written_with_only_a_missing_agent_and_version_filled_in(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    brief: dict[str, object],
+    sent: dict[str, object],
+) -> None:
+    path = tmp_path / "brief.json"
+    path.write_text(json.dumps(brief))
+    fake = cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("POST", _MISSIONS): httpx.Response(201, json={"mission_id": "mis_1"}),
+        }
+    )
+
+    code, output = _run(["start", "--application", "Month-end close", "--brief", str(path)], capsys)
+
+    assert code == 0, output
+    assert "warnings" not in output
+    method, path_sent, payload, _key = _bodies(fake)[-1]
+    assert (method, path_sent) == ("POST", _MISSIONS)
+    assert payload == {"application_id": "month-end-close", "brief": sent}
+
+
+def test_an_unknown_requirement_kind_is_sent_with_a_warning_naming_the_known_kinds(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    brief = {**_BRIEF, "requirements": [{"kind": "goal", "text": "Reverse accruals."}]}
+    path = tmp_path / "brief.json"
+    path.write_text(json.dumps(brief))
+    fake = cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("POST", _MISSIONS): httpx.Response(201, json={"mission_id": "mis_1"}),
+        }
+    )
+
+    code = main(
+        ["cloud", "compound", "start", "--application", "month-end-close", "--brief", str(path)]
+    )
+    captured = capsys.readouterr()
+
+    warning = (
+        "The brief's requirements[0].kind is 'goal', which this CLI doesn't know (it knows "
+        "improvement, must_do); it is sent as written, for Compound to accept or refuse."
+    )
+    assert code == 0
+    assert json.loads(captured.out)["warnings"] == [warning]
+    assert f"cayu cloud: {warning}" in captured.err
+    assert _bodies(fake)[-1][2] == {"application_id": "month-end-close", "brief": brief}
+
+
+def test_title_and_requirements_write_a_brief_of_improvements(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("POST", _MISSIONS): httpx.Response(201, json={"mission_id": "mis_1"}),
+        }
+    )
+
+    code, output = _run(
+        [
+            "start",
+            "--application",
+            "Month-end close",
+            "--title",
+            " Fewer manual accruals ",
+            "--requirement",
+            "Reverse accruals before posting.",
+            "--requirement",
+            "Cite the ledger line.",
+        ],
+        capsys,
+    )
+
+    assert code == 0, output
+    assert _bodies(fake)[-1][2] == {
+        "application_id": "month-end-close",
+        "brief": {
+            "schema_version": 1,
+            "agent_id": "month-end-close",
+            "title": "Fewer manual accruals",
+            "requirements": [
+                {"kind": "improvement", "text": "Reverse accruals before posting."},
+                {"kind": "improvement", "text": "Cite the ledger line."},
+            ],
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        (["--requirement", "Reverse accruals."], "--requirement needs --title, the brief's title."),
+        (
+            ["--brief", "brief.json", "--title", "Accruals"],
+            "--title goes with --requirement, not --brief.",
+        ),
+    ],
+)
+def test_title_goes_only_with_requirements(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    arguments: list[str],
+    message: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "brief.json").write_text(json.dumps(_BRIEF))
+    fake = cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+        }
+    )
+
+    code, output = _run(["start", "--application", "month-end-close", *arguments], capsys)
+
+    assert code == 2
+    assert output["error"]["message"] == message
+    assert all(request.method == "GET" for request in fake.requests)
+
+
+def test_brief_and_requirement_are_one_or_the_other(capsys: pytest.CaptureFixture[str]) -> None:
+    code, output = _run(
+        [
+            "start",
+            "--application",
+            "month-end-close",
+            "--brief",
+            "brief.json",
+            "--requirement",
+            "Reverse accruals.",
+        ],
+        capsys,
+    )
+
+    assert code == 2
+    assert output["error"] == {
+        "category": "invalid_input",
+        "message": "argument --requirement: not allowed with argument --brief",
+    }
+
+
+def test_the_docs_and_help_give_the_briefs_shape_and_when_a_budget_is_needed(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit):
+        main(["cloud", "compound", "start", "--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    text = _DOCS.read_text(encoding="utf-8")
+    section = text[text.index("\n## Compound missions\n") : text.index("\n## Console projects\n")]
+    example = json.loads(section.split("```json\n", 1)[1].split("```", 1)[0])
+    prose = " ".join(section.split())
+
+    # The documented example passes the CLI's own checks as written.
+    assert _cloud_compound._brief_warnings(example) == []
+    for kind in _cloud_compound.REQUIREMENT_KINDS:
+        assert f"`{kind}`" in prose and kind in help_text
+    for name in ("title", "requirements", "kind", "text", "agent_id", "schema_version"):
+        assert f"`{name}`" in prose and name in help_text
+    for name in ("default_budget", "allow_unbounded"):
+        assert f"`{name}`" in prose and name in help_text
+    assert "--requirement" in prose and "--title" in prose
 
 
 def test_a_mission_is_approved_steered_answered_and_its_change_reviewed(
