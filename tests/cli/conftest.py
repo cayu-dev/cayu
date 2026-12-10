@@ -35,7 +35,7 @@ def _cloud_changes_kept_local(
     from cayu.cli._cloud_agent_homes import Organization
 
     def acting(client: object) -> Organization:
-        api_url = str(getattr(client, "api_url", "https://cloud.cayu.dev")).rstrip("/")
+        api_url = str(getattr(client, "api_url", "https://cloud.cayu.ai")).rstrip("/")
         return Organization(api_url=api_url, id="org_test", name="Test Organization")
 
     homes = tmp_path_factory.mktemp("cayu-cloud-agent-homes")

@@ -3030,7 +3030,7 @@ def test_cloud_api_key_uses_production_endpoint_without_configuration(
     assert main(["cloud", "applications", "list"]) == 0
 
     assert requests == [
-        ("https://cloud.cayu.dev", "GET", "/v1/applications"),
+        ("https://cloud.cayu.ai", "GET", "/v1/applications"),
     ]
     assert "customer-secret-material" not in capsys.readouterr().out
 

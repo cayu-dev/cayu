@@ -40,7 +40,7 @@ def add_access_requests_parser(
         description=(
             "Ask for access to Cayu Cloud. Needs no sign-in: the request goes to the Cayu "
             "Cloud the CLI is set up for (CAYU_CLOUD_API_URL or the selected context, else "
-            "https://cloud.cayu.dev), and a platform administrator approves or rejects it."
+            "https://cloud.cayu.ai), and a platform administrator approves or rejects it."
         ),
     )
     submit.add_argument("--name", required=True, help="Your name.")

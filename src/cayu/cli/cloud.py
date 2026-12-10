@@ -360,7 +360,7 @@ _ORGANIZATION_VARIABLE = "CAYU_CLOUD_ORGANIZATION"
 _SERVICE_POLL_TRANSIENT_LIMIT = 5
 _TRANSIENT_HTTP_STATUSES = {429, 500, 502, 503, 504}
 _CLOUD_DEPLOYMENT_ID = re.compile(r"dep_[a-z0-9]{1,64}")
-_PRODUCTION_API_URL = "https://cloud.cayu.dev"
+_PRODUCTION_API_URL = "https://cloud.cayu.ai"
 # `login --api-url` keeps each other install's context and login in a directory of its own.
 _INSTALLS_DIRECTORY = "installs"
 _INSTALL_CONTEXT_FILE = "context.json"

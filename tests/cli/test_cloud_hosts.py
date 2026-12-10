@@ -94,16 +94,14 @@ def test_it_lists_the_cloud_and_its_sign_in_host_without_a_login(
     network, capsys: pytest.CaptureFixture[str]
 ) -> None:
     fake = network(
-        _portal("cloud.cayu.dev", {**_PORTAL_CONFIG, "workos_api_hostname": "auth.cayu.dev"})
+        _portal("cloud.cayu.ai", {**_PORTAL_CONFIG, "workos_api_hostname": "auth.example.com"})
     )
 
     assert main(["cloud", "hosts"]) == 0
 
     assert capsys.readouterr().out.splitlines() == [
-        "cloud.cayu.dev  Cayu Cloud's API and portal, for every `cayu cloud` command",
-        "auth.cayu.dev   sign-in, for `cayu cloud login` and renewing a login",
-        "",
-        "One wildcard entry, *.cayu.dev, covers every host above.",
+        "cloud.cayu.ai     Cayu Cloud's API and portal, for every `cayu cloud` command",
+        "auth.example.com  sign-in, for `cayu cloud login` and renewing a login",
         "",
         "Not listed: the Agent domain. Cayu Cloud names an Agent's address only to a signed-in "
         "person. Once signed in, `cayu cloud hosts --application AGENT` looks up the Agent "

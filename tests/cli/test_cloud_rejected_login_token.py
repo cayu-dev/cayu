@@ -79,8 +79,8 @@ def test_rejected_token_forces_a_refresh_before_its_expiry(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     store = CloudAuthStore(tmp_path / "cloud-auth.json")
-    current = _credentials("https://cloud.cayu.dev", marker="current", expires_in=3600)
-    refreshed = _credentials("https://cloud.cayu.dev", marker="refreshed", expires_in=7200)
+    current = _credentials("https://cloud.cayu.ai", marker="current", expires_in=3600)
+    refreshed = _credentials("https://cloud.cayu.ai", marker="refreshed", expires_in=7200)
     store.save(current)
     calls: list[str] = []
 
@@ -106,7 +106,7 @@ def test_rejected_token_already_replaced_is_not_refreshed_again(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     store = CloudAuthStore(tmp_path / "cloud-auth.json")
-    newer = _credentials("https://cloud.cayu.dev", marker="newer", expires_in=3600)
+    newer = _credentials("https://cloud.cayu.ai", marker="newer", expires_in=3600)
     store.save(newer)
 
     def refresh(*_args: object) -> CloudAuthCredentials:

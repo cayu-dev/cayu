@@ -30,12 +30,12 @@ from cayu.cli._cloud_api import CloudApiError
 _ACTING_ORGANIZATION = cloud_cli._acting_organization
 _AGENT_HOMES_DIRECTORY = cloud_cli._agent_homes_directory
 
-_PRODUCTION = "https://cloud.cayu.dev"
+_PRODUCTION = "https://cloud.cayu.ai"
 _STAGING = "https://staging-api.example.test"
 _AGENT = "support-agent"
 _ORGANIZATIONS = {
     "items": [
-        {"current": True, "id": "org_cayu", "name": "Cayu", "role": "admin"},
+        {"current": True, "id": "org_acme", "name": "Acme", "role": "admin"},
         {"current": False, "id": "org_demo", "name": "Cayu Demo", "role": "admin"},
     ]
 }
@@ -132,17 +132,17 @@ def test_the_first_deploy_records_where_the_agent_deploys_and_says_so_once(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _use(monkeypatch, _Cloud("org_cayu"))
+    _use(monkeypatch, _Cloud("org_acme"))
 
     code, output, err = _cloud(capsys, tmp_path, "deploy", "--no-wait")
 
     assert code == 0
-    assert deploys == ["org_cayu"]
-    assert err == "cayu cloud: acting in Organization Cayu (org_cayu) on https://cloud.cayu.dev\n"
-    assert output["organization"] == {"api_url": _PRODUCTION, "id": "org_cayu", "name": "Cayu"}
+    assert deploys == ["org_acme"]
+    assert err == "cayu cloud: acting in Organization Acme (org_acme) on https://cloud.cayu.ai\n"
+    assert output["organization"] == {"api_url": _PRODUCTION, "id": "org_acme", "name": "Acme"}
     assert output["warnings"] == [
-        "Recorded that Agent support-agent deploys to Organization Cayu (org_cayu) on "
-        "https://cloud.cayu.dev. From now on a command that changes support-agent from another "
+        "Recorded that Agent support-agent deploys to Organization Acme (org_acme) on "
+        "https://cloud.cayu.ai. From now on a command that changes support-agent from another "
         "Organization or Cayu Cloud is refused unless it passes `--organization`."
     ]
     record = config / "agents" / f"{_AGENT}.json"
@@ -151,8 +151,8 @@ def test_the_first_deploy_records_where_the_agent_deploys_and_says_so_once(
         "api_url": _PRODUCTION,
         "application": _AGENT,
         "name": "Support Agent",
-        "organization_id": "org_cayu",
-        "organization_name": "Cayu",
+        "organization_id": "org_acme",
+        "organization_name": "Acme",
         "schema_version": 1,
     }
     assert stat.S_IMODE(record.stat().st_mode) == 0o600
@@ -161,7 +161,7 @@ def test_the_first_deploy_records_where_the_agent_deploys_and_says_so_once(
     code, output, _err = _cloud(capsys, tmp_path, "deploy", "--no-wait")
 
     assert code == 0
-    assert deploys == ["org_cayu", "org_cayu"]
+    assert deploys == ["org_acme", "org_acme"]
     assert "warnings" not in output
 
 
@@ -172,7 +172,7 @@ def test_a_deploy_from_another_organization_is_refused_before_anything_changes(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _record(config, _PRODUCTION, "org_cayu", "Cayu")
+    _record(config, _PRODUCTION, "org_acme", "Acme")
     cloud = _use(monkeypatch, _Cloud("org_demo"))
 
     code, output, err = _cloud(capsys, tmp_path, "deploy", "--no-wait")
@@ -181,18 +181,18 @@ def test_a_deploy_from_another_organization_is_refused_before_anything_changes(
     assert deploys == []
     assert cloud.changes() == []
     assert err == (
-        "cayu cloud: acting in Organization Cayu Demo (org_demo) on https://cloud.cayu.dev\n"
+        "cayu cloud: acting in Organization Cayu Demo (org_demo) on https://cloud.cayu.ai\n"
     )
     assert output["error"] == {
         "category": "agent_organization_mismatch",
         "message": (
-            "Agent support-agent deploys to Organization Cayu (org_cayu) on "
-            "https://cloud.cayu.dev, but this command would act in Organization Cayu Demo "
-            "(org_demo) on https://cloud.cayu.dev. Act there with `--organization org_cayu`, "
+            "Agent support-agent deploys to Organization Acme (org_acme) on "
+            "https://cloud.cayu.ai, but this command would act in Organization Cayu Demo "
+            "(org_demo) on https://cloud.cayu.ai. Act there with `--organization org_acme`, "
             "or pass `--organization org_demo` to act on support-agent in Cayu Demo anyway."
         ),
         "acting_organization": {"api_url": _PRODUCTION, "id": "org_demo", "name": "Cayu Demo"},
-        "agent_organization": {"api_url": _PRODUCTION, "id": "org_cayu", "name": "Cayu"},
+        "agent_organization": {"api_url": _PRODUCTION, "id": "org_acme", "name": "Acme"},
         "application": _AGENT,
     }
 
@@ -206,7 +206,7 @@ def test_a_deploy_to_another_cloud_names_the_sign_in_to_the_agents_own(
 ) -> None:
     # The staging test Agent of the 27 October 2026 incident, deployed without its context.
     _record(config, _STAGING, "org_staging", "Cayu Staging")
-    _use(monkeypatch, _Cloud("org_cayu"))
+    _use(monkeypatch, _Cloud("org_acme"))
 
     code, output, _err = _cloud(capsys, tmp_path, "deploy", "--no-wait")
 
@@ -215,10 +215,10 @@ def test_a_deploy_to_another_cloud_names_the_sign_in_to_the_agents_own(
     assert output["error"]["category"] == "agent_organization_mismatch"
     assert output["error"]["message"] == (
         "Agent support-agent deploys to Organization Cayu Staging (org_staging) on "
-        "https://staging-api.example.test, but this command would act in Organization Cayu "
-        "(org_cayu) on https://cloud.cayu.dev. Sign in there with `cayu cloud login --api-url "
+        "https://staging-api.example.test, but this command would act in Organization Acme "
+        "(org_acme) on https://cloud.cayu.ai. Sign in there with `cayu cloud login --api-url "
         "https://staging-api.example.test --organization org_staging`, or pass `--organization "
-        "org_cayu` to act on support-agent in Cayu anyway."
+        "org_acme` to act on support-agent in Acme anyway."
     )
 
 
@@ -229,7 +229,7 @@ def test_naming_the_organization_moves_the_agent_there(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _record(config, _PRODUCTION, "org_cayu", "Cayu")
+    _record(config, _PRODUCTION, "org_acme", "Acme")
     _use(monkeypatch, _Cloud("org_demo"))
 
     code, output, _err = _cloud(
@@ -240,15 +240,15 @@ def test_naming_the_organization_moves_the_agent_there(
     assert deploys == ["org_demo"]
     assert output["warnings"] == [
         "Agent support-agent now deploys to Organization Cayu Demo (org_demo) on "
-        "https://cloud.cayu.dev; it deployed to Organization Cayu (org_cayu) on "
-        "https://cloud.cayu.dev before."
+        "https://cloud.cayu.ai; it deployed to Organization Acme (org_acme) on "
+        "https://cloud.cayu.ai before."
     ]
     home = find_agent_home(config, _AGENT)
     assert home is not None
     assert home.organization == Organization(api_url=_PRODUCTION, id="org_demo", name="Cayu Demo")
 
     # Now a deploy from the first Organization is the one refused.
-    _use(monkeypatch, _Cloud("org_cayu"))
+    _use(monkeypatch, _Cloud("org_acme"))
     code, output, _err = _cloud(capsys, tmp_path, "deploy", "--no-wait")
     assert code == 2
     assert output["error"]["category"] == "agent_organization_mismatch"
@@ -265,7 +265,7 @@ def test_organization_names_where_the_command_must_act(
     _use(monkeypatch, _Cloud("org_demo"))
 
     code, output, _err = _cloud(
-        capsys, tmp_path, "deploy", "--no-wait", "--organization", "org_cayu"
+        capsys, tmp_path, "deploy", "--no-wait", "--organization", "org_acme"
     )
 
     assert code == 2
@@ -273,8 +273,8 @@ def test_organization_names_where_the_command_must_act(
     assert output["error"]["category"] == "organization_mismatch"
     # The fake Cloud acts where its credential does, as an Organization API key would.
     assert output["error"]["message"] == (
-        "This command would act in Organization Cayu Demo (org_demo) on https://cloud.cayu.dev, "
-        "not in Organization org_cayu: an Organization API key, or a context that signs in with "
+        "This command would act in Organization Cayu Demo (org_demo) on https://cloud.cayu.ai, "
+        "not in Organization org_acme: an Organization API key, or a context that signs in with "
         "one, acts only in its own Organization. Use that Organization's key, or a login "
         "(`cayu cloud login`), which acts in any Organization it is a member of."
     )
@@ -292,7 +292,7 @@ def test_the_organization_variable_alone_never_moves_an_agent(
     """CAYU_CLOUD_ORGANIZATION chooses where a command acts, but an Agent recorded elsewhere
     still needs `--organization` on the command itself."""
 
-    _record(config, _PRODUCTION, "org_cayu", "Cayu")
+    _record(config, _PRODUCTION, "org_acme", "Acme")
     _use(monkeypatch, _Cloud("org_demo"))
     monkeypatch.setenv("CAYU_CLOUD_ORGANIZATION", "org_demo")
 
@@ -357,7 +357,7 @@ def test_a_change_to_the_agent_from_another_organization_is_refused(
     remember_agent_home(
         config,
         _AGENT,
-        Organization(api_url=_PRODUCTION, id="org_cayu", name="Cayu"),
+        Organization(api_url=_PRODUCTION, id="org_acme", name="Acme"),
         name="Support Agent",
     )
     cloud = _use(monkeypatch, _Cloud("org_demo"))
@@ -384,7 +384,7 @@ def test_a_change_says_where_it_acts_and_records_nothing(
 
     assert code == 0
     assert err == (
-        "cayu cloud: acting in Organization Cayu Demo (org_demo) on https://cloud.cayu.dev\n"
+        "cayu cloud: acting in Organization Cayu Demo (org_demo) on https://cloud.cayu.ai\n"
     )
     assert output["organization"] == {
         "api_url": _PRODUCTION,
@@ -402,7 +402,7 @@ def test_a_change_with_the_organization_named_acts_on_the_agent_there(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _record(config, _PRODUCTION, "org_cayu", "Cayu")
+    _record(config, _PRODUCTION, "org_acme", "Acme")
     cloud = _use(monkeypatch, _Cloud("org_demo"))
 
     code, _output, _err = _cloud(
@@ -421,7 +421,7 @@ def test_a_change_with_the_organization_named_acts_on_the_agent_there(
     # Not a deploy, so the Agent still deploys where it did.
     home = find_agent_home(config, _AGENT)
     assert home is not None
-    assert home.organization.id == "org_cayu"
+    assert home.organization.id == "org_acme"
 
 
 def test_an_organization_change_says_where_it_acts(
@@ -431,13 +431,13 @@ def test_an_organization_change_says_where_it_acts(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     del config
-    _use(monkeypatch, _Cloud("org_cayu"))
+    _use(monkeypatch, _Cloud("org_acme"))
 
     code, output, err = _cloud(capsys, tmp_path, "api-keys", "revoke", "key_1")
 
     assert code == 0
-    assert err == "cayu cloud: acting in Organization Cayu (org_cayu) on https://cloud.cayu.dev\n"
-    assert output["organization"]["id"] == "org_cayu"
+    assert err == "cayu cloud: acting in Organization Acme (org_acme) on https://cloud.cayu.ai\n"
+    assert output["organization"]["id"] == "org_acme"
 
 
 def test_a_read_neither_asks_nor_says_where_it_acts(
@@ -446,7 +446,7 @@ def test_a_read_neither_asks_nor_says_where_it_acts(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _record(config, _PRODUCTION, "org_cayu", "Cayu")
+    _record(config, _PRODUCTION, "org_acme", "Acme")
     cloud = _use(monkeypatch, _Cloud("org_demo"))
 
     code, output, err = _cloud(capsys, tmp_path, "env", "list", "--application", _AGENT)
@@ -467,7 +467,7 @@ def test_an_unreadable_record_refuses_the_change(
     record = config / "agents" / f"{_AGENT}.json"
     record.parent.mkdir(parents=True)
     record.write_text("{not json")
-    _use(monkeypatch, _Cloud("org_cayu"))
+    _use(monkeypatch, _Cloud("org_acme"))
 
     code, output, _err = _cloud(capsys, tmp_path, "deploy", "--no-wait")
 
@@ -491,7 +491,7 @@ def test_a_record_that_cant_be_written_leaves_the_deploy_succeeded(
     agents = config / "agents"
     agents.mkdir(parents=True)
     agents.chmod(0o500)
-    _use(monkeypatch, _Cloud("org_cayu"))
+    _use(monkeypatch, _Cloud("org_acme"))
 
     try:
         code, output, _err = _cloud(capsys, tmp_path, "deploy", "--no-wait")
@@ -499,9 +499,9 @@ def test_a_record_that_cant_be_written_leaves_the_deploy_succeeded(
         agents.chmod(0o700)
 
     assert code == 0
-    assert deploys == ["org_cayu"]
+    assert deploys == ["org_acme"]
     assert output["warnings"][0].startswith(
-        "Agent support-agent deployed to Organization Cayu (org_cayu) on https://cloud.cayu.dev, "
+        "Agent support-agent deployed to Organization Acme (org_acme) on https://cloud.cayu.ai, "
         "but this machine couldn't record that"
     )
 
@@ -515,19 +515,19 @@ def test_the_organization_comes_from_cloud_with_its_name_when_a_person_can_list_
 
 
 def test_an_api_key_names_its_organization_by_id_only() -> None:
-    cloud = _Cloud("org_cayu", authentication="api_key")
+    cloud = _Cloud("org_acme", authentication="api_key")
 
     organization = acting_organization(cloud, api_url=_PRODUCTION)
 
-    assert organization == Organization(api_url=_PRODUCTION, id="org_cayu", name=None)
-    assert organization.describe() == "Organization org_cayu on https://cloud.cayu.dev"
+    assert organization == Organization(api_url=_PRODUCTION, id="org_acme", name=None)
+    assert organization.describe() == "Organization org_acme on https://cloud.cayu.ai"
     # Only a signed-in person can list their Organizations.
     assert cloud.requests == [("GET", "/v1/me")]
 
 
 def test_an_organization_list_that_fails_leaves_only_the_id() -> None:
     cloud = _Cloud(
-        "org_cayu", organizations=CloudApiError("api_unavailable", "down", status_code=503)
+        "org_acme", organizations=CloudApiError("api_unavailable", "down", status_code=503)
     )
 
     assert acting_organization(cloud, api_url=_PRODUCTION).name is None
@@ -567,7 +567,7 @@ def test_any_name_cloud_resolves_for_the_agent_is_checked(
 ) -> None:
     # Here the Agent's display name is "Helper", which the record never saw.
     _record(config, _STAGING, "org_staging", "Cayu Staging")
-    cloud = _use(monkeypatch, _Cloud("org_cayu", agents=[{"id": _AGENT, "name": "Helper"}]))
+    cloud = _use(monkeypatch, _Cloud("org_acme", agents=[{"id": _AGENT, "name": "Helper"}]))
 
     for reference in ("Helper", "helper"):
         code, output, _err = _cloud(
@@ -588,7 +588,7 @@ def test_an_agent_cloud_doesnt_know_here_is_explained_by_its_record(
     remember_agent_home(
         config,
         _AGENT,
-        Organization(api_url=_PRODUCTION, id="org_cayu", name="Cayu"),
+        Organization(api_url=_PRODUCTION, id="org_acme", name="Acme"),
         name="Support Agent",
     )
     _use(monkeypatch, _Cloud("org_demo", agents=[]))
@@ -631,7 +631,7 @@ def test_an_organization_name_with_control_characters_is_never_printed(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _record(config, _PRODUCTION, "org_cayu", "Cayu")
+    _record(config, _PRODUCTION, "org_acme", "Acme")
     hostile = {"items": [{"id": "org_evil", "name": "Evil\x1b]52;c;ZWNobw==\x07\x1b[2K"}]}
     _use(monkeypatch, _Cloud("org_evil", organizations=hostile))
 
@@ -641,7 +641,7 @@ def test_an_organization_name_with_control_characters_is_never_printed(
     assert code == 2
     assert "\x1b" not in streams.err
     assert "\x07" not in streams.err
-    assert "Organization org_evil on https://cloud.cayu.dev" in streams.err
+    assert "Organization org_evil on https://cloud.cayu.ai" in streams.err
 
 
 def test_an_organization_id_that_isnt_one_is_refused() -> None:
@@ -654,7 +654,7 @@ def test_an_organization_id_that_isnt_one_is_refused() -> None:
 def test_a_record_with_control_characters_is_unreadable(config: Path) -> None:
     record = config / "agents" / f"{_AGENT}.json"
     record.parent.mkdir(parents=True)
-    _record(config, _PRODUCTION, "org_cayu", "Cayu")
+    _record(config, _PRODUCTION, "org_acme", "Acme")
     payload = json.loads(record.read_text())
     record.write_text(json.dumps({**payload, "organization_name": "Cayu\x1b[2K"}))
 
@@ -703,7 +703,7 @@ def test_a_read_with_organization_says_where_it_acts_and_checks_it(
     assert err.startswith("cayu cloud: acting in Organization Cayu Demo (org_demo)")
 
     code, output, _err = _cloud(
-        capsys, tmp_path, "--organization", "org_cayu", "env", "list", "--application", _AGENT
+        capsys, tmp_path, "--organization", "org_acme", "env", "list", "--application", _AGENT
     )
     assert code == 2
     assert output["error"]["category"] == "organization_mismatch"
@@ -726,15 +726,15 @@ def test_doctor_checks_organization_too(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     del config
-    _use(monkeypatch, _Cloud("org_cayu"))
+    _use(monkeypatch, _Cloud("org_acme"))
 
     code, output, _err = _cloud(capsys, tmp_path, "--organization", "org_staging", "doctor")
     assert code == 2
     assert output["error"]["category"] == "organization_mismatch"
 
-    code, output, _err = _cloud(capsys, tmp_path, "--organization", "org_cayu", "doctor")
+    code, output, _err = _cloud(capsys, tmp_path, "--organization", "org_acme", "doctor")
     assert code == 0
-    assert output["organization"]["id"] == "org_cayu"
+    assert output["organization"]["id"] == "org_acme"
 
 
 def test_the_command_changes_the_agent_that_was_checked(
@@ -757,7 +757,7 @@ def test_the_command_changes_the_agent_that_was_checked(
                     self.agents = [*self.agents, {"id": "support", "name": "Support"}]
             return super().request(method, path, **kwargs)
 
-    cloud = _use(monkeypatch, Racing("org_cayu", agents=[{"id": "helper", "name": "Support"}]))
+    cloud = _use(monkeypatch, Racing("org_acme", agents=[{"id": "helper", "name": "Support"}]))
 
     code, _output, _err = _cloud(
         capsys, tmp_path, "env", "unset", "SECRET", "--application", "support"
@@ -785,7 +785,7 @@ def test_a_database_read_or_a_platform_administrators_target_is_not_checked(
     remember_agent_home(
         config,
         _AGENT,
-        Organization(api_url=_PRODUCTION, id="org_cayu", name="Cayu"),
+        Organization(api_url=_PRODUCTION, id="org_acme", name="Acme"),
         name="Support Agent",
     )
     cloud = _use(monkeypatch, _Cloud("org_demo"))
@@ -804,10 +804,10 @@ def test_a_database_read_or_a_platform_administrators_target_is_not_checked(
         "--application",
         _AGENT,
         "--organization",
-        "org_cayu",
+        "org_acme",
         "--json",
     )
     assert code == 0
     assert cloud.changes() == [
-        ("DELETE", f"/v1/admin/organizations/org_cayu/applications/{_AGENT}/data-exports/exp_one")
+        ("DELETE", f"/v1/admin/organizations/org_acme/applications/{_AGENT}/data-exports/exp_one")
     ]

@@ -2,7 +2,7 @@
 
 The `cayu cloud` command group deploys and operates complete Cayu Agent applications.
 Cayu Cloud is currently invite-only. `cayu cloud login` signs in to the production service
-at `https://cloud.cayu.dev`; `cayu cloud login --api-url URL` signs in to another Cayu Cloud
+at `https://cloud.cayu.ai`; `cayu cloud login --api-url URL` signs in to another Cayu Cloud
 install instead (see [Signing in to another install](#signing-in-to-another-install)). Run the
 remaining commands from an Agent repository.
 
@@ -1379,7 +1379,7 @@ for the Cloud it was made for: if the context's `api_url` and its login's differ
 `2` with `login_api_mismatch`, and a refreshed login whose Cloud, WorkOS client, Organization
 or user changed is never sent. `--api-url` and an explicit `--context` or `CAYU_CLOUD_CONTEXT`
 for another Cloud are refused together. The URL is compared in one spelling (lowercase scheme
-and host, the host in IDNA, no default port or trailing slash), so `https://Cloud.cayu.dev:443/`
+and host, the host in IDNA, no default port or trailing slash), so `https://Cloud.cayu.ai:443/`
 is production. The directories Cayu creates for it are private to the user (mode `0700`).
 
 A login to production selects no context, but it also writes production a `context.json` in
@@ -1520,7 +1520,7 @@ cayu cloud access-requests submit --name "Ada Lovelace" --email ada@example.com 
 ```
 
 It needs no sign-in and sends no credential: the request goes to the Cayu Cloud the CLI is set
-up for (`CAYU_CLOUD_API_URL` or the selected context, else `https://cloud.cayu.dev`), which
+up for (`CAYU_CLOUD_API_URL` or the selected context, else `https://cloud.cayu.ai`), which
 answers `{"status": "received"}` (`POST /v1/access-requests`). A Cayu platform administrator
 approves or rejects it, and the invite goes to the email given. An email without an `@` between
 other characters, an empty name or company, or a value longer than Cloud accepts is refused with
@@ -1736,7 +1736,7 @@ from before tool guards gives `tool_guards_unsupported`, and nothing changes.
 
 A command that changes something first says, on standard error, which Organization it acts in
 and on which Cayu Cloud, for example
-`cayu cloud: acting in Organization Cayu Demo (org_01...) on https://cloud.cayu.dev`, and its JSON
+`cayu cloud: acting in Organization Cayu Demo (org_01...) on https://cloud.cayu.ai`, and its JSON
 output carries the same as `organization` (`api_url`, `id`, and `name`, which is null for an
 Organization API key). It asks Cloud (`GET /v1/me`) before it changes anything. These commands
 are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|resume|destroy`,

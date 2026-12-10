@@ -209,4 +209,4 @@ def test_the_skill_uses_only_public_names_and_neutral_examples() -> None:
     assert not re.search(r"(?<![\w&])#\d+\b", text)
     assert not re.search(r"\b(?:org|dep|app)_[0-9A-Za-z]{6,}", text)
     for url in re.findall(r"https?://[^\s\"'`)>]+", text):
-        assert url.startswith(("https://cloud.cayu.dev", "https://github.com/example/")), url
+        assert url.startswith(("https://cloud.cayu.ai", "https://github.com/example/")), url

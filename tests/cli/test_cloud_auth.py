@@ -213,7 +213,7 @@ def test_cloud_login_uses_production_despite_environment_endpoint(
 
     streams = capsys.readouterr()
     assert streams.err == ""
-    assert selected_api_urls == ["https://cloud.cayu.dev"]
+    assert selected_api_urls == ["https://cloud.cayu.ai"]
     assert json.loads(streams.out) == {
         "error": {
             "category": "login_unavailable",
@@ -256,7 +256,7 @@ def test_cloud_login_without_endpoint_configuration_ignores_saved_nonproduction_
 
     assert main(["cloud", "login", "--no-browser"]) == 2
 
-    assert selected_api_urls == ["https://cloud.cayu.dev"]
+    assert selected_api_urls == ["https://cloud.cayu.ai"]
     assert json.loads(capsys.readouterr().out)["error"]["category"] == "login_unavailable"
 
 
@@ -343,7 +343,7 @@ def test_cloud_deploy_refuses_an_environment_endpoint_the_login_is_not_for(
     auth_path = tmp_path / "cloud-auth.json"
     CloudAuthStore(auth_path).save(
         CloudAuthCredentials(
-            api_url="https://cloud.cayu.dev",
+            api_url="https://cloud.cayu.ai",
             workos_api_hostname="auth.example.test",
             workos_client_id="client_test",
             access_token=_jwt(expires_at=time.time() + 3600, marker="production"),
@@ -635,7 +635,7 @@ def test_workos_cloud_client_refreshes_credentials_during_one_long_command(
     access_one = _jwt(expires_at=time.time() + 3600, marker="first")
     access_two = _jwt(expires_at=time.time() + 7200, marker="second")
     credentials_one = CloudAuthCredentials(
-        api_url="https://cloud.cayu.dev",
+        api_url="https://cloud.cayu.ai",
         workos_api_hostname="auth.example.test",
         workos_client_id="client_test",
         access_token=access_one,
@@ -645,7 +645,7 @@ def test_workos_cloud_client_refreshes_credentials_during_one_long_command(
         user_id="user_test",
     )
     credentials_two = CloudAuthCredentials(
-        api_url="https://cloud.cayu.dev",
+        api_url="https://cloud.cayu.ai",
         workos_api_hostname="auth.example.test",
         workos_client_id="client_test",
         access_token=access_two,
@@ -913,7 +913,7 @@ def test_workos_refresh_storage_preflight_failure_precedes_token_rotation(
     now = time.time()
     store = CloudAuthStore(tmp_path / "cloud-auth.json")
     credentials = CloudAuthCredentials(
-        api_url="https://cloud.cayu.dev",
+        api_url="https://cloud.cayu.ai",
         workos_api_hostname="auth.example.test",
         workos_client_id="client_test",
         access_token=_jwt(expires_at=now + 30, marker="current"),
@@ -968,7 +968,7 @@ def test_workos_refresh_supports_auth_filename_near_name_max(
     auth_path = tmp_path / ("a" * (name_max - 15))
     store = CloudAuthStore(auth_path)
     original = CloudAuthCredentials(
-        api_url="https://cloud.cayu.dev",
+        api_url="https://cloud.cayu.ai",
         workos_api_hostname="auth.example.test",
         workos_client_id="client_test",
         access_token=_jwt(expires_at=now + 30, marker="current"),
@@ -1004,7 +1004,7 @@ def test_workos_refresh_lock_teardown_failure_releases_staging_resources(
     now = time.time()
     store = CloudAuthStore(tmp_path / "cloud-auth.json")
     credentials = CloudAuthCredentials(
-        api_url="https://cloud.cayu.dev",
+        api_url="https://cloud.cayu.ai",
         workos_api_hostname="auth.example.test",
         workos_client_id="client_test",
         access_token=_jwt(expires_at=now + 30, marker="current"),
@@ -1083,7 +1083,7 @@ def test_workos_refresh_releases_staging_descriptor_before_replacement(
     now = time.time()
     store = CloudAuthStore(tmp_path / "cloud-auth.json")
     original = CloudAuthCredentials(
-        api_url="https://cloud.cayu.dev",
+        api_url="https://cloud.cayu.ai",
         workos_api_hostname="auth.example.test",
         workos_client_id="client_test",
         access_token=_jwt(expires_at=now + 30, marker="current"),
@@ -1148,7 +1148,7 @@ def test_workos_refresh_releases_anonymous_cow_headroom_before_rotated_token_wri
     now = time.time()
     store = CloudAuthStore(tmp_path / "cloud-auth.json")
     original = CloudAuthCredentials(
-        api_url="https://cloud.cayu.dev",
+        api_url="https://cloud.cayu.ai",
         workos_api_hostname="auth.example.test",
         workos_client_id="client_test",
         access_token=_jwt(expires_at=now + 30, marker="current"),
@@ -1244,7 +1244,7 @@ def test_workos_refresh_retries_rotated_payload_preparation(
     now = time.time()
     store = CloudAuthStore(tmp_path / "cloud-auth.json")
     original = CloudAuthCredentials(
-        api_url="https://cloud.cayu.dev",
+        api_url="https://cloud.cayu.ai",
         workos_api_hostname="auth.example.test",
         workos_client_id="client_test",
         access_token=_jwt(expires_at=now + 30, marker="current"),
@@ -1341,7 +1341,7 @@ def test_workos_refresh_retries_post_replacement_sync_failure(
     now = time.time()
     store = CloudAuthStore(tmp_path / "cloud-auth.json")
     original = CloudAuthCredentials(
-        api_url="https://cloud.cayu.dev",
+        api_url="https://cloud.cayu.ai",
         workos_api_hostname="auth.example.test",
         workos_client_id="client_test",
         access_token=_jwt(expires_at=now + 30, marker="current"),
@@ -1394,7 +1394,7 @@ def test_workos_refresh_reconciles_replacement_commit_then_raise(
     now = time.time()
     store = CloudAuthStore(tmp_path / "cloud-auth.json")
     original = CloudAuthCredentials(
-        api_url="https://cloud.cayu.dev",
+        api_url="https://cloud.cayu.ai",
         workos_api_hostname="auth.example.test",
         workos_client_id="client_test",
         access_token=_jwt(expires_at=now + 30, marker="current"),
@@ -1444,7 +1444,7 @@ def test_workos_refresh_retries_replacement_failure_before_commit(
     now = time.time()
     store = CloudAuthStore(tmp_path / "cloud-auth.json")
     original = CloudAuthCredentials(
-        api_url="https://cloud.cayu.dev",
+        api_url="https://cloud.cayu.ai",
         workos_api_hostname="auth.example.test",
         workos_client_id="client_test",
         access_token=_jwt(expires_at=now + 30, marker="current"),
@@ -1498,7 +1498,7 @@ def test_workos_refresh_preserves_both_persistent_replacement_failures(
     now = time.time()
     store = CloudAuthStore(tmp_path / "cloud-auth.json")
     original = CloudAuthCredentials(
-        api_url="https://cloud.cayu.dev",
+        api_url="https://cloud.cayu.ai",
         workos_api_hostname="auth.example.test",
         workos_client_id="client_test",
         access_token=_jwt(expires_at=now + 30, marker="current"),
@@ -1553,7 +1553,7 @@ def test_workos_logout_reclaims_rotated_credentials_after_cleanup_failure(
     now = time.time()
     store = CloudAuthStore(tmp_path / "cloud-auth.json")
     original = CloudAuthCredentials(
-        api_url="https://cloud.cayu.dev",
+        api_url="https://cloud.cayu.ai",
         workos_api_hostname="auth.example.test",
         workos_client_id="client_test",
         access_token=_jwt(expires_at=now + 30, marker="current"),
@@ -1619,7 +1619,7 @@ def test_workos_logout_reclaims_rotated_credentials_after_cleanup_failure(
 
     logout = json.loads(capsys.readouterr().out)
     assert logout["result"] == {
-        "api_url": "https://cloud.cayu.dev",
+        "api_url": "https://cloud.cayu.ai",
         "login": str(store.path),
         "signed_out": True,
         "status": "signed_out",
@@ -1758,7 +1758,7 @@ def test_workos_refresh_reports_persistent_post_replacement_sync_failure(
     now = time.time()
     store = CloudAuthStore(tmp_path / "cloud-auth.json")
     original = CloudAuthCredentials(
-        api_url="https://cloud.cayu.dev",
+        api_url="https://cloud.cayu.ai",
         workos_api_hostname="auth.example.test",
         workos_client_id="client_test",
         access_token=_jwt(expires_at=now + 30, marker="current"),
@@ -1850,7 +1850,7 @@ def test_workos_transient_refresh_does_not_reuse_an_expired_access_token(
 ) -> None:
     now = time.time()
     credentials = CloudAuthCredentials(
-        api_url="https://cloud.cayu.dev",
+        api_url="https://cloud.cayu.ai",
         workos_api_hostname="auth.example.test",
         workos_client_id="client_test",
         access_token=_jwt(expires_at=now - 1, marker="expired"),
@@ -1886,7 +1886,7 @@ def test_workos_refresh_replays_a_lost_rotation_with_the_default_cloud_timeout(
 ) -> None:
     now = time.time()
     original = CloudAuthCredentials(
-        api_url="https://cloud.cayu.dev",
+        api_url="https://cloud.cayu.ai",
         workos_api_hostname="auth.example.test",
         workos_client_id="client_test",
         access_token=_jwt(expires_at=now + 30, marker="current"),
@@ -2009,7 +2009,7 @@ def test_workos_refresh_request_has_an_absolute_attempt_deadline(
     monkeypatch.setattr(cloud_auth.httpx, "AsyncClient", BlockingAsyncClient)
 
     with pytest.raises(CloudAuthError) as raised:
-        WorkOSDeviceAuthClient(api_url="https://cloud.cayu.dev")._request(
+        WorkOSDeviceAuthClient(api_url="https://cloud.cayu.ai")._request(
             "POST",
             "https://auth.example.test/user_management/authenticate",
             form={"refresh_token": "refresh-token-current"},
@@ -2037,7 +2037,7 @@ def test_workos_refresh_rechecks_the_replay_window_after_system_suspension(
     monotonic_now = [0.0]
     wall_now = [1_000.0]
     credentials = CloudAuthCredentials(
-        api_url="https://cloud.cayu.dev",
+        api_url="https://cloud.cayu.ai",
         workos_api_hostname="auth.example.test",
         workos_client_id="client_test",
         access_token=_jwt(expires_at=wall_now[0] + 3600, marker="current"),
@@ -2076,7 +2076,7 @@ def test_workos_transient_refresh_fallback_preserves_a_concurrent_login(
 ) -> None:
     now = time.time()
     initial = CloudAuthCredentials(
-        api_url="https://cloud.cayu.dev",
+        api_url="https://cloud.cayu.ai",
         workos_api_hostname="auth.example.test",
         workos_client_id="client_test",
         access_token=_jwt(expires_at=now + 30, marker="initial"),
@@ -2996,7 +2996,7 @@ def test_a_login_request_that_cannot_connect_names_the_host_and_the_failure() ->
     port = _closed_local_port()
 
     with pytest.raises(CloudAuthError) as raised:
-        WorkOSDeviceAuthClient(api_url="https://cloud.cayu.dev")._request(
+        WorkOSDeviceAuthClient(api_url="https://cloud.cayu.ai")._request(
             "POST",
             f"http://127.0.0.1:{port}/user_management/authorize/device",
             form={"client_id": "client_test"},
@@ -3062,7 +3062,7 @@ def test_a_login_connection_failure_says_what_kind_it_was(
     monkeypatch.setattr(cloud_auth.httpx, "Client", FailingClient)
 
     with pytest.raises(CloudAuthError) as raised:
-        WorkOSDeviceAuthClient(api_url="https://cloud.cayu.dev")._request(
+        WorkOSDeviceAuthClient(api_url="https://cloud.cayu.ai")._request(
             "POST", "https://user:secret@auth.example.test/user_management/authorize/device"
         )
 
@@ -3088,7 +3088,7 @@ def test_an_expired_login_that_cannot_refresh_says_what_stopped_it(
 ) -> None:
     now = time.time()
     credentials = CloudAuthCredentials(
-        api_url="https://cloud.cayu.dev",
+        api_url="https://cloud.cayu.ai",
         workos_api_hostname="auth.example.test",
         workos_client_id="client_test",
         access_token=_jwt(expires_at=now - 1, marker="expired"),

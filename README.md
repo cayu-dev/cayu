@@ -287,7 +287,7 @@ cayu guide applications#planning --json
 
 Cloud commands ship in the same `cayu` package; no additional CLI package is
 required. Cayu Cloud is currently invite-only. `cayu cloud login` signs in to the
-production service at `https://cloud.cayu.dev`; `cayu cloud login --api-url URL` signs in
+production service at `https://cloud.cayu.ai`; `cayu cloud login --api-url URL` signs in
 to another Cayu Cloud install and selects a context for it.
 
 ```bash

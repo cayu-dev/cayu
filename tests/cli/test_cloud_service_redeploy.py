@@ -78,7 +78,7 @@ def test_redeploy_queues_a_forced_publication_and_names_the_next_step(
         "operation": "service.redeploy",
         # The Organization `tests/cli/conftest.py` says a change acts in.
         "organization": {
-            "api_url": "https://cloud.cayu.dev",
+            "api_url": "https://cloud.cayu.ai",
             "id": "org_test",
             "name": "Test Organization",
         },
@@ -87,7 +87,7 @@ def test_redeploy_queues_a_forced_publication_and_names_the_next_step(
     }
     assert streams.err == (
         "cayu cloud: acting in Organization Test Organization (org_test) on "
-        f"https://cloud.cayu.dev\ncayu cloud: {message}\n"
+        f"https://cloud.cayu.ai\ncayu cloud: {message}\n"
     )
     # One request and no polling: the Release is read only for its declared processes. (The
     # Agent is resolved twice first: to check where it deploys, then to act on it.)

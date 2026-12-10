@@ -76,7 +76,7 @@ def test_submit_needs_no_login_and_goes_to_production_by_default(
 
     assert code == 0, output
     (request,) = fake.requests
-    assert str(request.url) == "https://cloud.cayu.dev/v1/access-requests"
+    assert str(request.url) == "https://cloud.cayu.ai/v1/access-requests"
     assert "message" not in json.loads(request.content)
 
 

@@ -107,7 +107,7 @@ __all__ = [
 
 _LOGGER = logging.getLogger(__name__)
 
-#: Base URL of the Cloud API, for example ``https://cloud.cayu.dev``. Cloud injects it.
+#: Base URL of the Cloud API, for example ``https://cloud.cayu.ai``. Cloud injects it.
 BROKER_API_URL_ENV = "CAYU_CLOUD_API_URL"
 #: Per-Agent sandbox credential (Cloud injects it), or an Organization API key with
 #: the ``sandboxes`` scope.
