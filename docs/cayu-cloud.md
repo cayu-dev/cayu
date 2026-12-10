@@ -2759,6 +2759,17 @@ raised, with how many trials it holds for. Where Cloud records the
 evaluation's model spend, a `Spend:` line gives what settled calls spent (measured) and what
 unsettled ones still hold (reserved), and whether the figure is final; a reserved amount left
 on a final spend is held for calls whose outcome is unknown, not for calls still running.
+
+An evaluation can end `completed` with no trial that produced a result: its runner was killed
+or timed out, or left no report. Then the status line ends `no trial produced a result`, and
+from what the receipt holds the view adds a `Trials:` line (how many of those requested
+produced a result, how many started, their run time), a line for each runner that failed or
+left an output missing or empty (its trial, exit code, whether it timed out, and under it each
+such output by kind and path; a negative exit code is the signal that ended it, so `-9` is
+signal 9), and a line for each trial Cloud records an error code for. A `Ran on:` line names
+the provider and the Cayu version of the image the runner ran, when the receipt has them. A
+receipt from a Cloud that records none of this shows as before, and `runs show` exits `0`
+whatever the run's status.
 `--json` returns Cloud's answers as they are, under `result.run` and `result.receipt`.
 
 ### Live eval runs

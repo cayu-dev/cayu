@@ -442,6 +442,201 @@ def test_malformed_reasons_and_spend_never_break_the_output(reasons: object, spe
     assert "\x1b" not in out
 
 
+def _runner_result(trial: int, exit_code: int, **fields: Any) -> dict[str, Any]:
+    return {
+        "trial": trial,
+        "exit_code": exit_code,
+        "timed_out": False,
+        "outputs": [
+            {"kind": "report", "path": "native-report.json", "state": "stored", "bytes": 900},
+            {"kind": "cli_log", "path": "cli.log", "state": "stored", "bytes": 4000},
+        ],
+        "runtime": {"cayu_version": "9.9.0", "cayu_commit": None},
+        **fields,
+    }
+
+
+def _runner_receipt(*results: dict[str, Any], requested: int, elapsed: int) -> dict[str, Any]:
+    return {
+        "status": "completed",
+        "case_facts": [],
+        "diagnostics": {"trial_errors": []},
+        "execution": {
+            "elapsed_milliseconds": elapsed,
+            "infrastructure_attempt_count": len(results),
+            "scientific_trial_count": 0,
+        },
+        "provider": "example-microvm",
+        "runner_results": list(results),
+        "trials_finished": len(results),
+        "trials_requested": requested,
+    }
+
+
+_KILLED_RECEIPT = _runner_receipt(
+    _runner_result(
+        1,
+        -9,
+        outputs=[
+            {"kind": "report", "path": "native-report.json", "state": "missing", "bytes": 0},
+            {"kind": "cli_log", "path": "cli.log", "state": "stored", "bytes": 0},
+        ],
+    ),
+    requested=1,
+    elapsed=58_200,
+)
+
+
+def test_runs_show_says_a_killed_runner_left_no_trial_and_why(
+    tmp_path: Path, cloud: _EvaluationsCloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud.receipt = _KILLED_RECEIPT
+    assert _eval(capsys, *_run(tmp_path, "--no-wait"))[0] == 0
+    cloud.evaluations["evl_1"]["status"] = "completed"
+    assert main(["cloud", "eval", "runs", "show", "--application", _AGENT, "evl_1"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "Evaluation evl_1: completed, no trial produced a result",
+        "Cases: none",
+        "Trials: 0 of 1 produced a result (1 started)",
+        "Trial 1: runner exited -9 (ended by signal 9), did not time out, after 58.2 s",
+        "  report native-report.json: missing",
+        "  cli_log cli.log: empty",
+        "Ran on: example-microvm, Cayu 9.9.0",
+    ]
+    # The JSON answer is Cloud's receipt as it came.
+    code, shown, _ = _eval(capsys, "runs", "show", "--application", _AGENT, "evl_1")
+    assert code == 0, shown
+    assert shown["result"]["receipt"] == _KILLED_RECEIPT
+
+
+def test_a_timed_out_runner_is_named_beside_the_trials_that_produced_a_result() -> None:
+    receipt = _runner_receipt(
+        _runner_result(1, 0),
+        _runner_result(2, -15, timed_out=True),
+        requested=2,
+        elapsed=3_725_000,
+    )
+    assert render_isolated_run(_shown(receipt)).splitlines() == [
+        "Evaluation evl_1: completed",
+        "Cases: none",
+        "Trials: 1 of 2 produced a result (2 started, 1 h 2 min in all)",
+        "Trial 2: runner exited -15 (ended by signal 15), timed out",
+        "Ran on: example-microvm, Cayu 9.9.0",
+    ]
+
+
+def test_a_runner_that_exited_0_without_its_report_produced_no_result() -> None:
+    receipt = _runner_receipt(
+        _runner_result(
+            1,
+            0,
+            outputs=[
+                {"kind": "report", "path": "native-report.json", "state": "missing", "bytes": 0},
+                {"kind": "cli_log", "path": "cli.log", "state": "stored", "bytes": 120},
+            ],
+        ),
+        requested=1,
+        elapsed=4_000,
+    )
+    assert render_isolated_run(_shown(receipt)).splitlines() == [
+        "Evaluation evl_1: completed, no trial produced a result",
+        "Cases: none",
+        "Trials: 0 of 1 produced a result (1 started)",
+        "Trial 1: runner exited 0, did not time out, after 4.0 s",
+        "  report native-report.json: missing",
+        "Ran on: example-microvm, Cayu 9.9.0",
+    ]
+
+
+def test_a_successful_run_adds_only_where_it_ran() -> None:
+    receipt = _runner_receipt(
+        _runner_result(1, 0), _runner_result(2, 0), requested=2, elapsed=9_000
+    )
+    assert render_isolated_run(_shown(receipt)).splitlines() == [
+        "Evaluation evl_1: completed",
+        "Cases: none",
+        "Ran on: example-microvm, Cayu 9.9.0",
+    ]
+    scored = {
+        **_RECEIPT,
+        "execution": {"elapsed_milliseconds": 9_000, "scientific_trial_count": 4},
+        "provider": "example-microvm",
+        "trials_finished": 2,
+        "trials_requested": 2,
+    }
+    assert render_isolated_run(_shown(scored)).splitlines() == [
+        "Evaluation evl_1: completed",
+        "Cases: 1 pass, 1 unstable (accuracy 0.5)",
+        "Ran on: example-microvm",
+    ]
+
+
+def test_a_scored_run_whose_trials_all_failed_says_so_with_clouds_error_codes() -> None:
+    receipt = {
+        **_RECEIPT,
+        "case_facts": [],
+        "metrics": {},
+        "diagnostics": {
+            "trial_errors": [
+                {"code": "subject_run_failed", "trial": 1},
+                {"code": "trial_interrupted", "trial": 2},
+            ]
+        },
+        "execution": {"infrastructure_attempt_count": 2, "scientific_trial_count": 0},
+        "trials_finished": 1,
+        "trials_requested": 2,
+    }
+    assert render_isolated_run(_shown(receipt)).splitlines() == [
+        "Evaluation evl_1: completed, no trial produced a result",
+        "Cases: none",
+        "Trials: 0 of 2 produced a result (2 started)",
+        "Trial 1: error subject_run_failed",
+        "Trial 2: error trial_interrupted",
+    ]
+
+
+def test_the_run_time_is_one_runners_only_when_one_trial_started() -> None:
+    receipt = {
+        **_KILLED_RECEIPT,
+        "diagnostics": {"trial_errors": [{"code": "trial_interrupted", "trial": 2}]},
+        "execution": {**_KILLED_RECEIPT["execution"], "infrastructure_attempt_count": 2},
+        "trials_requested": 2,
+    }
+    assert render_isolated_run(_shown(receipt)).splitlines()[2:5] == [
+        "Trials: 0 of 2 produced a result (2 started, 58.2 s in all)",
+        "Trial 1: runner exited -9 (ended by signal 9), did not time out",
+        "  report native-report.json: missing",
+    ]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"runner_results": [{}], "execution": None, "provider": None},
+        {"runner_results": "none", "execution": [], "diagnostics": {"trial_errors": "x"}},
+        {
+            "runner_results": [
+                None,
+                {
+                    "trial": True,
+                    "exit_code": "-9",
+                    "timed_out": "no",
+                    "outputs": [None, {"state": "missing"}, {"bytes": False}],
+                    "runtime": {"cayu_version": 9},
+                },
+            ],
+            "trials_requested": "1",
+            "diagnostics": {"trial_errors": [None, {"trial": -1}, {"trial": 3, "code": 7}]},
+            "provider": "\x1b[2Jcleared",
+        },
+    ],
+)
+def test_older_or_unexpected_runner_fields_never_break_the_output(fields: dict[str, Any]) -> None:
+    out = render_isolated_run(_shown({**_RECEIPT, **fields}))
+    assert out.startswith("Evaluation evl_1: completed\nCases: 1 pass, 1 unstable")
+    assert "\x1b" not in out
+
+
 def test_a_cloud_without_isolated_corpus_runs_says_to_run_live(
     tmp_path: Path, cloud: _EvaluationsCloud, capsys: pytest.CaptureFixture[str], monkeypatch
 ) -> None:
