@@ -237,7 +237,10 @@ source is caught soon, but not again within a minute of a confirmation
 entry isn't confirmed yet or a plain check, which runs first, refreshed one of its
 fingerprints to another value, couldn't tell, or newly found it wrong; and never twice
 within ten minutes (`recheck_floor`); a change seen sooner shows the entry as "Not
-checked" until then. For it to be spared, a plain check must return the
+checked" until then. A run that couldn't tell counts the same way: whichever session
+of that process asks next, the agent isn't run again on that entry for those ten minutes.
+A change you report with `recheck_knowledge_on_change` runs it regardless.
+For it to be spared, a plain check must return the
 fingerprints it read (`still_correct(refreshed=[...])`), in the same format your
 `read_fingerprints` gives. An entry whose fingerprints no plain check returns can't be
 seen to change: a recheck there holds in the session for up to a day and for at least an hour

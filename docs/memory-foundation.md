@@ -2202,8 +2202,19 @@ Comparing a fingerprint is cheap; a real recheck, a model run, is not. So by def
   to see what the entry rests on change.
 - `recheck_floor` (ten minutes) is the least time after a confirmation before a recheck
   on that revision runs again. It counts from the stored confirmation, so it holds across
-  sessions and processes. A recheck that can't tell writes no confirmation, so it may run
-  again on the next use. A source whose fingerprint changes on every read (an ETag, a
+  sessions and processes. A recheck that can't tell writes no confirmation, so the
+  process remembers instead when the model answered an agent's recheck that then ended
+  without saying still correct or wrong (it couldn't tell, failed or timed out), per
+  store and access scope: that recheck isn't started again on the same revision within
+  the floor of that run's end, in any session, even if what the entry rests on changes
+  again meanwhile. A change the application reports (`recheck_knowledge_on_change`) runs
+  it regardless. The entry is marked "Not checked" then, as for a change the floor
+  holds, and a scheduled pass counts it as can't tell. A recheck the model never
+  answered (no slot, out of time, not turned on at use, refused by a limit, budget or
+  provider capacity, a provider error or a timeout before any output) holds nothing, so
+  such failures may rerun on the next use; a recheck with an explicit `fresh_for="every_use"`
+  is never held, and a later run that says still correct or wrong clears the hold. A
+  source whose fingerprint changes on every read (an ETag, a
   hash that includes a time) would otherwise rerun the recheck on every use; it reruns at
   most once per floor after each confirmation, and a warning is logged once when a fingerprint changes again within
   minutes of a confirmation. A change seen within the floor isn't trusted silently: the

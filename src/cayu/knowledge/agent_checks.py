@@ -60,6 +60,7 @@ from cayu.knowledge.checks import (
     KnowledgeCheckVerdict,
     KnowledgeCorrection,
     KnowledgeReader,
+    _model_run_marker,
     current_knowledge_reader,
 )
 from cayu.knowledge.flags import knowledge_flag_reason
@@ -226,11 +227,67 @@ def _validated_cap(value: object) -> BudgetLimit:
 
 
 class _SharedRun:
-    """One recheck run and how many callers wait for its verdict."""
+    """One recheck run, how many callers wait for its verdict, and whether the model has
+    answered it, which each caller's check run is told (``_model_run_marker``)."""
 
-    def __init__(self, task: asyncio.Task[KnowledgeCheckVerdict]) -> None:
-        self.task = task
+    task: asyncio.Task[KnowledgeCheckVerdict]
+
+    def __init__(self) -> None:
         self.waiting = 0
+        self.began = False
+        self._told: list[Callable[[], None]] = []
+
+    def tell(self, marker: Callable[[], None]) -> None:
+        """Tell ``marker`` once the model answers the run, or now if it has."""
+
+        if self.began:
+            marker()
+        else:
+            self._told.append(marker)
+
+    def begin(self) -> None:
+        self.began = True
+        told, self._told = self._told, []
+        for marker in told:
+            marker()
+
+
+class _ModelAnswers:
+    """The application as a recheck's run is run through, calling ``began`` when the
+    model answers the run: its first event made from the provider's output (a text or
+    thinking delta, a hosted tool call, a citation, or the completed response).
+    ``model.started`` comes before the provider stream is opened, so it isn't enough:
+    a run refused for budget or provider capacity, or one the provider never answered
+    (an error, or a timeout before any output), spent nothing that shows and holds
+    nothing."""
+
+    def __init__(self, app: Any, began: Callable[[], None]) -> None:
+        self._app = app
+        self._began = began
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._app, name)
+
+    async def run(self, request: RunRequest) -> AsyncIterator[Event]:
+        from cayu.events import EventType
+
+        answers = {
+            EventType.MODEL_TEXT_DELTA,
+            EventType.MODEL_THINKING_DELTA,
+            EventType.MODEL_HOSTED_TOOL_CALL,
+            EventType.MODEL_CITATION,
+            EventType.MODEL_COMPLETED,
+        }
+        stream = self._app.run(request)
+        try:
+            async for event in stream:
+                if event.type in answers:
+                    self._began()
+                yield event
+        finally:
+            close = getattr(stream, "aclose", None)
+            if close is not None:
+                await close()
 
 
 def _bounded(text: str, max_bytes: int) -> str:
@@ -352,8 +409,9 @@ class AgentRecheck:
         shared = self._running.get(key)
         if shared is None:
             session_id = f"knowledge-recheck-{uuid4().hex}"
-            started = shared = _SharedRun(
-                loop.create_task(self._recheck(subject, session_id, reader, authority))
+            started = shared = _SharedRun()
+            started.task = loop.create_task(
+                self._recheck(subject, session_id, reader, authority, started.begin)
             )
             self._running[key] = started
 
@@ -369,6 +427,9 @@ class AgentRecheck:
                 subject.entry.id,
                 subject.entry.revision,
             )
+        # A run the model answered counts for every caller of it, which then waits out
+        # recheck_floor before paying for another if it couldn't tell.
+        shared.tell(_model_run_marker())
         shared.waiting += 1
         try:
             return await asyncio.shield(shared.task)
@@ -386,11 +447,12 @@ class AgentRecheck:
         session_id: str,
         reader: KnowledgeReader | None,
         authority: dict[str, Any],
+        began: Callable[[], None],
     ) -> KnowledgeCheckVerdict:
         ref = f"{subject.entry.id}@{subject.entry.revision}"
         try:
             async with asyncio.timeout(self.timeout_seconds):
-                outcome = await self._run(subject, session_id, reader, authority)
+                outcome = await self._run(subject, session_id, reader, authority, began)
                 return await self._verdict(subject, session_id, outcome)
         except TimeoutError:
             _LOG.warning(
@@ -453,8 +515,10 @@ class AgentRecheck:
         session_id: str,
         reader: KnowledgeReader | None,
         authority: dict[str, Any],
+        began: Callable[[], None],
     ) -> RunOutcome:
-        """Run the recheck to its end. When the caller stops waiting (the check's timeout,
+        """Run the recheck to its end, calling ``began`` when the model first answers it
+        (``_ModelAnswers``). When the caller stops waiting (the check's timeout,
         or the pass is cancelled), the run is interrupted, as a subagent's is when its
         parent is, and the cancellation goes on.
 
@@ -467,10 +531,12 @@ class AgentRecheck:
 
         request = self._request(subject, session_id, reader, authority)
         release = self.app.knowledge_recheck_caps.hold(session_id, self.check_id, self.cap)
+        # Any: run_to_completion types its app as CayuApp; this one only passes through.
+        app: Any = _ModelAnswers(self.app, began)
         try:
             with _rechecking(session_id):
                 # The task copies this context, so the run's own tools see the recheck.
-                child = asyncio.create_task(run_to_completion(self.app, request))
+                child = asyncio.create_task(run_to_completion(app, request))
         except BaseException:
             release()
             raise
@@ -708,7 +774,8 @@ def agent_knowledge_check(
     the registry's unset or ``"every_use"``) it is ``UNTIL_CHANGED``: a recheck runs only
     when the revision isn't confirmed yet, or the plain checks that apply to it, which run
     first, don't show every fingerprinted item it looks at unchanged, and never within the
-    registry's ``recheck_floor`` of the last confirmation (see ``cayu.knowledge.checks``).
+    registry's ``recheck_floor`` of the last confirmation, nor of its last run in this
+    process that couldn't tell (see ``cayu.knowledge.checks``).
     ``read_fingerprints`` must give fingerprints in the plain checks' format. The other
     arguments are those of ``KnowledgeCheck``.
 

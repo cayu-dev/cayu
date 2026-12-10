@@ -747,3 +747,91 @@ async def test_an_agent_check_off_at_use_is_not_left_running_in_the_background()
     # is "Not checked", not "Being rechecked" with nothing running.
     assert not checks._proceeds(off)
     assert checks._proceeds(on)
+
+
+async def test_a_run_that_couldnt_tell_is_not_paid_for_again_by_the_next_session() -> None:
+    knowledge = await _knowledge()
+    provider = _scripted(_answer("cannot_tell"), _answer("cannot_tell"))
+    app = _app(provider)
+    checks = KnowledgeChecks([_check(app, at_use="budget", at_use_wait_seconds=WAIT)])
+    assert (await _use(checks, knowledge, _reader(session_id="first"))).unchecked
+    assert len(provider.requests) == 1
+    # Another session within recheck_floor: shown as not checked, with no second run.
+    assert (await _use(checks, knowledge, _reader(session_id="second"))).unchecked
+    assert len(provider.requests) == 1
+    assert len(await _recheck_sessions(app)) == 1
+
+
+async def test_a_recheck_refused_before_its_run_began_holds_nothing() -> None:
+    knowledge = await _knowledge()
+    provider = _scripted(_answer("still_correct"))
+    app = _app(provider)
+    checks = KnowledgeChecks([_check(app, at_use="session", at_use_wait_seconds=WAIT)])
+    # No session is reading it to charge: refused before any run, so nothing is held.
+    assert (await _use(checks, knowledge)).unchecked
+    assert provider.requests == [] and not checks._inconclusive
+    reader_limit = BudgetLimit.usd(10, scope="causal", key=READER_BUDGET, reservation=STEP)
+    assert not (await _use(checks, knowledge, _reader(reader_limit))).unchecked
+    assert len(provider.requests) == 1
+
+
+async def test_every_reader_waiting_on_a_shared_run_that_couldnt_tell_is_held() -> None:
+    # Two stores with the same entry: one run serves both, and each is held after it.
+    one, other = await _knowledge(), await _knowledge()
+    provider = GatedProvider(_answer("cannot_tell"))
+    app = _app(provider)
+    checks = KnowledgeChecks([_check(app, at_use="budget", at_use_wait_seconds=WAIT)])
+    first = asyncio.create_task(_use(checks, one, _reader(session_id="first")))
+    await asyncio.wait_for(provider.started.wait(), timeout=30)
+    second = asyncio.create_task(_use(checks, other, _reader(session_id="second")))
+    await asyncio.sleep(0.2)
+    provider.go.set()
+    notes = await asyncio.gather(first, second)
+    assert all(found.unchecked for found in notes)
+    assert len(provider.requests) == 1 and len(checks._inconclusive) == 2
+    for store in (one, other):
+        assert (await _use(checks, store, _reader(session_id="third"))).unchecked
+    assert len(provider.requests) == 1
+
+
+async def test_a_session_refused_for_budget_holds_nothing_for_one_that_can_pay() -> None:
+    knowledge = await _knowledge()
+    provider = _scripted(_answer("still_correct"))
+    app = _app(provider)
+    checks = KnowledgeChecks([_check(app, at_use="session", at_use_wait_seconds=WAIT)])
+    short = BudgetLimit.usd(
+        step_reservation() / 2, scope="causal", key=READER_BUDGET, reservation=STEP
+    )
+    # Its run is refused at its first step's reservation: the model never answers it.
+    assert (await _use(checks, knowledge, _reader(short, session_id="short"))).unchecked
+    assert provider.requests == [] and not checks._inconclusive
+    funded = BudgetLimit.usd(10, scope="causal", key=READER_BUDGET, reservation=STEP)
+    assert not (await _use(checks, knowledge, _reader(funded, session_id="funded"))).unchecked
+    assert len(provider.requests) == 1
+
+
+async def test_a_run_refused_for_provider_stream_capacity_holds_nothing() -> None:
+    from cayu.providers.deadlines import ProviderStreamDeadlineAdmission, ProviderStreamDeadlines
+
+    class OneStream(ScriptedModelProvider):
+        @property
+        def stream_deadlines(self) -> ProviderStreamDeadlines:
+            return ProviderStreamDeadlines(max_concurrent_streams=1)
+
+    knowledge = await _knowledge()
+    provider = OneStream(
+        [_answer("still_correct")],
+        billing_provider_name="openai",
+        usage_dialect=UsageDialect.OPENAI,
+    )
+    app = _app(provider)
+    checks = KnowledgeChecks([_check(app, at_use="budget", at_use_wait_seconds=WAIT)])
+    held = ProviderStreamDeadlineAdmission(ProviderStreamDeadlines(max_concurrent_streams=1))
+    try:
+        # Every stream is taken: the run is refused before the provider answers anything.
+        assert (await _use(checks, knowledge, _reader(session_id="first"))).unchecked
+    finally:
+        held.close()
+    assert provider.requests == [] and not checks._inconclusive
+    assert not (await _use(checks, knowledge, _reader(session_id="second"))).unchecked
+    assert len(provider.requests) == 1

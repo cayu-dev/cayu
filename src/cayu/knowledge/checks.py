@@ -61,9 +61,17 @@ counts: a revision whose items no plain check refreshed can't be seen to change,
 recheck there stands in the session that ran it for up to a day, and while the confirmation is
 younger than ``unwatched_floor`` (an hour; a day on a scheduled pass, or at use for a
 recheck that doesn't run at use). A recheck never reruns within ``recheck_floor`` (ten
-minutes) of the stored confirmation (one that can't tell writes none, so it may run again
-on the next use); a change seen within it marks the revision "Not
-checked" until the recheck may run. An explicit ``EVERY_USE`` runs on every use, with no
+minutes) of the stored confirmation; a change seen within it marks the revision "Not
+checked" until the recheck may run.
+One that can't tell writes no confirmation, so an agent's recheck whose run the model
+answered and that ended without saying still correct or wrong (can't tell, failed or
+timed out) isn't started again on that revision within ``recheck_floor`` of that run's
+end, in any session of this process, whatever changed meanwhile: the revision is marked
+"Not checked" as when the floor holds a change. A run the model never answered (refused
+for budget or provider capacity, a provider error or a timeout before any output)
+doesn't count, a later still correct or wrong clears it, and a change the application
+reports (``cayu.knowledge.on_change``) runs it regardless.
+An explicit ``EVERY_USE`` runs on every use, with no
 floor. A ``timedelta`` (the registry's or the check's) keeps a time window instead, of at
 most that long: a revision is fresh, and runs none of the checks with a window, while its
 latest confirmation is younger than the shortest window; a verdict in the same session
@@ -196,8 +204,8 @@ UNTIL_CHANGED: Literal["until_changed"] = "until_changed"
 #: found nothing changed) spares a revision's plain checks that set no freshness, at use.
 DEFAULT_PLAIN_FLOOR = timedelta(seconds=60)
 #: ``recheck_floor``: least time after a confirmation before an ``UNTIL_CHANGED`` check on
-#: that revision runs again, counted from the stored confirmation. A recheck that can't
-#: tell writes no confirmation, so it may run again on the next use.
+#: that revision runs again, counted from the stored confirmation; and before an agent's
+#: recheck runs again after a run of it in this process that couldn't tell.
 DEFAULT_RECHECK_FLOOR = timedelta(minutes=10)
 #: ``unwatched_floor``: for a revision whose change no plain check can show, how long a
 #: confirmation spares an ``UNTIL_CHANGED`` check at use, across sessions.
@@ -709,8 +717,9 @@ class KnowledgeChecks:
     freshness runs checks, each counted from the revision's stored confirmation:
     ``plain_floor`` spares plain checks that set no freshness, at use (an explicit
     ``EVERY_USE`` is never spared; a scheduled pass uses an hour); ``recheck_floor`` is
-    the least time after a confirmation before an ``UNTIL_CHANGED`` check runs again (one
-    that can't tell writes no confirmation, so it may run again on the next use);
+    the least time after a confirmation before an ``UNTIL_CHANGED`` check runs again,
+    and after an agent's recheck that the model answered and that couldn't tell before
+    it starts again (:meth:`_recheck_held`);
     ``unwatched_floor``
     spares one at use on a revision whose change no plain check can show (a day on a
     scheduled pass). The module docstring says when each runs.
@@ -855,6 +864,9 @@ class KnowledgeChecks:
         # Wrong verdicts of rechecks left running, by the same key, for a binding with no
         # notice store to keep their flags in; bounded like the session verdicts.
         self._background_wrong: OrderedDict[_RunKey, _Remembered] = OrderedDict()
+        # When an agent's recheck last ended a run the model answered without a verdict
+        # of still correct or wrong, by the same key and bound (_recheck_held).
+        self._inconclusive: OrderedDict[_RunKey, datetime] = OrderedDict()
         for check in checks:
             self.register(check)
 
@@ -1305,6 +1317,8 @@ class KnowledgeChecks:
             del self._watched_at[watched]
         for owed in [key for key in self._owed if not STORE_TOKENS.live(key[0][0])]:
             del self._owed[owed]
+        for key in [key for key in self._inconclusive if not STORE_TOKENS.live(_token_of(key))]:
+            del self._inconclusive[key]
 
     def _kept_wrong(self, key: _RunKey | None) -> _Remembered | None:
         self._purge_freed()
@@ -1328,6 +1342,70 @@ class KnowledgeChecks:
         self._background_wrong.move_to_end(key)
         while len(self._background_wrong) > MAX_REMEMBERED_SESSION_VERDICTS:
             self._background_wrong.popitem(last=False)
+
+    def _recheck_held(
+        self, check: KnowledgeCheck, ref: KnowledgeRevisionRef, reader: Any, now: datetime
+    ) -> bool:
+        """The one rule for an agent's recheck whose run said neither still correct nor
+        wrong: whether ``check`` on ``ref``, read through ``reader``'s store and scope, is
+        held, because a run of it in this process that the model answered ended can't
+        tell, failed or timed out within ``recheck_floor`` of ``now`` (:meth:`_note_recheck`).
+        Such a run writes no confirmation, so without this every new session would pay
+        for another. It holds in every session, whatever changed meanwhile, and wins
+        over a change owed to the check; the caller marks the revision not checked, as
+        for a change the floor holds, after the flag gate. Past the floor the recheck
+        runs as it otherwise would. An explicit ``EVERY_USE`` runs on every use, as the
+        application asked, and any other check is never held here either."""
+
+        if not self._holds(check):
+            return False
+        self._purge_freed()
+        key = _run_key(check, ref, reader)
+        at = None if key is None else self._inconclusive.get(key)
+        if key is None or at is None:
+            return False
+        if not self._within(at, self.recheck_floor, now):
+            del self._inconclusive[key]
+            return False
+        return True
+
+    def _holds(self, check: KnowledgeCheck) -> bool:
+        """Whether :meth:`_recheck_held` applies to ``check``: an agent's recheck that
+        doesn't run on every use by its own explicit ``fresh_for``."""
+
+        return _is_agent_recheck(check) and self._fresh_for(check) != EVERY_USE
+
+    def _note_recheck(
+        self,
+        check: KnowledgeCheck,
+        subject: KnowledgeCheckSubject,
+        reader: Any,
+        verdict: KnowledgeCheckVerdict | None,
+        *,
+        began: bool,
+    ) -> None:
+        """What a started run of an agent's recheck leaves for :meth:`_recheck_held`: a
+        verdict of still correct or wrong forgets any hold; otherwise (can't tell, failed,
+        timed out, or cancelled, ``None``) the hold counts from the runner's time now, as
+        the run ends, but only when the model answered it (``began``): one refused before
+        that, cut off before any output, or never given its turn holds nothing."""
+
+        if not self._holds(check):
+            return
+        self._purge_freed()
+        key = _run_key(check, subject.ref, reader)
+        if key is None:
+            return
+        if verdict is not None and verdict.outcome != "cannot_tell":
+            self._inconclusive.pop(key, None)
+            return
+        if not began:
+            return
+        # Now, not the use's or pass's time: a pass reaches some entries long after it began.
+        self._inconclusive[key] = self.now()
+        self._inconclusive.move_to_end(key)
+        while len(self._inconclusive) > MAX_REMEMBERED_SESSION_VERDICTS:
+            self._inconclusive.popitem(last=False)
 
     def close(self) -> None:
         """Run no more checks: each is can't tell from now on, and rechecks left running
@@ -1867,20 +1945,50 @@ async def _run_group(
         started = _launch(checks, group, subject, share, size, ends)
         landings = [checks._fly(_run_key(check, subject.ref, reader)) for check in group]
         try:
-            return list(await asyncio.gather(*(_verdict(checks, run, subject) for run in started)))
+            return list(
+                await asyncio.gather(
+                    *(_verdict(checks, run, subject, reader=reader) for run in started)
+                )
+            )
         finally:
             for landed in landings:
                 landed()
 
 
+class _ModelRun:
+    """Whether the model answered the check started in one task: an agent's recheck says
+    so through :func:`_model_run_marker` at the first output of its run."""
+
+    __slots__ = ("began",)
+
+    def __init__(self) -> None:
+        self.began = False
+
+    def __call__(self) -> None:
+        self.began = True
+
+
+_MODEL_RUN: ContextVar[_ModelRun | None] = ContextVar("cayu_knowledge_model_run", default=None)
+
+
+def _model_run_marker() -> Callable[[], None]:
+    """What an agent's recheck calls when the model answers its run, to tell the check run
+    that called it (:func:`_launch`); outside one it does nothing."""
+
+    marker = _MODEL_RUN.get()
+    return _nothing if marker is None else marker
+
+
 class _Started(NamedTuple):
     """A check started in its group's slots: its task, when it got its turn there (loop
-    time, set then), and the group's bound on it (loop time)."""
+    time, set then), the group's bound on it (loop time), and whether it began a model
+    run."""
 
     check: KnowledgeCheck
     task: asyncio.Task[Any]
     begun: asyncio.Future[float]
     ends: float
+    model_run: _ModelRun
 
 
 def _launch(
@@ -1906,17 +2014,20 @@ def _launch(
 
     loop = asyncio.get_running_loop()
 
-    async def call(check: KnowledgeCheck, begun: asyncio.Future[float]) -> Any:
+    async def call(check: KnowledgeCheck, begun: asyncio.Future[float], run: _ModelRun) -> Any:
         async with turn:
             begun.set_result(loop.time())
+            # The task's own context: only this check's run is told of its model run.
+            _MODEL_RUN.set(run)
             return await _call(check, subject)
 
     started = []
     for check in group:
         begun: asyncio.Future[float] = loop.create_future()
-        task = loop.create_task(call(check, begun))
+        model_run = _ModelRun()
+        task = loop.create_task(call(check, begun, model_run))
         task.add_done_callback(functools.partial(_finished, ended, check.id))
-        started.append(_Started(check, task, begun, ends))
+        started.append(_Started(check, task, begun, ends, model_run))
     return started
 
 
@@ -1927,6 +2038,21 @@ def _abandon(task: asyncio.Task[Any]) -> None:
 
 
 async def _verdict(
+    checks: KnowledgeChecks, run: _Started, subject: KnowledgeCheckSubject, *, reader: Any
+) -> KnowledgeCheckVerdict:
+    """The verdict of a started check (:func:`_outcome`). However it ends, cancelled
+    included, an agent's recheck notes it for the next ones, by the store and scope
+    ``reader`` reads through (:meth:`KnowledgeChecks._note_recheck`)."""
+
+    verdict: KnowledgeCheckVerdict | None = None
+    try:
+        verdict = await _outcome(checks, run, subject)
+        return verdict
+    finally:
+        checks._note_recheck(run.check, subject, reader, verdict, began=run.model_run.began)
+
+
+async def _outcome(
     checks: KnowledgeChecks, run: _Started, subject: KnowledgeCheckSubject
 ) -> KnowledgeCheckVerdict:
     """The verdict of a started check; can't tell, logged, when it times out, fails,
@@ -1934,7 +2060,7 @@ async def _verdict(
     it gets its turn in the group's slots, never past the group's bound (``run.ends``,
     loop time). The task is cancelled and not waited for once its time is up."""
 
-    check, task, begun, ends = run
+    check, task, begun, ends, _ = run
     loop = asyncio.get_running_loop()
     try:
         if not begun.done():
@@ -3054,6 +3180,12 @@ async def _check_one_at_use(
         given) are one group, left to the background only when every one proceeds."""
 
         nonlocal unsure, news, incomplete
+        # An agent's recheck held by its last run that couldn't tell isn't started, owed or
+        # due included: not checked, as when the floor holds a change (_recheck_held).
+        held = [check for check in to_run if checks._recheck_held(check, ref, knowledge, now)]
+        if held:
+            unsure = True
+            to_run = [check for check in to_run if check not in held]
         if basis is not None:
             go = list(to_run) if all(checks._proceeds(check) for check in to_run) else []
         else:
@@ -3395,7 +3527,11 @@ async def _record_recheck(
     ref = subject.ref
     now = subject.checked_at
     try:
-        verdicts = list(await asyncio.gather(*(_verdict(checks, run, subject) for run in started)))
+        verdicts = list(
+            await asyncio.gather(
+                *(_verdict(checks, run, subject, reader=knowledge) for run in started)
+            )
+        )
         try:
             current = await knowledge.get_entry(ref.entry_id)
         except (KnowledgeAccessDenied, ResourceAccessDenied, KeyError):
@@ -3822,6 +3958,14 @@ async def _scan_entry(
 
     async def run(to_run: list[KnowledgeCheck]) -> None:
         nonlocal unsettled, news
+        # As at use: a held agent's recheck isn't started, and counts as can't tell.
+        held = [check for check in to_run if checks._recheck_held(check, ref, reader, now)]
+        for check in held:
+            findings.extend(_kept(_own_flags(check, flagged)))
+            unsettled = True
+        to_run = [check for check in to_run if check not in held]
+        if not to_run:
+            return
         verdicts = await _run_checks(
             checks, to_run, subject, reader=reader, wait_until=wait_until, turns=turns
         )

@@ -30,6 +30,8 @@ from cayu.knowledge.checks import (
     KnowledgeCheckSubject,
     KnowledgeCheckVerdict,
     KnowledgeCorrection,
+    _model_run_marker,
+    _reader_identity,
     knowledge_check_producer,
     knowledge_checks_scope,
     scoped_knowledge_reader,
@@ -1024,6 +1026,7 @@ async def test_a_proceeding_recheck_that_never_finishes_records_nothing(stores) 
 
     class Slow(Recheck):
         async def __call__(self, subject: KnowledgeCheckSubject) -> KnowledgeCheckVerdict:
+            _model_run_marker()()  # the model began answering, then the run hangs past the timeout
             self.runs.append(subject.trigger)
             await asyncio.sleep(5)
             return self.verdict
@@ -1038,7 +1041,12 @@ async def test_a_proceeding_recheck_that_never_finishes_records_nothing(stores) 
     await _settled(checks)
     assert await knowledge.read_confirmation(NOTE.entry_id, access_scope=SCOPE) is None
     clock.now += timedelta(minutes=2)
-    await use("s2")  # still unconfirmed: the next use decides again
+    # Still unconfirmed; the run that timed out holds the recheck for its floor.
+    assert NOTE in (await use("s2")).unchecked
+    await _settled(checks)
+    assert recheck.runs == ["at_use"]
+    clock.now += timedelta(minutes=9)
+    await use("s3")  # past it, the next use decides again
     await _settled(checks)
     assert recheck.runs == ["at_use", "at_use"]
 
@@ -1194,7 +1202,7 @@ async def test_a_recheck_that_couldnt_tell_leaves_no_floor_that_trusts_the_entry
 ) -> None:
     knowledge, notices = stores
     await _seed(knowledge, fingerprint=None)
-    clock, source, recheck = Clock(), Source(None), Recheck()
+    clock, source, recheck = Clock(), Source(None), Paid()
     use = Uses(knowledge, notices, KnowledgeChecks([source.check(), recheck.check()], clock=clock))
     await use("first")
     clock.now += timedelta(hours=2)  # past the unwatched floor: the recheck is due
@@ -1203,7 +1211,8 @@ async def test_a_recheck_that_couldnt_tell_leaves_no_floor_that_trusts_the_entry
     clock.now += timedelta(seconds=5)
     # The plain check passed, but the use as a whole was never settled: nothing trusts it.
     assert NOTE in (await use("third")).unchecked
-    assert len(recheck.runs) == 3
+    # The run that couldn't tell holds the recheck for its floor.
+    assert len(recheck.runs) == 2
 
 
 async def test_a_flag_another_plain_check_shows_keeps_sparing_the_recheck(stores) -> None:
@@ -2056,3 +2065,324 @@ async def test_a_superseded_kept_verdict_never_blocks_the_record(stores, mode) -
         await _settled(checks)
         assert _reasons(notes) == [] and NOTE not in notes.unchecked
     assert len(recheck.runs) == 3  # no paid recheck after the change settled
+
+
+# ---------------------------------------------------------------------------
+# A recheck whose run couldn't tell waits out recheck_floor, in every session
+# ---------------------------------------------------------------------------
+
+
+class Paid(Recheck):
+    """A recheck whose answer comes from a model run, as the real one's does: it says the
+    model answered its run before answering (``Recheck`` answers without one)."""
+
+    def __init__(self, check_id: str = "recheck", **options: Any) -> None:
+        super().__init__(**options)
+        self.check_id = check_id
+
+    async def __call__(self, subject: KnowledgeCheckSubject) -> KnowledgeCheckVerdict:
+        if subject.trigger == "at_use" and self.at_use is None:
+            return CANNOT_TELL
+        _model_run_marker()()
+        self.runs.append(subject.trigger)
+        return self.verdict
+
+    def check(self, **fields: Any) -> KnowledgeCheck:
+        return KnowledgeCheck(
+            id=self.check_id,
+            reasons=frozenset({f"{self.check_id}_wrong"}),
+            run=self,
+            basis_kinds=frozenset({"file"}),
+            **fields,
+        )
+
+
+@pytest.mark.parametrize("mode", ["wait", "proceed"])
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_a_recheck_that_couldnt_tell_is_not_paid_for_again_within_its_floor(
+    stores, mode: str, confirmed: bool
+) -> None:
+    knowledge, notices = stores
+    await _seed(knowledge)
+    clock, source, recheck = Clock(), Source(), Paid()
+    checks = KnowledgeChecks([source.check(), recheck.check(while_rechecking=mode)], clock=clock)
+    use = Uses(knowledge, notices, checks)
+    if confirmed:
+        await use("s0")
+        await _settled(checks)
+        assert recheck.runs == ["at_use"] and await _fingerprint(knowledge) == "v1"
+        clock.now += timedelta(hours=2)
+        source.digest = "v2"  # a change brings the recheck back
+    recheck.verdict = CANNOT_TELL
+    before = len(recheck.runs)
+    ran_at: list[int] = []
+    for minute in range(2, 22, 2):
+        clock.now += timedelta(minutes=2)
+        runs = len(recheck.runs)
+        notes = await use(f"s{minute}")  # a new session each time
+        await _settled(checks)
+        if len(recheck.runs) > runs:
+            ran_at.append(minute)
+        else:
+            # Held: not checked, as a change the floor holds is, and not being rechecked.
+            assert NOTE in notes.unchecked
+    # Once, then once more when the floor from that run has passed.
+    assert ran_at == [2, 12] and len(recheck.runs) == before + 2
+    assert await _fingerprint(knowledge) == ("v1" if confirmed else None)
+
+
+async def test_a_recheck_that_couldnt_tell_is_held_in_its_own_session_too(stores) -> None:
+    knowledge, notices = stores
+    await _seed(knowledge)
+    clock, recheck = Clock(), Paid()
+    recheck.verdict = CANNOT_TELL
+    use = Uses(knowledge, notices, KnowledgeChecks([recheck.check()], clock=clock))
+    for _ in range(3):
+        clock.now += timedelta(minutes=2)
+        assert NOTE in (await use("s1")).unchecked
+    assert recheck.runs == ["at_use"]
+
+
+@pytest.mark.parametrize("clear", ["still_correct", "wrong"])
+async def test_a_clear_verdict_forgets_the_hold(stores, clear: str) -> None:
+    from cayu.knowledge.on_change import recheck_knowledge_on_change
+
+    knowledge, notices = stores
+    await _seed(knowledge)
+    clock, recheck = Clock(), Paid()
+    check = recheck.check()
+    checks = KnowledgeChecks([check], clock=clock)
+    use = Uses(knowledge, notices, checks)
+    recheck.verdict = CANNOT_TELL
+    await use("s1")
+    assert checks._recheck_held(check, NOTE, use.reader, clock.now)
+
+    async def reported() -> None:  # a reported change runs it, held or not
+        await recheck_knowledge_on_change(
+            checks,
+            knowledge,
+            notices,
+            kind="file",
+            reference="example/orders.py",
+            access_scope=SCOPE,
+            deadline_seconds=5,
+        )
+
+    # A run that can't tell there holds too; one that says clearly forgets it.
+    clock.now += timedelta(minutes=1)
+    await reported()
+    assert recheck.runs == ["at_use", "on_change"]
+    assert checks._recheck_held(check, NOTE, use.reader, clock.now + timedelta(minutes=9))
+    recheck.verdict = (
+        KnowledgeCheckVerdict.still_correct()
+        if clear == "still_correct"
+        else KnowledgeCheckVerdict.wrong("recheck_wrong", _EVIDENCE)
+    )
+    await reported()
+    assert not checks._inconclusive
+    assert not checks._recheck_held(check, NOTE, use.reader, clock.now)
+
+
+@pytest.mark.parametrize("why", ["no_model_run", "no_slot", "off_at_use"])
+async def test_a_recheck_that_never_began_a_run_holds_nothing(stores, why: str) -> None:
+    knowledge, notices = stores
+    await _seed(knowledge)
+    clock = Clock()
+    # Recheck answers without saying the model answered, as the real one does when it
+    # refuses before starting a run (a missing label, no session to charge, nested).
+    recheck = (
+        Recheck()
+        if why == "no_model_run"
+        else Paid(at_use=None if why == "off_at_use" else "budget")
+    )
+    recheck.verdict = CANNOT_TELL
+    checks = KnowledgeChecks(
+        [recheck.check()], clock=clock, max_concurrency=1, deadline_seconds=0.2
+    )
+    use = Uses(knowledge, notices, checks)
+    if why == "no_slot":
+        assert await checks._slots.acquire(1.0, 1)
+        try:
+            assert NOTE in (await use("s1")).unchecked
+        finally:
+            checks._slots.release(1)
+    else:
+        assert NOTE in (await use("s1")).unchecked
+    assert not checks._inconclusive
+    clock.now += timedelta(minutes=2)
+    await use("s2")
+    assert (
+        recheck.runs
+        == {
+            "no_model_run": ["at_use", "at_use"],
+            "no_slot": ["at_use"],
+            "off_at_use": [],
+        }[why]
+    )
+    # A run that did begin then holds the next session.
+    if why == "no_slot":
+        clock.now += timedelta(minutes=2)
+        await use("s3")
+        assert recheck.runs == ["at_use"]
+
+
+async def test_a_scheduled_pass_honours_the_hold_and_keeps_the_rechecks_flag(stores) -> None:
+    knowledge, notices = stores
+    await _seed(knowledge)
+    clock, recheck = Clock(), Paid()
+    checks = KnowledgeChecks([recheck.check()], clock=clock)
+    recheck.verdict = KnowledgeCheckVerdict.wrong("recheck_wrong", _EVIDENCE)
+    await _pass(knowledge, notices, checks).run()
+    [flag] = await list_knowledge_flags(notices)
+    assert flag.status == "open"
+    # A pass reruns a check with a flag of its own; this time it can't tell.
+    recheck.verdict = CANNOT_TELL
+    clock.now += timedelta(hours=2)
+    await _pass(knowledge, notices, checks).run()
+    assert recheck.runs == ["scheduled", "scheduled"]
+    clock.now += timedelta(minutes=2)
+    await _pass(knowledge, notices, checks).run()
+    # Held: not run, and its flag is kept as when it can't tell, not resolved.
+    assert recheck.runs == ["scheduled", "scheduled"]
+    assert [flag.status for flag in await list_knowledge_flags(notices)] == ["open"]
+    clock.now += timedelta(minutes=9)
+    await _pass(knowledge, notices, checks).run()
+    assert recheck.runs == ["scheduled"] * 3
+
+
+async def test_a_scheduled_run_that_couldnt_tell_holds_the_next_use(stores) -> None:
+    knowledge, notices = stores
+    await _seed(knowledge)
+    clock, recheck = Clock(), Paid()
+    recheck.verdict = CANNOT_TELL
+    checks = KnowledgeChecks([recheck.check()], clock=clock)
+    await _pass(knowledge, notices, checks).run()
+    clock.now += timedelta(minutes=2)
+    assert NOTE in (await Uses(knowledge, notices, checks)("s1")).unchecked
+    assert recheck.runs == ["scheduled"]
+
+
+async def test_a_change_owed_to_a_held_recheck_waits_for_its_floor(stores) -> None:
+    knowledge, notices = stores
+    await _seed(knowledge)
+    clock, source, recheck = Clock(), Source(), Paid()
+    # A recheck with a window of its own: spared by it, woken by a change it watches, and
+    # owed a change it didn't judge.
+    check = recheck.check(fresh_for=timedelta(hours=1))
+    checks = KnowledgeChecks([source.check(), check], clock=clock)
+    use = Uses(knowledge, notices, checks)
+    await use("s1")
+    assert recheck.runs == ["at_use"] and await _fingerprint(knowledge) == "v1"
+    source.digest = "v2"
+    recheck.verdict = CANNOT_TELL
+    clock.now += timedelta(minutes=5)
+    assert NOTE in (await use("s2")).unchecked  # woken by the change; can't tell
+    assert len(recheck.runs) == 2
+    owed = checks._owed_checks(_reader_identity(use.reader), NOTE)
+    assert owed == {"recheck"}
+    clock.now += timedelta(minutes=2)
+    # Owed, but held: not run, still not checked, and still owed.
+    assert NOTE in (await use("s3")).unchecked
+    assert len(recheck.runs) == 2
+    assert checks._owed_checks(_reader_identity(use.reader), NOTE) == owed
+    recheck.verdict = KnowledgeCheckVerdict.still_correct()
+    clock.now += timedelta(minutes=9)
+    notes = await use("s4")  # past the floor the owed change runs it
+    assert len(recheck.runs) == 3 and NOTE not in notes.unchecked
+    assert not checks._owed_checks(_reader_identity(use.reader), NOTE)
+    assert await _fingerprint(knowledge) == "v2"
+
+
+async def test_a_held_recheck_leaves_its_group_and_the_rest_run(stores) -> None:
+    knowledge, notices = stores
+    await _seed(knowledge)
+    clock, first, second = Clock(), Paid(), Paid("recheck2")
+    first.verdict = CANNOT_TELL
+    checks = KnowledgeChecks([first.check(), second.check()], clock=clock)
+    use = Uses(knowledge, notices, checks)
+    await use("s1")  # nothing confirmed it: both run, as one group
+    assert first.runs == second.runs == ["at_use"]
+    clock.now += timedelta(minutes=2)
+    notes = await use("s2")
+    # As beside a recheck its floor holds: the held one doesn't run, the other does, and
+    # nothing is confirmed while one hasn't judged it.
+    assert first.runs == ["at_use"] and second.runs == ["at_use", "at_use"]
+    assert NOTE in notes.unchecked
+    assert await knowledge.read_confirmation(NOTE.entry_id, access_scope=SCOPE) is None
+
+
+async def test_a_hold_is_kept_by_store_and_scope() -> None:
+    clock, recheck = Clock(), Paid()
+    recheck.verdict = CANNOT_TELL
+    checks = KnowledgeChecks([recheck.check()], clock=clock)
+    one, other = InMemoryKnowledgeStore(), InMemoryKnowledgeStore()
+    await _seed(one)
+    await _seed(other)
+    await QuietUses(one, checks)("s1")
+    clock.now += timedelta(minutes=2)
+    # The same entry id in another store, or read under another scope, is its own.
+    await QuietUses(other, checks)("s2")
+    narrower = QuietUses(one, checks)
+    narrower.reader = scoped_knowledge_reader(one, KnowledgeAccessScope.for_namespace(NAMESPACE))
+    await narrower("s3")
+    assert recheck.runs == ["at_use"] * 3
+    await QuietUses(one, checks)("s4")
+    assert recheck.runs == ["at_use"] * 3
+
+
+async def test_a_hold_for_a_freed_store_is_forgotten() -> None:
+    import gc
+    import weakref
+
+    from cayu.knowledge._store_tokens import STORE_TOKENS
+
+    clock, recheck = Clock(), Paid()
+    recheck.verdict = CANNOT_TELL
+    checks = KnowledgeChecks([recheck.check()], clock=clock)
+    store = InMemoryKnowledgeStore()
+    await _seed(store)
+    token = STORE_TOKENS.token(store)
+    await QuietUses(store, checks)("s1")
+    assert len(checks._inconclusive) == 1
+    alive = weakref.ref(store)
+    del store
+    gc.collect()
+    assert alive() is None and token is not None and not STORE_TOKENS.live(token)
+    checks._purge_freed()
+    assert not checks._inconclusive
+
+
+async def test_an_explicit_every_use_recheck_is_never_held(stores) -> None:
+    knowledge, notices = stores
+    await _seed(knowledge)
+    clock, recheck = Clock(), Paid()
+    recheck.verdict = CANNOT_TELL
+    checks = KnowledgeChecks([recheck.check(fresh_for=EVERY_USE)], clock=clock)
+    use = Uses(knowledge, notices, checks)
+    for session in ("s1", "s2", "s3"):
+        clock.now += timedelta(minutes=1)
+        assert NOTE in (await use(session)).unchecked
+    # The application asked for every use: each one runs it, with nothing held.
+    assert recheck.runs == ["at_use"] * 3 and not checks._inconclusive
+
+
+async def test_a_hold_counts_from_when_the_run_ended_not_when_the_pass_began(stores) -> None:
+    knowledge, notices = stores
+    await _seed(knowledge)
+    clock = Clock()
+
+    class Late(Paid):
+        """Reached late in a pass, whose time is fixed at its start."""
+
+        async def __call__(self, subject: KnowledgeCheckSubject) -> KnowledgeCheckVerdict:
+            if subject.trigger == "scheduled":
+                clock.now += timedelta(minutes=11)
+            return await super().__call__(subject)
+
+    recheck = Late()
+    recheck.verdict = CANNOT_TELL
+    checks = KnowledgeChecks([recheck.check()], clock=clock)
+    await _pass(knowledge, notices, checks).run()
+    clock.now += timedelta(seconds=30)
+    assert NOTE in (await Uses(knowledge, notices, checks)("s1")).unchecked
+    assert recheck.runs == ["scheduled"]
