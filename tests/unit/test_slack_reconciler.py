@@ -20,7 +20,6 @@ from cayu.connectors.slack._reconciler import RECEIPT_SCHEMA, SlackLookupIncompl
 from cayu.connectors.slack.toolkit import MAX_PAGE_SIZE, call_metadata
 from cayu.messages import ToolResultPart
 from cayu.providers.base import ModelRequest, ModelStreamEvent
-from cayu.runtime import _tool_effect_state
 from cayu.runtime._tool_effect_reconciliation import (
     register_tool_effect_reconciler,
     validate_reconciliation_result,
@@ -482,10 +481,8 @@ def test_a_receipt_is_checked_against_the_message_it_names() -> None:
 
 @pytest.mark.parametrize("raised_by", ["model", "proposal"])
 def test_a_post_the_worker_lost_is_settled_by_lookup_without_posting_again(
-    raised_by: str, monkeypatch: pytest.MonkeyPatch
+    raised_by: str,
 ) -> None:
-    # Records carry a dispatch time once the rollback line reads it; stamp one here.
-    monkeypatch.setattr(_tool_effect_state, "_RECORD_DISPATCH_TIME", True)
     arguments = {"channel": "C1", "text": "The weekly report."}
 
     class Provider(_Provider):

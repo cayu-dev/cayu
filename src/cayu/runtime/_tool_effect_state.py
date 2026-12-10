@@ -71,13 +71,6 @@ EffectState = Literal[
     "reconciled_failed",
 ]
 
-#: Whether a call moving to ``executing`` records ``dispatched_at``. A deploy must
-#: roll back to the previous minor line (``ROLLBACK_RELEASE``, docs/stability.md),
-#: and the 0.24 line's ToolEffectRecord forbids unknown keys and has no
-#: ``dispatched_at``, so records leave the key out until that line reads it. A
-#: test fails once ``ROLLBACK_RELEASE`` is 0.25 or later, to turn this on.
-_RECORD_DISPATCH_TIME = False
-
 _TERMINAL = frozenset({"completed", "failed", "reconciled_completed", "reconciled_failed"})
 _NEXT = {
     "prepared": frozenset({"executing", "failed"}),
@@ -685,11 +678,7 @@ class ToolEffectStateOwner:
             expected=expected,
             state=state,
             dispatch_id=str(uuid4()) if state == "executing" else expected.dispatch_id,
-            dispatched_at=(
-                (datetime.now(UTC) if _RECORD_DISPATCH_TIME else None)
-                if state == "executing"
-                else expected.dispatched_at
-            ),
+            dispatched_at=datetime.now(UTC) if state == "executing" else expected.dispatched_at,
             terminal=terminal,
             observation=observation,
             run_epoch=run_epoch,

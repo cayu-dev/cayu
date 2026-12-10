@@ -7,7 +7,6 @@ from tests.core.test_tool_effect_reconciliation_registration import _register, _
 from tests.core.test_tool_effect_state import _intent, _receipt
 
 from cayu.configuration import MAX_STEPS
-from cayu.runtime import _tool_effect_state
 from cayu.runtime._tool_effect_reconciliation import (
     ToolEffectReconciliationOwner,
     ToolEffectReconciliationTimeout,
@@ -404,9 +403,7 @@ class _Capture:
         return ToolEffectReconciliationResult(outcome="not_found", observation="outcome_unknown")
 
 
-def test_reconciler_gets_the_calls_own_arguments_and_dispatch_time(monkeypatch):
-    # Records carry a dispatch time once the rollback line reads it; stamp one here.
-    monkeypatch.setattr(_tool_effect_state, "_RECORD_DISPATCH_TIME", True)
+def test_reconciler_gets_the_calls_own_arguments_and_dispatch_time():
     arguments = {"channel": "C1", "text": "private words"}
 
     async def scenario():

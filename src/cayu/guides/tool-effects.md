@@ -283,10 +283,8 @@ the CLI, the server) passes the same context, with two lookup aids:
   still hold private data, so use them to find the effect and never log or
   return them.
 - `dispatched_at` is when the runtime's clock marked the call as started, just
-  before the tool ran, or `None` when the record doesn't carry it. The runtime
-  records it from the next minor release on, so that a deploy can still roll
-  back to the previous minor release, whose records have no such field; until
-  then it is always `None`. The downstream system stamps the effect with its own clock, which may be
+  before the tool ran, or `None` when the record doesn't carry it, as records
+  written before 0.26 don't. The downstream system stamps the effect with its own clock, which may be
   behind ours, so an effect can carry an earlier time than `dispatched_at`.
   Read from it first, but don't treat it as a cut-off unless the downstream
   system bounds its clock's difference from yours.
@@ -345,7 +343,7 @@ parent is the call's `head_sha`; while the head is still `head_sha` it is
 `not_found` and `retryable`, since GitHub merges the base in after accepting.
 `github_rerun_failed_jobs` is `completed` when an attempt of the run was
 started by the tool's login at or after `dispatched_at`, and `unsupported`
-without it, which until the runtime records `dispatched_at` is every lookup. GitHub refuses to rerun a run that hasn't finished, so an earlier
+without it, as for a call recorded before 0.26. GitHub refuses to rerun a run that hasn't finished, so an earlier
 rerun by the same login could pass for this call's only if GitHub's clock ran
 ahead of ours by that earlier attempt's whole run. A receipt repeating the
 tool's answer is checked against the same state, and is a `conflict` when the

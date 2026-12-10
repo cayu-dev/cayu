@@ -220,9 +220,8 @@ class ToolEffectReconciliationContext(BaseModel):
     ``None``. They may hold private data: use them to find the effect, and never
     log or echo them. ``dispatched_at`` is when the runtime's clock read the call
     as consumed, just before the tool started, or ``None`` when the record
-    doesn't carry one: the runtime records it from the next minor release on, so
-    a deploy can still roll back to the previous one. The downstream system's
-    clock may differ from it.
+    doesn't carry one, as records written before 0.26 don't. The downstream
+    system's clock may differ from it.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)

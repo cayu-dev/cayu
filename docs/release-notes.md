@@ -1,5 +1,267 @@
 # Release notes
 
+## v0.26.0
+
+Upgrade: Run `cayu storage migrate`: storage goes from revision 165 to 167,
+two additive revisions, and the compatibility floor stays 161, so a deploy can
+be rolled back to 0.25 by redeploying it. Tool-effect records now carry the
+call's dispatch time, which 0.25 reads and 0.24 refuses, so roll back no
+further than 0.25, and let enrichment jobs whose learning candidates carry a
+basis finish before rolling back, since 0.25 refuses their preparations.
+Server contract stays 94 and app manifest schema stays 19;
+no CLI JSON `schema_version` changed. Scripts that run `cayu knowledge
+confirm` must pass `--revision`, and `cayu cloud` now signs in to
+`https://cloud.cayu.ai` by default, so run `cayu cloud login` once (see
+Breaking changes).
+
+### Breaking changes
+
+- `cayu knowledge confirm` requires `--revision N`, the revision the person
+  read, from `cayu knowledge flags show` or `cayu knowledge show`.
+- `POST /api/knowledge/{entry_id}/confirm` on a revision with no open flag
+  now records a confirmation and answers 200 with `"flags": []` instead of
+  404.
+- `open_application_stores` now opens a notice store in the same database,
+  on the shared pool, and a `CayuApp` built on its session store uses it
+  unless given its own (`notices=False` opens none). Knowledge tools and
+  automatic recall read open knowledge flags from the app's notice store by
+  default and mark flagged entries for the model; `flags=False` and
+  `AutomaticRecallContextPolicy(show_knowledge_flags=False)` turn that off.
+  `GET /api/knowledge/flags` on such an app answers with an empty list
+  instead of 404.
+- A custom `NoticeWriter` must accept the new `reopen` keyword on
+  `raise_notice`, and a `KnowledgeLookupObserver` bound with
+  `knowledge_lookup_scope` now takes one argument, the lookup's payload,
+  instead of the namespace and entry ids.
+- `remember_knowledge` no longer takes `observed_at` from the model; the tool
+  dates each item itself.
+- With `mark_unrecheckable=True`, `search_knowledge` shows the mark under each
+  hit instead of in a trailing list, and `read_knowledge` shows it above the
+  text. `RememberKnowledgePolicy(require_basis=True)` refuses with new
+  wording.
+- A `KnowledgeStore` of your own that overrides `confirm_entry` must accept
+  the new `confirmed_by` keyword. The checks runner passes it, and a store
+  that refuses it records no check confirmation.
+- A `KnowledgeChecks(exempt=...)` rule that raises now means the entry is
+  checked, where it used to mean it was exempt, and `exempt_kinds` given as a
+  bare string is refused with `TypeError`. Entries exempt on a schedule are no
+  longer in `KnowledgeFlagScan.covered`.
+- `agent_knowledge_check(cap=...)` requires `cap.reservation`, the most one
+  recheck step may use, so a recheck can't pass its cap by the step in
+  flight; as for a capped fork, the recheck agent can't use provider-hosted
+  tools or file inputs. An application object passed as `app` must provide
+  `knowledge_recheck_caps` (`CayuApp` does).
+- A session forked by a fork controller is left out of `GET /api/inbox` and
+  its counts, and every route that would approve, deny, answer or dismiss its
+  gate refuses it (404 from the inbox, 403 from `/tool-approvals/resolve`), so
+  the fork waits for its controller instead of a person.
+- Fork-controller fork, resume and snapshot refusals answer 409 or 422 with
+  `{"detail": {"code", "message"}}` instead of a bare 422 or a 500, and an
+  execution profile mismatch answers 409 `execution_profile_mismatch` instead
+  of 500. A fork of a source outside the controller's scope answers 403
+  before its state is judged.
+- A pending knowledge maintenance publication started by an earlier release
+  from sources that have a basis, retried after upgrading, is refused as
+  different material for the same operation, because the replacement now
+  carries its sources' basis. Publish it again under a new plan, or decide
+  the existing proposal as it is.
+- The default Cayu Cloud address is `https://cloud.cayu.ai`, a new
+  production service. A login saved for the earlier default is refused with
+  `login_api_mismatch`: run `cayu cloud login` once. An Agent this machine
+  deployed at the earlier address is recorded as living there, so its next
+  deploy at the new one answers `agent_organization_mismatch` until it passes
+  `--organization ORG`; later commands need nothing. A context made with
+  `--api-url` is unaffected.
+- With the default saved login and no selected context or API key, a `cayu
+  cloud` command refuses with `context_api_mismatch` when
+  `CAYU_CLOUD_API_URL` names a Cloud other than production, instead of
+  acting on production.
+- `cayu cloud deploy`, `cayu cloud init` and `cayu check --deploy` stop with
+  `DEPLOY_LOCK_OUT_OF_DATE` when `uv.lock` names another project or leaves
+  out a dependency `pyproject.toml` lists. Such a deploy used to fail in
+  Cayu Cloud's image build after upload; run `uv lock`.
+
+### Added
+
+- Knowledge entries can say what they rest on: `basis` (typed sources with
+  optional fingerprints), `valid_until` and `last_confirmed_at`, from
+  `remember_knowledge`, `KnowledgeIndexRequest`, `cayu knowledge add --basis
+  KIND REFERENCE [FINGERPRINT] --valid-until` and `POST /api/knowledge`.
+  Stores record confirmations without writing a revision
+  (`confirm_entry`, `read_confirmation`). Storage revision 166 adds the two
+  tables.
+- `open_application_stores(knowledge_basis_requirement=KnowledgeBasisRequirement(...))`
+  refuses a new entry without a basis on every write path, with exempt
+  kinds; entries kept before keep working. `mark_unrecheckable=True` on
+  `ListKnowledgeTool`, `FindKnowledgeTool` and `AutomaticRecallContextPolicy`
+  marks entries that rest on nothing.
+- Knowledge checks: register async `KnowledgeCheck`s on
+  `CayuApp(knowledge_checks=...)` to compare entries with what they rest on
+  before the model sees them, on a schedule through the flag maintenance pass
+  (`knowledge_check_producer`, `run_knowledge_flag_maintenance_worker`), and
+  when the application names a changed source (`recheck_knowledge_on_change`,
+  `cayu knowledge changed`, `POST /api/knowledge/changed`). Still-correct
+  verdicts confirm the entry, wrong ones raise a flag with evidence, and
+  undecided entries are marked or withheld. `valid_until_check()` ships
+  ready to register.
+- `agent_knowledge_check(...)` gets a check's verdict from a run of one of the
+  application's agents, charged to a named budget under a required cap and
+  timeout, and confined to the entry's own labels.
+- `report_knowledge_outcome` records rejected or corrected work against the
+  knowledge a session was shown, and `RejectedWorkFlags` flags a revision once
+  enough separate outcomes count against it. `cayu knowledge outcomes report`
+  and `list` and the `/api/knowledge/outcomes` routes do the same from
+  outside. `knowledge.lookup` events record the exact revisions put in front
+  of the model and how (`shown_ids`, `shown_revisions`, `shown_as`), apart
+  from what a search returned, and outcomes count only what the work could
+  have relied on (`--shown` narrows it).
+- A wrong verdict can carry a `KnowledgeCorrection`, which goes to review as
+  a proposal; until it is kept or dropped the model reads it, marked as
+  unreviewed, in place of the stale revision
+  (`KnowledgeChecks(wrong="propose" | "withhold")`). Keeping it with `cayu
+  knowledge keep` or the inbox publishes the entry's next revision, and the
+  approve route's answer names it in `kept_correction`.
+- `LearningCandidate` takes `basis` and `valid_until`, so curated entries can
+  be rechecked, and a maintenance merge's replacement rests on the union of
+  its sources' basis, so merges work when a basis is required.
+- `cayu knowledge flags list`, `show` and `summary`, `cayu knowledge confirm`
+  and `cayu knowledge edit` review and settle flags on a local store
+  (`--sqlite`, `--postgres`) or a deployed agent, with matching
+  `/api/knowledge` routes. `cayu knowledge show` lists an entry's open flags,
+  and flag details name the check behind a flag and its evidence.
+- A confirmation records who or what made it (`KnowledgeConfirmer`: a
+  person, the registered checks by id, or whoever else names itself).
+  `cayu knowledge show` and the knowledge detail routes show it as
+  `last_confirmed_by`; the model is never shown it. Storage revision 167 adds
+  the column.
+- An agent can recheck kept knowledge when it is about to be shown:
+  `agent_knowledge_check(at_use="budget" | "session",
+  at_use_wait_seconds=...)` names who pays and how long the model waits, and
+  concurrent readers of one revision share one run.
+- `KnowledgeChecks(while_rechecking="proceed")`, or the same on one
+  `KnowledgeCheck`, shows the model an entry at once, marked "Being
+  rechecked", while its check finishes in the background; the verdict is
+  recorded as a waited one would be.
+- Exemptions from knowledge checks are complete: by kind, by rule, or at use
+  only (`KnowledgeChecks(exempt_at_use=...)`,
+  `KnowledgeChecks.is_exempt(entry, trigger=...)`). An exempt entry isn't
+  marked "Not recheckable" and doesn't take a place in the scheduled pass's
+  entry limit.
+- A check that finds kept knowledge wrong and knows the fix can publish it as
+  the entry's next revision: `KnowledgeChecks(wrong="correct")`, or
+  `wrong="propose"` with the application's rule for new knowledge
+  (`governance=`, `activation_policy=`). `KnowledgeCheck(
+  review_corrections=True)` keeps one check's corrections for review, and an
+  agent recheck can give a correction, proposed unless
+  `agent_knowledge_check(correct_directly=True)`.
+- `flag_knowledge` (`FlagKnowledgeTool`, off unless registered) lets the
+  model flag the exact kept revision it was shown as wrong and propose a
+  correction for review. A direct change needs the application's grant and
+  never overrides a person's confirmation.
+- The kept, pending and archived knowledge lists take `text=true` and return
+  each entry's whole redacted text and what it rests on within a bounded
+  page. `cayu knowledge list --full` and `cayu knowledge export` (JSON Lines)
+  use it, and read details one by one only from a server that predates it.
+- `cayu guide knowledge-upkeep` walks through basis, flags, checks, scheduled
+  passes and rejected work, and generated projects point to it.
+- `MessageWindowContextPolicy(keep=...)` keeps every message a predicate
+  selects, with the rest of its tool round, ahead of the window.
+- Adaptive compaction sizes Cayu Gateway models from the limits the Gateway
+  serves, read on the first request that needs them
+  (`ModelProvider.serves_model_limits`, `served_model_catalog()`).
+  `AdaptiveCompactionContextPolicy(uncompacted_if_unsized=True)` runs a model
+  it can't size without compaction and one warning instead of failing, and
+  newly generated Gateway projects use it.
+- Cursor forks (`transcript_cursor` without the checkpoint) can start from
+  interrupted sessions and from sessions waiting on an approval, a question
+  or a tool round; the source keeps its pause.
+- Fork refusals raise `ForkRefused` with a stable `ForkRefusalReason`.
+- Fork controllers: `CAYU_FORK_CONTROLLER_PRICE_BOOK` names a price book for
+  both caps; environment-enrolled controllers on the Cayu Gateway price their
+  caps from the Gateway's live prices (`ForkCapPricing`,
+  `gateway_fork_cap_pricing`, `priced_fork_controller`); and
+  `ForkController.total_budget_epoch` (or
+  `CAYU_FORK_CONTROLLER_TOTAL_BUDGET_EPOCH`) starts a fresh ledger for each
+  period's total. The enrollment reports agents the caps can't price as
+  `model_unpriced`.
+- `SandboxBrokerClient.create(keep_free=n)` and
+  `BrokeredSandboxCodingEnvironmentFactory(keep_free=n)` admit a create only
+  if that many places stay free beside it; a refusal raises
+  `SandboxPlacesKeptFreeError`, and a Cloud without the field raises
+  `SandboxKeepFreeUnsupportedError`.
+- `ModelProviderError.limit_refusal` keeps a refusing limit's scope, reset
+  time, name and who can change it, on the error and its events.
+- `cayu cloud organizations tool-guards` shows and sets an Organization's
+  tool guards, exempts one tool of an Agent and dry-runs them; `cayu cloud
+  deploy` and `deployment status` show a Release the guards couldn't check.
+- `cayu cloud organizations telemetry show`, `enable` and `disable`.
+- `cayu cloud sessions chains` and `chain-check` read the event-chain hashes
+  Cayu Cloud recorded and check the Agent against them.
+- `cayu cloud organizations limits set --run-max-steps N` (and
+  `--remove-run-max-steps`) bounds the steps of one run of the
+  Organization's Agents; `set` now sends only the ceilings it names.
+  `cayu cloud settings list` shows Cayu Cloud's notes.
+- `cayu cloud gateway timezone show` and `set`, and `cayu cloud limits set
+  --key ID --lifetime-cap USD` for a key's first lifetime cap.
+- `cayu cloud compass model-runs show|allow|off` and `cayu cloud compass
+  probe plan|run|show`, with `--wait` to follow a probe job.
+
+### Changed
+
+- Tool-effect records carry the call's dispatch time, so the GitHub rerun
+  reconciler settles a rerun a restart left unknown instead of answering
+  `unsupported`.
+- Keyed Cayu Gateway requests follow the Gateway's own retry verdict
+  (`x-should-retry`, `retryable`), so errors it marks retryable, such as
+  `admission_stale` and `capacity_exhausted`, are sent again under the same
+  key. The OpenAI Responses, Chat Completions and Anthropic adapters treat a
+  server's no-retry verdict as final.
+- `RequireFinalTool` completes the turn with the model's answer when the
+  session's tool ceiling leaves out every final tool.
+- The flag maintenance pass resolves a flag only for an entry its own scope
+  covers, and an incomplete pass still settles flags on deleted, edited and
+  archived entries.
+- Newly generated projects size context-overflow recovery from the model
+  catalog instead of fixed 96,000 and 48,000 token figures; a model the
+  catalog can't size gets a startup warning and no overflow recovery.
+- `cayu cloud compound start` shows Cayu Cloud's own message for
+  `sandbox_limit_below_mission`, which also covers a mission already open.
+- `cayu cloud compass` and `reach list` explain a Compass paused because
+  continuous improvement is off, and report `compass_paused` and
+  `reach_paused` as stable codes.
+- `cayu cloud init` names the project field, the slug rule and a name that
+  works when it refuses a project name.
+- A transcript search index built under another Python's Unicode database
+  raises `SchemaError` naming both Unicode versions, and `cayu check` says how
+  to move a disposable local store aside.
+- The scaffold and Cloud docs say that Cayu Cloud sets a deployed Agent's
+  memory evidence key and Gateway provider variables.
+- The `cayu` command loads only the command being run, so `cayu --version`
+  and `--help` answer in a fraction of a second instead of after importing
+  the whole runtime.
+- A person's confirmation of a knowledge entry leaves an acknowledged mark
+  that outlasts a check's later confirmation and a reopened flag.
+
+### Fixed
+
+- A task handler interrupted for cancellation whose cleanup also failed no
+  longer stops the worker.
+- Resume checks a failover model's thinking support before admitting the
+  turn.
+- Manual tool outcome recovery and foreground subagent reattachment keep the
+  Gateway call identity, so the parent continues.
+- Receipt recovery keeps request-scoped loop policies.
+- Closing an approval after its foreground child finished clears the child's
+  state, so a later question completes.
+- Completion replay accepts a directory created by a published
+  file-to-directory change.
+- Approving a call under a tighter model-step limit no longer rejects the
+  steps already taken.
+- A task dispatcher no longer logs another dispatcher's queued receipts, or
+  one it can never settle, as an error on every pass.
+- `cayu knowledge flags list|show|summary --postgres` opens the notice store
+  read-only instead of failing.
+
 ## v0.25.0
 
 Upgrade: Run `cayu storage migrate`: storage goes from revision 163 to 165,
