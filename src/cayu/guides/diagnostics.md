@@ -227,6 +227,31 @@ less: the worker's size isn't always a CPU limit on its container, so it can
 see more CPUs than its `cpu_millis`, and a worker with `cpu_millis = 1000` and
 `memory_mb = 2048` has started two. The check doesn't rely on `cpu_millis`.
 
+## worker-runs-continuously
+
+`WORKER_RUNS_CONTINUOUSLY` is `cayu check --deploy` information: the `[worker]`
+command in `cayu-cloud.toml` leaves out `--until-idle`, though its entrypoint
+supports it, so Cayu Cloud keeps the worker running and the Agent costs money
+while idle. It is reported only for a worker `cayu cloud init` would write the
+flag for: an entrypoint that creates tasks itself (it builds a `TaskCreate`)
+also needs a runtime hook, built in the app factory, whose
+`after_session_interrupted` creates them through its context, or no task would
+be due to start the worker after a session pauses. With the flag, Cloud starts the worker only when its tasks are due
+and it exits once none is left. Add `--until-idle` to the command unless the
+worker must keep running, such as one that polls an outside service without
+tasks.
+
+## worker-until-idle-unsupported
+
+`WORKER_UNTIL_IDLE_UNSUPPORTED` is a `cayu check --deploy` warning: the
+`[worker]` command uses `--until-idle`, but its entrypoint, a module of the
+project, doesn't use both `worker_until_idle_requested` and
+`run_task_worker_until_idle`, so `cayu worker` would fail each run with
+"doesn't support --until-idle". When `worker_until_idle_requested()` is true,
+return the result of `run_task_worker_until_idle` from the entrypoint, or remove
+the flag. Like the process check, it reads the entrypoint function and the
+functions of its module it calls by name, without importing them.
+
 ## worker-command-invalid
 
 `WORKER_COMMAND_INVALID` is a `cayu check --deploy` error: `cayu worker` would

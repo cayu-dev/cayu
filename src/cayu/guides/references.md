@@ -330,8 +330,15 @@ Keep enqueue, claim, execution, result recording, and recovery distinct so a
 process crash does not silently duplicate work.
 Run the worker as its own process: a `[tool.cayu.workers]` entry, started with
 `cayu worker NAME`, not only from the web server's lifespan. A deployed web
-process can sleep when it is idle, and on Cayu Cloud it does; a worker keeps
-running. `cayu cloud init` writes the entry as the Agent's `[worker]`.
+process can sleep when it is idle, and on Cayu Cloud it does. `cayu cloud init`
+writes the entry as the Agent's `[worker]`, with `--until-idle` when the
+entrypoint returns `run_task_worker_until_idle`'s result once
+`worker_until_idle_requested()` is true: Cayu Cloud then starts the worker only
+when its tasks are due. Its `query` must claim every task type the Agent
+schedules. An entrypoint that creates tasks itself gets the flag only when a
+runtime hook built in the app factory also creates them from
+`after_session_interrupted`, so a pause makes the task that starts the worker.
+Without the flag the worker runs all the time.
 Pass `run_task_worker(..., execution_timeout_s=...)` so a handler call that
 hangs or retries forever is cancelled and fails its task instead of holding the
 claim, whether or not its runs are attached; without `run_task_worker`, wrap

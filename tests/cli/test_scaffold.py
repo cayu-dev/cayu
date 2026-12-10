@@ -3112,10 +3112,9 @@ def test_cayu_new_emits_safe_agent_instructions_and_credential_free_proof(
     assert "Deployment is a separate task" in instructions
     # A deployed web process sleeps; background work has to be a worker.
     assert "## Running on Cayu Cloud" in instructions
-    assert (
-        "`[tool.cayu.workers]`, which runs\nas the Agent's `[worker]` and never sleeps"
-        in instructions
-    )
+    assert "`[tool.cayu.workers]`, which runs\nas the Agent's `[worker]`" in instructions
+    # It is woken only when its tasks are due, so an idle Agent costs nothing.
+    assert "can get `--until-idle`" in instructions
     assert "run as a `[tool.cayu.workers]` entry (`cayu worker NAME`)" in instructions
     assert "Clarify users, jobs, triggers" not in instructions
     assert "cayu generate slice" not in instructions

@@ -11,7 +11,12 @@ from pathlib import Path
 import pytest
 
 from cayu.cli import main
-from cayu.cli._worker_process_check import worker_command_findings
+from cayu.cli._worker_process_check import (
+    until_idle_fit,
+    worker_command_findings,
+    worker_supports_until_idle,
+    worker_wake_findings,
+)
 from cayu.runtime._process_workers import single_process_worker_requirement
 
 _MODULE = "worker_process_check_app"
@@ -291,3 +296,156 @@ def test_check_deploy_fails_on_the_cloud_worker_command(
     main(["check", "--json"])
     report = json.loads(capsys.readouterr().out)
     assert all(item["code"] != "WORKER_SINGLE_PROCESS_REQUIRED" for item in report["diagnostics"])
+
+
+# Answers --until-idle through a helper of its module, as the long-running preset does.
+_UNTIL_IDLE_WORKER = """\
+from cayu import AgentSpec, CayuApp
+from cayu.evals import ScriptedModelProvider
+from cayu.tasks import run_task_worker, run_task_worker_until_idle, worker_until_idle_requested
+
+
+def build_app():
+    app = CayuApp(enable_logging=False)
+    app.register_provider(ScriptedModelProvider([]), default=True)
+    app.register_agent(AgentSpec(name="agent", model="scripted-model"))
+    return app
+
+
+def _run(app, stop):
+    if worker_until_idle_requested():
+        return run_task_worker_until_idle(app, app.task_store, None, stop=stop)
+    return run_task_worker(app, app.task_store, None, stop=stop)
+
+
+async def run_keeper(app, stop):
+    return await _run(app, stop)
+"""
+
+
+def _wake_codes(root: Path, command: str) -> list[tuple[str, str]]:
+    return [(item.code, item.severity.value) for item in worker_wake_findings(root, command)]
+
+
+def test_a_worker_that_supports_until_idle_is_asked_to_use_it(tmp_path: Path) -> None:
+    project = _project(tmp_path, source=_UNTIL_IDLE_WORKER)
+    assert worker_supports_until_idle(project, f"{_MODULE}:run_keeper")
+    assert _wake_codes(project, "cayu worker keeper") == [("WORKER_RUNS_CONTINUOUSLY", "info")]
+    assert _wake_codes(project, "cayu worker keeper --until-idle") == []
+    (finding,) = worker_wake_findings(project, "cayu worker keeper --processes 1")
+    assert "(`cayu worker keeper --until-idle`)" in finding.hint
+
+
+def test_until_idle_for_a_worker_that_does_not_support_it_is_a_warning(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    assert not worker_supports_until_idle(project, f"{_MODULE}:run_keeper")
+    # A worker that must keep running is left alone.
+    assert _wake_codes(project, "cayu worker keeper") == []
+    assert _wake_codes(project, "cayu worker keeper --until-idle") == [
+        ("WORKER_UNTIL_IDLE_UNSUPPORTED", "warning")
+    ]
+    # An entrypoint outside the project can't be read, so it isn't reported.
+    (project / "pyproject.toml").write_text(
+        (project / "pyproject.toml")
+        .read_text()
+        .replace(f'"{_MODULE}:run_keeper"', '"cayu.tasks:run_task_worker"'),
+        encoding="utf-8",
+    )
+    assert _wake_codes(project, "cayu worker keeper --until-idle") == []
+
+
+def test_check_deploy_reports_a_worker_cloud_could_start_only_when_work_is_due(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = _project(tmp_path / "agent", source=_UNTIL_IDLE_WORKER)
+    _write_manifest(project, "cayu worker keeper --processes 1")
+    monkeypatch.chdir(project)
+
+    main(["check", "--deploy", "--json"])
+    report = json.loads(capsys.readouterr().out)
+    assert "WORKER_RUNS_CONTINUOUSLY" in [item["code"] for item in report["diagnostics"]]
+
+
+def test_an_entrypoint_found_only_by_another_name_does_not_count_as_supporting(
+    tmp_path: Path,
+) -> None:
+    # run_polling is imported, so the module's own until-idle run_timers says nothing
+    # about it.
+    (tmp_path / "polling.py").write_text(
+        "async def run_polling(app, stop):\n    await stop.wait()\n", encoding="utf-8"
+    )
+    (tmp_path / "workers.py").write_text(
+        "from polling import run_polling\n"
+        "from cayu.tasks import run_task_worker_until_idle, worker_until_idle_requested\n\n\n"
+        "async def run_timers(app, stop):\n"
+        "    if worker_until_idle_requested():\n"
+        "        return await run_task_worker_until_idle(app, app.task_store, None, stop=stop)\n",
+        encoding="utf-8",
+    )
+    assert worker_supports_until_idle(tmp_path, "workers:run_timers")
+    assert not worker_supports_until_idle(tmp_path, "workers:run_polling")
+    assert until_idle_fit(tmp_path, None, "workers:run_polling") == "unsupported"
+
+
+# Answers --until-idle, but its sweep creates the timers of the pauses it finds, as the
+# long-running preset's worker did before pauses created their own.
+_SWEEPING_WORKER = (
+    _UNTIL_IDLE_WORKER.replace("from cayu.tasks import ", "from cayu.tasks import TaskCreate, ")
+    .replace(
+        "def _run(app, stop):\n",
+        "async def _sweep(app):\n"
+        "    await app.create_task(TaskCreate(task_type='timer', payload={}))\n\n\n"
+        "def _run(app, stop):\n",
+    )
+    .replace(
+        "    return await _run(app, stop)",
+        "    await _sweep(app)\n    return await _run(app, stop)",
+    )
+)
+
+_PAUSE_HOOK = """
+
+class PauseTimers:
+    async def after_session_interrupted(self, context):
+        await context.create_task(TaskCreate(task_type='timer', payload={}))
+"""
+
+
+def test_a_worker_that_creates_its_own_tasks_fits_until_idle_only_with_a_pause_hook(
+    tmp_path: Path,
+) -> None:
+    target = f"{_MODULE}:run_keeper"
+    factory = f"{_MODULE}:build_app"
+    project = _project(tmp_path / "sweeps", source=_SWEEPING_WORKER)
+    assert worker_supports_until_idle(project, target)
+    assert until_idle_fit(project, factory, target) == "creates-own-tasks"
+    # Neither suggested nor flagged: the plain command is right for it.
+    assert _wake_codes(project, "cayu worker keeper") == []
+
+    # A hook class that the factory never builds creates nothing.
+    unused = _project(tmp_path / "unused", source=_SWEEPING_WORKER + _PAUSE_HOOK)
+    assert until_idle_fit(unused, factory, target) == "creates-own-tasks"
+
+    registered = _project(
+        tmp_path / "registered",
+        source=(_SWEEPING_WORKER + _PAUSE_HOOK).replace(
+            "    return app\n", "    app.hooks = (PauseTimers(),)\n    return app\n"
+        ),
+    )
+    assert until_idle_fit(registered, factory, target) == "fits"
+    assert until_idle_fit(registered, None, target) == "creates-own-tasks"
+    assert _wake_codes(registered, "cayu worker keeper") == [("WORKER_RUNS_CONTINUOUSLY", "info")]
+
+    # The factory may import the hook from another module of the project.
+    imported = _project(tmp_path / "imported", source=_SWEEPING_WORKER)
+    (imported / "hooks.py").write_text(
+        "from cayu.tasks import TaskCreate\n" + _PAUSE_HOOK, encoding="utf-8"
+    )
+    (imported / "app.py").write_text(
+        f"from hooks import PauseTimers\nfrom {_MODULE} import build_app as _build\n\n\n"
+        "def build_app():\n    app = _build()\n    app.hooks = (PauseTimers(),)\n    return app\n",
+        encoding="utf-8",
+    )
+    assert until_idle_fit(imported, "app:build_app", target) == "fits"

@@ -686,7 +686,8 @@ recovery_inactive_after_seconds = 900
             "Cayu Cloud lets the web process sleep when it has been idle and wakes it on the "
             "next request, so work it starts stops while it sleeps. Declare work that must "
             "keep going without requests, such as polling or task workers, in "
-            "[tool.cayu.workers]; init then writes it as [worker], which Cloud keeps running."
+            "[tool.cayu.workers]; init then writes it as [worker], with --until-idle when "
+            "its entrypoint supports it, so Cloud starts it only when its work is due."
         ],
         "runtime": "web",
         "sign_in": "cloud",
@@ -742,9 +743,21 @@ mail-agent = "mail_agent.cli:main"
     assert manifest.version == "0.4.0"
 
 
+_UNTIL_IDLE_SYNC_WORKER = """
+from cayu.tasks import run_task_worker, run_task_worker_until_idle, worker_until_idle_requested
+
+
+async def run_sync_worker(app, stop):
+    run = run_task_worker_until_idle if worker_until_idle_requested() else run_task_worker
+    return await run(app, app.task_store, None, stop=stop)
+"""
+
+
+@pytest.mark.parametrize("until_idle", [True, False])
 def test_cloud_init_generates_a_worker_next_to_web_for_a_declared_worker(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    until_idle: bool,
 ) -> None:
     (tmp_path / "pyproject.toml").write_text(
         """
@@ -764,21 +777,77 @@ sync = "operations.sync_runs:run_sync_worker"
 """.strip()
         + "\n"
     )
+    (tmp_path / "operations").mkdir()
+    (tmp_path / "operations" / "sync_runs.py").write_text(
+        _UNTIL_IDLE_SYNC_WORKER
+        if until_idle
+        else "async def run_sync_worker(app, stop):\n    await stop.wait()\n"
+    )
 
     assert main(["cloud", "init", str(tmp_path)]) == 0
 
     result = json.loads(capsys.readouterr().out)["result"]
     manifest = cloud_project.CloudProjectManifest.load(tmp_path / "cayu-cloud.toml")
+    command = "cayu worker sync --until-idle" if until_idle else "cayu worker sync"
     assert result["runtime"] == "web"
-    assert result["worker"] == {"command": "cayu worker sync"}
+    assert result["worker"] == {"command": command}
     assert result["notes"] == [
-        "Added [worker] with `cayu worker sync` next to [web], so the Agent runs its "
-        "declared worker."
+        f"Added [worker] with `{command}` next to [web], so the Agent runs its declared worker.",
+        "Cayu Cloud starts the worker only when its work is due and stops it once "
+        "nothing is left, so the Agent costs nothing while idle."
+        if until_idle
+        else "Cayu Cloud keeps `sync` running all the time: its entrypoint doesn't return "
+        "run_task_worker_until_idle's result when worker_until_idle_requested() is true. "
+        "Make it do so and run init again to write --until-idle, so Cloud starts it only "
+        "when work is due.",
     ]
     assert manifest.entrypoint == "cayu serve --deployment-kind cloud --host 0.0.0.0 --port 8000"
     assert manifest.web is not None
     assert manifest.web.command == "cayu serve --deployment-kind cloud --host 0.0.0.0 --port 8000"
-    assert manifest.worker == cloud_project.CloudWorkerProcess(command="cayu worker sync")
+    assert manifest.worker == cloud_project.CloudWorkerProcess(command=command)
+
+
+@pytest.mark.parametrize("pause_hook", [True, False])
+def test_cloud_init_writes_until_idle_only_when_pauses_create_the_timers(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    pause_hook: bool,
+) -> None:
+    # A long-running project whose app doesn't register PauseTimers, as one generated
+    # before it existed: its timer worker answers --until-idle but creates the timers
+    # of a pause only in its own sweep, so run until idle no task would start it after
+    # a pause in the web process.
+    from cayu.cli._worker_process_check import worker_wake_findings
+    from cayu.cli.scaffold import project_files
+
+    registration = "            runtime_hooks=(PauseTimers(stores.session_store),),\n"
+    for path, text in project_files(
+        "acme-desk", preset="long-running", without_capabilities=("web-app",)
+    ).items():
+        if path == "app.py" and not pause_hook:
+            assert registration in text
+            text = text.replace(registration, "")
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(text, encoding="utf-8")
+
+    assert main(["cloud", "init", str(tmp_path)]) == 0
+
+    result = json.loads(capsys.readouterr().out)["result"]
+    command = "cayu worker timers --until-idle" if pause_hook else "cayu worker timers"
+    assert result["worker"] == {"command": command}
+    if pause_hook:
+        assert (
+            "Cayu Cloud starts the worker only when its work is due and stops it once "
+            "nothing is left, so the Agent costs nothing while idle."
+        ) in result["notes"]
+    else:
+        assert (
+            "Cayu Cloud keeps `timers` running all the time: its entrypoint creates tasks "
+            "itself when it runs"
+        ) in " ".join(result["notes"])
+    # cayu check --deploy suggests the flag only where init would write it.
+    codes = [item.code for item in worker_wake_findings(tmp_path, "cayu worker timers")]
+    assert codes == (["WORKER_RUNS_CONTINUOUSLY"] if pause_hook else [])
 
 
 @pytest.mark.parametrize("factory", [True, False])
@@ -838,7 +907,8 @@ def test_cloud_init_says_the_web_process_sleeps_when_no_worker_is_declared(
         "Cayu Cloud lets the web process sleep when it has been idle and wakes it on the "
         "next request, so work it starts stops while it sleeps. Declare work that must "
         "keep going without requests, such as polling or task workers, in "
-        "[tool.cayu.workers]; init then writes it as [worker], which Cloud keeps running."
+        "[tool.cayu.workers]; init then writes it as [worker], with --until-idle when "
+        "its entrypoint supports it, so Cloud starts it only when its work is due."
     ]
 
 
@@ -856,7 +926,8 @@ def test_cloud_init_quotes_a_worker_name_for_the_command(
     result = json.loads(capsys.readouterr().out)["result"]
     manifest = cloud_project.CloudProjectManifest.load(tmp_path / "cayu-cloud.toml")
     assert result["runtime"] == "worker"
-    assert "notes" not in result
+    # mail/sync.py doesn't exist, so nothing shows the worker supports --until-idle.
+    assert result["notes"][0].startswith("Cayu Cloud keeps `mail sync` running all the time")
     assert "worker" not in result
     assert manifest.web is None
     assert manifest.entrypoint == "cayu worker 'mail sync'"

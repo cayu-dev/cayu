@@ -400,10 +400,12 @@ _TIMERS_PY = '''"""Reminder and deadline timers for pending approvals and questi
 
 Each pending approval or question gets two one-shot tasks in the task store: a
 reminder and a deadline. The store, not this process, decides when a task is
-due, so timers survive restarts and missed polls. The same worker also
-recovers sessions whose process died mid-run and continues them. Run it with
-`uv run --no-sync cayu worker timers`, or with `--until-idle` to run the timers
-that are due and exit, printing when the next one is due.
+due, so timers survive restarts and missed polls. PauseTimers creates them in
+whichever process the session pauses. `uv run --no-sync cayu worker timers
+--until-idle` sweeps once, runs the timers that are due and exits, printing when
+the next one is due; Cayu Cloud starts it then. Without the flag the worker
+keeps running and sweeps every minute. A sweep finds pauses it has no timers
+for and continues sessions whose process died mid-run.
 """
 
 from __future__ import annotations
@@ -423,6 +425,8 @@ from cayu.approvals import (
     ToolApprovalRequest,
     UserInputResponse,
 )
+from cayu.observability import RuntimeHook, RuntimeHookContext
+from cayu.runtime import ExecutionProfileBehaviorIdentity
 from cayu.sessions import (
     PendingActionKind,
     PendingActionQuery,
@@ -430,6 +434,7 @@ from cayu.sessions import (
     SessionQuery,
     SessionRunFenced,
     SessionStatus,
+    SessionStore,
 )
 from cayu.tasks import (
     Task,
@@ -471,18 +476,53 @@ async def schedule_timers(app: CayuApp, session_id: str | None = None) -> list[T
     so a retry returns the tasks already created.
     """
 
-    tasks: list[Task] = []
+    return [
+        await app.create_task(request)
+        for request in await timer_requests(app.session_store, session_id)
+    ]
+
+
+async def timer_requests(
+    sessions: SessionStore, session_id: str | None = None
+) -> list[TaskCreate]:
+    """The reminder and deadline of every open approval or question."""
+
+    requests: list[TaskCreate] = []
     cursor: str | None = None
     while True:
-        page = await app.session_store.query_pending_actions(
+        page = await sessions.query_pending_actions(
             PendingActionQuery(session_id=session_id, cursor=cursor, limit=200)
         )
         for action in page.actions:
-            for request in _timer_requests(action):
-                tasks.append(await app.create_task(request))
+            requests.extend(_timer_requests(action))
         if not page.has_more or page.next_cursor is None:
-            return tasks
+            return requests
         cursor = page.next_cursor
+
+
+class PauseTimers(RuntimeHook):
+    """Create a session's timers when it pauses, in whichever process it runs.
+
+    A worker run until idle starts only when a task is due, so the pause itself
+    creates the tasks that start it.
+    """
+
+    def __init__(self, sessions: SessionStore) -> None:
+        self._sessions = sessions
+
+    @property
+    def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
+        return ExecutionProfileBehaviorIdentity(
+            name="operations.timers.pause-timers",
+            behavior_version="1",
+            implementation_version="1",
+        )
+
+    async def after_session_interrupted(self, context: RuntimeHookContext) -> None:
+        if context.session.agent_name != AGENT.name:
+            return
+        for request in await timer_requests(self._sessions, context.session.id):
+            await context.create_task(request)
 
 
 def _timer_requests(action: PendingActionRecord) -> tuple[TaskCreate, ...]:
@@ -699,10 +739,10 @@ async def run_timer_worker(
     """`cayu worker timers`: schedule timers, run due ones, continue stalled sessions.
 
     With `--until-idle` it sweeps once, runs the timers that are due and returns
-    when none is left. Timers exist only for pauses a sweep or a timer has seen,
-    and only a sweep continues stalled sessions, so a host that starts it this
-    way must also start it after a session pauses and ABANDONED_AFTER after a
-    session stops making progress, not only at the time it prints.
+    when none is left. PauseTimers creates the timers of every pause, so a host
+    starts it again at the time it prints. Only a sweep continues a session whose
+    process died mid-run, so such a session waits for the next run. Without the
+    flag it keeps running and sweeps every SWEEP_INTERVAL_S.
     """
 
     async def sweep_once() -> None:
@@ -1306,7 +1346,8 @@ def build_eval() -> EvalPlan:
 """
 
 _WORKERS_TOML = """
-# `uv run --no-sync cayu worker timers` runs reminders and deadlines.
+# `uv run --no-sync cayu worker timers --until-idle` runs the reminders and
+# deadlines that are due; `cayu cloud init` writes it as the Agent's [worker].
 [tool.cayu.workers]
 timers = "operations.timers:run_timer_worker"
 
@@ -1345,14 +1386,18 @@ own module; keep, replace, or delete them separately. The one-page reference is
   whose own entries still win, and keeps them in the session's metadata, so the
   timer worker restates the same cap when it continues the session even after
   the Gateway's prices change.
-- Run reminders and deadlines with `uv run --no-sync cayu worker timers`. It
-  finds open approvals and questions itself, whichever process paused them, and
-  uses `recover_abandoned_sessions` to continue sessions whose process died
-  mid-turn (`ABANDONED_AFTER` in `operations/timers.py`).
-- `cayu worker timers --until-idle` runs the due timers once and exits. It
-  creates timers only for pauses it sees when it starts, so whatever starts it
-  must also start it after a session pauses and `ABANDONED_AFTER` after one
-  stalls, not only at the `next_available_at` it prints.
+- `PauseTimers` (`operations/timers.py`, registered in `app.py`) creates a
+  pause's reminder and deadline in whichever process the session pauses.
+- `uv run --no-sync cayu worker timers --until-idle` runs the timers that are
+  due and exits, printing when the next one is due. `cayu cloud init` writes it
+  as the Agent's `[worker]`, which Cayu Cloud starts only when a timer is due,
+  so the Agent costs nothing while idle. Its `query` claims only
+  `pending-action-timer`: if you schedule other task types, claim them too.
+- Each run first sweeps: it finds open approvals and questions without timers,
+  and uses `recover_abandoned_sessions` to continue sessions whose process died
+  mid-turn (`ABANDONED_AFTER` in `operations/timers.py`). Run until idle, such a
+  session waits for the next run; `uv run --no-sync cayu worker timers`, which
+  keeps running and sweeps every minute, continues it within `ABANDONED_AFTER`.
 """
 
 
@@ -1383,7 +1428,15 @@ def long_running_project_files(
                 (
                     "from environments.local import build_local_environment\n",
                     "from environments.local import build_local_environment\n"
-                    "from integrations.payments import LocalPaymentService, PaymentService\n",
+                    "from integrations.payments import LocalPaymentService, PaymentService\n"
+                    "from operations.timers import PauseTimers\n",
+                ),
+                (
+                    "            tool_result_projection_policy=build_tool_result_projection_policy(),\n",
+                    "            tool_result_projection_policy=build_tool_result_projection_policy(),\n"
+                    "            # Each pause creates its timers, so a worker run until idle\n"
+                    "            # starts when one is due (operations/timers.py).\n"
+                    "            runtime_hooks=(PauseTimers(stores.session_store),),\n",
                 ),
                 (
                     "    artifact_store: ArtifactStore | None = None,\n) -> CayuApp:",

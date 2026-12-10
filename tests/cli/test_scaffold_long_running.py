@@ -142,6 +142,59 @@ def test_timer_worker_runs_due_timers_until_idle(tmp_path: Path) -> None:
     }
 
 
+_PAUSE = """import asyncio
+
+from cayu.evals import ScriptedModelProvider
+from cayu.providers import ModelStreamEvent
+from cayu.tasks import TaskQuery
+
+from app import build_app
+from operations.timers import TIMER_TASK_TYPE
+from workflows.invoices import invoice_request
+
+PAY = [
+    ModelStreamEvent.tool_call(
+        name="pay_invoice", arguments={"invoice_id": "INV-7", "amount_cents": 12500}
+    ),
+    ModelStreamEvent.completed(
+        {"finish_reason": "tool_calls", "usage": {"input_tokens": 100, "output_tokens": 20}}
+    ),
+]
+
+
+async def main():
+    app = build_app(provider=ScriptedModelProvider([PAY]))
+    try:
+        async for _ in app.run(invoice_request("Pay INV-7 for $125.", session_id="paused")):
+            pass
+        tasks = await app.task_store.list_tasks(TaskQuery(type=TIMER_TASK_TYPE))
+        print(sorted(task.input["timer"] for task in tasks))
+    finally:
+        await app.aclose()
+
+
+asyncio.run(main())
+"""
+
+
+def test_a_pause_schedules_the_worker_run_until_idle(tmp_path: Path) -> None:
+    assert main(["new", "invoices", "--preset", "long-running", "--dir", str(tmp_path)]) == 0
+    project = tmp_path / "invoices"
+    (project / "pause.py").write_text(_PAUSE, encoding="utf-8")
+
+    # No timer worker ran: the pause created its timers itself.
+    paused = _run(project, "pause.py")
+    assert paused.returncode == 0, paused.stdout + paused.stderr
+    assert paused.stdout.strip().splitlines()[-1] == "['deadline', 'reminder']"
+
+    worker = _run(project, "-m", "cayu", "worker", "timers", "--until-idle")
+    assert worker.returncode == 0, worker.stdout + worker.stderr
+    result = json.loads(worker.stdout.strip().splitlines()[-1])
+    # Nothing is due yet; Cloud starts the worker again when the reminder is.
+    assert result["handled"] == 0 and result["idle"] is True
+    assert result["next_available_at"] is not None
+
+
 def test_long_running_preset_is_listed_and_requires_its_patterns(capsys) -> None:
     assert main(["new", "--list-presets", "--json"]) == 0
     presets = {entry["name"]: entry for entry in json.loads(capsys.readouterr().out)["presets"]}
@@ -292,7 +345,8 @@ def handle(request):
 
 
 async def last_event(events):
-    return [event async for event in events][-1]
+    # The last before the hook events of PauseTimers, which runs on every interruption.
+    return [event async for event in events if not event.type.startswith("hook.")][-1]
 
 
 async def main():

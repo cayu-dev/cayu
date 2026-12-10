@@ -1084,8 +1084,11 @@ This scaffold is for local development. Deployment is a separate task.
 sleeps when it has been idle and wakes on the next request, and nothing it
 started runs while it sleeps. Put work that must keep going without requests
 (polling, task workers, timers, watchers) in `[tool.cayu.workers]`, which runs
-as the Agent's `[worker]` and never sleeps, and work on a timetable in
-`[[schedules]]`. Don't try to stop the web process from sleeping in the
+as the Agent's `[worker]`, and work on a timetable in `[[schedules]]`. A worker
+whose entrypoint returns `run_task_worker_until_idle`'s result when
+`worker_until_idle_requested()` is true can get `--until-idle` (`cayu cloud init`
+says when it does and why not), and Cayu Cloud then
+starts it only when its tasks are due, so an idle Agent costs nothing. Don't try to stop the web process from sleeping in the
 manifest: `idle_timeout_seconds` can't turn sleep off.
 
 If people outside your own team will use the application, do not improvise

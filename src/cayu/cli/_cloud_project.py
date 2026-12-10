@@ -1255,11 +1255,46 @@ def initialize_project(
     if worker_names:
         # Without a worker process, the runs a web process queues for a declared
         # worker are never executed. Cloud runs one worker table per Agent.
-        worker_command = shlex.join(("cayu", "worker", worker_names[0]))
+        from cayu.cli._worker_process_check import until_idle_fit
+
+        target = workers[worker_names[0]]
+        factory = cayu.get("factory")
+        # Cloud starts a worker run until idle only when work is due, so an idle Agent
+        # costs nothing; any other worker runs all the time.
+        fit = (
+            until_idle_fit(root, factory if isinstance(factory, str) else None, target)
+            if isinstance(target, str)
+            else "unsupported"
+        )
+        until_idle = fit == "fits"
+        worker_command = shlex.join(
+            ("cayu", "worker", worker_names[0], *(("--until-idle",) if until_idle else ()))
+        )
         if web_command is not None:
             notes.append(
                 f"Added [worker] with `{worker_command}` next to [web], so the Agent runs "
                 "its declared worker."
+            )
+        if until_idle:
+            notes.append(
+                "Cayu Cloud starts the worker only when its work is due and stops it once "
+                "nothing is left, so the Agent costs nothing while idle."
+            )
+        elif fit == "creates-own-tasks":
+            notes.append(
+                f"Cayu Cloud keeps `{worker_names[0]}` running all the time: its entrypoint "
+                "creates tasks itself when it runs, and Cloud starts a worker run until "
+                "idle only when a task is already due, so work no task was created for "
+                "would wait. Have a runtime hook built in the app factory create them "
+                "from after_session_interrupted, as the long-running preset's PauseTimers "
+                "(operations/timers.py) does, and run init again to write --until-idle."
+            )
+        else:
+            notes.append(
+                f"Cayu Cloud keeps `{worker_names[0]}` running all the time: its entrypoint "
+                "doesn't return run_task_worker_until_idle's result when "
+                "worker_until_idle_requested() is true. Make it do so and run init again "
+                "to write --until-idle, so Cloud starts it only when work is due."
             )
         if len(worker_names) > 1:
             left_out = ", ".join(f"`{name}`" for name in worker_names[1:])
@@ -1274,7 +1309,8 @@ def initialize_project(
             "Cayu Cloud lets the web process sleep when it has been idle and wakes it on the "
             "next request, so work it starts stops while it sleeps. Declare work that must "
             "keep going without requests, such as polling or task workers, in "
-            "[tool.cayu.workers]; init then writes it as [worker], which Cloud keeps running."
+            "[tool.cayu.workers]; init then writes it as [worker], with --until-idle when "
+            "its entrypoint supports it, so Cloud starts it only when its work is due."
         )
     elif isinstance(scripts, dict) and len(scripts) == 1:
         worker_command = str(next(iter(scripts)))

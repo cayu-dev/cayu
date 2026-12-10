@@ -325,7 +325,15 @@ A Cayu Cloud from before this download answers with category `sbom_download_unsu
 factory it writes a web process that runs `cayu serve --deployment-kind cloud --host 0.0.0.0 --port 8000`.
 For a project that declares `[tool.cayu.workers]` it also writes a `[worker]` that runs
 `cayu worker NAME`, next to `[web]` when there is one; without it, runs the web process
-queues for the worker would never execute. Cayu Cloud runs one worker process per Agent,
+queues for the worker would never execute. When the worker's entrypoint returns
+`run_task_worker_until_idle`'s result once `worker_until_idle_requested()` is true, init
+writes `cayu worker NAME --until-idle`, which Cloud starts only when work is due (below);
+otherwise a note says the worker runs all the time and why.
+An entrypoint that creates tasks itself when it runs (it builds a `TaskCreate`), such as
+timers for the pauses a sweep finds, gets the flag only when the app factory also builds a
+runtime hook whose `after_session_interrupted` creates them through its context, as the
+long-running preset's `PauseTimers` does: otherwise no task would be due to start the
+worker after a session pauses. Cayu Cloud runs one worker process per Agent,
 so with several workers init writes the first one declared and names the others in
 `result.notes`; combine them into one worker entrypoint, or run the ones that work on a
 timetable as [`[[schedules]]`](#schedules). A project with neither
@@ -493,11 +501,17 @@ provider's key yourself, the key as a secret (`cayu cloud env set NAME --secret`
   (60–86400). The next request wakes it, which takes a minute or more. While it
   sleeps, nothing it started runs: no background tasks, loops or watchers that
   it started from its lifespan.
-- The worker never sleeps. Cloud keeps it running and restarts it if it exits.
+- A worker run with `--until-idle` runs only when its work is due. Cloud reads when
+  the Agent's tasks are next due from the schedule the web process serves, and from
+  each run's last line, starts the worker then, and lets it exit once nothing is
+  left, so an idle Agent costs nothing. The worker's `query` must claim every task
+  type the Agent schedules, `cayu.session-wake.v1` and the external-wait types
+  included where it uses them. Any other worker never sleeps: Cloud keeps it
+  running and restarts it if it exits.
 - Work that must keep going without requests therefore belongs in `[worker]`:
   polling an inbox or a queue, task workers (`run_task_worker`), timers, and event
   watchers. Declare it in `[tool.cayu.workers]` and `cayu cloud init` writes it as
-  `[worker]` (`cayu worker NAME`). Work that runs at fixed times belongs in
+  `[worker]` (`cayu worker NAME --until-idle` when it supports it). Work that runs at fixed times belongs in
   `[[schedules]]`. Don't also start the same work in the web process, or two
   processes will do it.
 - External-event waits hosted with `app.host_external_waits(...)` already split this
@@ -3233,7 +3247,10 @@ exit at startup and keep restarting. Add `--processes 1` to the command or set
 `NAME = 1` under `[tool.cayu.worker_processes]`. `WORKER_COMMAND_INVALID` is an error
 for a command `cayu worker` would refuse, such as an undeclared worker name. The check
 reads the entrypoint's source without importing it; see
-`cayu guide diagnostics#worker-single-process-required` for what it sees.
+`cayu guide diagnostics#worker-single-process-required` for what it sees. From the same
+source it reports a command without `--until-idle` for a worker init would write it for
+(`WORKER_RUNS_CONTINUOUSLY`, information) and one with the flag whose entrypoint doesn't
+(`WORKER_UNTIL_IDLE_UNSUPPORTED`, a warning); `cayu cloud deploy` doesn't block on either.
 
 `cayu cloud deploy` and `cayu cloud init --check` run the same worker check before
 uploading anything, with the same codes and hints, for worker-only Agents too. Either
