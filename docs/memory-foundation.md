@@ -2718,9 +2718,17 @@ namespace, text and what it rests on) and the labels its knowledge is pinned to.
 sharing key is a digest of that same material, the request but for its session id and
 the metadata recording it, so entries with the same id in two stores or two
 organizations, or readers charged to different budgets, never share a run.
-The key holds nothing of a caller's own access. At use the run is started inside the work
-of the caller that started it, so it also carries that work's agent knowledge scopes,
-session labels and member binding, and a caller that joins gets that run's verdict.
+A run started at use doesn't carry the agent knowledge scopes of the work that started
+it: its knowledge reads are narrowed by the recheck agent's own scope, as on a scheduled
+pass, so callers whose agents read less share one run and get its verdict. It still runs
+inside that work's session labels and member binding (see "What a recheck runs with"), as
+it always has. The key holds the binding, by digest, so callers under different bindings,
+or one under a binding and one not, never share a run; with no `pinned_label_keys` it also
+holds the labels the bound work runs as, which the run then takes as its own. Otherwise
+the key holds nothing of the caller's session labels: callers whose labels differ can
+share one run, which reads inside the labels of the caller that started it. The checks'
+own memory of runs (in flight, held after a run that couldn't tell, a wrong verdict kept without a notice store)
+is kept apart the same way as the runs.
 What the run could read is recorded with its evidence (see "Who sees the evidence");
 each caller records the verdict through its own
 reader, into its own store and notice store. With `at_use="session"`, sharing is among
@@ -2759,6 +2767,13 @@ own labels would, never wider:
 - Tools, policy and knowledge scope: the agent's own registration, as for any run of
   that agent. Nothing comes from the scheduled pass: the access scope its producer reads
   with is used only to read and confirm entries, not handed to the run.
+- Caller. At use the run keeps the member binding of the work that started it, so it is
+  admitted under it, its reads of knowledge and other resources are bounded by that
+  member's grant, and the recheck session is that member's. Under a binding, a store
+  scope that pins a session label the run doesn't carry is refused. Unbound, its
+  knowledge reads stay pinned to the session labels of that work, as before. It doesn't
+  take that work's agents' knowledge scopes. A still-correct verdict from a run under a
+  binding is stored as the revision's confirmation for every reader, as any check's is.
 - Environment and files: the agent's default environment, as for any new run of it; the
   session's artifacts are its own.
 - The prompt hands over the entry and its basis between markers as data to check, not
@@ -2783,7 +2798,10 @@ run too, every resource predicate it is held to held the run too (compared by di
 and expired entries only if it reads them. Otherwise the model is told that the revision
 is flagged, with the flag's title and reason, and a revision with a proposed correction
 is withheld rather than shown in the correction's words. The verdict, the confirmation
-and the sharing are the same for every reader. Only a model that reads all knowledge is
+and the flag are the same for every reader, whatever its binding: they belong to the
+store. Runs, and the checks' memory of them, are shared only under one member binding
+(or none).
+Only a model that reads all knowledge is
 given the text when the audience was recorded as what can't be told (the run started
 other sessions, or it is too large to keep) or the flag's text has changed since its
 audience was recorded; a model whose own scope can't be worked out in time gets the title

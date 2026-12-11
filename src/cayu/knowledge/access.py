@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import Context, ContextVar, copy_context
 from functools import wraps
 from typing import TYPE_CHECKING
 
@@ -122,6 +122,18 @@ def agent_knowledge_scope(
         yield
     finally:
         _agent_lineage.reset(token)
+
+
+def context_without_agent_knowledge_lineage() -> Context:
+    """A copy of the running context without the agent knowledge scopes of the sessions
+    whose work runs here, for work that must read knowledge with its own agent's scope
+    wherever it was started (an agent's recheck at use). A session run there still
+    narrows its own work by its own agent's scope; the copy keeps everything else, the
+    session labels and a member binding included."""
+
+    context = copy_context()
+    context.run(_agent_lineage.set, None)
+    return context
 
 
 def running_agent_knowledge_lineage() -> AgentKnowledgeLineage | None:

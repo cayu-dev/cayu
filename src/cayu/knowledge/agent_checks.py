@@ -50,7 +50,7 @@ from cayu._validation import require_clean_nonblank
 from cayu.budgets.base import BudgetLimit, copy_budget_limit
 from cayu.context.structured_output import StructuredOutputSpec
 from cayu.knowledge._recheck_caps import KNOWLEDGE_RECHECK_METADATA_KEY, KnowledgeRecheckCaps
-from cayu.knowledge.access import recording_knowledge_reads
+from cayu.knowledge.access import context_without_agent_knowledge_lineage, recording_knowledge_reads
 from cayu.knowledge.checks import (
     CANNOT_TELL,
     EVERY_USE,
@@ -62,6 +62,7 @@ from cayu.knowledge.checks import (
     KnowledgeCheckVerdict,
     KnowledgeCorrection,
     KnowledgeReader,
+    _caller_access,
     _model_run_holder,
     _model_run_marker,
     current_knowledge_reader,
@@ -412,9 +413,15 @@ class AgentRecheck:
         a digest of everything the run is given and runs with (:meth:`_authority`: the
         agent, the budget charged and the limits inherited, the prompt with the entry's
         id, revision, kind, namespace, text and basis, and the labels its knowledge is
-        pinned to), the same material the run's request is built from. Nothing of the
-        caller's own access goes into the run, so a caller that would start this run
-        gets the verdict it would have got from its own. Each caller records the
+        pinned to), the same material the run's request is built from, and the caller's
+        member binding (with the labels it runs as when the check pins none, which the
+        run then takes), ``_caller_access``: the run is admitted, bounded and owned under
+        it. The run is started without the caller's agent knowledge scopes
+        (``context_without_agent_knowledge_lineage``), so its knowledge reads are its own
+        agent's scope, as on a scheduled pass, however the caller's agents were narrowed.
+        It still runs inside the caller's session labels, which the key doesn't hold: a
+        caller with other labels that joins gets the verdict of a run that read inside
+        the first caller's. Each caller records the
         verdict through its own reader. The run has one timeout, the check's
         ``timeout_seconds`` from its own start, which no waiter extends; when it ends
         the run, every waiter gets can't tell. When the last caller stops waiting, the
@@ -425,8 +432,10 @@ class AgentRecheck:
         identity = RunRequest(session_id="knowledge-recheck", **authority).model_dump(
             mode="json", exclude={"session_id"}
         )
+        access = _caller_access(bool(self.pinned_label_keys))
+        material = {"request": identity, "caller_access": access}
         digest = sha256(
-            json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+            json.dumps(material, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
         key = (loop, digest)
         shared = self._running.get(key)
@@ -434,7 +443,12 @@ class AgentRecheck:
             session_id = f"knowledge-recheck-{uuid4().hex}"
             started = shared = _SharedRun()
             started.task = loop.create_task(
-                self._recheck(subject, session_id, reader, authority, started.begin, started.settle)
+                self._recheck(
+                    subject, session_id, reader, authority, started.begin, started.settle
+                ),
+                # Everything else of this context comes along: session labels,
+                # deadlines, handler admission, the member binding, tracing.
+                context=context_without_agent_knowledge_lineage(),
             )
             self._running[key] = started
 

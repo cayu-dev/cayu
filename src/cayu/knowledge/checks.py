@@ -453,9 +453,35 @@ KnowledgeCheckFunction = Callable[[KnowledgeCheckSubject], Awaitable[KnowledgeCh
 KnowledgeCheckFreshness = timedelta | Literal["every_use", "until_changed"]
 
 
-#: One run of a check: the check's id, the exact revision, and the store and access scope
-#: it reads and records through (``_reader_identity``).
-_RunKey = tuple[str, KnowledgeRevisionRef, tuple[int, str | None]]
+#: The member binding the work running here is under, by digest, and the labels it runs
+#: as (``_caller_access``); ``None`` outside one.
+_CallerAccess = tuple[str, tuple[tuple[str, str], ...]] | None
+
+#: One run of a check: the check's id, the exact revision, the store and access scope it
+#: reads and records through (``_reader_identity``) and, for an agent's recheck, the
+#: caller's access its run keeps (``_caller_access``).
+_RunKey = tuple[str, KnowledgeRevisionRef, tuple[int, str | None], _CallerAccess]
+
+
+def _caller_access(pinned: bool) -> _CallerAccess:
+    """What of the caller's access an agent's recheck started here keeps: the member
+    binding (by ``binding_sha256``), which the run is admitted, bounded and owned under
+    (``AgentRecheck._shared``), and, unless the check pins labels (``pinned``), the labels
+    the bound work runs as. ``None`` outside a binding. Runs, and what is remembered of
+    them, are kept apart by it, so callers under different bindings never share one.
+
+    The labels count only then because ``CayuApp.run`` gives a bound run without labels of
+    its own those of the work it starts in (``request.labels or
+    current_execution_labels()``); a check that pins labels gives its run the entry's
+    values for every pinned key, so the run has labels and the caller's don't reach it."""
+
+    from cayu.resource_access import binding_sha256, current_binding, current_execution_labels
+
+    binding = current_binding()
+    if binding is None:
+        return None
+    labels = () if pinned else tuple(sorted(current_execution_labels().items()))
+    return binding_sha256(binding), labels
 
 
 def _reader_identity(reader: Any) -> tuple[int, str | None] | None:
@@ -491,7 +517,14 @@ def _reader_identity(reader: Any) -> tuple[int, str | None] | None:
 
 def _run_key(check: KnowledgeCheck, ref: KnowledgeRevisionRef, reader: Any) -> _RunKey | None:
     identity = _reader_identity(reader)
-    return None if identity is None else (check.id, ref, identity)
+    if identity is None:
+        return None
+    # A plain check is given the subject alone; an agent's recheck runs under the
+    # caller's binding, so it is kept apart by it as its sharing key is.
+    if not _is_agent_recheck(check):
+        return (check.id, ref, identity, None)
+    pinned = bool(getattr(check.run, "pinned_label_keys", ()))
+    return (check.id, ref, identity, _caller_access(pinned))
 
 
 def _token_of(key: _RunKey) -> int:
@@ -1377,7 +1410,8 @@ class KnowledgeChecks:
         held, because a run of it in this process that the model answered ended can't
         tell, failed or timed out within ``recheck_floor`` of ``now`` (:meth:`_note_recheck`).
         Such a run writes no confirmation, so without this every new session would pay
-        for another. It holds in every session, whatever changed meanwhile, and wins
+        for another. It holds in every session under the same member binding (or none,
+        ``_run_key``), whatever changed meanwhile, and wins
         over a change owed to the check; the caller marks the revision not checked, as
         for a change the floor holds, after the flag gate. Past the floor the recheck
         runs as it otherwise would. An explicit ``EVERY_USE`` runs on every use, as the
