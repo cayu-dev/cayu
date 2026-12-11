@@ -336,6 +336,7 @@ def register_knowledge_flags(
         fenced to ``expected_revision``. Sending the same edit again after it applied
         replays it."""
 
+        # An edit the current revision already has writes nothing and answers `changed` false.
         from cayu.server.routes import _knowledge_reviewer_attribution
 
         owner = workflow()

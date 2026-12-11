@@ -176,6 +176,8 @@ def add_knowledge_flag_parsers(commands: Any) -> None:
             "applied replays it. Every other field carries over. Flags on the old revision "
             "then read as settled. Needs full access, or writes a local store (--sqlite, "
             "--postgres) as local:<your user name>. Prints the result as JSON."
+            " An edit the entry already has makes no new revision and touches no flag: it "
+            "succeeds with changed false, and says so on stderr."
         ),
     )
     edit.add_argument("entry_id")
@@ -828,7 +830,9 @@ def _checked_result(args: argparse.Namespace, result: Any, body: dict[str, Any])
     ):
         raise invalid
     if args.knowledge_command == "edit" and (
-        type(result.get("previous_revision")) is not int or not _edit_applied(body, result)
+        type(result.get("previous_revision")) is not int
+        or type(result.get("changed", True)) is not bool
+        or not _edit_applied(body, result)
     ):
         raise invalid
     return _redact_sensitive(result)
@@ -850,6 +854,14 @@ def _edit_applied(body: dict[str, Any], result: dict[str, Any]) -> bool:
         key in removed if value is None else key in metadata and key not in removed
         for key, value in body["metadata"].items()
     )
+
+
+def _unchanged_note(entry_id: str, body: dict[str, Any]) -> str:
+    """What a person reads when the entry already had the edit: the parts the edit sent."""
+
+    parts = [name for name in ("text", "title", "kind", "metadata") if name in body]
+    named = parts[0] if len(parts) == 1 else f"{', '.join(parts[:-1])} and {parts[-1]}"
+    return f"No change: entry {entry_id} already has this {named}. No new revision was made."
 
 
 def _run_mutation(args: argparse.Namespace) -> int:
@@ -919,6 +931,9 @@ def _run_mutation(args: argparse.Namespace) -> int:
                 print(
                     text if args.output_format == "json" else terminal_safe(text, keep_lines=True)
                 )
+                # An Agent older than unchanged edits sends no `changed`: it applied the edit.
+                if action == "revise" and payload["result"].get("changed") is False:
+                    print(terminal_safe(_unchanged_note(args.entry_id, body)), file=sys.stderr)
                 return 0
             except (
                 CayuApiError,

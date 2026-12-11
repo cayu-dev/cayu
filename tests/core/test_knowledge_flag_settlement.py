@@ -200,7 +200,7 @@ def test_a_metadata_value_replays_only_as_the_same_json():
     asyncio.run(scenario())
 
 
-def test_an_edit_that_changes_nothing_is_refused_and_publishes_nothing():
+def test_an_edit_that_changes_nothing_succeeds_unchanged_and_publishes_nothing():
     async def scenario() -> None:
         store = InMemoryKnowledgeStore(access_scope=SCOPE)
         entry = await store.create_entry(
@@ -214,13 +214,17 @@ def test_an_edit_that_changes_nothing_is_refused_and_publishes_nothing():
             {"metadata": {"absent": None}},
         )
         for kwargs in unchanged:
-            with pytest.raises(KnowledgeSettlementRefused) as refused:
-                await revise_knowledge_entry(
-                    store, entry, expected_revision=1, by="p", access_scope=SCOPE, **kwargs
-                )
-            assert refused.value.kind == "invalid", kwargs
-            assert "changes nothing" in str(refused.value)
-        assert (await store.get_entry("x", access_scope=SCOPE)).revision == 1  # type: ignore[union-attr]
+            result = await revise_knowledge_entry(
+                store, entry, expected_revision=1, by="p", access_scope=SCOPE, **kwargs
+            )
+            assert (result["changed"], result["replayed"]) == (False, False), kwargs
+            assert (result["revision"], result["previous_revision"]) == (1, 1), kwargs
+        assert await store.get_entry("x", access_scope=SCOPE) == entry
+        # `true` isn't `1`: that is a change.
+        changed = await revise_knowledge_entry(
+            store, entry, expected_revision=1, by="p", metadata={"tier": True}, access_scope=SCOPE
+        )
+        assert (changed["changed"], changed["revision"]) == (True, 2)
 
     asyncio.run(scenario())
 
@@ -324,16 +328,16 @@ async def test_an_edit_without_text_keeps_every_chunk_of_a_document_longer_than_
         assert await material(revision + 1) == before, change
     # Resending the kind it now has publishes nothing.
     current = await any_store.get_entry("manual", access_scope=SCOPE)
-    with pytest.raises(KnowledgeSettlementRefused) as refused:
-        await revise_knowledge_entry(
-            any_store,
-            current,
-            expected_revision=3,
-            by="local:ada",
-            kind="policy",
-            access_scope=SCOPE,
-        )
-    assert refused.value.kind == "invalid"
+    unchanged = await revise_knowledge_entry(
+        any_store,
+        current,
+        expected_revision=3,
+        by="local:ada",
+        kind="policy",
+        access_scope=SCOPE,
+    )
+    assert (unchanged["changed"], unchanged["revision"]) == (False, 3)
+    assert await any_store.get_entry("manual", revision=4, access_scope=SCOPE) is None
 
     # The last chunk still holds the closing paragraph, past the stored text.
     (last,) = await any_store.read_chunks(
@@ -347,6 +351,91 @@ async def test_an_edit_without_text_keeps_every_chunk_of_a_document_longer_than_
             KnowledgeQuery(any_terms=["zanzibarquill"]), access_scope=SCOPE
         )
         assert {(hit.entry.id, hit.entry.revision) for hit in found.hits} == {("manual", 3)}
+
+
+@pytest.mark.anyio
+async def test_an_edit_the_entry_already_has_writes_nothing_and_settles_nothing(any_store):
+    from cayu.knowledge.records import KnowledgeActorType, KnowledgeConfirmer
+    from cayu.storage.knowledge_indexer import (
+        MIN_KNOWLEDGE_TEXT_BYTES,
+        KnowledgeIndexer,
+        KnowledgeIndexRequest,
+    )
+
+    # Stored as a prefix: the source hash covers the whole text, which an edit compares.
+    text = "Returns within 30 days of delivery, with the receipt."
+    await KnowledgeIndexer(any_store, access_scope=SCOPE).index_text(
+        KnowledgeIndexRequest(
+            text=text,
+            entry_id="returns",
+            title="Returns",
+            kind="policy",
+            metadata={"team": "support", "strict": True},
+            entry_text_max_bytes=MIN_KNOWLEDGE_TEXT_BYTES,
+        )
+    )
+    await any_store.confirm_entry(
+        "returns",
+        expected_revision=1,
+        access_scope=SCOPE,
+        confirmed_by=KnowledgeConfirmer(type=KnowledgeActorType.USER, identity="local:grace"),
+    )
+    notices = InMemoryNoticeStore()
+    await raise_knowledge_flag(notices, REF, "sku_discontinued", "Names a retired product")
+    entry = await any_store.get_entry("returns", access_scope=SCOPE)
+    confirmation = await any_store.read_confirmation("returns", access_scope=SCOPE)
+    assert entry.text != text and confirmation is not None
+
+    def edit(seen, expected_revision=None, **kwargs):
+        return revise_knowledge_entry(
+            any_store,
+            seen,
+            expected_revision=seen.revision if expected_revision is None else expected_revision,
+            by="local:ada",
+            access_scope=SCOPE,
+            notices=notices,
+            **kwargs,
+        )
+
+    unchanged: tuple[dict[str, Any], ...] = (
+        {"text": text},
+        {"kind": "policy"},
+        {"metadata": {"team": "support"}},
+        {"metadata": {"absent": None}},
+        {"text": text, "title": "Returns", "kind": "policy", "metadata": {"strict": True}},
+    )
+    for kwargs in unchanged:
+        result = await edit(entry, **kwargs)
+        answer = (result["changed"], result["replayed"], result["revision"])
+        assert answer == (False, False, 1), kwargs
+        assert result["previous_revision"] == 1
+        # No revision, no edit record, the same confirmation and validity, the flag open.
+        assert await any_store.get_entry("returns", access_scope=SCOPE) == entry, kwargs
+        assert await any_store.get_entry("returns", revision=2, access_scope=SCOPE) is None
+        assert await any_store.read_confirmation("returns", access_scope=SCOPE) == confirmation
+        flags = (await current_knowledge_flags(notices, [REF]))[REF]
+        assert [flag.status for flag in flags] == ["open"], kwargs
+    # Against a revision that isn't the current one it conflicts, as any edit does.
+    with pytest.raises(KnowledgeSettlementRefused) as stale:
+        await edit(entry, expected_revision=2, text=text)
+    assert stale.value.kind == "conflict"
+
+    # `1` isn't `true`: a change, which keeps the text, so it waits for the flag as before.
+    with pytest.raises(KnowledgeSettlementRefused) as refused:
+        await edit(entry, metadata={"strict": 1})
+    assert refused.value.kind == "conflict"
+
+    # A real edit reports a change, and so does sending it again, which replays.
+    applied = await edit(entry, text="Returns within 60 days.")
+    assert (applied["changed"], applied["replayed"], applied["revision"]) == (True, False, 2)
+    current = await any_store.get_entry("returns", access_scope=SCOPE)
+    again = await edit(current, 1, text="Returns within 60 days.")
+    assert (again["changed"], again["replayed"], again["revision"]) == (True, True, 2)
+    # The same text on revision 2 is no edit, and isn't taken for the one applied.
+    same = await edit(current, text="Returns within 60 days.")
+    assert (same["changed"], same["replayed"], same["revision"]) == (False, False, 2)
+    assert await any_store.get_entry("returns", access_scope=SCOPE) == current
+    assert await any_store.get_entry("returns", revision=3, access_scope=SCOPE) is None
 
 
 def test_a_request_without_text_never_replays_an_edit_that_gave_text_or_back():

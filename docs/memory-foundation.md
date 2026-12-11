@@ -2044,8 +2044,12 @@ checks = KnowledgeChecks(
   `--remove-metadata KEY`. New text, when given, goes right after `ENTRY_ID`, before any
   option. Keys Cayu writes can't be set or removed this way: those
   starting with `cayu:` or `cayu_`, and `tool_name`, `session_id`, `agent_name`,
-  `environment_name` and `workspace_id`, which record who wrote the entry. An edit that
-  would publish the current revision again is refused. One that keeps the text keeps the
+  `environment_name` and `workspace_id`, which record who wrote the entry. An edit the
+  current revision already has (the same text, title, kind, and metadata already set or
+  absent) succeeds without publishing anything: no new revision, no edit record, and its
+  confirmation, checks and flags stay as they are, an open flag included. Its result has
+  `changed: false` and the current revision, and the command says so on stderr; any
+  other edit reports `changed: true`. An edit that changes something and keeps the text keeps the
   revision's chunks and evidence as they are, and is refused while the revision has an
   open flag: settle the flag first (edit the text, or confirm it is still correct). Moving an entry to a kind the store
   requires a basis for is refused when the entry records none; `edit` can't add one.

@@ -519,14 +519,21 @@ def test_edit_changes_kind_and_metadata_alike_on_a_local_store_and_a_running_age
             revision = 1 if "--title" in refused_args else 3
             code, refused = _edit(capsys, entry, revision, *refused_args, *target)
             answered.append(("refused", code, "message" in refused["error"]))
-        # An edit that would publish the current revision again is refused, flags untouched.
+        code, _ = _edit(capsys, entry, 3, "--metadata", "a=b", *target)
+        assert code == 0
+        # An edit the entry already has succeeds unchanged, and says which parts it has.
         for unchanged in (
             ("--kind", "price_list"),
             ("--remove-metadata", "absent"),
             ("Returns within 30 days.",),
+            ("Returns within 30 days.", "--kind", "price_list", "--metadata", "a=b"),
+            ("--title", "Returns policy", "--remove-metadata", "absent"),
         ):
-            code, refused = _edit(capsys, entry, 3, *unchanged, *target)
-            answered.append(("unchanged", code, "changes nothing" in refused["error"]["message"]))
+            code = main(["knowledge", "edit", entry, *unchanged, "--revision", "4", *target])
+            out, err = capsys.readouterr()
+            result = json.loads(out)["result"]
+            note = err.replace(entry, "ENTRY")
+            answered.append(("unchanged", code, result["changed"], result["revision"], note))
         code, shown = _json(capsys, "show", entry, *target)
         answered.append(("still", shown["entry"]["revision"]))
         return answered
@@ -551,10 +558,23 @@ def test_edit_changes_kind_and_metadata_alike_on_a_local_store_and_a_running_age
         ("refused", 1, True),
         ("refused", 1, True),
         ("refused", 1, True),
-        ("unchanged", 1, True),
-        ("unchanged", 1, True),
-        ("unchanged", 1, True),
-        ("still", 3),
+        *[
+            (
+                "unchanged",
+                0,
+                False,
+                4,
+                f"No change: entry ENTRY already has this {parts}. No new revision was made.\n",
+            )
+            for parts in (
+                "kind",
+                "metadata",
+                "text",
+                "text, kind and metadata",
+                "title and metadata",
+            )
+        ],
+        ("still", 4),
     ]
 
 

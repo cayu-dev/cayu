@@ -119,10 +119,16 @@ def test_editing_settles_the_flags_on_the_old_revision_at_once():
         assert revised.status_code == 200, revised.text
         assert revised.json()["revision"] == 2
         assert revised.json()["replayed"] is False
+        assert revised.json()["changed"] is True
         assert revised.json()["title"] == "Returns policy"
         # The same edit again replays; another edit of revision 1 conflicts.
         replay = client.post(f"/api/knowledge/{entry}/revise", json=edit)
         assert replay.status_code == 200 and replay.json()["replayed"] is True
+        assert replay.json()["changed"] is True
+        # The same text on revision 2 is no edit: it answers unchanged and writes nothing.
+        same = client.post(f"/api/knowledge/{entry}/revise", json={**edit, "expected_revision": 2})
+        assert same.status_code == 200, same.text
+        assert (same.json()["changed"], same.json()["revision"]) == (False, 2)
         conflict = client.post(
             f"/api/knowledge/{entry}/revise",
             json={"text": "Returns are never accepted.", "expected_revision": 1},
@@ -731,6 +737,12 @@ def test_an_edit_that_keeps_the_text_waits_for_an_open_flag():
         for entry in (kept, edited):
             _flag(notices, entry, 1, "sku_discontinued", "Names a retired product")
 
+        # An edit the revision already has succeeds unchanged and settles nothing.
+        same = client.post(
+            f"/api/knowledge/{kept}/revise", json={"title": "Colour", "expected_revision": 1}
+        )
+        assert same.status_code == 200, same.text
+        assert (same.json()["changed"], same.json()["revision"]) == (False, 1)
         refused = client.post(
             f"/api/knowledge/{kept}/revise", json={"kind": "policy", "expected_revision": 1}
         )

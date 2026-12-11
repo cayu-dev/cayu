@@ -283,9 +283,14 @@ async def revise_knowledge_entry(
     """Publish the next revision of kept ``entry`` with ``text``, ``title`` and ``kind``
     (each kept as it is when ``None``), fenced to ``expected_revision``. ``metadata`` sets
     the keys it names, and clears those it gives ``None``; the rest carry over, and keys
-    Cayu writes (``is_runtime_knowledge_metadata_key``) are refused. An edit must change
-    something it names: text, title, kind or metadata. The same edit by the same person
-    again after it applied replays.
+    Cayu writes (``is_runtime_knowledge_metadata_key``) are refused. An edit must name
+    something: text, title, kind or metadata. The same edit by the same person again after
+    it applied replays.
+
+    An edit the current revision already holds (``_changes_nothing``) writes nothing: no
+    revision, no edit record, and the revision's confirmation, checks and flags stand as
+    they are, an open flag included. Its receipt has ``changed`` false and the current
+    revision; every other receipt has ``changed`` true, a replay's too.
 
     ``basis`` is what the new text rests on when the editor knows it (a kept correction
     carries the one its check gave); without it the revision keeps the sources without
@@ -314,10 +319,13 @@ async def revise_knowledge_entry(
         )
     _require_current(entry, expected_revision, "edited")
     if correction is None and basis is None and _changes_nothing(entry, revised, patch):
-        raise KnowledgeSettlementRefused(
-            "invalid",
-            f"The edit changes nothing: revision {entry.revision} of {entry.id!r} already "
-            "has this text, title, kind and metadata.",
+        return _revision_response(
+            entry,
+            previous=entry.revision,
+            replayed=False,
+            redact=redact,
+            patch=patch,
+            changed=False,
         )
     if revised.chunks is None and notices is not None:
         await _require_no_open_flag(notices, entry)
@@ -705,10 +713,12 @@ def _revision_response(
     replayed: bool,
     redact: Callable[[Any], Any],
     patch: dict[str, Any] | None = None,
+    changed: bool = True,
 ) -> dict[str, Any]:
     """The edit's receipt. ``metadata`` holds the keys the edit set as they now stand, and
     ``removed_metadata`` those it removed, so a caller can tell the edit applied what it
-    sent."""
+    sent. ``changed`` is false when the entry already held the edit and nothing was
+    written."""
 
     from cayu.knowledge._retrieval_results import _knowledge_text_excerpt
 
@@ -722,6 +732,7 @@ def _revision_response(
         # Redacted whole before the cut, so the cut can't split a secret.
         "text_preview": _knowledge_text_excerpt(redact(entry.text)),
         "replayed": replayed,
+        "changed": changed,
     }
     if patch is not None:
         # The keys set, with their values redacted, and the keys removed by name alone: a
