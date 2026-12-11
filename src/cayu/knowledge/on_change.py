@@ -354,6 +354,7 @@ class _ChangeRun:
                     finding.title,
                     text=finding.flag_text,
                     severity=finding.severity,
+                    audience=finding.audience,
                 )
                 # A person's "still correct" on this reason counts as the check saying so.
                 if flag.status != "acknowledged":

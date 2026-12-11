@@ -39,6 +39,7 @@ class NoticeEntrances:
         text: str | None = None,
         severity: NoticeSeverity = "warning",
         reopen: int | None = None,
+        text_audience: str | None = None,
     ) -> Notice:
         """Tell a person about something, with no session to pause: an inbox notice.
 
@@ -55,6 +56,7 @@ class NoticeEntrances:
             text=_redacted(self, text),
             severity=severity,
             reopen=reopen,
+            text_audience=text_audience,
         )
         self._notices_changed()
         return notice

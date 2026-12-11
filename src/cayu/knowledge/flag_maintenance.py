@@ -127,6 +127,9 @@ class KnowledgeFlagFinding(BaseModel):
     kind: FindingKind = "exact_reference"
     threshold_at: datetime | None = None
     evidence: KnowledgeContradictionEvidence | None = None
+    #: Who the flag's text may be shown to (``knowledge_evidence_audience``); ``None``:
+    #: anyone who sees the flag.
+    audience: str | None = None
 
     @field_validator("reason")
     @classmethod
@@ -294,7 +297,13 @@ class KnowledgeFlagMaintenance:
         confirmed, rejected, unchecked = await self._route(found, at)
         raised = [
             await raise_knowledge_flag(
-                self._writer, f.ref, f.reason, f.title, text=f.flag_text, severity=f.severity
+                self._writer,
+                f.ref,
+                f.reason,
+                f.title,
+                text=f.flag_text,
+                severity=f.severity,
+                audience=f.audience,
             )
             for f in confirmed
         ]

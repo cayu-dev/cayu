@@ -202,6 +202,7 @@ def _build(
     evidence: KnowledgeContradictionEvidence,
     at: datetime,
     author: KnowledgeCorrectionAuthor,
+    audience: str | None = None,
 ) -> tuple[KnowledgeEntry, list[KnowledgeChunk]]:
     from cayu.storage.knowledge_indexer import KnowledgeIndexer, KnowledgeIndexRequest
 
@@ -245,7 +246,61 @@ def _build(
     )
     if built.truncated or built.entry_text_truncated:
         raise ValueError("The corrected text is too long for one knowledge entry.")
-    return built.entry, list(built.chunks)
+    if audience is None:
+        return built.entry, list(built.chunks)
+    return _with_audience(built.entry, audience), list(built.chunks)
+
+
+def _with_audience(proposal: KnowledgeEntry, audience: str) -> KnowledgeEntry:
+    """``proposal`` recording who its text may be shown to, bound to that text as stored
+    (``knowledge_correction_audience``)."""
+
+    from cayu._validation import DURABLE_METADATA_LIMITS, json_utf8_size_within_limit
+    from cayu.knowledge.flags import _shareable_audience, knowledge_evidence_audience
+    from cayu.notices import bound_text_audience
+
+    def recorded(audience: str) -> dict[str, Any]:
+        written = {
+            **proposal.metadata[KNOWLEDGE_CORRECTION_METADATA_KEY],
+            "audience": bound_text_audience(audience, proposal.text),
+        }
+        return {**proposal.metadata, KNOWLEDGE_CORRECTION_METADATA_KEY: written}
+
+    # Readable with the proposal, so no predicate digests (``_shareable_audience``).
+    metadata = recorded(_shareable_audience(audience))
+    if not json_utf8_size_within_limit(metadata, DURABLE_METADATA_LIMITS.max_bytes):
+        # Metadata is stored as compact JSON within DURABLE_METADATA_LIMITS; an audience
+        # that would take it past that is replaced by the marker, so the proposal is kept.
+        metadata = recorded(knowledge_evidence_audience(None))
+    return KnowledgeEntry.model_validate({**proposal.model_dump(), "metadata": metadata})
+
+
+def knowledge_correction_audience(proposal: KnowledgeEntry) -> str | None:
+    """Who a proposed correction's text may be shown to (``knowledge_evidence_audience``),
+    as the run that wrote it recorded it: ``None`` for one a plain check or a person
+    proposed, and the audience of what can't be told for one an agent's recheck wrote
+    without an audience, or whose text was changed after it was written.
+
+    The proposal's own metadata keeps it, readable by whoever can read the proposal, so it
+    holds only the shapes of the scopes the run read with. A run under resource predicates
+    records the audience of what can't be told here; their digests stay with the flag."""
+
+    from cayu.knowledge.flags import knowledge_evidence_audience
+    from cayu.notices import NOTICE_TEXT_AUDIENCE_UNKNOWN, audience_of_text
+
+    recorded = proposal.metadata.get(KNOWLEDGE_CORRECTION_METADATA_KEY)
+    if not isinstance(recorded, dict):
+        return None
+    bound = recorded.get("audience")
+    if bound is None:
+        # A check's recheck run wrote it (a session, and no other proposer named) before
+        # audiences were recorded: what it read can't be told.
+        written_by_recheck = "session_id" in recorded and "proposed_by" not in recorded
+        return knowledge_evidence_audience(None) if written_by_recheck else None
+    audience = audience_of_text(bound if isinstance(bound, str) else "", proposal.text)
+    if audience == NOTICE_TEXT_AUDIENCE_UNKNOWN:
+        return knowledge_evidence_audience(None)
+    return audience
 
 
 async def propose_knowledge_correction(
@@ -257,11 +312,14 @@ async def propose_knowledge_correction(
     check_id: str,
     evidence: KnowledgeContradictionEvidence,
     at: datetime,
+    audience: str | None = None,
 ) -> bool:
     """Write ``correction`` of ``entry``'s revision as a proposal, through ``knowledge``
     (a store bound to the finder's scope). True when it is there now: written, or already
     proposed for this revision and reason, waiting, kept or dropped. Never raises but for
     cancellation: a proposal that can't be written is logged and the flag stands alone.
+    ``audience`` is who its text may be shown to: the run's that wrote it
+    (:func:`knowledge_correction_audience`).
     """
 
     return await _propose(
@@ -273,6 +331,7 @@ async def propose_knowledge_correction(
         evidence=evidence,
         at=at,
         author=CHECK_CORRECTION_AUTHOR,
+        audience=audience,
     )
 
 
@@ -286,6 +345,7 @@ async def _propose(
     evidence: KnowledgeContradictionEvidence,
     at: datetime,
     author: KnowledgeCorrectionAuthor,
+    audience: str | None = None,
 ) -> bool:
     from cayu.knowledge.publication_contracts import KnowledgePublicationConflict
 
@@ -298,6 +358,7 @@ async def _propose(
             evidence=evidence,
             at=at,
             author=author,
+            audience=audience,
         )
         await knowledge.create_entry(proposal, chunks)
     except (KnowledgeRevisionConflict, KnowledgePublicationConflict):
@@ -818,6 +879,7 @@ __all__ = [
     "build_knowledge_correction",
     "decide_knowledge_correction",
     "knowledge_correction_applied",
+    "knowledge_correction_audience",
     "knowledge_correction_id",
     "knowledge_correction_proposed",
     "knowledge_correction_target",

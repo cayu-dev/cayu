@@ -7,10 +7,17 @@ from collections.abc import Callable
 from psycopg.rows import tuple_row
 
 from cayu.notices import Notice, NoticeStatus, NoticeStore, notice_key
-from cayu.storage._notice_schema import NOTICE_REVISION, NOTICES_TABLE
+from cayu.storage._notice_schema import NOTICE_TEXT_AUDIENCE_REVISION, NOTICES_TABLE
 from cayu.storage._postgres_base import _PostgresStoreBase
 
-_SELECT = f"SELECT notice_json FROM {NOTICES_TABLE}"
+_SELECT = f"SELECT notice_json, text_audience FROM {NOTICES_TABLE}"
+
+
+def _notice(row: tuple) -> Notice:
+    """A stored notice, with the audience of its text kept beside the record."""
+
+    notice = Notice.model_validate_json(row[0])
+    return notice if row[1] is None else notice.model_copy(update={"text_audience": row[1]})
 
 
 class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
@@ -20,7 +27,7 @@ class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
     ``VALIDATE`` and ``cayu storage migrate`` creates or upgrades it.
     """
 
-    _min_required_revision = NOTICE_REVISION
+    _min_required_revision = NOTICE_TEXT_AUDIENCE_REVISION
     # Read-only runs each operation in a READ ONLY transaction, so a write fails there.
     _supports_read_only = True
 
@@ -30,7 +37,7 @@ class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
             await cur.execute(f"{_SELECT} WHERE notice_key = %s", (key,))
             row = await cur.fetchone()
             await conn.commit()
-        return None if row is None else Notice.model_validate_json(row[0])
+        return None if row is None else _notice(row)
 
     async def _list(
         self, statuses: tuple[NoticeStatus, ...], after: str | None, limit: int
@@ -43,7 +50,7 @@ class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
             )
             rows = await cur.fetchall()
             await conn.commit()
-        return [Notice.model_validate_json(row[0]) for row in rows]
+        return [_notice(row) for row in rows]
 
     async def _list_prefixed(
         self,
@@ -62,7 +69,7 @@ class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
             )
             rows = await cur.fetchall()
             await conn.commit()
-        return [Notice.model_validate_json(row[0]) for row in rows]
+        return [_notice(row) for row in rows]
 
     async def _count(self, statuses: tuple[NoticeStatus, ...]) -> int:
         async with self._ready_connection() as conn, conn.cursor(row_factory=tuple_row) as cur:
@@ -87,14 +94,21 @@ class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
                     )
                     await cur.execute(f"{_SELECT} WHERE notice_key = %s", (key,))
                     row = await cur.fetchone()
-                    current = None if row is None else Notice.model_validate_json(row[0])
+                    current = None if row is None else _notice(row)
                     changed = change(current)
                     if changed is not None:
                         await cur.execute(
-                            f"INSERT INTO {NOTICES_TABLE} (notice_key, status, notice_json) "
-                            "VALUES (%s, %s, %s) ON CONFLICT (notice_key) DO UPDATE SET "
-                            "status = EXCLUDED.status, notice_json = EXCLUDED.notice_json",
-                            (key, changed.status, changed.model_dump_json()),
+                            f"INSERT INTO {NOTICES_TABLE} "
+                            "(notice_key, status, notice_json, text_audience) "
+                            "VALUES (%s, %s, %s, %s) ON CONFLICT (notice_key) DO UPDATE SET "
+                            "status = EXCLUDED.status, notice_json = EXCLUDED.notice_json, "
+                            "text_audience = EXCLUDED.text_audience",
+                            (
+                                key,
+                                changed.status,
+                                changed.model_dump_json(),
+                                changed.text_audience,
+                            ),
                         )
                 await conn.commit()
             except BaseException:

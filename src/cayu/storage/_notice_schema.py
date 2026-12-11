@@ -26,4 +26,27 @@ POSTGRES_NOTICE_DDL: tuple[str, ...] = (
 )
 
 
-__all__ = ["NOTICES_TABLE", "NOTICE_REVISION", "POSTGRES_NOTICE_DDL", "SQLITE_NOTICE_DDL"]
+#: The storage revision that adds ``cayu_notices.text_audience``: who a notice's text may be
+#: shown to, bound to that text (``Notice.text_audience``), beside the record rather than
+#: inside it, so a release that predates it reads every notice as before. NULL for every
+#: earlier notice.
+NOTICE_TEXT_AUDIENCE_REVISION = 169
+
+SQLITE_NOTICE_TEXT_AUDIENCE_ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    (NOTICES_TABLE, "text_audience", "TEXT"),
+)
+
+POSTGRES_NOTICE_TEXT_AUDIENCE_DDL: tuple[str, ...] = (
+    f"ALTER TABLE {NOTICES_TABLE} ADD COLUMN IF NOT EXISTS text_audience TEXT",
+)
+
+
+__all__ = [
+    "NOTICES_TABLE",
+    "NOTICE_REVISION",
+    "NOTICE_TEXT_AUDIENCE_REVISION",
+    "POSTGRES_NOTICE_DDL",
+    "POSTGRES_NOTICE_TEXT_AUDIENCE_DDL",
+    "SQLITE_NOTICE_DDL",
+    "SQLITE_NOTICE_TEXT_AUDIENCE_ADDED_COLUMNS",
+]

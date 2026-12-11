@@ -11,12 +11,19 @@ from cayu.notices import Notice, NoticeStatus, NoticeStore, notice_key
 from cayu.storage import _sqlite_connection as sqlite_connection
 from cayu.storage import _sqlite_support as sqlite_support
 from cayu.storage import migrations as schema
-from cayu.storage._notice_schema import NOTICE_REVISION, NOTICES_TABLE
+from cayu.storage._notice_schema import NOTICE_TEXT_AUDIENCE_REVISION, NOTICES_TABLE
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage._sqlite_connection import _run_off_thread_with_connection_ownership
 from cayu.storage.targets import require_sqlite_store_allowed
 
 _T = TypeVar("_T")
+
+
+def _notice(row: tuple) -> Notice:
+    """A stored notice, with the audience of its text kept beside the record."""
+
+    notice = Notice.model_validate_json(row[0])
+    return notice if row[1] is None else notice.model_copy(update={"text_audience": row[1]})
 
 
 class SQLiteNoticeStore(NoticeStore):
@@ -62,7 +69,7 @@ class SQLiteNoticeStore(NoticeStore):
             self._connection = sqlite_connection.connect(db_path, read_only=True)
         try:
             sqlite_support.reconcile_schema(
-                self._connection, schema_mode, app_min_supported=NOTICE_REVISION
+                self._connection, schema_mode, app_min_supported=NOTICE_TEXT_AUDIENCE_REVISION
             )
         except BaseException:
             self._connection.close()
@@ -89,9 +96,10 @@ class SQLiteNoticeStore(NoticeStore):
         def load(connection: sqlite3.Connection) -> Notice | None:
             with sqlite_connection._transaction(connection, begin_immediate=False):
                 row = connection.execute(
-                    f"SELECT notice_json FROM {NOTICES_TABLE} WHERE notice_key = ?", (key,)
+                    f"SELECT notice_json, text_audience FROM {NOTICES_TABLE} WHERE notice_key = ?",
+                    (key,),
                 ).fetchone()
-            return None if row is None else Notice.model_validate_json(row[0])
+            return None if row is None else _notice(row)
 
         return await self._run(load)
 
@@ -103,11 +111,11 @@ class SQLiteNoticeStore(NoticeStore):
         def load(connection: sqlite3.Connection) -> list[Notice]:
             with sqlite_connection._transaction(connection, begin_immediate=False):
                 rows = connection.execute(
-                    f"SELECT notice_json FROM {NOTICES_TABLE} WHERE status IN ({marks}) "
+                    f"SELECT notice_json, text_audience FROM {NOTICES_TABLE} WHERE status IN ({marks}) "
                     "AND notice_key > ? ORDER BY notice_key LIMIT ?",
                     (*statuses, "" if after is None else after, limit),
                 ).fetchall()
-            return [Notice.model_validate_json(row[0]) for row in rows]
+            return [_notice(row) for row in rows]
 
         return await self._run(load)
 
@@ -125,11 +133,11 @@ class SQLiteNoticeStore(NoticeStore):
         def load(connection: sqlite3.Connection) -> list[Notice]:
             with sqlite_connection._transaction(connection, begin_immediate=False):
                 rows = connection.execute(
-                    f"SELECT notice_json FROM {NOTICES_TABLE} WHERE status IN ({marks}) "
+                    f"SELECT notice_json, text_audience FROM {NOTICES_TABLE} WHERE status IN ({marks}) "
                     f"AND notice_key > ? AND ({within}) ORDER BY notice_key LIMIT ?",
                     (*statuses, "" if after is None else after, *bounds, limit),
                 ).fetchall()
-            return [Notice.model_validate_json(row[0]) for row in rows]
+            return [_notice(row) for row in rows]
 
         return await self._run(load)
 
@@ -151,17 +159,20 @@ class SQLiteNoticeStore(NoticeStore):
         def write(connection: sqlite3.Connection) -> Notice | None:
             with sqlite_connection._transaction(connection):
                 row = connection.execute(
-                    f"SELECT notice_json FROM {NOTICES_TABLE} WHERE notice_key = ?", (key,)
+                    f"SELECT notice_json, text_audience FROM {NOTICES_TABLE} WHERE notice_key = ?",
+                    (key,),
                 ).fetchone()
-                current = None if row is None else Notice.model_validate_json(row[0])
+                current = None if row is None else _notice(row)
                 changed = change(current)
                 if changed is None:
                     return current
                 connection.execute(
-                    f"INSERT INTO {NOTICES_TABLE} (notice_key, status, notice_json) "
-                    "VALUES (?, ?, ?) ON CONFLICT (notice_key) DO UPDATE SET "
-                    "status = excluded.status, notice_json = excluded.notice_json",
-                    (key, changed.status, changed.model_dump_json()),
+                    f"INSERT INTO {NOTICES_TABLE} "
+                    "(notice_key, status, notice_json, text_audience) "
+                    "VALUES (?, ?, ?, ?) ON CONFLICT (notice_key) DO UPDATE SET "
+                    "status = excluded.status, notice_json = excluded.notice_json, "
+                    "text_audience = excluded.text_audience",
+                    (key, changed.status, changed.model_dump_json(), changed.text_audience),
                 )
             return changed
 

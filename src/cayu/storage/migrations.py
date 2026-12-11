@@ -41,7 +41,7 @@ from cayu.storage._knowledge_validity_schema import (
     KNOWLEDGE_CONFIRMER_REVISION,
     KNOWLEDGE_VALIDITY_REVISION,
 )
-from cayu.storage._notice_schema import NOTICE_REVISION
+from cayu.storage._notice_schema import NOTICE_REVISION, NOTICE_TEXT_AUDIENCE_REVISION
 from cayu.storage._redundant_index_schema import REDUNDANT_INDEX_REVISION
 from cayu.storage._schema_errors import SchemaError
 from cayu.storage._session_list_index_schema import (
@@ -814,6 +814,17 @@ REVISIONS: tuple[Revision, ...] = (
     # floor stays at revision 161's. Knowledge stores require it.
     Revision(
         revision=KNOWLEDGE_CHECK_RENEWALS_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_notices.text_audience says who a notice's text may be shown to, bound to a
+    # digest of that text. Nullable, and NULL for every notice raised before it. Older
+    # binaries name their columns, never read it and keep working; a notice they raise
+    # again with other text leaves an audience bound to the old text, which then reads
+    # as "can't tell" (notice_text_audience). The floor stays at revision 161's. Notice
+    # stores require it.
+    Revision(
+        revision=NOTICE_TEXT_AUDIENCE_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

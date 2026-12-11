@@ -10,7 +10,11 @@ from functools import wraps
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from cayu.knowledge.scopes import AgentKnowledgeLineage, AgentKnowledgeScope
+    from cayu.knowledge.scopes import (
+        AgentKnowledgeLineage,
+        AgentKnowledgeScope,
+        KnowledgeAccessScope,
+    )
     from cayu.sessions._access_rules import _SessionAccessBounds
 
 from cayu._resource_access_errors import ResourceAccessDenied
@@ -41,6 +45,27 @@ _agent_lineage: ContextVar[AgentKnowledgeLineage | None] = ContextVar(
 
 #: The action of the store operation running here (``runtime_knowledge_operation``).
 _operation_action: ContextVar[str | None] = ContextVar("knowledge_operation_action", default=None)
+
+#: The scopes the knowledge reads running here were made with, by their JSON, while
+#: ``recording_knowledge_reads`` records them.
+_read_scopes: ContextVar[dict[str, KnowledgeAccessScope] | None] = ContextVar(
+    "knowledge_read_scopes", default=None
+)
+
+
+@contextmanager
+def recording_knowledge_reads() -> Iterator[dict[str, KnowledgeAccessScope]]:
+    """Record the scope of every knowledge operation the enclosed work makes, and work it
+    starts as tasks, as each store narrows it (``intersect_scope``): what that work could
+    read. Only work outside the enclosed context, such as a child session another worker
+    runs, goes unrecorded."""
+
+    recorded: dict[str, KnowledgeAccessScope] = {}
+    token = _read_scopes.set(recorded)
+    try:
+        yield recorded
+    finally:
+        _read_scopes.reset(token)
 
 
 @contextmanager
@@ -199,6 +224,14 @@ def validate_constraints(values):
 
 
 def intersect_scope(scope):
+    narrowed = _intersect_scope(scope)
+    recorded = _read_scopes.get()
+    if recorded is not None:
+        recorded.setdefault(narrowed.model_dump_json(), narrowed)
+    return narrowed
+
+
+def _intersect_scope(scope):
     lineage = _agent_lineage.get()
     if lineage:
         # Every action but a read writes, so it lands only in the agents' own namespace.

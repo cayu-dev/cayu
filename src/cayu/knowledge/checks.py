@@ -150,7 +150,9 @@ from cayu.knowledge.flag_maintenance import (
 from cayu.knowledge.flags import (
     KnowledgeFlag,
     NoticeWriter,
+    _checked_knowledge_evidence_audience,
     current_knowledge_flags,
+    knowledge_flag_audience,
     knowledge_flag_key,
     knowledge_flag_reason,
     raise_knowledge_flag,
@@ -174,7 +176,7 @@ from cayu.knowledge.scopes import (
     KnowledgeAccessScope,
     knowledge_review_scope,
 )
-from cayu.notices import Notice, NoticeStore
+from cayu.notices import Notice, NoticeStore, bound_text_audience
 
 if TYPE_CHECKING:
     from cayu.knowledge.governance import KnowledgeActivationPolicy
@@ -351,6 +353,9 @@ class KnowledgeCheckVerdict(BaseModel):
     title: str | None = None
     #: Wrong: what the revision should say instead, when the check knows the fix.
     correction: KnowledgeCorrection | None = None
+    #: Wrong: who the evidence and correction may be shown to
+    #: (``cayu.knowledge.flags.knowledge_evidence_audience``); ``None``: anyone.
+    audience: str | None = None
 
     @field_validator("reason")
     @classmethod
@@ -364,6 +369,12 @@ class KnowledgeCheckVerdict(BaseModel):
             return None
         return _bounded_text(value, "title", MAX_KNOWLEDGE_CHECK_TITLE_BYTES)
 
+    @field_validator("audience")
+    @classmethod
+    def validate_audience(cls, value: object) -> str | None:
+        # One that isn't an audience reads as what can't be told; the flag is still raised.
+        return None if value is None else _checked_knowledge_evidence_audience(value)
+
     @model_validator(mode="after")
     def validate_outcome(self) -> KnowledgeCheckVerdict:
         wrong = self.outcome == "wrong"
@@ -373,8 +384,8 @@ class KnowledgeCheckVerdict(BaseModel):
             )
         if self.title is not None and not wrong:
             raise ValueError("Only a wrong verdict has a title.")
-        if self.correction is not None and not wrong:
-            raise ValueError("Only a wrong verdict carries a correction.")
+        if (self.correction is not None or self.audience is not None) and not wrong:
+            raise ValueError("Only a wrong verdict carries a correction or an audience.")
         if self.refreshed and self.outcome != "still_correct":
             raise ValueError("Only a still-correct verdict refreshes fingerprints.")
         return self
@@ -393,13 +404,20 @@ class KnowledgeCheckVerdict(BaseModel):
         *,
         title: str | None = None,
         correction: KnowledgeCorrection | None = None,
+        audience: str | None = None,
     ) -> KnowledgeCheckVerdict:
         """``evidence`` names the source and says what it shows, without private content;
         it is the flag's text, which the inbox and the model read. ``correction`` is the
-        fix, when the check knows it; what happens to it is the registry's ``wrong``."""
+        fix, when the check knows it; what happens to it is the registry's ``wrong``.
+        ``audience`` limits who is shown the evidence and a proposed correction's text."""
 
         return cls(
-            outcome="wrong", reason=reason, evidence=evidence, title=title, correction=correction
+            outcome="wrong",
+            reason=reason,
+            evidence=evidence,
+            title=title,
+            correction=correction,
+            audience=audience,
         )
 
     @classmethod
@@ -1965,18 +1983,27 @@ async def _run_group(
 
 class _ModelRun:
     """Whether the model answered the check started in one task: an agent's recheck says
-    so through :func:`_model_run_marker` at the first output of its run."""
+    so through :func:`_model_run_marker` at the first output of its run. ``settled`` is
+    the verdict the run already has while it still works out who its evidence is for: a
+    caller whose time runs out takes it rather than losing it (:func:`_outcome`)."""
 
-    __slots__ = ("began",)
+    __slots__ = ("began", "settled")
 
     def __init__(self) -> None:
         self.began = False
+        self.settled: KnowledgeCheckVerdict | None = None
 
     def __call__(self) -> None:
         self.began = True
 
 
 _MODEL_RUN: ContextVar[_ModelRun | None] = ContextVar("cayu_knowledge_model_run", default=None)
+
+
+def _model_run_holder() -> _ModelRun | None:
+    """The check run an agent's recheck runs for here (:func:`_launch`), if any."""
+
+    return _MODEL_RUN.get()
 
 
 def _model_run_marker() -> Callable[[], None]:
@@ -2057,7 +2084,9 @@ async def _verdict(
         verdict = await _outcome(checks, run, subject)
         return verdict
     finally:
-        checks._note_recheck(run.check, subject, reader, verdict, began=run.model_run.began)
+        # A run cut off once its verdict was in still found what it found: no hold.
+        found = verdict if verdict is not None else run.model_run.settled
+        checks._note_recheck(run.check, subject, reader, found, began=run.model_run.began)
 
 
 async def _outcome(
@@ -2081,7 +2110,11 @@ async def _outcome(
     except asyncio.CancelledError:
         _abandon(task)
         raise
-    if not done:
+    if not done and run.model_run.settled is not None:
+        # The verdict was in; only who its evidence is for was still being worked out.
+        _abandon(task)
+        verdict: Any = run.model_run.settled
+    elif not done:
         _abandon(task)
         _LOG.warning(
             "Knowledge check %r timed out while running on %s@%d.",
@@ -2090,7 +2123,7 @@ async def _outcome(
             subject.entry.revision,
         )
         return _NOT_RUN
-    if task.cancelled() or task.exception() is not None:
+    elif task.cancelled() or task.exception() is not None:
         _LOG.error(
             "Knowledge check %r failed on %s@%d.",
             check.id,
@@ -2099,7 +2132,8 @@ async def _outcome(
             exc_info=None if task.cancelled() else task.exception(),
         )
         return CANNOT_TELL
-    verdict = task.result()
+    else:
+        verdict = task.result()
     if not isinstance(verdict, KnowledgeCheckVerdict):
         _LOG.error(
             "Knowledge check %r returned %s, not a verdict.", check.id, type(verdict).__name__
@@ -2240,6 +2274,7 @@ def _finding(
         title=verdict.title or DEFAULT_KNOWLEDGE_CHECK_FLAG_TITLE,
         kind="contradiction",
         evidence=verdict.evidence,
+        audience=verdict.audience,
     )
 
 
@@ -2686,6 +2721,7 @@ def _unrecorded_flag(finding: KnowledgeFlagFinding, at: datetime) -> KnowledgeFl
         text=finding.flag_text,
         raised_at=at,
         updated_at=at,
+        text_audience=bound_text_audience(finding.audience, finding.flag_text),
     )
     return KnowledgeFlag(ref=finding.ref, reason=finding.reason, notice=notice)
 
@@ -2715,6 +2751,7 @@ async def _raise(
                 finding.title,
                 text=finding.flag_text,
                 severity=finding.severity,
+                audience=finding.audience,
             )
     except asyncio.CancelledError:
         raise
@@ -2767,7 +2804,10 @@ async def _propose(
             **found,
         )
     if route == "propose":
-        await propose_knowledge_correction(knowledge, entry, correction, **found)
+        # It carries its own run's audience (knowledge_correction_audience).
+        await propose_knowledge_correction(
+            knowledge, entry, correction, audience=verdict.audience, **found
+        )
     return False
 
 
@@ -2885,6 +2925,7 @@ async def _record(notices: NoticeStore, finding: KnowledgeFlagFinding) -> None:
             finding.title,
             text=finding.flag_text,
             severity=finding.severity,
+            audience=finding.audience,
         )
     except asyncio.CancelledError:
         raise
@@ -3911,6 +3952,7 @@ def _kept(flags: Iterable[KnowledgeFlag]) -> list[KnowledgeFlagFinding]:
             title=flag.title,
             text=flag.text,
             severity=flag.notice.severity,
+            audience=knowledge_flag_audience(flag),
         )
         for flag in flags
     ]

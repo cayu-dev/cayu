@@ -36,6 +36,7 @@ see something it rests on change (``UNTIL_CHANGED``), so a run is paid for only 
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
@@ -49,6 +50,7 @@ from cayu._validation import require_clean_nonblank
 from cayu.budgets.base import BudgetLimit, copy_budget_limit
 from cayu.context.structured_output import StructuredOutputSpec
 from cayu.knowledge._recheck_caps import KNOWLEDGE_RECHECK_METADATA_KEY, KnowledgeRecheckCaps
+from cayu.knowledge.access import recording_knowledge_reads
 from cayu.knowledge.checks import (
     CANNOT_TELL,
     EVERY_USE,
@@ -60,10 +62,11 @@ from cayu.knowledge.checks import (
     KnowledgeCheckVerdict,
     KnowledgeCorrection,
     KnowledgeReader,
+    _model_run_holder,
     _model_run_marker,
     current_knowledge_reader,
 )
-from cayu.knowledge.flags import knowledge_flag_reason
+from cayu.knowledge.flags import knowledge_evidence_audience, knowledge_flag_reason
 from cayu.knowledge.maintenance import (
     MAX_KNOWLEDGE_CONTRADICTION_EVIDENCE_BYTES,
     KnowledgeContradictionEvidence,
@@ -195,6 +198,10 @@ class KnowledgeRecheckApp(Protocol):
     @property
     def knowledge_recheck_caps(self) -> KnowledgeRecheckCaps: ...
 
+    #: Where the recheck sessions are kept, to tell whether a run started other sessions;
+    #: without one, a wrong answer's evidence is for readers of all knowledge only.
+    session_store: Any
+
 
 #: Reads the current fingerprints of what a revision rests on, for a still-correct verdict.
 KnowledgeFingerprintReader = Callable[
@@ -236,6 +243,22 @@ class _SharedRun:
         self.waiting = 0
         self.began = False
         self._told: list[Callable[[], None]] = []
+        self.settled: KnowledgeCheckVerdict | None = None
+        self._holders: list[Any] = []
+
+    def hold(self, holder: Any) -> None:
+        """Give ``holder`` (a caller's check run, ``_model_run_holder``) the verdict the
+        run has before it knows who its evidence is for: now, or once it has it."""
+
+        if holder is None:
+            return
+        holder.settled = self.settled
+        self._holders.append(holder)
+
+    def settle(self, verdict: KnowledgeCheckVerdict) -> None:
+        self.settled = verdict
+        for holder in self._holders:
+            holder.settled = verdict
 
     def tell(self, marker: Callable[[], None]) -> None:
         """Tell ``marker`` once the model answers the run, or now if it has."""
@@ -411,7 +434,7 @@ class AgentRecheck:
             session_id = f"knowledge-recheck-{uuid4().hex}"
             started = shared = _SharedRun()
             started.task = loop.create_task(
-                self._recheck(subject, session_id, reader, authority, started.begin)
+                self._recheck(subject, session_id, reader, authority, started.begin, started.settle)
             )
             self._running[key] = started
 
@@ -430,6 +453,7 @@ class AgentRecheck:
         # A run the model answered counts for every caller of it, which then waits out
         # recheck_floor before paying for another if it couldn't tell.
         shared.tell(_model_run_marker())
+        shared.hold(_model_run_holder())
         shared.waiting += 1
         try:
             return await asyncio.shield(shared.task)
@@ -448,12 +472,23 @@ class AgentRecheck:
         reader: KnowledgeReader | None,
         authority: dict[str, Any],
         began: Callable[[], None],
+        settle: Callable[[KnowledgeCheckVerdict], None],
     ) -> KnowledgeCheckVerdict:
         ref = f"{subject.entry.id}@{subject.entry.revision}"
         try:
-            async with asyncio.timeout(self.timeout_seconds):
-                outcome = await self._run(subject, session_id, reader, authority, began)
-                return await self._verdict(subject, session_id, outcome)
+            # What the run reads, its tools and context alike, is what its evidence may hold.
+            with recording_knowledge_reads() as reads:
+                async with asyncio.timeout(self.timeout_seconds) as budget:
+                    outcome = await self._run(subject, session_id, reader, authority, began)
+                    verdict = await self._verdict(subject, session_id, outcome)
+            if verdict.outcome != "wrong":
+                return verdict
+            # In hand before who it is for is known: a caller whose time runs out first
+            # takes it with the audience of what can't be told, rather than losing it.
+            settle(verdict.model_copy(update={"audience": knowledge_evidence_audience(None)}))
+            return verdict.model_copy(
+                update={"audience": await self._audience(session_id, reads.values(), budget)}
+            )
         except TimeoutError:
             _LOG.warning(
                 "Agent check %r couldn't tell on %s: recheck session %s passed its %ss timeout.",
@@ -629,6 +664,49 @@ class AgentRecheck:
             "Agent check %r couldn't tell on %s (session %s).", self.check_id, ref, session_id
         )
         return CANNOT_TELL
+
+    async def _audience(self, session_id: str, reads: Any, budget: asyncio.Timeout) -> str:
+        """Who a wrong answer's evidence may be shown to: readers of every scope the run's
+        knowledge reads were made with. Work the run handed to sessions of their own, which
+        another worker may run outside what was recorded, makes it what can't be told, as
+        does not being able to tell whether there was any within the run's own timeout."""
+
+        unknown = knowledge_evidence_audience(None)
+        try:
+            async with asyncio.timeout_at(budget.when()):
+                # Listed with the application's own access, not the reading work's: a member
+                # binding there could hide the sessions the run started.
+                handed_on = await asyncio.create_task(
+                    self._handed_on(session_id), context=contextvars.Context()
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            _LOG.warning(
+                "Agent check %r couldn't tell what recheck session %s handed on: %s",
+                self.check_id,
+                session_id,
+                type(error).__name__,
+            )
+            return unknown
+        return unknown if handed_on else knowledge_evidence_audience(list(reads))
+
+    async def _handed_on(self, session_id: str) -> bool:
+        """Whether the run started another session: a child of it, or any session whose
+        provenance names it as root (its children's children, and sessions run for tasks
+        it submitted, which keep that root)."""
+
+        from cayu.sessions.queries import SessionQuery
+
+        store = self.app.session_store
+        for query in (
+            SessionQuery(parent_session_id=session_id, limit=1),
+            SessionQuery(root_session_id=session_id, limit=2),
+        ):
+            listed = await store.list_sessions(query)
+            if any(session.id != session_id for session in listed.sessions):
+                return True
+        return False
 
     async def _close(self, session_id: str) -> None:
         """A recheck that paused for a person is closed, so nobody is asked."""

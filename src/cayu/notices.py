@@ -34,10 +34,12 @@ the inbox carries in item ids, bounded like a session id (``MAX_SESSION_ID_BYTES
 
 from __future__ import annotations
 
+import json
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection
 from datetime import UTC, datetime
+from hashlib import sha256
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -89,6 +91,60 @@ class Notice(BaseModel):
     acknowledged_reason: str | None = None
     acknowledged_at: datetime | None = None
     resolved_at: datetime | None = None
+    #: Who ``text`` may be shown to, as whoever raised the notice recorded it, bound to the
+    #: text it was recorded for (``bound_text_audience``); read it with
+    #: :func:`notice_text_audience`. ``None`` when none was recorded. A store keeps it beside
+    #: the notice, never inside its record (``model_dump_json`` leaves it out), so a release
+    #: that predates it still reads the notice; a store of your own must persist it too, or
+    #: it is lost and the text reads as having no recorded audience.
+    text_audience: str | None = Field(default=None, exclude=True)
+
+
+#: What :func:`notice_text_audience` gives for an audience recorded for other text than the
+#: notice now has: a binary that predates audiences rewrote the text, or a cut shortened it.
+#: Whoever records audiences must read it as "can't tell who this text is for".
+NOTICE_TEXT_AUDIENCE_UNKNOWN = "unknown"
+
+
+def _text_sha256(text: str | None) -> str | None:
+    return None if text is None else sha256(text.encode("utf-8")).hexdigest()
+
+
+def bound_text_audience(audience: str | None, text: str | None) -> str | None:
+    """``audience`` bound to ``text``, as ``Notice.text_audience`` keeps it."""
+
+    if audience is None:
+        return None
+    return json.dumps(
+        {"audience": audience, "text_sha256": _text_sha256(text)},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def audience_of_text(bound: str | None, text: str | None) -> str | None:
+    """The audience ``bound`` (``bound_text_audience``) records for ``text``: ``None`` when
+    there is none, :data:`NOTICE_TEXT_AUDIENCE_UNKNOWN` when it was recorded for other text
+    or can't be read."""
+
+    if bound is None:
+        return None
+    try:
+        recorded = json.loads(bound)
+        audience, digest = recorded["audience"], recorded["text_sha256"]
+    except (ValueError, TypeError, KeyError):
+        return NOTICE_TEXT_AUDIENCE_UNKNOWN
+    if type(audience) is not str or digest != _text_sha256(text):
+        return NOTICE_TEXT_AUDIENCE_UNKNOWN
+    return audience
+
+
+def notice_text_audience(notice: Notice) -> str | None:
+    """Who ``notice``'s text may be shown to, as its writer recorded it: ``None`` when no
+    audience was recorded, :data:`NOTICE_TEXT_AUDIENCE_UNKNOWN` when the one recorded was
+    for other text than the notice now has, or can't be read."""
+
+    return audience_of_text(notice.text_audience, notice.text)
 
 
 class NoticeConflict(RuntimeError):
@@ -302,12 +358,15 @@ class NoticeStore(ABC):
         text: str | None = None,
         severity: NoticeSeverity = "warning",
         reopen: int | None = None,
+        text_audience: str | None = None,
     ) -> Notice:
         """Open the notice, or update the open or acknowledged occurrence of it.
 
         ``reopen`` names an acknowledged occurrence: while the notice is still that
         occurrence, raising opens the next one instead of updating it, in the same
         transaction. So callers that decided at once to ask again open one occurrence.
+        ``text_audience`` (``Notice.text_audience``) is written with the text, every time,
+        bound to the text as stored.
         """
 
         key = notice_key(key)
@@ -317,6 +376,19 @@ class NoticeStore(ABC):
             raise ValueError(f"severity must be one of {', '.join(NOTICE_SEVERITIES)}.")
         if reopen is not None and (type(reopen) is not int or reopen < 1):
             raise ValueError("reopen must name an occurrence: a whole number of at least 1.")
+        if text_audience is not None and (
+            type(text_audience) is not str
+            or len(text_audience.encode("utf-8")) > NOTICE_RECORD_MAX_BYTES
+        ):
+            # Kept beside the record, so bounded as the record is.
+            raise ValueError(
+                f"text_audience must be text of at most {NOTICE_RECORD_MAX_BYTES} UTF-8 bytes."
+            )
+
+        def bound(notice: Notice) -> Notice:
+            return notice.model_copy(
+                update={"text_audience": bound_text_audience(text_audience, notice.text)}
+            )
 
         def change(current: Notice | None) -> Notice | None:
             now = _now()
@@ -326,9 +398,13 @@ class NoticeStore(ABC):
                 and current.occurrence == reopen
             )
             if current is not None and current.status != "resolved" and not asked_again:
-                updated = _fitted(
-                    current.model_copy(update={"title": title, "text": text, "severity": severity}),
-                    _CUTTABLE,
+                updated = bound(
+                    _fitted(
+                        current.model_copy(
+                            update={"title": title, "text": text, "severity": severity}
+                        ),
+                        _CUTTABLE,
+                    )
                 )
                 if updated == current:
                     return None
@@ -343,7 +419,7 @@ class NoticeStore(ABC):
                 raised_at=now,
                 updated_at=now,
             )
-            return _fitted(fresh, _CUTTABLE)
+            return bound(_fitted(fresh, _CUTTABLE))
 
         changed = await self._change(key, change)
         assert changed is not None
@@ -437,10 +513,14 @@ __all__ = [
     "MAX_NOTICE_KEY_PREFIXES",
     "NOTICE_KEY_MAX_BYTES",
     "NOTICE_RECORD_MAX_BYTES",
+    "NOTICE_TEXT_AUDIENCE_UNKNOWN",
     "InMemoryNoticeStore",
     "Notice",
     "NoticeConflict",
     "NoticeSeverity",
     "NoticeStatus",
     "NoticeStore",
+    "audience_of_text",
+    "bound_text_audience",
+    "notice_text_audience",
 ]
