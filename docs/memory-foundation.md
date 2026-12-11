@@ -1119,6 +1119,7 @@ cayu knowledge flags summary --json             # open count and the oldest one'
 cayu knowledge confirm returns-policy --revision 3 --reason "Checked with the catalog team"
 cayu knowledge confirm returns-policy --revision 3 --sqlite app.db
 cayu knowledge edit returns-policy --revision 3 --file returns-policy.md
+cayu knowledge edit returns-policy --revision 4 --kind policy --metadata recheck=never
 ```
 
 Each listed flag has a `state`: `open` needs a person; `confirmed`; `edited` or `archived`
@@ -2038,6 +2039,16 @@ checks = KnowledgeChecks(
   metadata carry over to each new revision, including one made with `cayu knowledge edit`.
   A person sets the kind with `cayu knowledge add --kind` and sees it, and the metadata,
   with `cayu knowledge show` (`--format json` for the metadata).
+  `cayu knowledge edit ENTRY_ID --revision N` changes them on an existing entry, as a new
+  revision: `--kind KIND`, `--metadata KEY=VALUE` (the value is text) and
+  `--remove-metadata KEY`. New text, when given, goes right after `ENTRY_ID`, before any
+  option. Keys Cayu writes can't be set or removed this way: those
+  starting with `cayu:` or `cayu_`, and `tool_name`, `session_id`, `agent_name`,
+  `environment_name` and `workspace_id`, which record who wrote the entry. An edit that
+  would publish the current revision again is refused. One that keeps the text keeps the
+  revision's chunks and evidence as they are, and is refused while the revision has an
+  open flag: settle the flag first (edit the text, or confirm it is still correct). Moving an entry to a kind the store
+  requires a basis for is refused when the entry records none; `edit` can't add one.
 - `exempt_at_use(entry)`: not checked at use, but still on a schedule and on change: for
   an entry that is costly to recheck and used constantly. `at_use=False` turns every check
   off at use instead; one check alone is kept off at use by its `applies` returning `False`
@@ -2046,6 +2057,18 @@ checks = KnowledgeChecks(
 The rules are called with the entry alone, before anything else is read, so keep them
 cheap and synchronous. One that raises is logged and counts as no: the entry is checked.
 An exemption is never assumed.
+
+`cayu knowledge show ENTRY_ID` through the agent (`--server-url`, `--application`) says
+where a kept entry stands, from the registry's own decision: `exempt` (no check runs on it),
+`exempt_at_use` (spared at use only), the checks whose filters take its current revision
+with the triggers they take it on (`applying`), and those whose `applies` failed
+(`undecided`, which count as applying). The two lists don't read the exemption, so they say
+what would run without it. At use is left out where the registry never runs the check
+there (`at_use=False`, or an agent's recheck not turned on at use); a scheduled pass and
+the change trigger run only where the application runs them. `--json` gives the same facts under `checks`, with `available`
+false and a `reason` where they can't be known: on a local store, which has no running
+application and so no registry, for an entry that isn't kept, and from an agent whose Cayu
+is too old to report them.
 
 No check runs on an exempt entry, so it is never marked "Not checked" and never withheld
 for lack of a verdict (`unchecked="withhold"`). One exempt on every trigger isn't marked

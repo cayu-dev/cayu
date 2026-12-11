@@ -651,3 +651,105 @@ def test_keeping_a_correction_needs_the_entry_it_corrects_on_both_review_paths()
         assert again.status_code == 200, again.text
         assert again.json()["replayed"] is True
         assert current().revision == 2
+
+
+def test_an_edit_of_kind_or_metadata_meets_the_text_edits_guards():
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from tests.server.test_proxy_identity import FakeJwks, _as, _auth, _token
+
+    from cayu.knowledge.records import KnowledgeEntry
+
+    store = InMemoryKnowledgeStore(access_scope=_SCOPE)
+    asyncio.run(store.create_entry(KnowledgeEntry(id="returns", text="Returns within 30 days.")))
+
+    async def inbox_access(person, item):
+        # Admins act on any entry except one of the restricted kind.
+        return item.knowledge is None or item.knowledge.kind != "restricted"
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    admin, member = (
+        _as(_token(key, sub=sub, role=role))
+        for sub, role in (("ada", "admin"), ("grace", "member"))
+    )
+    app = CayuApp(knowledge_store=store, knowledge_access_scope=_SCOPE, enable_logging=False)
+    server = create_server(
+        app, config=ServerConfig.protected(_auth(FakeJwks(key))), inbox_access=inbox_access
+    )
+
+    def revise(headers, **body):
+        return client.post(
+            "/api/knowledge/returns/revise", headers=headers, json={"expected_revision": 1, **body}
+        )
+
+    with TestClient(server) as client:
+        assert revise(member, kind="policy").status_code == 403  # Full access only.
+        refused = revise(admin, kind="restricted")
+        assert refused.status_code == 403, refused.text
+        assert "kind" in refused.json()["detail"]
+        for body in (
+            {},
+            {"metadata": {"cayu:revision_edit": None}},
+            {"metadata": {"workspace_id": "w1"}},
+            {"kind": " "},
+            {"color": "blue"},
+        ):
+            answered = revise(admin, **body)
+            assert answered.status_code == 422, (body, answered.text)
+        assert asyncio.run(store.get_entry("returns", access_scope=_SCOPE)).revision == 1
+
+        edited = revise(admin, kind="policy", metadata={"recheck": "never", "tier": 2})
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["kind"] == "policy"
+        assert edited.json()["metadata"] == {"recheck": "never", "tier": 2}
+        stale = revise(admin, metadata={"tier": None})
+        assert stale.status_code == 409, stale.text
+        shown = client.get("/api/knowledge/kept/returns", headers=admin).json()
+        assert (shown["kind"], shown["metadata"]["tier"]) == ("policy", 2)
+        assert shown["checks"] == {
+            "registered": 0,
+            "exempt": False,
+            "exempt_at_use": False,
+            "applying": [],
+            "undecided": [],
+        }
+
+
+def test_the_check_triggers_the_api_names_are_the_registrys():
+    from typing import get_args
+
+    from cayu.knowledge.checks import KnowledgeCheckTrigger
+    from cayu.server.contracts import ApiKnowledgeCheckRef
+
+    (listed,) = get_args(ApiKnowledgeCheckRef.model_fields["triggers"].annotation)
+    assert get_args(listed) == get_args(KnowledgeCheckTrigger)
+
+
+def test_an_edit_that_keeps_the_text_waits_for_an_open_flag():
+    notices = InMemoryNoticeStore()
+    with _client(notices) as client:
+        kept, edited = _add(client, "Ships in blue.", "Colour"), _add(client, "Ships red.", "Red")
+        for entry in (kept, edited):
+            _flag(notices, entry, 1, "sku_discontinued", "Names a retired product")
+
+        refused = client.post(
+            f"/api/knowledge/{kept}/revise", json={"kind": "policy", "expected_revision": 1}
+        )
+        assert refused.status_code == 409, refused.text
+        assert "open flag" in refused.json()["detail"]
+        assert _states(client) == [
+            (kept, 1, "sku_discontinued", "open"),
+            (edited, 1, "sku_discontinued", "open"),
+        ]
+        # Confirmed still correct, it goes ahead.
+        confirmed = client.post(f"/api/knowledge/{kept}/confirm", json={"expected_revision": 1})
+        assert confirmed.status_code == 200, confirmed.text
+        moved = client.post(
+            f"/api/knowledge/{kept}/revise", json={"kind": "policy", "expected_revision": 1}
+        )
+        assert moved.status_code == 200, moved.text
+        # New text goes ahead with the flag open, as before.
+        rewritten = client.post(
+            f"/api/knowledge/{edited}/revise",
+            json={"text": "Ships in red.", "kind": "policy", "expected_revision": 1},
+        )
+        assert rewritten.status_code == 200, rewritten.text

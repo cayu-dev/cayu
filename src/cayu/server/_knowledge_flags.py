@@ -6,8 +6,9 @@ revision that was edited or archived reads as settled at once, and settle them:
 
 - ``POST /knowledge/{entry_id}/confirm`` says the current revision is still correct: it
   records a confirmation in the caller's name and acknowledges the open flags on it;
-- ``POST /knowledge/{entry_id}/revise`` publishes a new revision of a kept entry, fenced to
-  the revision the caller saw, which leaves the flags on the old one settled;
+- ``POST /knowledge/{entry_id}/revise`` publishes a new revision of a kept entry (its text,
+  title, kind or metadata), fenced to the revision the caller saw, which leaves the flags
+  on the old one settled;
 - archiving is ``POST /knowledge/{entry_id}/retire``.
 
 None of them resolves a flag's notice: whoever raised a flag resolves it, so each producer
@@ -23,7 +24,15 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import Field, StrictInt, StrictStr, StringConstraints, field_validator
+from pydantic import (
+    Field,
+    JsonValue,
+    StrictInt,
+    StrictStr,
+    StringConstraints,
+    ValidationInfo,
+    field_validator,
+)
 
 from cayu._validation import require_durable_clean_nonblank, require_durable_nonblank
 from cayu.knowledge._flag_settlement import (
@@ -84,28 +93,36 @@ class ConfirmKnowledgeRequest(ApiBaseModel):
 
 
 class ReviseKnowledgeRequest(ApiBaseModel):
-    """A new revision of a kept entry: its text, and optionally a new title.
+    """A new revision of a kept entry: new text, title or kind, or metadata keys.
 
     ``expected_revision`` is the revision the caller read; the edit applies only while the
-    entry is still at it. Every other field of the entry carries over.
+    entry is still at it. ``metadata`` sets the keys it names and clears those it gives
+    ``null``; keys Cayu writes (``cayu:``, ``cayu_`` and who wrote the entry) are refused.
+    What the request leaves out carries over, and it must name something to change.
     """
 
-    text: StrictStr = Field(min_length=1)
+    text: StrictStr | None = Field(default=None, min_length=1)
     expected_revision: StrictInt = Field(ge=1, le=MAX_KNOWLEDGE_REVISION)
     title: StrictStr | None = None
+    kind: StrictStr | None = None
+    metadata: dict[StrictStr, JsonValue] | None = None
 
     @field_validator("text")
     @classmethod
-    def validate_text(cls, value: str) -> str:
+    def validate_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         value = require_durable_nonblank(value, "text")
         if len(value.encode("utf-8")) > ADD_KNOWLEDGE_TEXT_MAX_BYTES:
             raise ValueError(f"text must be at most {ADD_KNOWLEDGE_TEXT_MAX_BYTES} UTF-8 bytes.")
         return value
 
-    @field_validator("title")
+    @field_validator("title", "kind")
     @classmethod
-    def validate_title(cls, value: str | None) -> str | None:
-        return None if value is None else require_durable_clean_nonblank(value, "title")
+    def validate_clean(cls, value: str | None, info: ValidationInfo) -> str | None:
+        return (
+            None if value is None else require_durable_clean_nonblank(value, str(info.field_name))
+        )
 
 
 def register_knowledge_flags(
@@ -315,13 +332,23 @@ def register_knowledge_flags(
         body: ReviseKnowledgeRequest,
         auth_context: AuthContext | None = auth_default,
     ):
-        """Publish a new revision of a kept entry with new text, fenced to
-        ``expected_revision``. Sending the same edit again after it applied replays it."""
+        """Publish a new revision of a kept entry with new text, title, kind or metadata,
+        fenced to ``expected_revision``. Sending the same edit again after it applied
+        replays it."""
 
         from cayu.server.routes import _knowledge_reviewer_attribution
 
         owner = workflow()
         entry = await current_entry(owner, entry_id, auth_context)
+        if (
+            body.kind is not None
+            and gate.applies(auth_context)
+            and not await gate.permits(
+                auth_context, gate.knowledge_scope(entry.model_copy(update={"kind": body.kind}))
+            )
+        ):
+            # The inbox access rule reads the kind, so the caller must reach the new one too.
+            raise HTTPException(403, "Knowledge access denied for this kind.")
         identity, _ = _knowledge_reviewer_attribution(auth_context)
         try:
             return await revise_knowledge_entry(
@@ -329,10 +356,13 @@ def register_knowledge_flags(
                 entry,
                 text=body.text,
                 title=body.title,
+                kind=body.kind,
+                metadata=body.metadata,
                 expected_revision=body.expected_revision,
                 by=identity,
                 access_scope=owner.access_scope,
                 redact=app.redact_json,
+                notices=app.notice_store,
             )
         except KnowledgeSettlementRefused as exc:
             raise HTTPException(_REFUSAL_STATUS[exc.kind], str(exc)) from None

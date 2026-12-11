@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -116,6 +117,17 @@ def agent(monkeypatch):
     """A running agent with a notice store, which the CLI reaches over its API."""
 
     pytest.importorskip("fastapi")
+    from cayu.notices import InMemoryNoticeStore
+
+    notices = InMemoryNoticeStore()
+    with _serve(monkeypatch, notices):
+        yield notices
+
+
+@contextmanager
+def _serve(monkeypatch, notices, **app_options):
+    """Serve an agent with these options; the CLI reaches it over its API."""
+
     from fastapi.testclient import TestClient
 
     from cayu import CayuApp
@@ -123,16 +135,15 @@ def agent(monkeypatch):
     from cayu.cli import knowledge as knowledge_cli
     from cayu.cli._cloud_agent_api import CayuApi
     from cayu.cli._knowledge_readers import ApiKnowledgeReader
-    from cayu.notices import InMemoryNoticeStore
     from cayu.server import ServerConfig, create_server
     from cayu.storage.memory import InMemoryKnowledgeStore
 
-    notices = InMemoryNoticeStore()
     app = CayuApp(
         knowledge_store=InMemoryKnowledgeStore(access_scope=SCOPE),
         knowledge_access_scope=SCOPE,
         notice_store=notices,
         enable_logging=False,
+        **app_options,
     )
     with TestClient(create_server(app, config=ServerConfig.local_development())) as client:
         monkeypatch.setattr(
@@ -161,7 +172,7 @@ def agent(monkeypatch):
 
         monkeypatch.setattr(_knowledge_flags, "_open_reader", open_reader)
         monkeypatch.setattr(knowledge_cli, "open_knowledge_reader", open_knowledge_reader)
-        yield notices
+        yield app
 
 
 def _settle(capsys, entry: str, *target: str) -> list[tuple]:
@@ -460,3 +471,248 @@ def test_keep_and_drop_of_a_proposed_correction_against_a_running_agent(
     current = asyncio.run(store.get_entry("returns", access_scope=SCOPE))
     assert (current.revision, current.text) == (2, "returns: 60 days.")
     assert asyncio.run(store.get_entry("refunds", access_scope=SCOPE)).revision == 1
+
+
+def _edit(capsys, entry: str, revision: int, *args: str) -> tuple[int, dict]:
+    # The text, when given, comes right after the entry id: argparse before Python 3.12.7
+    # refuses an optional positional given after options.
+    return _json(capsys, "edit", entry, *args, "--revision", str(revision))
+
+
+def test_edit_changes_kind_and_metadata_alike_on_a_local_store_and_a_running_agent(
+    database: Path, agent, capsys
+) -> None:
+    def steps(entry: str, *target: str) -> list[tuple]:
+        answered: list[tuple] = []
+        change = ("--kind", "price_list", "--metadata", "recheck=never", *target)
+        # The open flag on revision 1 first: an edit that keeps the text would settle it.
+        code, refused = _edit(capsys, entry, 1, *change)
+        answered.append(("flagged", code, "has an open flag" in refused["error"]["message"]))
+        code, _ = _json(capsys, "confirm", entry, "--revision", "1", *target)
+        assert code == 0
+        for attempt in ("edit", "edit again"):
+            code, edited = _edit(capsys, entry, 1, *change)
+            assert code == 0, edited
+            result = edited["result"]
+            answered.append(
+                (
+                    attempt,
+                    result["revision"],
+                    result["replayed"],
+                    result["kind"],
+                    result["metadata"],
+                )
+            )
+        code, shown = _json(capsys, "show", entry, *target)
+        metadata = shown["entry"]["metadata"]
+        answered.append(("show", shown["entry"]["kind"], metadata.get("recheck")))
+        code, removed = _edit(capsys, entry, 2, "--remove-metadata", "recheck", *target)
+        assert code == 0, removed
+        answered.append(
+            ("remove", removed["result"]["metadata"], removed["result"]["removed_metadata"])
+        )
+        for refused_args in (
+            ("--metadata", "cayu:revision_edit=x"),
+            ("--remove-metadata", "session_id"),
+            ("--kind", "faq", "--title", "Stale"),
+        ):
+            revision = 1 if "--title" in refused_args else 3
+            code, refused = _edit(capsys, entry, revision, *refused_args, *target)
+            answered.append(("refused", code, "message" in refused["error"]))
+        # An edit that would publish the current revision again is refused, flags untouched.
+        for unchanged in (
+            ("--kind", "price_list"),
+            ("--remove-metadata", "absent"),
+            ("Returns within 30 days.",),
+        ):
+            code, refused = _edit(capsys, entry, 3, *unchanged, *target)
+            answered.append(("unchanged", code, "changes nothing" in refused["error"]["message"]))
+        code, shown = _json(capsys, "show", entry, *target)
+        answered.append(("still", shown["entry"]["revision"]))
+        return answered
+
+    local = steps("returns", "--sqlite", str(database))
+    code, added = _json(capsys, "add", "Returns within 30 days.", "--title", "Returns policy")
+    assert code == 0
+    asyncio.run(
+        raise_knowledge_flag(
+            agent, _ref(added["result"]["entry_id"]), "sku_discontinued", "Names a retired product"
+        )
+    )
+    served = steps(added["result"]["entry_id"], "--server-url", "http://localhost")
+
+    assert local == served
+    assert local == [
+        ("flagged", 1, True),
+        ("edit", 2, False, "price_list", {"recheck": "never"}),
+        ("edit again", 2, True, "price_list", {"recheck": "never"}),
+        ("show", "price_list", "never"),
+        ("remove", {}, ["recheck"]),
+        ("refused", 1, True),
+        ("refused", 1, True),
+        ("refused", 1, True),
+        ("unchanged", 1, True),
+        ("unchanged", 1, True),
+        ("unchanged", 1, True),
+        ("still", 3),
+    ]
+
+
+def test_a_sensitive_looking_metadata_key_is_set_and_removed_alike_everywhere(
+    database: Path, agent, capsys
+) -> None:
+    def steps(entry: str, *target: str) -> list[tuple]:
+        answered: list[tuple] = []
+        for revision, change in (
+            (1, ("--metadata", "token=not-a-real-value")),
+            (1, ("--metadata", "token=not-a-real-value")),
+            (2, ("--remove-metadata", "token")),
+            (2, ("--remove-metadata", "token")),
+        ):
+            code, edited = _edit(capsys, entry, revision, *change, *target)
+            assert code == 0, edited
+            result = edited["result"]
+            answered.append(
+                (
+                    result["revision"],
+                    result["replayed"],
+                    sorted(result["metadata"]),
+                    result["removed_metadata"],
+                )
+            )
+        return answered
+
+    # Settle the fixture's open flag, which an edit that keeps the text would refuse.
+    assert _json(capsys, "confirm", "returns", "--revision", "1", "--sqlite", str(database))[0] == 0
+    local = steps("returns", "--sqlite", str(database))
+    code, added = _json(capsys, "add", "Returns within 30 days.")
+    assert code == 0
+    served = steps(added["result"]["entry_id"], "--server-url", "http://localhost")
+
+    assert (
+        local
+        == served
+        == [
+            (2, False, ["token"], []),
+            (2, True, ["token"], []),
+            (3, False, [], ["token"]),
+            (3, True, [], ["token"]),
+        ]
+    )
+
+
+def test_edit_needs_something_to_change_and_one_answer_per_key(capsys) -> None:
+    for args, said in (
+        ((), "Give what to change"),
+        (("--metadata", "a=1", "--metadata", "a=2"), "names 'a' twice"),
+        (("--metadata", "a=1", "--remove-metadata", "a"), "both name 'a'"),
+    ):
+        code, out = _edit(capsys, "returns", 1, *args, "--server-url", "http://localhost")
+        assert code == 1
+        assert said in out["error"]["message"], out
+
+
+def test_show_through_an_agent_says_which_checks_apply_and_whether_it_is_exempt(
+    database: Path, monkeypatch, capsys
+) -> None:
+    pytest.importorskip("fastapi")
+    from cayu.knowledge.checks import KnowledgeCheck, KnowledgeChecks, KnowledgeCheckVerdict
+    from cayu.notices import InMemoryNoticeStore
+
+    async def still_correct(subject):
+        return KnowledgeCheckVerdict.still_correct()
+
+    checks = KnowledgeChecks(
+        [
+            KnowledgeCheck(
+                id="catalog",
+                title="Product still listed",
+                reasons=frozenset({"sku_discontinued"}),
+                run=still_correct,
+                without_basis=True,
+                # Kept off at use, as the guide says one check alone is.
+                applies=lambda subject: subject.trigger != "at_use",
+            ),
+            KnowledgeCheck(
+                id="faq_only",
+                reasons=frozenset({"faq_stale"}),
+                run=still_correct,
+                entry_kinds=frozenset({"faq"}),
+            ),
+        ],
+        exempt=lambda entry: entry.metadata.get("recheck") == "never",
+        exempt_at_use=lambda entry: entry.kind == "price_list",
+    )
+    server = ("--server-url", "http://localhost")
+    with _serve(monkeypatch, InMemoryNoticeStore(), knowledge_checks=checks):
+        code, added = _json(capsys, "add", "Returns within 30 days.")
+        assert code == 0
+        entry = added["result"]["entry_id"]
+
+        def standing() -> tuple:
+            code, shown = _json(capsys, "show", entry, *server)
+            assert code == 0, shown
+            found = shown["checks"]
+            assert "checks" not in shown["entry"]
+            return (
+                found["exempt"],
+                found["exempt_at_use"],
+                [(check["id"], check["triggers"]) for check in found["applying"]],
+            )
+
+        catalog = ("catalog", ["scheduled", "on_change"])
+        assert standing() == (False, False, [catalog])
+        assert _edit(capsys, entry, 1, "--kind", "price_list", *server)[0] == 0
+        assert standing() == (False, True, [catalog])
+        assert _edit(capsys, entry, 2, "--metadata", "recheck=never", *server)[0] == 0
+        assert standing() == (True, False, [catalog])
+
+        assert main(["knowledge", "show", entry, *server]) == 0
+        out = capsys.readouterr().out
+        assert "exempt: no registered check runs on it" in out
+        assert "catalog Product still listed (scheduled, on_change)" in out
+
+    # A local store has no application to ask, and says so.
+    code, shown = _json(capsys, "show", "returns", "--sqlite", str(database))
+    assert code == 0
+    assert shown["checks"]["available"] is False
+    assert "no running application" in shown["checks"]["reason"]
+    assert main(["knowledge", "show", "returns", "--sqlite", str(database)]) == 0
+    assert "no running application" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "change",
+    [("--kind", "faq"), ("New text.", "--metadata", "a=b"), ("--title", "Returns")],
+)
+def test_an_older_agent_refusing_an_edit_it_cannot_make_says_it_may_be_older(
+    monkeypatch, capsys, change
+) -> None:
+    pytest.importorskip("fastapi")
+    from pydantic import Field, StrictInt, StrictStr
+
+    from cayu.notices import InMemoryNoticeStore
+    from cayu.server import _knowledge_flags as server_flags
+    from cayu.server.contracts import ApiBaseModel
+
+    class ReviseKnowledgeRequest(ApiBaseModel):
+        """The request model before kind and metadata edits: text required, no extras."""
+
+        text: StrictStr = Field(min_length=1)
+        expected_revision: StrictInt = Field(ge=1)
+        title: StrictStr | None = None
+
+    monkeypatch.setattr(server_flags, "ReviseKnowledgeRequest", ReviseKnowledgeRequest)
+    with _serve(monkeypatch, InMemoryNoticeStore()) as app:
+        code, added = _json(capsys, "add", "Returns within 30 days.")
+        assert code == 0
+        entry = added["result"]["entry_id"]
+        code, out = _edit(capsys, entry, 1, *change, "--server-url", "http://localhost")
+        assert code == 1
+        error = out["error"]
+        assert (error["category"], error["status_code"]) == ("request_rejected", 422)
+        # The server's own refusal, then what it may mean.
+        assert error["detail"].startswith("Invalid control-plane request.")
+        assert "may run a Cayu whose `cayu knowledge edit` needs new text" in error["message"]
+        current = asyncio.run(app.knowledge_store.get_entry(entry, access_scope=SCOPE))
+        assert current is not None and current.revision == 1

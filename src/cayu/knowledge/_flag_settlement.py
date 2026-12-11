@@ -15,17 +15,29 @@ flag can be confirmed too; that records the confirmation only.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from pydantic import ValidationError
+
+from cayu._validation import require_durable_clean_nonblank as require_clean_nonblank
 from cayu.knowledge._flag_views import PERSON_CONFIRMED_REASON, knowledge_flag_row
+from cayu.knowledge._revision_rules import (
+    _complete_revision_chunks,
+    _complete_revision_evidence,
+    _copy_chunks_for_revision,
+    _copy_evidence_for_revision,
+)
 from cayu.knowledge.flags import current_knowledge_flags, knowledge_flag_key
 from cayu.knowledge.records import (
     KnowledgeActorType,
     KnowledgeBasisItem,
+    KnowledgeChunk,
     KnowledgeConfirmer,
     KnowledgeEntry,
+    KnowledgeEvidence,
     KnowledgeRevisionConflict,
     KnowledgeRevisionRef,
     KnowledgeStatus,
@@ -42,6 +54,13 @@ _LOG = logging.getLogger(__name__)
 
 #: Where a revision published by an edit records who edited it.
 KNOWLEDGE_EDIT_METADATA_KEY = "cayu:revision_edit"
+#: Metadata keys an edit may not set or clear, since Cayu writes them: the ``cayu:`` and
+#: ``cayu_`` prefixes (an edit's record, corrections, reviews, the curator, maintenance)
+#: and what the knowledge tools record about who wrote an entry (``_remember_metadata``).
+RUNTIME_KNOWLEDGE_METADATA_PREFIXES = ("cayu:", "cayu_")
+RUNTIME_KNOWLEDGE_METADATA_KEYS = frozenset(
+    {"tool_name", "session_id", "agent_name", "environment_name", "workspace_id"}
+)
 # The reason of the acknowledged flag a person's confirmation leaves on a revision that
 # had no flag to answer. A store keeps one confirmation per revision, which a check's later
 # confirmation replaces; this keeps that a person confirmed it, for whoever must not change
@@ -249,36 +268,84 @@ async def revise_knowledge_entry(
     knowledge: KnowledgeStore,
     entry: KnowledgeEntry,
     *,
-    text: str,
     expected_revision: int,
     by: str,
+    text: str | None = None,
     title: str | None = None,
+    kind: str | None = None,
+    metadata: Mapping[str, Any] | None = None,
     access_scope: KnowledgeAccessScope | None = None,
     redact: Callable[[Any], Any] = _same,
     basis: list[KnowledgeBasisItem] | None = None,
     correction: dict[str, Any] | None = None,
+    notices: NoticeStore | None = None,
 ) -> dict[str, Any]:
-    """Publish the next revision of kept ``entry`` with ``text`` (and ``title``), fenced to
-    ``expected_revision``. The same edit by the same person again after it applied replays.
+    """Publish the next revision of kept ``entry`` with ``text``, ``title`` and ``kind``
+    (each kept as it is when ``None``), fenced to ``expected_revision``. ``metadata`` sets
+    the keys it names, and clears those it gives ``None``; the rest carry over, and keys
+    Cayu writes (``is_runtime_knowledge_metadata_key``) are refused. An edit must change
+    something it names: text, title, kind or metadata. The same edit by the same person
+    again after it applied replays.
 
     ``basis`` is what the new text rests on when the editor knows it (a kept correction
     carries the one its check gave); without it the revision keeps the sources without
     their fingerprints. ``correction`` records the keep of the correction the edit applies
     (the proposal's ``entry_id``, the operation id, the decision's annotations), beside who
     edited.
+
+    An edit without text keeps the current revision's text, chunks and evidence. With
+    ``notices`` it is refused while the current revision has an open flag: it would settle
+    the flag as edited though the text the flag questions is unchanged.
     """
 
-    built = _build_revision(entry, text, title)
-    if _is_replay(entry, built, expected_revision, by):
-        return _revision_response(entry, previous=expected_revision, replayed=True, redact=redact)
+    patch = _metadata_patch(metadata)
+    if text is None and title is None and kind is None and patch is None:
+        raise KnowledgeSettlementRefused(
+            "invalid", "Nothing to edit: give the text, a title, a kind or metadata."
+        )
+    revised = (
+        _kept_text(entry, title, kind)
+        if text is None
+        else _build_revision(entry, text, title, kind)
+    )
+    if _is_replay(entry, revised, expected_revision, by, patch):
+        return _revision_response(
+            entry, previous=expected_revision, replayed=True, redact=redact, patch=patch
+        )
     _require_current(entry, expected_revision, "edited")
-    successor, chunks = _successor(entry, built, by, basis=basis, correction=correction)
+    if correction is None and basis is None and _changes_nothing(entry, revised, patch):
+        raise KnowledgeSettlementRefused(
+            "invalid",
+            f"The edit changes nothing: revision {entry.revision} of {entry.id!r} already "
+            "has this text, title, kind and metadata.",
+        )
+    if revised.chunks is None and notices is not None:
+        await _require_no_open_flag(notices, entry)
+    try:
+        successor = _successor(entry, revised, by, basis=basis, correction=correction, patch=patch)
+    except ValidationError as exc:
+        # A kind, title or metadata the record refuses: past its bounds, or not JSON.
+        error = exc.errors()[0]
+        field = ".".join(str(part) for part in error["loc"]) or "entry"
+        raise KnowledgeSettlementRefused("invalid", f"{field}: {error['msg']}") from None
+    if revised.chunks is not None:
+        chunks: list[Any] | None = _rebuilt_chunks(successor, revised.chunks)
+        evidence = None
+    else:
+        # Without new text the revision keeps the current one's chunks and evidence as they
+        # are: an indexer may have kept only a prefix of the document as the entry's text
+        # while its chunks hold all of it, so nothing is rebuilt from that text.
+        chunks, evidence = await _kept_material(knowledge, entry, successor, access_scope)
     from cayu.knowledge.activation_contracts import KnowledgeActivationConflict
     from cayu.knowledge.publication_contracts import KnowledgePublicationConflict
 
     try:
         saved = await knowledge.append_entry_revision(
-            successor, chunks, expected_revision=entry.revision, access_scope=access_scope
+            successor,
+            chunks,
+            expected_revision=entry.revision,
+            evidence=evidence,
+            access_scope=access_scope,
         )
     except NotImplementedError:
         raise KnowledgeSettlementRefused(
@@ -298,10 +365,53 @@ async def revise_knowledge_entry(
         ) from None
     except ValueError as exc:
         raise KnowledgeSettlementRefused("invalid", str(exc).splitlines()[0]) from None
-    return _revision_response(saved, previous=entry.revision, replayed=False, redact=redact)
+    return _revision_response(
+        saved, previous=entry.revision, replayed=False, redact=redact, patch=patch
+    )
 
 
-def _build_revision(entry: KnowledgeEntry, text: str, title: str | None) -> Any:
+def is_runtime_knowledge_metadata_key(key: str) -> bool:
+    """Whether Cayu writes the entry metadata ``key``, so a person's edit can't change it."""
+
+    return key in RUNTIME_KNOWLEDGE_METADATA_KEYS or key.startswith(
+        RUNTIME_KNOWLEDGE_METADATA_PREFIXES
+    )
+
+
+def _metadata_patch(metadata: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """The keys an edit sets (``None`` clears one), refusing those Cayu writes."""
+
+    if metadata is None:
+        return None
+    patch = dict(metadata)
+    if not patch:
+        return None
+    for key in patch:
+        if type(key) is not str or not key.strip():
+            raise KnowledgeSettlementRefused("invalid", "Metadata keys must be nonblank text.")
+        if is_runtime_knowledge_metadata_key(key):
+            raise KnowledgeSettlementRefused(
+                "invalid", f"Metadata key {key!r} is written by Cayu; an edit can't change it."
+            )
+    return patch
+
+
+@dataclass(frozen=True)
+class _Revised:
+    """What an edit's revision holds where it may differ from the current one. ``chunks``
+    are the rebuilt chunks of new text, or ``None`` when the text is kept, with its
+    chunks and source hash."""
+
+    text: str
+    source_hash: str | None
+    title: str | None
+    kind: str
+    chunks: list[Any] | None
+
+
+def _build_revision(
+    entry: KnowledgeEntry, text: str, title: str | None, kind: str | None = None
+) -> _Revised:
     from cayu.storage.knowledge_indexer import KnowledgeIndexer, KnowledgeIndexRequest
 
     try:
@@ -311,7 +421,7 @@ def _build_revision(entry: KnowledgeEntry, text: str, title: str | None) -> Any:
                 entry_id=entry.id,
                 namespace=entry.namespace,
                 labels=dict(entry.labels),
-                kind=entry.kind,
+                kind=entry.kind if kind is None else kind,
                 visibility=entry.visibility,
                 status=KnowledgeStatus.ACTIVE,
                 source_uri=entry.source_uri,
@@ -324,96 +434,314 @@ def _build_revision(entry: KnowledgeEntry, text: str, title: str | None) -> Any:
         raise KnowledgeSettlementRefused(
             "too_large", "The text is too long for one knowledge entry."
         )
-    return built
+    return _Revised(
+        text=built.entry.text,
+        source_hash=built.source_hash,
+        title=built.entry.title,
+        kind=built.entry.kind,
+        chunks=list(built.chunks),
+    )
 
 
-def _is_replay(entry: KnowledgeEntry, built: Any, expected_revision: int, by: str) -> bool:
+def _kept_text(entry: KnowledgeEntry, title: str | None, kind: str | None) -> _Revised:
+    """An edit that keeps the text: the new title and kind, checked as the entry checks
+    them, beside the current text, source hash and chunks."""
+
+    try:
+        return _Revised(
+            text=entry.text,
+            source_hash=entry.source_hash,
+            title=entry.title if title is None else require_clean_nonblank(title, "title"),
+            kind=entry.kind if kind is None else require_clean_nonblank(kind, "kind"),
+            chunks=None,
+        )
+    except ValueError as exc:
+        raise KnowledgeSettlementRefused("invalid", str(exc).splitlines()[0]) from None
+
+
+async def _require_no_open_flag(notices: NoticeStore, entry: KnowledgeEntry) -> None:
+    """Refuse an edit that keeps the text while the current revision has an open flag: the
+    new revision would settle the flag as edited, though nothing it questioned changed."""
+
+    ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
+    found = (await current_knowledge_flags(notices, [ref], statuses=("open",))).get(ref, [])
+    if found:
+        # Plain words only: a client drops a detail with an identifier-like token in it,
+        # so the entry and the reason codes are left to `cayu knowledge flags show`.
+        raise KnowledgeSettlementRefused(
+            "conflict",
+            f"Revision {entry.revision} has an open flag, which an edit that keeps the text "
+            "would settle unread: settle it first (edit the text, or confirm it is still "
+            "correct), then change the kind, title or metadata. cayu knowledge flags show "
+            "lists it.",
+        )
+
+
+async def _kept_material(
+    knowledge: KnowledgeStore,
+    entry: KnowledgeEntry,
+    successor: KnowledgeEntry,
+    access_scope: KnowledgeAccessScope | None,
+) -> tuple[list[KnowledgeChunk] | None, list[KnowledgeEvidence]]:
+    """What an edit that keeps the text writes with ``successor``: no chunks, so the store
+    copies the current revision's inside its write, whatever their size, and the current
+    evidence for the new revision. Evidence that points at a chunk needs that chunk's new
+    id, so then the chunks are read too, and given."""
+
+    from cayu.knowledge.activation_contracts import (
+        MAX_KNOWLEDGE_ACTIVATION_CHUNKS,
+        MAX_KNOWLEDGE_ACTIVATION_EVIDENCE_RECORDS,
+        MAX_KNOWLEDGE_ACTIVATION_REQUEST_BYTES,
+    )
+
+    try:
+        evidence = _complete_revision_evidence(
+            entry,
+            await knowledge.read_evidence(
+                entry.id,
+                revision=entry.revision,
+                access_scope=access_scope,
+                max_records=MAX_KNOWLEDGE_ACTIVATION_EVIDENCE_RECORDS,
+                max_bytes=MAX_KNOWLEDGE_ACTIVATION_REQUEST_BYTES,
+            ),
+        )
+        if evidence is None:
+            raise KnowledgeSettlementRefused(
+                "too_large",
+                f"Revision {entry.revision} of {entry.id!r} holds more evidence than one "
+                "edit carries over, so its kind, title and metadata can't be changed alone.",
+            )
+        if not any(item.chunk_id is not None for item in evidence):
+            return None, _copy_evidence_for_revision(
+                evidence, entry=successor, previous_chunks=[], chunks=[]
+            )
+        chunks = list(
+            await knowledge.read_chunks(
+                entry.id,
+                revision=entry.revision,
+                access_scope=access_scope,
+                max_chunks=MAX_KNOWLEDGE_ACTIVATION_CHUNKS,
+                max_bytes=MAX_KNOWLEDGE_ACTIVATION_REQUEST_BYTES,
+            )
+        )
+    except NotImplementedError:
+        raise KnowledgeSettlementRefused(
+            "unsupported", "This store does not support editing knowledge."
+        ) from None
+    except PermissionError as exc:
+        raise KnowledgeSettlementRefused(
+            "forbidden", str(exc).splitlines()[0] or "Knowledge access denied."
+        ) from None
+    if not _complete_revision_chunks(entry, chunks):
+        raise KnowledgeSettlementRefused(
+            "too_large",
+            f"Revision {entry.revision} of {entry.id!r} has evidence tied to its chunks, "
+            "which are more than one edit reads, so its kind, title and metadata can't be "
+            "changed alone.",
+        )
+    copied = _copy_chunks_for_revision(chunks, successor)
+    return copied, _copy_evidence_for_revision(
+        evidence, entry=successor, previous_chunks=chunks, chunks=copied
+    )
+
+
+def _is_replay(
+    entry: KnowledgeEntry,
+    revised: _Revised,
+    expected_revision: int,
+    by: str,
+    patch: dict[str, Any] | None = None,
+) -> bool:
     """Whether the entry's current revision is this very edit, applied before."""
 
     edit = entry.metadata.get(KNOWLEDGE_EDIT_METADATA_KEY)
     return (
         entry.revision == expected_revision + 1
-        and entry.source_hash == built.source_hash
-        and entry.title == built.entry.title
+        and entry.source_hash == revised.source_hash
+        and entry.title == revised.title
+        and entry.kind == revised.kind
+        and _metadata_matches(entry, patch)
         and isinstance(edit, dict)
+        # A request without text means "keep the text", so it isn't an edit that gave
+        # the same text, nor the other way round.
+        and edit.get("new_text") is (revised.chunks is not None)
         and edit.get("edited_by") == by
         and edit.get("previous_revision") == expected_revision
     )
 
 
+def _changes_nothing(
+    entry: KnowledgeEntry, revised: _Revised, patch: dict[str, Any] | None
+) -> bool:
+    """Whether the revision an edit would build is the current one again. The text is
+    compared by its source hash, which covers the whole document an indexer may have kept
+    only a prefix of; an entry written without one compares its text."""
+
+    same_text = (
+        revised.source_hash == entry.source_hash
+        if entry.source_hash is not None
+        else revised.text == entry.text
+    )
+    return (
+        same_text
+        and revised.title == entry.title
+        and revised.kind == entry.kind
+        and _metadata_matches(entry, patch)
+    )
+
+
+def _metadata_matches(entry: KnowledgeEntry, patch: dict[str, Any] | None) -> bool:
+    """Whether ``entry``'s metadata already has every key as ``patch`` sets it (absent for
+    one it clears), compared as canonical JSON, so ``true`` is never taken for ``1``."""
+
+    from cayu._validation import canonical_durable_json_bytes
+
+    for key, value in (patch or {}).items():
+        if value is None:
+            if key in entry.metadata:
+                return False
+            continue
+        if key not in entry.metadata:
+            return False
+        try:
+            same = canonical_durable_json_bytes(value, "metadata") == canonical_durable_json_bytes(
+                entry.metadata[key], "metadata"
+            )
+        except ValueError:
+            # Not durable JSON: the record refuses it when the revision is built.
+            return False
+        if not same:
+            return False
+    return True
+
+
 def _successor(
     entry: KnowledgeEntry,
-    built: Any,
+    revised: _Revised,
     by: str,
     *,
     basis: list[KnowledgeBasisItem] | None = None,
     correction: dict[str, Any] | None = None,
-) -> tuple[KnowledgeEntry, list[Any]]:
-    """The next revision of ``entry`` with the edit's text and title; every other field,
-    labels and metadata included, carries over. When the text changes, the revision keeps
-    the sources it rests on and `valid_until`, without fingerprints or a confirmation;
-    a given ``basis`` takes the place of those sources."""
+    patch: dict[str, Any] | None = None,
+) -> KnowledgeEntry:
+    """The next revision of ``entry`` with the edit's text, title, kind and metadata keys;
+    every other field, labels and the other metadata included, carries over. When the text
+    changes, the revision keeps the sources it rests on and `valid_until`, without
+    fingerprints or a confirmation; a given ``basis`` takes the place of those sources."""
 
-    revision = entry.revision + 1
     now = max(datetime.now(UTC), entry.updated_at)
     edit: dict[str, Any] = {
         "edited_by": by,
         "edited_at": now.isoformat(),
         "previous_revision": entry.revision,
+        "new_text": revised.chunks is not None,
     }
     if correction is not None:
         edit["correction"] = correction
-    metadata = {**entry.metadata, KNOWLEDGE_EDIT_METADATA_KEY: edit}
+    metadata = {**entry.metadata}
+    for key, value in (patch or {}).items():
+        if value is None:
+            metadata.pop(key, None)
+        else:
+            metadata[key] = value
+    metadata[KNOWLEDGE_EDIT_METADATA_KEY] = edit
     validity = (
         validity_for_new_text(entry)
         if basis is None
         else {"basis": list(basis), "valid_until": entry.valid_until, "last_confirmed_at": None}
     )
-    successor = KnowledgeEntry.model_validate(
+    return KnowledgeEntry.model_validate(
         {
             **entry.model_dump(),
-            "revision": revision,
-            "text": built.entry.text,
-            "title": built.entry.title,
-            "source_hash": built.source_hash,
+            "revision": entry.revision + 1,
+            "text": revised.text,
+            "title": revised.title,
+            "kind": revised.kind,
+            "source_hash": revised.source_hash,
             "status": KnowledgeStatus.ACTIVE,
             "updated_at": now,
             "metadata": metadata,
-            **({} if built.source_hash == entry.source_hash and basis is None else validity),
+            **({} if revised.source_hash == entry.source_hash and basis is None else validity),
         }
     )
-    chunks = [
+
+
+def _rebuilt_chunks(successor: KnowledgeEntry, chunks: list[Any]) -> list[Any]:
+    """New text's chunks, numbered for ``successor``'s revision."""
+
+    return [
         chunk.model_copy(
-            update={"id": f"{entry.id}:r{revision}:{chunk.chunk_index}", "entry_revision": revision}
+            update={
+                "id": f"{successor.id}:r{successor.revision}:{chunk.chunk_index}",
+                "entry_revision": successor.revision,
+            }
         )
-        for chunk in built.chunks
+        for chunk in chunks
     ]
-    return successor, chunks
+
+
+def _text_successor(
+    entry: KnowledgeEntry,
+    text: str,
+    title: str | None,
+    by: str,
+    *,
+    basis: list[KnowledgeBasisItem] | None = None,
+    correction: dict[str, Any] | None = None,
+) -> tuple[KnowledgeEntry, list[Any]]:
+    """The revision an edit with new ``text`` (and ``title``) publishes, with its chunks,
+    as ``revise_knowledge_entry`` builds it; a correction's rule reads it before publishing."""
+
+    revised = _build_revision(entry, text, title)
+    successor = _successor(entry, revised, by, basis=basis, correction=correction)
+    assert revised.chunks is not None
+    return successor, _rebuilt_chunks(successor, revised.chunks)
 
 
 def _revision_response(
-    entry: KnowledgeEntry, *, previous: int, replayed: bool, redact: Callable[[Any], Any]
+    entry: KnowledgeEntry,
+    *,
+    previous: int,
+    replayed: bool,
+    redact: Callable[[Any], Any],
+    patch: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """The edit's receipt. ``metadata`` holds the keys the edit set as they now stand, and
+    ``removed_metadata`` those it removed, so a caller can tell the edit applied what it
+    sent."""
+
     from cayu.knowledge._retrieval_results import _knowledge_text_excerpt
 
-    return {
+    response = {
         "entry_id": entry.id,
         "revision": entry.revision,
         "previous_revision": previous,
         "status": entry.status.value,
+        "kind": entry.kind,
         "title": None if entry.title is None else redact(entry.title),
         # Redacted whole before the cut, so the cut can't split a secret.
         "text_preview": _knowledge_text_excerpt(redact(entry.text)),
         "replayed": replayed,
     }
+    if patch is not None:
+        # The keys set, with their values redacted, and the keys removed by name alone: a
+        # redactor may replace any value under a sensitive-looking key, null included.
+        response["metadata"] = redact(
+            {key: entry.metadata[key] for key in patch if key in entry.metadata}
+        )
+        response["removed_metadata"] = [key for key in patch if key not in entry.metadata]
+    return response
 
 
 __all__ = [
     "KNOWLEDGE_EDIT_METADATA_KEY",
     "PERSON_CONFIRMED_REASON",
     "PERSON_CONFIRMED_TITLE",
+    "RUNTIME_KNOWLEDGE_METADATA_KEYS",
+    "RUNTIME_KNOWLEDGE_METADATA_PREFIXES",
     "KnowledgeSettlementRefused",
     "NoticeAcknowledger",
     "confirm_knowledge_entry",
+    "is_runtime_knowledge_metadata_key",
     "revise_knowledge_entry",
 ]

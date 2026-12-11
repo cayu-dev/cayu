@@ -512,7 +512,7 @@ async def _decide(
     revision's own author: a rule that trusts what a person wrote must not pass a model's
     rewrite of it."""
 
-    from cayu.knowledge._flag_settlement import _build_revision, _successor
+    from cayu.knowledge._flag_settlement import _text_successor
     from cayu.knowledge.activation_contracts import (
         KnowledgeActivationSource,
         prepare_knowledge_activation_request,
@@ -526,9 +526,10 @@ async def _decide(
         return None
     ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
     try:
-        candidate, chunks = _successor(
+        candidate, chunks = _text_successor(
             entry,
-            _build_revision(entry, correction.text, correction.title),
+            correction.text,
+            correction.title,
             f"{KNOWLEDGE_CORRECTION_AUTHOR_PREFIX}{check_id}",
             basis=_dated_basis(correction, at),
             correction=_applied_record(

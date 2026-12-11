@@ -250,6 +250,27 @@ whose watched basis kind just changed runs inside it.
 `KnowledgeChecks(exempt_at_use=...)` does the same for the entries it names, such as one
 that is costly to recheck and used constantly.
 
+An exemption reads what the entry carries: its kind, its namespace, or a metadata key your
+application chose. A person moves an existing entry in or out of one from the command line
+by editing that, which publishes a new revision as a text edit does:
+
+```bash
+cayu knowledge edit ENTRY_ID --revision N --kind price_list
+cayu knowledge edit ENTRY_ID --revision N --metadata recheck=never
+cayu knowledge edit ENTRY_ID --revision N --remove-metadata recheck
+```
+
+Check it worked: `cayu knowledge show ENTRY_ID` through the agent says whether its checks
+exempt the entry (on every trigger, or only at use) and which checks apply to its current
+revision. A local store has no application to ask, so there it says it can't tell.
+
+An edit must change something; one that would publish the current revision again is
+refused. An edit that keeps the text (only the kind, title or metadata) is refused while the
+revision has an open flag, since it would settle the flag without anyone checking the text:
+confirm or edit the text first, then change the kind or metadata. Moving an entry to a kind your store requires a basis for
+(`KnowledgeBasisRequirement`) is refused when the entry records none, and `edit` can't add
+one: add the entry again with `cayu knowledge add --basis`.
+
 **On a schedule.** Entries nobody uses are rechecked by the flag maintenance pass, which
 also resolves flags whose cause is gone. Run it as a worker. In a generated project, add an
 entrypoint to `operations/workers.py`:

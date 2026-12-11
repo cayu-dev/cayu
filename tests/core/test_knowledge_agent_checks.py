@@ -853,3 +853,15 @@ async def test_a_correction_past_the_bounds_is_not_used() -> None:
         )
         is None
     )
+
+
+async def test_show_leaves_at_use_out_for_a_recheck_not_turned_on_there() -> None:
+    from cayu.knowledge._flag_views import knowledge_check_standing
+    from cayu.knowledge.records import current_knowledge_validity
+
+    entry = _entry()
+    checks = KnowledgeChecks([_check(_app(_scripted()))])
+    standing = knowledge_check_standing(checks, entry, current_knowledge_validity(entry))
+    assert [(row["id"], row["triggers"]) for row in standing["applying"]] == [
+        ("file-notes", ["scheduled", "on_change"])
+    ]

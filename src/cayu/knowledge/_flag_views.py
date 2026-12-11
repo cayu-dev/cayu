@@ -23,7 +23,7 @@ from cayu.knowledge.corrections import (
     knowledge_correction_target,
 )
 from cayu.knowledge.flags import KnowledgeFlag, list_knowledge_flags
-from cayu.knowledge.records import KnowledgeEntry, KnowledgeStatus
+from cayu.knowledge.records import KnowledgeEntry, KnowledgeStatus, KnowledgeValidity
 from cayu.notices import NoticeStatus, NoticeStore
 
 if TYPE_CHECKING:
@@ -113,6 +113,67 @@ def knowledge_flag_check(checks: KnowledgeChecks | None, reason: str) -> dict[st
     if check is None:
         return None
     return {"id": check.id, "title": check.title, "version": check.version}
+
+
+def knowledge_check_standing(
+    checks: KnowledgeChecks | None, entry: KnowledgeEntry, validity: KnowledgeValidity
+) -> dict[str, Any]:
+    """Which registered checks judge ``entry``'s revision, and whether the registry exempts
+    it, as the registry itself decides (``is_exempt``, ``KnowledgeCheck.applies_to``).
+
+    ``exempt`` is true when no check runs on it on any trigger; ``exempt_at_use`` when the
+    registry spares it only at use. ``applying`` lists each check whose own filters take
+    the revision, with the triggers they take it on: a check's ``applies`` can read the
+    trigger. At use is left out where the registry never runs the check there: its
+    ``at_use`` is off, or the check is an agent's recheck not turned on at use. The
+    registry has no switch for the scheduled pass or the change trigger: they run where the
+    application runs them.
+    ``undecided`` lists those whose ``applies`` failed, which the runner treats as
+    applying. Neither list reads the exemption, so they say what would apply without it.
+    """
+
+    from typing import get_args
+
+    from cayu.knowledge.checks import KnowledgeCheckSubject, KnowledgeCheckTrigger, _runs_at_use
+
+    if checks is None:
+        return {
+            "registered": 0,
+            "exempt": False,
+            "exempt_at_use": False,
+            "applying": [],
+            "undecided": [],
+        }
+    exempt = checks.is_exempt(entry)
+    applying: list[dict[str, Any]] = []
+    undecided: list[dict[str, Any]] = []
+    checked_at = checks.now()
+    for check in checks.checks:
+        triggers: list[str] = []
+        failed = False
+        for trigger in get_args(KnowledgeCheckTrigger):
+            if trigger == "at_use" and not (checks.at_use and _runs_at_use(check)):
+                continue
+            subject = KnowledgeCheckSubject(
+                entry=entry, validity=validity, trigger=trigger, checked_at=checked_at
+            )
+            verdict = check.applies_to(subject)
+            if verdict is None:
+                failed = True
+            elif verdict:
+                triggers.append(trigger)
+        named = {"id": check.id, "title": check.title, "version": check.version}
+        if failed:
+            undecided.append(named)
+        elif triggers:
+            applying.append({**named, "triggers": triggers})
+    return {
+        "registered": len(checks.checks),
+        "exempt": exempt,
+        "exempt_at_use": not exempt and checks.is_exempt(entry, "at_use"),
+        "applying": applying,
+        "undecided": undecided,
+    }
 
 
 def knowledge_flag_row(

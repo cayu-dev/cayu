@@ -4175,8 +4175,35 @@ class PendingKnowledgeDetailResponse(ApiKnowledgeEntryBase):
     chunk_max_bytes: StrictInt = Field(ge=1)
 
 
+class ApiKnowledgeCheckRef(ApiBaseModel):
+    """A registered knowledge check, and the triggers it takes a revision on."""
+
+    id: StrictStr
+    title: StrictStr | None = None
+    version: StrictStr
+    # `cayu.knowledge.checks.KnowledgeCheckTrigger`'s values, spelled out to keep this
+    # module light; a test holds the two equal.
+    triggers: list[Literal["at_use", "scheduled", "on_change"]] = Field(default_factory=list)
+
+
+class ApiKnowledgeCheckStanding(ApiBaseModel):
+    """Which of the application's registered checks judge a kept entry's current revision,
+    and whether the registry exempts it (on every trigger, or only at use)."""
+
+    registered: StrictInt = Field(ge=0)
+    exempt: StrictBool
+    exempt_at_use: StrictBool
+    applying: list[ApiKnowledgeCheckRef]
+    undecided: list[ApiKnowledgeCheckRef] = Field(
+        description="Checks whose `applies` failed, which the runner treats as applying."
+    )
+
+
 class KeptKnowledgeDetailResponse(PendingKnowledgeDetailResponse):
-    """One kept entry (`GET /api/knowledge/{entry_id}`), shaped like a pending one."""
+    """One kept entry (`GET /api/knowledge/{entry_id}`), shaped like a pending one, with
+    where it stands with the application's registered checks."""
+
+    checks: ApiKnowledgeCheckStanding | None = None
 
 
 class ArchivedKnowledgeDetailResponse(PendingKnowledgeDetailResponse):

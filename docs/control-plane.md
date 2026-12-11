@@ -1176,6 +1176,13 @@ repeat, and every label must match. They stay inside the configured scope: a
 chunks (`max_chunks` up to 50, `max_bytes` up to 128,000), shaped like
 `GET /api/knowledge/pending/{entry_id}`. An entry that isn't active, is outside the
 scope, or is hidden from the caller answers 404 the same way.
+It adds `checks`, where the entry stands with the application's registered knowledge
+checks, as the registry decides: `registered` (how many), `exempt` (no check runs on it),
+`exempt_at_use` (spared at use only), `applying` (each check whose filters take the
+current revision: `id`, `title`, `version` and the `triggers` it takes it on) and
+`undecided` (checks whose `applies` failed, which count as applying). The lists don't read
+the exemption, and leave out `at_use` where the registry never runs the check there.
+`cayu knowledge show` prints them.
 
 `GET /api/knowledge/archived` lists archived entries (kept entries archived and
 proposals dropped), with the same filters, `limit`, `max_bytes` and sealed `cursor`;
@@ -1367,9 +1374,19 @@ Keep; it answers `confirmed_by`, `last_confirmed_at` and the flags. An entry wit
 is confirmed all the same; naming a reason the revision has no flag for answers 404, and a
 revision that moved past `expected_revision`, before or during the call, 409. Repeating it
 replays the acknowledgements and records the confirmation again.
-`POST /api/knowledge/{entry_id}/revise` with `{"text": "...", "expected_revision": N,
-"title"?: "..."}` publishes the next revision of a kept entry, carrying every other field
-over and recording the editor under `cayu:revision_edit` in its metadata; the same edit
+`POST /api/knowledge/{entry_id}/revise` with `{"text"?: "...", "expected_revision": N,
+"title"?: "...", "kind"?: "...", "metadata"?: {"key": value}}` publishes the next revision
+of a kept entry, carrying every other field over and recording the editor under
+`cayu:revision_edit` in its metadata. It must change something: text, title, kind or
+metadata; one that would publish the current revision again answers 422. Without `text`
+the revision keeps the current one's text, chunks and evidence as they are, and while
+that revision has an open flag the edit answers 409 (settle the flag first). `metadata`
+sets the keys it names and removes those given `null`; keys Cayu
+writes (`cayu:` and `cayu_` keys, and `tool_name`, `session_id`, `agent_name`,
+`environment_name` and `workspace_id`) answer 422, and a new kind the inbox access rule
+doesn't let the caller act on answers 403. The answer gives the revision's `kind`, and
+for a metadata edit the keys set under `metadata` and those removed under
+`removed_metadata`. The same edit
 again replays, and an edit of a revision that is no longer current returns 409. The reads
 and confirm are open to members, as reading and keeping are; revise needs full access. All
 of them read through the review scope and the inbox access rule, and answer 404 when the
@@ -1386,6 +1403,7 @@ cayu knowledge flags show ENTRY_ID --sqlite app.db
 cayu knowledge confirm ENTRY_ID --revision 3 --reason-code sku_discontinued --reason "Checked the catalog"
 cayu knowledge confirm ENTRY_ID --revision 3 --sqlite app.db
 cayu knowledge edit ENTRY_ID --revision 3 --file returns.md
+cayu knowledge edit ENTRY_ID --revision 4 --kind policy --remove-metadata recheck
 ```
 
 [Knowledge outcomes](memory-foundation.md#flagging-knowledge-when-work-that-relied-on-it-is-rejected)

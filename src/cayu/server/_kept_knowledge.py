@@ -9,6 +9,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import StringConstraints, ValidationError
 
+from cayu.knowledge._flag_views import knowledge_check_standing
 from cayu.knowledge._list_text import fit_texts
 from cayu.knowledge._retrieval_results import _truncate_text_to_bytes as truncate_text_to_bytes
 from cayu.knowledge._sources import knowledge_source_count
@@ -679,6 +680,11 @@ def register_kept_knowledge(
             confirmation = None
         # What it rests on, with the latest confirmation's time and refreshed fingerprints.
         detail.update(serialize_knowledge_validity(entry, confirmation))
+        if status is KnowledgeStatus.ACTIVE:
+            # Checks judge kept entries only; the registry decides, as when they run.
+            detail["checks"] = knowledge_check_standing(
+                app.knowledge_checks, entry, current_knowledge_validity(entry, confirmation)
+            )
         if entry.source_type == "tool":
             # Like the list: the verified, exposed source session, or nothing.
             detail["source_id"] = await tool_source_session(

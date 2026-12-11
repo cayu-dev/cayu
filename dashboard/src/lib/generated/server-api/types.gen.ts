@@ -1640,6 +1640,61 @@ export type ApiKnowledgeBasisItem = {
 };
 
 /**
+ * ApiKnowledgeCheckRef
+ *
+ * A registered knowledge check, and the triggers it takes a revision on.
+ */
+export type ApiKnowledgeCheckRef = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Title
+     */
+    title?: string | null;
+    /**
+     * Triggers
+     */
+    triggers?: Array<'at_use' | 'scheduled' | 'on_change'>;
+    /**
+     * Version
+     */
+    version: string;
+};
+
+/**
+ * ApiKnowledgeCheckStanding
+ *
+ * Which of the application's registered checks judge a kept entry's current revision,
+ * and whether the registry exempts it (on every trigger, or only at use).
+ */
+export type ApiKnowledgeCheckStanding = {
+    /**
+     * Applying
+     */
+    applying: Array<ApiKnowledgeCheckRef>;
+    /**
+     * Exempt
+     */
+    exempt: boolean;
+    /**
+     * Exempt At Use
+     */
+    exempt_at_use: boolean;
+    /**
+     * Registered
+     */
+    registered: number;
+    /**
+     * Undecided
+     *
+     * Checks whose `applies` failed, which the runner treats as applying.
+     */
+    undecided: Array<ApiKnowledgeCheckRef>;
+};
+
+/**
  * ApiKnowledgeChunk
  */
 export type ApiKnowledgeChunk = {
@@ -15209,7 +15264,8 @@ export type JudgeProfileIdentityV1 = {
 /**
  * KeptKnowledgeDetailResponse
  *
- * One kept entry (`GET /api/knowledge/{entry_id}`), shaped like a pending one.
+ * One kept entry (`GET /api/knowledge/{entry_id}`), shaped like a pending one, with
+ * where it stands with the application's registered checks.
  */
 export type KeptKnowledgeDetailResponse = {
     /**
@@ -15222,6 +15278,7 @@ export type KeptKnowledgeDetailResponse = {
      * What the revision rests on, with the fingerprints its latest confirmation refreshed; empty when it doesn't say.
      */
     basis?: Array<ApiKnowledgeBasisItem>;
+    checks?: ApiKnowledgeCheckStanding | null;
     /**
      * Chunk Limit
      */
@@ -21363,10 +21420,12 @@ export type RetryPolicy = {
 /**
  * ReviseKnowledgeRequest
  *
- * A new revision of a kept entry: its text, and optionally a new title.
+ * A new revision of a kept entry: new text, title or kind, or metadata keys.
  *
  * ``expected_revision`` is the revision the caller read; the edit applies only while the
- * entry is still at it. Every other field of the entry carries over.
+ * entry is still at it. ``metadata`` sets the keys it names and clears those it gives
+ * ``null``; keys Cayu writes (``cayu:``, ``cayu_`` and who wrote the entry) are refused.
+ * What the request leaves out carries over, and it must name something to change.
  */
 export type ReviseKnowledgeRequest = {
     /**
@@ -21374,9 +21433,19 @@ export type ReviseKnowledgeRequest = {
      */
     expected_revision: number;
     /**
+     * Kind
+     */
+    kind?: string | null;
+    /**
+     * Metadata
+     */
+    metadata?: {
+        [key: string]: JsonValue;
+    } | null;
+    /**
      * Text
      */
-    text: string;
+    text?: string | null;
     /**
      * Title
      */

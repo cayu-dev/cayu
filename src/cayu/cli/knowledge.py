@@ -342,6 +342,9 @@ def add_knowledge_parser(subparsers: Any) -> None:
             "registered checks (with the ids of those that passed; model when an agent's "
             "recheck was one), or nothing when it was written with the revision or no one "
             "was named."
+            " Through an agent, checks says whether its registered checks exempt a kept "
+            "entry (on every trigger, or only at use) and which of them apply to its current "
+            "revision; a local store has no application to ask, and says so."
         ),
     )
     show_parser.add_argument("entry_id")
@@ -627,7 +630,11 @@ async def _show_entry(args: argparse.Namespace, reader: KnowledgeReader) -> int:
     entry = await reader.load_entry(args.entry_id)
     if entry is None:
         raise ValueError(f"Knowledge entry not found: {args.entry_id}")
-    entry = {**entry, **_source_fields(entry.get("metadata"))}
+    checks = _check_standing(reader.source, entry)
+    entry = {
+        **{key: value for key, value in entry.items() if key != "checks"},
+        **_source_fields(entry.get("metadata")),
+    }
     # The open flags on the current revision; None where no flags are kept.
     flags = await reader.open_flags(args.entry_id)
     payload = _redact_sensitive(
@@ -636,6 +643,7 @@ async def _show_entry(args: argparse.Namespace, reader: KnowledgeReader) -> int:
             "source": reader.source,
             "entry": entry,
             "open_flags": flags,
+            "checks": checks,
         }
     )
     if args.output_format == "json":
@@ -719,6 +727,7 @@ async def _show_entry(args: argparse.Namespace, reader: KnowledgeReader) -> int:
             }
             for flag in flags
         )
+    rows.extend(_check_rows(payload["checks"]))
     print_table(("field", "value"), rows)
     text = entry.get("text")
     if isinstance(text, str) and text:
@@ -728,6 +737,66 @@ async def _show_entry(args: argparse.Namespace, reader: KnowledgeReader) -> int:
     if isinstance(chunks, list) and len(chunks) > 1:
         print(f"\n{len(chunks)} chunks; --json prints each.")
     return 0
+
+
+def _check_standing(source: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
+    """Where the entry stands with the agent's registered checks, as its server decided,
+    or why that isn't known here (``available`` false, with the ``reason``)."""
+
+    if source.get("kind") in {"sqlite", "postgres"}:
+        return {
+            "available": False,
+            "reason": (
+                "A local store has no running application, so there are no registered "
+                "checks to ask; show the entry through its agent (--server-url or "
+                "--application) to see them."
+            ),
+        }
+    if entry.get("status") != KnowledgeStatus.ACTIVE.value:
+        return {"available": False, "reason": "Checks judge kept entries only."}
+    standing = entry.get("checks")
+    if not isinstance(standing, dict):
+        return {
+            "available": False,
+            "reason": (
+                "This agent runs a Cayu that doesn't report its checks; deploy it with a "
+                "newer Cayu."
+            ),
+        }
+    return {"available": True, **standing}
+
+
+def _check_rows(checks: dict[str, Any]) -> list[dict[str, Any]]:
+    """The entry's standing with the registered checks, as table rows."""
+
+    if not checks.get("available"):
+        return [{"field": "checks", "value": _display(checks.get("reason"))}]
+    if not checks.get("registered"):
+        return [{"field": "checks", "value": "The agent registers no knowledge checks."}]
+    if checks.get("exempt"):
+        standing = "exempt: no registered check runs on it"
+    elif checks.get("exempt_at_use"):
+        standing = "exempt at use only: checked on a schedule and on change"
+    else:
+        standing = "not exempt"
+    rows = [{"field": "checks", "value": standing}]
+    for check in checks.get("applying") or ():
+        triggers = ", ".join(str(trigger) for trigger in check.get("triggers") or ())
+        rows.append({"field": "check", "value": f"{_check_name(check)} ({triggers})"})
+    rows.extend(
+        {
+            "field": "check",
+            "value": f"{_check_name(check)} (couldn't say whether it applies; counts as applying)",
+        }
+        for check in checks.get("undecided") or ()
+    )
+    if len(rows) == 1:
+        rows.append({"field": "check", "value": "none applies to this revision"})
+    return rows
+
+
+def _check_name(check: dict[str, Any]) -> str:
+    return " ".join(_display(part) for part in (check.get("id"), check.get("title")) if part)
 
 
 def _source_fields(metadata: object) -> dict[str, Any]:

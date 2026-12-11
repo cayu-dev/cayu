@@ -3152,6 +3152,92 @@
         "title": "ApiKnowledgeBasisItem",
         "type": "object"
       },
+      "ApiKnowledgeCheckRef": {
+        "additionalProperties": false,
+        "description": "A registered knowledge check, and the triggers it takes a revision on.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "triggers": {
+            "items": {
+              "enum": [
+                "at_use",
+                "scheduled",
+                "on_change"
+              ],
+              "type": "string"
+            },
+            "title": "Triggers",
+            "type": "array"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "version"
+        ],
+        "title": "ApiKnowledgeCheckRef",
+        "type": "object"
+      },
+      "ApiKnowledgeCheckStanding": {
+        "additionalProperties": false,
+        "description": "Which of the application's registered checks judge a kept entry's current revision,\nand whether the registry exempts it (on every trigger, or only at use).",
+        "properties": {
+          "applying": {
+            "items": {
+              "$ref": "#/components/schemas/ApiKnowledgeCheckRef"
+            },
+            "title": "Applying",
+            "type": "array"
+          },
+          "exempt": {
+            "title": "Exempt",
+            "type": "boolean"
+          },
+          "exempt_at_use": {
+            "title": "Exempt At Use",
+            "type": "boolean"
+          },
+          "registered": {
+            "minimum": 0.0,
+            "title": "Registered",
+            "type": "integer"
+          },
+          "undecided": {
+            "description": "Checks whose `applies` failed, which the runner treats as applying.",
+            "items": {
+              "$ref": "#/components/schemas/ApiKnowledgeCheckRef"
+            },
+            "title": "Undecided",
+            "type": "array"
+          }
+        },
+        "required": [
+          "registered",
+          "exempt",
+          "exempt_at_use",
+          "applying",
+          "undecided"
+        ],
+        "title": "ApiKnowledgeCheckStanding",
+        "type": "object"
+      },
       "ApiKnowledgeChunk": {
         "additionalProperties": false,
         "properties": {
@@ -30878,7 +30964,7 @@
       },
       "KeptKnowledgeDetailResponse": {
         "additionalProperties": false,
-        "description": "One kept entry (`GET /api/knowledge/{entry_id}`), shaped like a pending one.",
+        "description": "One kept entry (`GET /api/knowledge/{entry_id}`), shaped like a pending one, with\nwhere it stands with the application's registered checks.",
         "properties": {
           "aspects": {
             "items": {
@@ -30894,6 +30980,16 @@
             },
             "title": "Basis",
             "type": "array"
+          },
+          "checks": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiKnowledgeCheckStanding"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "chunk_limit": {
             "minimum": 1.0,
@@ -42877,7 +42973,7 @@
       },
       "ReviseKnowledgeRequest": {
         "additionalProperties": false,
-        "description": "A new revision of a kept entry: its text, and optionally a new title.\n\n``expected_revision`` is the revision the caller read; the edit applies only while the\nentry is still at it. Every other field of the entry carries over.",
+        "description": "A new revision of a kept entry: new text, title or kind, or metadata keys.\n\n``expected_revision`` is the revision the caller read; the edit applies only while the\nentry is still at it. ``metadata`` sets the keys it names and clears those it gives\n``null``; keys Cayu writes (``cayu:``, ``cayu_`` and who wrote the entry) are refused.\nWhat the request leaves out carries over, and it must name something to change.",
         "properties": {
           "expected_revision": {
             "maximum": 2147483647.0,
@@ -42885,10 +42981,42 @@
             "title": "Expected Revision",
             "type": "integer"
           },
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind"
+          },
+          "metadata": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Metadata"
+          },
           "text": {
-            "minLength": 1,
-            "title": "Text",
-            "type": "string"
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Text"
           },
           "title": {
             "anyOf": [
@@ -42903,7 +43031,6 @@
           }
         },
         "required": [
-          "text",
           "expected_revision"
         ],
         "title": "ReviseKnowledgeRequest",
@@ -62873,7 +63000,7 @@
     },
     "/api/knowledge/{entry_id}/revise": {
       "post": {
-        "description": "Publish a new revision of a kept entry with new text, fenced to\n``expected_revision``. Sending the same edit again after it applied replays it.",
+        "description": "Publish a new revision of a kept entry with new text, title, kind or metadata,\nfenced to ``expected_revision``. Sending the same edit again after it applied\nreplays it.",
         "operationId": "revise_knowledge_api_knowledge__entry_id__revise_post",
         "parameters": [
           {

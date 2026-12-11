@@ -168,7 +168,9 @@ def add_knowledge_flag_parsers(commands: Any) -> None:
         "edit",
         help="Publish a new revision of a kept knowledge entry.",
         description=(
-            "Replace a kept entry's text (and optionally its title) with a new revision. "
+            "Publish a new revision of a kept entry with new text, title or kind, or with "
+            "metadata keys set or removed (an application's check exemptions can read the "
+            "kind and metadata; `cayu knowledge show` says whether the entry is exempt). "
             "--revision is the revision you read (`cayu knowledge show`): the edit applies "
             "only while the entry is still at it, and running the same edit again after it "
             "applied replays it. Every other field carries over. Flags on the old revision "
@@ -177,8 +179,12 @@ def add_knowledge_flag_parsers(commands: Any) -> None:
         ),
     )
     edit.add_argument("entry_id")
-    text_source = edit.add_mutually_exclusive_group(required=True)
-    text_source.add_argument("text", nargs="?", help="The entry's new text.")
+    text_source = edit.add_mutually_exclusive_group()
+    text_source.add_argument(
+        "text",
+        nargs="?",
+        help="The entry's new text, right after ENTRY_ID (before any option).",
+    )
     text_source.add_argument(
         "--file",
         type=Path,
@@ -189,6 +195,25 @@ def add_knowledge_flag_parsers(commands: Any) -> None:
         "--revision", type=_revision, required=True, help="The revision you are editing."
     )
     edit.add_argument("--title", help="A new title.")
+    edit.add_argument("--kind", help="A new kind, such as policy or faq.")
+    edit.add_argument(
+        "--metadata",
+        action="append",
+        default=[],
+        type=_metadata_value,
+        metavar="KEY=VALUE",
+        help=(
+            "Set this metadata key to this text; repeat for several. Keys Cayu writes "
+            "(cayu:..., cayu_..., and who wrote the entry) can't be changed."
+        ),
+    )
+    edit.add_argument(
+        "--remove-metadata",
+        action="append",
+        default=[],
+        metavar="KEY",
+        help="Remove this metadata key; repeat for several.",
+    )
     add_action_target_options(edit, output_format="json")
     _add_local_store_options(edit)
 
@@ -685,12 +710,30 @@ def _edit_body(args: argparse.Namespace) -> dict[str, Any]:
     from cayu._validation import require_durable_clean_nonblank
     from cayu.cli._control_plane_actions import read_knowledge_text
 
-    body: dict[str, Any] = {
-        "text": read_knowledge_text(args.file, args.text),
-        "expected_revision": args.revision,
-    }
-    if args.title is not None:
-        body["title"] = require_durable_clean_nonblank(args.title, "--title")
+    body: dict[str, Any] = {"expected_revision": args.revision}
+    if args.text is not None or args.file is not None:
+        body["text"] = read_knowledge_text(args.file, args.text)
+    for name in ("title", "kind"):
+        value = getattr(args, name)
+        if value is not None:
+            body[name] = require_durable_clean_nonblank(value, f"--{name}")
+    metadata: dict[str, str | None] = {}
+    for key, value in args.metadata:
+        if key in metadata:
+            raise ValueError(f"--metadata names {key!r} twice.")
+        metadata[key] = value
+    for key in args.remove_metadata:
+        key = require_durable_clean_nonblank(key, "--remove-metadata")
+        if metadata.get(key) is not None:
+            raise ValueError(f"--metadata and --remove-metadata both name {key!r}.")
+        metadata[key] = None
+    if metadata:
+        body["metadata"] = metadata
+    if len(body) == 1:
+        raise ValueError(
+            "Give what to change: the new text (or --file), --title, --kind, --metadata or "
+            "--remove-metadata."
+        )
     return body
 
 
@@ -733,12 +776,15 @@ def _settle_locally(args: argparse.Namespace, body: dict[str, Any]) -> dict[str,
             return await revise_knowledge_entry(
                 knowledge,
                 entry,
-                text=body["text"],
+                text=body.get("text"),
                 title=body.get("title"),
+                kind=body.get("kind"),
+                metadata=body.get("metadata"),
                 expected_revision=body["expected_revision"],
                 by=by,
                 access_scope=scope,
                 redact=_redact_sensitive,
+                notices=notices,
             )
         finally:
             await notices.close()
@@ -764,7 +810,7 @@ def _local_person() -> str:
         raise ValueError("Can't tell your user name to record the change as yours.") from None
 
 
-def _checked_result(args: argparse.Namespace, result: Any) -> dict[str, Any]:
+def _checked_result(args: argparse.Namespace, result: Any, body: dict[str, Any]) -> dict[str, Any]:
     from cayu.cli._cloud_agent_api import CayuApiError
     from cayu.cli.session import _redact_sensitive
 
@@ -781,9 +827,29 @@ def _checked_result(args: argparse.Namespace, result: Any) -> dict[str, Any]:
         result.get("status") != "confirmed" or not isinstance(result.get("flags"), list)
     ):
         raise invalid
-    if args.knowledge_command == "edit" and type(result.get("previous_revision")) is not int:
+    if args.knowledge_command == "edit" and (
+        type(result.get("previous_revision")) is not int or not _edit_applied(body, result)
+    ):
         raise invalid
     return _redact_sensitive(result)
+
+
+def _edit_applied(body: dict[str, Any], result: dict[str, Any]) -> bool:
+    """Whether the receipt shows the kind and metadata the edit asked for, so a server that
+    dropped either is never taken for one that applied it."""
+
+    if "kind" in body and result.get("kind") != body["kind"]:
+        return False
+    if "metadata" not in body:
+        return True
+    metadata, removed = result.get("metadata"), result.get("removed_metadata")
+    if not isinstance(metadata, dict) or not isinstance(removed, list):
+        return False
+    # Whether each key is set or removed; a set value may come back redacted.
+    return all(
+        key in removed if value is None else key in metadata and key not in removed
+        for key, value in body["metadata"].items()
+    )
 
 
 def _run_mutation(args: argparse.Namespace) -> int:
@@ -812,7 +878,7 @@ def _run_mutation(args: argparse.Namespace) -> int:
                         )
                     payload = {
                         "schema_version": SCHEMA_VERSION,
-                        "result": _checked_result(args, _settle_locally(args, body)),
+                        "result": _checked_result(args, _settle_locally(args, body), body),
                     }
                 else:
                     api = open_action_api(args)
@@ -824,10 +890,19 @@ def _run_mutation(args: argparse.Namespace) -> int:
                             raise CayuApiError(
                                 "unsupported", f"{api.description} {_OLDER_CAYU}"
                             ) from None
+                        if _maybe_older_edit(exc, body):
+                            detail = f"{exc.detail} {_OLDER_EDIT}"
+                            raise CayuApiError(
+                                exc.category,
+                                detail,
+                                status_code=exc.status_code,
+                                detail=detail,
+                                code=exc.code,
+                            ) from None
                         raise
                     payload = {
                         "schema_version": SCHEMA_VERSION,
-                        "result": _checked_result(args, result),
+                        "result": _checked_result(args, result, body),
                     }
                     try:
                         api.ensure_safe_output(payload)
@@ -898,7 +973,36 @@ def _run_mutation(args: argparse.Namespace) -> int:
             api.close()
 
 
+# What a Cayu server answers (422) for any request body its model refuses, naming no field
+# (``invalid_request_detail`` in ``cayu.server.routes``).
+_INVALID_BODY = "Invalid control-plane request."
+_OLDER_EDIT = (
+    "The agent may run a Cayu whose `cayu knowledge edit` needs new text and changes only "
+    "the text and title; deploy it with a newer Cayu to change the kind or metadata."
+)
+
+
+def _maybe_older_edit(exc: Any, body: dict[str, Any]) -> bool:
+    """Whether a refused edit may have met a Cayu older than kind and metadata edits: one
+    that requires the text and refuses other fields. Its refusal names no field, so this
+    can't be certain; a newer Cayu answers the same for a body it refuses for another
+    reason."""
+
+    return (
+        exc.status_code == 422
+        and exc.detail == _INVALID_BODY
+        and ("kind" in body or "metadata" in body or "text" not in body)
+    )
+
+
 # Arguments ----------------------------------------------------------------------------
+
+
+def _metadata_value(value: str) -> tuple[str, str]:
+    key, separator, text = value.partition("=")
+    if not separator or not key.strip() or key != key.strip():
+        raise argparse.ArgumentTypeError("give KEY=VALUE, such as recheck=never")
+    return key, text
 
 
 def _namespace(value: str | None) -> str | None:

@@ -137,3 +137,58 @@ def _has_only_default_chunk(entry: KnowledgeEntry, chunks: list[KnowledgeChunk])
         and chunk.source_uri == default_chunk.source_uri
         and chunk.metadata == default_chunk.metadata
     )
+
+
+def _complete_revision_chunks(entry: KnowledgeEntry, chunks: list[KnowledgeChunk]) -> bool:
+    """Whether ``chunks``, read with the activation request's bounds
+    (``MAX_KNOWLEDGE_ACTIVATION_CHUNKS``, ``MAX_KNOWLEDGE_ACTIVATION_REQUEST_BYTES``), are
+    all of ``entry``'s revision. A bounded read stops at its record or byte limit without
+    saying so, and cuts the last chunk it can't fit; copying a cut list to a new revision
+    would silently drop the rest, so a read that reached either limit doesn't count: below
+    them nothing was cut."""
+
+    from cayu.knowledge.activation_contracts import (
+        MAX_KNOWLEDGE_ACTIVATION_CHUNKS,
+        MAX_KNOWLEDGE_ACTIVATION_REQUEST_BYTES,
+    )
+
+    chunk_bytes = sum(len(chunk.text.encode("utf-8")) for chunk in chunks)
+    return not (
+        len(chunks) >= MAX_KNOWLEDGE_ACTIVATION_CHUNKS
+        or chunk_bytes > MAX_KNOWLEDGE_ACTIVATION_REQUEST_BYTES - 8
+        or [chunk.chunk_index for chunk in chunks] != list(range(len(chunks)))
+        or any(
+            chunk.entry_id != entry.id or chunk.entry_revision != entry.revision for chunk in chunks
+        )
+    )
+
+
+def _complete_revision_evidence(
+    entry: KnowledgeEntry, evidence: object
+) -> list[KnowledgeEvidence] | None:
+    """All of ``entry``'s revision's evidence from one bounded read, or ``None`` when the
+    read may have been cut."""
+
+    from cayu.knowledge.records import KnowledgeEvidenceResult
+
+    if (
+        not isinstance(evidence, KnowledgeEvidenceResult)
+        or evidence.truncated
+        or evidence.entry_id != entry.id
+        or evidence.entry_revision != entry.revision
+        or evidence.total_evidence_known != len(evidence.evidence)
+    ):
+        return None
+    return list(evidence.evidence)
+
+
+def _complete_revision_material(
+    entry: KnowledgeEntry, chunks: list[KnowledgeChunk], evidence: object
+) -> tuple[list[KnowledgeChunk], list[KnowledgeEvidence]] | None:
+    """``entry``'s chunks and evidence, or ``None`` when either read may have been cut
+    (``_complete_revision_chunks``, ``_complete_revision_evidence``)."""
+
+    if not _complete_revision_chunks(entry, chunks):
+        return None
+    complete = _complete_revision_evidence(entry, evidence)
+    return None if complete is None else (chunks, complete)
