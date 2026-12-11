@@ -507,6 +507,7 @@ async def _async_path_lock(
         root,
         relative_path,
         lock_directory_name=lock_directory_name,
+        remove_on_release=True,
     )
     acquire = asyncio.create_task(asyncio.to_thread(manager.__enter__))
     try:
@@ -1186,6 +1187,7 @@ class FileSystemAgentSnapshotObjectStore(AgentSnapshotObjectStore):
                 self.root,
                 validated.digest,
                 lock_directory_name="cayu-agent-snapshot-object-locks",
+                remove_on_release=True,
             ),
             _open_cas_publication(
                 self.root, validated.digest, self._root_identity, self._base_identity
@@ -1315,6 +1317,7 @@ class FileSystemAgentSnapshotObjectStore(AgentSnapshotObjectStore):
                 self.root,
                 reference.digest,
                 lock_directory_name="cayu-agent-snapshot-object-locks",
+                remove_on_release=True,
             ),
             _open_cas_publication(
                 self.root, reference.digest, self._root_identity, self._base_identity
@@ -1695,6 +1698,7 @@ def _open_materialization_parent(
             root,
             f"{scope}/{kind}",
             lock_directory_name="cayu-agent-snapshot-materialization-locks",
+            remove_on_release=True,
         ),
         ExitStack() as opened,
     ):

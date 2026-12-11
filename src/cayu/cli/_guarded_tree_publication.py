@@ -1499,6 +1499,7 @@ def _publish_guarded_tree(
                 parent_path,
                 destination.name,
                 lock_directory_name="cayu-tree-publication-locks-v1",
+                remove_on_release=True,
             ),
             _pinned_parent(parent_path, expected=expected_parent) as parent,
         ):
@@ -1780,6 +1781,7 @@ def recover_guarded_tree(destination: Path) -> str | None:
                 parent_path,
                 destination.name,
                 lock_directory_name="cayu-tree-publication-locks-v1",
+                remove_on_release=True,
             ),
             _pinned_parent(parent_path, expected=expected_parent) as parent,
         ):

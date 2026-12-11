@@ -1140,6 +1140,7 @@ def pack_agent_bundle(
             destination_path.parent,
             destination_path.name,
             lock_directory_name="cayu-agent-bundle-container-locks",
+            remove_on_release=True,
         ):
             if destination_path.exists():
                 with tempfile.TemporaryDirectory(
@@ -1208,6 +1209,7 @@ def unpack_agent_bundle_container(
         destination_path.parent,
         destination_path.name,
         lock_directory_name="cayu-agent-bundle-container-unpack-locks",
+        remove_on_release=True,
     ):
         if destination_path.exists():
             existing_bundle, _ = AgentBundleCoordinator._read_and_verify_bundle_directory(

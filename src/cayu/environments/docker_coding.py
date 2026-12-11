@@ -1529,6 +1529,7 @@ class DockerCodingEnvironmentFactory(EnvironmentFactory):
                 ),
                 lock_directory_name="cayu-docker-allocation-locks",
                 blocking=False,
+                remove_on_release=True,
             )
             try:
                 lock.__enter__()

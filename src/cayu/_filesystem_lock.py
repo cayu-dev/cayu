@@ -21,9 +21,24 @@ def cooperative_path_lock(
     shared: bool = False,
     blocking: bool = True,
     retain_on_exit: Callable[[], bool] | None = None,
+    remove_on_release: bool = False,
 ) -> Iterator[None]:
-    """Serialize cooperative processes addressing one root-relative path."""
+    """Serialize cooperative processes addressing one root-relative path.
 
+    Each lock is an empty file under the temporary directory. With
+    ``remove_on_release`` the holder deletes that file before it unlocks, so
+    lock names that grow with data don't pile up. Deletion is safe only when
+    every acquirer of that ``lock_directory_name`` passes the option: after
+    locking, each one checks that its descriptor is still the file at the lock
+    path and starts over when a releasing holder deleted it in between. Shared
+    locks can't take the option, because no shared holder knows whether it is
+    the last one. A retained lock keeps its file. On Windows an open file can't
+    be deleted, so the option changes nothing there.
+    """
+
+    if remove_on_release and shared:
+        raise ValueError("A shared lock cannot remove its lock file on release.")
+    remove = remove_on_release and os.name != "nt"
     root_info = root.stat()
     normalized_path = unicodedata.normalize(
         "NFC",
@@ -34,7 +49,8 @@ def cooperative_path_lock(
     ).hexdigest()
     lock_root = Path(tempfile.gettempdir()) / lock_directory_name
     lock_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    descriptor = os.open(lock_root / key, os.O_CREAT | os.O_RDWR, 0o600)
+    lock_path = lock_root / key
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     acquired = False
     operation_error: BaseException | None = None
     cleanup_errors: list[BaseException] = []
@@ -61,6 +77,14 @@ def cooperative_path_lock(
                 if not blocking:
                     operation |= fcntl.LOCK_NB
                 fcntl.flock(descriptor, operation)
+                # Each pass means another holder deleted the file this
+                # descriptor locked, which ends that holder's turn, so the
+                # loop needs no bound: it only repeats while others progress.
+                while remove and not _descriptor_is_path(descriptor, lock_path):
+                    stale = descriptor
+                    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                    os.close(stale)
+                    fcntl.flock(descriptor, operation)
             acquired = True
             yield
         except BaseException as error:
@@ -72,6 +96,21 @@ def cooperative_path_lock(
         if retained:
             _RETAINED_LOCK_DESCRIPTORS.append(descriptor)
         elif acquired:
+            if remove:
+                try:
+                    # Delete while still holding the lock; a process waiting on
+                    # this file finds it gone once it gets the lock and starts over.
+                    if _descriptor_is_path(descriptor, lock_path):
+                        os.unlink(lock_path)
+                except OSError:
+                    # A file that could not be deleted is still the file at the
+                    # path, so the next acquirer locks it as before; a leftover
+                    # file must not fail work that succeeded.
+                    pass
+                except BaseException as error:
+                    if error.__cause__ is None and error.__context__ is operation_error:
+                        error.__context__ = None
+                    cleanup_errors.append(error)
             try:
                 if os.name == "nt":
                     import msvcrt
@@ -132,3 +171,12 @@ def cooperative_path_lock(
             )
         )
         raise primary_cleanup_error from cause
+
+
+def _descriptor_is_path(descriptor: int, path: Path) -> bool:
+    opened = os.fstat(descriptor)
+    try:
+        current = os.stat(path)
+    except FileNotFoundError:
+        return False
+    return (opened.st_dev, opened.st_ino) == (current.st_dev, current.st_ino)

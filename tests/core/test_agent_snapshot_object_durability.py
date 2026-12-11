@@ -8,6 +8,7 @@ import os
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
@@ -513,3 +514,24 @@ def test_rejected_object_descriptors_are_always_closed(tmp_path, monkeypatch, me
                     still_open.discard(descriptor)
             assert still_open == set()
     assert len(opened) == 20
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows keeps lock files.")
+def test_publication_leaves_no_object_lock_files(tmp_path, monkeypatch):
+    temporary = tmp_path / "temporary"
+    temporary.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+    store = bundles.FileSystemAgentSnapshotObjectStore(tmp_path / "cas")
+    source = tmp_path / "source"
+    source.write_bytes(CONTENT)
+    other = b"another retained object\n"
+    other_reference = REFERENCE.model_copy(
+        update={"digest": sha256(other).hexdigest(), "byte_count": len(other)}
+    )
+    put(store, source, "put")
+    put(store, source, "put_file")
+    asyncio.run(store.put(other_reference, other))
+    assert asyncio.run(store.inventory()).object_digests == tuple(
+        sorted((REFERENCE.digest, other_reference.digest))
+    )
+    assert list((temporary / "cayu-agent-snapshot-object-locks").iterdir()) == []

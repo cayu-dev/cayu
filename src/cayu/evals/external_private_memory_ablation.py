@@ -4605,6 +4605,7 @@ def _write_external_private_memory_ablation_artifacts_validated(
             current.parent,
             current.name,
             lock_directory_name="cayu-private-memory-ablation-locks-v1",
+            remove_on_release=True,
         ):
             _publish_posix_private_artifact_tree(
                 current,
