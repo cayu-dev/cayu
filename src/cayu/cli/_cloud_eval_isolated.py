@@ -35,6 +35,10 @@ if TYPE_CHECKING:
 SCHEMA_VERSION = 1
 EVALUATION_PREFIX = "evl_"
 TERMINAL = frozenset({"completed", "failed", "cancelled"})
+# `runs show`'s exit status for an evaluation that ended without a result: what `eval run`
+# exits with for a failed or cancelled one (its eval_run_failed and eval_run_cancelled
+# refusals, which exit as every `cayu cloud` refusal does).
+NO_RESULT_EXIT = 2
 # Cloud's bounds on one evaluation (its evaluation service contract).
 MAX_TRIALS = 10
 MAX_CONCURRENCY = 32
@@ -263,6 +267,19 @@ def show_isolated(client: CloudApiClient, application_id: str, run_id: str) -> d
         "summary": None if receipt is None else receipt_summary(receipt),
         "receipt": receipt,
     }
+
+
+def shown_exit_status(shown: Mapping[str, Any]) -> int:
+    """What `runs show` exits with for an evaluation: 0 while it runs and once it has a result;
+    ``NO_RESULT_EXIT`` once it has ended without one (failed, cancelled, or completed with no
+    trial that produced a result), whatever the output format."""
+
+    status = shown["run"].get("status")
+    if status in {"failed", "cancelled"}:
+        return NO_RESULT_EXIT
+    if status == "completed" and _trial_lines(shown.get("receipt"))[0]:
+        return NO_RESULT_EXIT
+    return 0
 
 
 def cancel_isolated(client: CloudApiClient, application_id: str, run_id: str) -> dict[str, Any]:

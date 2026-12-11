@@ -447,7 +447,7 @@ def eval_command(
     if action == "runs":
         answer = _isolated_runs(client, application_id, arguments)
         if answer is not None:
-            return {
+            response: dict[str, Any] = {
                 "operation": f"eval.runs.{arguments.eval_runs_command}",
                 "result": {
                     "schema_version": SCHEMA_VERSION,
@@ -455,6 +455,9 @@ def eval_command(
                     **answer,
                 },
             }
+            if arguments.eval_runs_command == "show":
+                response["_exit_status"] = isolated.shown_exit_status(answer)
+            return response
     with _agent_api(client, application_id, arguments.timeout_seconds) as api:
         if action == "runs":
             if arguments.eval_runs_command == "list":

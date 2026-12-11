@@ -2775,9 +2775,15 @@ left an output missing or empty (its trial, exit code, whether it timed out, and
 such output by kind and path; a negative exit code is the signal that ended it, so `-9` is
 signal 9), and a line for each trial Cloud records an error code for. A `Ran on:` line names
 the provider and the Cayu version of the image the runner ran, when the receipt has them. A
-receipt from a Cloud that records none of this shows as before, and `runs show` exits `0`
-whatever the run's status.
+receipt from a Cloud that records none of this shows as before.
 `--json` returns Cloud's answers as they are, under `result.run` and `result.receipt`.
+
+`runs show` of an isolated run exits `2` once the run has ended without a result, as `eval
+run` does for a failed or cancelled one: when it `failed` or was `cancelled`, or `completed`
+with no trial that produced a result. It still prints the run, and with `--json` the receipt,
+as for any other run. It exits `0` while the run is queued, running or cancelling, and for a
+completed run in which at least one trial produced a result, even when other runners failed or
+cases are incomplete; the `Trials:` and `Case` lines, or the receipt, say which.
 
 ### Live eval runs
 

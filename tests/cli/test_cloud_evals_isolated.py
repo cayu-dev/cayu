@@ -493,7 +493,7 @@ def test_runs_show_says_a_killed_runner_left_no_trial_and_why(
     cloud.receipt = _KILLED_RECEIPT
     assert _eval(capsys, *_run(tmp_path, "--no-wait"))[0] == 0
     cloud.evaluations["evl_1"]["status"] = "completed"
-    assert main(["cloud", "eval", "runs", "show", "--application", _AGENT, "evl_1"]) == 0
+    assert main(["cloud", "eval", "runs", "show", "--application", _AGENT, "evl_1"]) == 2
     assert capsys.readouterr().out.splitlines() == [
         "Evaluation evl_1: completed, no trial produced a result",
         "Cases: none",
@@ -503,10 +503,68 @@ def test_runs_show_says_a_killed_runner_left_no_trial_and_why(
         "  cli_log cli.log: empty",
         "Ran on: example-microvm, Cayu 9.9.0",
     ]
-    # The JSON answer is Cloud's receipt as it came.
+    # The JSON answer is Cloud's receipt as it came, with the same exit status.
     code, shown, _ = _eval(capsys, "runs", "show", "--application", _AGENT, "evl_1")
-    assert code == 0, shown
+    assert code == 2, shown
+    assert shown["ok"] is True
     assert shown["result"]["receipt"] == _KILLED_RECEIPT
+
+
+_PARTIAL_RECEIPT = _runner_receipt(
+    _runner_result(1, 0), _runner_result(2, -15, timed_out=True), requested=2, elapsed=9_000
+)
+_SCORED_NOTHING_RECEIPT = {
+    **_RECEIPT,
+    "case_facts": [],
+    "metrics": {},
+    "execution": {"infrastructure_attempt_count": 2, "scientific_trial_count": 0},
+    "trials_finished": 2,
+    "trials_requested": 2,
+}
+
+
+@pytest.mark.parametrize(
+    ("status", "receipt", "exit_status"),
+    [
+        # Still going: nothing to judge yet.
+        ("running", _KILLED_RECEIPT, 0),
+        ("cancelling", _KILLED_RECEIPT, 0),
+        # Completed with a result, from every trial or from some of them.
+        ("completed", _RECEIPT, 0),
+        ("completed", _runner_receipt(_runner_result(1, 0), requested=1, elapsed=9_000), 0),
+        ("completed", _PARTIAL_RECEIPT, 0),
+        ("completed", _INCOMPLETE_RECEIPT, 0),
+        # Ended without a result, as `eval run` exits for a failed or cancelled run.
+        ("completed", _KILLED_RECEIPT, 2),
+        ("completed", _SCORED_NOTHING_RECEIPT, 2),
+        ("failed", _RECEIPT, 2),
+        ("cancelled", _RECEIPT, 2),
+    ],
+)
+def test_runs_show_exits_2_once_a_run_ended_without_a_result_in_either_format(
+    tmp_path: Path,
+    cloud: _EvaluationsCloud,
+    capsys: pytest.CaptureFixture[str],
+    status: str,
+    receipt: dict[str, Any],
+    exit_status: int,
+) -> None:
+    cloud.receipt = receipt
+    # Cloud's fake never moves the run on by itself here.
+    cloud.polls = 1_000
+    assert _eval(capsys, *_run(tmp_path, "--no-wait"))[0] == 0
+    cloud.evaluations["evl_1"]["status"] = status
+    show = ("runs", "show", "--application", _AGENT, "evl_1")
+    assert main(["cloud", "eval", *show]) == exit_status
+    assert capsys.readouterr().out.startswith(f"Evaluation evl_1: {status}")
+    code, shown, _ = _eval(capsys, *show)
+    assert code == exit_status, shown
+    assert shown["ok"] is True
+    assert shown["result"]["run"]["status"] == status
+    if status in {"completed", "failed", "cancelled"}:
+        assert shown["result"]["receipt"] == receipt
+    else:
+        assert shown["result"]["receipt"] is None
 
 
 def test_a_timed_out_runner_is_named_beside_the_trials_that_produced_a_result() -> None:
