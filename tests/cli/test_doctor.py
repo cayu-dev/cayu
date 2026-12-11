@@ -988,6 +988,39 @@ def test_child_lifetime_guard_covers_interpreter_shutdown(tmp_path: Path) -> Non
         process.close()
 
 
+def test_publication_children_import_no_project_boot_modules() -> None:
+    # A spawned child imports its target's module before the target runs, while
+    # the publication and reconciliation deadlines already count. Read the
+    # modules a fresh interpreter loads rather than timing anything.
+    entries = (
+        doctor_cli._bounded_process_entry,
+        doctor_cli._doctor_publisher_entry,
+        doctor_cli._doctor_staging_reconciliation_entry,
+    )
+    imports = "".join(f"import {module}\n" for module in sorted({e.__module__ for e in entries}))
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"{imports}import json, sys\nprint(json.dumps(sorted(sys.modules)))",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+    )
+    loaded = set(json.loads(completed.stdout))
+
+    assert "cayu.cli.doctor" not in loaded
+    assert not loaded & {
+        "cayu.applications",
+        "cayu.evals.store",
+        "cayu.project_control_plane",
+        "cayu.sessions.store",
+        "cayu.storage.sqlite",
+    }
+
+
 def test_worker_rejects_payload_when_process_requires_forced_teardown() -> None:
     report = _run_bounded_worker(
         None,

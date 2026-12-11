@@ -22,7 +22,7 @@ from enum import StrEnum
 from functools import partial
 from importlib import metadata
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Annotated, Any, Literal, Protocol, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, TypeAlias, TypeVar, cast
 
 from pydantic import (
     BaseModel,
@@ -37,13 +37,11 @@ from pydantic import (
 )
 
 from cayu._version import package_version
-from cayu.applications import CayuApp
 from cayu.environments.lifecycle import (
     EnvironmentLifecyclePolicy,
     EnvironmentLifecycleProgress,
     environment_lifecycle_progress_from_event,
 )
-from cayu.evals.store import EvalStore
 from cayu.events import EventType
 from cayu.runtime.checks import ProjectCheckReport
 from cayu.runtime.manifest import AppManifest
@@ -56,13 +54,19 @@ from cayu.sessions.cleanup import (
     RecoveryCleanupSupervisorSnapshot,
 )
 from cayu.sessions.event_queries import EventOrder, EventQuery, EventQueryResultTooLarge
-from cayu.sessions.store import SessionStore
 from cayu.sessions.summaries import SessionOperationalSnapshot
 from cayu.tasks.queries import TaskOperationalSnapshot
 from cayu.workspaces.branches import (
     WorkspaceBranchCapabilities,
     WorkspaceBranchLifecycleSummary,
 )
+
+if TYPE_CHECKING:
+    # The application and its stores are only collected from, never built here.
+    # Importing them costs seconds, and Doctor's publication child imports this
+    # module only to validate and write an archive under its own deadline.
+    from cayu.applications import CayuApp
+    from cayu.evals.store import EvalStore
 
 SUPPORT_BUNDLE_SCHEMA_VERSION = "1"
 SUPPORT_BUNDLE_COMMAND_VERSION = "1"
@@ -1427,6 +1431,8 @@ async def _collect_manifest(context: SupportBundleContext) -> SupportCollectorOu
 
 
 async def _collect_stores(context: SupportBundleContext) -> SupportCollectorOutput:
+    from cayu.sessions.store import SessionStore
+
     app = context.app
     manifest = context.manifest
     session_store = app.session_store

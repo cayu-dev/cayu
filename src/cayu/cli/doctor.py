@@ -16,6 +16,15 @@ from multiprocessing.process import BaseProcess
 
 from cayu._validation import require_clean_nonblank, require_unicode_scalar_text
 from cayu.cli._doctor_arguments import add_doctor_parser as add_doctor_parser
+from cayu.cli._doctor_processes import (
+    _SELF_DEADLINE_EXIT_CODE as _SELF_DEADLINE_EXIT_CODE,
+)
+from cayu.cli._doctor_processes import (
+    _bounded_process_entry,
+    _doctor_publisher_entry,
+    _doctor_staging_reconciliation_entry,
+    _silence_worker_side_channels,
+)
 from cayu.cli.check import build_project_check_report
 from cayu.cli.diagnostics import read_authorization
 from cayu.cli.project import (
@@ -44,12 +53,10 @@ from cayu.support_bundles import (
     SupportBundleReport,
     SupportCollectorResult,
     builtin_support_collectors,
-    cleanup_support_bundle_staging,
     collect_support_bundle,
     encode_support_bundle,
     minimal_support_bundle_report,
     support_bundle_staging_name,
-    write_support_bundle_atomic,
 )
 
 _EXIT_BY_OUTCOME = {
@@ -66,7 +73,6 @@ _PROCESS_TEARDOWN_RESERVE_SECONDS = (
     + _PROCESS_KILL_SECONDS
     + 1.0
 )
-_SELF_DEADLINE_EXIT_CODE = 124
 
 
 def run_doctor(args: argparse.Namespace) -> int:
@@ -211,25 +217,6 @@ def _sigterm_cleanup_boundary():
         signal.signal(sigterm, previous)
 
 
-def _bounded_process_entry(
-    lifetime_seconds: float,
-    entry: Callable[..., None],
-    *args: object,
-) -> None:
-    """Give an owned child a deadline that survives loss of its parent."""
-
-    def expire() -> None:
-        os._exit(_SELF_DEADLINE_EXIT_CODE)
-
-    watchdog = threading.Timer(lifetime_seconds, expire)
-    watchdog.daemon = True
-    watchdog.start()
-    # Leave the daemon watchdog armed after the entry returns. Project code can
-    # start a non-daemon thread that holds the child in interpreter shutdown;
-    # the process lifetime, not only the target call, is the bounded resource.
-    entry(*args)
-
-
 def _bounded_process_join_timeout(
     timeout_seconds: float,
     *,
@@ -349,14 +336,6 @@ def _run_bounded_publisher(
     return published
 
 
-def _doctor_publisher_entry(path: str, payload: bytes, temporary_name: str) -> None:
-    _silence_worker_side_channels()
-    try:
-        write_support_bundle_atomic(path, payload, _temporary_name=temporary_name)
-    except BaseException:
-        raise SystemExit(1) from None
-
-
 def _run_bounded_staging_reconciliation(
     path: str | os.PathLike[str],
     temporary_name: str,
@@ -404,14 +383,6 @@ def _run_bounded_staging_reconciliation(
                 with suppress(ValueError):
                     process.close()
     return not deadline_elapsed and settled and exitcode == 0
-
-
-def _doctor_staging_reconciliation_entry(path: str, temporary_name: str) -> None:
-    _silence_worker_side_channels()
-    try:
-        cleanup_support_bundle_staging(path, temporary_name)
-    except BaseException:
-        raise SystemExit(1) from None
 
 
 def _validate_session_selectors(sessions: tuple[str, ...]) -> str | None:
@@ -559,18 +530,6 @@ def _doctor_worker_entry(
             pass
     finally:
         connection.close()
-
-
-def _silence_worker_side_channels() -> None:
-    descriptor = os.open(os.devnull, os.O_WRONLY)
-    try:
-        os.dup2(descriptor, 1)
-        os.dup2(descriptor, 2)
-    finally:
-        if descriptor not in {1, 2}:
-            os.close(descriptor)
-    sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
-    sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
 
 
 def _collect_project_report(
