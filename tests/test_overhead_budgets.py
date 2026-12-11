@@ -78,24 +78,24 @@ if TYPE_CHECKING:
 # events            events the session stores
 BUDGETS: dict[str, dict[str, int]] = {
     # One tool call on a bound brokered coding sandbox.
-    "read_file whole": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 27},
-    "read_file byte page": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 27},
-    "read_file line range": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 32},
-    "read_file several files": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 36},
-    "write_file create": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 27},
-    "edit_file": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 32},
+    "read_file whole": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 28},
+    "read_file byte page": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 28},
+    "read_file line range": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 33},
+    "read_file several files": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 37},
+    "write_file create": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 28},
+    "edit_file": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 33},
     # The same calls through the invocation workspace handle the Runtime gives tools,
     # with no secret in scope.
     "read_file line range under the Runtime": {
         "sandbox_commands": 1,
         "broker_requests": 2,
-        "command_kib": 32,
+        "command_kib": 33,
     },
-    "edit_file under the Runtime": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 32},
+    "edit_file under the Runtime": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 33},
     "search_text": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 1},
     "search_text with path": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 2},
     "search_text with glob": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 2},
-    "list_files": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 54},
+    "list_files": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 55},
     "exec_command": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 1},
     # Setup of the generated source tree (_SOURCE_FILES files, _SOURCE_BYTES bytes),
     # then copy-back of the two files the tool calls changed.
@@ -103,12 +103,12 @@ BUDGETS: dict[str, dict[str, int]] = {
     "sandbox setup": {
         "sandbox_commands": 3,
         "broker_requests": 7,
-        "command_kib": 109,
+        "command_kib": 110,
         "archive_uploads": 1,
         "upload_kib": 460,
         "target_cleans": 1,
     },
-    "sandbox copy-back": {"sandbox_commands": 3, "broker_requests": 8, "command_kib": 161},
+    "sandbox copy-back": {"sandbox_commands": 3, "broker_requests": 8, "command_kib": 164},
     # The next session on the same factory with BrokeredSandboxReuse, after one
     # source file changed: it takes the sandbox the first session left, resets
     # its workspace to the source and copies in only the changed file.
@@ -116,7 +116,7 @@ BUDGETS: dict[str, dict[str, int]] = {
     "reused sandbox setup": {
         "sandbox_commands": 4,
         "broker_requests": 9,
-        "command_kib": 116,
+        "command_kib": 117,
         "archive_uploads": 1,
         "upload_kib": 10,
         "target_cleans": 1,

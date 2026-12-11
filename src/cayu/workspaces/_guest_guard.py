@@ -398,23 +398,44 @@ def read_all(fd):
         chunks.append(chunk)
 
 
+def lock_file_is_path(lock_fd, lock_path):
+    opened = os.fstat(lock_fd)
+    try:
+        current = os.stat(lock_path)
+    except FileNotFoundError:
+        return False
+    return (opened.st_dev, opened.st_ino) == (current.st_dev, current.st_ino)
+
+
 @contextlib.contextmanager
 def workspace_path_lock(root_fd, rel_path):
+    # Mirrors the host lock's remove_on_release.
     root_info = os.fstat(root_fd)
     normalized_path = unicodedata.normalize("NFC", rel_path.replace("\\", "/")).casefold()
     identity = f"{root_info.st_dev}:{root_info.st_ino}\0{normalized_path}".encode()
     lock_name = hashlib.sha256(identity).hexdigest()
     lock_root = os.path.join(tempfile.gettempdir(), "cayu-workspace-locks")
     os.makedirs(lock_root, mode=0o700, exist_ok=True)
-    lock_fd = os.open(
-        os.path.join(lock_root, lock_name),
-        os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0),
-        0o600,
-    )
+    lock_path = os.path.join(lock_root, lock_name)
+    lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+    lock_fd = os.open(lock_path, lock_flags, 0o600)
+    acquired = False
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        while not lock_file_is_path(lock_fd, lock_path):
+            stale_fd = lock_fd
+            lock_fd = os.open(lock_path, lock_flags, 0o600)
+            os.close(stale_fd)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        acquired = True
         yield
     finally:
+        if acquired:
+            try:
+                if lock_file_is_path(lock_fd, lock_path):
+                    os.unlink(lock_path)
+            except OSError:
+                pass
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
 

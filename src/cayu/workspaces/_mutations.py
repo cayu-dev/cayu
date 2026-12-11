@@ -105,6 +105,8 @@ def workspace_path_lock(root: Path, relative_path: str) -> Iterator[None]:
         root,
         relative_path,
         lock_directory_name="cayu-workspace-locks",
+        # The guest guard takes these same files with the same identity check.
+        remove_on_release=True,
     ):
         yield
 
