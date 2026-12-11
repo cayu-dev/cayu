@@ -880,6 +880,8 @@ from cayu.evals.objectives import SAMPLED_REVIEW_RATE_MAX_BPS as SAMPLED_REVIEW_
 from cayu.evals.objectives import ApprovalRulesV1 as ApprovalRulesV1
 from cayu.evals.objectives import CorrectnessFloorV1 as CorrectnessFloorV1
 from cayu.evals.objectives import CostTargetV1 as CostTargetV1
+from cayu.evals.objectives import HeldOutSplitV1 as HeldOutSplitV1
+from cayu.evals.objectives import HostScorerV1 as HostScorerV1
 from cayu.evals.objectives import MandatoryControlV1 as MandatoryControlV1
 from cayu.evals.objectives import MutableSurfacesV1 as MutableSurfacesV1
 from cayu.evals.objectives import ObjectiveTargetsV1 as ObjectiveTargetsV1

@@ -265,6 +265,27 @@ edit. Name at least one of `eval_targets` (the `module:attribute` form of
 `eval_targets`. `evaluator_only_paths` lists material a candidate must never
 see, such as reference answers.
 
+An eval target can also name a host scorer and a held-out split. The scorer
+decides each case in the evaluator's process from what the agent's run
+recorded, so a candidate never grades itself; the split names the sealed cases a
+change is accepted on, and every other case is for development. Each key is one
+of `eval_targets`, and `withheld` files and the `split` must lie under
+`evaluator_only_paths`. The scorer's module is protected like an eval target's:
+
+```toml
+[tool.cayu.improvement]
+objectives = "cayu-objectives.toml"
+eval_targets = ["evals.agent:build_eval"]
+evaluator_only_paths = ["evals/private"]
+
+[tool.cayu.improvement.host_scorers."evals.agent:build_eval"]
+entry_point = "evals.agent_scorer:build_scorer"   # returns the checks per case id
+withheld = ["evals/private/answers.json"]
+
+[tool.cayu.improvement.held_out."evals.agent:build_eval"]
+split = "evals/private/held-out.toml"
+```
+
 A minimal objectives file, with the optional parts commented out:
 
 ```toml

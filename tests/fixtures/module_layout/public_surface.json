@@ -1900,6 +1900,8 @@
           "ApprovalRulesV1",
           "CorrectnessFloorV1",
           "CostTargetV1",
+          "HeldOutSplitV1",
+          "HostScorerV1",
           "MandatoryControlV1",
           "MutableSurfacesV1",
           "ObjectiveTargetsV1",

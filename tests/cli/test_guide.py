@@ -187,11 +187,19 @@ def test_objectives_guide_examples_parse_as_cloud_compass_reads_them(capsys) -> 
     assert main(["guide", "evals-production#objectives-for-compass"]) == 0
     section = capsys.readouterr().out
     assert section.startswith("## Objectives for Compass")
-    declaration, objectives = re.findall(r"```toml\n(.*?)```", section, re.DOTALL)
+    declaration, scored, objectives = re.findall(r"```toml\n(.*?)```", section, re.DOTALL)
 
     improvement = tomllib.loads(declaration)["tool"]["cayu"]["improvement"]
     config = ProjectImprovementConfigV1.model_validate(improvement)
     assert config.objectives == "cayu-objectives.toml"
+    scored_config = ProjectImprovementConfigV1.model_validate(
+        tomllib.loads(scored)["tool"]["cayu"]["improvement"]
+    )
+    assert (
+        list(scored_config.host_scorers)
+        == list(scored_config.held_out)
+        == ["evals.agent:build_eval"]
+    )
     # Compass parses the objectives text with the runtime's own parser.
     parsed = project_objectives_from_toml(objectives)
     assert [entry.suite_id for entry in parsed.correctness_floor] == ["agent-output"]

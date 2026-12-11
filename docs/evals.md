@@ -475,6 +475,41 @@ edits but not hidden: they are development evals a candidate may read. Cases tha
 must stay unseen belong in `evaluator_only_paths`, a benchmark package, or the
 evaluator's own sealed cohorts.
 
+Two optional tables, keyed by one of the declared `eval_targets`, keep the
+grading and the sealed cases of that target out of a candidate's reach:
+
+```toml
+[tool.cayu.improvement]
+objectives = "cayu-objectives.toml"
+eval_targets = ["evals.questions:build_eval"]
+evaluator_only_paths = ["evals/private"]
+
+[tool.cayu.improvement.host_scorers."evals.questions:build_eval"]
+entry_point = "evals.answer_scorer:build_scorer"
+withheld = ["evals/private/answers.json", "evals/private/held-out.toml"]
+
+[tool.cayu.improvement.held_out."evals.questions:build_eval"]
+split = "evals/private/held-out.toml"
+```
+
+- `host_scorers` names, per eval target, a scorer that decides every case of that
+  target in the evaluator's own process, outside the process of the agent being
+  evaluated, from what the agent's run recorded, so a candidate never grades
+  itself. `entry_point` uses the `module:attribute` form and names a callable that
+  returns, per case ID, the `cayu.evals` assertions for that case. Its module is
+  protected like an eval target's. `withheld` lists the files it reads that the
+  evaluated agent must not, such as reference answers.
+- `held_out` names, per eval target, the file (`split`) listing the target's
+  sealed cases; every other case is a development case. An improvement run
+  searches on development cases and accepts a change only on the sealed ones. The
+  Runtime checks the path, not the file's contents.
+
+Each key must be one of `eval_targets`, and every `withheld` file and `split`
+must lie under one of `evaluator_only_paths`, since those are the paths kept from
+a candidate. Unknown keys in an entry are rejected. Neither table is required;
+an empty one is left out of the serialized table, so it does not change the
+declaration fingerprint.
+
 The objectives live in their own file rather than in `pyproject.toml`, so they are
 easy to keep outside every candidate's mutable paths. The file is TOML with a
 schema defined by `ProjectObjectivesV1`:
@@ -549,6 +584,8 @@ Each part is usable on its own and exported from `cayu.evals`:
   `project_improvement_fingerprint(config, objectives)` the identity of the whole
   declaration;
 - `ProjectImprovementConfigV1` validates a `[tool.cayu.improvement]` table;
+- `HostScorerV1` and `HeldOutSplitV1` validate one entry of its `host_scorers` and
+  `held_out` tables;
 - `load_project_improvement(root)` reads `root/pyproject.toml` only, and
   `discover_project_improvement(start)` searches upward the way `cayu eval run`
   does, stopping at the nearest `pyproject.toml` whose `[tool.cayu]` declares
@@ -571,6 +608,8 @@ rejects a body path that overlaps a protected path (ignoring letter case, Unicod
 normalization and, as Windows does, trailing dots and spaces), rejects symbolic
 links inside body and protected directories, and requires each correctness-floor
 suite to appear in a declared corpus or package.
+It also requires withheld files to exist, each held-out split to be a file, and
+each host scorer's module to be found inside the project, as for eval targets.
 It never imports project code, so when `eval_targets` are declared, floor suites
 missing from the static evals are assumed to come from those targets. Project
 paths may not contain symbolic links or leave the project.

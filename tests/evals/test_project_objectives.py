@@ -9,6 +9,8 @@ import pytest
 
 from cayu.evals import (
     PROJECT_OBJECTIVES_MAX_BYTES,
+    HeldOutSplitV1,
+    HostScorerV1,
     MandatoryControlV1,
     ProjectImprovementConfigV1,
     ProjectImprovementError,
@@ -16,11 +18,13 @@ from cayu.evals import (
     discover_project_improvement,
     load_project_improvement,
     load_project_objectives,
+    project_improvement_document,
     project_improvement_fingerprint,
     project_objectives_fingerprint,
     project_objectives_from_toml,
     validate_project_improvement,
 )
+from cayu.evals.objectives import _MAX_ENTRIES
 
 _EXAMPLE = Path(__file__).resolve().parents[2] / "examples" / "improvement_objectives"
 
@@ -616,3 +620,186 @@ def test_loader_rejects_missing_invalid_and_symlinked_objectives(tmp_path: Path)
             pytest.skip("symbolic links are unavailable")
         with pytest.raises(ProjectImprovementError, match="symbolic links"):
             load_project_improvement(root)
+
+
+# The example's declaration fingerprint before host scorers and held-out splits
+# existed: declaring neither must not change it.
+_EXAMPLE_DECLARATION_FINGERPRINT = (
+    "sha256:753770ae4ef0a99a4d56f84ca3b46e4cce0b21644824f2d1ef7f0cc4ad2b3336"
+)
+
+_SCORED_TABLES = """
+[tool.cayu.improvement.host_scorers."evals.questions:build_eval"]
+entry_point = "evals.answer_scorer:build_scorer"
+withheld = ["evals/reference/answers.json", "evals/reference/held-out.toml"]
+
+[tool.cayu.improvement.held_out."evals.questions:build_eval"]
+split = "evals/reference/held-out.toml"
+"""
+
+
+def _scored_project(tmp_path: Path) -> Path:
+    root = _project(tmp_path)
+    for name in ("questions.py", "answer_scorer.py"):
+        (root / "evals" / name).write_text("def build(): ...\n", encoding="utf-8")
+    for name in ("answers.json", "held-out.toml"):
+        (root / "evals" / "reference" / name).write_text("{}\n", encoding="utf-8")
+    _rewrite(
+        root / "pyproject.toml",
+        "corpora =",
+        'eval_targets = ["evals.questions:build_eval"]\ncorpora =',
+    )
+    with (root / "pyproject.toml").open("a", encoding="utf-8") as stream:
+        stream.write(_SCORED_TABLES)
+    return root
+
+
+def test_a_declaration_without_scorers_or_splits_keeps_its_fingerprint() -> None:
+    declaration = load_project_improvement(_EXAMPLE)
+
+    assert declaration.config.host_scorers == {}
+    assert declaration.config.held_out == {}
+    assert declaration.declaration_fingerprint == _EXAMPLE_DECLARATION_FINGERPRINT
+    assert sorted(project_improvement_document(declaration)["improvement"]) == [
+        "benchmark_packages",
+        "corpora",
+        "eval_targets",
+        "evaluator_only_paths",
+        "objectives",
+    ]
+
+
+def test_host_scorers_and_held_out_splits_are_declared_per_eval_target(tmp_path: Path) -> None:
+    root = _scored_project(tmp_path)
+    pyproject = root / "pyproject.toml"
+
+    declaration = load_project_improvement(root)
+
+    assert declaration.config.host_scorers == {
+        "evals.questions:build_eval": HostScorerV1(
+            entry_point="evals.answer_scorer:build_scorer",
+            withheld=("evals/reference/answers.json", "evals/reference/held-out.toml"),
+        )
+    }
+    assert declaration.config.held_out == {
+        "evals.questions:build_eval": HeldOutSplitV1(split="evals/reference/held-out.toml")
+    }
+    # The scorer's module is protected like an eval target's.
+    assert declaration.protected_paths[-2:] == ("evals/questions.py", "evals/answer_scorer.py")
+    assert validate_project_improvement(declaration) == ()
+    assert project_improvement_document(declaration)["improvement"]["held_out"] == {
+        "evals.questions:build_eval": {"split": "evals/reference/held-out.toml"}
+    }
+
+    # The tables are part of the declaration; withheld order is not.
+    without = load_project_improvement(_project(tmp_path / "plain"))
+    assert declaration.declaration_fingerprint != without.declaration_fingerprint
+    _rewrite(
+        pyproject,
+        '["evals/reference/answers.json", "evals/reference/held-out.toml"]',
+        '["evals/reference/held-out.toml", "evals/reference/answers.json"]',
+    )
+    assert load_project_improvement(root).declaration_fingerprint == (
+        declaration.declaration_fingerprint
+    )
+    _rewrite(pyproject, "build_scorer", "build_other_scorer")
+    assert load_project_improvement(root).declaration_fingerprint != (
+        declaration.declaration_fingerprint
+    )
+
+    # Like eval target modules, file contents are not in the declaration fingerprint.
+    _rewrite(pyproject, "build_other_scorer", "build_scorer")
+    (root / "evals" / "answer_scorer.py").write_text("def other(): ...\n", encoding="utf-8")
+    (root / "evals" / "reference" / "answers.json").write_text("[]\n", encoding="utf-8")
+    assert load_project_improvement(root).declaration_fingerprint == (
+        declaration.declaration_fingerprint
+    )
+
+
+_SCORED = {
+    "objectives": "o.toml",
+    "eval_targets": ["evals.questions:build_eval"],
+    "evaluator_only_paths": ["evals/private"],
+}
+
+
+@pytest.mark.parametrize(
+    ("tables", "message"),
+    [
+        ({"host_scorers": {"evals.other:build": {"entry_point": "s:b"}}}, "not one of"),
+        ({"held_out": {"evals.other:build": {"split": "evals/private/h.toml"}}}, "not one of"),
+        ({"host_scorers": {"evals.questions:build_eval": {"entry_point": "s"}}}, "module:attr"),
+        (
+            {"host_scorers": {"evals.questions:build_eval": {"entry_point": "s:b", "x": 1}}},
+            "Extra inputs",
+        ),
+        ({"held_out": {"evals.questions:build_eval": {"split": "x", "y": 1}}}, "Extra inputs"),
+        ({"held_out": {"evals.questions:build_eval": {}}}, "split"),
+        (
+            {
+                "host_scorers": {
+                    "evals.questions:build_eval": {"entry_point": "s:b", "withheld": "a"}
+                }
+            },
+            "ordered array",
+        ),
+        (
+            {
+                "host_scorers": {
+                    "evals.questions:build_eval": {
+                        "entry_point": "s:b",
+                        "withheld": ["evals/private/a", "Evals/Private/A"],
+                    }
+                }
+            },
+            "ignoring case",
+        ),
+        ({"held_out": {"evals.questions:build_eval": {"split": "../h.toml"}}}, "project-relative"),
+        (
+            {
+                "host_scorers": {
+                    "evals.questions:build_eval": {"entry_point": "s:b", "withheld": ["a"]}
+                }
+            },
+            "`withheld` a must lie under one of `evaluator_only_paths`",
+        ),
+        (
+            {"held_out": {"evals.questions:build_eval": {"split": "evals/privateer/h.toml"}}},
+            "`split` evals/privateer/h.toml must lie under one of `evaluator_only_paths`",
+        ),
+        (
+            {"held_out": {"evals.questions:build_eval": {"split": "evals/Private/h.toml"}}},
+            "`split` evals/Private/h.toml must lie under one of `evaluator_only_paths`",
+        ),
+        (
+            {
+                "held_out": {
+                    f"m:t{n}": {"split": "evals/private/h"} for n in range(_MAX_ENTRIES + 1)
+                }
+            },
+            f"at most {_MAX_ENTRIES} items",
+        ),
+    ],
+)
+def test_improvement_table_rejects_invalid_scorers_and_splits(tables: dict, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        ProjectImprovementConfigV1.model_validate({**_SCORED, **tables})
+
+
+def test_validator_reports_missing_scorer_modules_withheld_files_and_splits(
+    tmp_path: Path,
+) -> None:
+    root = _scored_project(tmp_path)
+    (root / "evals" / "answer_scorer.py").unlink()
+    (root / "evals" / "reference" / "answers.json").unlink()
+    (root / "evals" / "reference" / "held-out.toml").unlink()
+    (root / "evals" / "reference" / "held-out.toml").mkdir()
+
+    problems = validate_project_improvement(load_project_improvement(root))
+
+    assert problems == (
+        "withheld file evals/reference/answers.json does not exist.",
+        "held-out split evals/reference/held-out.toml is not a file.",
+        "host scorer for evals.questions:build_eval evals.answer_scorer:build_scorer cannot be "
+        "found, so it cannot be protected.",
+    )

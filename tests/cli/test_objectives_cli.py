@@ -114,3 +114,19 @@ def test_objectives_validate_refuses_to_overwrite_an_input(tmp_path: Path, capsy
     assert main(["objectives", "validate", str(bare), "--json", "--output", str(pyproject)]) == 2
     assert pyproject.read_text(encoding="utf-8") == '[tool.cayu]\nfactory = "app:build_app"\n'
     assert "--output must not overwrite" in json.loads(capsys.readouterr().out)["error"]["message"]
+
+
+def test_objectives_validate_reports_scorers_and_splits_for_undeclared_targets(
+    tmp_path: Path, capsys
+) -> None:
+    root = tmp_path / "project"
+    shutil.copytree(_EXAMPLE, root)
+    with (root / "pyproject.toml").open("a", encoding="utf-8") as stream:
+        stream.write('\n[tool.cayu.improvement.held_out."evals.questions:build_eval"]\n')
+        stream.write('split = "evals/reference/held-out.toml"\n')
+
+    assert main(["objectives", "validate", str(root)]) == 2
+    assert (
+        "`held_out` names evals.questions:build_eval, which is not one of `eval_targets`."
+        in capsys.readouterr().err
+    )

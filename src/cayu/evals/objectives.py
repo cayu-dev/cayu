@@ -110,6 +110,23 @@ def _paths_overlap(first: str, second: str) -> bool:
     return left[:shorter] == right[:shorter]
 
 
+def _path_within(path: str, directory: str) -> bool:
+    # Literal components: folding case would accept a path in a sibling directory that
+    # differs only in case, which a case-sensitive filesystem keeps apart.
+    inner = PurePosixPath(path).parts
+    outer = PurePosixPath(directory).parts
+    return inner[: len(outer)] == outer
+
+
+def _module_attribute(value: str, field_name: str) -> str:
+    _bounded_durable_text(
+        value, field_name, max_chars=_MAX_EVAL_TARGET_CHARS, nonblank=True, clean=True
+    )
+    if _EVAL_TARGET_PATTERN.fullmatch(value) is None:
+        raise ValueError(f"`{field_name}` must use module:attribute syntax.")
+    return value
+
+
 class CorrectnessFloorV1(_PortableModel):
     """One suite whose compared results must not regress on the named dimensions.
 
@@ -337,6 +354,55 @@ def load_project_objectives(path: str | Path) -> ProjectObjectivesV1:
     return project_objectives_from_toml(source)
 
 
+class HostScorerV1(_PortableModel):
+    """The scorer that decides every case of one eval target in the evaluator's process.
+
+    It runs outside the process of the agent being evaluated and judges what the
+    agent's run recorded, so a candidate never grades itself. ``entry_point`` is a
+    ``module:attribute`` callable that returns the checks for each case ID.
+    ``withheld`` lists files the scorer reads, such as reference answers; each must
+    lie under an evaluator-only path so it stays out of the evaluated agent's tree.
+    """
+
+    entry_point: StrictStr
+    withheld: tuple[StrictStr, ...] = Field(default=(), max_length=_MAX_ENTRIES)
+
+    @field_validator("entry_point")
+    @classmethod
+    def validate_entry_point(cls, value: str, info) -> str:
+        return _module_attribute(value, info.field_name)
+
+    @field_validator("withheld", mode="before")
+    @classmethod
+    def validate_withheld_order(cls, value: object, info) -> object:
+        return _ordered_sequence_input(value, info.field_name)
+
+    @field_validator("withheld")
+    @classmethod
+    def validate_withheld(cls, value: tuple[str, ...], info) -> tuple[str, ...]:
+        return tuple(sorted(_unique_paths(value, info.field_name)))
+
+
+class HeldOutSplitV1(_PortableModel):
+    """The file naming one eval target's sealed cases; every other case is a development case.
+
+    An improvement run searches on development cases and accepts a change only on
+    the sealed ones. ``split`` must lie under an evaluator-only path. The Runtime
+    validates this pointer, not the file's contents.
+    """
+
+    split: StrictStr
+
+    @field_validator("split")
+    @classmethod
+    def validate_split(cls, value: str, info) -> str:
+        return _project_path(value, info.field_name)
+
+
+def _empty(value: Mapping[str, object]) -> bool:
+    return not value
+
+
 class ProjectImprovementConfigV1(_PortableModel):
     """The ``[tool.cayu.improvement]`` table of a project's ``pyproject.toml``.
 
@@ -345,6 +411,10 @@ class ProjectImprovementConfigV1(_PortableModel):
     ``benchmark_packages`` are package directories or manifests. Evaluator-only
     paths hold material a candidate must never see, such as reference answers and
     expected states.
+
+    ``host_scorers`` and ``held_out`` are keyed by a declared eval target. Both are
+    left out of the serialized table while empty, so a declaration that uses neither
+    serializes, and is fingerprinted, exactly as one written without them.
     """
 
     objectives: StrictStr
@@ -352,6 +422,12 @@ class ProjectImprovementConfigV1(_PortableModel):
     corpora: tuple[StrictStr, ...] = Field(default=(), max_length=_MAX_ENTRIES)
     benchmark_packages: tuple[StrictStr, ...] = Field(default=(), max_length=_MAX_ENTRIES)
     evaluator_only_paths: tuple[StrictStr, ...] = Field(default=(), max_length=_MAX_ENTRIES)
+    host_scorers: dict[StrictStr, HostScorerV1] = Field(
+        default_factory=dict, max_length=_MAX_ENTRIES, exclude_if=_empty
+    )
+    held_out: dict[StrictStr, HeldOutSplitV1] = Field(
+        default_factory=dict, max_length=_MAX_ENTRIES, exclude_if=_empty
+    )
 
     @field_validator("objectives")
     @classmethod
@@ -369,11 +445,7 @@ class ProjectImprovementConfigV1(_PortableModel):
     @classmethod
     def validate_eval_targets(cls, value: tuple[str, ...], info) -> tuple[str, ...]:
         for target in value:
-            _bounded_durable_text(
-                target, info.field_name, max_chars=_MAX_EVAL_TARGET_CHARS, nonblank=True, clean=True
-            )
-            if _EVAL_TARGET_PATTERN.fullmatch(target) is None:
-                raise ValueError("`eval_targets` entries must use module:attribute syntax.")
+            _module_attribute(target, info.field_name)
         if len(set(value)) != len(value):
             raise ValueError("`eval_targets` must not repeat a target.")
         return tuple(sorted(value))
@@ -385,6 +457,11 @@ class ProjectImprovementConfigV1(_PortableModel):
     def validate_paths(cls, value: tuple[str, ...], info) -> tuple[str, ...]:
         return tuple(sorted(_unique_paths(value, info.field_name)))
 
+    @field_validator("host_scorers", "held_out")
+    @classmethod
+    def validate_per_target(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return dict(sorted(value.items()))
+
     @model_validator(mode="after")
     def validate_evals(self) -> ProjectImprovementConfigV1:
         if not (self.eval_targets or self.corpora or self.benchmark_packages):
@@ -392,6 +469,34 @@ class ProjectImprovementConfigV1(_PortableModel):
                 "[tool.cayu.improvement] must name at least one of eval_targets, corpora, "
                 "or benchmark_packages."
             )
+        for field_name, entries in (
+            ("host_scorers", self.host_scorers),
+            ("held_out", self.held_out),
+        ):
+            for target in entries:
+                if target not in self.eval_targets:
+                    raise ValueError(
+                        f"`{field_name}` names {target}, which is not one of `eval_targets`."
+                    )
+        # Both hold material a candidate must never see, which is what evaluator-only
+        # paths are for, and only those are kept out of the evaluated agent's tree.
+        evaluator_only = (
+            *(
+                ("host_scorers", target, "withheld", path)
+                for target, scorer in self.host_scorers.items()
+                for path in scorer.withheld
+            ),
+            *(
+                ("held_out", target, "split", entry.split)
+                for target, entry in self.held_out.items()
+            ),
+        )
+        for table, target, field_name, path in evaluator_only:
+            if not any(_path_within(path, other) for other in self.evaluator_only_paths):
+                raise ValueError(
+                    f"`{table}` entry for {target}: `{field_name}` {path} must lie under one "
+                    "of `evaluator_only_paths`, so a candidate never sees it."
+                )
         return self
 
 
@@ -497,13 +602,19 @@ def _protected_paths(root: Path, config: ProjectImprovementConfigV1) -> tuple[st
                 *config.evaluator_only_paths,
                 *(
                     path.relative_to(root).as_posix()
-                    for target in config.eval_targets
+                    for target in _python_targets(config)
                     for path in _eval_target_files(root, target)
                     if path.is_relative_to(root)
                 ),
             )
         )
     )
+
+
+def _python_targets(config: ProjectImprovementConfigV1) -> tuple[str, ...]:
+    """Eval targets, then host scorer entry points: the modules the evaluator imports."""
+
+    return (*config.eval_targets, *(scorer.entry_point for scorer in config.host_scorers.values()))
 
 
 @dataclass(frozen=True)
@@ -515,7 +626,8 @@ class ProjectImprovementDeclaration:
     ``protected_paths`` are the project-relative paths that must stay outside every
     mutable surface: ``pyproject.toml``, the objectives file, every declared corpus,
     benchmark package directory and evaluator-only path, and the module file of each
-    eval target found in the checkout. Modules a target imports are not traced.
+    eval target and host scorer found in the checkout. Modules a target imports are
+    not traced. Withheld files and held-out splits lie under an evaluator-only path.
     """
 
     root: Path
@@ -613,7 +725,8 @@ def validate_project_improvement(declaration: ProjectImprovementDeclaration) -> 
     """Check the declaration against the checkout and return every problem found.
 
     Every corpus must be a file and load, every benchmark package must load,
-    evaluator-only and body paths must exist, each eval target's module and enclosing
+    evaluator-only paths, body paths and withheld files must exist, each held-out
+    split must be a file, each eval target's and host scorer's module and enclosing
     packages must be found inside the project so they can be protected, body paths
     must not overlap protected paths, no body or protected directory may contain a
     symbolic link, and each correctness-floor suite must appear in a declared corpus
@@ -667,16 +780,25 @@ def validate_project_improvement(declaration: ProjectImprovementDeclaration) -> 
                 problems.append(f"benchmark package {relative} is invalid: {exc}")
     for relative in config.evaluator_only_paths:
         existing(relative, "evaluator-only path")
-    for target in config.eval_targets:
+    for scorer in config.host_scorers.values():
+        for relative in scorer.withheld:
+            existing(relative, "withheld file")
+    for entry in config.held_out.values():
+        if (path := existing(entry.split, "held-out split")) is not None and not path.is_file():
+            problems.append(f"held-out split {entry.split} is not a file.")
+    labels = {target: "eval target" for target in config.eval_targets}
+    for owner, scorer in config.host_scorers.items():
+        labels.setdefault(scorer.entry_point, f"host scorer for {owner}")
+    for target, label in labels.items():
         files = _eval_target_files(root, target)
         if not files:
-            problems.append(f"eval target {target} cannot be found, so it cannot be protected.")
+            problems.append(f"{label} {target} cannot be found, so it cannot be protected.")
         for path in files:
             if path.is_relative_to(root):
-                existing(path.relative_to(root).as_posix(), f"eval target {target} module")
+                existing(path.relative_to(root).as_posix(), f"{label} {target} module")
             else:
                 problems.append(
-                    f"eval target {target} imports {path}, which is outside the project, "
+                    f"{label} {target} imports {path}, which is outside the project, "
                     "so it cannot be protected."
                 )
     existing(_PYPROJECT, "project file")
@@ -736,6 +858,8 @@ __all__ = [
     "ApprovalRulesV1",
     "CorrectnessFloorV1",
     "CostTargetV1",
+    "HeldOutSplitV1",
+    "HostScorerV1",
     "MandatoryControlV1",
     "MutableSurfacesV1",
     "ObjectiveTargetsV1",
