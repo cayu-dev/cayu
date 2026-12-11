@@ -1,7 +1,7 @@
 {
   "contextual_pricing_requirements": [],
-  "generated_at": "2026-12-09",
-  "price_book_version": "2026-12-09",
+  "generated_at": "2026-12-11",
+  "price_book_version": "2026-12-11",
   "prices": [
     {
       "aliases": [],
@@ -35,7 +35,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-26",
+            "as_of": "2026-12-11",
             "source": "official",
             "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
           }
@@ -76,7 +76,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-26",
+            "as_of": "2026-12-11",
             "source": "official",
             "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
           }
@@ -159,7 +159,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-26",
+            "as_of": "2026-12-11",
             "source": "official",
             "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
           }
@@ -198,7 +198,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-26",
+            "as_of": "2026-12-11",
             "source": "official",
             "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
           }
@@ -237,7 +237,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-26",
+            "as_of": "2026-12-11",
             "source": "official",
             "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
           }
@@ -278,7 +278,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-26",
+            "as_of": "2026-12-11",
             "source": "official",
             "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
           }
@@ -319,7 +319,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-26",
+            "as_of": "2026-12-11",
             "source": "official",
             "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
           }
@@ -386,7 +386,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-26",
+            "as_of": "2026-12-11",
             "source": "official",
             "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
           }
@@ -735,7 +735,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-26",
+            "as_of": "2026-12-11",
             "source": "official",
             "url": "https://prices.azure.com/api/retail/prices"
           }
@@ -1298,7 +1298,7 @@
             "web_search_per_thousand": "10"
           },
           "provenance": {
-            "as_of": "2026-11-26",
+            "as_of": "2026-12-11",
             "source": "official",
             "url": "https://developers.openai.com/api/docs/pricing.md"
           }
@@ -1381,7 +1381,7 @@
         },
         {
           "effective_from": "2026-09-09",
-          "effective_through": null,
+          "effective_through": "2026-12-10",
           "pricing": {
             "batch": null,
             "cache_write_1h_per_million": null,
@@ -1407,6 +1407,38 @@
           },
           "provenance": {
             "as_of": "2026-11-26",
+            "source": "official",
+            "url": "https://developers.openai.com/api/docs/pricing.md"
+          }
+        },
+        {
+          "effective_from": "2026-12-11",
+          "effective_through": null,
+          "pricing": {
+            "batch": null,
+            "cache_write_1h_per_million": null,
+            "cache_write_5m_per_million": null,
+            "currency": "USD",
+            "standard": [
+              {
+                "cache_read_input_per_million": "0.5",
+                "cache_write_input_per_million": "6.25",
+                "input_per_million": "5",
+                "max_input_tokens": 272000,
+                "output_per_million": "30"
+              },
+              {
+                "cache_read_input_per_million": "1",
+                "cache_write_input_per_million": "12.5",
+                "input_per_million": "10",
+                "max_input_tokens": null,
+                "output_per_million": "45"
+              }
+            ],
+            "web_search_per_thousand": "10"
+          },
+          "provenance": {
+            "as_of": "2026-12-11",
             "source": "official",
             "url": "https://developers.openai.com/api/docs/pricing.md"
           }
@@ -1480,7 +1512,7 @@
             "web_search_per_thousand": "10"
           },
           "provenance": {
-            "as_of": "2026-11-26",
+            "as_of": "2026-12-11",
             "source": "official",
             "url": "https://developers.openai.com/api/docs/pricing.md"
           }
@@ -1566,7 +1598,7 @@
             "web_search_per_thousand": "10"
           },
           "provenance": {
-            "as_of": "2026-11-26",
+            "as_of": "2026-12-11",
             "source": "official",
             "url": "https://developers.openai.com/api/docs/pricing.md"
           }
@@ -1609,7 +1641,7 @@
             "web_search_per_thousand": "10"
           },
           "provenance": {
-            "as_of": "2026-11-26",
+            "as_of": "2026-12-11",
             "source": "official",
             "url": "https://developers.openai.com/api/docs/pricing.md"
           }
@@ -1652,7 +1684,7 @@
             "web_search_per_thousand": "10"
           },
           "provenance": {
-            "as_of": "2026-11-26",
+            "as_of": "2026-12-11",
             "source": "official",
             "url": "https://developers.openai.com/api/docs/pricing.md"
           }
@@ -1695,7 +1727,7 @@
             "web_search_per_thousand": "10"
           },
           "provenance": {
-            "as_of": "2026-11-26",
+            "as_of": "2026-12-11",
             "source": "official",
             "url": "https://developers.openai.com/api/docs/pricing.md"
           }
@@ -1738,7 +1770,7 @@
             "web_search_per_thousand": "10"
           },
           "provenance": {
-            "as_of": "2026-11-25",
+            "as_of": "2026-12-11",
             "source": "official",
             "url": "https://developers.openai.com/api/docs/pricing.md"
           }
