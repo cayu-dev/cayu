@@ -14,11 +14,16 @@ import sys
 import threading
 import time
 import zipfile
+from collections.abc import Callable
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 
 import pytest
+from tests.cli._doctor_child_entries import (
+    _interrupt_parent_worker,
+    _publish_then_lose_acknowledgement,
+)
 
 import cayu.cli.doctor as doctor_cli
 from cayu.cli import _build_parser as _build_cli_parser
@@ -62,16 +67,6 @@ def _write_partial_worker_payload(
     time.sleep(30)
 
 
-def _interrupt_parent_worker(
-    _connection,
-    _target: str | None,
-    _sessions: tuple[str, ...],
-    _request_costs=None,
-) -> None:
-    os.kill(os.getppid(), signal.SIGINT)
-    time.sleep(30)
-
-
 def _block_during_publication(path: str, payload: bytes, temporary_name: str) -> None:
     from cayu.support_bundles import write_support_bundle_atomic
 
@@ -82,17 +77,6 @@ def _block_during_publication(path: str, payload: bytes, temporary_name: str) ->
 
     os.__dict__["fsync"] = block_fsync
     write_support_bundle_atomic(path, payload, _temporary_name=temporary_name)
-
-
-def _publish_then_lose_acknowledgement(
-    path: str,
-    payload: bytes,
-    temporary_name: str,
-) -> None:
-    from cayu.support_bundles import write_support_bundle_atomic
-
-    write_support_bundle_atomic(path, payload, _temporary_name=temporary_name)
-    raise SystemExit(1)
 
 
 def _terminate_parent_during_publication(
@@ -988,15 +972,7 @@ def test_child_lifetime_guard_covers_interpreter_shutdown(tmp_path: Path) -> Non
         process.close()
 
 
-def test_publication_children_import_no_project_boot_modules() -> None:
-    # A spawned child imports its target's module before the target runs, while
-    # the publication and reconciliation deadlines already count. Read the
-    # modules a fresh interpreter loads rather than timing anything.
-    entries = (
-        doctor_cli._bounded_process_entry,
-        doctor_cli._doctor_publisher_entry,
-        doctor_cli._doctor_staging_reconciliation_entry,
-    )
+def _modules_loaded_by_child_entries(*entries: Callable[..., object]) -> set[str]:
     imports = "".join(f"import {module}\n" for module in sorted({e.__module__ for e in entries}))
     completed = subprocess.run(
         [
@@ -1009,7 +985,18 @@ def test_publication_children_import_no_project_boot_modules() -> None:
         check=True,
         timeout=120,
     )
-    loaded = set(json.loads(completed.stdout))
+    return set(json.loads(completed.stdout))
+
+
+def test_publication_children_import_no_project_boot_modules() -> None:
+    # A spawned child imports its target's module before the target runs, while
+    # the publication and reconciliation deadlines already count. Read the
+    # modules a fresh interpreter loads rather than timing anything.
+    loaded = _modules_loaded_by_child_entries(
+        doctor_cli._bounded_process_entry,
+        doctor_cli._doctor_publisher_entry,
+        doctor_cli._doctor_staging_reconciliation_entry,
+    )
 
     assert "cayu.cli.doctor" not in loaded
     assert not loaded & {
@@ -1018,6 +1005,24 @@ def test_publication_children_import_no_project_boot_modules() -> None:
         "cayu.project_control_plane",
         "cayu.sessions.store",
         "cayu.storage.sqlite",
+    }
+
+
+def test_reconciliation_child_imports_no_support_bundle_models() -> None:
+    # Removing a staging file needs no report model. The reconciliation child
+    # must not pay for the manifest, context and request models that validating
+    # an archive pulls in.
+    loaded = _modules_loaded_by_child_entries(
+        doctor_cli._bounded_process_entry,
+        doctor_cli._doctor_staging_reconciliation_entry,
+    )
+
+    assert not loaded & {
+        "cayu.context.base",
+        "cayu.runtime.manifest",
+        "cayu.sessions.requests",
+        "cayu.support_bundles",
+        "pydantic",
     }
 
 

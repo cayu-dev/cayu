@@ -131,6 +131,7 @@ _RELEASE_EXACT_PATHS = {
     "scripts/smoke_built_wheel_doctor.py",
     "scripts/verify_release_state.py",
     "src/cayu/_server_contract_version.py",
+    "src/cayu/_support_bundle_staging.py",
     "src/cayu/runtime/system_diagnostics.py",
     "src/cayu/server/dashboard/THIRD_PARTY_LICENSES.md",
     "src/cayu/support_bundles.py",

@@ -2,8 +2,9 @@
 
 A spawned child imports the module that defines its target before the target
 runs, and the publication and reconciliation deadlines are already counting
-then. This module imports only what writing and cleaning up an archive needs,
-not the project-boot modules `cayu.cli.doctor` imports for its worker.
+then. Every child's target is defined here, so this module imports only what
+cleaning up a staging file needs. The publisher's entry, which validates the
+archive against the report models, lives in `cayu.cli._doctor_publisher`.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import sys
 import threading
 from collections.abc import Callable
 
-from cayu.support_bundles import cleanup_support_bundle_staging, write_support_bundle_atomic
+from cayu._support_bundle_staging import cleanup_support_bundle_staging
 
 _SELF_DEADLINE_EXIT_CODE = 124
 
@@ -35,14 +36,6 @@ def _bounded_process_entry(
     # start a non-daemon thread that holds the child in interpreter shutdown;
     # the process lifetime, not only the target call, is the bounded resource.
     entry(*args)
-
-
-def _doctor_publisher_entry(path: str, payload: bytes, temporary_name: str) -> None:
-    _silence_worker_side_channels()
-    try:
-        write_support_bundle_atomic(path, payload, _temporary_name=temporary_name)
-    except BaseException:
-        raise SystemExit(1) from None
 
 
 def _doctor_staging_reconciliation_entry(path: str, temporary_name: str) -> None:

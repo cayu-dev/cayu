@@ -21,10 +21,10 @@ from cayu.cli._doctor_processes import (
 )
 from cayu.cli._doctor_processes import (
     _bounded_process_entry,
-    _doctor_publisher_entry,
     _doctor_staging_reconciliation_entry,
     _silence_worker_side_channels,
 )
+from cayu.cli._doctor_publisher import _doctor_publisher_entry
 from cayu.cli.check import build_project_check_report
 from cayu.cli.diagnostics import read_authorization
 from cayu.cli.project import (
