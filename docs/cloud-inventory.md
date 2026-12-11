@@ -101,16 +101,30 @@ declared description, effect, approval and source:
 - An MCP tool's own description is sent, without the server instructions Runtime
   adds for the model. Argument schemas are not sent.
 
-Knowledge is limited to what application code registered. An entry is reported
-only when it is active and unexpired, was created by the application
-(`created_by_type=KnowledgeActorType.APP`), has shared visibility (global,
-organization, project or workspace) and was not written by Cayu's curator or
-knowledge maintenance. Model-written memories (whether pending or kept), entries
-people created, per-user, per-session and per-task entries, and pending, archived,
-deleted or expired entries never leave the Runtime. For each reported entry Cloud
-receives its id, title, kind and update time, never its text, previews, labels,
-sources, metadata or author. Registration reads the app's knowledge scope and
-statically registered environments' scopes; it does not elevate them.
+An entry is reported when it is active and unexpired, has shared visibility
+(global, organization, project or workspace) and was not written by Cayu's curator
+or knowledge maintenance, whichever kind of actor created it. An entry a specialist
+(a model) created is reported only when its current revision was activated by a
+person's review approval: its activation receipt records a review approval for that
+exact revision. A specialist's note that automatic governance
+(`KnowledgeGovernanceMode.AUTONOMOUS` or `POLICY_AUTOMATIC`) made active, a later
+revision no review approved, and any model-written entry in a store that keeps no
+activation receipts are never sent, and their lookups are not counted. Pending
+proposals, per-user, per-session and per-task entries, and archived, deleted or
+expired entries never leave the Runtime. For each reported entry Cloud receives its id,
+title, kind, update time and the kind of actor that created it (`created_by`:
+`app`, `user`, `model` or `system`), never its text, previews, labels, sources,
+metadata or who wrote it.
+
+Registration reads the app's knowledge store under the app's knowledge scope, each
+store the app built with `ApplicationStores.knowledge_store_for(scope)` under the
+scope it is bound to, and statically registered environments' stores under theirs;
+it does not elevate them. The app reaches its scoped stores as
+`app.application_stores`, so they are listed only when the `ApplicationStores` was
+handed over in `owned_resources`, and only those built before the app registers
+(at server start). Cloud keys entries by id, so an id found in more than one store
+is reported once, from the first store that holds it, and only that store's
+namespace counts its lookups.
 
 Cloud refuses values over its limits instead of truncating them, so Runtime fits
 the body first: at most 100 specialists, 500 tools and 500 entries (`truncated`

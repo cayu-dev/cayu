@@ -18,6 +18,7 @@ from cayu import AgentSpec, CayuApp, Event, EventType
 from cayu.cloud_inventory import (
     CLOUD_REGISTRY_CONTRACT,
     MAX_BODY_BYTES,
+    MAX_KNOWLEDGE_ENTRIES,
     CloudInventoryConfig,
     CloudInventoryPublisher,
     CloudKnowledge,
@@ -176,7 +177,7 @@ async def _knowledge_app() -> tuple[CayuApp, InMemoryKnowledgeStore]:
     return app, store
 
 
-def test_registration_reports_only_active_shared_knowledge_the_app_registered():
+def test_registration_reports_active_shared_knowledge_whoever_created_it():
     async def scenario():
         app, _ = await _knowledge_app()
         registration = await cloud_registration(app, project_root=Path.cwd(), start_cursor=7)
@@ -185,7 +186,6 @@ def test_registration_reports_only_active_shared_knowledge_the_app_registered():
             SECRET,
             "Alice",
             "kept-memory-canary",
-            "person-canary",
             "user-deleted-title",
             "expired-canary",
             "archived-canary",
@@ -218,9 +218,15 @@ def test_registration_reports_only_active_shared_knowledge_the_app_registered():
         assert tool["effect"] == "external"
         assert body["knowledge"]["available"] is True
         assert body["knowledge"]["truncated"] is False
-        (entry,) = body["knowledge"]["entries"]
+        entries = {entry["id"]: entry for entry in body["knowledge"]["entries"]}
+        # A person's entry is reported with its author's kind. Neither model note is: one
+        # is pending, and no review approved the other.
+        assert {key: entries[key]["created_by"] for key in entries} == {
+            "seed": "app",
+            "person": "user",
+        }
+        entry = entries["seed"]
         assert set(entry) == ENTRY_KEYS
-        assert entry["id"] == "seed"
         assert entry["title"].startswith("Month-end checklist ")
         assert entry["status"] == "active"
         assert entry["created_by"] == "app"
@@ -290,7 +296,11 @@ def test_an_oversized_registration_is_fit_under_cloud_body_limit():
             truncated=False,
             entries=tuple(
                 CloudKnowledgeEntry(
-                    id=f"entry-{number}", title="t" * 300, kind="fact", updated_at=datetime.now(UTC)
+                    id=f"entry-{number}",
+                    title="t" * 300,
+                    kind="fact",
+                    created_by="app",
+                    updated_at=datetime.now(UTC),
                 )
                 for number in range(500)
             ),
@@ -403,6 +413,7 @@ async def _seeded_store() -> InMemoryKnowledgeStore:
             text="m",
             title="memory-title-canary",
             created_by_type=KnowledgeActorType.MODEL,
+            status=KnowledgeStatus.PENDING,
         )
     )
     return store
@@ -427,7 +438,7 @@ def test_usage_counts_registered_tools_and_entries_over_a_window():
             "approved": 1,
             "rejected": 1,
         }
-        # The model's memory isn't registered, so its id never leaves through usage either.
+        # The model's pending note isn't registered, so its id never leaves through usage either.
         assert [(entry["id"], entry["lookups"]) for entry in body["knowledge"]] == [("seed", 1)]
         text = _encode(report).decode()
         for forbidden in ("argument-canary", "result-canary", "memory", "unregistered_tool"):
@@ -1200,6 +1211,373 @@ def test_registration_usage_allowlist_matches_the_fitted_tool_inventory(monkeypa
         assert 0 < len(registration.tools) < 8
         assert len(_encode(registration)) <= 1000
         assert registered.tools == frozenset(tool.name for tool in registration.tools)
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
+_APP_SCOPE = KnowledgeAccessScope.for_namespace("project:app")
+# Admits pending proposals too, so registration's own filter is what leaves them out.
+_POLICY_SCOPE = KnowledgeAccessScope.for_namespace(
+    "project:policies", allowed_statuses=list(KnowledgeStatus)
+)
+
+
+async def _scoped_app(tmp_path: Path, *, handed_over: bool = True):
+    from cayu.storage.application import open_application_stores
+
+    stores = open_application_stores(
+        None, sqlite_path=tmp_path / "cayu.db", knowledge_scope=_APP_SCOPE
+    )
+    assert stores.knowledge_store is not None
+    await stores.knowledge_store.create_entry(
+        KnowledgeEntry(id="app-entry", namespace="project:app", text="a", title="App entry")
+    )
+    policies = stores.knowledge_store_for(_POLICY_SCOPE)
+    await policies.create_entry(
+        KnowledgeEntry(
+            id="refund-policy",
+            namespace="project:policies",
+            text="r",
+            title="Refund policy",
+            created_by_type=KnowledgeActorType.USER,
+        )
+    )
+    await policies.create_entry(
+        KnowledgeEntry(
+            id="pending-policy",
+            namespace="project:policies",
+            text="p",
+            title="pending-policy-canary",
+            created_by_type=KnowledgeActorType.MODEL,
+            status=KnowledgeStatus.PENDING,
+        )
+    )
+    app = CayuApp(
+        session_store=stores.session_store,
+        knowledge_store=stores.knowledge_store,
+        release_identity=RELEASE,
+        enable_logging=False,
+        owned_resources=(stores,) if handed_over else (),
+    )
+    app.register_provider(
+        _Provider(name=PRICE.provider_name, response_factory=_respond), default=True
+    )
+    app.register_agent(AgentSpec(name="writer", model=PRICE.model))
+    return app, stores, policies
+
+
+def test_registration_lists_the_scoped_knowledge_stores_the_app_built(tmp_path):
+    async def scenario():
+        app, stores, _ = await _scoped_app(tmp_path)
+        await _start(app, "session", "writer")
+        for namespace, ids in (
+            ("project:policies", ["refund-policy", "pending-policy"]),
+            ("project:app", ["app-entry"]),
+        ):
+            await app.session_store.append_event(
+                "session",
+                Event(
+                    type=EventType.KNOWLEDGE_LOOKUP,
+                    session_id="session",
+                    agent_name="writer",
+                    payload={"namespace": namespace, "entry_ids": ids},
+                ),
+            )
+        registration, registered = await _build_registration(
+            app, project_root=None, start_cursor=None
+        )
+        assert [(entry.id, entry.created_by) for entry in registration.knowledge.entries] == [
+            ("app-entry", "app"),
+            ("refund-policy", "user"),
+        ]
+        assert "pending-policy-canary" not in _encode(registration).decode()
+        assert registered.knowledge == frozenset(
+            {("project:app", "app-entry"), ("project:policies", "refund-policy")}
+        )
+        report, _ = await _cloud_usage_report(app, registered, after=None)
+        assert report is not None
+        assert {entry.id: entry.lookups for entry in report.knowledge} == {
+            "app-entry": 1,
+            "refund-policy": 1,
+        }
+        await app.aclose()
+        await stores.close()
+
+    asyncio.run(scenario())
+
+
+def test_scoped_stores_are_not_listed_without_the_stores_handed_over(tmp_path):
+    async def scenario():
+        app, stores, _ = await _scoped_app(tmp_path, handed_over=False)
+        assert app.application_stores is None
+        registration = await cloud_registration(app)
+        assert [entry.id for entry in registration.knowledge.entries] == ["app-entry"]
+        await app.aclose()
+        await stores.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_store_sharing_a_namespace_reports_each_entry_once(tmp_path):
+    async def scenario():
+        first, stores, _ = await _scoped_app(tmp_path, handed_over=False)
+        await first.aclose()
+        # A second store over the app's namespace sees the same entries; the app's own
+        # store, built by knowledge_store_for, is read once.
+        stores.knowledge_store_for(_APP_SCOPE)
+        own = stores.knowledge_store_for(_POLICY_SCOPE)
+        shared = CayuApp(
+            session_store=stores.session_store,
+            knowledge_store=own,
+            release_identity=RELEASE,
+            enable_logging=False,
+            owned_resources=(stores,),
+        )
+        reads: list[object] = []
+        for store in stores.scoped_knowledge_stores:
+            original = store.list_entries
+
+            async def counted(*args, _store=store, _original=original, **kwargs):
+                reads.append(_store)
+                return await _original(*args, **kwargs)
+
+            store.list_entries = counted  # type: ignore[method-assign]
+        registration = await cloud_registration(shared)
+        ids = [entry.id for entry in registration.knowledge.entries]
+        assert sorted(ids) == ["app-entry", "refund-policy"]
+        assert sum(store is own for store in reads) == 1
+        await shared.aclose()
+        await stores.close()
+
+    asyncio.run(scenario())
+
+
+def test_the_same_entry_id_in_two_stores_is_reported_and_counted_once(tmp_path):
+    async def scenario():
+        first, stores, _ = await _scoped_app(tmp_path, handed_over=False)
+        await first.aclose()
+        # Another database holds an entry with an id the scoped store also holds.
+        other = InMemoryKnowledgeStore(access_scope=SCOPE)
+        await other.create_entry(KnowledgeEntry(id="refund-policy", text="o", title="Other"))
+        app = CayuApp(
+            session_store=stores.session_store,
+            knowledge_store=other,
+            knowledge_access_scope=SCOPE,
+            release_identity=RELEASE,
+            enable_logging=False,
+            owned_resources=(stores,),
+        )
+        app.register_provider(
+            _Provider(name=PRICE.provider_name, response_factory=_respond), default=True
+        )
+        app.register_agent(AgentSpec(name="writer", model=PRICE.model))
+        await _start(app, "session", "writer")
+        for namespace in ("default", "project:policies"):
+            await app.session_store.append_event(
+                "session",
+                Event(
+                    type=EventType.KNOWLEDGE_LOOKUP,
+                    session_id="session",
+                    agent_name="writer",
+                    payload={"namespace": namespace, "entry_ids": ["refund-policy"]},
+                ),
+            )
+        registration, registered = await _build_registration(
+            app, project_root=None, start_cursor=None
+        )
+        # Cloud refuses a repeated id: the first store that holds it reports it.
+        (entry,) = [e for e in registration.knowledge.entries if e.id == "refund-policy"]
+        assert entry.title == "Other"
+        assert ("default", "refund-policy") in registered.knowledge
+        assert ("project:policies", "refund-policy") not in registered.knowledge
+        report, _ = await _cloud_usage_report(app, registered, after=None)
+        assert report is not None
+        assert {e.id: e.lookups for e in report.knowledge} == {"refund-policy": 1}
+        await app.aclose()
+        await stores.close()
+
+    asyncio.run(scenario())
+
+
+def test_the_entry_limit_spans_every_store(tmp_path):
+    async def scenario():
+        app, stores, policies = await _scoped_app(tmp_path)
+        for number in range(MAX_KNOWLEDGE_ENTRIES):
+            await policies.create_entry(
+                KnowledgeEntry(id=f"policy-{number:03}", namespace="project:policies", text="t")
+            )
+        registration = await cloud_registration(app)
+        ids = [entry.id for entry in registration.knowledge.entries]
+        assert len(ids) == len(set(ids)) == MAX_KNOWLEDGE_ENTRIES
+        assert ids[0] == "app-entry"
+        assert registration.knowledge.truncated is True
+        await app.aclose()
+        await stores.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_scoped_store_that_cannot_be_read_fails_the_registration(tmp_path):
+    async def scenario():
+        app, stores, policies = await _scoped_app(tmp_path)
+
+        async def unavailable(*args, **kwargs):
+            raise OSError("knowledge database unavailable")
+
+        policies.list_entries = unavailable  # type: ignore[method-assign]
+        # Never a partial inventory: the reporter retries the whole registration.
+        with pytest.raises(OSError, match="unavailable"):
+            await cloud_registration(app)
+        await app.aclose()
+        await stores.close()
+
+    asyncio.run(scenario())
+
+
+def _model_note(entry_id: str):
+    from cayu.storage import KnowledgeChunk
+
+    note = KnowledgeEntry(
+        id=entry_id,
+        text=f"{entry_id} text",
+        title=f"{entry_id}-canary",
+        created_by_type=KnowledgeActorType.MODEL,
+        created_by="writer",
+        status=KnowledgeStatus.PENDING,
+    )
+    chunks = [
+        KnowledgeChunk(id=f"{entry_id}:r1:0", entry_id=entry_id, text=note.text, chunk_index=0)
+    ]
+    return note, chunks
+
+
+class _ActivateEverything:
+    async def decide_activation(self, request):
+        from cayu.storage import KnowledgeActivationDecision, KnowledgeActivationDisposition
+
+        return KnowledgeActivationDecision(
+            request_sha256=request.fingerprint,
+            disposition=KnowledgeActivationDisposition.ACTIVATE,
+            policy_identity="example.activation-policy",
+            policy_version="1",
+            code="activated",
+        )
+
+
+def test_a_model_note_is_reported_only_once_a_person_approved_it():
+    from cayu.knowledge.governance import decide_knowledge_activation
+    from cayu.storage import (
+        KnowledgeActivationSource,
+        KnowledgeGovernanceConfig,
+        KnowledgeGovernanceMode,
+        KnowledgeReviewWorkflow,
+        prepare_knowledge_activation_request,
+    )
+
+    async def scenario():
+        store = await _seeded_store()
+        # Automatic governance makes a model's note active with no one approving it.
+        auto, chunks = _model_note("auto-note")
+        config = KnowledgeGovernanceConfig(
+            mode=KnowledgeGovernanceMode.POLICY_AUTOMATIC,
+            policy_identity="example.activation-policy",
+            policy_version="1",
+        )
+        request = prepare_knowledge_activation_request(
+            auto,
+            chunks,
+            access_scope=SCOPE,
+            operation_id="auto-note-publication",
+            governance_mode=config.mode,
+            source=KnowledgeActivationSource.MODEL_TOOL,
+        )
+        authority = await decide_knowledge_activation(
+            request, config=config, policy=_ActivateEverything()
+        )
+        await store.publish_entry_revision(
+            auto.model_copy(update={"status": KnowledgeStatus.ACTIVE}),
+            chunks,
+            operation_id="auto-note-publication",
+            activation_authority=authority,
+        )
+        # A model's proposal a person's review approved.
+        proposed, chunks = _model_note("reviewed-note")
+        await store.create_entry(proposed, chunks)
+        await KnowledgeReviewWorkflow(store).approve(
+            "reviewed-note",
+            operation_id="reviewed-note-approval",
+            reviewer_identity="person@example.test",
+            reviewer_version="1",
+        )
+        assert (await store.get_entry("auto-note")).status is KnowledgeStatus.ACTIVE
+        app = await _usage_app(knowledge_store=store)
+        await app.session_store.append_event(
+            "session",
+            Event(
+                type=EventType.KNOWLEDGE_LOOKUP,
+                session_id="session",
+                agent_name="writer",
+                payload={"namespace": "default", "entry_ids": ["auto-note", "reviewed-note"]},
+            ),
+        )
+        registration, registered = await _build_registration(
+            app, project_root=None, start_cursor=None
+        )
+        reported = {entry.id: entry.created_by for entry in registration.knowledge.entries}
+        assert reported == {"seed": "app", "reviewed-note": "model"}
+        assert "auto-note-canary" not in _encode(registration).decode()
+        report, _ = await _cloud_usage_report(app, registered, after=None)
+        assert report is not None
+        lookups = {entry.id: entry.lookups for entry in report.knowledge}
+        assert lookups == {"seed": 1, "reviewed-note": 1}
+        assert "auto-note" not in _encode(report).decode()
+
+        # A store that keeps no activation receipts proves no review: model notes stay out.
+        async def unsupported(*args, **kwargs):
+            raise NotImplementedError
+
+        store.load_entry_activation_receipts = unsupported  # type: ignore[method-assign]
+        registration = await cloud_registration(app)
+        assert [entry.id for entry in registration.knowledge.entries] == ["seed"]
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_one_store_under_two_scopes_is_read_under_both():
+    from cayu.environments import Environment, EnvironmentSpec
+
+    async def scenario():
+        # One unbound store: the app reads it under one namespace, an environment under
+        # another.
+        store = InMemoryKnowledgeStore()
+        await store.create_entry(
+            KnowledgeEntry(id="app-entry", namespace="project:app", text="a"), access_scope=SCOPE
+        )
+        await store.create_entry(
+            KnowledgeEntry(id="policy-entry", namespace="project:policies", text="p"),
+            access_scope=SCOPE,
+        )
+        app = CayuApp(
+            knowledge_store=store,
+            knowledge_access_scope=_APP_SCOPE,
+            release_identity=RELEASE,
+            enable_logging=False,
+        )
+        app.register_environment(
+            Environment(
+                EnvironmentSpec(name="local"),
+                knowledge_store=store,
+                knowledge_access_scope=KnowledgeAccessScope.for_namespace("project:policies"),
+            ),
+            default=True,
+        )
+        registration = await cloud_registration(app)
+        assert [entry.id for entry in registration.knowledge.entries] == [
+            "app-entry",
+            "policy-entry",
+        ]
         await app.aclose()
 
     asyncio.run(scenario())

@@ -108,6 +108,9 @@ runs under it, and passing any other `access_scope` raises
 itself is accepted; it need not lie within `knowledge_scope`. Each call builds a
 new store, so build one per scope at startup. `ApplicationStores.close()` closes
 them with the other stores.
+`ApplicationStores.scoped_knowledge_stores` lists them in the order they were built;
+registration with Cayu Cloud reports their shared knowledge
+([Cloud inventory](cloud-inventory.md)).
 
 A `CayuApp` built on these stores' session store that takes them in
 `owned_resources`, as generated projects do, exposes them as

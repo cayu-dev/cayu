@@ -22120,8 +22120,10 @@ usage in `features`. Runtime's startup reporter implements Cloud's
 `cayu.agent-registry/v1` with the Agent's own registry credential. It sends
 allowlisted declarations, never prompts, argument schemas, metadata, provider options,
 tool arguments or results, or knowledge text. Knowledge is limited to active,
-unexpired, shared entries the application created; model-written memories,
-people's entries and knowledge derived from conversations are never sent. Usage is
+unexpired, shared entries, whichever kind of actor created them, from the app's
+knowledge store, the stores it built with `knowledge_store_for` and its environments'
+stores. A specialist's note is sent only when a person's review approved its current
+revision; pending proposals and knowledge derived from conversations are never sent. Usage is
 reported as totals over a window of the durable event sequence, counted only for the
 registered tools and entries; Cloud's cursor for each session store
 (`store_id`) makes every event count once, also when the store starts over or is

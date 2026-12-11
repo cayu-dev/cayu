@@ -15,12 +15,12 @@ import json
 import logging
 import os
 import re
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, get_args
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -29,6 +29,10 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from cayu._version import __version__
 from cayu.cloud_reporting import _store_identity
 from cayu.events import EventType
+from cayu.knowledge.activation_contracts import (
+    KnowledgeActivationDisposition,
+    KnowledgeActivationSource,
+)
 from cayu.knowledge.records import KnowledgeActorType, KnowledgeStatus, KnowledgeVisibility
 from cayu.knowledge.search import KnowledgeListQuery, encode_knowledge_list_cursor
 from cayu.knowledge.usage import knowledge_usage_contribution
@@ -58,6 +62,9 @@ from cayu.vaults.redaction import SecretRedactor
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
+    from cayu.knowledge.base import KnowledgeStore
+    from cayu.knowledge.scopes import KnowledgeAccessScope
+    from cayu.knowledge.search import KnowledgeListItem
 
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 
@@ -112,13 +119,18 @@ class CloudTool(_Model):
     approval: _Approval
 
 
+#: The kinds of actor Cloud names an entry's author by; never who the author is.
+CloudKnowledgeCreator = Literal["app", "user", "model", "system"]
+_CLOUD_CREATORS: frozenset[str] = frozenset(get_args(CloudKnowledgeCreator))
+
+
 class CloudKnowledgeEntry(_Model):
     id: str
     title: str | None = None
     kind: str
-    # Only active entries an application registered are ever reported.
+    # Only active entries are ever reported, whichever kind of actor created them.
     status: Literal["active"] = "active"
-    created_by: Literal["app"] = "app"
+    created_by: CloudKnowledgeCreator
     updated_at: datetime
 
 
@@ -221,11 +233,49 @@ class _Registered:
     knowledge: frozenset[tuple[str, str]] = frozenset()
 
 
+async def _reviewed_model_revisions(
+    store: KnowledgeStore,
+    items: Sequence[KnowledgeListItem],
+    scope: KnowledgeAccessScope | None,
+) -> frozenset[tuple[str, int]]:
+    """The page's model-written revisions a person's review approved, in one store read.
+
+    Its activation receipt says so: a review approval that activated that exact revision.
+    A store that keeps no receipts proves none.
+    """
+    wanted = [
+        (item.entry.id, item.entry.revision)
+        for item in items
+        if item.entry.created_by_type is KnowledgeActorType.MODEL
+    ]
+    if not wanted:
+        return frozenset()
+    try:
+        receipts = await store.load_entry_activation_receipts(wanted, access_scope=scope)
+    except NotImplementedError:
+        return frozenset()
+    return frozenset(
+        revision
+        for revision, receipt in receipts.items()
+        if receipt is not None
+        and receipt.authority.request.source is KnowledgeActivationSource.REVIEW_APPROVAL
+        and receipt.authority.decision.disposition is KnowledgeActivationDisposition.ACTIVATE
+    )
+
+
 async def _registered_knowledge(
     app: CayuApp,
     sanitize: Callable[[str | None], str | None],
 ) -> tuple[CloudKnowledge, dict[str, str]]:
     stores = [(app.knowledge_store, app.knowledge_access_scope)]
+    # The stores the app built with ApplicationStores.knowledge_store_for, each read
+    # under the scope it is bound to.
+    application_stores = app.application_stores
+    if application_stores is not None:
+        stores.extend(
+            (store, store.bound_access_scope())
+            for store in application_stores.scoped_knowledge_stores
+        )
     stores.extend(
         (
             registration.environment.knowledge_store,
@@ -241,9 +291,15 @@ async def _registered_knowledge(
     # Each reported entry id's namespace.
     namespaces: dict[str, str] = {}
     now = datetime.now(UTC)
+    listed: list[tuple[object, object]] = []
     for store, scope in stores:
-        if store is None:
+        # A store listed twice under the same scope (the app's own store built by
+        # knowledge_store_for, say) is read once; under another scope it is read again.
+        if store is None or any(
+            store is seen and scope == seen_scope for seen, seen_scope in listed
+        ):
             continue
+        listed.append((store, scope))
         available = True
         cursor = None
         while not truncated:
@@ -258,13 +314,21 @@ async def _registered_knowledge(
                 ),
                 access_scope=scope,
             )
+            reviewed = await _reviewed_model_revisions(store, result.entries, scope)
             for item in result.entries:
                 entry = item.entry
                 scanned += 1
-                # Only what application code registered: never a model-written memory,
-                # a person's entry, or knowledge Cayu derived from conversations.
+                # Active shared entries, whichever kind of actor created them: never a
+                # pending proposal, or knowledge Cayu derived from conversations. Cloud
+                # keys entries by id alone, so an id already reported is not sent again.
                 if (
-                    entry.created_by_type is not KnowledgeActorType.APP
+                    entry.created_by_type.value not in _CLOUD_CREATORS
+                    # A model's note only once a person's review approved this revision:
+                    # under automatic governance a note is active with no one approving it.
+                    or (
+                        entry.created_by_type is KnowledgeActorType.MODEL
+                        and (entry.id, entry.revision) not in reviewed
+                    )
                     or entry.status is not KnowledgeStatus.ACTIVE
                     or entry.visibility not in _SHARED_VISIBILITIES
                     or (entry.expires_at is not None and _aware(entry.expires_at) <= now)
@@ -287,6 +351,7 @@ async def _registered_knowledge(
                         id=entry.id,
                         title=entry.title,
                         kind=kind,
+                        created_by=entry.created_by_type.value,
                         updated_at=_aware(entry.updated_at),
                     )
                 )
@@ -543,9 +608,12 @@ async def cloud_registration(
 ) -> CloudRegistration:
     """Project public declarations; never export a whole app or knowledge record.
 
-    Knowledge is limited to active, unexpired, shared entries that application code
-    created. Model-written memories, people's entries, per-user, per-session and per-task
-    entries, and entries Cayu's curator or maintenance pipeline derived are never listed.
+    Knowledge is limited to active, unexpired, shared entries, from the app's knowledge
+    store, the stores it built with ``ApplicationStores.knowledge_store_for`` and its
+    registered environments' stores; each is sent with the kind of actor that created it.
+    A model-written entry is listed only when a person's review approved its current
+    revision, never when automatic governance activated it. Pending proposals, per-user, per-session and per-task entries, and entries Cayu's
+    curator or maintenance pipeline derived are never listed.
     Environment factories are not materialized for discovery.
     """
     registration, _ = await _build_registration(

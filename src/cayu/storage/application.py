@@ -194,6 +194,17 @@ class ApplicationStores:
         return store
 
     @property
+    def scoped_knowledge_stores(self) -> tuple[KnowledgeStore, ...]:
+        """The stores :meth:`knowledge_store_for` built, in the order it built them.
+
+        Each is bound to its own scope (``bound_access_scope()``). Registration with
+        Cayu Cloud lists their shared knowledge beside the application's own store.
+        """
+
+        with self._close_lock:
+            return tuple(self._scoped_knowledge_stores)
+
+    @property
     def product_store(self) -> ProductOperationStore | None:
         """The maintained service's product operation store, when requested."""
 

@@ -1013,6 +1013,7 @@ def test_app_built_on_handed_over_stores_exposes_them_to_its_parts(tmp_path: Pat
         assert app.application_stores is stores
         scoped = app.application_stores.knowledge_store_for(_SCOPE_A)
         assert scoped.bound_access_scope() == _SCOPE_A
+        assert stores.scoped_knowledge_stores == (scoped,)
         await app.aclose()
         with pytest.raises(RuntimeError, match="closed"):
             stores.knowledge_store_for(_SCOPE_B)
