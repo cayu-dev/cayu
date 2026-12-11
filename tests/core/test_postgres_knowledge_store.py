@@ -5106,6 +5106,9 @@ def test_postgres_embedding_none_terms_do_not_consume_semantic_candidate_limit(
                 await cur.execute("SET enable_seqscan = off")
                 await cur.execute("SET enable_sort = off")
                 await cur.execute("SET hnsw.ef_search = 1")
+                # pgvector 1.0 turns on iterative scans by default; switch them
+                # off so the filtered scan stops at ef_search candidates.
+                await cur.execute("SET hnsw.iterative_scan = off")
                 await cur.execute("EXPLAIN " + hnsw_query, hnsw_params)
                 plan = "\n".join(str(row[0]) for row in await cur.fetchall())
                 await cur.execute(hnsw_query, hnsw_params)
@@ -5192,6 +5195,7 @@ def test_postgres_embedding_access_filters_cannot_hide_ready_hnsw_candidates(
                 await cur.execute("SET enable_seqscan = off")
                 await cur.execute("SET enable_sort = off")
                 await cur.execute("SET hnsw.ef_search = 1")
+                await cur.execute("SET hnsw.iterative_scan = off")
             result = await store.search(
                 KnowledgeQuery(
                     text="github",
