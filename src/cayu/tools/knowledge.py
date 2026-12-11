@@ -4388,9 +4388,17 @@ def _check_arguments(
     session. A tool built with ``checks=False`` runs none; one built with ``flags=False``
     shows no flag a check raises."""
 
+    # The scope the tool reads with, for whom a flag's evidence may be shown to.
+    bound = getattr(store, "bound_access_scope", None)
+    scope = {"reader_scope": bound() if callable(bound) else None}
     if not enabled:
-        return {}
-    return {"knowledge": store, "session_id": ctx.session_id, "show_flags": flags is not False}
+        return scope
+    return {
+        "knowledge": store,
+        "session_id": ctx.session_id,
+        "show_flags": flags is not False,
+        **scope,
+    }
 
 
 # What a withheld item keeps of the entry's content: nothing. Its identity (id, revision,

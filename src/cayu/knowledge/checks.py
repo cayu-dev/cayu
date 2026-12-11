@@ -939,6 +939,14 @@ class KnowledgeChecks:
         owner = self._owners.get(reason)
         return None if owner is None else self._checks[owner]
 
+    def agent_reasons(self) -> frozenset[str]:
+        """The reasons agents' rechecks own: their flags' evidence was found by a model run
+        with its own access."""
+
+        return frozenset(
+            reason for check in self.checks if _is_agent_recheck(check) for reason in check.reasons
+        )
+
     def now(self) -> datetime:
         return datetime.now(UTC) if self._clock is None else self._clock()
 

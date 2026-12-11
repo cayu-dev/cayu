@@ -2717,9 +2717,12 @@ the budget charged and the limits it inherits, the prompt (the entry's id, revis
 namespace, text and what it rests on) and the labels its knowledge is pinned to. The
 sharing key is a digest of that same material, the request but for its session id and
 the metadata recording it, so entries with the same id in two stores or two
-organizations, or readers charged to different budgets, never share a run. Nothing of a
-caller's own access goes into a run, so a caller that joins gets the verdict its own run
-would have been given the same material for; each caller records it through its own
+organizations, or readers charged to different budgets, never share a run.
+The key holds nothing of a caller's own access. At use the run is started inside the work
+of the caller that started it, so it also carries that work's agent knowledge scopes,
+session labels and member binding, and a caller that joins gets that run's verdict.
+What the run could read is recorded with its evidence (see "Who sees the evidence");
+each caller records the verdict through its own
 reader, into its own store and notice store. With `at_use="session"`, sharing is among
 readers on one causal budget (a session and its subagents); the run's metadata names the
 session that started it (`reading_session_id`). A shared run is one recheck, with one
@@ -2765,6 +2768,36 @@ What it returns reaches the entry's readers as flag text, so give the recheck ag
 read-only tools and a knowledge scope (`register_agent(..., knowledge_scope=...)`) no
 wider than the agents that read those entries: within the entry's own labels it can
 quote whatever it can read.
+
+Who sees the evidence. A wrong answer records its audience: each knowledge scope the
+run's knowledge operations were made with, as each store narrowed them (agent scopes,
+pinned labels, digests of a member binding's predicates), on its flag. A correction it
+proposes records the same scopes in its own metadata, which whoever can read the proposal
+reads, so without the digests: a run under a member binding records the audience of what
+can't be told there, and a model under a binding is never given a proposed correction in
+place of the revision. At use, a model is given a flag's text, and a proposed correction
+in place of the revision, only when its own knowledge scope, narrowed as its reads are,
+covers every one of those scopes field by field: each namespace, visibility, status and
+source the run could read is one the model can read, every label it is held to held the
+run too, every resource predicate it is held to held the run too (compared by digest),
+and expired entries only if it reads them. Otherwise the model is told that the revision
+is flagged, with the flag's title and reason, and a revision with a proposed correction
+is withheld rather than shown in the correction's words. The verdict, the confirmation
+and the sharing are the same for every reader. Only a model that reads all knowledge is
+given the text when the audience was recorded as what can't be told (the run started
+other sessions, or it is too large to keep) or the flag's text has changed since its
+audience was recorded; a model whose own scope can't be worked out in time gets the title
+only. A flag raised before audiences were recorded shows its text as before, unless an
+agent's recheck owns its reason in the checks bound where it is shown; a tool or recall
+with no checks bound shows such a flag as before.
+What is not withheld: people who see flags through the server, the inbox or the CLI see
+the evidence as before; a model whose scope admits pending entries can read the proposal
+entry's text, and people who read the proposal see the evidence in its metadata; the
+recheck session's own events hold what it read; and a correction applied directly
+(`correct_directly=True`) is written with the recheck agent's access and is seen by every
+reader of the entry, so give that agent an access you are comfortable publishing from.
+Only knowledge reads are recorded: evidence from files, HTTP or other tools is not
+bounded.
 
 What can happen meanwhile:
 

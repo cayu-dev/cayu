@@ -67,10 +67,18 @@ from cayu.knowledge.checks import (
 )
 from cayu.knowledge.corrections import (
     knowledge_correction_applied,
+    knowledge_correction_audience,
     pending_knowledge_correction,
 )
-from cayu.knowledge.flags import KnowledgeFlag, current_knowledge_flags
+from cayu.knowledge.flags import (
+    KnowledgeFlag,
+    current_knowledge_flags,
+    knowledge_evidence_shown,
+    knowledge_flag_audience,
+    knowledge_flag_for_reader,
+)
 from cayu.knowledge.records import KnowledgeEntry, KnowledgeRevisionRef, KnowledgeStatus
+from cayu.knowledge.scopes import KnowledgeAccessScope
 from cayu.notices import NoticeStore
 
 #: What the model reads after results that carry an open knowledge flag.
@@ -430,6 +438,7 @@ async def knowledge_use_notes(
     session_id: str | None = None,
     checks: KnowledgeCheckBinding | None = None,
     show_flags: bool = True,
+    reader_scope: KnowledgeAccessScope | None = None,
 ) -> KnowledgeUseNotes:
     """Notes on exactly these revisions, read once just before they are shown.
 
@@ -446,6 +455,13 @@ async def knowledge_use_notes(
     withheld or replaced by a proposed correction. A wrong
     verdict shows as a flag unless flags are turned off (``show_flags=False`` here, or
     the binding's ``show_flags``), also when there is no ``flags`` store to read.
+
+    A flag's text, and a proposed correction's in place of its revision, are given only
+    when the reader's own knowledge scope covers the audience recorded with them
+    (``knowledge_evidence_shown``); otherwise the flag shows with its title and reason
+    alone. The reader's scope is ``reader_scope``, or ``knowledge``'s, as its reads are
+    narrowed where it reads (``resolve_read_scope``), worked out only when such a flag
+    or correction is about to be shown, within ``timeout_seconds``.
     """
 
     wanted = list(dict.fromkeys(refs))
@@ -458,7 +474,11 @@ async def knowledge_use_notes(
         found = await _open_flags(flags, wanted, timeout_seconds)
         if found is None:
             return KnowledgeUseNotes(flags_unavailable=True)
-        return KnowledgeUseNotes(flags=MappingProxyType(_shown(found)))
+        reader = _ReaderScope(reader_scope, knowledge, timeout_seconds)
+        agent = frozenset() if binding is None else binding.checks.agent_reasons()
+        return KnowledgeUseNotes(
+            flags=MappingProxyType(await _for_reader(_shown(found), reader, agent))
+        )
 
     showing = show_flags and binding.show_flags
     if showing and flags is None:
@@ -530,9 +550,12 @@ async def knowledge_use_notes(
             listed += [flag for flag in raised if flag.reason not in known]
     display = binding.checks.unchecked
     unchecked = frozenset(verdicts.unchecked)
-    wrong = await _wrong_notes(binding, verdicts, knowledge, timeout_seconds, wanted)
+    reader = _ReaderScope(reader_scope, knowledge, timeout_seconds)
+    wrong = await _wrong_notes(binding, verdicts, knowledge, timeout_seconds, wanted, reader)
     return KnowledgeUseNotes(
-        flags=MappingProxyType(_shown(shown)),
+        flags=MappingProxyType(
+            await _for_reader(_shown(shown), reader, binding.checks.agent_reasons())
+        ),
         flags_unavailable=unavailable,
         unchecked=unchecked if display == "mark" else frozenset(),
         # Shown while its check runs on; "silent" says nothing about what isn't judged yet.
@@ -548,6 +571,7 @@ async def _wrong_notes(
     knowledge: Any,
     timeout_seconds: float,
     wanted: list[KnowledgeRevisionRef],
+    reader: _ReaderScope,
 ) -> dict[KnowledgeRevisionRef, KnowledgeWrongNote]:
     """The revisions withheld because a check found them wrong, and what stands in for
     their text.
@@ -636,6 +660,13 @@ async def _wrong_notes(
             continue
         if proposal is None or ref in notes:
             continue
+        # Its own record says who its text is for, not the flag's (written by later runs).
+        audience = knowledge_correction_audience(proposal)
+        if audience is not None and not knowledge_evidence_shown(
+            audience, await reader.get(), agent_owned=False
+        ):
+            notes[ref] = KnowledgeWrongNote(title=flag.title)
+            continue
         notes[ref] = KnowledgeWrongNote(
             title=flag.title,
             correction=proposal.text,
@@ -643,6 +674,63 @@ async def _wrong_notes(
             proposal_revision=proposal.revision,
         )
     return notes
+
+
+class _ReaderScope:
+    """The knowledge scope a reader reads with, narrowed as its reads are where it reads
+    (``resolve_read_scope``): worked out once, only when evidence needs it, within
+    ``timeout_seconds``. ``None`` when it can't be told."""
+
+    def __init__(self, scope: Any, knowledge: Any, timeout_seconds: float) -> None:
+        if scope is None:
+            identify = getattr(knowledge, "knowledge_check_identity", None)
+            bound = getattr(knowledge, "bound_access_scope", None)
+            scope = identify()[1] if callable(identify) else bound() if callable(bound) else None
+        self._scope = scope if type(scope) is KnowledgeAccessScope else None
+        self._timeout_seconds = timeout_seconds
+        self._resolved: tuple[KnowledgeAccessScope | None] | None = None
+
+    async def get(self) -> KnowledgeAccessScope | None:
+        if self._resolved is None:
+            self._resolved = (await self._resolve(),)
+        return self._resolved[0]
+
+    async def _resolve(self) -> KnowledgeAccessScope | None:
+        from cayu.knowledge.access import resolve_read_scope
+
+        if self._scope is None:
+            return None
+        try:
+            # A bound of its own, as long as the flag lookup's: it adds at most that, and
+            # only when a flag or correction with an audience is about to be shown.
+            async with asyncio.timeout(self._timeout_seconds):
+                return await resolve_read_scope(self._scope)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            _LOG.warning("A knowledge reader's scope couldn't be read: %s", type(error).__name__)
+            return None
+
+
+async def _for_reader(
+    found: Mapping[KnowledgeRevisionRef, tuple[KnowledgeFlag, ...]],
+    reader: _ReaderScope,
+    agent_reasons: frozenset[str],
+) -> dict[KnowledgeRevisionRef, tuple[KnowledgeFlag, ...]]:
+    """``found`` as this reader is shown it (``knowledge_flag_for_reader``). The reader's
+    scope is worked out only for a flag whose text has an audience to check."""
+
+    shown = {}
+    for ref, listed in found.items():
+        kept = []
+        for flag in listed:
+            if flag.notice.text is not None and (
+                knowledge_flag_audience(flag) is not None or flag.reason in agent_reasons
+            ):
+                flag = knowledge_flag_for_reader(flag, await reader.get(), agent_reasons)
+            kept.append(flag)
+        shown[ref] = tuple(kept)
+    return shown
 
 
 async def read_unrecheckable(

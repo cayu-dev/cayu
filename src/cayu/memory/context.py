@@ -633,6 +633,7 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
                 knowledge=reader if checking else None,
                 session_id=request.session.id,
                 show_flags=self.show_knowledge_flags,
+                reader_scope=_knowledge_access_scope(request),
             )
             if self.show_knowledge_flags or checking
             else NO_KNOWLEDGE_USE_NOTES

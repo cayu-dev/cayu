@@ -53,6 +53,39 @@ _read_scopes: ContextVar[dict[str, KnowledgeAccessScope] | None] = ContextVar(
 )
 
 
+async def resolve_read_scope(scope: KnowledgeAccessScope) -> KnowledgeAccessScope | None:
+    """What a read with ``scope`` admits here: ``scope`` narrowed by the agent lineage, the
+    session labels it pins and a member binding's read predicates, as each store operation
+    narrows it (``intersect_scope``, without recording it). ``None`` when nothing is
+    readable."""
+
+    from cayu.knowledge.scopes import KnowledgeAccessDenied
+    from cayu.resource_access import _active, effective_bounds, encode_scope
+    from cayu.sessions._access_rules import SessionAccessScope
+
+    action_token = _operation_action.set("read")
+    token = None
+    try:
+        execution = _active.get()
+        if execution is not None:
+            bounds = await effective_bounds(execution.binding, execution.policy, "knowledge")
+            token = _constraints.set(
+                tuple(
+                    dict.fromkeys(
+                        encode_scope(SessionAccessScope(read=bounds_scope.read))
+                        for bounds_scope in (bounds.admitted, bounds.current)
+                    )
+                )
+            )
+        return _intersect_scope(scope)
+    except (KnowledgeAccessDenied, ResourceAccessDenied):
+        return None
+    finally:
+        if token is not None:
+            _constraints.reset(token)
+        _operation_action.reset(action_token)
+
+
 @contextmanager
 def recording_knowledge_reads() -> Iterator[dict[str, KnowledgeAccessScope]]:
     """Record the scope of every knowledge operation the enclosed work makes, and work it
