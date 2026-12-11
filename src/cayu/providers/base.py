@@ -1532,6 +1532,12 @@ class ModelProvider(ABC):
     ``json_schema`` response format). The runtime rejects ``NATIVE`` specs
     before running when the resolved provider does not set this.
     """
+    streams_requests: bool | None = None
+    """Whether the adapter sends every model request as a stream (``True``), never
+    does (``False``), or does not say (``None``). Automatic compaction treats an
+    error status that the HTTP response itself carries as a refusal before any
+    model work only for an adapter that declares ``True``.
+    """
     serves_model_limits: bool = False
     """Whether ``served_model_catalog()`` can give model limits. A context policy that
     finds no bundled limits for this provider's model waits for that read, on the

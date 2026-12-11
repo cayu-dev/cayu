@@ -659,6 +659,8 @@ class OpenAISubscriptionProvider(ModelProvider):
     billing_provider_name = "openai"
     usage_dialect = UsageDialect.OPENAI
     supports_native_structured_output = True
+    # Every request is built with ``stream=True``.
+    streams_requests = True
 
     def output_token_option_path(self) -> tuple[str, ...]:
         return ("openai", "max_output_tokens")

@@ -1393,6 +1393,10 @@ class OpenAIProvider(ModelProvider, TextEmbeddingProvider):
     def preflight_native_structured_output_schema(self, json_schema: dict[str, Any]) -> None:
         preflight_openai_native_structured_output_schema(json_schema)
 
+    @property
+    def streams_requests(self) -> bool:
+        return self.streaming
+
     def request_footprint_options(self, request: ModelRequest) -> dict[str, Any]:
         projected = privacy_safe_provider_option_projection(
             _effective_openai_request_options_for_request(request)

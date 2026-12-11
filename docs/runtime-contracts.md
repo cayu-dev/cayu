@@ -1376,6 +1376,28 @@ after the first cache-aware checkpoint. Every
 provider-backed compaction follows the runtime retry/error stream contract and
 emits a `model.completed` payload with `purpose="context_compaction"`, so cache,
 token, cost, budget, and model-step accounting remain durable.
+An attempt that ends without a completion keeps its usage explicitly
+unavailable, so a budget that refuses unpriced steps cannot treat possible spend
+as free. The one exception is a streamed request that the provider's HTTP
+response refuses before any stream event, with status 400, 401, 402, 403, 404
+or 429, when the adapter reports that the error came from that response
+(`provider_api_classification_origin="http"`, which the OpenAI Responses and
+subscription adapters do). A request counts as streamed only when its adapter
+declares `ModelProvider.streams_requests = True`: the subscription adapter
+always does, and the OpenAI Responses adapter does when `streaming=True`. The
+default is `None`, and an adapter that does not declare it keeps unavailable
+usage. A refused attempt is recorded with `compaction_outcome="provider_refused"`
+and zero usage, so it is priced and leaves the budget verifiable, beside the
+same `model.error` as any failed attempt. This assumes that a provider or
+gateway that bills a refused request does not report it with one of these
+statuses before any stream content. Every other failure keeps unavailable
+usage: 409, 413, 422 and other statuses, a 5xx, any error status on a request
+that is not declared streamed, a timeout, an error inside an opened stream, a cut-off
+stream and a cancellation.
+Automatic compaction settles each attempt's reservation before this record is
+written, so a refused attempt's reservation is charged at its reserved amount.
+Explicit compaction settles its operation's reservations from the priced
+completions of the whole operation, so a refused attempt adds nothing there.
 If a provider completes with usage but its summary fails the durable checkpoint
 boundary (blank, whitespace-only, containing NUL, or containing an unpaired
 Unicode surrogate), Cayu emits that completion with

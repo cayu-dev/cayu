@@ -1438,7 +1438,7 @@ class AutomaticCompactionRun:
                 }
             elif (
                 provider_error is not None
-                and payload.get("compaction_outcome") == "provider_error"
+                and payload.get("compaction_outcome") in {"provider_error", "provider_refused"}
                 and type(payload.get("retry_disposition")) is str
             ):
                 # The completion above remains the attempt's accounting record.
@@ -1450,7 +1450,7 @@ class AutomaticCompactionRun:
                     "stage": "context_compaction_stream",
                     "purpose": ModelCompletionPurpose.CONTEXT_COMPACTION.value,
                     "compactor": payload.get("compactor"),
-                    "compaction_outcome": "provider_error",
+                    "compaction_outcome": payload["compaction_outcome"],
                     "provider_name": authority.provider_name,
                     "step": authority.step,
                     "attempt": authority.attempt,

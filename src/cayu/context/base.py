@@ -5011,8 +5011,13 @@ async def _run_compaction_model(
         ) from None
 
     dispatch_started = False
+    dispatch_refused_before_output = False
     dispatch_cancellation_requests = 0
     dispatch_model_attempt_identity: ModelAttemptIdentity | None = None
+
+    def observe_refusal() -> None:
+        nonlocal dispatch_refused_before_output
+        dispatch_refused_before_output = True
 
     async def dispatch() -> tuple[str, dict[str, Any]]:
         nonlocal dispatch_cancellation_requests
@@ -5038,6 +5043,7 @@ async def _run_compaction_model(
                     usage_dialect=usage_dialect,
                     observe_completion=observe_completion_with_billing_identity,
                     retry_empty_summaries=retry_empty_summaries,
+                    observe_refusal=observe_refusal,
                 )
             )
         except (
@@ -5091,6 +5097,7 @@ async def _run_compaction_model(
         terminal_dispatch_cause: BaseException | None = None
         while True:
             dispatch_started = False
+            dispatch_refused_before_output = False
             dispatch_model_attempt_identity = None
             attempt_completion_index = len(completion_ledger.completed_payloads)
             billing_dispatch_cancellation: asyncio.CancelledError | None = None
@@ -5249,12 +5256,13 @@ async def _run_compaction_model(
                             model=request_template.model,
                             compactor=compactor,
                             usage_dialect=usage_dialect,
+                            refused_before_output=dispatch_refused_before_output,
+                            billing_identity=billing_identity,
                         )
                     )
-                    if (
-                        provider_failure_classification is not None
-                        and failed_attempt_payload.get("compaction_outcome") == "provider_error"
-                    ):
+                    if provider_failure_classification is not None and failed_attempt_payload.get(
+                        "compaction_outcome"
+                    ) in {"provider_error", "provider_refused"}:
                         # The completion sanitizer keeps only accounting fields;
                         # the runtime publishes these as the attempt's model.error.
                         failed_attempt_payload.update(provider_failure_classification)
@@ -5391,6 +5399,38 @@ async def _run_compaction_model(
             _COMPACTION_COMPLETION_LEDGER.reset(completion_ledger_token)
 
 
+# HTTP statuses with which a server refuses a streamed request before opening
+# its stream: malformed (400), unauthenticated or forbidden (401, 403), unknown
+# route or model (404), unpaid, over quota or rate limited (402, 429). Left
+# out: 409, which a gateway can return for a generation that ran and is billed
+# or whose outcome it does not know; 413 and 422, which a buffering proxy can
+# return after forwarding; timeouts (408), upstream failures (424),
+# client-closed (499) and every 5xx, since work may have started before them.
+_PRE_OUTPUT_REFUSAL_STATUS_CODES = frozenset({400, 401, 402, 403, 404, 429})
+
+
+def _is_pre_output_http_refusal(event: ModelStreamEvent) -> bool:
+    """Whether a provider's first event proves it refused before any model work.
+
+    Only an error that the adapter built from the HTTP response itself qualifies,
+    which it states as ``provider_api_classification_origin="http"``. The same
+    status can arrive inside a stream after work was done (an OpenAI
+    ``response.failed`` is mapped to 429 or 400 by its code), and adapters that
+    do not report the origin cannot tell the two apart, so both stay unknown.
+    The caller also requires a streamed request: a gateway can answer a
+    non-streaming request's error status after the model ran.
+    """
+
+    if event.type != ModelStreamEventType.ERROR:
+        return False
+    status_code = event.payload.get("status_code")
+    return (
+        event.payload.get("provider_api_classification_origin") == "http"
+        and type(status_code) is int
+        and status_code in _PRE_OUTPUT_REFUSAL_STATUS_CODES
+    )
+
+
 async def _stream_compaction_model(
     *,
     provider: ModelProvider,
@@ -5399,6 +5439,7 @@ async def _stream_compaction_model(
     usage_dialect: UsageDialect,
     observe_completion: Callable[[dict[str, Any]], dict[str, Any]],
     retry_empty_summaries: bool = False,
+    observe_refusal: Callable[[], None] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     provider_name = require_durable_clean_nonblank(provider_name, "provider.name")
     # The owned provider child may start after its parent's admission expires.
@@ -5406,6 +5447,10 @@ async def _stream_compaction_model(
     environment_admission = _COMPACTION_ENVIRONMENT_ADMISSION.get()
     if environment_admission is not None:
         await environment_admission()
+    # Only a streamed request's error status proves the stream never opened;
+    # an adapter that does not declare how it sends requests stays unknown.
+    request_streamed = provider.streams_requests is True
+    first_event = True
     text_parts: list[str] = []
     completed_payload: dict[str, Any] | None = None
     terminal_finish_reason: str | None = None
@@ -5415,6 +5460,10 @@ async def _stream_compaction_model(
     try:
         async for raw_event in provider.runtime_stream(model_request):
             event = _copy_compaction_stream_event_for_accounting(raw_event)
+            refused_before_output = (
+                first_event and request_streamed and _is_pre_output_http_refusal(event)
+            )
+            first_event = False
             if completed_payload is not None:
                 raise RuntimeError(
                     f"Compaction provider emitted event after completed: {event.type}"
@@ -5426,6 +5475,8 @@ async def _stream_compaction_model(
             elif event.type == ModelStreamEventType.TOOL_CALL:
                 tool_call_seen = True
             elif event.type == ModelStreamEventType.ERROR:
+                if refused_before_output and observe_refusal is not None:
+                    observe_refusal()
                 provider_error = model_provider_error_from_payload(
                     event.payload,
                     fallback_provider=provider_name,
@@ -5880,8 +5931,15 @@ def _failed_compaction_provider_attempt_payload(
     model: str,
     compactor: str,
     usage_dialect: UsageDialect,
+    refused_before_output: bool = False,
+    billing_identity: BillingIdentity | None = None,
 ) -> dict[str, Any]:
-    """Represent a dispatched attempt whose provider usage is unknowable."""
+    """Represent a dispatched attempt that ended without a provider completion.
+
+    Its usage is unknowable, except when the provider's HTTP response refused
+    the request before any output: then no model work was done and the attempt
+    is recorded with zero usage, so it is priced rather than left unpriced.
+    """
 
     provider_name = require_durable_clean_nonblank(
         provider_name,
@@ -5900,6 +5958,28 @@ def _failed_compaction_provider_attempt_payload(
         fallback_model=model,
         compactor=compactor,
     )
+    if (
+        refused_before_output
+        and isinstance(error, ModelProviderError)
+        and not isinstance(error, (ModelStreamDeadlineError, ModelContextOverflowError))
+        and error.status_code in _PRE_OUTPUT_REFUSAL_STATUS_CODES
+    ):
+        payload.update(
+            {
+                "compaction_outcome": "provider_refused",
+                "error_type": require_durable_text(error_type, "error_type"),
+                "usage_metrics": usage_metrics_payload(
+                    UsageMetrics(
+                        provider_name=provider_name,
+                        requested_model=model,
+                        model=payload["model"],
+                    )
+                ),
+            }
+        )
+        if billing_identity is not None:
+            payload["billing_identity"] = billing_identity.model_dump(mode="json")
+        return payload
     if isinstance(error, asyncio.CancelledError):
         outcome = "cancelled"
         unavailable_reason = "compaction provider dispatch was cancelled without completion usage"

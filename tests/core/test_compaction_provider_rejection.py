@@ -13,17 +13,22 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
+import httpx
 import pytest
+from tests.core.test_openai_subscription_provider import StaticSubscriptionAuth
 
 import cayu
 from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
 from cayu.budgets.base import BudgetLimit, BudgetPolicy, BudgetReservation
-from cayu.budgets.pricing import ModelPrice, PriceBook
+from cayu.budgets.pricing import ModelPrice, PriceBook, estimate_session_cost
 from cayu.context.base import CheckpointCompactionContextPolicy, ModelCompactor
 from cayu.events import Event, EventType
 from cayu.messages import Message
 from cayu.providers import ModelProvider, ModelRequest, ModelStreamEvent, OpenAIAPIError
+from cayu.providers._http import credential_safe_error_event, retry_after_seconds
+from cayu.providers.openai import OpenAIProvider, _openai_api_error_from_response
+from cayu.providers.openai_subscription import OpenAISubscriptionProvider
 from cayu.providers.retry_policy import RetryPolicy
 from cayu.runtime._model_completion_contracts import ModelCompletionManualRecoveryRequired
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
@@ -509,3 +514,378 @@ def test_compaction_rejection_diagnostic_survives_process_loss(
             await store.close()
 
     asyncio.run(recover())
+
+
+_SUMMARY_PRICES = PriceBook(
+    prices=(
+        ModelPrice.fixed(
+            provider_name="fake",
+            model="fake-model",
+            input_per_million=Decimal("1"),
+            output_per_million=Decimal("1"),
+        ),
+        ModelPrice.fixed(
+            provider_name="openai",
+            model="summary-model",
+            input_per_million=Decimal("1"),
+            output_per_million=Decimal("1"),
+        ),
+    )
+)
+
+
+class PricedAssistantProvider(AssistantProvider):
+    async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
+        yield ModelStreamEvent.completed({"usage": {"input_tokens": 2, "output_tokens": 1}})
+
+
+class ScriptedResponsesTransport:
+    """Answers each Responses request the way a real endpoint does.
+
+    An ``httpx.Response`` is an HTTP error answer, raised before any stream event
+    as the HTTP transport raises it. ``"summary"`` streams a completed summary,
+    ``"failed_in_stream"`` opens the stream and then fails it with a rate-limit
+    code, and ``"cut_off"`` opens the stream and ends it without a terminal event.
+    """
+
+    def __init__(self, *answers: httpx.Response | str) -> None:
+        self.answers = list(answers)
+        self.requests = 0
+
+    async def stream_response_events(self, **_: object) -> AsyncIterator[dict[str, object]]:
+        self.requests += 1
+        answer = self.answers.pop(0)
+        if isinstance(answer, httpx.Response):
+            raise _openai_api_error_from_response(
+                answer, "OpenAI request failed", retry_after_seconds(answer)
+            )
+        yield {"type": "response.created", "response": {"id": "resp-summary"}}
+        if answer == "failed_in_stream":
+            yield {
+                "type": "response.failed",
+                "response": {"id": "resp-summary", "error": {"code": "rate_limit_exceeded"}},
+            }
+            return
+        yield {"type": "response.output_text.delta", "delta": "summary"}
+        if answer == "cut_off":
+            return
+        yield {
+            "type": "response.completed",
+            "response": {
+                "id": "resp-summary",
+                "model": "summary-model",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg-summary",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "summary", "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 9, "output_tokens": 1, "total_tokens": 10},
+            },
+        }
+
+    async def create_response(self, **_: object) -> dict[str, object]:
+        # A non-streaming request: the error status is the whole answer.
+        self.requests += 1
+        answer = self.answers.pop(0)
+        assert isinstance(answer, httpx.Response)
+        raise _openai_api_error_from_response(
+            answer, "OpenAI request failed", retry_after_seconds(answer)
+        )
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _http_answer(status: int, *, retry_after: str | None = None) -> httpx.Response:
+    return httpx.Response(
+        status,
+        json={"error": {"type": "request_refused", "code": "request_refused", "message": "no"}},
+        headers={} if retry_after is None else {"retry-after": retry_after},
+        request=httpx.Request("POST", "https://example.invalid/v1/responses"),
+    )
+
+
+def _responses_compaction_app(
+    transport: ScriptedResponsesTransport,
+    *,
+    max_attempts: int,
+    streaming: bool = True,
+    subscription: bool = False,
+    provider: ModelProvider | None = None,
+) -> CayuApp:
+    app = CayuApp(
+        enable_logging=False,
+        budget_policy=BudgetPolicy(
+            limits=(
+                BudgetLimit(
+                    scope="app",
+                    max_estimated_cost=Decimal("1"),
+                    pricing=_SUMMARY_PRICES,
+                    reservation=BudgetReservation(max_input_tokens=1_000, max_output_tokens=1_000),
+                ),
+            )
+        ),
+    )
+    if provider is None:
+        provider = (
+            OpenAISubscriptionProvider(auth=StaticSubscriptionAuth(), transport=transport)
+            if subscription
+            else OpenAIProvider(api_key="test-key", transport=transport, streaming=streaming)
+        )
+    app.register_provider(PricedAssistantProvider(), default=True)
+    app.register_provider(provider)
+    app.register_agent(
+        AgentSpec(name="assistant", model="fake-model"),
+        context_policy=CheckpointCompactionContextPolicy(
+            compactor=ModelCompactor(
+                provider=provider,
+                model="summary-model",
+                retry_policy=RetryPolicy(max_attempts=max_attempts, initial_delay_s=0.0),
+            ),
+            max_user_turns=1,
+            compact_after_messages=2,
+        ),
+    )
+    return app
+
+
+def _unpriced_steps(app: CayuApp, session_id: str) -> tuple[int, int]:
+    events = asyncio.run(app.session_store.load_events(session_id))
+    summary = estimate_session_cost(session_id=session_id, events=events, pricing=_SUMMARY_PRICES)
+    return summary.missing_usage_model_steps, summary.unpriced_model_steps
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(_http_answer(429, retry_after="1"), id="429-retry-after"),
+        pytest.param(_http_answer(429), id="429"),
+        pytest.param(_http_answer(400), id="400"),
+        pytest.param(_http_answer(401), id="401"),
+        pytest.param(_http_answer(402), id="402"),
+        pytest.param(_http_answer(403), id="403"),
+        pytest.param(_http_answer(404), id="404"),
+    ],
+)
+def test_http_refusal_before_stream_is_priced_and_keeps_the_scope_open(
+    answer: httpx.Response,
+) -> None:
+    transport = ScriptedResponsesTransport(answer, "summary")
+    app = _responses_compaction_app(transport, max_attempts=2)
+
+    returned = _run(app, "sess_refused")
+    durable = asyncio.run(app.session_store.load_events("sess_refused"))
+
+    retried = answer.status_code == 429
+    assert transport.requests == (2 if retried else 1)
+    for events in (returned, durable):
+        completions = _compaction_events(events, EventType.MODEL_COMPLETED)
+        [refused] = [c for c in completions if c.payload.get("compaction_outcome")]
+        [error] = _compaction_events(events, EventType.MODEL_ERROR)
+        # The refusal is recorded with zero usage, not as unknown usage.
+        assert refused.payload["compaction_outcome"] == "provider_refused"
+        assert "usage_unavailable_reason" not in refused.payload
+        assert refused.payload["usage_metrics"]["input_tokens"] == 0
+        assert refused.payload["usage_metrics"]["output_tokens"] == 0
+        assert all(
+            "usage_metrics" in completion.payload or "usage" in completion.payload
+            for completion in completions
+        )
+        assert error.payload["model_attempt_id"] == refused.payload["model_attempt_id"]
+        assert error.payload["status_code"] == answer.status_code
+        assert error.payload["compaction_outcome"] == "provider_refused"
+        assert error.payload["retry"] is retried
+        if retried:
+            # The retry was admitted under the same budget and completed.
+            assert len(completions) == 2
+            assert any(e.type is EventType.CONTEXT_COMPACTION_COMPLETED for e in events)
+            assert events[-1].type is EventType.SESSION_COMPLETED
+        else:
+            assert events[-1].type is EventType.SESSION_FAILED
+    assert _unpriced_steps(app, "sess_refused") == (0, 0)
+
+    # A later model step in the same budget scope is still verified and allowed.
+    later = asyncio.run(_run_single(app, "sess_after_refusal"))
+    assert later[-1].type is EventType.SESSION_COMPLETED
+    assert not [
+        e
+        for e in later
+        if e.type in {EventType.BUDGET_LIMIT_REACHED, EventType.SESSION_INTERRUPTED}
+    ]
+
+
+async def _run_single(app: CayuApp, session_id: str) -> list[Event]:
+    return [
+        event
+        async for event in app.run(
+            RunRequest(
+                agent_name="assistant",
+                session_id=session_id,
+                messages=[Message.text("user", "next")],
+            )
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "answer,streaming",
+    [
+        pytest.param(_http_answer(500), True, id="500"),
+        pytest.param(_http_answer(503, retry_after="1"), True, id="503"),
+        # A gateway can answer 409 for a generation that ran, or whose outcome
+        # it does not know, before it opens the stream.
+        pytest.param(_http_answer(409), True, id="409"),
+        # A buffering proxy can answer these after forwarding the request.
+        pytest.param(_http_answer(413), True, id="413"),
+        pytest.param(_http_answer(422), True, id="422"),
+        # A non-streaming request's error status can follow model work.
+        pytest.param(_http_answer(429), False, id="429-not-streamed"),
+        pytest.param(_http_answer(400), False, id="400-not-streamed"),
+        # The same 429 inside an opened stream may follow model work.
+        pytest.param("failed_in_stream", True, id="429-in-stream"),
+        pytest.param("cut_off", True, id="cut-off"),
+    ],
+)
+def test_failure_that_may_follow_model_work_keeps_unknown_usage(
+    answer: httpx.Response | str, streaming: bool
+) -> None:
+    transport = ScriptedResponsesTransport(answer)
+    app = _responses_compaction_app(transport, max_attempts=1, streaming=streaming)
+
+    events = _run(app, "sess_unknown")
+
+    assert transport.requests == 1
+    [completion] = _compaction_events(events, EventType.MODEL_COMPLETED)
+    assert completion.payload["compaction_outcome"] == "provider_error"
+    assert completion.payload["usage_unavailable_reason"]
+    assert "usage_metrics" not in completion.payload
+    assert "usage" not in completion.payload
+    assert _unpriced_steps(app, "sess_unknown") == (1, 1)
+
+
+def test_refused_compaction_error_matches_the_assistant_turn_error() -> None:
+    def assistant_app(transport: ScriptedResponsesTransport) -> CayuApp:
+        app = CayuApp(enable_logging=False)
+        app.register_provider(OpenAIProvider(api_key="test-key", transport=transport), default=True)
+        app.register_agent(AgentSpec(name="assistant", model="summary-model"))
+        return app
+
+    assistant_transport = ScriptedResponsesTransport(_http_answer(429, retry_after="1"))
+    assistant = assistant_app(assistant_transport)
+
+    async def assistant_turn() -> list[Event]:
+        return [
+            event
+            async for event in assistant.run(
+                RunRequest(
+                    agent_name="assistant",
+                    session_id="sess_assistant_refused",
+                    messages=[Message.text("user", "hello")],
+                    retry_policy=RetryPolicy(max_attempts=1),
+                )
+            )
+        ]
+
+    assistant_events = asyncio.run(assistant_turn())
+    compaction_events = _run(
+        _responses_compaction_app(
+            ScriptedResponsesTransport(_http_answer(429, retry_after="1")), max_attempts=1
+        ),
+        "sess_compaction_refused",
+    )
+
+    [assistant_error] = [e for e in assistant_events if e.type is EventType.MODEL_ERROR]
+    [compaction_error] = _compaction_events(compaction_events, EventType.MODEL_ERROR)
+    assert not [
+        e
+        for e in assistant_events
+        if e.type is EventType.MODEL_COMPLETED and "usage_metrics" not in e.payload
+    ]
+    shared = (
+        "status_code",
+        "provider_error_type",
+        "provider_error_code",
+        "retryable",
+        "retry_after_s",
+        "provider_retryable",
+        "reason",
+        "retry",
+        "retry_disposition",
+    )
+    assert {key: compaction_error.payload.get(key) for key in shared} == {
+        key: assistant_error.payload.get(key) for key in shared
+    }
+    assert compaction_error.payload["status_code"] == 429
+    assert compaction_error.payload["retry_after_s"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(_http_answer(429), id="429"),
+        pytest.param(_http_answer(401), id="401"),
+    ],
+)
+def test_always_streaming_subscription_adapter_refusal_is_priced(answer: httpx.Response) -> None:
+    # The subscription adapter streams every request; it says so explicitly.
+    assert OpenAISubscriptionProvider.streams_requests is True
+    transport = ScriptedResponsesTransport(answer, "summary")
+    app = _responses_compaction_app(transport, max_attempts=2, subscription=True)
+
+    events = _run(app, "sess_subscription_refused")
+
+    retried = answer.status_code == 429
+    assert transport.requests == (2 if retried else 1)
+    completions = _compaction_events(events, EventType.MODEL_COMPLETED)
+    [refused] = [c for c in completions if c.payload.get("compaction_outcome")]
+    assert refused.payload["compaction_outcome"] == "provider_refused"
+    assert refused.payload["usage_metrics"]["input_tokens"] == 0
+    assert "usage_unavailable_reason" not in refused.payload
+    assert events[-1].type is (EventType.SESSION_COMPLETED if retried else EventType.SESSION_FAILED)
+    assert _unpriced_steps(app, "sess_subscription_refused") == (0, 0)
+
+
+class UndeclaredRefusingProvider(ModelProvider):
+    """Emits the same first event as a refused streamed request, but does not
+    declare whether it streams its requests."""
+
+    name = "openai"
+
+    @property
+    def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
+        return ExecutionProfileBehaviorIdentity(
+            name="tests:compaction-undeclared-provider",
+            behavior_version="1",
+            implementation_version="1",
+        )
+
+    async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
+        answer = _http_answer(429)
+        yield credential_safe_error_event(
+            _openai_api_error_from_response(
+                answer, "OpenAI request failed", retry_after_seconds(answer)
+            ),
+            provider_label="OpenAI",
+            provider_name=self.name,
+            credential_values=(),
+        )
+
+
+def test_adapter_that_does_not_declare_streaming_keeps_unknown_usage() -> None:
+    provider = UndeclaredRefusingProvider()
+    assert provider.streams_requests is None
+    app = _responses_compaction_app(ScriptedResponsesTransport(), max_attempts=1, provider=provider)
+
+    events = _run(app, "sess_undeclared")
+
+    [error] = _compaction_events(events, EventType.MODEL_ERROR)
+    assert error.payload["status_code"] == 429
+    [completion] = _compaction_events(events, EventType.MODEL_COMPLETED)
+    assert completion.payload["compaction_outcome"] == "provider_error"
+    assert completion.payload["usage_unavailable_reason"]
+    assert _unpriced_steps(app, "sess_undeclared") == (1, 1)
