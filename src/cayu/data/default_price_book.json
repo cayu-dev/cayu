@@ -1824,6 +1824,49 @@
       "aliases": [],
       "cache_write_ttls": [],
       "match": "exact",
+      "match_prefixes": [],
+      "model": "gpt-6.3-astra",
+      "pricing_context": null,
+      "provider_name": "openai",
+      "schedules": [
+        {
+          "effective_from": "2026-12-11",
+          "effective_through": null,
+          "pricing": {
+            "batch": null,
+            "cache_write_1h_per_million": null,
+            "cache_write_5m_per_million": null,
+            "currency": "USD",
+            "standard": [
+              {
+                "cache_read_input_per_million": "0.4",
+                "cache_write_input_per_million": "10",
+                "input_per_million": "8",
+                "max_input_tokens": 272000,
+                "output_per_million": "40"
+              },
+              {
+                "cache_read_input_per_million": "0.8",
+                "cache_write_input_per_million": "20",
+                "input_per_million": "16",
+                "max_input_tokens": null,
+                "output_per_million": "60"
+              }
+            ],
+            "web_search_per_thousand": "10"
+          },
+          "provenance": {
+            "as_of": "2026-12-11",
+            "source": "official",
+            "url": "https://developers.openai.com/api/docs/pricing.md"
+          }
+        }
+      ]
+    },
+    {
+      "aliases": [],
+      "cache_write_ttls": [],
+      "match": "exact",
       "match_prefixes": [
         "claude-fable-5-20",
         "claude-fable-5@20"

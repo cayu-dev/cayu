@@ -1077,6 +1077,38 @@
     },
     {
       "aliases": [],
+      "context_window": 1050000,
+      "deprecated": false,
+      "family": "gpt-6",
+      "hosted_web_search": true,
+      "knowledge_cutoff": "2026-05-18",
+      "match": "exact",
+      "match_prefixes": [],
+      "max_output_tokens": 128000,
+      "modalities_in": [
+        "text",
+        "image",
+        "audio"
+      ],
+      "modalities_out": [
+        "text"
+      ],
+      "model": "gpt-6.3-astra",
+      "prompt_caching": true,
+      "provenance": {
+        "as_of": "2026-12-11",
+        "source": "official",
+        "url": "https://developers.openai.com/api/docs/models/gpt-6.3-astra.md"
+      },
+      "provider_name": "openai",
+      "reasoning": true,
+      "release_date": "2026-12-11",
+      "retirement_date": null,
+      "structured_output": true,
+      "tool_calling": true
+    },
+    {
+      "aliases": [],
       "context_window": 1000000,
       "deprecated": false,
       "family": "claude-fable",
