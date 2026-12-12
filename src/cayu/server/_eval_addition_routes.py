@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Annotated, cast
 
@@ -26,6 +27,7 @@ from cayu.evals.store import (
     EvalStorePublicationRejected,
     EvalStoreResultTooLarge,
 )
+from cayu.knowledge.outcome_signals import count_failed_eval
 from cayu.server._captured_evaluation_source import CapturedEvaluationSource
 from cayu.server._eval_addition_planner import EvalAdditionPlanner
 from cayu.server._eval_view_reader import EvalViewReader
@@ -34,6 +36,8 @@ from cayu.server.contracts import CAPTURED_EVALUATION_ENDPOINT_RESPONSES
 
 if TYPE_CHECKING:
     from fastapi.params import Depends
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def register_eval_addition_routes(
@@ -49,6 +53,22 @@ def register_eval_addition_routes(
         if store is None or not store.session_additions:
             raise HTTPException(status_code=409, detail="Session additions are unavailable.")
         return store
+
+    async def count_failed_score(store: EvalStore, record: EvalAdditionRecord) -> None:
+        # A scored capture is an evaluation of the session's own work: when it failed and
+        # the application turned that signal on, it is an outcome
+        # (``cayu.knowledge.outcome_signals``). A failure to record it is logged, and the
+        # replay of this request records it.
+        revision = record.receipt.plan.captured_result_revision
+        if revision is None or not source.app.knowledge_outcome_signals.failed_evals:
+            return
+        try:
+            result = await store.load_result_record(revision)
+        except Exception as exc:
+            _LOGGER.warning("Could not read scored result %s: %s", revision, type(exc).__name__)
+            return
+        if result is not None:
+            await count_failed_eval(source.app, session_id=record.private_session_id, result=result)
 
     async def prepare(session_id: str, body: EvalAdditionRequest):
         try:
@@ -112,6 +132,7 @@ def register_eval_addition_routes(
                 )
             # Reauthorization precedes recovery; source mutation/deletion must not
             # erase an already committed publication or force it to run again.
+            await count_failed_score(active_store, previous)
             return previous.receipt
         request = EvalAdditionRequest.model_validate(
             body.model_dump(
@@ -155,6 +176,7 @@ def register_eval_addition_routes(
             raise HTTPException(
                 status_code=413, detail="The session addition exceeds the byte limit."
             ) from exc
+        await count_failed_score(active_store, saved)
         return saved.receipt
 
     @router.get(

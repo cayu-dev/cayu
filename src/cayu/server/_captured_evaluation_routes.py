@@ -24,9 +24,11 @@ from cayu.evals.scenario_capture import capture_eval_scenario_from_session
 from cayu.evals.store import (
     EvalCorpusConflict,
     EvalResultConflict,
+    EvalResultRecord,
     EvalStorePublicationRejected,
     EvalStoreResultTooLarge,
 )
+from cayu.knowledge.outcome_signals import count_failed_eval
 from cayu.server._captured_evaluation_source import CapturedEvaluationSource
 from cayu.server._eval_run_admission import (
     admit_eval_run,
@@ -63,6 +65,16 @@ CapturedCandidateValidator: TypeAlias = Callable[
     [str, CapturedEvaluationCandidateV1, str],
     Awaitable[tuple[Trajectory, EvalTargetRegistration, CapturedEvaluationCandidateV1]],
 ]
+
+
+async def _count_failed_evaluation(
+    app: CayuApp, trajectory: Trajectory, record: EvalResultRecord
+) -> None:
+    # A failed evaluation of the session's work is an outcome when the application
+    # turned that signal on (``cayu.knowledge.outcome_signals``); a failure to record it
+    # is logged, and a retry or replay records it.
+    if trajectory.session is not None:
+        await count_failed_eval(app, session_id=trajectory.session.id, result=record)
 
 
 def register_captured_evaluation_routes(
@@ -146,6 +158,7 @@ def register_captured_evaluation_routes(
                 status_code=413,
                 detail="The captured evaluation exceeds the server byte limit.",
             ) from exc
+        await _count_failed_evaluation(cayu_app, trajectory, record)
         return CapturedEvaluationSaveResponse(record=record, result=result)
 
     @bounded_captured_evaluation_router.post(
@@ -344,6 +357,7 @@ def register_captured_evaluation_launch_routes(
             record = await eval_store.load_result_record(result.revision)
             if record is None:
                 raise RuntimeError("Replayed captured eval result is unavailable.")
+            await _count_failed_evaluation(cayu_app, trajectory, record)
             return CapturedEvaluationLaunchResponse(
                 captured=CapturedEvaluationSaveResponse(record=record, result=result),
                 run=replayed,
@@ -377,6 +391,7 @@ def register_captured_evaluation_launch_routes(
                 status_code=413,
                 detail="The runnable evaluation exceeds the server byte limit.",
             ) from exc
+        await _count_failed_evaluation(cayu_app, trajectory, record)
         run = await admit_eval_run(
             eval_store=eval_store,
             corpus=corpus,

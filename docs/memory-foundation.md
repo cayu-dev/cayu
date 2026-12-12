@@ -2954,11 +2954,23 @@ Opening it again is conditional on the confirmed occurrence the rule read
 (`raise_knowledge_flag(..., reopen=N)`), so two reports or passes deciding at once open
 one new item.
 
+`RejectedWorkFlags(..., within=timedelta(days=7))` counts only outcomes that fall inside
+one span of that length, wherever in their history it lies (a rolling window, read from
+the outcomes' own `reported_at`, never the clock), so the number reached over a longer
+time is not due. There is no default; with `within=None` every retained outcome counts.
+The flag's text lists the outcomes from the start of the newest window that reached the
+number, and every one after it, newest first; older ones are left out. After a
+confirmation, only outcomes reported after it count, and they too must fall inside one
+window to open the flag again. A window that was reached stays reached while its outcomes
+are retained, so time passing alone resolves no flag; the pass settles flags as before.
+Since Cayu's own signals are dated at the signal, turning one on over a long history
+flags only where the old signals themselves came close enough together.
+
 Two reports at once both record before they count, so the later count sees both. A
 report naming a session that showed no knowledge records an outcome that counts against
 nothing. A lookup recorded before lookups carried revisions names no revision, so such a
-session needs `refs`. Cayu doesn't count its own signals (a denied tool
-approval, a failed eval) as outcomes.
+session needs `refs`. Cayu counts its own signals (a denied tool approval, a failed eval)
+only when the application turns them on ([below](#counting-cayus-own-signals)).
 
 ```bash
 cayu knowledge outcomes report --session SESSION_ID --key order-1042 --kind overridden \
@@ -2972,6 +2984,102 @@ cayu knowledge outcomes list discount-guidance --revision 2 --json
 `outcomes report` goes through the running agent (`--server-url`, `--application NAME`)
 and needs full access; `outcomes list` reads a local store (`--sqlite`, `--postgres`, or
 the project's store) or the agent.
+
+### Counting Cayu's own signals
+
+An application can have Cayu record an outcome from two signals of its own, so it doesn't
+report them itself. Each is off until the application turns it on:
+
+```python
+from cayu.knowledge.outcome_signals import KnowledgeOutcomeSignals
+
+app = CayuApp(
+    ...,
+    knowledge_outcome_signals=KnowledgeOutcomeSignals(
+        denied_approvals=True,  # a tool approval a person denied
+        failed_evals=True,      # a failed evaluation of the session's work
+    ),
+)
+```
+
+Each signal is recorded as the same `custom.cayu.knowledge.outcome` event an application
+report writes and counted by the application's `RejectedWorkFlags` like any other, so the
+application still sets the number (`outcomes`). Its `reported_at` is when the signal
+happened, not when it was recorded, so a confirmation a person made after a signal is not
+opened again by it, however late it is recorded. The kinds are `approval_denied` and
+`eval_failed`: a rule with `kinds=None` counts them beside the application's own reports,
+and a rule of their own (`kinds={"approval_denied"}`, `reason="approval_denied"`) counts
+them apart. The outcome's `signal` says which one it was, with the denial event's public
+reference to the call (`tool_call_id`) or the failed eval result's revision
+(`cayu knowledge outcomes list ENTRY_ID --json`). A signal in an eval trial session, or a
+session created under one, records nothing, and neither does one with no knowledge shown.
+Trial sessions are recognised by a mark on the session, so trial sessions stored before
+that mark existed are not, and their operators' denials count when the signal is turned on.
+
+What counts:
+
+- A tool approval a person denied, read from its `tool.call.approval_denied` event. With
+  `denied_approvals` on, the app registers an event watcher
+  (`cayu.knowledge-outcomes.denied-approvals`) that runs wherever its watchers run
+  (`cayu serve`, or `serve_event_watchers` in a worker), so a denial counts whichever path
+  published it. The outcome counts what the session was shown since the later of two
+  points, by event sequence, never time: the session's newest decision (an approved or
+  denied call, a person's or not) before this approval was requested, and its newest
+  denial before this one. So of calls asked about in one round, a denial counts what was
+  shown before the round whatever was decided first on the others, a second denial in
+  the round counts nothing again, and a decision in an earlier round ends the window.
+  With the request no longer stored, the window starts at the newest decision before the
+  denial. A denial with nothing shown in its window records nothing, as a failed eval
+  with nothing new does. A subagent's approval and lookups are its own child session's,
+  so its denial counts only what the subagent was shown, and its parent's decisions
+  don't enter it. Finding the window reads the requests of the denial's model step back
+  to its own, then the newest decision before that request and the newest denial before
+  this one, one row each, then the lookups in the window.
+- A stored evaluation of the session's own work whose status is `failed`: saving a
+  captured evaluation, launching a rerun from it (the captured result, not the rerun's
+  trials) or scoring the session into a suite.
+
+Turning `denied_approvals` on counts the person's denials the store still holds, not
+only later ones, each at its own time and once, so entries can be flagged on the first
+maintenance pass after it is turned on. Turning it off and on again counts them the same.
+With an in-memory watcher store every restart reads the retained denials again: nothing
+counts twice, but it costs a pass over them, so use a durable watcher store where there is
+history (`open_application_stores` builds one beside the sessions).
+
+What doesn't:
+
+- An approval that expired (`expired: true`), one the runtime denied on its own (a system
+  actor), and an approved one. Closing a session with an approval still waiting denies
+  nothing, so it records nothing.
+- An evaluation whose status is `passed`, `unavailable` or `error` (it couldn't judge the
+  work), a preview, which stores nothing, and the trials of an eval run, which run in
+  sessions of their own built for the test, often many times over.
+
+Outcomes are counted per session. A denied tool call that had nothing to do with
+knowledge still counts against what the model was shown in its window, and a failed
+eval that tested something else against everything since the previous one. That is why
+both signals are off by default, and why the application's `outcomes` matters.
+
+What makes two signals the same:
+
+- Denials: the session and the approval. A replayed denial, a watcher that delivers it
+  again and a second worker find it recorded and record nothing more. Several denials in
+  one session are several outcomes, so one session where a person refuses a call the
+  model keeps proposing can reach the number alone. Keep `outcomes` above what one
+  session can plausibly produce, or count `approval_denied` in a rule of its own.
+- Failed evals: the work evaluated, which is the session up to its newest knowledge
+  lookup before the result was stored. Saving, editing and saving again, launching or
+  scoring an evaluation of the same work, or a second suite failing it, is one outcome.
+  It counts only what the session was shown since its previous failed eval, so once the
+  session has been shown more knowledge, a new failed evaluation counts that and
+  nothing before it. A session evaluated again after a run that showed nothing new adds
+  nothing. A later evaluation that passes leaves an earlier outcome as it is.
+
+An application that already reports a rejection itself, say a denial, counts it twice
+under a `kinds=None` rule once the signal is on, since the two reports have different
+keys. Give each kind a rule of its own, or stop reporting what the signal now records. A
+failed evaluation is recorded by the request that saved it; if recording fails, the
+request still succeeds, the failure is logged, and a retry or replay records it.
 
 ### What the model was shown
 

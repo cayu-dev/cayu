@@ -16,6 +16,9 @@ corrected::
     await overrides.flag(outcome.refs)  # a RejectedWorkFlags the application configured
 
 Nothing is inferred: with no outcome reported, nothing here runs and nothing is read.
+An application can also have Cayu record outcomes from its own signals, a tool approval a
+person denied or a failed eval of the session, each off until it is turned on
+(``cayu.knowledge.outcome_signals``).
 
 By default an outcome counts against the revisions whose text or a preview of it the
 model was shown (``KNOWLEDGE_RELIED_ON``): what it read, what a search answered with and
@@ -46,10 +49,10 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Ite
 from contextlib import aclosing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from typing import Protocol, cast
+from datetime import UTC, datetime, timedelta
+from typing import Literal, Protocol, cast
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 from cayu._resource_access_errors import ResourceAccessDenied
 from cayu._validation import (
@@ -57,7 +60,7 @@ from cayu._validation import (
     require_durable_clean_nonblank,
     require_durable_nonblank,
 )
-from cayu.events import Event, EventType
+from cayu.events import Event, EventType, event_with_runtime_envelope_authority
 from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.flag_maintenance import (
     KnowledgeFlagFinding,
@@ -93,6 +96,38 @@ KNOWLEDGE_RELIED_ON: frozenset[KnowledgeShownAs] = frozenset({"text", "preview"}
 KNOWLEDGE_SHOWN_LOOKBACK = 2000
 
 
+class KnowledgeOutcomeSignal(BaseModel):
+    """Which of Cayu's own signals recorded an outcome (``cayu.knowledge.outcome_signals``).
+
+    ``at`` is when the signal happened, and is the outcome's ``reported_at`` (never
+    later than the outcome event itself), so a late or repeated recording counts at the
+    signal's own time. ``tool_call_id`` is the denial event's public reference to the
+    call, so an outcome counted per session can be attributed to the call later.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: ``approval_denied``: a person denied a tool approval; ``eval_failed``: an
+    #: evaluation of the session's work failed.
+    signal: Literal["approval_denied", "eval_failed"]
+    at: datetime
+    tool_call_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The revision of the stored eval result that failed first.
+    eval_result: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The sequence of the session's newest lookup the failed eval judged: what it
+    #: counts runs from the previous failed eval's ``through_sequence`` to this one.
+    through_sequence: StrictInt | None = Field(
+        default=None, ge=1, exclude_if=lambda value: value is None
+    )
+
+    @field_validator("at")
+    @classmethod
+    def validate_at(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("at must be timezone-aware.")
+        return value.astimezone(UTC)
+
+
 class KnowledgeOutcome(BaseModel):
     """One reported outcome: the work a session did was rejected or corrected."""
 
@@ -105,6 +140,11 @@ class KnowledgeOutcome(BaseModel):
     refs: tuple[KnowledgeRevisionRef, ...]
     evidence: str | None = None
     reported_at: datetime
+    #: Set when Cayu recorded it from one of its own signals; ``None`` when the
+    #: application reported it.
+    signal: KnowledgeOutcomeSignal | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("key")
     @classmethod
@@ -197,6 +237,8 @@ async def knowledge_shown_in_session(
     session_id: str,
     *,
     shown: Collection[str] = KNOWLEDGE_RELIED_ON,
+    after_sequence: int | None = None,
+    before_sequence: int | None = None,
 ) -> tuple[KnowledgeRevisionRef, ...]:
     """The exact revisions the session was shown in one of the ways ``shown`` names,
     first seen first.
@@ -204,11 +246,18 @@ async def knowledge_shown_in_session(
     Read from its ``knowledge.lookup`` events. A lookup recorded before lookups carried
     revisions names none; one recorded before they said what was shown counts each
     revision it returned as shown as a preview.
+    ``after_sequence`` and ``before_sequence`` read only lookups recorded between those
+    event sequences.
     """
 
     wanted = knowledge_shown_as(shown)
     refs: dict[KnowledgeRevisionRef, None] = {}
-    query = EventQuery(session_id=session_id, event_type=EventType.KNOWLEDGE_LOOKUP)
+    query = EventQuery(
+        session_id=session_id,
+        event_type=EventType.KNOWLEDGE_LOOKUP,
+        after_sequence=after_sequence,
+        before_sequence=before_sequence,
+    )
     for record in await _events(sessions, query):
         for entry_id, revision, way in _shown_items(record.event.payload):
             if way not in wanted:
@@ -440,6 +489,21 @@ async def report_knowledge_outcome(
         )
     else:
         chosen = tuple(dict.fromkeys(KnowledgeRevisionRef.model_validate(ref) for ref in refs))
+    return await _record_outcome(app, session_id, key, kind, chosen, evidence)
+
+
+async def _record_outcome(
+    app: OutcomeReporter,
+    session_id: str,
+    key: str,
+    kind: str,
+    chosen: Sequence[KnowledgeRevisionRef],
+    evidence: str | None,
+    signal: KnowledgeOutcomeSignal | None = None,
+) -> KnowledgeOutcome:
+    """Record one outcome event: what every report, the application's or Cayu's own
+    signal's (``cayu.knowledge.outcome_signals``), goes through."""
+
     payload: dict[str, object] = {
         "key": key,
         "kind": kind,
@@ -447,9 +511,16 @@ async def report_knowledge_outcome(
     }
     if evidence is not None:
         payload["evidence"] = evidence
-    event = await app.emit_event(
-        Event(type=KNOWLEDGE_OUTCOME_EVENT_TYPE, session_id=session_id, payload=payload)
-    )
+    event = Event(type=KNOWLEDGE_OUTCOME_EVENT_TYPE, session_id=session_id, payload=payload)
+    if signal is not None:
+        payload["signal"] = signal.model_dump(mode="json")
+        # A signal's session id was read from the store, past any caller's input, so it
+        # is attested like the runtime's own events: a session whose id holds a secret
+        # registered after it was created still takes its outcome.
+        event = event_with_runtime_envelope_authority(
+            event.model_copy(update={"payload": payload}), "session_id"
+        )
+    event = await app.emit_event(event)
     outcome = _outcome(event)
     if outcome is None:
         raise RuntimeError("The recorded outcome could not be read back.")
@@ -466,6 +537,8 @@ def _outcome(event: Event) -> KnowledgeOutcome | None:
     if not isinstance(refs, list):
         return None
     at = event.timestamp
+    recorded = at.replace(tzinfo=UTC) if at.tzinfo is None else at.astimezone(UTC)
+    signal = _signal(payload.get("signal"))
     try:
         return KnowledgeOutcome.model_validate(
             {
@@ -474,9 +547,24 @@ def _outcome(event: Event) -> KnowledgeOutcome | None:
                 "session_id": event.session_id,
                 "refs": refs,
                 "evidence": payload.get("evidence"),
-                "reported_at": at.replace(tzinfo=UTC) if at.tzinfo is None else at.astimezone(UTC),
+                # A signal's own time, but never later than the event: a time ahead of
+                # it would count as new evidence after every confirmation.
+                "reported_at": recorded if signal is None else min(signal.at, recorded),
+                "signal": signal,
             }
         )
+    except (TypeError, ValueError):
+        return None
+
+
+def _signal(value: object) -> KnowledgeOutcomeSignal | None:
+    """The signal an outcome event names; one this version can't read (a later kind or
+    field) reads as none, and the outcome still counts."""
+
+    if value is None:
+        return None
+    try:
+        return KnowledgeOutcomeSignal.model_validate(value)
     except (TypeError, ValueError):
         return None
 
@@ -520,6 +608,10 @@ class RejectedWorkFlags:
     count (every kind by default), and only revisions in ``namespace`` that are current
     and active are flagged. Each rule needs its own ``reason`` code, since the code is what
     tells its flags apart.
+
+    ``within``, when the application sets it, counts only outcomes that fall inside one
+    span of that length, wherever in their history that span lies: the number reached
+    over a longer time is not due. ``None`` counts every retained outcome.
     """
 
     def __init__(
@@ -534,9 +626,12 @@ class RejectedWorkFlags:
         kinds: Collection[str] | None = None,
         reason: str = REJECTED_WORK_REASON,
         writer: NoticeWriter | None = None,
+        within: timedelta | None = None,
     ) -> None:
         if type(outcomes) is not int or outcomes < 1:
             raise ValueError("outcomes must be a whole number of at least 1.")
+        if within is not None and (not isinstance(within, timedelta) or within <= timedelta(0)):
+            raise ValueError("within must be a positive timedelta, or None for no window.")
         if not isinstance(notices, NoticeStore):
             raise TypeError("notices must be a NoticeStore.")
         if kinds is not None and (isinstance(kinds, str) or not kinds):
@@ -550,6 +645,7 @@ class RejectedWorkFlags:
         self._scope = access_scope
         self.kinds = None if kinds is None else frozenset(knowledge_flag_reason(k) for k in kinds)
         self.reason = knowledge_flag_reason(reason)
+        self.within = within
 
     async def flag(
         self, refs: Collection[KnowledgeRevisionRef] | None = None
@@ -599,9 +695,14 @@ class RejectedWorkFlags:
             for ref in outcome.refs:
                 if wanted is None or ref in wanted:
                     by_ref.setdefault(ref, {}).setdefault(outcome.key, outcome)
-        due = {
-            ref: tuple(keys.values()) for ref, keys in by_ref.items() if len(keys) >= self.outcomes
-        }
+        due: dict[KnowledgeRevisionRef, tuple[KnowledgeOutcome, ...]] = {}
+        counted: dict[KnowledgeRevisionRef, tuple[KnowledgeOutcome, ...]] = {}
+        for ref, keys in by_ref.items():
+            since = self._due_since(keys.values())
+            if since is not None:
+                counted[ref] = tuple(keys.values())
+                # What made it due and everything after; older outcomes are left out.
+                due[ref] = tuple(o for o in counted[ref] if o.reported_at >= since)
         if not due:
             return []
         flags = await current_knowledge_flags(
@@ -619,11 +720,27 @@ class RejectedWorkFlags:
                 mine.notice.occurrence
                 if mine is not None
                 and confirmed_at is not None
-                and sum(o.reported_at > confirmed_at for o in outcomes) >= self.outcomes
+                and self._due_since([o for o in counted[ref] if o.reported_at > confirmed_at])
+                is not None
                 else None
             )
             decisions.append(_Decision(ref, outcomes, reopen=reopen))
         return decisions
+
+    def _due_since(self, outcomes: Collection[KnowledgeOutcome]) -> datetime | None:
+        """Where the outcomes that make ``outcomes`` due begin, or ``None`` when they are
+        not due: the oldest of them with no window, else the start of the newest span of
+        ``within`` that holds the number, read from their own times, never the clock's."""
+
+        times = sorted(o.reported_at for o in outcomes)
+        if self.within is None:
+            return times[0] if len(times) >= self.outcomes else None
+        for end in range(len(times) - 1, self.outcomes - 2, -1):
+            if times[end] - times[end - self.outcomes + 1] <= self.within:
+                # The first within one window of the end; subtracting the window from a
+                # time could pass the calendar's end for a very long window.
+                return next(t for t in times if times[end] - t <= self.within)
+        return None
 
     async def _raise(self, decision: _Decision) -> KnowledgeFlag:
         # Reopening is conditional on the acknowledged occurrence this decision read, in
@@ -676,6 +793,7 @@ __all__ = [
     "REJECTED_WORK_REASON",
     "EventReader",
     "KnowledgeOutcome",
+    "KnowledgeOutcomeSignal",
     "OutcomeReporter",
     "RejectedWorkFlags",
     "knowledge_outcome_key",

@@ -347,6 +347,7 @@ from cayu.knowledge._recheck_caps import KnowledgeRecheckCaps
 from cayu.knowledge.access import child_request_from_parent, pinned_label_keys
 from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.checks import KnowledgeCheckBinding, KnowledgeChecks
+from cayu.knowledge.outcome_signals import KnowledgeOutcomeSignals, denied_approvals_watcher
 from cayu.knowledge.scopes import (
     KnowledgeAccessScope,
     copy_knowledge_access_scope,
@@ -988,6 +989,7 @@ class CayuApp(
         notice_store: NoticeStore | None = None,
         show_knowledge_flags: bool = True,
         knowledge_checks: KnowledgeChecks | None = None,
+        knowledge_outcome_signals: KnowledgeOutcomeSignals | None = None,
         knowledge_store: KnowledgeStore | None = None,
         knowledge_access_scope: KnowledgeAccessScope | None = None,
         knowledge_review_namespace: str | None = None,
@@ -1139,6 +1141,13 @@ class CayuApp(
         )
         # Its rechecks left running after a use are drained at shutdown.
         self._knowledge_check_binding = knowledge_check_binding
+        if knowledge_outcome_signals is not None and not isinstance(
+            knowledge_outcome_signals, KnowledgeOutcomeSignals
+        ):
+            raise TypeError("knowledge_outcome_signals must be KnowledgeOutcomeSignals or None.")
+        # Cayu's own signals counted as rejected work (``cayu.knowledge.outcome_signals``),
+        # each off until the application turns it on.
+        self._knowledge_outcome_signals = knowledge_outcome_signals or KnowledgeOutcomeSignals()
         if event_watcher_store is not None and not isinstance(
             event_watcher_store,
             EventWatcherStore,
@@ -2222,6 +2231,8 @@ class CayuApp(
             common_root_enabled=self.enable_common_root_budget_binding,
             append_peer=self.append_peer_content,
         )
+        if self._knowledge_outcome_signals.denied_approvals:
+            self.register_event_watcher(denied_approvals_watcher(self))
         # Reads Cloud's settings once now, for those that apply at restart.
         self._bind_managed_settings(managed_settings)
         self._bind_model_slots(model_slots)
@@ -6387,6 +6398,13 @@ class CayuApp(
         ``app.knowledge_checks.register(check)``."""
 
         return self._knowledge_checks
+
+    @property
+    def knowledge_outcome_signals(self) -> KnowledgeOutcomeSignals:
+        """Which of Cayu's own signals count as rejected work
+        (``cayu.knowledge.outcome_signals``)."""
+
+        return self._knowledge_outcome_signals
 
     @_tracked_entrance
     async def unregister_environment(self, name: str) -> None:
