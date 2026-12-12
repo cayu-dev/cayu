@@ -181,12 +181,18 @@ class KnowledgeFlagProducer:
     version: str
     reasons: frozenset[str]
     scan: Callable[[], Awaitable[KnowledgeFlagScan]]
+    #: Reasons among ``reasons`` whose flags the pass resolves only on a revision that is
+    #: gone, no longer current or no longer active, never because a scan covered the entry
+    #: without finding them. Producers may share them.
+    settle_only: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if not self.reasons:
             raise ValueError("A producer must own at least one reason code.")
         for reason in self.reasons:
             knowledge_flag_reason(reason)
+        if not self.settle_only <= self.reasons:
+            raise ValueError("settle_only must name reasons the producer owns.")
 
 
 @dataclass(frozen=True)
@@ -229,13 +235,18 @@ class KnowledgeFlagMaintenance:
         router_config: KnowledgeMaintenanceRouterConfig | None = None,
     ) -> None:
         owners: dict[str, str] = {}
+        # A reason may repeat only when every producer owning it settles it only.
+        settled_only: set[str] = set()
         for producer in producers:
             for reason in producer.reasons:
-                if reason in owners:
+                only = reason in producer.settle_only
+                if reason in owners and not (only and reason in settled_only):
                     raise ValueError(
                         f"Reason {reason!r} belongs to both {owners[reason]!r} and {producer.id!r}."
                     )
                 owners[reason] = producer.id
+                if only:
+                    settled_only.add(reason)
         if len({producer.id for producer in producers}) != len(producers):
             raise ValueError("Producer ids must be unique.")
         self._store = store
@@ -313,7 +324,9 @@ class KnowledgeFlagMaintenance:
         # active, doesn't depend on what the scan reached: those still settle.
         finished = {producer.id for producer in complete}
         coverage = {
-            reason: covered[producer.id] if producer.id in finished else frozenset()
+            reason: covered[producer.id]
+            if producer.id in finished and reason not in producer.settle_only
+            else frozenset()
             for producer in self._producers
             for reason in producer.reasons
         }

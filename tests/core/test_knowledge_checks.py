@@ -155,8 +155,12 @@ def test_a_verdict_carries_only_what_its_outcome_needs() -> None:
     assert (wrong.reason, wrong.title) == ("catalog_row_removed", "Gone")
     with pytest.raises(ValueError, match="reason and evidence"):
         KnowledgeCheckVerdict(outcome="wrong", reason="x")
-    with pytest.raises(ValueError, match="reason and evidence"):
-        KnowledgeCheckVerdict(outcome="cannot_tell", evidence=_EVIDENCE)
+    # Can't tell may say why; still correct carries no evidence, and only evidence an audience.
+    assert KnowledgeCheckVerdict.cannot_tell(_EVIDENCE).evidence == _EVIDENCE
+    with pytest.raises(ValueError, match="no evidence"):
+        KnowledgeCheckVerdict(outcome="still_correct", evidence=_EVIDENCE)
+    with pytest.raises(ValueError, match="Only a verdict with evidence"):
+        KnowledgeCheckVerdict(outcome="cannot_tell", audience="{}")
     with pytest.raises(ValueError, match="refreshes"):
         KnowledgeCheckVerdict(
             outcome="cannot_tell",

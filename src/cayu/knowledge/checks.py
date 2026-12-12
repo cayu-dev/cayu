@@ -126,6 +126,13 @@ from cayu._validation import (
     require_durable_nonblank,
 )
 from cayu.knowledge._background_checks import BackgroundRechecks, cancel_once
+from cayu.knowledge._cannot_tell_flags import (
+    RECHECK_CANNOT_TELL_REASON,
+    ask_about_cannot_tell,
+    asks,
+    cannot_tell_finding,
+    may_ask,
+)
 from cayu.knowledge._check_slots import CheckSlots
 from cayu.knowledge._store_tokens import STORE_TOKENS
 from cayu.knowledge.activation_contracts import (
@@ -349,11 +356,12 @@ class KnowledgeCheckVerdict(BaseModel):
     refreshed: tuple[KnowledgeBasisRefresh, ...] = ()
     #: Wrong: a reason code the check owns, the outside evidence and an optional title.
     reason: str | None = None
+    #: Also on can't tell, optionally: who couldn't tell and why (``ask_on_cannot_tell``).
     evidence: KnowledgeContradictionEvidence | None = None
     title: str | None = None
     #: Wrong: what the revision should say instead, when the check knows the fix.
     correction: KnowledgeCorrection | None = None
-    #: Wrong: who the evidence and correction may be shown to
+    #: Wrong, or can't tell with evidence: who the evidence and correction may be shown to
     #: (``cayu.knowledge.flags.knowledge_evidence_audience``); ``None``: anyone.
     audience: str | None = None
 
@@ -378,14 +386,17 @@ class KnowledgeCheckVerdict(BaseModel):
     @model_validator(mode="after")
     def validate_outcome(self) -> KnowledgeCheckVerdict:
         wrong = self.outcome == "wrong"
-        if wrong != (self.reason is not None) or wrong != (self.evidence is not None):
-            raise ValueError(
-                "reason and evidence are required for a wrong verdict, and only there."
-            )
+        cited = self.evidence is not None
+        if wrong != (self.reason is not None) or (wrong and not cited):
+            raise ValueError("reason and evidence are required for a wrong verdict.")
+        if self.outcome == "still_correct" and cited:
+            raise ValueError("A still-correct verdict carries no evidence.")
         if self.title is not None and not wrong:
             raise ValueError("Only a wrong verdict has a title.")
-        if (self.correction is not None or self.audience is not None) and not wrong:
-            raise ValueError("Only a wrong verdict carries a correction or an audience.")
+        if self.correction is not None and not wrong:
+            raise ValueError("Only a wrong verdict carries a correction.")
+        if self.audience is not None and not cited:
+            raise ValueError("Only a verdict with evidence carries an audience.")
         if self.refreshed and self.outcome != "still_correct":
             raise ValueError("Only a still-correct verdict refreshes fingerprints.")
         return self
@@ -421,8 +432,17 @@ class KnowledgeCheckVerdict(BaseModel):
         )
 
     @classmethod
-    def cannot_tell(cls) -> KnowledgeCheckVerdict:
-        return cls(outcome="cannot_tell")
+    def cannot_tell(
+        cls,
+        evidence: KnowledgeContradictionEvidence | None = None,
+        *,
+        audience: str | None = None,
+    ) -> KnowledgeCheckVerdict:
+        """``evidence``, when given, names who couldn't tell and says why; with
+        ``KnowledgeChecks(ask_on_cannot_tell=True)`` an agent's recheck that gives it asks
+        a person, with a flag of reason ``RECHECK_CANNOT_TELL_REASON``."""
+
+        return cls(outcome="cannot_tell", evidence=evidence, audience=audience)
 
 
 CANNOT_TELL = KnowledgeCheckVerdict.cannot_tell()
@@ -812,6 +832,11 @@ class KnowledgeChecks:
     verdict is recorded for later uses. A check's own ``while_rechecking`` overrides it.
     Proceeding shows an entry no check has judged yet, so it is refused together with
     ``unchecked="withhold"``.
+
+    ``ask_on_cannot_tell`` (off by default) asks a person when an agent's recheck that the
+    model answered says it can't tell: one flag of reason ``RECHECK_CANNOT_TELL_REASON``
+    on that revision, never asked again once a person answered it. What the model is shown
+    stays ``unchecked``'s. It needs a notice store.
     """
 
     def __init__(
@@ -835,9 +860,13 @@ class KnowledgeChecks:
         clock: Callable[[], datetime] | None = None,
         governance: KnowledgeGovernanceConfig | None = None,
         activation_policy: KnowledgeActivationPolicy | None = None,
+        ask_on_cannot_tell: bool = False,
     ) -> None:
         if type(at_use) is not bool:
             raise TypeError("at_use must be a bool.")
+        if type(ask_on_cannot_tell) is not bool:
+            raise TypeError("ask_on_cannot_tell must be a bool.")
+        self.ask_on_cannot_tell = ask_on_cannot_tell
         if unchecked not in ("mark", "silent", "withhold"):
             raise ValueError("unchecked must be 'mark', 'silent' or 'withhold'.")
         if wrong not in ("propose", "correct", "withhold"):
@@ -935,6 +964,8 @@ class KnowledgeChecks:
                 raise ValueError(
                     f"Reason {reason!r} belongs to both {self._owners[reason]!r} and {check.id!r}."
                 )
+        if RECHECK_CANNOT_TELL_REASON in check.reasons:
+            raise ValueError(f"Reason {RECHECK_CANNOT_TELL_REASON!r} belongs to the registry.")
         # Rechecks that apply wherever their basis kinds do may all apply to one revision
         # (it can rest on an item of every kind), and run there as one group.
         everywhere = [
@@ -2029,11 +2060,13 @@ class _ModelRun:
     the verdict the run already has while it still works out who its evidence is for: a
     caller whose time runs out takes it rather than losing it (:func:`_outcome`)."""
 
-    __slots__ = ("began", "settled")
+    __slots__ = ("asks", "began", "settled")
 
-    def __init__(self) -> None:
+    def __init__(self, asks: bool = False) -> None:
         self.began = False
         self.settled: KnowledgeCheckVerdict | None = None
+        # Whether the registry asks a person on can't tell, so the recheck says why.
+        self.asks = asks
 
     def __call__(self) -> None:
         self.began = True
@@ -2101,7 +2134,7 @@ def _launch(
     started = []
     for check in group:
         begun: asyncio.Future[float] = loop.create_future()
-        model_run = _ModelRun()
+        model_run = _ModelRun(checks.ask_on_cannot_tell)
         task = loop.create_task(call(check, begun, model_run))
         task.add_done_callback(functools.partial(_finished, ended, check.id))
         started.append(_Started(check, task, begun, ends, model_run))
@@ -3340,6 +3373,14 @@ async def _check_one_at_use(
                 unsure = True
                 # A check that never ran says nothing about the source.
                 news = news or verdict is not _NOT_RUN
+                if asks(checks, check, verdict):
+                    await ask_about_cannot_tell(
+                        binding.writer,
+                        binding.notices,
+                        ref,
+                        verdict,
+                        known=None if existing is None else existing.get(ref, ()),
+                    )
 
     # Checks a change withheld earlier waits on: due now, whatever would spare them.
     owed = checks._owed_checks(identity, ref)
@@ -3678,6 +3719,8 @@ async def _record_recheck(
                 checks._keep_wrong(_run_key(check, ref, knowledge), None)
             else:
                 clean = False
+                if asks(checks, check, verdict):
+                    await ask_about_cannot_tell(binding.writer, binding.notices, ref, verdict)
         if any(verdict.correction is not None for _, verdict in wrong):
             # Every flag is raised first, as at a waited use: a correction that is
             # published moves the entry on, and the other verdicts are about the revision
@@ -3919,6 +3962,9 @@ def knowledge_check_producer(
     reasons = checks.reasons
     if not reasons:
         raise ValueError("Register at least one check before building its producer.")
+    # The registry's own reason, whatever the setting: only a person or a new revision
+    # settles its flags, never a pass covering the entry (settle_only); producers share it.
+    reasons |= {RECHECK_CANNOT_TELL_REASON}
     pass_deadline = _seconds(pass_deadline_seconds, "pass_deadline_seconds", maximum=86_400)
     scope_labels = dict(labels or {})
     reader = scoped_knowledge_reader(store, access_scope)
@@ -3981,7 +4027,13 @@ def knowledge_check_producer(
             covered=frozenset(entry.id for entry in scanned),
         )
 
-    return KnowledgeFlagProducer(id=id, version=version, reasons=reasons, scan=scan)
+    return KnowledgeFlagProducer(
+        id=id,
+        version=version,
+        reasons=reasons,
+        scan=scan,
+        settle_only=frozenset({RECHECK_CANNOT_TELL_REASON}),
+    )
 
 
 def _kept(flags: Iterable[KnowledgeFlag]) -> list[KnowledgeFlagFinding]:
@@ -4092,6 +4144,13 @@ async def _scan_entry(
                 findings.extend(_kept(_own_flags(check, flagged)))
                 unsettled = True
                 news = news or verdict is not _NOT_RUN
+                # Raised by the pass, through its writer, when the record allows it.
+                if (
+                    asks(checks, check, verdict)
+                    and notices is not None
+                    and await may_ask(notices, ref, flagged.values())
+                ):
+                    findings.append(cannot_tell_finding(ref, verdict))
 
     # A fresh revision runs its EVERY_USE checks and the checks with a flag of their own on
     # it, to see whether the cause is gone; otherwise every applicable check runs.
@@ -4280,6 +4339,7 @@ __all__ = [
     "MAX_KNOWLEDGE_CHECK_AT_USE_WAIT_SECONDS",
     "MAX_REMEMBERED_SESSION_VERDICTS",
     "MIN_KNOWLEDGE_CHECK_SECONDS",
+    "RECHECK_CANNOT_TELL_REASON",
     "SCHEDULED_KNOWLEDGE_CHECK_SLOT_WAIT_SECONDS",
     "UNTIL_CHANGED",
     "KnowledgeAtUseVerdicts",

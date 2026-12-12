@@ -56,6 +56,7 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any
 
+from cayu.knowledge._cannot_tell_flags import RECHECK_CANNOT_TELL_REASON
 from cayu.knowledge._flag_views import PERSON_CONFIRMED_REASON
 from cayu.knowledge.checks import (
     DEFAULT_KNOWLEDGE_CHECK_FLAG_TITLE,
@@ -535,7 +536,7 @@ async def knowledge_use_notes(
             # The display store is another one: the open flags the checks raised in
             # theirs are shown too, so a check's verdict never depends on which store a
             # tool reads.
-            owned = binding.checks.reasons
+            owned = binding.checks.reasons | {RECHECK_CANNOT_TELL_REASON}
             for ref, listed in verdicts.existing.items():
                 current = shown.setdefault(ref, [])
                 known = {flag.reason for flag in current}

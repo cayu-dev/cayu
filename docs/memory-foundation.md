@@ -1282,6 +1282,11 @@ last-use times, against `threshold_at`. When outside data contradicts one revisi
 summary=...)` (from `cayu.knowledge.maintenance`) is confirmed like `exact_reference`,
 and the flag's text ends with "Contradicted by <source>: <summary>".
 
+A producer may own reasons for settling only (`KnowledgeFlagProducer(settle_only=...)`):
+the pass never resolves their flags because a scan covered the entry without finding
+them, only on a revision that is gone, no longer current or no longer active. Several
+producers in one pass may share such a reason.
+
 To run the pass on a schedule, wrap
 `run_knowledge_flag_maintenance_worker(maintenance, stop, interval_seconds=...)` in a
 `cayu worker` entrypoint, as with `run_storage_retention_worker`. It runs the pass, logs
@@ -1654,6 +1659,39 @@ Without `CayuApp`, bind the registry where knowledge is shown with
   `check: "not_checked"` or `"withheld"` on such items. Where a withheld item falls in
   the order of results, and whether it matched the filters asked for, still show: an
   accepted residual.
+
+`KnowledgeChecks(ask_on_cannot_tell=True)`, off by default, also asks a person when an
+agent's recheck that the model answered says it can't tell. It raises one flag of reason
+`recheck_cannot_tell` (`RECHECK_CANNOT_TELL_REASON`; the registry owns it, so no check
+may) on that revision, titled "A recheck couldn't tell whether this still holds.", with
+the agent's reason and evidence as its text, through the app (or the pass's writer) as
+any flag is. Its audience is recorded as for a wrong answer (see "Who sees the
+evidence"); when that can't be worked out within the recheck's timeout, or the run
+handed work to other sessions, the flag is still raised, with the audience of what
+can't be told, so only a reader of all knowledge is shown its text. A run at use under a
+member binding raises it for the store, in every reader's inbox, with its text limited
+by that run's audience. A person settles it as any flag: confirm, edit or archive.
+On the use that raises it the model is shown exactly what `unchecked` says, whichever
+value; on later uses the open flag is shown as any open flag is ("May be out of date",
+under the audience rules), and an acknowledged one shows nothing. A timeout, a failure,
+a refused run, no free slot, a held recheck or a check that never ran asks nobody, so an
+outage doesn't fill the inbox. The flag record decides, not process memory, so many
+sessions, processes and restarts make one item: a revision with an open flag isn't
+asked again, nor one a person answered (acknowledged, which `cayu knowledge confirm`
+does), whatever became of that flag since; one resolved with no answer is asked again
+by the next can't tell. A recheck that runs on every use still pays for each run, but a
+repeated can't tell reads the flag and writes nothing. It needs a notice store, and
+covers checks at use (waited for or left running) and the scheduled pass; a change the
+application reports (`recheck_knowledge_on_change`) asks nobody.
+
+The flag asks a person, and only a person or a new revision answers it. Any
+acknowledgement, from the inbox or by confirming the entry (`cayu knowledge confirm`,
+which acknowledges the revision's open flags), stands for that revision. Check
+producers own the reason for settling only (see "Keeping flags in step with checks"),
+whatever the setting, so a pass resolves the flag only once the revision is edited,
+retired or deleted. Nothing else settles it: not a pass covering the entry, not a later
+still-correct verdict, not turning the option off, and not removing, exempting or
+narrowing the recheck. A later wrong verdict raises its own flag as before.
 
 Only the current revision is ever checked. An older revision the model asks
 `read_knowledge` for counts as can't tell when a check would judge it (worked out on that

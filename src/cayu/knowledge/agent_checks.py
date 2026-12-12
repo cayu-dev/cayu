@@ -433,7 +433,12 @@ class AgentRecheck:
             mode="json", exclude={"session_id"}
         )
         access = _caller_access(bool(self.pinned_label_keys))
-        material = {"request": identity, "caller_access": access}
+        material: dict[str, Any] = {"request": identity, "caller_access": access}
+        holder = _model_run_holder()
+        asks = holder is not None and holder.asks
+        if asks:
+            # Says why it couldn't tell, with that answer's audience: another run.
+            material["asks_on_cannot_tell"] = True
         digest = sha256(
             json.dumps(material, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
@@ -444,7 +449,7 @@ class AgentRecheck:
             started = shared = _SharedRun()
             started.task = loop.create_task(
                 self._recheck(
-                    subject, session_id, reader, authority, started.begin, started.settle
+                    subject, session_id, reader, authority, started.begin, started.settle, asks
                 ),
                 # Everything else of this context comes along: session labels,
                 # deadlines, handler admission, the member binding, tracing.
@@ -467,7 +472,7 @@ class AgentRecheck:
         # A run the model answered counts for every caller of it, which then waits out
         # recheck_floor before paying for another if it couldn't tell.
         shared.tell(_model_run_marker())
-        shared.hold(_model_run_holder())
+        shared.hold(holder)
         shared.waiting += 1
         try:
             return await asyncio.shield(shared.task)
@@ -487,6 +492,7 @@ class AgentRecheck:
         authority: dict[str, Any],
         began: Callable[[], None],
         settle: Callable[[KnowledgeCheckVerdict], None],
+        asks: bool = False,
     ) -> KnowledgeCheckVerdict:
         ref = f"{subject.entry.id}@{subject.entry.revision}"
         try:
@@ -494,8 +500,8 @@ class AgentRecheck:
             with recording_knowledge_reads() as reads:
                 async with asyncio.timeout(self.timeout_seconds) as budget:
                     outcome = await self._run(subject, session_id, reader, authority, began)
-                    verdict = await self._verdict(subject, session_id, outcome)
-            if verdict.outcome != "wrong":
+                    verdict = await self._verdict(subject, session_id, outcome, asks)
+            if verdict.evidence is None:
                 return verdict
             # In hand before who it is for is known: a caller whose time runs out first
             # takes it with the audience of what can't be told, rather than losing it.
@@ -615,7 +621,11 @@ class AgentRecheck:
             raise
 
     async def _verdict(
-        self, subject: KnowledgeCheckSubject, session_id: str, outcome: RunOutcome
+        self,
+        subject: KnowledgeCheckSubject,
+        session_id: str,
+        outcome: RunOutcome,
+        asks: bool = False,
     ) -> KnowledgeCheckVerdict:
         ref = f"{subject.entry.id}@{subject.entry.revision}"
         answer = outcome.structured_output
@@ -677,7 +687,18 @@ class AgentRecheck:
         _LOG.info(
             "Agent check %r couldn't tell on %s (session %s).", self.check_id, ref, session_id
         )
-        return CANNOT_TELL
+        if not asks:
+            return CANNOT_TELL
+        # What the model said, for a person asked about it (ask_on_cannot_tell).
+        why = f"{output['reason'].strip()} {output['evidence'].strip()}".strip()
+        try:
+            said = KnowledgeContradictionEvidence(
+                source=self.agent_name,
+                summary=_bounded(why, MAX_KNOWLEDGE_CONTRADICTION_EVIDENCE_BYTES),
+            )
+        except ValueError:
+            return CANNOT_TELL
+        return KnowledgeCheckVerdict.cannot_tell(said)
 
     async def _audience(self, session_id: str, reads: Any, budget: asyncio.Timeout) -> str:
         """Who a wrong answer's evidence may be shown to: readers of every scope the run's

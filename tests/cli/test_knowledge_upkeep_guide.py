@@ -73,6 +73,8 @@ def test_the_guide_states_the_defaults_the_code_has(capsys) -> None:
     assert checks.at_use is True
     assert checks.unchecked == "mark"
     assert 'The entry is shown marked "Not checked"' in guide
+    assert checks.ask_on_cannot_tell is False
+    assert "| An agent recheck whose model can't tell | Nobody is asked |" in guide
     assert checks.fresh_for is None
     assert checks.plain_floor == timedelta(seconds=60)
     assert checks.recheck_floor == timedelta(minutes=10)
