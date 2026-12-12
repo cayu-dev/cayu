@@ -18,6 +18,7 @@ from cayu.applications import CayuApp
 from cayu.budgets.pricing import ModelPrice, PriceBook
 from cayu.events import Event, EventType
 from cayu.runtime.application_lifecycle import ApplicationAdmissionsSealed
+from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import SessionIdentity
 from cayu.sessions.requests import RunRequest
@@ -191,7 +192,13 @@ assert not blocked.intersection(sys.modules)
 @pytest.mark.parametrize("assembled", [False, True])
 @pytest.mark.parametrize(
     "operation",
-    ["get_session_usage", "get_session_cost", "get_causal_budget_usage", "get_causal_budget_cost"],
+    [
+        "get_session_usage",
+        "get_session_cost",
+        "get_causal_budget_usage",
+        "get_causal_budget_cost",
+        "get_sessions_cost",
+    ],
 )
 def test_rejected_reports_do_not_expose_dependency_representations(assembled, operation):
     secret = "private-reporting-dependency"
@@ -212,6 +219,8 @@ def test_rejected_reports_do_not_expose_dependency_representations(assembled, op
         app = CayuApp(session_store=store, enable_logging=False)
         resolver = RejectIdentity()
         args = ["unknown", price_book()] if operation.endswith("cost") else ["unknown"]
+        if operation == "get_sessions_cost":
+            args[0] = EventQuery(session_id="unknown")
         try:
             if assembled:
                 app._resolve_public_session_id = resolver
@@ -226,11 +235,11 @@ def test_rejected_reports_do_not_expose_dependency_representations(assembled, op
                     else operation.replace("get_", "read_", 1),
                 )
                 options = dict(session_store=store, project_session=lambda value: value)
-                if "causal" in operation:
+                if "causal" in operation or operation == "get_sessions_cost":
                     options.update(
                         resolve_budget=resolver, project_budget=lambda value, **kwargs: value
                     )
-                else:
+                if "causal" not in operation:
                     options["resolve_session"] = resolver
             with pytest.raises(PermissionError, match="identity unavailable") as failure:
                 await target(*args, **options)
@@ -247,7 +256,13 @@ def test_rejected_reports_do_not_expose_dependency_representations(assembled, op
 
 @pytest.mark.parametrize(
     "operation",
-    ["get_session_usage", "get_session_cost", "get_causal_budget_usage", "get_causal_budget_cost"],
+    [
+        "get_session_usage",
+        "get_session_cost",
+        "get_causal_budget_usage",
+        "get_causal_budget_cost",
+        "get_sessions_cost",
+    ],
 )
 def test_application_tracks_cancelled_accounting_until_store_settles(operation, monkeypatch):
     async def run():
@@ -272,6 +287,8 @@ def test_application_tracks_cancelled_accounting_until_store_settles(operation, 
             blocked,
         )
         args = [budget if "causal" in operation else sessions[0]]
+        if operation == "get_sessions_cost":
+            args = [EventQuery(session_ids=tuple(sessions))]
         if operation.endswith("cost"):
             args.append(price_book())
         caller = asyncio.create_task(getattr(app, operation)(*args))
@@ -292,5 +309,237 @@ def test_application_tracks_cancelled_accounting_until_store_settles(operation, 
             release.set()
             await asyncio.gather(caller, return_exceptions=True)
             await app.aclose()
+
+    asyncio.run(run())
+
+
+async def prepare_labelled_job(store, *, organization_of=None):
+    """Sessions of one labelled job (priced, unpriced, no usage) and one of another job."""
+
+    suffix = uuid4().hex
+    job, other_job = "job-" + suffix, "other-" + suffix
+    rows = {
+        "charged-" + suffix: (job, "priced", True),
+        "unpriced-" + suffix: (job, "unknown", True),
+        "no-usage-" + suffix: (job, "priced", False),
+        "outside-" + suffix: (other_job, "priced", True),
+    }
+    for session_id, (label, model, with_usage) in rows.items():
+        labels = {"job": label}
+        if organization_of is not None:
+            labels["organization"] = organization_of(session_id)
+        await store.create(
+            RunRequest(session_id=session_id, agent_name="assistant", messages=[], labels=labels),
+            identity=SessionIdentity(provider_name="test", model=model),
+        )
+        payload = {"provider_name": "test", "model": model}
+        if with_usage:
+            payload["usage_metrics"] = {
+                "provider_name": "test",
+                "model": model,
+                "input_tokens": 1000,
+                "output_tokens": 100,
+                "total_tokens": 1100,
+            }
+        await store.append_event(
+            session_id,
+            Event(type=EventType.MODEL_COMPLETED, session_id=session_id, payload=payload),
+        )
+    return job, list(rows)
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_sessions_cost_prices_the_labelled_set_with_partial_counters(backend, sqlite_resources):
+    from cayu.runtime import CostAccountingSnapshot
+
+    async def run():
+        async with sqlite_resources as resources:
+            store = (
+                InMemorySessionStore()
+                if backend == "memory"
+                else resources.own(SQLiteSessionStore(resources.path()))
+            )
+            job, (priced, unpriced, no_usage, _outside) = await prepare_labelled_job(store)
+            app = CayuApp(session_store=store, enable_logging=False)
+            try:
+                snapshot = await app.get_sessions_cost(
+                    EventQuery(labels={"job": job}), price_book()
+                )
+            finally:
+                await app.aclose()
+        assert type(snapshot) is CostAccountingSnapshot
+        assert snapshot.cursor is None and snapshot.durable_totals is None
+        rows = {row.session_id: row for row in snapshot.session_totals}
+        assert set(rows) == {priced, unpriced, no_usage}
+        assert rows[priced].total_cost == Decimal("0.0028")
+        assert rows[unpriced].missing_pricing_model_steps == 1
+        assert rows[no_usage].missing_usage_model_steps == 1
+        totals = snapshot.totals
+        assert totals.total_cost == Decimal("0.0028")
+        assert (totals.model_steps, totals.priced_model_steps) == (3, 1)
+        assert totals.missing_pricing_model_steps == totals.missing_usage_model_steps == 1
+
+    asyncio.run(run())
+
+
+def test_sessions_cost_resolves_and_projects_public_session_ids():
+    async def run():
+        store = InMemorySessionStore()
+        _job, (priced, unpriced, _no_usage, outside) = await prepare_labelled_job(store)
+
+        async def resolve(value):
+            return value.removeprefix("public-")
+
+        def project(value):
+            return "public-" + value
+
+        snapshot = await accounting.read_sessions_cost(
+            EventQuery(session_ids=(project(priced), project(outside))),
+            price_book(),
+            session_store=store,
+            resolve_session=resolve,
+            resolve_budget=resolve,
+            project_session=project,
+            project_budget=lambda value, **kwargs: project(value),
+        )
+        assert [row.session_id for row in snapshot.session_totals] == sorted(
+            [project(priced), project(outside)]
+        )
+        assert snapshot.totals.total_cost == Decimal("0.0056")
+        single = await accounting.read_sessions_cost(
+            EventQuery(session_id=project(unpriced)),
+            price_book(),
+            session_store=store,
+            resolve_session=resolve,
+            resolve_budget=resolve,
+            project_session=project,
+            project_budget=lambda value, **kwargs: project(value),
+        )
+        assert single.totals.session_id == project(unpriced)
+        assert single.totals.unpriced_model_steps == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_sessions_cost_stays_inside_the_admitted_access_scope(backend, sqlite_resources):
+    from cayu._resource_access_binding import ResourceExecutionBinding
+    from cayu.resource_access import (
+        ResourceAccessPolicy,
+        encode_scope,
+        execution_access,
+        model_data_access,
+    )
+    from cayu.sessions.access import SessionAccessRule, SessionAccessScope, SessionAccessSelector
+
+    rule = SessionAccessRule(selectors=(SessionAccessSelector("organization", values=("acme",)),))
+    scope = SessionAccessScope(read=(rule,), execute=(rule,))
+
+    class Policy(ResourceAccessPolicy):
+        authority = "sessions-cost-test"
+
+        async def resolve(self, subject):
+            return scope
+
+    def organization(session_id):
+        return "other" if session_id.startswith("charged-") else "acme"
+
+    async def run():
+        async with sqlite_resources as resources:
+            store = (
+                InMemorySessionStore()
+                if backend == "memory"
+                else resources.own(SQLiteSessionStore(resources.path()))
+            )
+            job, (priced, unpriced, no_usage, _outside) = await prepare_labelled_job(
+                store, organization_of=organization
+            )
+            app = CayuApp(session_store=store, enable_logging=False)
+            policy = Policy()
+            binding = ResourceExecutionBinding(
+                authority=policy.authority, subject="acme", admitted_json=encode_scope(scope)
+            )
+            try:
+                async with (
+                    execution_access(binding, policy, {"organization": "acme"}),
+                    model_data_access(),
+                ):
+                    snapshot = await app.get_sessions_cost(
+                        EventQuery(labels={"job": job}), price_book()
+                    )
+            finally:
+                await app.aclose()
+        assert {row.session_id for row in snapshot.session_totals} == {unpriced, no_usage}
+        assert snapshot.totals.total_cost == 0
+        assert snapshot.totals.model_steps == 2
+        assert priced not in snapshot.model_dump_json()
+
+    asyncio.run(run())
+
+
+def test_sessions_cost_keeps_a_session_backed_budget_alias_without_root_cost():
+    from datetime import UTC, datetime
+
+    async def run():
+        store = InMemorySessionStore()
+        root, child = "root-" + uuid4().hex, "child-" + uuid4().hex
+        for session_id in (root, child):
+            await store.create(
+                RunRequest(
+                    session_id=session_id,
+                    causal_budget_id=root,
+                    agent_name="assistant",
+                    messages=[],
+                ),
+                identity=SessionIdentity(provider_name="test", model="priced"),
+            )
+
+        async def resolve(value):
+            return value.removeprefix("public-")
+
+        def project(value):
+            return "public-" + value
+
+        def project_budget(value, *, session_ids):
+            # As the app does: a session-backed budget is shown as that session's alias.
+            return project(value) if value in set(session_ids) else "redacted"
+
+        async def budget_totals(**window):
+            snapshot = await accounting.read_sessions_cost(
+                EventQuery(causal_budget_id=project(root), **window),
+                price_book(),
+                session_store=store,
+                resolve_session=resolve,
+                resolve_budget=resolve,
+                project_session=project,
+                project_budget=project_budget,
+            )
+            return snapshot.totals
+
+        before = await budget_totals()
+        assert before.session_id == project(root) and before.model_steps == 0
+
+        def completed(session_id):
+            return Event(
+                type=EventType.MODEL_COMPLETED,
+                session_id=session_id,
+                payload={
+                    "usage_metrics": {
+                        "provider_name": "test",
+                        "model": "priced",
+                        "input_tokens": 1000,
+                        "output_tokens": 100,
+                        "total_tokens": 1100,
+                    }
+                },
+            )
+
+        await store.append_event(root, completed(root))
+        children_only = datetime.now(UTC)
+        await store.append_event(child, completed(child))
+        window = await budget_totals(since=children_only)
+        assert window.session_id == project(root)
+        assert window.model_steps == 1 and window.total_cost == Decimal("0.0028")
+        assert (await budget_totals()).session_id == project(root)
 
     asyncio.run(run())

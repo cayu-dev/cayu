@@ -309,6 +309,11 @@ Do not fold raw `model.completed` events to compute tokens or cost. That misses
 cache counters, auxiliary provider attempts, hosted-tool usage, and price-book
 rules, and it rereads the whole event history on every refresh.
 
+For every session an `EventQuery` selects, such as all sessions with one label,
+`await app.get_sessions_cost(query, pricing)` prices them in one snapshot:
+`totals` for the set and `session_totals` for each session, with counters for
+steps that had no usage or no price.
+
 ## Anti-patterns
 
 Avoid these shapes:

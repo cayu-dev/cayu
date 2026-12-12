@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Iterable
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from cayu._validation import require_clean_nonblank
 from cayu.budgets.pricing import CausalBudgetCostSummary, PriceBook, SessionCostSummary
 from cayu.budgets.usage import CausalBudgetUsageSummary, SessionUsageSummary
 from cayu.runtime._session_queries import query_all_sessions
 from cayu.runtime._usage_accounting import UsageAccountingSnapshot
-from cayu.sessions.event_queries import EventQuery
+from cayu.sessions.event_queries import EventQuery, copy_event_query
 from cayu.sessions.queries import SessionOrder, SessionQuery
 from cayu.sessions.store import SessionStore
+
+if TYPE_CHECKING:
+    from cayu.runtime._cost_accounting import CostAccountingSnapshot
 
 
 class _CausalBudgetIdProjector(Protocol):
@@ -210,3 +213,62 @@ async def read_causal_budget_cost(
     finally:
         # Dependency representations may contain private configuration.
         del session_store, resolve_budget, project_session, project_budget
+
+
+async def read_sessions_cost(
+    query: EventQuery,
+    pricing: PriceBook,
+    *,
+    session_store: SessionStore,
+    resolve_session: Callable[[str], Awaitable[str]],
+    resolve_budget: Callable[[str], Awaitable[str]],
+    project_session: Callable[[str], str],
+    project_budget: _CausalBudgetIdProjector,
+    currency: str = "USD",
+) -> CostAccountingSnapshot:
+    """Price every session ``query`` selects in one snapshot, with per-session totals.
+
+    Session and causal-budget filters may be public aliases; the result's session
+    ids are projected back. The read takes no previous snapshot, so it returns no
+    refresh cursor.
+    """
+
+    try:
+        if type(query) is not EventQuery:
+            raise TypeError("query must be an EventQuery.")
+        update: dict[str, object] = {}
+        if query.session_id is not None:
+            update["session_id"] = await resolve_session(query.session_id)
+        if query.session_ids:
+            update["session_ids"] = tuple([await resolve_session(v) for v in query.session_ids])
+        if query.causal_budget_id is not None:
+            update["causal_budget_id"] = await resolve_budget(query.causal_budget_id)
+        query = copy_event_query(query, update=update)
+        snapshot = await session_store.read_cost_accounting(
+            query, pricing, currency=currency, by_session=True
+        )
+        totals_id = snapshot.totals.session_id
+        if totals_id == query.session_id:
+            totals_id = project_session(totals_id)
+        elif totals_id == query.causal_budget_id:
+            # Whether the budget is session-backed comes from its sessions, as in the
+            # causal-budget reports, not from which of them have cost in this window.
+            sessions = await query_all_sessions(
+                session_store, SessionQuery(causal_budget_id=totals_id)
+            )
+            totals_id = project_budget(totals_id, session_ids=(session.id for session in sessions))
+        return snapshot.model_copy(
+            update={
+                "totals": snapshot.totals.model_copy(update={"session_id": totals_id}),
+                "session_totals": tuple(
+                    row.model_copy(update={"session_id": project_session(row.session_id)})
+                    for row in snapshot.session_totals
+                ),
+                "durable_totals": None,
+                "cursor": None,
+            },
+            deep=True,
+        )
+    finally:
+        # Dependency representations may contain private configuration.
+        del session_store, resolve_session, resolve_budget, project_session, project_budget

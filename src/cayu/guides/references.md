@@ -400,6 +400,12 @@ of predetermined behavior, not live prompt comprehension.
 Usage events feed session summaries, pricing, budgets, and run limits. Estimated
 cost is evidence with provenance, not a bill. Read it with
 `app.get_session_cost(session_id, pricing)`; unpriced usage is counted, not zero.
+For a set of sessions, such as every session with one label, call
+`app.get_sessions_cost(EventQuery(labels={"job": job_id}), pricing)`: it returns a
+`cayu.runtime.CostAccountingSnapshot` whose `totals` and per-session
+`session_totals` are `SessionCostTotals`. Nonzero `missing_usage_model_steps`,
+`missing_pricing_model_steps`, `unsupported_pricing_model_steps` or
+`unpriced_auxiliary_attempts` mean the total is partial.
 
 A per-session dollar cap is one line:
 

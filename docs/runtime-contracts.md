@@ -10345,6 +10345,14 @@ The causal-summary HTTP route uses that bound and its existing response limit.
 Session and causal summary routes use native accounting, event-count, and outcome
 reads, with no total-event cap.
 
+`CayuApp.get_sessions_cost(query, pricing, currency="USD")` is the app's read of
+this snapshot for every session an `EventQuery` selects, with `by_session=True`:
+`totals` covers the set and `session_totals` has one row per session with cost
+evidence, with public session ids. It takes no `previous` and returns no refresh
+cursor. It reads under the caller's current access bounds, as the other app cost
+reads do. For one subject's scoped read, use `sessions.costs` on the handle
+`await app.access(subject)` returns.
+
 Active readers pass `previous` to refresh cost totals. They retain one snapshot
 per currently configured budget scope, not event histories or past policy
 configurations. Refresh reprices only affected attempt groups: newly appended

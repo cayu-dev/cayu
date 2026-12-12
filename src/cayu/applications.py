@@ -858,6 +858,7 @@ if TYPE_CHECKING:
     from cayu.collaboration._producer_recovery import ProducerOutputRecovery, ProducerPendingPage
     from cayu.evals.runtime_replay import RuntimeReplayReport, RuntimeReplayRequest
     from cayu.external_wait_hosting import ExternalWaitHosting
+    from cayu.runtime import CostAccountingSnapshot
     from cayu.runtime._host_continuation_discovery import (
         ContinuationDiscoveryPage,
         ContinuationRecovery,
@@ -8368,6 +8369,34 @@ class CayuApp(
             project_budget=self.project_causal_budget_id_for_exposure,
         )
         del causal_budget_id, pricing, currency
+        return await operation
+
+    @_tracked_entrance
+    async def get_sessions_cost(
+        self,
+        query: EventQuery,
+        pricing: PriceBook,
+        *,
+        currency: str = "USD",
+    ) -> CostAccountingSnapshot:
+        """Price every session ``query`` selects, such as all with one label, in one snapshot.
+
+        ``totals`` covers the whole set and ``session_totals`` has one row per session
+        with cost evidence; their unpriced counters say when a total is partial. Like
+        the other cost reads, it reads the app's store under the caller's current
+        access bounds; use ``access(...).sessions.costs`` for a subject's scoped read.
+        """
+        operation = accounting.read_sessions_cost(
+            query,
+            pricing,
+            currency=currency,
+            session_store=self.session_store,
+            resolve_session=self._resolve_public_session_id,
+            resolve_budget=self._resolve_public_causal_budget_id,
+            project_session=self.project_session_id_for_exposure,
+            project_budget=self.project_causal_budget_id_for_exposure,
+        )
+        del query, pricing, currency
         return await operation
 
     @_tracked_entrance
