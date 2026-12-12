@@ -4262,3 +4262,121 @@ def test_timed_out_creation_is_reconstructed_by_exact_fresh_owner_retry(
         assert len(tuple(root.parent.glob(".cayu-workspace-branch-*.stage.claim.bound"))) == 1
 
     asyncio.run(scenario())
+
+
+def test_branch_bootstrap_runs_the_program_sent_ahead_of_its_request() -> None:
+    import subprocess
+
+    from cayu.workspaces._runner_branch_guest import runner_workspace_branch_bootstrap
+
+    program = "import json, sys\nprint(json.dumps([__name__, sys.argv, sys.stdin.read()]))\n"
+    # Larger than any stdin read-ahead buffer, so buffering cannot swallow it.
+    request = json.dumps({"content": "x" * (1024 * 1024)})
+
+    def run(program_text: str, standard_input: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            [sys.executable, "-c", runner_workspace_branch_bootstrap(program_text), "publish"],
+            input=standard_input.encode("utf-8"),
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+
+    completed = run(program, program + request)
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == ["__main__", ["-c", "publish"], request]
+
+    exiting = "import sys\nprint('evidence')\nraise SystemExit(7)\n"
+    exited = run(exiting, exiting)
+    assert (exited.returncode, exited.stdout) == (7, b"evidence\n")
+
+    truncated = run(program, program[:-1])
+    assert truncated.returncode == 1
+    assert truncated.stdout == b""
+    assert b"truncated" in truncated.stderr
+
+
+def test_branch_operation_arguments_fit_docker_exec_limits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cayu.runners.base import ExecCommand
+    from cayu.runners.docker import (
+        _DOCKER_EXEC_MAX_ARGV_BYTES,
+        _build_docker_exec_argv,
+        _validate_docker_exec_argv,
+    )
+    from cayu.workspaces import _runner_branch
+
+    program = _runner_branch.RUNNER_WORKSPACE_BRANCH_PROGRAM
+    bootstrap = _runner_branch.runner_workspace_branch_bootstrap(program)
+
+    def admit(command: ExecCommand) -> None:
+        for python_supervisor in (True, False):
+            argv = _build_docker_exec_argv(
+                "docker",
+                "c" * 64,
+                command,
+                cwd="/workspace",
+                env_file="/run/cayu/env",
+                has_stdin=True,
+                pid_file="/run/cayu/command.pid",
+                python_supervisor=python_supervisor,
+            )
+            _validate_docker_exec_argv(argv)
+            assert not any(program in argument for argument in argv)
+
+    # The bootstrap does not grow with the program: one twice the whole argv
+    # budget still yields an admissible command.
+    oversized = "#" * (2 * _DOCKER_EXEC_MAX_ARGV_BYTES)
+    admit(
+        ExecCommand.process(
+            "python3", "-c", _runner_branch.runner_workspace_branch_bootstrap(oversized), "x"
+        )
+    )
+
+    async def scenario() -> None:
+        source = _workspace(_populated_root(tmp_path))
+        original_exec = source._runner._exec
+        commands: list[ExecCommand] = []
+
+        async def recording_exec(command, **kwargs):
+            commands.append(command)
+            return await original_exec(command, **kwargs)
+
+        request = await _request(source)
+        monkeypatch.setattr(source._runner, "_exec", recording_exec)
+        created = await source.create_branch(request)
+        assert created.branch is not None
+        await created.branch.write_bytes("new.txt", b"value")
+        assert (await created.branch.read_bytes("new.txt")).content == b"value"
+        await created.branch.rollback()
+
+        operations = {command.argv[3] for command in commands if command.argv[2] == bootstrap}
+        assert {"create", "write", "read", "rollback"} <= operations
+        for command in commands:
+            admit(command)
+
+    asyncio.run(scenario())
+
+
+def test_branch_bootstrap_short_read_is_not_a_completed_operation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        root = _populated_root(tmp_path)
+        source = _workspace(root)
+        original_exec = source._runner._exec
+
+        async def truncating_exec(command, **kwargs):
+            kwargs["stdin"] = kwargs["stdin"][:1024]
+            return await original_exec(command, **kwargs)
+
+        request = await _request(source)
+        monkeypatch.setattr(source._runner, "_exec", truncating_exec)
+        with pytest.raises(WorkspaceBranchFencedError, match="invalid bounded evidence"):
+            await source.create_branch(request)
+        assert not tuple(root.parent.glob(".cayu-workspace-branch-*"))
+
+    asyncio.run(scenario())

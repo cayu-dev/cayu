@@ -978,13 +978,21 @@ def _build_docker_exec_argv(
     return argv
 
 
+# Ceilings for one argument and for the whole argv; the check below says why.
+_DOCKER_EXEC_MAX_ARGUMENT_BYTES = 64 * 1024
+_DOCKER_EXEC_MAX_ARGV_BYTES = 128 * 1024
+
+
 def _validate_docker_exec_argv(argv: list[str]) -> None:
     # Conservative portable admission ceiling below Linux MAX_ARG_STRLEN.
     # Include terminators and pointer overhead in the aggregate budget. Host
     # environment/platform limits can still reject exec; the spawn boundary
     # separately identifies proven E2BIG refusals.
     sizes = [len(os.fsencode(arg)) + 1 for arg in argv]
-    if any(size > 64 * 1024 for size in sizes) or sum(sizes) + 8 * (len(argv) + 1) > 128 * 1024:
+    if (
+        any(size > _DOCKER_EXEC_MAX_ARGUMENT_BYTES for size in sizes)
+        or sum(sizes) + 8 * (len(argv) + 1) > _DOCKER_EXEC_MAX_ARGV_BYTES
+    ):
         raise ValueError("Docker command transport exceeds the local admission limit.")
 
 

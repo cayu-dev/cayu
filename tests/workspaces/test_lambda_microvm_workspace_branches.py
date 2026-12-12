@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
 pytest.importorskip("fcntl")
 
 from tests.runners.lambda_microvm_harness import ClientTokenLambdaModel, SupervisorTransport
+from tests.runners.test_docker_live import _docker_path_or_skip, _provisioned
 from tests.workspaces.branch_conformance import (
     verify_atomic_publication,
     verify_branch_isolation_and_net_changes,
@@ -19,6 +21,7 @@ from tests.workspaces.branch_conformance import (
 from tests.workspaces.test_runner_workspace_branches import _request
 
 from cayu.runners import DockerRunner, LambdaMicroVMRunner, RemoteWorkspaceBranchCapability
+from cayu.runners.base import ExecCommand
 from cayu.workspaces import (
     RunnerWorkspace,
     WorkspaceBranchBindingAuthority,
@@ -131,5 +134,45 @@ def test_lambda_microvm_workspace_branches_share_conformance(tmp_path: Path) -> 
             source, conflict.branch, conflict.evidence.baseline_revision
         )
         await conflict.branch.rollback()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.process
+def test_docker_workspace_branch_operations_run_in_a_real_container() -> None:
+    docker_path = _docker_path_or_skip()
+    image = _provisioned(docker_path, "python:3.12-slim")
+
+    async def scenario() -> None:
+        async with await DockerRunner.create(
+            f"cayu-branches-{uuid4().hex[:12]}",
+            image=image,
+            docker_path=docker_path,
+            close_action="remove",
+        ) as runner:
+            assert runner.workspace_capability(RemoteWorkspaceBranchCapability) is not None
+            made = await runner.exec(ExecCommand.process("mkdir", "-p", "project"))
+            assert made.exit_code == 0
+            source = RunnerWorkspace(
+                runner,
+                cwd="project",
+                workspace_id="docker-branches",
+                enable_workspace_branches=True,
+            )
+            await source.write_bytes("original.txt", b"original")
+            await source.write_bytes("deleted.txt", b"delete-me")
+            first = await source.create_branch(await _request(source))
+            second = await source.create_branch(await _request(source))
+            assert first.branch is not None and second.branch is not None
+            await verify_branch_isolation_and_net_changes(source, first.branch, second.branch)
+            await first.branch.rollback()
+            await second.branch.rollback()
+
+            publication = await source.create_branch(await _request(source))
+            assert publication.branch is not None
+            assert publication.evidence.baseline_revision is not None
+            await verify_atomic_publication(
+                source, publication.branch, publication.evidence.baseline_revision
+            )
 
     asyncio.run(scenario())

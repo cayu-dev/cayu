@@ -2764,4 +2764,25 @@ main()
 )
 
 
-__all__ = ["RUNNER_WORKSPACE_BRANCH_PROGRAM"]
+def runner_workspace_branch_bootstrap(program: str) -> str:
+    """Return a ``python -c`` bootstrap that runs ``program`` sent ahead of stdin.
+
+    The program is larger than a runner may admit as one exec argument, and
+    close to what the kernel allows, so it travels on stdin before the request. The bootstrap reads exactly its
+    UTF-8 length from the binary buffer that the text-mode ``sys.stdin`` wraps,
+    so the program's own ``sys.stdin.read()`` still sees the whole request. It
+    runs in ``__main__`` with ``sys.argv`` unchanged; a short read exits 1
+    before any of the program runs.
+    """
+
+    size = len(program.encode("utf-8"))
+    return (
+        "import sys\n"
+        f"_program = sys.stdin.buffer.read({size})\n"
+        f"if len(_program) != {size}:\n"
+        "    sys.exit('workspace branch program truncated on stdin')\n"
+        "exec(compile(_program, '<string>', 'exec', dont_inherit=True))\n"
+    )
+
+
+__all__ = ["RUNNER_WORKSPACE_BRANCH_PROGRAM", "runner_workspace_branch_bootstrap"]
