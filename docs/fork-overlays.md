@@ -22,6 +22,39 @@ controller's own limits; the host's per-fork cap (see
 [Running forks](#running-forks)) applies on top of them and the controller
 cannot change it.
 
+A fork starts with the loop settings its source was admitted with. When the
+source was run with its own `max_steps`, `limits`, `retry_policy` or
+`structured_output`, and the fork keeps the source's profile, as an
+instructions-and-memory overlay does, the fork records those settings as its own
+when it is created. A resume that omits them takes them, exactly as the source's
+own resume would, and a fork of that fork carries them on. A resume that sets
+one of them to another value is refused unless the host's `ExecutionProfilePolicy`
+adopts it, as it would be for the source. A fork
+with a new profile, such as one with served tools or another model, starts from
+the host's defaults instead. An ordinary resume of any session never inherits
+request `budget_limits`, `thinking` or `tool_completion` (the fork's record
+holds `tool_completion`, but only a pending continuation reuses it): send them
+again on every resume, as the source's caller does. A controller that doesn't
+know those settings has no way of its own to resume the fork. A new fork whose
+`initial_invocation` carries the turn may set its own `budget_limits`,
+`structured_output`, `max_steps`, `limits`, `retry_policy` and `tool_completion`,
+but that turn runs only when the host dispatches it (`app.dispatch` with the
+fork's `initial_dispatch_id`); the controller's routes include no dispatch, and
+its resume of such a fork is refused.
+
+A fork created by a Cayu release that did not record these settings has none of
+its own. Until it first runs, its resume takes them from the nearest session in
+its fork lineage that has them, while that session still exists and its
+settings still produce the fork's profile. The runtime reads that lineage, as
+recorded by the store when each fork was created, from the same store with its
+own reads, and only uses a record to fill the omitted settings; nothing from it
+is returned. A caller learns only whether the resume was admitted, which for a
+controller says nothing new, since it can read the source of its own fork. When
+no session has usable settings, the resume is refused with
+`run_settings_mismatch`. The controller can then only resume with settings it
+sends itself, or ask the host to dispatch the turn as a new fork's
+`initial_invocation`.
+
 ## Enrolling a controller
 
 ```python
@@ -234,13 +267,17 @@ session the controller may not read. Anything else unexpected stays a 500.
 | `source_interrupted_needs_checkpoint` | 422 | An interrupted source keeps its checkpoint unless the fork starts at a `transcript_cursor`. |
 | `cursor_requires_no_checkpoint` | 422 | A `transcript_cursor` fork needs `copy_checkpoint=false`. |
 | `cursor_out_of_range` | 422 | `transcript_cursor` is past the end of the source transcript. |
-| `execution_profile_mismatch` | 409 | The host's execution profile changed since the session last ran; `changed_component_classes` lists where. |
+| `execution_profile_mismatch` | 409 | The session's execution profile differs from this resume's: the host changed since the session last ran or, for `provider_request_policy`, the resume leaves out the `thinking` or `failover` the session ran with; `changed_component_classes` lists where. |
 | `execution_profile_migration_required` | 409 | The host's policy requires a migration first; `changed_component_classes` lists where. |
+| `run_settings_mismatch` | 409 | The resume's run settings (`max_steps`, `limits`, `retry_policy`, `tool_completion`, `structured_output` or `budget_limits`) differ from those the session was admitted with; `changed_component_classes` lists where. Resume with the settings it last ran with; a controller has no other way. A new fork whose `initial_invocation` carries the turn runs only once the host dispatches it. |
 
 Other malformed fork and resume requests still answer 422 with
 `Invalid fork-controller request.`. In Python the first ten codes are
-`ForkRefusalReason` values on a `ForkRefused` error, and the last two are
-`ExecutionProfileMismatchError` and `ExecutionProfileMigrationRequired`.
+`ForkRefusalReason` values on a `ForkRefused` error, and the last three are
+`ExecutionProfileMismatchError`, `ExecutionProfileMigrationRequired` and
+`ExecutionProfileRunSettingsMismatch`, whose base is `ExecutionProfileMismatchError`.
+A controller resume body that carries every field, defaults included, sets each
+of them: serialize it with `exclude_unset=True` so omitted settings stay omitted.
 
 ### Running forks
 

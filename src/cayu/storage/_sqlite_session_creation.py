@@ -10,7 +10,7 @@ import sqlite3
 from asyncio import Lock
 from collections.abc import Callable, Iterable
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from cayu._validation import copy_durable_json_object
@@ -78,6 +78,9 @@ from cayu.storage import _sqlite_event_delivery as event_delivery_ops
 from cayu.storage import _sqlite_records as sqlite_records
 from cayu.storage import _sqlite_transcript as transcript_ops
 from cayu.storage import _sqlite_transcript_content as transcript_content
+
+if TYPE_CHECKING:
+    from cayu.sessions._invocation_configuration import InvocationConfiguration
 
 
 async def create(
@@ -566,6 +569,7 @@ async def create_fork(
                 )
             source_checkpoint = load_checkpoint(source_session_id)
             source_checkpoint_present = source_checkpoint is not None
+            source_configuration: InvocationConfiguration | None = None
             if profile_relationship is not None:
                 profile_checkpoint = None
                 profile_failure: ValueError | None = None
@@ -582,7 +586,7 @@ async def create_fork(
                             )
                         )
                     )
-                    _validate_profiled_fork_authority(
+                    source_configuration = _validate_profiled_fork_authority(
                         source_session=source_session,
                         source_checkpoint=profile_checkpoint,
                         fork=fork,
@@ -678,6 +682,7 @@ async def create_fork(
                     relationship=profile_relationship,
                     source_checkpoint_present=source_checkpoint_present,
                     copied_checkpoint=copied_checkpoint,
+                    source_configuration=source_configuration,
                 )
             initial_operation_records = _prepare_initial_session_operation_records(
                 fork,

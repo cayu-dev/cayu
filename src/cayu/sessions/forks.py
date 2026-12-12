@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import (
     BaseModel,
@@ -53,6 +53,7 @@ from cayu.sessions._model_failover import MODEL_FAILOVER_CHECKPOINT_KEY, ModelFa
 from cayu.sessions.checkpoints import (
     CHECKPOINT_SCHEMA_VERSION_KEY,
     CURRENT_CHECKPOINT_SCHEMA_VERSION,
+    INVOCATION_CONFIGURATION_CHECKPOINT_KEY,
 )
 from cayu.sessions.fork_overlays import fork_overlay_granted_tool_names
 from cayu.sessions.invocation import (
@@ -63,6 +64,9 @@ from cayu.sessions.invocation import (
 from cayu.sessions.records import CheckpointTransform, Session, SessionStatus, copy_session
 from cayu.sessions.transcript_queries import ForkTranscriptValidator
 from cayu.tools.exposure import tool_capability_ceiling_from_session_metadata
+
+if TYPE_CHECKING:
+    from cayu.sessions._invocation_configuration import InvocationConfiguration
 
 FORK_EXECUTION_PROFILE_METADATA_KEY = "cayu:fork_execution_profile"
 FORK_SOURCE_SNAPSHOT_METADATA_KEY = "cayu:fork_source_snapshot"
@@ -1089,7 +1093,13 @@ def _validate_profiled_fork_authority(
     checkpoint_transform: CheckpointTransform | None,
     system_prompt_replacement: ForkSystemPromptReplacement | None,
     transcript_validator: ForkTranscriptValidator | None,
-) -> None:
+) -> InvocationConfiguration | None:
+    """Validate the fork against its live source and return the source's settings.
+
+    The settings are the source's own admitted invocation configuration, read
+    in the same transaction, which the fork records when its profile kept them.
+    """
+
     source_ceiling = tool_capability_ceiling_from_session_metadata(source_session.metadata)
     fork_ceiling = tool_capability_ceiling_from_session_metadata(fork.metadata)
     widened = frozenset(fork_ceiling.tool_names) - frozenset(source_ceiling.tool_names)
@@ -1158,6 +1168,11 @@ def _validate_profiled_fork_authority(
         relationship=relationship,
         events=events,
     )
+    from cayu.runtime._resume_configuration import recorded_admitted_configuration
+
+    return recorded_admitted_configuration(
+        None if source_checkpoint is None else dict(source_checkpoint), source_session
+    )
 
 
 def _profiled_fork_authority_validation_error(error: Exception) -> ValueError:
@@ -1176,8 +1191,9 @@ def _prepare_profiled_fork_checkpoint_result(
     relationship: SessionForkProfileRelationship,
     source_checkpoint_present: bool,
     copied_checkpoint: Mapping[str, Any] | None,
+    source_configuration: InvocationConfiguration | None,
 ) -> dict[str, Any] | None:
-    """Validate copied state and initialize the child's own routing origin."""
+    """Validate copied state and initialize the child's own routing origin and settings."""
 
     if not relationship.copy_checkpoint:
         if copied_checkpoint is not None:
@@ -1189,6 +1205,22 @@ def _prepare_profiled_fork_checkpoint_result(
         if copied_checkpoint is None
         else copy_durable_json_object(copied_checkpoint, "checkpoint")
     )
+    from cayu.runtime._resume_configuration import fork_invocation_configuration
+
+    configuration = fork_invocation_configuration(
+        source_configuration, fork=fork, profile=relationship.selected_profile
+    )
+    # Copied state of an older schema is migrated when it is read; stamping it
+    # current here would skip that, so such a fork falls back to its source.
+    if configuration is not None and (
+        checkpoint is None
+        or checkpoint.get(CHECKPOINT_SCHEMA_VERSION_KEY) == CURRENT_CHECKPOINT_SCHEMA_VERSION
+    ):
+        # The fork resumes with the settings its source was admitted with,
+        # recorded as its own because its profile kept them.
+        checkpoint = {} if checkpoint is None else checkpoint
+        checkpoint[CHECKPOINT_SCHEMA_VERSION_KEY] = CURRENT_CHECKPOINT_SCHEMA_VERSION
+        checkpoint[INVOCATION_CONFIGURATION_CHECKPOINT_KEY] = configuration.model_dump(mode="json")
     binding = relationship.selected_profile.model_failover
     if binding is None:
         return checkpoint

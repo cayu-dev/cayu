@@ -50,6 +50,7 @@ from cayu.runtime.execution_profiles import (
     ExecutionProfileAdoptionRejected,
     ExecutionProfileMigrationRequired,
     ExecutionProfileMismatchError,
+    ExecutionProfileRunSettingsMismatch,
 )
 from cayu.server._bearer_digests import (
     BEARER_CREDENTIAL,
@@ -298,11 +299,21 @@ def _profile_mismatch(error: ExecutionProfileMismatchError) -> HTTPException:
     if isinstance(error, ExecutionProfileMigrationRequired):
         code = "execution_profile_migration_required"
         message = "The host requires an execution-profile migration before this session runs."
+    elif isinstance(error, ExecutionProfileRunSettingsMismatch):
+        code = "run_settings_mismatch"
+        message = (
+            "This resume's run settings differ from those the session was admitted with, in "
+            "the listed component classes. Resume with the settings it last ran with; a "
+            "controller has no other way to run this turn. A new fork whose initial_invocation "
+            "carries the turn runs only once the host dispatches it. No work was admitted."
+        )
     else:
         code = "execution_profile_mismatch"
         message = (
-            "The host's execution profile changed since this session last ran, in the "
-            "listed component classes. No work was admitted."
+            "The session's execution profile differs from this resume's, in the listed "
+            "component classes: the host changed since the session last ran or, for "
+            "provider_request_policy, this resume leaves out the thinking or failover "
+            "settings the session ran with. No work was admitted."
         )
     return HTTPException(
         status_code=409,

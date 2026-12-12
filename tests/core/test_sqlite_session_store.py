@@ -15,6 +15,7 @@ import pytest
 from pydantic import SecretStr
 from tests.core._event_projection_support import private_events_for_public_events
 from tests.core._run_lineage_support import assert_root_run_lineage
+from tests.core.session_store_conformance.support import forked_settings_checkpoint
 
 from cayu._validation import MAX_DURABLE_JSON_INTEGER
 from cayu.agents import AgentSpec
@@ -26,10 +27,6 @@ from cayu.messages import Message
 from cayu.providers.base import ModelProvider, ModelRequest, ModelStreamEvent
 from cayu.runtime.public_authority import PublicAuthorityAliasCodec, PublicAuthorityAliasKeyring
 from cayu.sessions._model_stage import ModelCompletionStageRequest
-from cayu.sessions.checkpoints import (
-    CHECKPOINT_SCHEMA_VERSION_KEY,
-    CURRENT_CHECKPOINT_SCHEMA_VERSION,
-)
 from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.forks import fork_session_invocation
 from cayu.sessions.inspection import SessionInspectionSummary
@@ -1680,10 +1677,12 @@ def test_sqlite_session_store_persists_forked_session_state(tmp_path):
             "first answer",
         ]
         checkpoint = await reopened.load_checkpoint("sess_sqlite_fork_child")
-        assert checkpoint == {
-            CHECKPOINT_SCHEMA_VERSION_KEY: CURRENT_CHECKPOINT_SCHEMA_VERSION,
-            "context_compaction": {},
-        }
+        # The copied state, and the source's settings record rebound to the fork.
+        assert checkpoint == forked_settings_checkpoint(
+            await reopened.load_checkpoint("sess_sqlite_fork_source"),
+            fork,
+            context_compaction={},
+        )
         children = (
             await reopened.list_sessions(SessionQuery(parent_session_id="sess_sqlite_fork_source"))
         ).sessions

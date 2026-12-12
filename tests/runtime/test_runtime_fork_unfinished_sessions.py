@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from tests.core.session_store_conformance.support import forked_settings_checkpoint
 from tests.runtime.runtime_provider_support import FakeProvider
 from tests.runtime.runtime_session_support import (
     collect_events,
@@ -60,6 +61,17 @@ def _texts(store: InMemorySessionStore, session_id: str) -> list[str]:
     return [
         part.text for message in transcript for part in message.content if hasattr(part, "text")
     ]
+
+
+def _assert_fork_holds_only_the_source_settings(store: InMemorySessionStore, fork_id: str) -> None:
+    """A cursor fork copies none of the source's state, so no pause comes with it.
+
+    Its checkpoint holds only the source's settings record, rebound to the fork.
+    """
+
+    assert asyncio.run(store.load_checkpoint(fork_id)) == forked_settings_checkpoint(
+        asyncio.run(store.load_checkpoint(SOURCE)), asyncio.run(store.load(fork_id))
+    )
 
 
 def _approval_waiting_source(
@@ -133,7 +145,7 @@ def test_cursor_fork_of_session_waiting_on_approval_leaves_the_approval_with_the
             )
         )
         assert _texts(store, child) == expected
-        assert asyncio.run(store.load_checkpoint(child)) is None
+        _assert_fork_holds_only_the_source_settings(store, child)
 
     assert asyncio.run(store.load(SOURCE)).run_epoch == source_before.run_epoch
     assert asyncio.run(store.load_checkpoint(SOURCE)) == checkpoint_before
@@ -283,7 +295,7 @@ def test_cursor_fork_of_operator_interrupted_session():
         )
     )
     assert _texts(store, "sess_unfinished_interrupted_fork") == ["first request", "first answer"]
-    assert asyncio.run(store.load_checkpoint("sess_unfinished_interrupted_fork")) is None
+    _assert_fork_holds_only_the_source_settings(store, "sess_unfinished_interrupted_fork")
     assert asyncio.run(store.load_checkpoint(SOURCE)) == checkpoint_before
     assert asyncio.run(store.load(SOURCE)).status is SessionStatus.INTERRUPTED
 
@@ -351,5 +363,5 @@ def test_cursor_fork_of_session_waiting_on_a_question():
         )
     )
     assert _texts(store, "sess_question_cursor") == ["ask me"]
-    assert asyncio.run(store.load_checkpoint("sess_question_cursor")) is None
+    _assert_fork_holds_only_the_source_settings(store, "sess_question_cursor")
     assert asyncio.run(store.load_checkpoint(SOURCE)) == checkpoint_before

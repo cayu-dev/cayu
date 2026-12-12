@@ -75,6 +75,10 @@ EXPORTS: dict[str, tuple[str, str]] = {
         "ExecutionProfileMismatchError",
     ),
     "ExecutionProfilePolicy": ("cayu.runtime.execution_profiles", "ExecutionProfilePolicy"),
+    "ExecutionProfileRunSettingsMismatch": (
+        "cayu.runtime.execution_profiles",
+        "ExecutionProfileRunSettingsMismatch",
+    ),
     "ExecutionProfilePolicyError": (
         "cayu.runtime.execution_profiles",
         "ExecutionProfilePolicyError",
@@ -510,6 +514,7 @@ PUBLIC_NAMES = [
     "ExecutionProfileMismatchError",
     "ExecutionProfilePolicy",
     "ExecutionProfilePolicyError",
+    "ExecutionProfileRunSettingsMismatch",
     "HostedToolManifest",
     "InvocationContext",
     "LOCAL_EXECUTION_ATTEMPT_SCHEMA_VERSION",

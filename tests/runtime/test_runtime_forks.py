@@ -13,6 +13,7 @@ from tests.core._execution_profile_fixtures import (
     profiled_session_identity,
     run_request_with_registered_tool_ceiling,
 )
+from tests.core.session_store_conformance.support import forked_settings_checkpoint
 from tests.runtime.runtime_environment_support import RecordingEnvironmentFactory
 from tests.runtime.runtime_provider_support import FakeProvider, VersionedFakeProvider
 from tests.runtime.runtime_session_support import (
@@ -1475,7 +1476,14 @@ def test_cayu_app_forks_partial_transcript_without_checkpoint():
 
     fork_transcript = asyncio.run(store.load_transcript("sess_partial_fork_child"))
     assert [message.content[0].text for message in fork_transcript] == ["first request"]
-    assert asyncio.run(store.load_checkpoint("sess_partial_fork_child")) is None
+    # The fork copies none of the source's state; it holds only the source's
+    # settings record, rebound to the fork so it resumes with those settings.
+    assert asyncio.run(store.load_checkpoint("sess_partial_fork_child")) == (
+        forked_settings_checkpoint(
+            asyncio.run(store.load_checkpoint("sess_partial_fork_source")),
+            asyncio.run(store.load("sess_partial_fork_child")),
+        )
+    )
 
     with pytest.raises(ValueError, match="copy_checkpoint must be false"):
         asyncio.run(

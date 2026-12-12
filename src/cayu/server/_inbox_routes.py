@@ -62,7 +62,10 @@ from cayu.runtime._session_abandonment import (
     abandoned_session_from_checkpoint,
     stranded_approval_denial,
 )
-from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
+from cayu.runtime.execution_profiles import (
+    ExecutionProfileMismatchError,
+    ExecutionProfileRunSettingsMismatch,
+)
 from cayu.runtime.human_attention import (
     AttentionKind,
     HumanAttentionReference,
@@ -494,7 +497,11 @@ def _refused_settlement(
     cause = exc.__cause__
     if isinstance(cause, ProviderNotRegistered):
         return "not_settleable", str(exc.detail)
-    if type(cause) is not ExecutionProfileMismatchError:
+    # A run-settings mismatch is the same refusal with a narrower cause.
+    if not isinstance(cause, ExecutionProfileMismatchError) or type(cause) not in (
+        ExecutionProfileMismatchError,
+        ExecutionProfileRunSettingsMismatch,
+    ):
         return "conflict", str(exc.detail)
     if kind == "question":
         changes = ", ".join(component.value for component in cause.changed_component_classes)

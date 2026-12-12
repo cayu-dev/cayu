@@ -128,6 +128,9 @@ from cayu.runtime.execution_profiles import (
     ExecutionProfilePolicyError as ExecutionProfilePolicyError,
 )
 from cayu.runtime.execution_profiles import (
+    ExecutionProfileRunSettingsMismatch as ExecutionProfileRunSettingsMismatch,
+)
+from cayu.runtime.execution_profiles import (
     build_execution_profile_identity as build_execution_profile_identity,
 )
 from cayu.runtime.human_attention import HumanAttentionObservation as HumanAttentionObservation
@@ -424,6 +427,7 @@ __all__ = [
     "ExecutionProfileMismatchError",
     "ExecutionProfilePolicy",
     "ExecutionProfilePolicyError",
+    "ExecutionProfileRunSettingsMismatch",
     "HostedToolManifest",
     "HumanAttentionObservation",
     "HumanAttentionReference",

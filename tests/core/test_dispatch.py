@@ -1475,9 +1475,12 @@ def test_fork_source_snapshot_aliases_secret_causal_budget_and_round_trips(
         ]
         child = await h.store.load(child_session_id)
         assert child is not None
-        assert "invocation_configuration" not in (
-            await h.store.load_checkpoint(child_session_id) or {}
-        )
+        # The child records the source's settings as its own, never the source's record.
+        child_configuration = (await h.store.load_checkpoint(child_session_id) or {})[
+            "invocation_configuration"
+        ]
+        assert child_configuration["session_id"] == child.id
+        assert child_configuration["session_instance_id"] == child.instance_id
         return snapshot, events, child
 
     snapshot, events, child = asyncio.run(scenario())

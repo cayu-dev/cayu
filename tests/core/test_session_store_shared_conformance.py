@@ -400,6 +400,7 @@ from tests.core.session_store_conformance.forks import (
     test_session_store_conformance_exact_fork_aliases_survive_source_deletion,
     test_session_store_conformance_generated_profiled_fork_is_idempotent,
     test_session_store_conformance_runtime_hook_fork_preserves_generated_provenance,
+    test_session_store_conformance_fork_records_its_sources_admitted_settings,
     test_session_store_conformance_fork_source_provenance_distinguishes_callers,
     test_session_store_conformance_stale_fork_alias_omits_private_authority,
     test_session_store_conformance_fork_source_deleted_after_initial_load_omits_private_authority,

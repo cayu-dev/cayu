@@ -99,6 +99,11 @@ from cayu.sessions._runtime_publication import (
     RuntimePublicationRequest,
     runtime_publication_event_reference,
 )
+from cayu.sessions.checkpoints import (
+    CHECKPOINT_SCHEMA_VERSION_KEY,
+    CURRENT_CHECKPOINT_SCHEMA_VERSION,
+    INVOCATION_CONFIGURATION_CHECKPOINT_KEY,
+)
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.mcp_manifest_history import (
     _mcp_authoritative_manifest_hash,
@@ -855,6 +860,39 @@ class _ConformancePartialOverlapCompactor(ContextCompactor):
             covered_message_count=1,
             represented_existing_summary_sha256=(_represented_existing_summary_sha256(request)),
         )
+
+
+def forked_settings_record(
+    source_checkpoint: dict[str, Any] | None, fork: Session | None
+) -> dict[str, Any]:
+    """Return the settings record a fork that kept its source's profile holds.
+
+    It is the source's admitted record, every setting and the profile
+    fingerprint unchanged, rebound to the fork's own id and incarnation.
+    """
+
+    assert source_checkpoint is not None and fork is not None
+    source_record = source_checkpoint[INVOCATION_CONFIGURATION_CHECKPOINT_KEY]
+    assert source_record["session_id"] != fork.id
+    return {**source_record, "session_id": fork.id, "session_instance_id": fork.instance_id}
+
+
+def forked_settings_checkpoint(
+    source_checkpoint: dict[str, Any] | None,
+    fork: Session | None,
+    **copied_state: Any,
+) -> dict[str, Any]:
+    """Return the checkpoint such a fork is created with.
+
+    It holds the state the fork copied, if any, and its settings record; nothing
+    else of the source's comes with it.
+    """
+
+    return {
+        CHECKPOINT_SCHEMA_VERSION_KEY: CURRENT_CHECKPOINT_SCHEMA_VERSION,
+        **copied_state,
+        INVOCATION_CONFIGURATION_CHECKPOINT_KEY: forked_settings_record(source_checkpoint, fork),
+    }
 
 
 class _UnusedForkProvider(ModelProvider):

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cayu.context.structured_output import StructuredOutputSpec, copy_structured_output_spec
 from cayu.execution_profiles import (
@@ -33,6 +33,9 @@ from cayu.sessions._model_completion_publication import model_step_publication_f
 from cayu.sessions.records import Session
 from cayu.sessions.requests import ResumeRequest, RunRequest
 from cayu.sessions.store import SessionStore
+
+if TYPE_CHECKING:
+    from cayu.sessions.forks import SessionForkProfileRelationship
 
 
 def _structured_component(spec: StructuredOutputSpec | None) -> ExecutionProfileComponentIdentity:
@@ -79,16 +82,58 @@ def _finalization_component(
     )
 
 
+def _configuration_settings_match(
+    record: InvocationConfiguration, profile: ExecutionProfileIdentity
+) -> bool:
+    return profile.component(
+        ExecutionProfileComponentClass.STRUCTURED_OUTPUT
+    ) == _structured_component(record.structured_output) and profile.component(
+        ExecutionProfileComponentClass.FINALIZATION
+    ) == _finalization_component(record)
+
+
 def _configuration_matches_profile(
     record: InvocationConfiguration, profile: ExecutionProfileIdentity
 ) -> bool:
-    return (
-        record.execution_profile_fingerprint == profile.fingerprint
-        and profile.component(ExecutionProfileComponentClass.STRUCTURED_OUTPUT)
-        == _structured_component(record.structured_output)
-        and profile.component(ExecutionProfileComponentClass.FINALIZATION)
-        == _finalization_component(record)
+    return record.execution_profile_fingerprint == profile.fingerprint and (
+        _configuration_settings_match(record, profile)
     )
+
+
+def fork_invocation_configuration(
+    source_configuration: InvocationConfiguration | None,
+    *,
+    fork: Session,
+    profile: ExecutionProfileIdentity,
+) -> InvocationConfiguration | None:
+    """Bind a source's admitted settings to a fork whose profile kept them.
+
+    A fork that keeps its source's finalization and structured-output
+    components resumes with the settings that produced them. A fork whose
+    profile changed them, such as a current-child fork, keeps its own.
+    """
+
+    if source_configuration is None or not _configuration_settings_match(
+        source_configuration, profile
+    ):
+        return None
+    return InvocationConfiguration.model_validate(
+        {
+            **source_configuration.model_dump(mode="json"),
+            "session_id": fork.id,
+            "session_instance_id": fork.instance_id,
+            "execution_profile_fingerprint": profile.fingerprint,
+        }
+    )
+
+
+def _profiled_fork(session: Session) -> SessionForkProfileRelationship | None:
+    from cayu.sessions.forks import session_fork_profile_relationship
+
+    try:
+        return session_fork_profile_relationship(session)
+    except ValueError:
+        return None
 
 
 def checkpoint_with_invocation_configuration(
@@ -127,23 +172,72 @@ def recorded_admitted_configuration(
     if (
         record.session_id != session.id
         or record.session_instance_id != session.instance_id
-        or active is None
-        or not active_invocation_execution_profile_matches_session_epoch(
-            active, session_id=session.id, run_epoch=session.run_epoch
-        )
         or not _configuration_matches_profile(record, expected)
-        or not _configuration_matches_profile(record, active.profile)
     ):
+        return None
+    if active is None:
+        # Before its first invocation, only a fork holds a record: the settings
+        # it carried from its source along with the profile they produced.
+        return record if _profiled_fork(session) is not None else None
+    if not active_invocation_execution_profile_matches_session_epoch(
+        active, session_id=session.id, run_epoch=session.run_epoch
+    ) or not _configuration_matches_profile(record, active.profile):
         return None
     return record
 
 
-def _inherit_admitted_configuration(
-    checkpoint: dict[str, Any] | None,
+def _awaits_source_configuration(session: Session, checkpoint: dict[str, Any] | None) -> bool:
+    """Whether a fork that never ran was created without a record of its own."""
+
+    return (
+        _profiled_fork(session) is not None
+        and (checkpoint is None or INVOCATION_CONFIGURATION_CHECKPOINT_KEY not in checkpoint)
+        and active_invocation_execution_profile_from_checkpoint(checkpoint) is None
+    )
+
+
+async def admitted_resume_configuration(
+    store: SessionStore,
     session: Session,
+    checkpoint: dict[str, Any] | None,
+) -> InvocationConfiguration | None:
+    """Return the settings an ordinary resume inherits, or ``None``.
+
+    That is the session's own record. A fork created before forks recorded
+    their source's settings has none; it inherits the nearest recorded source
+    settings in its lineage while they still produce the fork's profile.
+    """
+
+    record = recorded_admitted_configuration(checkpoint, session)
+    if record is not None or not _awaits_source_configuration(session, checkpoint):
+        return record
+    visited = {session.id}
+    current = session
+    while (relationship := _profiled_fork(current)) is not None:
+        if relationship.source_session_id in visited:
+            return None
+        visited.add(relationship.source_session_id)
+        source = await store.load(relationship.source_session_id)
+        if source is None:
+            return None
+        source_checkpoint = await store.load_checkpoint(source.id)
+        record = recorded_admitted_configuration(source_checkpoint, source)
+        if record is not None:
+            return fork_invocation_configuration(
+                record,
+                fork=session,
+                profile=execution_profile_from_session_metadata(session.metadata),
+            )
+        if not _awaits_source_configuration(source, source_checkpoint):
+            return None
+        current = source
+    return None
+
+
+def _inherit_admitted_configuration(
+    record: InvocationConfiguration | None,
     request: ResumeRequest,
 ) -> ResumeRequest:
-    record = recorded_admitted_configuration(checkpoint, session)
     if record is None:
         return request
     fields = request.model_fields_set
@@ -200,7 +294,9 @@ async def inherit_resume_configuration(
     Admission still checks the full profile and current resource authority afterward.
     """
     checkpoint = await store.load_checkpoint(session.id)
-    request = _inherit_admitted_configuration(checkpoint, session, request)
+    request = _inherit_admitted_configuration(
+        await admitted_resume_configuration(store, session, checkpoint), request
+    )
     context = await recorded_invocation_semantics(store, session, checkpoint)
     if context is None:
         return request, ()

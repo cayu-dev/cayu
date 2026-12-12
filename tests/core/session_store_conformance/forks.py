@@ -19,6 +19,8 @@ from tests.core.session_store_conformance.support import (
     _reopen_store,
     _UnusedForkProvider,
     _UnusedNamedForkProvider,
+    forked_settings_checkpoint,
+    forked_settings_record,
 )
 
 import cayu.sessions.base as sessions_module
@@ -28,6 +30,7 @@ from cayu.approvals.tools import (
     ResolutionActor,
     ResolutionActorSource,
 )
+from cayu.budgets.run_limits import RunLimits
 from cayu.events import (
     Event,
     EventType,
@@ -44,8 +47,16 @@ from cayu.runtime.execution_profiles import (
     ExecutionProfileAuthorityDecision,
     ExecutionProfileDecisionKind,
 )
+from cayu.sessions._execution_profile_checkpoint import (
+    execution_profile_from_session_metadata,
+)
 from cayu.sessions._model_stage import (
     ModelCompletionStageRequest,
+)
+from cayu.sessions.checkpoints import (
+    CHECKPOINT_SCHEMA_VERSION_KEY,
+    CURRENT_CHECKPOINT_SCHEMA_VERSION,
+    INVOCATION_CONFIGURATION_CHECKPOINT_KEY,
 )
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.forks import (
@@ -1448,8 +1459,12 @@ def test_session_store_conformance_runtime_hook_fork_preserves_generated_provena
             child = next(session for session in sessions if session.parent_session_id == source.id)
             assert "-" in source.id
             assert "-" in child.id
-            assert "invocation_configuration" in (await store.load_checkpoint(source.id))
-            assert "invocation_configuration" not in (await store.load_checkpoint(child.id) or {})
+            # The child records the source's settings as its own, never the source's record.
+            child_checkpoint = await store.load_checkpoint(child.id)
+            assert child_checkpoint is not None
+            assert child_checkpoint[INVOCATION_CONFIGURATION_CHECKPOINT_KEY] == (
+                forked_settings_record(await store.load_checkpoint(source.id), child)
+            )
             source_events = await store.load_events(source.id)
             assert [event.type for event in source_events].count(EventType.SESSION_COMPLETED) == 1
             assert [event.type for event in source_events].count(EventType.HOOK_STARTED) == 1
@@ -1459,6 +1474,100 @@ def test_session_store_conformance_runtime_hook_fork_preserves_generated_provena
                 EventType.SESSION_FORKED,
                 EventType.TARGETED_TOOL_GRANT_FORK_RESET,
             ]
+        finally:
+            await _close_store(store)
+
+    asyncio.run(run())
+
+
+def test_session_store_conformance_fork_records_its_sources_admitted_settings(
+    session_store_case,
+) -> None:
+    """A fork that keeps its source's profile records the source's settings as its own.
+
+    The store writes the record in the fork's transaction whether or not the fork
+    copies the checkpoint. A source with no admitted settings leaves nothing to
+    record: the fork gets no record and, without copied state, no checkpoint.
+    """
+
+    async def run() -> None:
+        store = await _open_store(session_store_case)
+        store_kind = session_store_case[0]
+        source_id = f"settings_fork_source_{store_kind}"
+        unrecorded_id = f"settings_fork_unrecorded_{store_kind}"
+        app = CayuApp(session_store=store, enable_logging=False)
+        app.register_provider(_UnusedForkProvider(), default=True)
+        app.register_agent(AgentSpec(name="assistant", model="fakemodel"))
+
+        async def fork(source: str, fork_id: str, cursor: int | None) -> None:
+            # A whole fork copies the checkpoint; a cursor fork copies none.
+            request = ForkSessionRequest(
+                source_session_id=source,
+                session_id=fork_id,
+                transcript_cursor=cursor,
+                copy_checkpoint=cursor is None,
+            )
+            [event async for event in app.fork_session(request)]
+
+        try:
+            [
+                event
+                async for event in app.run(
+                    RunRequest(
+                        agent_name="assistant",
+                        session_id=source_id,
+                        messages=[Message.text("user", "start")],
+                        max_steps=4,
+                        limits=RunLimits(max_tool_calls=3),
+                    )
+                )
+            ]
+            await store.checkpoint(source_id, {"context_compaction": {}})
+            source_checkpoint = await store.load_checkpoint(source_id)
+            assert source_checkpoint is not None
+
+            for fork_id, cursor, copied_state in (
+                (f"settings_fork_whole_{store_kind}", None, {"context_compaction": {}}),
+                (f"settings_fork_cursor_{store_kind}", 1, {}),
+            ):
+                await fork(source_id, fork_id, cursor)
+                child = await store.load(fork_id)
+                assert child is not None
+                checkpoint = await store.load_checkpoint(fork_id)
+                assert checkpoint is not None
+                assert checkpoint == forked_settings_checkpoint(
+                    source_checkpoint, child, **copied_state
+                )
+                record = checkpoint[INVOCATION_CONFIGURATION_CHECKPOINT_KEY]
+                assert (record["max_steps"], record["limits"]["max_tool_calls"]) == (4, 3)
+                assert record["execution_profile_fingerprint"] == (
+                    execution_profile_from_session_metadata(child.metadata).fingerprint
+                )
+            assert await store.load_checkpoint(source_id) == source_checkpoint
+
+            unrecorded = await store.create(
+                RunRequest(
+                    agent_name="assistant",
+                    session_id=unrecorded_id,
+                    messages=[Message.text("user", "start")],
+                    tool_capability_ceiling=ToolCapabilityCeiling(tool_names=()),
+                ),
+                identity=profiled_session_identity(provider_name="fake", model="fakemodel"),
+            )
+            await store.append_transcript_messages(unrecorded.id, [Message.text("user", "start")])
+            await store.checkpoint(unrecorded.id, {"context_compaction": {}})
+            await store.update_status(unrecorded.id, SessionStatus.COMPLETED)
+            unrecorded_checkpoint = await store.load_checkpoint(unrecorded.id)
+            assert unrecorded_checkpoint is not None
+            assert INVOCATION_CONFIGURATION_CHECKPOINT_KEY not in unrecorded_checkpoint
+            await fork(unrecorded.id, f"{unrecorded_id}_whole", None)
+            assert await store.load_checkpoint(f"{unrecorded_id}_whole") == {
+                CHECKPOINT_SCHEMA_VERSION_KEY: CURRENT_CHECKPOINT_SCHEMA_VERSION,
+                "context_compaction": {},
+            }
+            await fork(unrecorded.id, f"{unrecorded_id}_cursor", 1)
+            assert await store.load(f"{unrecorded_id}_cursor") is not None
+            assert await store.load_checkpoint(f"{unrecorded_id}_cursor") is None
         finally:
             await _close_store(store)
 

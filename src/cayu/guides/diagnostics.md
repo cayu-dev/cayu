@@ -805,6 +805,18 @@ continuation would raise; register it under the recorded name again.
 
 ### Fix the cause
 
+Run settings. When only `finalization`, `structured_output` or
+`invocation_budget_policy` changed at a resume, the error is
+`ExecutionProfileRunSettingsMismatch`: the resume's `max_steps`, `limits`,
+`retry_policy`, `tool_completion`, `structured_output` or `budget_limits`
+differ from those the session was admitted with. Omit `max_steps`, `limits`,
+`retry_policy` and `structured_output` to inherit the recorded values, and pass
+`tool_completion` and `budget_limits` as the session last ran with. A fork inherits its source's
+recorded values. When the caller doesn't know a setting the session needs, run
+the turn as a new fork's `initial_invocation`, which sets its own run settings.
+A `thinking` difference is listed under `provider_request_policy`, with host
+provider options, and raises `ExecutionProfileMismatchError`.
+
 Tools. Give every custom tool a declared identity in its `ToolSpec`, as
 `cayu generate tool` does, and bump `behavior_version` when its behavior
 changes:

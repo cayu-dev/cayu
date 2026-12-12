@@ -69,6 +69,7 @@ from cayu.sessions.transcript_queries import (
 from cayu.storage._creation_fence import validate_replay
 
 if TYPE_CHECKING:
+    from cayu.sessions._invocation_configuration import InvocationConfiguration
     from cayu.sessions.context_views import (
         ContextViewSelectionReceipt,
         ParticipantSessionBinding,
@@ -740,6 +741,7 @@ async def create_fork(
 
         stored_checkpoint = state.checkpoints.get(source_session_id)
         source_checkpoint_present = stored_checkpoint is not None
+        source_configuration: InvocationConfiguration | None = None
         if profile_relationship is not None:
             profile_checkpoint = None
             profile_failure: ValueError | None = None
@@ -751,7 +753,7 @@ async def create_fork(
                         None if stored_checkpoint is None else deepcopy(stored_checkpoint)
                     )
                 )
-                session_fork_rules._validate_profiled_fork_authority(
+                source_configuration = session_fork_rules._validate_profiled_fork_authority(
                     source_session=source_session,
                     source_checkpoint=profile_checkpoint,
                     fork=fork,
@@ -842,6 +844,7 @@ async def create_fork(
                 relationship=profile_relationship,
                 source_checkpoint_present=source_checkpoint_present,
                 copied_checkpoint=copied_checkpoint,
+                source_configuration=source_configuration,
             )
         initial_operation_records = _prepare_initial_session_operation_records(
             fork,

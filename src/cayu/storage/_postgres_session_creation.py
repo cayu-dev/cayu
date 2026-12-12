@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from cayu._validation import copy_durable_json_object
@@ -79,6 +79,9 @@ from cayu.storage import _postgres_support as pg_support
 from cayu.storage import _postgres_transcript as transcript_ops
 from cayu.storage import _postgres_transcript_content as transcript_content
 from cayu.storage._postgres_transcript import AuthorityRegistrar, PostgresConnection
+
+if TYPE_CHECKING:
+    from cayu.sessions._invocation_configuration import InvocationConfiguration
 
 
 async def create(
@@ -558,6 +561,7 @@ async def create_fork(
 
                 source_checkpoint = await load_checkpoint(cur, source_session_id)
                 source_checkpoint_present = source_checkpoint is not None
+                source_configuration: InvocationConfiguration | None = None
                 if profile_relationship is not None:
                     profile_checkpoint = None
                     profile_failure: ValueError | None = None
@@ -574,7 +578,7 @@ async def create_fork(
                                 )
                             )
                         )
-                        _validate_profiled_fork_authority(
+                        source_configuration = _validate_profiled_fork_authority(
                             source_session=source_session,
                             source_checkpoint=profile_checkpoint,
                             fork=fork,
@@ -674,6 +678,7 @@ async def create_fork(
                         relationship=profile_relationship,
                         source_checkpoint_present=source_checkpoint_present,
                         copied_checkpoint=copied_checkpoint,
+                        source_configuration=source_configuration,
                     )
                 initial_operation_records = _prepare_initial_session_operation_records(
                     fork,

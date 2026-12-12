@@ -11468,6 +11468,24 @@ continues through its existing dedicated boundary. Session-scoped limits retain
 their cumulative accounting. Request thinking, budget limits, loop policies, and
 ordinary-turn tool-completion policy retain their existing caller requirements.
 
+A fork resumes the same way. When a fork keeps its source's finalization and
+structured-output components, the store records the source's verified settings
+for the fork, bound to the fork's incarnation and selected profile, in the same
+transaction that creates it, whether or not it copies the checkpoint. Before the
+fork's first invocation that record has no active profile beside it and is
+checked against the fork's expected profile alone. A fork whose profile took
+other settings, such as a current-child fork, records none and resumes with its
+own. A fork that has no record and has never run walks its fork lineage, as the
+store recorded it at fork creation, to the nearest session with verified
+settings in the same store, and inherits them only while they still rebuild the
+fork's components; a deleted or changed source leaves it with none. The walk
+uses the runtime's own store reads, so data bounds do not apply, and it only
+fills omitted settings; admission is the only observable result.
+A resume refused only because its run settings differ from the admitted ones
+(finalization, structured output or request budget limits) raises
+`ExecutionProfileRunSettingsMismatch`, a subclass of
+`ExecutionProfileMismatchError`.
+
 While a session is running, follow-up input uses the durable
 `POST /api/sessions/{session_id}/messages` endpoint with `delivery_mode: "next_turn"`.
 This endpoint returns the existing queued-event SSE response. Inspection and

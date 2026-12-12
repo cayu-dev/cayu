@@ -488,9 +488,11 @@ from cayu.runtime._workflow_structured_output_handoff import (
 from cayu.runtime.build_provenance import current_runtime_build_provenance
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.runtime.execution_profiles import (
+    RUN_SETTINGS_COMPONENT_CLASSES,
     ExecutionProfileAdoptionRejected,
     ExecutionProfileMigrationRequired,
     ExecutionProfileMismatchError,
+    ExecutionProfileRunSettingsMismatch,
     _ExecutionProfileAdmissionRequestRejected,
 )
 from cayu.runtime.loop_policies import (
@@ -4795,6 +4797,9 @@ class SessionEngine(BeforeStopPolicies):
                     else (
                         ExecutionProfileAdoptionRejected
                         if request.profile_adoption is not None
+                        else ExecutionProfileRunSettingsMismatch
+                        if changed_profile_components
+                        and RUN_SETTINGS_COMPONENT_CLASSES.issuperset(changed_profile_components)
                         else ExecutionProfileMismatchError
                     )
                 )

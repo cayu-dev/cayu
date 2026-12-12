@@ -41,6 +41,9 @@ working. Show a caller the reason rather than the message, which may name privat
   `copy_checkpoint=False`: the checkpoint may refer to messages the fork leaves out, so it
   is dropped rather than restored at the fork point. A checkpoint holding a workload
   secret is refused.
+  Either way, a fork that keeps its source's profile gets a checkpoint of its own holding
+  the run settings its source was admitted with, bound to the fork, so its resume takes
+  them ([fork overlays](fork-overlays.md)). A cursor fork's checkpoint holds nothing else.
 - **Execution profile.** By default the parent's exact profile. `CURRENT_CHILD` resolves
   the current registered agent, provider, environment and tools instead, and needs an
   explicit, authorized adoption; agent, model and environment overrides require it.

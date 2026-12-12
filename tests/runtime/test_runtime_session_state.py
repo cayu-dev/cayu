@@ -327,7 +327,11 @@ def test_fork_does_not_inherit_source_result_event_publication_reservation() -> 
     assert COMPLETION_RESULT_EVENT_PUBLICATIONS_CHECKPOINT_KEY in source_checkpoint
     assert child_checkpoint is not None
     assert "invocation_configuration" in source_checkpoint
-    assert "invocation_configuration" not in child_checkpoint
+    # The child records the source's settings as its own, never the source's record.
+    assert (
+        child_checkpoint["invocation_configuration"]["session_id"]
+        != (source_checkpoint["invocation_configuration"]["session_id"])
+    )
     assert COMPLETION_RESULT_EVENT_PUBLICATIONS_CHECKPOINT_KEY not in child_checkpoint
 
 

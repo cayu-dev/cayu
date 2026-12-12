@@ -710,6 +710,46 @@ class ExecutionProfileMigrationRequired(ExecutionProfileMismatchError):
         ]
 
 
+# Classes only a run or resume request sets: max_steps, limits, retry_policy and
+# tool_completion (finalization), structured_output and budget_limits.
+RUN_SETTINGS_COMPONENT_CLASSES = frozenset(
+    {
+        ExecutionProfileComponentClass.FINALIZATION,
+        ExecutionProfileComponentClass.STRUCTURED_OUTPUT,
+        ExecutionProfileComponentClass.INVOCATION_BUDGET_POLICY,
+    }
+)
+
+
+class ExecutionProfileRunSettingsMismatch(ExecutionProfileMismatchError):
+    """Raised when a resume's run settings differ from those the session was admitted with.
+
+    Only per-request settings differ (``RUN_SETTINGS_COMPONENT_CLASSES``):
+    ``max_steps``, ``limits``, ``retry_policy``, ``tool_completion``,
+    ``structured_output`` or ``budget_limits``. The application's own
+    registrations match the session.
+    """
+
+    def _message(self, *, session_id: str, changed: str) -> str:
+        return (
+            f"Session {session_id} was admitted with run settings this resume does not "
+            f"repeat, in: {changed}. No resumed work was admitted."
+        )
+
+    def _next_steps(self, *, session_id: str) -> list[str]:
+        return [
+            "Next steps:",
+            "- Resume with the settings the session last ran with. An omitted max_steps, "
+            "limits, retry_policy or structured_output takes the session's recorded value "
+            "when it has one, and a fork has its source's; tool_completion and "
+            "budget_limits are passed on every resume. Or",
+            "- Fork the session again with this turn as the new fork's initial_invocation, "
+            "which sets its own run settings, or",
+            self._new_session_step(),
+            *self._adoption_steps(session_id=session_id),
+        ]
+
+
 class ExecutionProfilePolicyError(RuntimeError):
     """Raised when configured profile policy cannot produce an authoritative decision."""
 
