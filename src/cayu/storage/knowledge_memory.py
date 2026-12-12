@@ -2981,6 +2981,10 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         return None if confirmation is None else confirmation.model_copy(deep=True)
 
     @runtime_knowledge_operation("read")
+    async def newest_change_sequence(self) -> int:
+        return self._next_change_sequence - 1
+
+    @runtime_knowledge_operation("read")
     async def read_changes(
         self,
         *,

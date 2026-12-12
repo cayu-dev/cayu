@@ -764,6 +764,15 @@ class KnowledgeStore(ABC):
     ) -> KnowledgeListResult:
         """List entries/facets for discovery without requiring a lexical search term."""
 
+    async def newest_change_sequence(self) -> int:
+        """A sequence that grows whenever a change this store can read is committed.
+
+        A cheap check that something may have changed, never what: the built-in stores
+        answer their change log's newest sequence, whatever scope wrote it, in one indexed
+        read. This default reads the newest change under the store's scope.
+        """
+        return (await self.read_changes(limit=1)).high_water_sequence
+
     @abstractmethod
     async def read_changes(
         self,

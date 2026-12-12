@@ -198,7 +198,8 @@ class ApplicationStores:
         """The stores :meth:`knowledge_store_for` built, in the order it built them.
 
         Each is bound to its own scope (``bound_access_scope()``). Registration with
-        Cayu Cloud lists their shared knowledge beside the application's own store.
+        Cayu Cloud lists their shared knowledge beside the application's own store,
+        including a store built after the server started.
         """
 
         with self._close_lock:

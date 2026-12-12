@@ -3370,6 +3370,14 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
         return _knowledge_renewals(_renewed_from_json(row[0]))
 
     @runtime_knowledge_operation("read")
+    async def newest_change_sequence(self) -> int:
+        await self._ensure_ready()
+        async with self._connection() as conn, conn.cursor() as cur:
+            await cur.execute("SELECT COALESCE(MAX(sequence), 0) FROM cayu_knowledge_changes")
+            row = await cur.fetchone()
+        return 0 if row is None else int(row[0])
+
+    @runtime_knowledge_operation("read")
     async def read_changes(
         self,
         *,

@@ -2759,6 +2759,14 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 return self._load_confirmation_unlocked(entry.id, entry.revision)
 
     @runtime_knowledge_operation("read")
+    async def newest_change_sequence(self) -> int:
+        async with self._lock:
+            row = self._connection.execute(
+                "SELECT COALESCE(MAX(sequence), 0) FROM cayu_knowledge_changes"
+            ).fetchone()
+        return 0 if row is None else int(row[0])
+
+    @runtime_knowledge_operation("read")
     async def read_changes(
         self,
         *,

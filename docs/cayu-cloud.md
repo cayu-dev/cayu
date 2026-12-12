@@ -5624,6 +5624,7 @@ with `arguments_unavailable_reason: "quarantined"`, so decide those with `cayu i
 When Cloud binds the Agent's `CAYU_CLOUD_REGISTRY_TOKEN`, the Runtime registers its
 specialists' tools, their package or MCP-server source, and the active shared
 knowledge, whichever kind of actor created it, then reports how often they are used.
+It registers again when that knowledge or those tools change while it runs.
 A specialist's note is sent only once a person's review approved it, and after a
 correction only when a person kept that correction. Pending proposals
 and conversation-derived knowledge are never sent. See

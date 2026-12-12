@@ -15,6 +15,7 @@ with the text the keep approved (``_reviewed_model_revisions``).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -211,6 +212,37 @@ def _encode(value: BaseModel) -> bytes:
     ).encode()
 
 
+def _same_signal(
+    left: tuple[list[tuple[KnowledgeStore, Any]], tuple[int | None, ...]],
+    right: tuple[list[tuple[KnowledgeStore, Any]], tuple[int | None, ...]] | None,
+) -> bool:
+    """Whether two knowledge signals match: the same stores, told apart as registration
+    tells them apart (the store itself and the scope it is read under), and the same
+    sequences. The publisher holds the stores it compares, so none can be freed."""
+    if right is None:
+        return False
+    (sources, sequences), (other_sources, other_sequences) = left, right
+    return (
+        sequences == other_sequences
+        and len(sources) == len(other_sources)
+        and all(
+            store is other and scope == other_scope
+            for (store, scope), (other, other_scope) in zip(sources, other_sources, strict=True)
+        )
+    )
+
+
+def _declared(registration: CloudRegistration) -> bytes:
+    """What a registration declares, without where its store's use is counted from.
+
+    Two registrations from one process (one Release) that declare the same are the same:
+    the cursor fields move with every report and never change what Cloud shows.
+    """
+    return hashlib.sha256(
+        _encode(registration.model_copy(update={"start_cursor": None, "replaces_cursor": None}))
+    ).digest()
+
+
 def _aware(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
@@ -330,11 +362,13 @@ async def _kept_correction_reviewed(
     )
 
 
-async def _registered_knowledge(
+def _knowledge_sources(
     app: CayuApp,
-    sanitize: Callable[[str | None], str | None],
-) -> tuple[CloudKnowledge, dict[str, str]]:
-    stores = [(app.knowledge_store, app.knowledge_access_scope)]
+) -> list[tuple[KnowledgeStore, KnowledgeAccessScope | None]]:
+    """The stores registration reads, each with the scope it is read under, in order."""
+    stores: list[tuple[KnowledgeStore | None, KnowledgeAccessScope | None]] = [
+        (app.knowledge_store, app.knowledge_access_scope)
+    ]
     # The stores the app built with ApplicationStores.knowledge_store_for, each read
     # under the scope it is bound to.
     application_stores = app.application_stores
@@ -351,14 +385,7 @@ async def _registered_knowledge(
         for _, registration in sorted(app._environment_registry.registrations.items())
         if registration.factory is None
     )
-    available = False
-    truncated = False
-    scanned = 0
-    entries: list[CloudKnowledgeEntry] = []
-    # Each reported entry id's namespace.
-    namespaces: dict[str, str] = {}
-    now = datetime.now(UTC)
-    listed: list[tuple[object, object]] = []
+    listed: list[tuple[KnowledgeStore, KnowledgeAccessScope | None]] = []
     for store, scope in stores:
         # A store listed twice under the same scope (the app's own store built by
         # knowledge_store_for, say) is read once; under another scope it is read again.
@@ -367,6 +394,31 @@ async def _registered_knowledge(
         ):
             continue
         listed.append((store, scope))
+    return listed
+
+
+@dataclass(frozen=True)
+class _ListedKnowledge:
+    """What one knowledge listing found, and the earliest expiry among what it reported."""
+
+    knowledge: CloudKnowledge
+    # Each reported entry id's namespace.
+    namespaces: dict[str, str]
+    expires_at: datetime | None = None
+
+
+async def _registered_knowledge(
+    app: CayuApp,
+    sanitize: Callable[[str | None], str | None],
+) -> _ListedKnowledge:
+    available = False
+    truncated = False
+    scanned = 0
+    entries: list[CloudKnowledgeEntry] = []
+    namespaces: dict[str, str] = {}
+    expires_at: datetime | None = None
+    now = datetime.now(UTC)
+    for store, scope in _knowledge_sources(app):
         available = True
         cursor = None
         while not truncated:
@@ -413,6 +465,9 @@ async def _registered_knowledge(
                     truncated = True
                     break
                 namespaces[entry.id] = entry.namespace
+                if entry.expires_at is not None:
+                    expiry = _aware(entry.expires_at)
+                    expires_at = expiry if expires_at is None else min(expires_at, expiry)
                 entries.append(
                     CloudKnowledgeEntry(
                         id=entry.id,
@@ -434,7 +489,20 @@ async def _registered_knowledge(
                 raise ValueError("Knowledge registration cursor did not advance.")
             cursor = next_cursor
     knowledge = CloudKnowledge(available=available, truncated=truncated, entries=tuple(entries))
-    return knowledge, namespaces
+    return _ListedKnowledge(knowledge, namespaces, expires_at)
+
+
+def _sanitizer(
+    app: CayuApp, transport_redactor: SecretRedactor | None
+) -> Callable[[str | None], str | None]:
+    def sanitize(value: str | None) -> str | None:
+        if value is None:
+            return None
+        redacted = app.redact_json(value)
+        assert isinstance(redacted, str)
+        return transport_redactor.redact_text(redacted) if transport_redactor else redacted
+
+    return sanitize
 
 
 async def _build_registration(
@@ -448,16 +516,13 @@ async def _build_registration(
     settings_schema: bool = True,
     model_slots: bool = True,
     connection_slots: bool = True,
+    listed: _ListedKnowledge | None = None,
 ) -> tuple[CloudRegistration, _Registered]:
+    """Build the registration; ``listed`` reuses a knowledge listing instead of reading."""
     from cayu.mcp.tools import McpToolAdapter
     from cayu.runtime.manifest import describe_inventory_tools
 
-    def sanitize(value: str | None) -> str | None:
-        if value is None:
-            return None
-        redacted = app.redact_json(value)
-        assert isinstance(redacted, str)
-        return transport_redactor.redact_text(redacted) if transport_redactor else redacted
+    sanitize = _sanitizer(app, transport_redactor)
 
     source_metadata = ToolSourceMetadata()
     declarations = describe_inventory_tools(app, project_root=project_root)
@@ -540,7 +605,9 @@ async def _build_registration(
                 )
             elif len(tools) < MAX_TOOLS:
                 tools[tool_name] = tool
-    knowledge, namespaces = await _registered_knowledge(app, sanitize)
+    if listed is None:
+        listed = await _registered_knowledge(app, sanitize)
+    knowledge, namespaces = listed.knowledge, listed.namespaces
     registration_value = _redact(
         app,
         CloudRegistration(
@@ -730,15 +797,20 @@ async def _cloud_usage_report(
     *,
     after: int | None,
     limit: int = _USAGE_PAGE,
+    covered: int | None = None,
 ) -> tuple[CloudUsageReport | None, bool]:
     """Count the registered tools' and entries' use in the next events after ``after``.
 
     Counts are totals over ``(after, through]``, so the body is bounded by what was
-    registered, never by how many events the window holds.
+    registered, never by how many events the window holds. With ``covered``, the window
+    stops at that sequence: later events wait for a registration that covers them.
     """
+    if covered is not None and covered <= (after or 0):
+        return None, False
     events = await app.session_store.query_events(
         EventQuery(
             after_sequence=after or 0,
+            before_sequence=None if covered is None else covered + 1,
             limit=limit,
             order_by=EventOrder.SEQUENCE_ASC,
             event_types=_USAGE_EVENT_TYPES,
@@ -889,6 +961,12 @@ class CloudInventoryPublisher:
         # Where this store's use is counted to. Cloud keeps a cursor per session store, so it
         # is always in this store's sequence.
         self._cursor: int | None = None
+        # The newest event sequence read before the knowledge signal of the last listing
+        # Cloud accepted (or found unchanged). A lookup of an entry is appended after the
+        # entry was written, so every event up to it names only knowledge that listing could
+        # see, and reports stop there: a later lookup waits for the next check instead of being
+        # counted against an allowlist that leaves its entry out.
+        self._covered = 0
         # A replacement Cloud hasn't answered yet: the cursor replaced and the start sent, kept
         # so a retry doesn't move the start past events written in between.
         self._replacement: tuple[int, int] | None = None
@@ -897,6 +975,20 @@ class CloudInventoryPublisher:
         self._settings_schema_refused = False
         self._model_slots_refused = False
         self._connection_slots_refused = False
+        # What the last registration Cloud accepted declared (``_declared``) and the use it
+        # counts, so a pass registers again only when either has changed; None registers again.
+        self._declared: tuple[bytes, _Registered] | None = None
+        # Cloud answered that another Release counts this Agent's use. A Release that isn't
+        # current doesn't register again for a change, so an older one still running in a
+        # rollout never takes counting back or replaces what Cloud shows.
+        self._not_current = False
+        # The last pass found more to report at once, so this one follows it without a sleep.
+        self._draining = False
+        # The knowledge the last registration Cloud accepted listed, and the signal read just
+        # before listing it (``_knowledge_signal``): while the signal holds and no listed entry
+        # has expired, a pass reuses the listing instead of reading the knowledge again.
+        self._listed: _ListedKnowledge | None = None
+        self._signal: tuple[list[tuple[KnowledgeStore, Any]], tuple[int | None, ...]] | None = None
 
     def _route(self, suffix: str = "") -> str:
         return (
@@ -956,19 +1048,41 @@ class CloudInventoryPublisher:
         return value if type(value) is int and value >= 0 else None
 
     async def register(
-        self, *, start_cursor: int | None = None, replaces_cursor: int | None = None
+        self,
+        *,
+        start_cursor: int | None = None,
+        replaces_cursor: int | None = None,
+        if_changed: bool = False,
     ) -> None:
         """Register this Release and its session store, and follow the cursor Cloud answers.
 
         The start is where this store's use is counted from if Cloud keeps no cursor for the
         store: the cursor this process's reports reached, else the newest event when it
         started. Cloud keeps the store's cursor unless ``replaces_cursor`` names it.
+        With ``if_changed``, nothing is sent when the registration declares what the last
+        one Cloud accepted did, and the knowledge is listed again only when its signal moved
+        or a listed entry expired.
         """
         if self._start_cursor is None:
             self._start_cursor = await newest_event_sequence(self._app)
         if start_cursor is None:
             start_cursor = self._start_cursor if self._cursor is None else self._cursor
-        store_id = await _session_store_identity(self._app)
+        # A pass's change check follows its identity check, so the store is the one it saw.
+        store_id = self._store_id if if_changed else await _session_store_identity(self._app)
+        # Read before the signal, and the signal before listing: a change committed during
+        # the listing moves the next pass's signal, and an event past ``covered`` waits for it.
+        covered = await newest_event_sequence(self._app)
+        signal = await self._knowledge_signal()
+        listed = self._listed
+        if (
+            not if_changed
+            or listed is None
+            or not _same_signal(signal, self._signal)
+            or (listed.expires_at is not None and listed.expires_at <= datetime.now(UTC))
+        ):
+            listed = await _registered_knowledge(
+                self._app, _sanitizer(self._app, SecretRedactor(self._config.token))
+            )
         while True:
             registration, registered = await _build_registration(
                 self._app,
@@ -980,7 +1094,14 @@ class CloudInventoryPublisher:
                 settings_schema=not self._settings_schema_refused,
                 model_slots=not self._model_slots_refused,
                 connection_slots=not self._connection_slots_refused,
+                listed=listed,
             )
+            declared = (_declared(registration), registered)
+            if if_changed and declared == self._declared:
+                # Nothing to send; remember the listing so the next pass needn't repeat it.
+                self._listed, self._signal, self._covered = listed, signal, covered
+                return
+            if_changed = False
             try:
                 answer = await self._send("PUT", self._route(), registration)
             except CloudRegistryRefused as refused:
@@ -991,6 +1112,10 @@ class CloudInventoryPublisher:
         self._registered = registered
         self._store_id = store_id
         self._cursor = self._cursor_from(answer.get("usage_cursor"))
+        self._declared = declared
+        self._listed, self._signal, self._covered = listed, signal, covered
+        # Cloud counts the Agent's use with the Release that registered last.
+        self._not_current = False
 
     def _leave_out_refused(
         self, refused: CloudRegistryRefused, registration: CloudRegistration
@@ -1051,6 +1176,25 @@ class CloudInventoryPublisher:
             self._settings_schema_refused = True
         return bool(dropped)
 
+    async def _knowledge_signal(
+        self,
+    ) -> tuple[list[tuple[KnowledgeStore, Any]], tuple[int | None, ...]]:
+        """The stores registration reads and each one's newest change sequence: one cheap
+        read per store, never a listing. A store that can't answer gives None, so a change
+        in it is seen only with another signal's."""
+        sources = _knowledge_sources(self._app)
+        stores: list[KnowledgeStore] = []
+        for store, _ in sources:
+            if not any(store is seen for seen in stores):
+                stores.append(store)
+        sequences: list[int | None] = []
+        for store in stores:
+            try:
+                sequences.append(await store.newest_change_sequence())
+            except NotImplementedError:
+                sequences.append(None)
+        return sources, tuple(sequences)
+
     async def _replace_unreachable_cursor(self) -> bool:
         """Hand back a cursor past this store's newest event; return whether Cloud took it.
 
@@ -1072,7 +1216,17 @@ class CloudInventoryPublisher:
         return self._cursor is None or self._cursor <= start
 
     async def publish_once(self) -> bool:
-        """Register if needed, then report one window of use; return whether more is ready."""
+        """Register if needed, then report one window of use; return whether more is ready.
+
+        A pass that follows a sleep registers again when what it would register has changed:
+        a scoped store built since, an entry added, edited, approved, archived or expired.
+        Draining a backlog doesn't read the knowledge again.
+        """
+        idle, self._draining = not self._draining, False
+        self._draining = await self._publish(idle=idle)
+        return self._draining
+
+    async def _publish(self, *, idle: bool) -> bool:
         try:
             if self._registered is None:
                 await self.register()
@@ -1085,18 +1239,33 @@ class CloudInventoryPublisher:
                 # A pending rewind belongs only to the store that requested it.
                 self._replacement = None
                 await self.register()
+            elif idle and not self._not_current:
+                # Before the report, so its allowlist already holds what the window looked up.
+                # Cloud keeps the store's cursor: this sends no replaces_cursor.
+                await self.register(if_changed=True)
             assert self._registered is not None
             report, more = await _cloud_usage_report(
-                self._app, self._registered, after=self._cursor
+                self._app,
+                self._registered,
+                after=self._cursor,
+                # A Release that isn't current doesn't register changes; its reports are
+                # refused until it takes over, and the one that takes over isn't held back.
+                covered=None if self._not_current else self._covered,
             )
             if report is None:
                 # Nothing new, or Cloud's cursor is past everything this store holds.
-                return await self._replace_unreachable_cursor()
-            report = report.model_copy(update={"store_id": self._store_id})
-            answer = await self._send("POST", self._route("/usage"), report)
-            self._cursor = self._cursor_from(answer.get("usage_cursor"))
-            if self._cursor is None:
-                self._cursor = report.through
+                more = await self._replace_unreachable_cursor()
+            else:
+                report = report.model_copy(update={"store_id": self._store_id})
+                answer = await self._send("POST", self._route("/usage"), report)
+                self._cursor = self._cursor_from(answer.get("usage_cursor"))
+                if self._cursor is None:
+                    self._cursor = report.through
+                if self._not_current:
+                    # This Release counts the Agent's use again (it took over from one that
+                    # went silent): register again, so Cloud shows what it declares.
+                    self._not_current = False
+                    self._declared = None
             return more
         except CloudRegistryRefused as refused:
             if refused.status == 409 and refused.code == "usage_cursor":
@@ -1110,6 +1279,7 @@ class CloudInventoryPublisher:
                 return True
             if refused.status == 409 and refused.code == "release_not_current":
                 # A newer Release counts this Agent's use; report again later.
+                self._not_current = True
                 return False
             if refused.status in {401, 404, 413, 422}:
                 raise _ReporterStopped from None

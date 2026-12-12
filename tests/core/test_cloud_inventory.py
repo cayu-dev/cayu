@@ -1780,3 +1780,386 @@ def test_one_store_under_two_scopes_is_read_under_both():
         await app.aclose()
 
     asyncio.run(scenario())
+
+
+def _registrations(cloud: _Cloud) -> list[dict]:
+    return [json.loads(request.content) for request in cloud.requests if request.method == "PUT"]
+
+
+def _registered_ids(cloud: _Cloud) -> list[str]:
+    return [entry["id"] for entry in cloud.registered[RELEASE.id]["knowledge"]["entries"]]
+
+
+def test_a_scoped_store_built_after_registering_is_registered_on_a_later_pass(tmp_path):
+    from cayu.storage.application import open_application_stores
+
+    async def scenario():
+        app, stores, _ = await _scoped_app(tmp_path)
+        later_scope = KnowledgeAccessScope.for_namespace("project:faq")
+        # Another process wrote the entry; this one builds its store on first use.
+        writer = open_application_stores(None, sqlite_path=tmp_path / "cayu.db")
+        await writer.knowledge_store_for(later_scope).create_entry(
+            KnowledgeEntry(id="faq", namespace="project:faq", text="f", title="FAQ")
+        )
+        await writer.close()
+        await _start(app, "session", "writer")
+        cloud = _Cloud()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(cloud)) as client:
+            publisher = CloudInventoryPublisher(app, _config(), client=client)
+            await publisher.publish_once()
+            assert _registered_ids(cloud) == ["app-entry", "refund-policy"]
+            stores.knowledge_store_for(later_scope)
+            # Built on first use and read at once: the lookup is counted.
+            await app.session_store.append_event(
+                "session",
+                Event(
+                    type=EventType.KNOWLEDGE_LOOKUP,
+                    session_id="session",
+                    agent_name="writer",
+                    payload={"namespace": "project:faq", "entry_ids": ["faq"]},
+                ),
+            )
+            await publisher.publish_once()
+            assert len(_registrations(cloud)) == 2
+            assert _registered_ids(cloud) == ["app-entry", "refund-policy", "faq"]
+            assert _lookups(cloud) == {"faq": 1}
+        await app.aclose()
+        await stores.close()
+
+    asyncio.run(scenario())
+
+
+def test_an_unchanged_app_registers_once_and_a_changed_entry_registers_again():
+    async def scenario():
+        store = await _seeded_store()
+        app = await _usage_app(knowledge_store=store)
+        cloud = _Cloud()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(cloud)) as client:
+            publisher = CloudInventoryPublisher(app, _config(), client=client)
+            for _ in range(3):
+                await publisher.publish_once()
+            assert len(_registrations(cloud)) == 1
+            assert _registered_ids(cloud) == ["seed"]
+            await store.create_entry(KnowledgeEntry(id="added", text="a", title="Added"))
+            await publisher.publish_once()
+            assert set(_registered_ids(cloud)) == {"seed", "added"}
+            seed = await store.get_entry("seed")
+            await store.transition_entry_status(
+                "seed",
+                expected_revision=seed.revision,
+                from_status=KnowledgeStatus.ACTIVE,
+                to_status=KnowledgeStatus.ARCHIVED,
+            )
+            await publisher.publish_once()
+            assert _registered_ids(cloud) == ["added"]
+            await publisher.publish_once()
+            assert len(_registrations(cloud)) == 3
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_a_model_note_is_registered_again_once_a_person_approves_it():
+    from cayu.storage import KnowledgeReviewWorkflow
+
+    async def scenario():
+        store = await _seeded_store()
+        app = await _usage_app(knowledge_store=store)
+        cloud = _Cloud()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(cloud)) as client:
+            publisher = CloudInventoryPublisher(app, _config(), client=client)
+            await publisher.publish_once()
+            proposed, chunks = _model_note("reviewed-note")
+            await store.create_entry(proposed, chunks)
+            # A proposal waiting for review changes nothing Cloud is told.
+            await publisher.publish_once()
+            assert len(_registrations(cloud)) == 1
+            assert _registered_ids(cloud) == ["seed"]
+            await KnowledgeReviewWorkflow(store).approve(
+                "reviewed-note",
+                operation_id="reviewed-note-approval",
+                reviewer_identity="person@example.test",
+                reviewer_version="1",
+            )
+            await publisher.publish_once()
+            assert len(_registrations(cloud)) == 2
+            assert set(_registered_ids(cloud)) == {"seed", "reviewed-note"}
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_registering_again_keeps_cloud_cursor_and_counts_each_event_once():
+    async def scenario():
+        store = await _seeded_store()
+        app = await _usage_app(knowledge_store=store)
+        cloud = _Cloud()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(cloud)) as client:
+            publisher = CloudInventoryPublisher(app, _config(), client=client)
+            await publisher.publish_once()
+            await app.session_store.append_event("session", _record_call())
+            await publisher.publish_once()
+            assert _calls(cloud) == 1
+            # Another process of the Agent reported the next event before this one noticed
+            # the change.
+            await app.session_store.append_event("session", _record_call())
+            newest = (await app.session_store.query_events())[-1].sequence
+            cloud.cursor = newest
+            await store.create_entry(KnowledgeEntry(id="added", text="a", title="Added"))
+            # As the reporter's loop runs: drain without waiting, then one pass after a sleep.
+            while await publisher.publish_once():
+                pass
+            await publisher.publish_once()
+            again = _registrations(cloud)[-1]
+            assert "added" in _registered_ids(cloud)
+            assert "replaces_cursor" not in again
+            # Sent from where this process's reports reached; Cloud keeps its own cursor.
+            assert again["start_cursor"] == newest - 1
+            assert cloud.cursor == newest
+            await app.session_store.append_event("session", _record_call())
+            await publisher.publish_once()
+            await publisher.publish_once()
+            assert _calls(cloud) == 2
+            assert cloud.cursor == newest + 1
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_a_failed_registration_of_a_change_is_retried():
+    async def scenario():
+        store = await _seeded_store()
+        app = await _usage_app(knowledge_store=store)
+        cloud = _Cloud()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(cloud)) as client:
+            publisher = CloudInventoryPublisher(app, _config(), client=client)
+            await publisher.publish_once()
+            await store.create_entry(KnowledgeEntry(id="added", text="a", title="Added"))
+            cloud.next_errors.append(httpx.Response(503, text="response-secret-canary"))
+            with pytest.raises(Exception, match="refused") as raised:
+                await publisher.publish_once()
+            assert "response-secret-canary" not in str(raised.value)
+            assert _registered_ids(cloud) == ["seed"]
+            await publisher.publish_once()
+            assert set(_registered_ids(cloud)) == {"seed", "added"}
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_a_release_that_is_not_current_registers_a_change_only_once_it_counts_again():
+    async def scenario():
+        store = await _seeded_store()
+        app = await _usage_app(knowledge_store=store)
+        cloud = _Cloud()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(cloud)) as client:
+            publisher = CloudInventoryPublisher(app, _config(), client=client)
+            await publisher.publish_once()
+            # A newer Release registered; this older one is still running in the rollout.
+            cloud.current = "release-b"
+            await app.session_store.append_event("session", _record_call())
+            assert await publisher.publish_once() is False
+            await store.create_entry(KnowledgeEntry(id="added", text="a", title="Added"))
+            await publisher.publish_once()
+            assert len(_registrations(cloud)) == 1
+            assert cloud.current == "release-b"
+            # The newer Release went silent and this one's reports count again.
+            cloud.current = RELEASE.id
+            await publisher.publish_once()
+            assert _calls(cloud) == 1
+            await publisher.publish_once()
+            assert len(_registrations(cloud)) == 2
+            assert set(_registered_ids(cloud)) == {"seed", "added"}
+            assert _calls(cloud) == 1
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_an_unchanged_app_lists_no_knowledge_on_its_idle_passes():
+    async def scenario():
+        store = await _seeded_store()
+        app = await _usage_app(knowledge_store=store)
+        cloud = _Cloud()
+        listings = 0
+        list_entries = store.list_entries
+
+        async def counted(*args, **kwargs):
+            nonlocal listings
+            listings += 1
+            return await list_entries(*args, **kwargs)
+
+        store.list_entries = counted  # type: ignore[method-assign]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(cloud)) as client:
+            publisher = CloudInventoryPublisher(app, _config(), client=client)
+            await publisher.publish_once()
+            assert listings == 1
+            await app.session_store.append_event("session", _record_call())
+            for _ in range(3):
+                await publisher.publish_once()
+            assert listings == 1
+            assert len(_registrations(cloud)) == 1
+            assert _calls(cloud) == 1
+            # Another scope's write moves the store's change sequence: one listing, nothing sent.
+            await store.create_entry(
+                KnowledgeEntry(
+                    id="personal", text="p", title="P", visibility=KnowledgeVisibility.USER
+                )
+            )
+            await publisher.publish_once()
+            await publisher.publish_once()
+            assert listings == 2
+            assert len(_registrations(cloud)) == 1
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_an_entry_that_expires_is_registered_again_without_it():
+    async def scenario():
+        store = await _seeded_store()
+        app = await _usage_app(knowledge_store=store)
+        soon = datetime.now(UTC) + timedelta(seconds=1)
+        await store.create_entry(
+            KnowledgeEntry(id="brief", text="b", title="Brief", expires_at=soon)
+        )
+        cloud = _Cloud()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(cloud)) as client:
+            publisher = CloudInventoryPublisher(app, _config(), client=client)
+            await publisher.publish_once()
+            assert set(_registered_ids(cloud)) == {"seed", "brief"}
+            await asyncio.sleep(max(0.0, (soon - datetime.now(UTC)).total_seconds()) + 0.05)
+            await publisher.publish_once()
+            assert _registered_ids(cloud) == ["seed"]
+            assert len(_registrations(cloud)) == 2
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def _lookup(entry_id: str) -> Event:
+    return Event(
+        type=EventType.KNOWLEDGE_LOOKUP,
+        session_id="session",
+        agent_name="writer",
+        payload={"namespace": "default", "entry_ids": [entry_id]},
+    )
+
+
+def _lookups(cloud: _Cloud) -> dict[str, int]:
+    counted: dict[str, int] = {}
+    for body in cloud.applied:
+        for entry in body.get("knowledge", []):
+            counted[entry["id"]] = counted.get(entry["id"], 0) + entry["lookups"]
+    return counted
+
+
+def test_the_first_lookup_of_a_new_entry_is_counted():
+    async def scenario():
+        store = await _seeded_store()
+        app = await _usage_app(knowledge_store=store)
+        cloud = _Cloud()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(cloud)) as client:
+            publisher = CloudInventoryPublisher(app, _config(), client=client)
+            await publisher.publish_once()
+            await store.create_entry(KnowledgeEntry(id="added", text="a", title="Added"))
+            await app.session_store.append_event("session", _lookup("added"))
+            for _ in range(3):
+                await publisher.publish_once()
+            assert "added" in _registered_ids(cloud)
+            assert _lookups(cloud) == {"added": 1}
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_a_lookup_made_while_the_knowledge_is_listed_waits_for_the_next_check():
+    async def scenario():
+        store = await _seeded_store()
+        app = await _usage_app(knowledge_store=store)
+        cloud = _Cloud()
+        list_entries = store.list_entries
+        late = True
+
+        async def listed_then_written(*args, **kwargs):
+            nonlocal late
+            result = await list_entries(*args, **kwargs)
+            if late:
+                # Written and looked up after this listing read the store, before the report.
+                late = False
+                await store.create_entry(KnowledgeEntry(id="late", text="l", title="Late"))
+                await app.session_store.append_event("session", _lookup("late"))
+            return result
+
+        store.list_entries = listed_then_written  # type: ignore[method-assign]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(cloud)) as client:
+            publisher = CloudInventoryPublisher(app, _config(), client=client)
+            await publisher.publish_once()
+            assert _registered_ids(cloud) == ["seed"]
+            assert cloud.applied == []
+            await publisher.publish_once()
+            assert set(_registered_ids(cloud)) == {"seed", "late"}
+            assert _lookups(cloud) == {"late": 1}
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
+def test_a_store_change_sequence_moves_with_every_write_any_scope_makes(backend, tmp_path, request):
+    from cayu.storage import KnowledgeReviewWorkflow
+
+    narrow = KnowledgeAccessScope.for_namespace("project:faq")
+
+    def open_stores():
+        if backend == "memory":
+            store = InMemoryKnowledgeStore()
+            return store, store
+        if backend == "sqlite":
+            from cayu.storage.knowledge_sqlite import SQLiteKnowledgeStore
+
+            path = tmp_path / "knowledge.db"
+            return SQLiteKnowledgeStore(path), SQLiteKnowledgeStore(path, access_scope=narrow)
+        from cayu.storage.knowledge_postgres import PostgresKnowledgeStore
+        from cayu.storage.migrations import SchemaMode
+
+        dsn = request.getfixturevalue("postgres_dsn")
+        return (
+            PostgresKnowledgeStore(dsn, schema_mode=SchemaMode.CREATE),
+            PostgresKnowledgeStore(dsn, schema_mode=SchemaMode.CREATE, access_scope=narrow),
+        )
+
+    async def scenario():
+        writer, reader = open_stores()
+        note_id = f"note-{backend}-{tmp_path.name[-12:]}"
+        seen = [await reader.newest_change_sequence()]
+
+        async def moved() -> None:
+            seen.append(await reader.newest_change_sequence())
+            assert seen[-1] > seen[-2]
+
+        proposed, chunks = _model_note(note_id)
+        await writer.create_entry(proposed, chunks, access_scope=SCOPE)
+        await moved()
+        # A person's review approval makes a model's note reportable; it writes a change.
+        await KnowledgeReviewWorkflow(writer, access_scope=SCOPE).approve(
+            note_id,
+            operation_id=f"{note_id}-approval",
+            reviewer_identity="person@example.test",
+            reviewer_version="1",
+        )
+        await moved()
+        entry = await writer.get_entry(note_id, access_scope=SCOPE)
+        await writer.transition_entry_status(
+            note_id,
+            expected_revision=entry.revision,
+            from_status=KnowledgeStatus.ACTIVE,
+            to_status=KnowledgeStatus.ARCHIVED,
+            access_scope=SCOPE,
+        )
+        await moved()
+        for store in [writer] if reader is writer else [writer, reader]:
+            if hasattr(store, "close"):
+                await store.close()
+
+    asyncio.run(scenario())

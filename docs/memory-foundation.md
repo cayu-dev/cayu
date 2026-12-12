@@ -765,6 +765,12 @@ claim. SQLite/PostgreSQL cursor and acknowledgement state survives restart.
 This change stream is canonical mutation publication, not derived-index
 readiness.
 
+`newest_change_sequence()` answers the store's current change sequence, whatever
+scope wrote the change, in one indexed read: a cheap way to tell that something
+may have changed, never what. The cursor check above already reveals that
+sequence to any scope. A store that doesn't override it reads its newest
+accessible change through `read_changes`.
+
 ## Revision-bound cross-entry relations
 
 Four kinds of lineage remain deliberately separate:
