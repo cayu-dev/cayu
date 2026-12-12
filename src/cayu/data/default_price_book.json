@@ -1,7 +1,7 @@
 {
   "contextual_pricing_requirements": [],
-  "generated_at": "2026-12-11",
-  "price_book_version": "2026-12-11",
+  "generated_at": "2026-12-12",
+  "price_book_version": "2026-12-12",
   "prices": [
     {
       "aliases": [],
@@ -1813,7 +1813,7 @@
             "web_search_per_thousand": "10"
           },
           "provenance": {
-            "as_of": "2026-11-25",
+            "as_of": "2026-12-12",
             "source": "official",
             "url": "https://developers.openai.com/api/docs/pricing.md"
           }

@@ -1,6 +1,6 @@
 {
-  "catalog_version": "2026-12-11",
-  "generated_at": "2026-12-11",
+  "catalog_version": "2026-12-12",
+  "generated_at": "2026-12-12",
   "models": [
     {
       "aliases": [],
@@ -1064,7 +1064,7 @@
       "model": "gpt-6.2-sol",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-11-25",
+        "as_of": "2026-12-12",
         "source": "official",
         "url": "https://developers.openai.com/api/docs/models/gpt-6.2-sol.md"
       },
