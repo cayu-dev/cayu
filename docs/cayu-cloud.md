@@ -83,7 +83,7 @@ top-level commands are:
   Organization's [AI connections](#ai-connections) and what its AI runs on;
 - `features list|show|enable|disable` for the Organization's
   [built-in features](#built-in-features), such as continuous improvement and Console;
-- `reach list|end|rotate` for [which of the Organization's Agents may reach which](#reach-between-agents);
+- `reach list|grant|end|rotate` for [which of the Organization's Agents may reach which](#reach-between-agents);
 - `connectors` and `connections list|show|add|connect|authorize|check|activity|repositories|agents|rotate|remove|bound|bind|unbind` for the
   Organization's [connections](#connections) and [people's own](#peoples-own-connections);
 - `models list` for an Agent's [model slots](#model-slots);
@@ -1767,7 +1767,8 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `compass findings accept|dismiss`, `compass grants propose|approve|reject|revoked|keep`,
 `compass model-runs allow|off`, `compass probe plan|run`,
 `eval run|baseline`, `eval runs cancel`,
-`api-keys create|revoke`, `team invite|revoke|set-role|remove|set-agent-people`, `reach end|rotate`,
+`api-keys create|revoke`, `team invite|revoke|set-role|remove|set-agent-people`,
+`reach grant|end|rotate`,
 `gateway keys create|rotate|restrict|revoke`,
 `gateway models set`, `gateway limits set|alerts`, `organizations limits set`,
 `organizations telemetry enable|disable`,
@@ -3760,10 +3761,11 @@ features answers that it doesn't support them (`builtin_features_unsupported`).
 One Agent reaches another of its Organization's Agents, to read and fork its sessions, only
 through the reached Agent's fork controller, a grant a signed-in person made. A Compass
 enrollment is one such grant; a grant made on Cloud's general fork controller route is the
-other kind. `cayu cloud reach` lists them all, ends one and rotates one's token:
+other kind. `cayu cloud reach` lists them all, makes one, ends one and rotates one's token:
 
 ```console
 cayu cloud reach list
+cayu cloud reach grant --application my-agent --caller example-agent --name auditor --agent support
 cayu cloud reach end --application example-agent
 cayu cloud reach rotate --application example-agent
 ```
@@ -3788,6 +3790,21 @@ since only a signed-in Organization admin changes a feature, and `--json` gives 
 calling Agent's fetch of its token with `reach_paused`. `--json` passes each grant's `paused`
 through as Cloud gives it; a Cayu Cloud older than pausing sends none, and the grant is listed as
 before.
+
+`grant` lets the calling Agent (`--caller`, another active Agent of the Organization) reach the
+Agent (`--application`), to read and fork the sessions of the Cayu agents named with `--agent`
+(repeat it for each), as the fork controller `--name`. Cloud makes the grant's token, keeps only
+its digest on the Agent, and rolls the Agent's service out again; the calling Agent fetches the
+token with its own credential, and the command never prints it. The grant is the observe mode,
+with no host tools and no model runs. An Agent has one fork controller: running `grant` again
+with the same caller and name keeps the grant and its token and sets what it reads to the agents
+named now, while another caller or name replaces the grant, and the old token stops working. The
+command prints the grant as `list` does, then the service's status; `--json` gives it as one of
+`list`'s entries with `service`. It needs a signed-in developer or admin and takes
+`--organization`; Cloud refuses an API key with `person_required`, the controller of a Compass
+enrollment or Compass's own name with `fork_controller_conflict`, a built-in Agent as the caller
+with `builtin_agent`, and an install that can't make tokens with `reach_unavailable`. A Cayu
+Cloud older than grants between Agents refuses the caller, and the command says so.
 
 `end` removes the Agent's fork controller and its token's digest, and Cloud rolls the Agent's
 service out again without them, so no Agent reaches it through the controller any more. It needs

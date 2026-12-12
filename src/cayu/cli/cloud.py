@@ -319,7 +319,7 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
         )
         for action in TOOL_GUARD_WRITES
     },
-    # Ending a grant removes one Agent's fork controller.
+    # Making, ending or rotating a grant changes one Agent's fork controller.
     **{("reach", action): "agent" for action in REACH_WRITES},
     # An optional --application names the Agent a Gateway change acts on.
     ("gateway", "keys", "create"): "agent",
@@ -3196,15 +3196,20 @@ def _client_command(
     if arguments.command == "features":
         return features_command(arguments, client=client)
     if arguments.command == "reach":
+        application_id = caller_id = None
+        if getattr(arguments, "caller", None) is not None:
+            # `grant` names two Agents, resolved from one read of the Organization's Agents.
+            application_id, caller_id = _application_ids(
+                client, [arguments.application, arguments.caller]
+            )
+        elif getattr(arguments, "application", None) is not None:
+            application_id = _application_id(client, arguments.application)
         return reach_command(
             arguments,
             client=client,
             recovery_arguments=_cloud_recovery_arguments(arguments),
-            application_id=(
-                _application_id(client, arguments.application)
-                if getattr(arguments, "application", None) is not None
-                else None
-            ),
+            application_id=application_id,
+            caller_id=caller_id,
         )
     if arguments.command == "gateway":
         return gateway_command(

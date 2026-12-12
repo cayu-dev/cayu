@@ -1,4 +1,4 @@
-"""`cayu cloud reach list|end|rotate` over Cloud's reach-grant list and fork controller route."""
+"""`cayu cloud reach list|grant|end|rotate` over Cloud's reach-grant list and fork controller route."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ _ROTATE = f"{_CONTROLLER}/rotate"
 _AGENTS = [
     {"id": "example-agent", "name": "Example agent", "lifecycle": "active"},
     {"id": "month-end-close", "name": "Month-end close", "lifecycle": "active"},
+    {"id": "my-agent", "name": "My agent", "lifecycle": "active"},
 ]
 
 
@@ -781,3 +782,207 @@ def test_an_end_command_names_no_agent_id_that_isnt_a_slug(
 
     assert code == 0
     assert output["result"]["items"][0]["end_command"] is None
+
+
+_GRANTED = "/v1/applications/my-agent/fork-controller"
+_GRANT = [
+    "grant",
+    "--application",
+    "My agent",
+    "--caller",
+    "Example agent",
+    "--name",
+    "auditor",
+    "--agent",
+    "ledger",
+    "--agent",
+    "close",
+]
+
+
+def _granted(**changes: object) -> dict[str, Any]:
+    return {
+        "fork_controller": _controller(
+            **{
+                "agents": ["ledger", "close"],
+                "caller": "example-agent",
+                "generation": 1,
+                "granted_at": "2026-12-01T10:00:00Z",
+                "granted_by": "user:user_dev",
+                **changes,
+            }
+        ),
+        "service": {"status": "deploying"},
+    }
+
+
+def test_grant_sends_the_caller_name_and_agents_and_prints_the_grant_as_list_does(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({("PUT", _GRANTED): httpx.Response(200, json=_granted())})
+
+    code, out, err = _text(_GRANT, capsys)
+
+    assert code == 0, err
+    assert fake.changes() == [("PUT", _GRANTED)]
+    assert json.loads(fake.requests[-1].content) == {
+        "caller": "example-agent",
+        "name": "auditor",
+        "agents": ["ledger", "close"],
+    }
+    assert out.splitlines() == [
+        "my-agent: grant",
+        "  Caller:     example-agent",
+        "  Controller: auditor",
+        "  Reads:      ledger, close",
+        "  Mode:       observe",
+        "  Host tools: none",
+        "  Model runs: not allowed",
+        "  Granted:    2026-12-01T10:00:00Z by user:user_dev",
+        "  End with:   cayu cloud reach end --application my-agent",
+        "Its service: deploying.",
+    ]
+    assert "acting in Organization Test Organization (org_test)" in err
+
+
+def test_grant_json_is_the_envelope_with_the_grant_as_list_gives_it(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    answer = _granted()
+    # Cloud answers no token or digest; neither is kept should one ever be sent.
+    answer["fork_controller"]["token_sha256"] = "0" * 64
+    cloud({("PUT", _GRANTED): httpx.Response(200, json=answer)})
+
+    code, output = _json([*_GRANT, "--organization", "org_test"], capsys)
+
+    assert code == 0
+    assert output["operation"] == "reach.grant"
+    assert output["result"] == {
+        "application_id": "my-agent",
+        "kind": "general",
+        "fork_controller": _granted()["fork_controller"],
+        "end_command": "cayu cloud --organization org_test reach end --application my-agent",
+        "resume_command": None,
+        "service": {"status": "deploying"},
+    }
+
+
+def test_grant_help_says_what_running_it_again_does(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["cloud", "reach", "grant", "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+
+    assert "running this again with the same caller and name keeps the grant and its token" in text
+    assert "another caller or name replaces the grant, and the old token stops working" in text
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "message"),
+    [
+        (
+            403,
+            "person_required",
+            "Only a signed-in person sets or removes an Agent's fork controller, which holds a "
+            "credential to read and fork the Agent's sessions; an Organization API key can't. "
+            "Sign in with `cayu cloud login` and set it as yourself.",
+        ),
+        (
+            409,
+            "fork_controller_conflict",
+            "Agent my-agent's fork controller is the one its Compass enrollment made, which only "
+            "Compass changes: change the enrollment with `cayu cloud compass enroll`, or disable "
+            "it with `cayu cloud compass disable` before setting another controller.",
+        ),
+        (
+            409,
+            "builtin_agent",
+            "Agent example-agent is a built-in Agent. What it may reach comes with its feature, "
+            "never from this route.",
+        ),
+        (
+            409,
+            "reach_unavailable",
+            "This install can't make the credential one Agent uses to reach another: it has no "
+            "reach key (CAYU_CLOUD_REACH_KEY) or no Agent connections credentials.",
+        ),
+    ],
+)
+def test_grant_shows_clouds_refusal_with_its_code(
+    cloud, capsys: pytest.CaptureFixture[str], status: int, code: str, message: str
+) -> None:
+    cloud({("PUT", _GRANTED): _refusal(status, code, message)})
+
+    exit_code, output = _json(_GRANT, capsys)
+
+    assert exit_code == 2
+    assert output["error"]["code"] == code
+    assert output["error"]["message"] == f"Cayu Cloud API returned HTTP {status}: {message}"
+
+
+def test_grant_from_a_cloud_older_than_grants_between_agents_says_so(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rejected = [
+        {
+            "loc": ["body", "caller"],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden",
+        }
+    ]
+    cloud({("PUT", _GRANTED): httpx.Response(422, json={"detail": rejected})})
+
+    code, output = _json(_GRANT, capsys)
+
+    assert code == 2
+    assert "older than grants between Agents" in output["error"]["message"]
+
+
+def test_grant_from_a_cloud_without_the_route_says_why_it_may_be(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud({})
+
+    code, output = _json(_GRANT, capsys)
+
+    assert code == 2
+    assert "may be older than the route" in output["error"]["message"]
+
+
+def test_grant_to_a_caller_cloud_doesnt_have_changes_nothing(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({("PUT", _GRANTED): httpx.Response(200, json=_granted())})
+
+    code, output = _json([*_GRANT[:3], "--caller", "no-such-agent", *_GRANT[5:]], capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == "application_not_found"
+    assert fake.changes() == []
+
+
+@pytest.mark.parametrize("missing", ["--caller", "--name", "--agent"])
+def test_grant_needs_a_caller_a_name_and_an_agent(
+    cloud, capsys: pytest.CaptureFixture[str], missing: str
+) -> None:
+    fake = cloud({})
+    kept: list[str] = []
+    for option, value in zip(_GRANT[1::2], _GRANT[2::2], strict=True):
+        if option != missing:
+            kept += [option, value]
+
+    code, output = _json(["grant", *kept], capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == "invalid_input"
+    assert fake.requests == []
+
+
+def test_grant_refuses_an_answer_without_the_controller(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud({("PUT", _GRANTED): httpx.Response(200, json={"fork_controller": None})})
+
+    code, output = _json(_GRANT, capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == "api_response_invalid"
