@@ -774,6 +774,14 @@ and `cayu cloud service status` reports what it finds under `/data` as
 `cayu cloud data` can [read its files](#reading-an-agents-data-files). To copy an Agent's
 files and records into another Agent, [export and import them](#export-and-import-an-agents-data).
 
+The web process, the worker and schedule runs are separate containers that share `/data`,
+each with its own temporary directory, so they don't see each other's file locks. A
+`LocalArtifactStore` under `/data` orders its work only within one of them; keep artifacts
+that more than one of them publishes or deletes in a store whose exclusion spans
+containers, such as `S3ArtifactStore`. `cayu check --deploy` reports such a store as
+`LOCAL_ARTIFACT_STORE_ACROSS_MACHINES`, information
+(`cayu guide diagnostics#local-artifact-store-across-machines`).
+
 ## Export and import an Agent's data
 
 `cayu cloud applications export` copies an Agent's PostgreSQL database and its `/data` files

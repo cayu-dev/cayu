@@ -669,6 +669,13 @@ time, so sustained writes from several processes want PostgreSQL. A web
 process that only creates tasks and serves reads can stay a single process;
 it's the processes that run sessions that need to scale out.
 
+Artifacts need the same care. `LocalArtifactStore` orders publication, pins,
+deletion and session closure with locks in the temporary directory, which
+exclude only processes on one machine: the processes of one `cayu worker NAME`
+are fine, but containers or hosts that share its root over a network volume
+don't see each other's locks. Give processes on separate machines a store whose
+exclusion spans them, such as `S3ArtifactStore`.
+
 ## Watch for saturation
 
 `run_task_worker`, `TaskStoreDispatcher.run_worker` and every eval run measure

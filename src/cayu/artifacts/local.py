@@ -137,7 +137,17 @@ def _detach_redundant_cleanup_context(
 
 @model_store_surface("artifacts")
 class LocalArtifactStore(ArtifactStore):
-    """Local filesystem implementation of ArtifactStore."""
+    """Local filesystem implementation of ArtifactStore.
+
+    Publication, pins, deletion and session-closure claims are ordered across
+    processes with file locks in the temporary directory, keyed by the root's
+    device and inode. They exclude only processes that share one kernel and one
+    temporary directory, such as the processes of one machine or container. Two
+    machines, pods or containers that mount the same root on a shared volume each
+    have their own temporary directory and don't see each other's locks, so the
+    closure-claim contract doesn't hold between them: keep such deployments on a
+    store whose exclusion spans machines, such as ``S3ArtifactStore``.
+    """
 
     # Public diagnostic metadata; subclasses changing backend must override it.
     storage_kind: ClassVar[Literal["local_disk", "s3", "unknown"]] = "local_disk"

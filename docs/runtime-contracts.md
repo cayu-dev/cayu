@@ -17065,6 +17065,16 @@ applications that must retain the former path-based identity for persisted
 references or closure claims must pass that identity explicitly when reopening;
 changing a store identity does not migrate existing references or claims.
 
+`LocalArtifactStore` orders publication, pins, deletion and closure claims
+across processes with file locks in the temporary directory. Those locks
+exclude only processes that share one kernel and one temporary directory, such
+as the processes of one machine or container. Machines, pods or containers that
+mount the same root on a shared volume don't see each other's locks, so the
+closure-claim contract below doesn't hold between them; use a store whose
+exclusion spans machines, such as `S3ArtifactStore`, there. `cayu check
+--deploy` reports a `LocalArtifactStore` that a Cayu Cloud manifest would share
+this way (`cayu guide diagnostics#local-artifact-store-across-machines`).
+
 Tool-result externalization requires store identities of at most 256 UTF-8
 bytes. An oversized explicit/custom identity fails before artifact publication
 with `failure_type="artifact_store_id_too_long"`, `store_id_bytes`, and
@@ -21237,6 +21247,8 @@ Retry after partial removal or lost rename acknowledgement finishes that staging
 under the artifact lock, including after reopening; missing metadata at the
 original path alone is not proof of completed deletion. Symlinked staging is
 rejected, and removal is directory-synchronized before success.
+The local lock excludes only processes that share one kernel and one temporary
+directory, so local claims hold only between processes on one machine.
 S3 uses conditional writes for session reservations and
 claim publication, and retains immutable artifact-owner records to prevent ID
 reuse under another owner. These records are retained ownership evidence, not

@@ -425,6 +425,10 @@ def check_project(
                 tags=tags,
                 deploy_only=deploy_only,
             )
+            if deploy_only:
+                from cayu.cli._artifact_store_check import local_artifact_store_findings
+
+                key_findings += local_artifact_store_findings(project.root, app)
             report = _with_diagnostics(
                 report, filter_findings(key_findings, tags=tags, deploy_only=deploy_only)
             )

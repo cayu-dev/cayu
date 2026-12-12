@@ -294,6 +294,29 @@ passes an option `cayu worker` doesn't take, combines several processes with
 something other than a count from 1 to 256 or `"auto"`. The message is the
 error `cayu worker` would print. Fix the command or the configuration it names.
 
+## local-artifact-store-across-machines
+
+`LOCAL_ARTIFACT_STORE_ACROSS_MACHINES` is `cayu check --deploy` information: an
+environment of the app keeps artifacts in a `LocalArtifactStore`, and
+`cayu-cloud.toml` runs the app in more than one process that shares `/data`.
+Cayu Cloud runs `[web]`, `[worker]` and each `[[schedules]]` run as separate
+tasks, and a `[worker]` with `drain_seconds` runs beside its replacement while it
+drains. `LocalArtifactStore` orders publication, pins, deletion and session
+closure with locks in the temporary directory, which exclude only processes that
+share one kernel and one temporary directory. Processes on separate machines
+don't see each other's locks, so a session deleted in one can miss an artifact
+another publishes into it at the same time, and that artifact outlives the
+session. A pin taken in one process doesn't stop a deletion in another either.
+
+Keep artifacts in a store whose exclusion spans machines, such as
+`S3ArtifactStore`, before more than one of these processes publishes artifacts
+or deletes sessions. Processes on one machine, such as the processes of one
+`cayu worker NAME --processes N`, are safe with `LocalArtifactStore`.
+The check reads the stores the app registers as `cayu check` builds it, so an app
+that picks its store from the deployment's environment is checked with the store
+it picks here. It is information, so `cayu check --deploy --fail-on warning`
+still passes, and `cayu cloud deploy` doesn't block on it.
+
 ## app-no-agents
 
 `APP_NO_AGENTS` means the factory returned an app with no registered specialist.
