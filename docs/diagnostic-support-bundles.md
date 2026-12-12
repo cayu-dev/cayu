@@ -223,8 +223,9 @@ Schema version 1 uses fixed framework limits:
 
 | Boundary | Limit |
 | --- | ---: |
-| Complete command, including owned teardown | 40 seconds |
-| Project boot and complete worker | 20 seconds |
+| Complete command, including owned teardown, after worker startup | 40 seconds |
+| Worker startup: its interpreter start and import | 20 seconds |
+| Project boot and complete worker, after its startup | 20 seconds |
 | Atomic archive publication | 10 seconds |
 | Failed-publication staging reconciliation | 5 seconds |
 | All collectors inside a booted worker | 15 seconds |
@@ -237,6 +238,14 @@ Schema version 1 uses fixed framework limits:
 | One serialized collector | 256 KiB |
 | All accepted collector evidence | 1 MiB |
 | Complete ZIP | 2 MiB |
+
+The worker's 20 seconds start when its spawned process reports that it has
+started its interpreter and imported the worker's code. That startup has a
+bound of its own, equal to the worker's limit, and the complete command's 40
+seconds leave out the time it took, so the command's own deadline is at most
+60 seconds after it starts counting. The bundle's recorded command limit is
+the 40 seconds. The command's own interpreter start and import come before
+its deadline starts and are outside these bounds.
 
 A hanging project factory is terminated by the parent deadline and produces a
 minimal `boot_failed` bundle. The worker also owns an independent lifetime guard,

@@ -20,6 +20,7 @@ from cayu.cli._doctor_processes import (
     _SELF_DEADLINE_EXIT_CODE as _SELF_DEADLINE_EXIT_CODE,
 )
 from cayu.cli._doctor_processes import (
+    _await_worker_ready,
     _bounded_process_entry,
     _doctor_staging_reconciliation_entry,
     _silence_worker_side_channels,
@@ -133,6 +134,7 @@ def _run_doctor_before_deadline(args: argparse.Namespace) -> int:
             reason_code=request_error,
         )
     else:
+        worker_startup: list[float] = []
         worker_budget = min(
             DEFAULT_SUPPORT_BUNDLE_LIMITS.worker_timeout_seconds,
             max(
@@ -154,8 +156,14 @@ def _run_doctor_before_deadline(args: argparse.Namespace) -> int:
                 sessions,
                 worker_timeout_seconds=worker_budget,
                 request_costs=request_costs,
+                on_startup=worker_startup.append,
             )
         )
+        # The command deadline bounds the checks, publication and teardown. The
+        # worker's interpreter start and import have their own bound, the
+        # worker budget, so the command can last that much longer.
+        # Capped at that bound: a wake that came late must not add more.
+        command_deadline += min(sum(worker_startup), max(worker_budget, 0.0))
 
     try:
         archive = encode_support_bundle(report)
@@ -408,13 +416,24 @@ def _run_bounded_worker(
     *,
     worker_timeout_seconds: float = (DEFAULT_SUPPORT_BUNDLE_LIMITS.worker_timeout_seconds),
     request_costs: RequestCostSource | None = None,
+    on_startup: Callable[[float], None] | None = None,
     _worker_entry: (
         Callable[[Connection, str | None, tuple[str, ...], RequestCostSource | None], None] | None
     ) = None,
 ) -> SupportBundleReport:
-    worker_deadline = time.monotonic() + worker_timeout_seconds
+    """Run the checks in an owned worker for `worker_timeout_seconds`.
+
+    The budget starts when the child reports that it has imported its entry.
+    Interpreter start and that import are bounded separately by the same
+    budget, so the worker runs at most twice `worker_timeout_seconds` before
+    teardown. `on_startup` receives how long the startup took.
+    """
+
+    startup_started = time.monotonic()
+    startup_deadline = startup_started + worker_timeout_seconds
     context = multiprocessing.get_context("spawn")
     parent_connection, child_connection = context.Pipe(duplex=False)
+    ready_connection, child_ready_connection = context.Pipe(duplex=False)
     process = context.Process(
         target=_bounded_process_entry,
         args=(
@@ -425,6 +444,7 @@ def _run_bounded_worker(
             sessions,
             request_costs,
         ),
+        kwargs={"ready": child_ready_connection},
         name="cayu-doctor",
     )
     received: list[bytes | None] = []
@@ -444,6 +464,7 @@ def _run_bounded_worker(
                     reason_code="worker_start_failed",
                 )
             child_connection.close()
+            child_ready_connection.close()
 
             def receive() -> None:
                 try:
@@ -460,18 +481,25 @@ def _run_bounded_worker(
                 daemon=True,
             )
             receiver.start()
-            receiver.join(timeout=max(0.0, worker_deadline - time.monotonic()))
-            deadline_elapsed = receiver.is_alive() or time.monotonic() >= worker_deadline
-            if not deadline_elapsed:
-                process.join(timeout=max(0.0, worker_deadline - time.monotonic()))
-                deadline_elapsed = process.is_alive() or time.monotonic() >= worker_deadline
+            ready_at = _await_worker_ready(ready_connection, startup_deadline)
+            if on_startup is not None:
+                on_startup((time.monotonic() if ready_at is None else ready_at) - startup_started)
+            if ready_at is not None:
+                worker_deadline = ready_at + worker_timeout_seconds
+                receiver.join(timeout=max(0.0, worker_deadline - time.monotonic()))
+                deadline_elapsed = receiver.is_alive() or time.monotonic() >= worker_deadline
+                if not deadline_elapsed:
+                    process.join(timeout=max(0.0, worker_deadline - time.monotonic()))
+                    deadline_elapsed = process.is_alive() or time.monotonic() >= worker_deadline
         finally:
             child_connection.close()
+            child_ready_connection.close()
             process_started = process_started or _process_was_started(process)
             if process_started:
                 process_settled = _terminate_owned_process(process)
                 process_exitcode = process.exitcode
             parent_connection.close()
+            ready_connection.close()
             if receiver is not None and receiver.is_alive():
                 receiver.join(timeout=1.0)
             if process_started and process_settled:

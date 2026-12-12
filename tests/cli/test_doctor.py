@@ -24,6 +24,12 @@ from tests.cli._doctor_child_entries import (
     _interrupt_parent_worker,
     _publish_then_lose_acknowledgement,
 )
+from tests.cli._doctor_slow_import_entries import (
+    CHECK_SECONDS_VARIABLE,
+    IMPORT_SECONDS_VARIABLE,
+    _hang_in_checks,
+    _send_payload_after_checks,
+)
 
 import cayu.cli.doctor as doctor_cli
 from cayu.cli import _build_parser as _build_cli_parser
@@ -849,6 +855,132 @@ def test_parent_interrupt_terminates_worker() -> None:
     } <= existing_children
 
 
+# Slow-startup tests give the worker this budget. A test's simulated import
+# takes half of it and its simulated checks three quarters, so import and
+# checks together overrun one budget, as they must to tell a deadline counted
+# from the spawn from one counted from the end of import. The remaining
+# quarter of the budget is for the child's own interpreter start and exit.
+_SLOW_START_BUDGET_SECONDS = 8.0
+# After its deadline the parent may terminate, then kill the worker, then wait
+# for its result thread.
+_WORKER_TEARDOWN_SECONDS = (
+    doctor_cli._PROCESS_TERMINATE_SECONDS + doctor_cli._PROCESS_KILL_SECONDS + 1.0
+)
+
+
+def test_worker_slow_to_import_keeps_its_full_check_budget(monkeypatch) -> None:
+    budget = _SLOW_START_BUDGET_SECONDS
+    monkeypatch.setenv(IMPORT_SECONDS_VARIABLE, str(budget / 2))
+    monkeypatch.setenv(CHECK_SECONDS_VARIABLE, str(budget * 3 / 4))
+    payload = minimal_support_bundle_report(
+        outcome=SupportBundleOutcome.BOOT_FAILED,
+        reason_code="slow_import_payload",
+    ).model_dump_json()
+    startup: list[float] = []
+    started = time.monotonic()
+
+    report = _run_bounded_worker(
+        payload,
+        (),
+        worker_timeout_seconds=budget,
+        on_startup=startup.append,
+        _worker_entry=_send_payload_after_checks,
+    )
+
+    assert time.monotonic() - started > budget
+    assert report.collectors[0].reason_code == "slow_import_payload"
+    assert budget / 2 <= startup[0] < budget
+
+
+def test_worker_that_never_finishes_import_is_reaped_at_the_startup_bound(
+    monkeypatch,
+) -> None:
+    existing_children = {child.pid for child in multiprocessing.active_children()}
+    budget = 1.0
+    monkeypatch.setenv(IMPORT_SECONDS_VARIABLE, "3600")
+    startup: list[float] = []
+    started = time.monotonic()
+
+    report = _run_bounded_worker(
+        None,
+        (),
+        worker_timeout_seconds=budget,
+        on_startup=startup.append,
+        _worker_entry=_hang_in_checks,
+    )
+
+    assert time.monotonic() - started < budget + _WORKER_TEARDOWN_SECONDS
+    assert startup[0] >= budget
+    assert report.outcome is SupportBundleOutcome.BOOT_FAILED
+    assert report.collectors[0].reason_code == "worker_deadline_or_exit"
+    assert {child.pid for child in multiprocessing.active_children()} <= existing_children
+
+
+def test_worker_that_hangs_after_import_is_reaped_at_its_check_budget(
+    monkeypatch,
+) -> None:
+    existing_children = {child.pid for child in multiprocessing.active_children()}
+    budget = _SLOW_START_BUDGET_SECONDS
+    monkeypatch.setenv(IMPORT_SECONDS_VARIABLE, str(budget / 2))
+    started = time.monotonic()
+
+    report = _run_bounded_worker(
+        None,
+        (),
+        worker_timeout_seconds=budget,
+        _worker_entry=_hang_in_checks,
+    )
+
+    elapsed = time.monotonic() - started
+    # The check budget starts once the import is done, and the import is
+    # bounded by one more budget.
+    assert budget / 2 + budget <= elapsed < 2 * budget + _WORKER_TEARDOWN_SECONDS
+    assert report.outcome is SupportBundleOutcome.BOOT_FAILED
+    assert report.collectors[0].reason_code == "worker_deadline_or_exit"
+    assert {child.pid for child in multiprocessing.active_children()} <= existing_children
+
+
+def test_worker_startup_extends_the_command_deadline(tmp_path: Path, monkeypatch) -> None:
+    # The command leaves the publication half its limit after a worker that
+    # takes one budget, so a startup that also takes one budget would cut
+    # publication short unless the command deadline leaves startup out.
+    teardown_reserve = 0.8
+    limits = doctor_cli.DEFAULT_SUPPORT_BUNDLE_LIMITS.model_copy(
+        update={
+            "worker_timeout_seconds": 1.0,
+            "publication_timeout_seconds": 1.0,
+            "reconciliation_timeout_seconds": 0.5,
+            "command_timeout_seconds": 1.0 + 1.0 + 0.5 + teardown_reserve,
+        }
+    )
+    monkeypatch.setattr(doctor_cli, "DEFAULT_SUPPORT_BUNDLE_LIMITS", limits)
+    monkeypatch.setattr(doctor_cli, "_PROCESS_TEARDOWN_RESERVE_SECONDS", teardown_reserve)
+
+    def slow_startup_worker(
+        *_args,
+        worker_timeout_seconds: float,
+        on_startup=None,
+        **_kwargs,
+    ) -> SupportBundleReport:
+        # A startup and checks that each take the whole worker budget.
+        time.sleep(2 * worker_timeout_seconds)
+        if on_startup is not None:
+            on_startup(worker_timeout_seconds)
+        return _outcome_report(SupportBundleOutcome.CLEAN)
+
+    publication_budgets: list[float] = []
+
+    def record_publication(*_args, publication_timeout_seconds: float, **_kwargs) -> bool:
+        publication_budgets.append(publication_timeout_seconds)
+        return True
+
+    monkeypatch.setattr(doctor_cli, "_run_bounded_worker", slow_startup_worker)
+    monkeypatch.setattr(doctor_cli, "_run_bounded_publisher", record_publication)
+
+    assert main(["doctor", "--bundle", str(tmp_path / "support.zip"), "--json"]) == 0
+    assert publication_budgets == [limits.publication_timeout_seconds]
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux process-lifetime regression")
 def test_parent_sigterm_reaps_the_owned_worker(tmp_path: Path) -> None:
     _write_project(
@@ -881,7 +1013,7 @@ def build_app():
     )
     worker_pid: int | None = None
     try:
-        worker_pid = _read_worker_pid(marker, timeout_s=15)
+        worker_pid = _read_worker_pid(marker, owner=owner)
 
         owner.terminate()
         owner.wait(timeout=3)
@@ -931,7 +1063,7 @@ def build_app():
     )
     worker_pid: int | None = None
     try:
-        worker_pid = _read_worker_pid(marker, timeout_s=30)
+        worker_pid = _read_worker_pid(marker, owner=owner)
 
         os.kill(owner.pid, signal.SIGKILL)
         owner.wait(timeout=2)
@@ -1611,13 +1743,22 @@ def build_service(*, mode, project_context=None):
         assert all(private_value not in str(rejected.value) for private_value in private_values)
 
 
-def _read_worker_pid(marker: Path, *, timeout_s: float) -> int:
-    """Wait for the worker to write its pid; the file exists before it is written."""
+def _read_worker_pid(marker: Path, *, owner: subprocess.Popen) -> int:
+    """Wait for the worker to write its pid; the file exists before it is written.
 
-    deadline = time.monotonic() + timeout_s
+    The owner gives up on a worker that does not start within its own bound,
+    so the wait ends when the owner exits. The backstop is the owner's worst
+    case: its own interpreter start and import, allowed as long as the
+    worker's, then the complete command with the worker's startup.
+    """
+
+    limits = DEFAULT_SUPPORT_BUNDLE_LIMITS
+    deadline = time.monotonic() + 2 * limits.worker_timeout_seconds + limits.command_timeout_seconds
     while time.monotonic() < deadline:
         text = marker.read_text(encoding="utf-8") if marker.exists() else ""
         if text.strip():
             return int(text)
+        if owner.poll() is not None:
+            raise AssertionError(f"The owner exited before the worker wrote its pid to {marker}.")
         time.sleep(0.01)
     raise AssertionError(f"The worker did not write its pid to {marker}.")
