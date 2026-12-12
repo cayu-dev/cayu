@@ -1574,7 +1574,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         *,
         access_scope: KnowledgeAccessScope | None = None,
     ) -> KnowledgeActivationReceipt | None:
-        scope = self._operation_access_scope(access_scope)
+        scope = self._review_read_access_scope(access_scope)
         operation_id = _knowledge_publication_operation_id(operation_id)
         receipt = self._load_activation_receipt_in_scope(
             operation_id,

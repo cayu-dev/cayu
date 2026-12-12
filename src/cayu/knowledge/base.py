@@ -210,6 +210,7 @@ class KnowledgeStore(ABC):
     ) -> KnowledgeAccessScope:
         """The scope of a review read: one entry, its chunks, evidence or publication
         receipts, or a listing.
+        An activation receipt read by its operation is one as well.
 
         A bound store also takes the review scope of its bound scope
         (``knowledge_review_scope``) here, so a reviewer can read back the archived
@@ -424,7 +425,11 @@ class KnowledgeStore(ABC):
         *,
         access_scope: KnowledgeAccessScope | None = None,
     ) -> KnowledgeActivationReceipt | None:
-        """Load immutable activation attribution for one exact operation."""
+        """Load immutable activation attribution for one exact operation.
+
+        A review read (``_review_read_access_scope``): a bound store also takes its bound
+        scope's review scope, so the receipt of an entry archived since can be read back.
+        """
 
         raise NotImplementedError(
             "This KnowledgeStore does not support knowledge activation receipts."

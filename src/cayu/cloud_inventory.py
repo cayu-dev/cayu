@@ -6,6 +6,10 @@ cross this boundary: no prompt, argument schema, argument, result, provider opti
 metadata value, knowledge text or conversation-derived knowledge. The registration also
 carries the Release's managed settings schema: the settings its parts declared, with the
 code's values as defaults (``docs/managed-settings.md``).
+
+A model's note is sent only when its current revision's activation receipt is a person's
+review approval, or a person's keep of a proposed correction published that revision
+with the text the keep approved (``_reviewed_model_revisions``).
 """
 
 from __future__ import annotations
@@ -62,7 +66,9 @@ from cayu.vaults.redaction import SecretRedactor
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
+    from cayu.knowledge.activation_contracts import KnowledgeActivationReceipt
     from cayu.knowledge.base import KnowledgeStore
+    from cayu.knowledge.records import KnowledgeEntry
     from cayu.knowledge.scopes import KnowledgeAccessScope
     from cayu.knowledge.search import KnowledgeListItem
 
@@ -238,28 +244,89 @@ async def _reviewed_model_revisions(
     items: Sequence[KnowledgeListItem],
     scope: KnowledgeAccessScope | None,
 ) -> frozenset[tuple[str, int]]:
-    """The page's model-written revisions a person's review approved, in one store read.
+    """The page's model-written revisions a person's review approved, in one store read,
+    and one more for each revision without a receipt of its own.
 
     Its activation receipt says so: a review approval that activated that exact revision.
-    A store that keeps no receipts proves none.
+    A revision with no receipt of its own counts only when a person's keep of a proposed
+    correction published it (``_kept_correction_reviewed``). A store that keeps no
+    receipts proves none.
     """
-    wanted = [
-        (item.entry.id, item.entry.revision)
-        for item in items
-        if item.entry.created_by_type is KnowledgeActorType.MODEL
+    models = [
+        item.entry for item in items if item.entry.created_by_type is KnowledgeActorType.MODEL
     ]
-    if not wanted:
+    if not models:
         return frozenset()
     try:
-        receipts = await store.load_entry_activation_receipts(wanted, access_scope=scope)
+        receipts = await store.load_entry_activation_receipts(
+            [(entry.id, entry.revision) for entry in models], access_scope=scope
+        )
     except NotImplementedError:
         return frozenset()
-    return frozenset(
-        revision
-        for revision, receipt in receipts.items()
-        if receipt is not None
-        and receipt.authority.request.source is KnowledgeActivationSource.REVIEW_APPROVAL
+    reviewed: set[tuple[str, int]] = set()
+    for entry in models:
+        revision = (entry.id, entry.revision)
+        receipt = receipts.get(revision)
+        if (
+            _review_approved(receipt)
+            if receipt is not None
+            else await _kept_correction_reviewed(store, entry, scope)
+        ):
+            reviewed.add(revision)
+    return frozenset(reviewed)
+
+
+def _review_approved(receipt: KnowledgeActivationReceipt) -> bool:
+    return (
+        receipt.authority.request.source is KnowledgeActivationSource.REVIEW_APPROVAL
         and receipt.authority.decision.disposition is KnowledgeActivationDisposition.ACTIVATE
+    )
+
+
+async def _kept_correction_reviewed(
+    store: KnowledgeStore, entry: KnowledgeEntry, scope: KnowledgeAccessScope | None
+) -> bool:
+    """Whether a person's keep of a proposed correction published ``entry``'s revision.
+
+    The keep publishes the proposal's text as the next revision of the entry it corrects
+    and records the keep's operation there (``KnowledgeReviewWorkflow.approve``); the
+    review approval's receipt is the proposal's, by that operation. It counts only when
+    that receipt is a review approval of a correction of the revision just before this
+    one, by the person the revision names as its editor, with this revision's title, kind
+    and text, so no text a person didn't approve is ever taken for approved. The proposal
+    is archived once applied, so its receipt is read as a reviewer reads it.
+    """
+
+    from cayu.knowledge._flag_settlement import KNOWLEDGE_EDIT_METADATA_KEY
+    from cayu.knowledge.corrections import knowledge_correction_target
+    from cayu.knowledge.scopes import knowledge_review_scope
+
+    edit = entry.metadata.get(KNOWLEDGE_EDIT_METADATA_KEY)
+    kept = edit.get("correction") if isinstance(edit, dict) else None
+    # A later revision carries the record over, naming the revision before the keep.
+    if (
+        not isinstance(edit, dict)
+        or not isinstance(kept, dict)
+        or edit.get("previous_revision") != entry.revision - 1
+        or type(kept.get("operation_id")) is not str
+    ):
+        return False
+    try:
+        receipt = await store.load_activation_receipt(
+            kept["operation_id"],
+            access_scope=None if scope is None else knowledge_review_scope(scope),
+        )
+    except (NotImplementedError, PermissionError, ValueError):
+        return False
+    if receipt is None or not _review_approved(receipt) or receipt.entry_id != kept.get("entry_id"):
+        return False
+    proposal = receipt.authority.request.candidate_entry
+    target = knowledge_correction_target(proposal)
+    return (
+        target is not None
+        and (target[0].entry_id, target[0].revision) == (entry.id, entry.revision - 1)
+        and receipt.authority.decision.policy_identity == edit.get("edited_by")
+        and (proposal.title, proposal.kind, proposal.text) == (entry.title, entry.kind, entry.text)
     )
 
 

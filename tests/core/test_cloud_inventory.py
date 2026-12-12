@@ -357,14 +357,14 @@ def test_external_package_and_mcp_server_provenance(monkeypatch):
     asyncio.run(scenario())
 
 
-async def _usage_app(store=None, *, knowledge_store=None):
+async def _usage_app(store=None, *, knowledge_store=None, scope=SCOPE):
     if knowledge_store is None:
         app = _app(store=store, release=RELEASE)
     else:
         app = CayuApp(
             session_store=store,
             knowledge_store=knowledge_store,
-            knowledge_access_scope=SCOPE,
+            knowledge_access_scope=scope,
             release_identity=RELEASE,
             enable_logging=False,
         )
@@ -1540,6 +1540,205 @@ def test_a_model_note_is_reported_only_once_a_person_approved_it():
         store.load_entry_activation_receipts = unsupported  # type: ignore[method-assign]
         registration = await cloud_registration(app)
         assert [entry.id for entry in registration.knowledge.entries] == ["seed"]
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
+def test_a_reviewed_model_note_stays_reported_across_reviewed_corrections(
+    backend, tmp_path, request
+):
+    from cayu.knowledge._flag_settlement import revise_knowledge_entry
+    from cayu.knowledge.checks import KnowledgeCorrection, scoped_knowledge_reader
+    from cayu.knowledge.corrections import knowledge_correction_id, propose_knowledge_correction
+    from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
+    from cayu.knowledge.records import KnowledgeRevisionRef
+    from cayu.storage import KnowledgeReviewWorkflow
+
+    # Registration reads only active entries, so an applied (archived) correction is out
+    # of its scope; reviews and edits go through a store that sees everything.
+    active_only = KnowledgeAccessScope(allow_all_namespaces=True)
+
+    def open_stores():
+        if backend == "memory":
+            store = InMemoryKnowledgeStore()
+            return store, store
+        if backend == "sqlite":
+            from cayu.storage.knowledge_sqlite import SQLiteKnowledgeStore
+
+            path = tmp_path / "knowledge.db"
+            return (
+                SQLiteKnowledgeStore(path),
+                SQLiteKnowledgeStore(path, access_scope=active_only),
+            )
+        from cayu.storage.knowledge_postgres import PostgresKnowledgeStore
+        from cayu.storage.migrations import SchemaMode
+
+        dsn = request.getfixturevalue("postgres_dsn")
+        return (
+            PostgresKnowledgeStore(dsn, schema_mode=SchemaMode.CREATE),
+            PostgresKnowledgeStore(dsn, schema_mode=SchemaMode.CREATE, access_scope=active_only),
+        )
+
+    async def scenario():
+        writer, reader = open_stores()
+        note_id = f"note-{backend}-{tmp_path.name[-12:]}"
+        workflow = KnowledgeReviewWorkflow(writer, access_scope=SCOPE)
+        proposed, chunks = _model_note(note_id)
+        await writer.create_entry(proposed, chunks, access_scope=SCOPE)
+        await workflow.approve(
+            note_id,
+            operation_id=f"{note_id}-approval",
+            reviewer_identity="person@example.test",
+            reviewer_version="1",
+        )
+
+        async def correct(revision: int, text: str, title: str) -> None:
+            entry = await writer.get_entry(note_id, access_scope=SCOPE)
+            assert entry.revision == revision
+            reason = f"outdated-{revision}"
+            assert await propose_knowledge_correction(
+                scoped_knowledge_reader(writer, SCOPE),
+                entry,
+                KnowledgeCorrection(text=text, title=title),
+                reason=reason,
+                check_id="example-check",
+                evidence=KnowledgeContradictionEvidence(source="example", summary="Changed."),
+                at=datetime.now(UTC),
+            )
+            await workflow.keep(
+                knowledge_correction_id(
+                    KnowledgeRevisionRef(entry_id=note_id, revision=revision), reason
+                ),
+                operation_id=f"{note_id}-keep-{revision}",
+                reviewer_identity="reviewer@example.test",
+                reviewer_version="1",
+            )
+
+        app = await _usage_app(knowledge_store=reader, scope=active_only)
+        await app.session_store.append_event(
+            "session",
+            Event(
+                type=EventType.KNOWLEDGE_LOOKUP,
+                session_id="session",
+                agent_name="writer",
+                payload={"namespace": "default", "entry_ids": [note_id]},
+            ),
+        )
+
+        async def reported() -> tuple[dict[str, str], dict[str, int], str]:
+            registration, registered = await _build_registration(
+                app, project_root=None, start_cursor=None
+            )
+            report, _ = await _cloud_usage_report(app, registered, after=None)
+            lookups = {} if report is None else {u.id: u.lookups for u in report.knowledge}
+            entries = {entry.id: entry.created_by for entry in registration.knowledge.entries}
+            return entries, lookups, _encode(registration).decode()
+
+        try:
+            assert (await reported())[:2] == ({note_id: "model"}, {note_id: 1})
+            # A person's keep of a correction publishes the next revision: still reported,
+            # and again after a second reviewed correction.
+            await correct(2, "Corrected text.", "corrected-title")
+            assert (await reported())[:2] == ({note_id: "model"}, {note_id: 1})
+            await correct(3, "Corrected again.", "corrected-again-title")
+            entries, lookups, body = await reported()
+            assert (entries, lookups) == ({note_id: "model"}, {note_id: 1})
+            assert "corrected-again-title" in body
+
+            # Application code that copies the keep's record onto other text proves nothing.
+            current = await writer.get_entry(note_id, access_scope=SCOPE)
+            await writer.append_entry_revision(
+                current.model_copy(
+                    update={
+                        "revision": 5,
+                        "title": "unreviewed-title-canary",
+                        "updated_at": datetime.now(UTC),
+                        "metadata": {
+                            **current.metadata,
+                            "cayu:revision_edit": {
+                                **current.metadata["cayu:revision_edit"],
+                                "previous_revision": 4,
+                            },
+                        },
+                    }
+                ),
+                expected_revision=4,
+                access_scope=SCOPE,
+            )
+            entries, lookups, body = await reported()
+            assert (entries, lookups) == ({}, {})
+            assert "unreviewed-title-canary" not in body
+
+            # Neither does an edit no review approved, nor an archive and restore.
+            current = await writer.get_entry(note_id, access_scope=SCOPE)
+            await revise_knowledge_entry(
+                writer,
+                current,
+                expected_revision=5,
+                by="someone@example.test",
+                text="Edited text.",
+                title="edited-title-canary",
+                access_scope=SCOPE,
+            )
+            assert (await reported())[:2] == ({}, {})
+            for revision, before, after in (
+                (6, KnowledgeStatus.ACTIVE, KnowledgeStatus.ARCHIVED),
+                (7, KnowledgeStatus.ARCHIVED, KnowledgeStatus.ACTIVE),
+            ):
+                await writer.transition_entry_status(
+                    note_id,
+                    expected_revision=revision,
+                    from_status=before,
+                    to_status=after,
+                    access_scope=SCOPE,
+                )
+            assert (await writer.get_entry(note_id, access_scope=SCOPE)).revision == 8
+            assert (await reported())[:2] == ({}, {})
+        finally:
+            await app.aclose()
+            for store in {id(writer): writer, id(reader): reader}.values():
+                close = getattr(store, "close", None)
+                if close is not None:
+                    await close()
+
+    asyncio.run(scenario())
+
+
+def test_a_correction_kept_without_a_person_is_not_a_review():
+    from cayu.knowledge.checks import KnowledgeCorrection
+    from cayu.knowledge.corrections import apply_knowledge_correction
+    from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
+    from cayu.storage import KnowledgeReviewWorkflow
+
+    async def scenario():
+        store = await _seeded_store()
+        proposed, chunks = _model_note("note")
+        await store.create_entry(proposed, chunks)
+        await KnowledgeReviewWorkflow(store).approve(
+            "note",
+            operation_id="note-approval",
+            reviewer_identity="person@example.test",
+            reviewer_version="1",
+        )
+        app = await _usage_app(knowledge_store=store)
+        registration = await cloud_registration(app)
+        assert {entry.id for entry in registration.knowledge.entries} == {"seed", "note"}
+        # A check publishes its correction at once, with no one reviewing it.
+        assert await apply_knowledge_correction(
+            store,
+            await store.get_entry("note"),
+            KnowledgeCorrection(text="Checked text.", title="checked-title-canary"),
+            reason="outdated",
+            check_id="example-check",
+            evidence=KnowledgeContradictionEvidence(source="example", summary="Changed."),
+            at=datetime.now(UTC),
+        )
+        assert (await store.get_entry("note")).revision == 3
+        registration = await cloud_registration(app)
+        assert [entry.id for entry in registration.knowledge.entries] == ["seed"]
+        assert "checked-title-canary" not in _encode(registration).decode()
         await app.aclose()
 
     asyncio.run(scenario())

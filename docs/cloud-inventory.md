@@ -106,7 +106,16 @@ An entry is reported when it is active and unexpired, has shared visibility
 or knowledge maintenance, whichever kind of actor created it. An entry a specialist
 (a model) created is reported only when its current revision was activated by a
 person's review approval: its activation receipt records a review approval for that
-exact revision. A specialist's note that automatic governance
+exact revision.
+A revision that a person's keep of a proposed correction published has no receipt of
+its own and counts on the keep's: the proposal's review approval, named by the
+operation the revision records, must be of a correction of the revision just before,
+by the person the revision names as its editor, with the revision's own title, kind
+and text. A store bound to a scope reads that receipt through the scope's review scope,
+since the applied proposal is archived.
+An edit, a check's or a model's correction published without review, and an archive
+and restore each write a revision no review approved.
+A specialist's note that automatic governance
 (`KnowledgeGovernanceMode.AUTONOMOUS` or `POLICY_AUTOMATIC`) made active, a later
 revision no review approved, and any model-written entry in a store that keeps no
 activation receipts are never sent, and their lookups are not counted. Pending

@@ -1078,7 +1078,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         *,
         access_scope: KnowledgeAccessScope | None = None,
     ) -> KnowledgeActivationReceipt | None:
-        scope = self._operation_access_scope(access_scope)
+        scope = self._review_read_access_scope(access_scope)
         operation_id = _knowledge_publication_operation_id(operation_id)
         async with self._lock:
             with sqlite_connection._transaction(
