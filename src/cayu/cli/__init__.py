@@ -260,6 +260,10 @@ _COMMANDS: dict[str, _Command] = {
     ),
 }
 
+# Commands that run the application rather than operate on it; they never print
+# the newer-release notice.
+_APPLICATION_PROCESS_COMMANDS = frozenset({"serve", "worker"})
+
 
 def _load_command(
     name: str,
@@ -334,15 +338,24 @@ def _newer_release_notice(arguments: list[str]) -> None:
         arguments[0] == "new" or (arguments[0] == "version" and "--json" in arguments)
     ):
         return
+    # `cayu serve` and `cayu worker` are the deployed application's own processes:
+    # their output goes to logs and the project's lock fixes their release, so the
+    # notice has no reader and the lookup no use. Skip them before any cache read.
+    if arguments and arguments[0] in _APPLICATION_PROCESS_COMMANDS:
+        return
+    from cayu.cli._output import noted_output_kind
     from cayu.cli._release_check import print_newer_release_notice
 
-    print_newer_release_notice(arguments)
+    print_newer_release_notice(arguments, output=noted_output_kind())
 
 
 def main(argv: list[str] | None = None) -> int:
     """Run one `cayu` command, then mention a newer release on stderr at most once a day."""
 
     arguments = sys.argv[1:] if argv is None else argv
+    from cayu.cli._output import forget_output_kind
+
+    forget_output_kind()
     try:
         code = _run_command(arguments)
     except SystemExit:
@@ -363,6 +376,9 @@ def _run_command(arguments: list[str]) -> int:
     selected = _selected_command(arguments)
     parser = _build_parser(() if selected is None else (selected,))
     args = parser.parse_args(attach_cursor_values(parser, arguments))
+    from cayu.cli._output import note_output_kind, parsed_output_kind
+
+    note_output_kind(parsed_output_kind(args))
     runner = getattr(args, "_runner", None)
     if runner is not None:
         return runner(args)

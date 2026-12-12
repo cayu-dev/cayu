@@ -36,6 +36,7 @@ from typing import Any
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_releases import MAX_LIMIT, add_output_argument, release_limit
 from cayu.cli._cloud_settings import _cell
+from cayu.cli._output import note_output_kind
 
 DEFAULT_LIMIT = 100
 POLL_SECONDS = 2.0
@@ -418,6 +419,7 @@ def _follow(
                     if arguments.json
                     else (render_logs(envelope) if newest else _lines(lines))
                 )
+                note_output_kind("jsonl" if arguments.json else "text")
                 print(text, flush=True)
             checkpoint = page["next_cursor"]
             checkpoint_since = None

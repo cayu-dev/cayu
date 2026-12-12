@@ -34,8 +34,18 @@ the notice as one line on stderr instead, `{"cayu_notice": {"kind": "newer_relea
 stderr is a terminal, so an agent or script driving the CLI is told too; stdout is
 unchanged. `cayu version --json` always reports `newer_release` (or `null`) from
 the same daily check. The notice is skipped for a stream of records (`--jsonl`,
-`--format jsonl`), for text output when stderr is not a terminal, when `CI` is set,
+`--format jsonl`), when `CI` is set,
 and with `CAYU_NO_VERSION_CHECK=1`.
+Text output gets the notice whether or not stderr is a terminal, so an agent or
+script running the CLI without one is told too; a script that treats any stderr
+output as a failure sets `CAYU_NO_VERSION_CHECK=1`.
+`cayu serve` and `cayu worker` never print it and don't ask PyPI: they are the
+deployed application's own processes, their output goes to logs, and the
+project's lock fixes their release.
+What the command writes decides the form, whether a flag asked for it or it is the
+command's default: JSON (`cayu session list`, most `cayu cloud` commands) gets the
+`cayu_notice` line, a stream of JSON Lines (`cayu knowledge export`) gets nothing,
+and text gets the sentence.
 
 After moving a generated project to a newer Cayu, run `uv run --no-sync cayu
 check` before starting it. Generated code belongs to the project, so an upgrade

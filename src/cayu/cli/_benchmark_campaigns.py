@@ -101,6 +101,8 @@ def add_benchmark_arguments(run: argparse.ArgumentParser, inner) -> None:
     )
     resume.add_argument("directory")
     resume.add_argument("target", nargs="?")
+    # Resume and retry print the campaign's inspection as JSON.
+    resume.set_defaults(_output_kind="json")
     cancel = inner.add_parser(
         "cancel",
         help="Request native cancellation for a benchmark campaign.",
@@ -132,6 +134,7 @@ def add_benchmark_arguments(run: argparse.ArgumentParser, inner) -> None:
         action="store_true",
         help="Explicit decision to replay when the target has no application reset contract.",
     )
+    retry.set_defaults(_output_kind="json")
     package = inner.add_parser(
         "package",
         help="Create, validate, and inspect portable benchmark packages.",
@@ -167,6 +170,7 @@ def add_benchmark_arguments(run: argparse.ArgumentParser, inner) -> None:
         )
         command.add_argument("path")
         command.add_argument("--case", dest="case_ids", action="append")
+        command.set_defaults(_output_kind="json")
 
 
 def require_package_for_benchmark_options(args) -> None:

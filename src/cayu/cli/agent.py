@@ -90,6 +90,8 @@ def add_agent_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     export.add_argument("--operation-id", help="Stable retry identity; derived when omitted.")
     export.add_argument("--output", type=Path, required=True, help="Destination .cayu file.")
+    # Every bundle command but `inspect` prints its receipt, or its error, as JSON.
+    export.set_defaults(_output_kind="json")
 
     inspect = actions.add_parser(
         "inspect",
@@ -133,6 +135,7 @@ def add_agent_parser(subparsers: argparse._SubParsersAction) -> None:
     import_parser.add_argument(
         "--operation-id", help="Stable retry identity; derived when omitted."
     )
+    import_parser.set_defaults(_output_kind="json")
 
     unpack = actions.add_parser(
         "unpack",
@@ -144,6 +147,7 @@ def add_agent_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     unpack.add_argument("source", type=Path, help="Source .cayu file.")
     unpack.add_argument("--destination", type=Path, required=True)
+    unpack.set_defaults(_output_kind="json")
 
     pack = actions.add_parser(
         "pack",
@@ -155,6 +159,7 @@ def add_agent_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     pack.add_argument("source", type=Path, help="Canonical unpacked AgentBundle directory.")
     pack.add_argument("--output", type=Path, required=True, help="Destination .cayu file.")
+    pack.set_defaults(_output_kind="json")
 
 
 def _inspection_payload(inspection) -> dict[str, object]:

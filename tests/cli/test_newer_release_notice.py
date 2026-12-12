@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
+import importlib
 import io
 import json
 import os
+import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,6 +19,7 @@ import cayu.cli as cli
 from cayu.cli import _release_check as release_check
 from cayu.cli import main
 from cayu.cli import scaffold as scaffold_cli
+from cayu.cli._output import note_output_kind
 
 DAY = 24 * 60 * 60
 NOTICE = "cayu 0.14.0 is available; you're running 0.8.1."
@@ -112,10 +117,15 @@ def test_notice_comes_after_the_command_output(
 @pytest.mark.parametrize(
     "variable", [(release_check.NO_VERSION_CHECK_VARIABLE, "1"), ("CI", "true"), ("CI", "1")]
 )
+@pytest.mark.parametrize("terminal", [True, False])
 def test_disabled_and_ci_do_not_ask_pypi(
-    pypi: dict[str, object], monkeypatch: pytest.MonkeyPatch, variable: tuple[str, str]
+    pypi: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+    variable: tuple[str, str],
+    terminal: bool,
 ) -> None:
     monkeypatch.setenv(*variable)
+    pypi["stderr"] = _Terminal() if terminal else io.StringIO()
     assert _run(pypi, ["version"]) == 0
     assert _stderr(pypi) == ""
     assert pypi["fetches"] == 0
@@ -127,12 +137,255 @@ def test_ci_false_still_checks(pypi: dict[str, object], monkeypatch: pytest.Monk
     assert NOTICE in _stderr(pypi)
 
 
-def test_stderr_that_is_not_a_terminal_gets_nothing(
-    pypi: dict[str, object], capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+def test_text_command_off_a_terminal_gets_the_sentence_on_stderr_once_a_day(
+    pypi: dict[str, object], capsys: pytest.CaptureFixture[str]
 ) -> None:
     pypi["stderr"] = io.StringIO()
     assert _run(pypi, ["version"]) == 0
-    assert _stderr(pypi) == ""
+    assert _stderr(pypi) == f"{NOTICE}\nTo update, run `uv tool upgrade cayu`.\n"
+    out = capsys.readouterr().out
+    assert out.startswith("cayu ")
+    assert "available" not in out
+    # A second command the same day is silent and reads the cached answer.
+    assert _run(pypi, ["version"]) == 0
+    assert _stderr(pypi).count(NOTICE) == 1
+    assert "available" not in capsys.readouterr().out
+    assert pypi["fetches"] == 1
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["serve"],
+        ["serve", "--deployment-kind", "cloud", "--host", "0.0.0.0", "--port", "8000"],
+        ["worker", "default"],
+        ["worker", "default", "--until-idle"],
+    ],
+)
+@pytest.mark.parametrize("terminal", [True, False])
+def test_application_processes_get_no_notice_and_no_lookup(
+    pypi: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+    arguments: list[str],
+    terminal: bool,
+) -> None:
+    stream = _Terminal() if terminal else io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stream)
+    cache = release_check.release_cache_path()
+    assert cache is not None
+    cli._newer_release_notice(arguments)
+    assert stream.getvalue() == ""
+    assert pypi["fetches"] == 0
+    # Skipped before the cache folder is even created.
+    assert not cache.parent.exists()
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+def test_an_operating_text_command_still_gets_the_notice(
+    pypi: dict[str, object], monkeypatch: pytest.MonkeyPatch, terminal: bool
+) -> None:
+    stream = _Terminal() if terminal else io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stream)
+    cli._newer_release_notice(["task", "list"])
+    assert stream.getvalue() == f"{NOTICE}\nTo update, run `uv tool upgrade cayu`.\n"
+    assert pypi["fetches"] == 1
+
+
+@pytest.mark.parametrize(
+    ("arguments", "module", "runner", "form"),
+    [
+        # JSON Lines by default, with no flag on the command line.
+        (["knowledge", "export"], "cayu.cli.knowledge", "run_knowledge", None),
+        # JSON by default through the shared output options.
+        (["session", "list"], "cayu.cli.session", "run_session", "json"),
+        (["task", "list"], "cayu.cli.task", "run_task", "text"),
+        (["task", "list", "--json"], "cayu.cli.task", "run_task", "json"),
+        (["task", "list", "--jsonl"], "cayu.cli.task", "run_task", None),
+        # JSON by declaration, with no output option at all.
+        (
+            ["agent", "bundle", "pack", "src", "--output", "out.cayu"],
+            "cayu.cli.agent",
+            "run_agent",
+            "json",
+        ),
+        (["keys", "generate", "--keys-only"], "cayu.cli.keys", "run_keys", "json"),
+        (["keys", "generate"], "cayu.cli.keys", "run_keys", "text"),
+    ],
+)
+@pytest.mark.parametrize("terminal", [True, False])
+def test_the_notice_follows_what_the_command_writes(
+    pypi: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+    arguments: list[str],
+    module: str,
+    runner: str,
+    form: str | None,
+    terminal: bool,
+) -> None:
+    monkeypatch.setattr(importlib.import_module(module), runner, lambda _args: 0)
+    pypi["stderr"] = _Terminal() if terminal else io.StringIO()
+    assert _run(pypi, arguments) == 0
+    if form is None:
+        assert _stderr(pypi) == ""
+        assert pypi["fetches"] == 0
+    elif form == "json":
+        assert json.loads(_stderr(pypi))["cayu_notice"]["message"] == NOTICE
+    else:
+        assert _stderr(pypi) == f"{NOTICE}\nTo update, run `uv tool upgrade cayu`.\n"
+
+
+@pytest.mark.parametrize(
+    ("result", "form"),
+    [
+        ({"operation": "example"}, "json"),
+        ({"operation": "example", "_cloud_streamed": True}, None),
+    ],
+)
+def test_a_cloud_command_gets_the_notice_for_what_it_printed(
+    pypi: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    result: dict[str, object],
+    form: str | None,
+) -> None:
+    from cayu.cli import cloud as cloud_cli
+
+    def execute(_arguments: object) -> dict[str, object]:
+        answer = dict(result)
+        if answer.pop("_cloud_streamed", False):
+            note_output_kind("jsonl")
+            print('{"line": 1}')
+        return answer
+
+    monkeypatch.setattr(cloud_cli, "_execute", execute)
+    pypi["stderr"] = io.StringIO()
+    assert _run(pypi, ["cloud", "whoami"]) == 0
+    assert "available" not in capsys.readouterr().out
+    if form is None:
+        assert _stderr(pypi) == ""
+        assert pypi["fetches"] == 0
+    else:
+        assert json.loads(_stderr(pypi))["cayu_notice"]["message"] == NOTICE
+
+
+# Commands with no output option of their own that print text. A command that prints
+# JSON or JSON Lines without one declares it with `set_defaults(_output_kind=...)`.
+_TEXT_WITHOUT_AN_OUTPUT_OPTION = {
+    "auth openai login",
+    "auth openai logout",
+    "auth openai status",
+    "console",
+    "dashboard eject",
+    "dashboard parts",
+    "dev postgres down",
+    "dev postgres scratch",
+    "eval cancel",
+    "eval export",
+    "eval package init",
+    "eval rescore",
+    "lambda-microvm sidecar export",
+    "serve",
+    "storage reset-aliases",
+    "worker",
+}
+
+
+def _leaf_commands(
+    parser: argparse.ArgumentParser, path: tuple[str, ...] = ()
+) -> list[tuple[str, argparse.ArgumentParser]]:
+    groups = [
+        action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
+    ]
+    if not groups:
+        return [(" ".join(path), parser)]
+    found: list[tuple[str, argparse.ArgumentParser]] = []
+    for group in groups:
+        seen: set[int] = set()
+        for name, child in group.choices.items():
+            if id(child) not in seen:
+                seen.add(id(child))
+                found.extend(_leaf_commands(child, (*path, name)))
+    return found
+
+
+def test_every_command_says_what_it_writes() -> None:
+    # `cayu cloud` notes what it printed as it prints, so it is left out here.
+    undeclared = set()
+    for name, parser in _leaf_commands(cli._build_parser()):
+        if name.split()[0] == "cloud":
+            continue
+        options = {option for action in parser._actions for option in action.option_strings}
+        if (
+            "--format" in options
+            or "--json" in options
+            or parser.get_default("_output_kind") is not None
+        ):
+            continue
+        undeclared.add(name)
+    assert undeclared == _TEXT_WITHOUT_AN_OUTPUT_OPTION
+
+
+_CLOSED_READER = """
+import sys
+from types import SimpleNamespace
+
+from cayu.cli import _release_check as release_check
+
+release_check.install_method = lambda: "uv-tool"
+release_check.notice_cache_path = lambda: SimpleNamespace(parent=None)
+release_check._notified_since = lambda path, now: False
+release_check._writable_directory = lambda directory: True
+release_check.newer_release = lambda installed, environ: release_check.NewerRelease(
+    installed="0.8.1", latest="0.14.0"
+)
+release_check.claim_daily_notice = lambda path, latest: True
+print("output", flush=True)
+sys.stdin.readline()  # The reader closes stderr before this line arrives.
+printed = release_check.print_newer_release_notice(["task", "list"], environ={})
+print("printed" if printed else "not printed", flush=True)
+"""
+
+
+def test_a_reader_gone_from_stderr_keeps_the_exit_status(tmp_path: Path) -> None:
+    script = tmp_path / "closed_reader.py"
+    script.write_text(_CLOSED_READER)
+    process = subprocess.Popen(
+        [sys.executable, str(script)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=tmp_path,
+    )
+    assert process.stdin is not None and process.stdout is not None
+    assert process.stderr is not None
+    assert process.stdout.readline() == "output\n"
+    process.stderr.close()
+    process.stdin.write("go\n")
+    process.stdin.close()
+    assert process.stdout.read() == "not printed\n"
+    assert process.wait(timeout=60) == 0
+
+
+class _BrokenPipe(io.StringIO):
+    def write(self, text: str) -> int:
+        raise BrokenPipeError
+
+    def flush(self) -> None:
+        raise BrokenPipeError
+
+
+def test_a_broken_stream_is_not_an_error(pypi: dict[str, object]) -> None:
+    pypi["stderr"] = _BrokenPipe()
+    assert _run(pypi, ["version"]) == 0
+    assert pypi["fetches"] == 1
+
+
+def test_missing_stderr_gets_nothing(
+    pypi: dict[str, object], capsys: pytest.CaptureFixture[str]
+) -> None:
+    pypi["stderr"] = None
+    assert _run(pypi, ["version"]) == 0
     assert "available" not in capsys.readouterr().out
     assert pypi["fetches"] == 0
 
@@ -339,6 +592,25 @@ def test_a_stale_claim_is_cleared_for_the_next_command(
     assert _stderr(pypi).count(NOTICE) == 1
 
 
+def test_racing_commands_win_one_claim(tmp_path: Path) -> None:
+    path = tmp_path / "release-notice.json"
+    racers = 16
+    barrier = threading.Barrier(racers)
+    won: list[bool] = []
+
+    def claim() -> None:
+        barrier.wait()
+        won.append(release_check.claim_daily_notice(path, latest="0.14.0", now=100.0))
+
+    threads = [threading.Thread(target=claim) for _ in range(racers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert won.count(True) == 1
+    assert not path.with_name("release-notice.json.lock").exists()
+
+
 def test_a_claim_is_won_once_per_day(tmp_path: Path) -> None:
     path = tmp_path / "release-notice.json"
     assert release_check.claim_daily_notice(path, now=100.0, latest="0.14.0") is True
@@ -357,6 +629,8 @@ def test_an_unwritable_cache_shows_nothing(
     monkeypatch.setattr(release_check, "release_cache_path", lambda: blocker / "release-check.json")
     assert _run(pypi, ["version"]) == 0
     assert _stderr(pypi) == ""
+    # Nothing could be cached, so asking PyPI would repeat on every command.
+    assert pypi["fetches"] == 0
 
 
 # Exit codes ---------------------------------------------------------------

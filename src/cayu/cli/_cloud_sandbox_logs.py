@@ -29,6 +29,7 @@ from urllib.parse import quote
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_service_logs import _searched, _time, log_time
 from cayu.cli._cloud_settings import _cell
+from cayu.cli._output import note_output_kind
 
 SCHEMA_VERSION = 1
 DEFAULT_LIMIT = 100
@@ -208,6 +209,7 @@ def _follow(
             lines = [line for line in page["lines"] if str(line.get("id")) not in printed]
             if lines:
                 shown = envelope(page, lines, _searched(page))
+                note_output_kind("jsonl" if arguments.json else "text")
                 print(
                     json.dumps({"ok": True, **shown}, sort_keys=True)
                     if arguments.json

@@ -45,7 +45,7 @@ from cayu.cli._cloud_writes import (
     send_write,
     write_key,
 )
-from cayu.cli._output import terminal_safe
+from cayu.cli._output import note_output_kind, terminal_safe
 
 #: The detail of every Console route's 404 where Console is not available.
 CONSOLE_UNAVAILABLE = "Console is not available in this environment."
@@ -729,6 +729,7 @@ def _follow_events(
                             "api_response_invalid", "Cayu Cloud returned an invalid events page."
                         )
                     for event in events:
+                        note_output_kind("jsonl")
                         print(json.dumps(event, sort_keys=True), flush=True)
                     following = page.get("next_after", after)
                     after = following if isinstance(following, int) else after

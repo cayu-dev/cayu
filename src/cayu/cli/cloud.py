@@ -215,7 +215,7 @@ from cayu.cli._cloud_tool_guards import AGENT_WRITES as TOOL_GUARD_AGENT_WRITES
 from cayu.cli._cloud_tool_guards import WRITES as TOOL_GUARD_WRITES
 from cayu.cli._cloud_tool_guards import add_tool_guards_parser, tool_guards_command
 from cayu.cli._cloud_writes import CloudWriteError
-from cayu.cli._output import terminal_safe
+from cayu.cli._output import note_output_kind, terminal_safe
 
 if TYPE_CHECKING:
     import httpx
@@ -1095,10 +1095,12 @@ def _run_cloud(arguments: argparse.Namespace) -> int:
     # A renderer answers None for a result it has no text for, which prints the JSON envelope.
     text = None if render is None else render(result)
     if text is not None:
+        note_output_kind("text")
         # A command that printed its output as it went (`service logs --follow`) renders "".
         if text:
             print(text)
         return exit_status
+    note_output_kind("json")
     print(json.dumps({"ok": True, **result}, sort_keys=True))
     return exit_status
 
@@ -1181,8 +1183,10 @@ def _cloud_failure(
     # A renderer answers None for a failure it has no text for, which prints the JSON envelope.
     text = None if render is None else render(error)
     if text is not None:
+        note_output_kind("text")
         print(text, file=sys.stderr)
         return 2
+    note_output_kind("json")
     print(
         json.dumps(
             {"error": error, "ok": False},

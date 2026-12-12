@@ -8,6 +8,14 @@ the failure) is cached in the user's cache directory.
 stderr, at most once a day, with an update hint for the way Cayu is installed
 (:func:`install_method`, :func:`upgrade_hint`). ``cayu new`` builds its own
 notice from :func:`newer_release` and :func:`describe_newer_release`.
+
+The notice goes to stderr whether or not it is a terminal, so an agent or script
+running the CLI without one learns about the release too. A script that treats
+any stderr output as a failure sets ``CAYU_NO_VERSION_CHECK=1``.
+``cayu serve`` and ``cayu worker``, the deployed application's own processes,
+skip it before any lookup (``cayu.cli._newer_release_notice``).
+What the command writes to stdout decides the form, by flag or by default: JSON
+gets the ``cayu_notice`` line, JSON Lines get nothing, text gets the sentence.
 """
 
 from __future__ import annotations
@@ -26,6 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TextIO
 
+from cayu.cli._output import OutputKind
 from cayu.cli._scaffold_test_tools import _package_name
 
 NO_VERSION_CHECK_VARIABLE = "CAYU_NO_VERSION_CHECK"
@@ -384,6 +393,45 @@ def _is_terminal(stream: TextIO | None) -> bool:
         return False
 
 
+def _writable_directory(directory: Path) -> bool:
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+    return os.access(directory, os.W_OK)
+
+
+def _write_notice(target: TextIO, text: str) -> bool:
+    try:
+        print(text, file=target)
+        target.flush()
+    except OSError:
+        _discard_unwritten(target)
+        return False
+    return True
+
+
+def _discard_unwritten(stream: TextIO) -> None:
+    """Point ``stream``'s descriptor at the null device once its reader has gone.
+
+    The bytes a failed write leaves in the stream's buffer are flushed again at exit,
+    and a second failure there turns a successful command's status into 120. Flushed
+    to the null device they go nowhere and the status stays the command's own.
+    """
+
+    try:
+        descriptor = stream.fileno()
+        null = os.open(os.devnull, os.O_WRONLY)
+    except (OSError, ValueError):
+        return
+    try:
+        os.dup2(null, descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(null)
+
+
 def notice_cache_path() -> Path | None:
     path = release_cache_path()
     return None if path is None else path.with_name(_NOTICE_FILENAME)
@@ -438,33 +486,50 @@ def print_newer_release_notice(
     *,
     stream: TextIO | None = None,
     environ: Mapping[str, str] = os.environ,
+    output: OutputKind | None = None,
 ) -> bool:
     """Tell a person or an agent, once a day, that a newer Cayu release exists.
 
-    Prints on ``stream`` (stderr by default), never stdout. A person at a terminal
-    gets a sentence and the upgrade command; a command that asks for JSON gets one
-    line ``{"cayu_notice": {...}}`` instead, whether or not stderr is a terminal, so
-    an agent or script driving the CLI is told too. Silent when the check is turned
-    off, in CI, for a stream of JSON records (``jsonl``), when a text command's
-    stream is not a terminal, from a source checkout, offline, or on the latest
-    release. Never raises; returns whether it printed.
+    Prints on ``stream`` (stderr by default), never stdout, whether or not it is a
+    terminal, so an agent or script running the CLI without one is told too. A text
+    command gets a sentence and the upgrade command; a command that asks for JSON
+    gets one line ``{"cayu_notice": {...}}`` instead. Silent when the check is turned
+    off, in CI, for a stream of JSON records (``jsonl``), from a source checkout,
+    without a writable cache directory, offline, or on the latest release. Never
+    raises; returns whether it printed.
+
+    ``output`` is what the command wrote to stdout, when it is known
+    (:mod:`cayu.cli._output`); otherwise the flags on ``arguments`` say. A reader
+    that went away never changes the command's exit status (:func:`_write_notice`).
     """
 
     try:
         target = sys.stderr if stream is None else stream
         if version_check_disabled(environ) or in_ci(environ):
             return False
-        json_output = requests_json_output(arguments)
-        if json_output and requests_json_lines(arguments):
+        if output is None:
+            output = (
+                "jsonl"
+                if requests_json_lines(arguments)
+                else "json"
+                if requests_json_output(arguments)
+                else "text"
+            )
+        if output == "jsonl":
             # A stream of records gets nothing added, even on stderr.
             return False
-        if not json_output and not _is_terminal(target):
+        json_output = output == "json"
+        if target is None:
             return False
         found = install_method()
         if found == "source":
             return False
         path = notice_cache_path()
         if path is None or _notified_since(path, now=time.time()):
+            return False
+        if not _writable_directory(path.parent):
+            # Neither the daily answer nor the claim could be kept, so asking PyPI
+            # would cost every command a lookup and could never show a notice.
             return False
         newer = newer_release(installed_release(), environ=environ)
         if newer is None or not claim_daily_notice(path, latest=newer.latest):
@@ -474,10 +539,9 @@ def print_newer_release_notice(
         if json_output:
             # An agent or script reading JSON gets one machine-readable line on
             # stderr, so stdout stays exactly what the command's contract says.
-            print(json.dumps({"cayu_notice": newer_release_notice(newer, found)}), file=target)
+            text = json.dumps({"cayu_notice": newer_release_notice(newer, found)})
         else:
-            print(f"{describe_newer_release(newer)}\n{upgrade_hint(found)}", file=target)
-        target.flush()
-        return True
+            text = f"{describe_newer_release(newer)}\n{upgrade_hint(found)}"
+        return _write_notice(target, text)
     except (Exception, KeyboardInterrupt):
         return False

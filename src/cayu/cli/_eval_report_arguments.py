@@ -60,3 +60,5 @@ def add_report_arguments(run, inner):
         action="store_true",
         help="Independently authorize a saved loopback HTTP destination.",
     )
+    # A published report prints its receipt as JSON.
+    publish.set_defaults(_output_kind="json")

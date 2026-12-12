@@ -6,7 +6,11 @@ import re
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TextIO
+from typing import Literal, TextIO
+
+OutputKind = Literal["text", "json", "jsonl"]
+_OUTPUT_KINDS: frozenset[str] = frozenset({"text", "json", "jsonl"})
+_noted_output: list[OutputKind] = []
 
 
 def add_output_options(
@@ -66,6 +70,49 @@ def add_output_options(
         metavar="FILE",
         help="Write output to FILE instead of stdout.",
     )
+
+
+def parsed_output_kind(args: argparse.Namespace) -> OutputKind:
+    """What a parsed command writes to stdout: text, one JSON document, or JSON Lines.
+
+    A command that takes :func:`add_output_options` writes its ``output_format``,
+    chosen or default; one with a ``--json`` switch writes JSON when it is on and
+    text otherwise. A command with neither declares its output with
+    ``set_defaults(_output_kind=...)``: a kind, or a function of the parsed
+    arguments for one whose options pick it. Anything else writes text.
+    """
+
+    declared = getattr(args, "_output_kind", None)
+    if callable(declared):
+        declared = declared(args)
+    if declared in _OUTPUT_KINDS:
+        return declared
+    chosen = getattr(args, "output_format", None)
+    if chosen in {"json", "jsonl"}:
+        return chosen
+    if chosen is None and getattr(args, "json", False) is True:
+        return "json"
+    return "text"
+
+
+def note_output_kind(kind: OutputKind) -> None:
+    """Record what the running command writes to stdout, for the newer-release notice.
+
+    Once a command has written JSON Lines it stays a stream of records, whatever it
+    writes after them.
+    """
+
+    if _noted_output and _noted_output[0] == "jsonl":
+        return
+    _noted_output[:] = [kind]
+
+
+def noted_output_kind() -> OutputKind | None:
+    return _noted_output[0] if _noted_output else None
+
+
+def forget_output_kind() -> None:
+    _noted_output.clear()
 
 
 @contextlib.contextmanager

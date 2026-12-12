@@ -181,8 +181,18 @@ for a `uv tool` install, or `uvx cayu@latest` under `uvx`. A command that asks
 for JSON (`--json` or `--format json`) gets it instead as one line on stderr,
 `{"cayu_notice": {...}}`, so an agent or script reading the output is told too;
 `cayu version --json` always reports `newer_release`. It stays quiet for a stream of
-records (`--jsonl`), for text output when stderr is not a terminal, and when `CI`
+records (`--jsonl`) and when `CI`
 is set, and never writes to stdout.
+It prints whether or not stderr is a terminal, so an agent or script running a
+text command without one is told too; a script that treats any stderr output as
+a failure sets `CAYU_NO_VERSION_CHECK=1`.
+`cayu serve` and `cayu worker` never print it: they are the deployed
+application's own processes, their output goes to logs, and the project's lock
+fixes their release, so they don't ask PyPI either.
+What the command writes decides the form, whether a flag asked for it or it is the
+command's default: JSON (`cayu session list`, most `cayu cloud` commands) gets the
+`cayu_notice` line, a stream of JSON Lines (`cayu knowledge export`) gets nothing,
+and text gets the sentence.
 
 The check waits at most about two seconds, asks PyPI at most once a day, and stays
 silent when PyPI is unreachable. Set `CAYU_NO_VERSION_CHECK=1` to turn it off.

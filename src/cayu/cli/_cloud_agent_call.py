@@ -35,6 +35,7 @@ from cayu.cli import _cloud_agent_sign_ins
 from cayu.cli._cloud_api import CloudApiError
 from cayu.cli._cloud_auth import CloudAuthError
 from cayu.cli._cloud_reference import APPLICATION_HELP
+from cayu.cli._output import note_output_kind
 
 if TYPE_CHECKING:
     from cayu.cli._cloud_api import CloudApiClient
@@ -271,6 +272,7 @@ def _batch(
                     printed.update(answer, role=role)
                 if "error" in printed or not 200 <= printed["status"] < 300:
                     failed += 1
+                note_output_kind("jsonl")
                 print(json.dumps(printed, sort_keys=True), flush=True)
     finally:
         sign_in.close()

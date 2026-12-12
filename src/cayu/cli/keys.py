@@ -97,6 +97,8 @@ def add_keys_parser(subparsers: Any) -> None:
             "no database depends on."
         ),
     )
+    # .env lines or a sentence, except the bare JSON value with --keys-only.
+    generate.set_defaults(_output_kind=_generated_output_kind)
 
 
 def _add_status_parser(commands: Any) -> None:
@@ -119,6 +121,10 @@ def _add_status_parser(commands: Any) -> None:
         help="SQLite database to inspect (default: the project's session store).",
     )
     status.add_argument("--json", action="store_true", help="Print a JSON object.")
+
+
+def _generated_output_kind(args: argparse.Namespace) -> str:
+    return "json" if args.keys_only else "text"
 
 
 def run_keys(args: argparse.Namespace) -> int:
