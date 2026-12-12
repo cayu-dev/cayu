@@ -23,7 +23,8 @@ again once the restore succeeded.
 it, which ``statements`` lists. No database credential reaches this machine.
 
 An Organization admin works on its own Agents; a Cayu platform administrator names any
-Organization's Agent with ``--organization``. Cloud's refusals come through with their code
+Organization's Agent with ``--organization``, except for ``query`` and ``statements``, which
+Cloud serves only in the Agent's own Organization. Cloud's refusals come through with their code
 and message, a query's with its ``statement_id`` and ``sqlstate``; a Cloud without these routes
 is reported as ``database_commands_unsupported``.
 """
@@ -108,14 +109,20 @@ def add_database_parser(
             "Snapshot, dump, restore and query the Agent's PostgreSQL database (the Runtime's "
             "tables and its own) through Cayu Cloud, with no database credential on this "
             "machine. Needs an organization administrator, or a platform administrator with "
-            "--organization."
+            "--organization (not for query and statements)."
         ),
     )
     actions = database.add_subparsers(dest="database_command", required=True)
 
-    def agent(parser: argparse.ArgumentParser, render: Callable[..., str]) -> None:
+    def agent(
+        parser: argparse.ArgumentParser, render: Callable[..., str], *, organization: bool
+    ) -> None:
         parser.add_argument("--application", required=True, help=APPLICATION_HELP)
-        parser.add_argument("--organization", help=_ORGANIZATION_HELP)
+        if organization:
+            parser.add_argument("--organization", help=_ORGANIZATION_HELP)
+        else:
+            # Cloud serves these only in the Agent's own Organization.
+            parser.set_defaults(organization=None)
         add_output_argument(parser, render, failure=render_failure)
         parser.set_defaults(_cloud_preflight=_check_agent_home)
 
@@ -131,7 +138,7 @@ def add_database_parser(
             "is consistent within its database; files written meanwhile may be newer or older."
         ),
     )
-    agent(snapshot, render_snapshot)
+    agent(snapshot, render_snapshot, organization=True)
     snapshot.add_argument("--no-wait", action="store_true", help="Return once queued.")
     waits(snapshot)
     snapshots = actions.add_parser(
@@ -140,7 +147,7 @@ def add_database_parser(
             "List the Agent's snapshots, newest first, including the ones a restore took first."
         ),
     )
-    agent(snapshots, render_snapshots)
+    agent(snapshots, render_snapshots, organization=True)
     snapshots.add_argument(
         "--limit", type=_positive, help="At most this many (Cloud's default and bound)."
     )
@@ -149,7 +156,7 @@ def add_database_parser(
         description="Delete a finished snapshot that no restore is using, archive and record.",
     )
     delete.add_argument("snapshot_id", metavar="SNAPSHOT_ID")
-    agent(delete, render_deleted)
+    agent(delete, render_deleted, organization=True)
     dump = actions.add_parser(
         "dump",
         description=(
@@ -158,7 +165,7 @@ def add_database_parser(
             "--include-files writes the whole archive (manifest, database and /data files)."
         ),
     )
-    agent(dump, render_dump)
+    agent(dump, render_dump, organization=True)
     dump.add_argument("--output", "-o", type=Path, required=True, help="The file to write.")
     dump.add_argument("--snapshot", metavar="SNAPSHOT_ID", help="Dump this snapshot.")
     dump.add_argument(
@@ -175,7 +182,7 @@ def add_database_parser(
             "destroy` does), restores, and publishes its selected Release again."
         ),
     )
-    agent(restore, render_restore)
+    agent(restore, render_restore, organization=True)
     restore.add_argument("--snapshot", required=True, metavar="SNAPSHOT_ID")
     restore.add_argument(
         "--stop",
@@ -192,7 +199,7 @@ def add_database_parser(
         ),
     )
     query.add_argument("sql", metavar="SQL", help="One statement.")
-    agent(query, render_query)
+    agent(query, render_query, organization=False)
     query.add_argument(
         "--max-bytes",
         type=_positive,
@@ -212,7 +219,7 @@ def add_database_parser(
         "statements",
         description="List the statements run on the Agent's database, newest first.",
     )
-    agent(statements, render_statements)
+    agent(statements, render_statements, organization=False)
     statements.add_argument(
         "--limit", type=_positive, help="At most this many (Cloud's default and bound)."
     )

@@ -1,5 +1,5 @@
-"""`cayu cloud admin system-agents`, and what `service status` says when the install's system
-Agent setting changed after the service was published."""
+"""What `service status` says when the install's system Agent setting changed after the service
+was published."""
 
 from __future__ import annotations
 
@@ -11,58 +11,16 @@ import pytest
 
 from cayu.cli import cloud as cloud_cli
 from cayu.cli import main
-from cayu.cli._cloud_api import CloudApiError
 from cayu.cli._cloud_system_agents import system_change_warning
-
-_LIST = "/v1/admin/system-agents"
-_ITEMS = [
-    {
-        "entry": "org_cayu/compound",
-        "organization_id": "org_cayu",
-        "agent_id": "compound",
-        "setting": "CAYU_SYSTEM_AGENTS",
-        "deprecated": False,
-        "agent": {"organization_id": "org_cayu", "lifecycle": "active", "recorded_system": True},
-    },
-    {
-        "entry": "org_cayu/cayu-compass",
-        "organization_id": "org_cayu",
-        "agent_id": "cayu-compass",
-        "setting": "CAYU_SYSTEM_AGENTS",
-        "deprecated": False,
-        "agent": {"organization_id": "org_cayu", "lifecycle": "active", "recorded_system": False},
-    },
-    {
-        "entry": "org_cayu/misspelt",
-        "organization_id": "org_cayu",
-        "agent_id": "misspelt",
-        "setting": "CAYU_SYSTEM_AGENTS",
-        "deprecated": False,
-        "agent": None,
-    },
-    {
-        "entry": "eval-cases",
-        "organization_id": None,
-        "agent_id": "eval-cases",
-        "setting": "CAYU_AGENT_ALWAYS_ON",
-        "deprecated": True,
-        "agent": {"organization_id": "org_evals", "lifecycle": "active", "recorded_system": None},
-    },
-]
 
 
 class _Cloud:
-    def __init__(self, answers: dict[str, dict[str, Any] | Exception]) -> None:
+    def __init__(self, answers: dict[str, dict[str, Any]]) -> None:
         self.answers = answers
-        self.requests: list[tuple[str, str]] = []
 
     def request(self, method: str, path: str, **kwargs: object) -> dict[str, Any]:
-        del kwargs
-        self.requests.append((method, path))
-        answer = self.answers[path]
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
+        del method, kwargs
+        return self.answers[path]
 
 
 def _run(monkeypatch, capsys, cloud: _Cloud, *argv: str) -> tuple[int, str]:
@@ -71,81 +29,13 @@ def _run(monkeypatch, capsys, cloud: _Cloud, *argv: str) -> tuple[int, str]:
     return code, capsys.readouterr().out
 
 
-def test_json_lists_each_entry_and_the_agent_it_matches(monkeypatch, capsys) -> None:
-    cloud = _Cloud({_LIST: {"items": _ITEMS}})
-
-    code, out = _run(monkeypatch, capsys, cloud, "admin", "system-agents", "--json")
-
-    assert code == 0
-    assert json.loads(out) == {
-        "ok": True,
-        "operation": "admin.system-agents",
-        "result": {"items": _ITEMS},
-    }
-    assert cloud.requests == [("GET", _LIST)]
-
-
-def test_the_table_marks_deprecated_entries_wrong_ones_and_services_to_restart(
-    monkeypatch, capsys
-) -> None:
-    code, out = _run(
-        monkeypatch, capsys, _Cloud({_LIST: {"items": _ITEMS}}), "admin", "system-agents"
-    )
-
-    assert code == 0
-    lines = out.splitlines()
-    assert lines[0].split() == ["ENTRY", "SETTING", "ORGANIZATION", "LIFECYCLE", "SERVICE"]
-    rows = {line.split()[0]: line for line in lines[1:5]}
-    assert rows["org_cayu/compound"].split()[1:] == [
-        "CAYU_SYSTEM_AGENTS",
-        "org_cayu",
-        "active",
-        "system",
-    ]
-    assert "not system until restarted" in rows["org_cayu/cayu-compass"]
-    assert "no such Agent" in rows["org_cayu/misspelt"]
-    assert "CAYU_AGENT_ALWAYS_ON (deprecated)" in rows["eval-cases"]
-    assert "not recorded" in rows["eval-cases"]
-    assert "Recorded as not a system Agent: org_cayu/cayu-compass." in out
-    assert "check its ids" in out
-
-
-def test_an_install_without_system_agents_says_so(monkeypatch, capsys) -> None:
-    code, out = _run(monkeypatch, capsys, _Cloud({_LIST: {"items": []}}), "admin", "system-agents")
-
-    assert code == 0
-    assert out.strip() == "This install names no system Agents."
-
-
-@pytest.mark.parametrize(
-    ("failure", "category"),
-    [
-        (
-            CloudApiError("api_request_rejected", "HTTP 403.", status_code=403),
-            "platform_admin_required",
-        ),
-        (
-            CloudApiError("api_request_rejected", "HTTP 404.", status_code=404),
-            "system_agents_unsupported",
-        ),
-    ],
-)
-def test_a_refusal_names_why(monkeypatch, capsys, failure: CloudApiError, category: str) -> None:
-    code, out = _run(
-        monkeypatch, capsys, _Cloud({_LIST: failure}), "admin", "system-agents", "--json"
-    )
+def test_the_admin_group_has_no_system_agents_command(capsys) -> None:
+    code = main(["cloud", "admin", "system-agents", "--json"])
 
     assert code == 2
-    assert json.loads(out)["error"]["category"] == category
-
-
-def test_an_invalid_answer_is_refused(monkeypatch, capsys) -> None:
-    code, out = _run(
-        monkeypatch, capsys, _Cloud({_LIST: {"items": "x"}}), "admin", "system-agents", "--json"
-    )
-
-    assert code == 2
-    assert json.loads(out)["error"]["category"] == "api_response_invalid"
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert error["category"] == "invalid_input"
+    assert "invalid choice: 'system-agents'" in error["message"]
 
 
 def _status(monkeypatch, capsys, service: dict[str, Any]) -> dict[str, Any]:

@@ -1,5 +1,5 @@
-"""`cayu cloud team` and `cayu cloud organizations create|rename|add-member` over Cloud's
-Organization membership routes."""
+"""`cayu cloud team` and `cayu cloud organizations create|rename` over Cloud's Organization
+membership routes."""
 
 from __future__ import annotations
 
@@ -53,8 +53,19 @@ def test_help_lists_every_team_and_organization_command(
     with pytest.raises(SystemExit):
         main(["cloud", "organizations", "--help"])
     organizations_help = capsys.readouterr().out
-    for command in ("use", "create", "rename", "add-member"):
+    for command in ("use", "create", "rename"):
         assert command in organizations_help
+    assert "add-member" not in organizations_help
+
+
+def test_organizations_has_no_add_member_command(capsys: pytest.CaptureFixture[str]) -> None:
+    code, output = _run(
+        ["organizations", "add-member", "org_new", "--email", "x@example.com"], capsys
+    )
+
+    assert code == 2
+    assert output["error"]["category"] == "invalid_input"
+    assert "invalid choice: 'add-member'" in output["error"]["message"]
 
 
 def test_team_reads_need_no_organization_check(cloud, capsys: pytest.CaptureFixture[str]) -> None:
@@ -300,7 +311,7 @@ def test_team_refusals_say_who_may_run_them_and_why(
     assert "must keep at least one administrator" in output["error"]["message"]
 
 
-def test_organizations_create_rename_and_add_member_name_their_organization(
+def test_organizations_create_and_rename_name_their_organization(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
     fake = cloud(
@@ -310,9 +321,6 @@ def test_organizations_create_rename_and_add_member_name_their_organization(
             ),
             ("PATCH", "/v1/admin/organizations/org_new"): httpx.Response(
                 200, json={"id": "org_new", "name": "Acme Labs"}
-            ),
-            ("POST", "/v1/admin/organizations/org_new/members"): httpx.Response(
-                201, json={**_MEMBER, "role": "admin", "revoked_invitation_id": None}
             ),
         }
     )
@@ -327,15 +335,6 @@ def test_organizations_create_rename_and_add_member_name_their_organization(
             ["rename", "org_new", "--name", "Acme Labs"],
             "organizations.rename",
             ("PATCH", "/v1/admin/organizations/org_new", {"name": "Acme Labs"}),
-        ),
-        (
-            ["add-member", "org_new", "--email", "ada@example.com", "--role", "admin"],
-            "organizations.add-member",
-            (
-                "POST",
-                "/v1/admin/organizations/org_new/members",
-                {"email": "ada@example.com", "role": "admin"},
-            ),
         ),
     ):
         code, output = _run(["organizations", *arguments], capsys)
@@ -363,7 +362,7 @@ def test_organization_changes_refuse_organization_and_ignore_its_variable(
     )
     assert code != 0
     assert output["error"]["category"] == "invalid_input"
-    assert "name the one they change as ORG_ID" in output["error"]["message"]
+    assert "names the one it changes as ORG_ID" in output["error"]["message"]
     assert fake.requests == []
 
     monkeypatch.setenv("CAYU_CLOUD_ORGANIZATION", "org_other")
@@ -388,12 +387,8 @@ def test_organization_changes_say_they_need_a_platform_administrator(
             ("POST", "/v1/admin/organizations"): httpx.Response(
                 403, json={"detail": "Cayu Cloud platform administrator access is required."}
             ),
-            ("POST", "/v1/admin/organizations/org_new/members"): httpx.Response(
-                404,
-                json={
-                    "detail": "No one has a verified Cayu Cloud account with this email; invite "
-                    "them to the Organization instead."
-                },
+            ("PATCH", "/v1/admin/organizations/org_none"): httpx.Response(
+                404, json={"detail": "Organization not found."}
             ),
         }
     )
@@ -402,11 +397,8 @@ def test_organization_changes_say_they_need_a_platform_administrator(
     assert code != 0
     assert output["error"]["category"] == "platform_admin_required"
 
-    code, output = _run(
-        ["organizations", "add-member", "org_new", "--email", "x@example.com", "--role", "member"],
-        capsys,
-    )
-    assert "invite them to the Organization instead" in output["error"]["message"]
+    code, output = _run(["organizations", "rename", "org_none", "--name", "X"], capsys)
+    assert "Cayu Cloud said: Organization not found." in output["error"]["message"]
 
 
 def test_an_empty_application_is_refused_as_json(cloud, capsys: pytest.CaptureFixture[str]) -> None:

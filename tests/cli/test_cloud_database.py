@@ -570,25 +570,51 @@ def test_a_cloud_without_the_routes_says_so(
     assert error["message"].startswith("This Cayu Cloud can't")
 
 
-def test_statements_lists_the_record_for_a_platform_administrator() -> None:
+def test_statements_lists_the_record() -> None:
     cloud = FakeCloud()
     item = {
         "id": STATEMENT_ID,
         "mode": "read",
         "statement": "SELECT id\n  FROM cayu_sessions",
         "requested_by": "user:usr_example",
-        "authority": "platform_admin",
+        "authority": "organization_admin",
         "requested_at": "2026-01-01T00:00:00Z",
         "outcome": "succeeded",
     }
-    cloud.on("GET", f"{ADMIN_BASE}/database/statements", {"items": [item]})
+    cloud.on("GET", f"{BASE}/database/statements", {"items": [item]})
 
-    result = run(cloud, "statements", "--application", AGENT, "--organization", "org_other")
+    result = run(cloud, "statements", "--application", AGENT)
 
     assert result == {"operation": "database.statements", "result": {"items": [item]}}
-    assert cloud.requests == [("GET", f"{ADMIN_BASE}/database/statements", None)]
+    assert cloud.routes() == [("GET", f"{BASE}/database/statements")]
     text = parse("statements", "--application", AGENT)._cloud_render(result)
     assert "SELECT id FROM cayu_sessions" in text
+
+
+@pytest.mark.parametrize("argv", [["query", "SELECT 1"], ["statements"]])
+def test_query_and_statements_take_no_other_organization(
+    argv: list[str],
+) -> None:
+    with pytest.raises(cloud_cli.CloudCommandError) as raised:
+        parse(*argv, "--application", AGENT, "--organization", "org_other")
+
+    assert str(raised.value) == "unrecognized arguments: --organization org_other"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["snapshot"],
+        ["snapshots"],
+        ["delete-snapshot", EXPORT_ID],
+        ["dump", "-o", "agent.pgdump"],
+        ["restore", "--snapshot", EXPORT_ID],
+    ],
+)
+def test_the_other_commands_still_name_another_organizations_agent(argv: list[str]) -> None:
+    arguments = parse(*argv, "--application", AGENT, "--organization", "org_other")
+
+    assert arguments.organization == "org_other"
 
 
 def test_a_refused_restore_after_stop_names_how_to_start_the_agent(

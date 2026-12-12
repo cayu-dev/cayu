@@ -2819,9 +2819,9 @@ def _execute(arguments: argparse.Namespace) -> dict[str, Any]:
             f"`--organization` names where a command acts in Cayu Cloud; `cayu cloud "
             f"{arguments.command}` doesn't. "
             + (
-                "A platform administrator's `organizations create|rename|add-member` acts the "
-                "same from any Organization; `rename` and `add-member` name the one they "
-                "change as ORG_ID."
+                "A platform administrator's `organizations create|rename` acts the "
+                "same from any Organization; `rename` names the one it "
+                "changes as ORG_ID."
                 if getattr(arguments, "organization_command", None) in ORGANIZATION_CHANGES
                 else "Sign in to an Organization with `cayu cloud login --organization ORG_ID` "
                 "or switch with `cayu cloud organizations use ORG_ID`."

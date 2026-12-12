@@ -1,14 +1,13 @@
-"""`cayu cloud team` and `cayu cloud organizations create|rename|add-member`: who is in an
-Organization, and who works with each of its Agents.
+"""`cayu cloud team` and `cayu cloud organizations create|rename`: who is in an Organization,
+and who works with each of its Agents.
 
 `team` acts in the Organization the command acts in (the login's, or `--organization`): its
 members and their roles, its pending invitations, and each Agent's people, chosen from the
 Organization's people. Reading the members and roles needs a signed-in member; invitations and
 changes to members need a signed-in Organization admin, since Cloud refuses an API key there.
 
-`organizations create|rename|add-member` are a Cayu platform administrator's: each names the
+`organizations create|rename` are a Cayu platform administrator's: `rename` names the
 Organization it changes by its id, so it acts the same whichever Organization the login acts in.
-`add-member` adds someone who already has a Cayu Cloud account, with no invitation email.
 
 Every command prints one JSON document.
 """
@@ -24,7 +23,7 @@ from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._output import terminal_safe
 
 #: The `organizations` commands a platform administrator runs, which name their Organization.
-ORGANIZATION_CHANGES = ("create", "rename", "add-member")
+ORGANIZATION_CHANGES = ("create", "rename")
 #: The `team` commands that change the Organization's members or invitations.
 TEAM_CHANGES = ("invite", "revoke", "set-role", "remove")
 #: The `team` commands that need an Organization admin; `members` and `roles` need a member.
@@ -39,14 +38,14 @@ _MAX_MEMBERS_PAGE = 100
 def add_organization_changes_parsers(
     actions: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
-    """Add `create`, `rename` and `add-member` beside `organizations use`."""
+    """Add `create` and `rename` beside `organizations use`."""
 
     create = actions.add_parser(
         "create",
         help="Create an Organization (Cayu platform administrators).",
         description=(
             "Create a new Cayu Cloud Organization named --name. Needs a signed-in Cayu "
-            "platform administrator. Add its first admin with `organizations add-member`."
+            "platform administrator."
         ),
     )
     create.add_argument("--name", required=True, help="The Organization's name.")
@@ -60,29 +59,12 @@ def add_organization_changes_parsers(
     )
     rename.add_argument("organization_id", metavar="ORG_ID", type=_organization_id)
     rename.add_argument("--name", required=True, help="The Organization's new name.")
-    add_member = actions.add_parser(
-        "add-member",
-        help="Add someone with a Cayu Cloud account to an Organization (platform administrators).",
-        description=(
-            "Add the person whose verified Cayu Cloud account has --email to ORG_ID with "
-            "--role, at once and with no invitation email; a pending invitation of theirs is "
-            "revoked. Someone without an account is refused: invite them with `cayu cloud team "
-            "invite` instead. Adding someone already a member with that role answers their "
-            "membership. Needs a signed-in Cayu platform administrator, who needn't be a member "
-            "of ORG_ID."
-        ),
-    )
-    add_member.add_argument("organization_id", metavar="ORG_ID", type=_organization_id)
-    add_member.add_argument("--email", required=True, help="Their Cayu Cloud account's email.")
-    add_member.add_argument(
-        "--role", required=True, help="Their role's slug, such as admin, developer or member."
-    )
 
 
 def organization_changes_command(
     arguments: argparse.Namespace, *, client: CloudApiClient
 ) -> dict[str, Any]:
-    """Run `organizations create|rename|add-member` and return its JSON answer."""
+    """Run `organizations create|rename` and return its JSON answer."""
 
     action = arguments.organization_command
     try:
@@ -92,14 +74,7 @@ def organization_changes_command(
             )
         else:
             path = f"/v1/admin/organizations/{quote(arguments.organization_id, safe='')}"
-            if action == "rename":
-                result = client.request("PATCH", path, payload={"name": arguments.name})
-            else:
-                result = client.request(
-                    "POST",
-                    f"{path}/members",
-                    payload={"email": arguments.email, "role": arguments.role},
-                )
+            result = client.request("PATCH", path, payload={"name": arguments.name})
     except CloudApiError as exc:
         if exc.status_code == 403 and exc.code is None:
             raise CloudApiError(

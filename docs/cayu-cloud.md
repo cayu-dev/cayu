@@ -26,7 +26,7 @@ top-level commands are:
 
 - `login`, `logout`, and `whoami` for interactive identity, and `organizations` to
   [list and choose your Organizations](#organizations) and, as a Cayu platform administrator,
-  `organizations create|rename|add-member` to [create and staff them](#creating-organizations);
+  `organizations create|rename` to [create and rename them](#creating-organizations);
 - `organizations limits show|set` for the Organization's
   [limits, what its Agents use against them, and its ceilings](#limits-and-ceilings);
 - `organizations telemetry show|enable|disable` for whether its Agents
@@ -89,8 +89,7 @@ top-level commands are:
 - `models list` for an Agent's [model slots](#model-slots);
 - `agent routes` and `agent call` to list and
   [call an Agent's own routes as you](#calling-an-agents-own-routes-as-you);
-- `admin system-agents` to list [the install's system Agents](#the-installs-system-agents),
-  `admin arena-enrollments` to list [Arena case enrollments](#arena-case-enrollments) with each
+- `admin arena-enrollments` to list [Arena case enrollments](#arena-case-enrollments) with each
   Agent's corpus schema, and `admin runtime-record show|forget-migration` to read
   [an Agent's runtime record](#an-agents-runtime-record) and forget a migration note in it, and
   `admin platform-admin|access-requests|organizations|applications|agent-lease|archive|connections|gateway`
@@ -1611,24 +1610,20 @@ own code with `cayu.cloud_people` ([The Organization's People](#the-organization
 
 ### Creating Organizations
 
-A Cayu platform administrator creates Organizations, renames them and adds people to them
-directly:
+A Cayu platform administrator creates Organizations and renames them directly:
 
 ```console
 cayu cloud organizations create --name "Example Co"
 cayu cloud organizations rename org_01... --name "Example Company"
-cayu cloud organizations add-member org_01... --email ada@example.com --role admin
 ```
 
 `create` answers the new Organization's `id` and `name`. `rename` changes the name people see
-when they sign in. `add-member` adds the person whose verified Cayu Cloud account has that email
-at once, with no invitation email, and revokes a pending invitation of theirs
-(`revoked_invitation_id`); someone without an account is refused, so invite them with `team
-invite` instead, and adding someone who is already a member with that role answers their
-membership. `rename` and `add-member` name the Organization they change as `ORG_ID`, and act the
+when they sign in.
+`rename` names the Organization it changes as `ORG_ID`, and acts the
 same whichever Organization the login acts in, since the administrator needn't be a member of
-it. Like `organizations` and `organizations use`, they refuse `--organization` and ignore
+it. Like `organizations` and `organizations use`, both refuse `--organization` and ignore
 `CAYU_CLOUD_ORGANIZATION`. Anyone else is refused with `platform_admin_required`.
+The Organization's own admins add its people with `team invite`.
 
 ### Limits and ceilings
 
@@ -2623,6 +2618,8 @@ passes Cloud's refusals through with their `code` and message. A Cayu Cloud that
 one of these yet fails with `database_commands_unsupported`. A Cayu platform administrator works
 on any Organization's Agent with `--organization ORG_ID` and its exact slug; `restore --stop`
 is refused there, so stop that Agent in its own Organization first.
+`query` and `statements` take no `--organization`: Cloud serves them only in the Agent's own
+Organization.
 
 `snapshot`, `delete-snapshot`, `dump`, `restore` and a write are checked like other changes: when
 this machine records that the Agent deploys to another Cayu Cloud or Organization, they are
@@ -4365,29 +4362,14 @@ Compound, Compass and Arena's case service. They stay on: the install's default 
 never applies to their web processes. The install names each as `<organization id>/<agent
 id>` in `CAYU_SYSTEM_AGENTS`; the deprecated `CAYU_AGENT_ALWAYS_ON` may still name some by a
 bare Agent id. An ECS install sets both in its API's task definition, and an EKS install in the
-Helm chart's `agents.systemAgents` and `agents.alwaysOn` values. A Cayu platform administrator
-lists them, as the running API read them, without AWS or Kubernetes access:
-
-```console
-cayu cloud admin system-agents
-cayu cloud admin system-agents --json
-```
-
-Each entry in `result.items` has its `entry`, `organization_id` (null for a bare id),
-`agent_id`, `setting` (`CAYU_SYSTEM_AGENTS` or `CAYU_AGENT_ALWAYS_ON`) and `deprecated`, and as
-`agent` the Agent it matches today: its `organization_id`, `lifecycle` and `recorded_system`.
-`agent` is null when no Agent matches, as for a mistyped entry; a bare id matches only an active
-Agent, in whichever Organization owns it. Cloud refuses anyone else, an Organization admin or an
-API key included, and the command exits `2` with category `platform_admin_required`. A Cloud
-that doesn't list them yet gives `system_agents_unsupported`.
+Helm chart's `agents.systemAgents` and `agents.alwaysOn` values.
 
 An Agent's service takes a changed list at its next publish or restart. `service status`
 reports `system` from the install's current setting and `recorded_system` from the service's
 last publish or restart, which is what its web process's idle timeout follows. When the two
 differ, the output adds a `warnings` entry saying so and naming the `service restart` command
-that applies the current setting. `admin system-agents` says `not system until restarted` for
-such an Agent. A Cloud from before `recorded_system` leaves it out and reports the recorded
-value as `system`, and no warning is given.
+that applies the current setting. A Cloud from before `recorded_system` leaves it out and
+reports the recorded value as `system`, and no warning is given.
 
 ## Arena case enrollments
 
