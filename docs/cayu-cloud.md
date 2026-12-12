@@ -5172,10 +5172,20 @@ under its key acts once, finishing whatever the first attempt began. Writes with
 (`compass disable`, `compound stop`, `compound changes reject` and `compound evaluation set`)
 are never sent again by themselves: they report Cloud's answer, and you run them again once the
 product is up. Any other `503`, and the same codes without `Retry-After` (the product is off,
-failed or not set up), fail at once as before. `--timeout-seconds` stays the bound on each
-request. Cloud may hold a read for up to a minute while it wakes the product, longer than the
-default 30-second request timeout, so a read that times out (`read_timeout`) while the product
-wakes isn't sent again; `--timeout-seconds 60` waits for Cloud's answer instead.
+failed or not set up), fail at once as before.
+
+Cloud may hold a read for up to a minute while it wakes the product before it answers, so a read
+of Compass or Compound waits 60 seconds for Cloud's answer; every other request keeps the
+default 30-second timeout, which covers how long Cloud holds a write. A read that still gets no
+answer (it timed out, `read_timeout`, or the connection dropped while Cloud held it) counts as
+finding the product starting: it is sent again within the same 2 minutes, and if no answer
+comes the command exits `2` with category `agent_starting`, the product's `code`, and
+`transport_error` and `request` saying how the read failed. A command that keeps polling
+(`compound watch`, a Compass command with `--wait`) rides that out as it rides out Cloud being
+briefly unavailable, and polls again until its own wait ends. A write that gets no answer is never
+sent again, since what it did is unknown; it exits with `api_unavailable`. A `--timeout-seconds`
+you give bounds every request, these reads included; below 60 a read can give up before Cloud
+answers, and the message says so.
 
 ## Compound missions
 

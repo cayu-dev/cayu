@@ -327,3 +327,422 @@ def test_the_cli_reports_a_mission_stop_that_found_compound_starting_without_sen
     assert output["error"]["code"] == "compound_unavailable"
     assert [request.method for request in routed.requests].count("POST") == 1
     assert clock.sleeps == []
+
+
+# A read Cloud may hold while it wakes Compass or Compound waits for Cloud's own answer, and one
+# that gets none counts as finding the product starting.
+
+_HELD = "/v1/compass/agents/my-agent"
+
+
+class _Silent:
+    """Cloud that gives no answer to the first ``silent`` sends (raising ``error`` as httpx
+    does), each taking ``took`` seconds on ``clock``, and then ``answer``."""
+
+    def __init__(
+        self,
+        clock: _Clock,
+        *,
+        silent: int,
+        took: float,
+        error: type[httpx.RequestError] = httpx.ReadTimeout,
+        answer: httpx.Response | None = None,
+    ) -> None:
+        self.clock = clock
+        self.silent = silent
+        self.took = took
+        self.error = error
+        self.answer = httpx.Response(200, json={"items": []}) if answer is None else answer
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        self.clock.now += self.took
+        if len(self.requests) <= self.silent:
+            raise self.error("no answer", request=request)
+        return self.answer
+
+    def read_timeouts(self) -> list[float]:
+        return [request.extensions["timeout"]["read"] for request in self.requests]
+
+
+@pytest.fixture
+def transport(monkeypatch: pytest.MonkeyPatch) -> Callable[[Callable[..., Any]], None]:
+    real_client = httpx.Client
+
+    def install(handler: Callable[..., Any]) -> None:
+        monkeypatch.setattr(
+            _cloud_api.httpx,
+            "Client",
+            lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+        )
+
+    return install
+
+
+def test_a_held_read_waits_for_cloud_s_hold_and_other_requests_keep_the_timeout(
+    clock: _Clock, transport: Callable[[Callable[..., Any]], None]
+) -> None:
+    cloud = _Silent(clock, silent=0, took=0)
+    transport(cloud)
+    client = _client()
+
+    client.request("GET", _HELD)
+    client.request("GET", "/v1/compound")
+    client.request("GET", "/v1/compound/missions/mis_1/changes")
+    client.request("GET", "/v1/me")
+    client.request("GET", "/v1/compounding")
+    client.request("POST", "/v1/compound/missions", payload={}, idempotency_key="start-1")
+
+    assert cloud.read_timeouts() == [60.0, 60.0, 60.0, 30.0, 30.0, 30.0]
+
+
+def test_a_chosen_timeout_bounds_every_request(
+    clock: _Clock, transport: Callable[[Callable[..., Any]], None]
+) -> None:
+    cloud = _Silent(clock, silent=0, took=0)
+    transport(cloud)
+
+    _client(timeout_seconds=10, wake_read_timeout_seconds=None).request("GET", _HELD)
+    _client(timeout_seconds=90).request("GET", _HELD)
+    _client(timeout_seconds=90, wake_read_timeout_seconds=None).request("GET", "/v1/me")
+
+    assert cloud.read_timeouts() == [10.0, 90.0, 90.0]
+    with pytest.raises(ValueError):
+        _client(wake_read_timeout_seconds=0)
+
+
+@pytest.mark.parametrize("error", [httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.ReadError])
+def test_a_held_read_without_an_answer_is_sent_again_as_starting(
+    error: type[httpx.RequestError],
+    clock: _Clock,
+    transport: Callable[[Callable[..., Any]], None],
+) -> None:
+    cloud = _Silent(clock, silent=1, took=60, error=error)
+    transport(cloud)
+
+    assert _client().request("GET", _HELD) == {"items": []}
+
+    assert len(cloud.requests) == 2
+    assert clock.sleeps == [1.0]
+    assert len(clock.notices) == 1
+    assert clock.notices[0].startswith("cayu cloud: Compass is starting;")
+
+
+def test_a_held_read_that_never_gets_an_answer_is_reported_as_still_starting(
+    clock: _Clock, transport: Callable[[Callable[..., Any]], None]
+) -> None:
+    cloud = _Silent(clock, silent=99, took=60)
+    transport(cloud)
+
+    with pytest.raises(CloudApiError) as raised:
+        _client().request("GET", f"{_MISSION}/summary")
+
+    # Sent at 0 and 61; the second gives up at 121, past the 2-minute bound.
+    assert len(cloud.requests) == 2
+    assert clock.sleeps == [1.0]
+    error = raised.value
+    assert error.category == "agent_starting"
+    assert error.code == "compound_unavailable"
+    assert error.transport_error == "read_timeout"
+    assert error.request == f"GET {_MISSION}/summary"
+    assert str(error) == (
+        f"Compound is still starting: Cayu Cloud didn't answer GET {_MISSION}/summary "
+        "(read timeout) after 121 seconds of waiting; run the same command again in a minute."
+    )
+
+
+def test_a_chosen_timeout_below_cloud_s_hold_keeps_sending_within_the_bound_and_says_so(
+    clock: _Clock, transport: Callable[[Callable[..., Any]], None]
+) -> None:
+    cloud = _Silent(clock, silent=99, took=10)
+    transport(cloud)
+
+    with pytest.raises(CloudApiError) as raised:
+        _client(timeout_seconds=10, wake_read_timeout_seconds=None).request("GET", _HELD)
+
+    # Each send gives up after 10 seconds and waits 1; the eleventh gives up at 120.
+    assert len(cloud.requests) == 11
+    assert clock.now == 120
+    assert raised.value.code == "compass_unavailable"
+    assert str(raised.value).endswith(
+        "run the same command again in a minute, or raise --timeout-seconds to 60, how long "
+        "Cayu Cloud may hold a read while Compass starts."
+    )
+
+
+def test_a_client_without_a_wait_reports_a_held_read_without_an_answer_at_once(
+    clock: _Clock, transport: Callable[[Callable[..., Any]], None]
+) -> None:
+    cloud = _Silent(clock, silent=99, took=60)
+    transport(cloud)
+
+    with pytest.raises(CloudApiError) as raised:
+        _client(agent_start_wait_seconds=0).request("GET", _HELD)
+
+    assert len(cloud.requests) == 1
+    assert clock.sleeps == []
+    assert raised.value.category == "agent_starting"
+
+
+def test_a_starting_answer_after_a_read_without_one_shares_the_bound(
+    clock: _Clock, transport: Callable[[Callable[..., Any]], None]
+) -> None:
+    cloud = _Silent(clock, silent=1, took=60, answer=_starting(retry_after="10"))
+    transport(cloud)
+
+    with pytest.raises(CloudApiError) as raised:
+        _client().request("GET", _HELD)
+
+    # No answer by 60, sent again at 61; "starting" at 121 is past the bound, so it is final.
+    assert len(cloud.requests) == 2
+    assert clock.sleeps == [1.0]
+    assert raised.value.code == "compass_unavailable"
+    assert raised.value.status_code == 503
+    assert str(raised.value).startswith("Compass is still starting after 121 seconds")
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "idempotency_key"),
+    [
+        # A write: what it did is unknown, so it is never sent again, even under a key.
+        ("POST", "/v1/compound/missions", "start-1"),
+        ("POST", f"{_MISSION}/stop", None),
+        # A read of a route that wakes nothing.
+        ("GET", "/v1/me", None),
+    ],
+)
+def test_a_request_cloud_doesn_t_hold_for_a_wake_reports_no_answer_as_unavailable(
+    method: str,
+    path: str,
+    idempotency_key: str | None,
+    clock: _Clock,
+    transport: Callable[[Callable[..., Any]], None],
+) -> None:
+    cloud = _Silent(clock, silent=99, took=30)
+    transport(cloud)
+
+    with pytest.raises(CloudApiError) as raised:
+        _client().request(method, path, payload={}, idempotency_key=idempotency_key)
+
+    assert len(cloud.requests) == 1
+    assert clock.sleeps == []
+    assert raised.value.category == "api_unavailable"
+    assert raised.value.transport_error == "read_timeout"
+
+
+@pytest.mark.parametrize("error", [httpx.ConnectTimeout, httpx.ConnectError])
+def test_a_held_read_that_can_t_reach_cloud_is_unavailable(
+    error: type[httpx.RequestError],
+    clock: _Clock,
+    transport: Callable[[Callable[..., Any]], None],
+) -> None:
+    cloud = _Silent(clock, silent=99, took=5, error=error)
+    transport(cloud)
+
+    with pytest.raises(CloudApiError) as raised:
+        _client().request("GET", _HELD)
+
+    assert len(cloud.requests) == 1
+    assert raised.value.category == "api_unavailable"
+
+
+class _StalledBody(httpx.SyncByteStream):
+    def __iter__(self):  # type: ignore[no-untyped-def]
+        yield b'{"items": '
+        raise httpx.ReadTimeout("stalled")
+
+
+def test_a_held_read_whose_answer_stalls_midway_is_unavailable_and_not_sent_again(
+    clock: _Clock, transport: Callable[[Callable[..., Any]], None]
+) -> None:
+    cloud = _Silent(clock, silent=0, took=0, answer=httpx.Response(200, stream=_StalledBody()))
+    transport(cloud)
+
+    with pytest.raises(CloudApiError) as raised:
+        _client().request("GET", _HELD)
+
+    # Cloud had begun its answer, so it wasn't holding the read for a wake.
+    assert len(cloud.requests) == 1
+    assert clock.sleeps == []
+    assert raised.value.category == "api_unavailable"
+    assert raised.value.transport_error == "read_timeout"
+    assert raised.value.request == f"GET {_HELD}"
+
+
+@pytest.mark.parametrize(
+    ("options", "reads", "hint"),
+    [
+        # Cloud's hold, sent at 0 and 61.
+        ([], [60.0, 60.0], False),
+        # The chosen timeout bounds the read, sent at 0, 46 and 92.
+        (["--timeout-seconds", "45"], [45.0, 45.0, 45.0], True),
+    ],
+)
+def test_the_cli_reports_a_compound_read_without_an_answer_as_still_starting(
+    options: list[str],
+    reads: list[float],
+    hint: bool,
+    clock: _Clock,
+    transport: Callable[[Callable[..., Any]], None],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("CAYU_CLOUD_CONFIG", str(tmp_path / "cloud-config.json"))
+    monkeypatch.delenv("CAYU_CLOUD_CONTEXT", raising=False)
+    monkeypatch.setenv("CAYU_CLOUD_API_URL", "https://cloud.example")
+    monkeypatch.setenv("CAYU_CLOUD_API_KEY", "test-key")
+    sent: list[float] = []
+
+    def cloud(request: httpx.Request) -> httpx.Response:
+        sent.append(request.extensions["timeout"]["read"])
+        clock.now += request.extensions["timeout"]["read"]
+        raise httpx.ReadTimeout("no answer", request=request)
+
+    transport(cloud)
+
+    code = main(["cloud", *options, "compound", "status", "mis_1"])
+
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert code == 2
+    assert error["category"] == "agent_starting"
+    assert error["code"] == "compound_unavailable"
+    assert error["transport_error"] == "read_timeout"
+    assert error["request"] == f"GET {_MISSION}"
+    assert ("raise --timeout-seconds to 60" in error["message"]) is hint
+    assert sent == reads
+
+
+# A command that waits on Compass or Compound rides out a read that found the product still
+# starting, as it rides out Cloud being unavailable, until its own wait ends.
+
+
+class _Waking:
+    """Cloud whose reads of ``path`` get no answer for ``silent`` sends, each giving up after
+    the read's own timeout on ``clock``, and then ``answer``; other requests get ``other``."""
+
+    def __init__(
+        self,
+        clock: _Clock,
+        path: str,
+        *,
+        silent: int,
+        answer: dict[str, Any],
+        other: dict[str, Any] | None = None,
+    ) -> None:
+        self.clock = clock
+        self.path = path
+        self.silent = silent
+        self.answer = answer
+        self.other = {} if other is None else other
+        self.reads = 0
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if (request.method, request.url.path) != ("GET", self.path):
+            return httpx.Response(202, json=self.other)
+        self.reads += 1
+        if self.reads <= self.silent:
+            self.clock.now += request.extensions["timeout"]["read"]
+            raise httpx.ReadTimeout("no answer", request=request)
+        return httpx.Response(200, json=self.answer)
+
+
+def test_compound_watch_keeps_waiting_through_reads_that_found_compound_starting(
+    cloud,
+    clock: _Clock,
+    transport: Callable[[Callable[..., Any]], None],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from cayu.cli import _cloud_compound
+
+    monkeypatch.setattr(_cloud_compound, "_monotonic", clock.monotonic)
+    monkeypatch.setattr(_cloud_compound, "_sleep", clock.sleep)
+    cloud({})
+    detail = {
+        "mission_id": "mis_1",
+        "compound": {"mission": {"status": "running"}},
+        "hosted": {"status": "running", "root_failure": None},
+        "waiting_on_person": {"open_requests": 0, "unreviewed_changes": 1},
+    }
+    # Each read gives up after 60 seconds: the first two polls' starting waits end at 121
+    # and 243 seconds, both well inside the watch's own 600.
+    waking = _Waking(clock, _MISSION, silent=4, answer=detail)
+    transport(waking)
+
+    code = main(
+        ["cloud", "compound", "watch", "mis_1", "--poll-seconds", "1", "--wait-seconds", "600"]
+    )
+
+    output = json.loads(capsys.readouterr().out)
+    assert code == 0, output
+    assert output["result"]["polls"] == 1
+    assert waking.reads == 5
+    assert clock.now < 600
+
+
+def test_compound_watch_ends_at_its_own_wait_when_compound_never_answers(
+    cloud,
+    clock: _Clock,
+    transport: Callable[[Callable[..., Any]], None],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from cayu.cli import _cloud_compound
+
+    monkeypatch.setattr(_cloud_compound, "_monotonic", clock.monotonic)
+    monkeypatch.setattr(_cloud_compound, "_sleep", clock.sleep)
+    cloud({})
+    waking = _Waking(clock, _MISSION, silent=99, answer={})
+    transport(waking)
+
+    code = main(
+        ["cloud", "compound", "watch", "mis_1", "--poll-seconds", "1", "--wait-seconds", "300"]
+    )
+
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert code == 2
+    # It polled again after each starting answer until its own wait ran out.
+    assert error["category"] == "wait_timeout"
+    assert clock.now >= 300
+    assert waking.reads > 2
+
+
+def test_a_compass_wait_keeps_waiting_through_reads_that_found_compass_starting(
+    cloud,
+    clock: _Clock,
+    transport: Callable[[Callable[..., Any]], None],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr("cayu.cli._cloud_compass.time.monotonic", clock.monotonic)
+    monkeypatch.setattr("cayu.cli._cloud_compass.time.sleep", clock.sleep)
+    cloud({})
+    waking = _Waking(
+        clock,
+        f"{_HELD}/jobs/job_1",
+        silent=2,
+        answer={"job_id": "job_1", "status": "succeeded"},
+        other={"job_id": "job_1", "status": "queued"},
+    )
+    transport(waking)
+
+    code = main(
+        [
+            "cloud",
+            "compass",
+            "pass",
+            "my-agent",
+            "--wait",
+            "--poll-seconds",
+            "1",
+            "--wait-seconds",
+            "600",
+        ]
+    )
+
+    output = json.loads(capsys.readouterr().out)
+    assert code == 0, output
+    assert output["result"] == {"job_id": "job_1", "status": "succeeded"}
+    assert waking.reads == 3

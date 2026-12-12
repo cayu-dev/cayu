@@ -588,6 +588,7 @@ _REPORTED_API_REFUSALS = frozenset(
 # same idempotency key. The same `503` without `Retry-After` means the product isn't available,
 # which waiting won't change.
 _STARTING_PRODUCTS = {"compass_unavailable": "Compass", "compound_unavailable": "Compound"}
+_STARTING_CODES = {product: code for code, product in _STARTING_PRODUCTS.items()}
 # Methods that only read, so sending one again can change nothing.
 _READ_METHODS = frozenset({"GET", "HEAD"})
 # How long `CloudApiClient.request` keeps sending a request again while the Agent it needs
@@ -595,6 +596,23 @@ _READ_METHODS = frozenset({"GET", "HEAD"})
 # `Retry-After` says.
 DEFAULT_AGENT_START_WAIT_SECONDS = 120.0
 _MAX_STARTING_WAIT_SECONDS = 30.0
+# The shortest wait between two sends, whatever `Retry-After` says.
+_MIN_STARTING_WAIT_SECONDS = 1
+# The routes whose reads Cloud may hold while it wakes the Compass or Compound behind them,
+# by the product each needs. Cloud holds a write for 10 seconds and the same last exchange,
+# under the default `timeout_seconds`, which it sizes that hold by.
+_WAKING_ROUTES = {"/v1/compass": "Compass", "/v1/compound": "Compound"}
+# How long a read of one of `_WAKING_ROUTES` waits for Cloud's answer. Cloud holds such a
+# read for its wait for the wake (40 seconds after a GET arrives) plus its timeout on the
+# last exchange with the product (15 seconds), both set in its Agent router answers module,
+# and keeps that sum under this: the idle timeout of a load balancer in front of its API that
+# sets no longer one (an AWS ALB's default), so a client that waits this long gets Cloud's own
+# answer, the read's or "starting", rather than the load balancer's. Cloud doesn't publish the
+# hold, so this mirrors it.
+CLOUD_READ_HOLD_LIMIT_SECONDS = 60.0
+# How a read of one of `_WAKING_ROUTES` can fail before Cloud answers while it holds the read:
+# the CLI's own read timeout, or something in between dropping the waiting connection.
+_NO_ANSWER_WHILE_WAKING = frozenset({"read_timeout", "connection_closed", "read_failed"})
 
 # A binary download is written in parts of this size; a refusal is read up to the limit.
 _DOWNLOAD_CHUNK_BYTES = 1024 * 1024
@@ -682,17 +700,23 @@ _TRANSPORT_ERRORS: tuple[tuple[type[httpx.RequestError], str], ...] = (
 )
 
 
-def _unavailable(exc: httpx.RequestError, request: str) -> CloudApiError:
+def _unavailable(
+    exc: httpx.RequestError, request: str, *, kind: type[CloudApiError] = CloudApiError
+) -> CloudApiError:
     """Cloud couldn't be reached for ``request``. The exception's own text can carry the full
     URL, so only its kind is kept."""
 
     transport_error = _transport_error(exc)
-    return CloudApiError(
+    return kind(
         "api_unavailable",
         f"Cayu Cloud API is unavailable ({transport_error.replace('_', ' ')} on {request}).",
         transport_error=transport_error,
         request=request,
     )
+
+
+class _NoAnswerError(CloudApiError):
+    """`_unavailable` for a request that failed before Cloud began its answer."""
 
 
 def _transport_error(exc: httpx.RequestError) -> str:
@@ -732,6 +756,11 @@ class CloudApiClient:
     # Compound it needs is starting (`_starting_wait`), counted from its first send; 0 never
     # sends it again.
     agent_start_wait_seconds: float = DEFAULT_AGENT_START_WAIT_SECONDS
+    # How long a read Cloud may hold while it wakes the Compass or Compound it needs
+    # (`_WAKING_ROUTES`) waits for Cloud's answer, when that is longer than `timeout_seconds`;
+    # None when the person chose the timeout (`--timeout-seconds`), which then bounds every
+    # request.
+    wake_read_timeout_seconds: float | None = CLOUD_READ_HOLD_LIMIT_SECONDS
     # The person's saved login, for state kept beside it (an Agent sign-in); None for a key.
     login: CloudLogin | None = field(default=None, repr=False, compare=False)
     # Given Cloud's HTTP 401 for a credential it has ended, the error to raise instead (a CLI
@@ -752,6 +781,10 @@ class CloudApiClient:
             raise ValueError("API timeout must be positive.")
         if not math.isfinite(self.agent_start_wait_seconds) or self.agent_start_wait_seconds < 0:
             raise ValueError("The wait for a starting Agent must be zero or more seconds.")
+        if self.wake_read_timeout_seconds is not None and not (
+            math.isfinite(self.wake_read_timeout_seconds) and self.wake_read_timeout_seconds > 0
+        ):
+            raise ValueError("The timeout of a read that may wake an Agent must be positive.")
 
     def waiting_for_start_at_most(self, seconds: float) -> CloudApiClient:
         """This client, waiting at most ``seconds`` for a starting Compass or Compound: for a
@@ -767,6 +800,7 @@ class CloudApiClient:
         api_url: str,
         api_key_file: Path,
         timeout_seconds: float = 30.0,
+        wake_read_timeout_seconds: float | None = CLOUD_READ_HOLD_LIMIT_SECONDS,
     ) -> CloudApiClient:
         try:
             api_key = api_key_file.read_text().strip()
@@ -779,6 +813,7 @@ class CloudApiClient:
             api_url=api_url.rstrip("/"),
             api_key=api_key,
             timeout_seconds=timeout_seconds,
+            wake_read_timeout_seconds=wake_read_timeout_seconds,
         )
 
     def request(
@@ -795,19 +830,45 @@ class CloudApiClient:
         While Cloud answers that the Compass or Compound the request needs is starting, the
         request is sent again after the wait Cloud names (`_starting_wait`), saying so once on
         standard error. That happens only for a read, or a write under an idempotency key.
+
+        A read Cloud may hold while it wakes the Compass or Compound it needs waits
+        `wake_read_timeout_seconds` for the answer, and one that gets none (`_no_answer_wait`)
+        counts as finding the product starting: it is sent again within the same bound, and
+        reported as still starting once that ends. A write that gets no answer is never sent
+        again, since what it did is unknown.
         """
 
         started = _monotonic()
         told = False
+        waking = self._waking_product(method, path)
+        timeout = self.timeout_seconds
+        if waking is not None and self.wake_read_timeout_seconds is not None:
+            timeout = max(timeout, self.wake_read_timeout_seconds)
         while True:
-            response = self._send_with_login(
-                method, path, payload=payload, idempotency_key=idempotency_key, query=query
-            )
-            product, wait = self._starting_wait(
-                method, idempotency_key, response, elapsed=_monotonic() - started
-            )
-            if wait is None:
-                break
+            try:
+                response = self._send_with_login(
+                    method,
+                    path,
+                    payload=payload,
+                    idempotency_key=idempotency_key,
+                    query=query,
+                    timeout=timeout,
+                    held=waking is not None,
+                )
+            except _NoAnswerError as exc:
+                if waking is None or exc.transport_error not in _NO_ANSWER_WHILE_WAKING:
+                    raise
+                product, wait = waking, self._no_answer_wait(elapsed=_monotonic() - started)
+                if wait is None:
+                    raise self._no_answer_while_waking(
+                        exc, waking, timeout=timeout, waited=_monotonic() - started
+                    ) from None
+            else:
+                product, wait = self._starting_wait(
+                    method, idempotency_key, response, elapsed=_monotonic() - started
+                )
+                if wait is None:
+                    break
             if not told:
                 told = True
                 _notice(
@@ -850,6 +911,8 @@ class CloudApiClient:
         payload: dict[str, object] | None,
         idempotency_key: str | None,
         query: Mapping[str, str | Sequence[str]] | None,
+        timeout: float,
+        held: bool,
     ) -> httpx.Response:
         api_key = self._current_api_key()
         response = self._send(
@@ -859,6 +922,8 @@ class CloudApiClient:
             payload=payload,
             idempotency_key=idempotency_key,
             query=query,
+            timeout=timeout,
+            held=held,
         )
         if response.status_code == 401 and self.rejected_api_key_provider is not None:
             # Cloud rejected the credential before acting on the request, so sending it
@@ -872,6 +937,8 @@ class CloudApiClient:
                     payload=payload,
                     idempotency_key=idempotency_key,
                     query=query,
+                    timeout=timeout,
+                    held=held,
                 )
         return response
 
@@ -911,10 +978,57 @@ class CloudApiClient:
             return None, None
         if method.upper() not in _READ_METHODS and idempotency_key is None:
             return product, None
-        wait = float(min(max(int(value), 1), _MAX_STARTING_WAIT_SECONDS))
+        wait = float(min(max(int(value), _MIN_STARTING_WAIT_SECONDS), _MAX_STARTING_WAIT_SECONDS))
         if elapsed + wait > self.agent_start_wait_seconds:
             return product, None
         return product, wait
+
+    @staticmethod
+    def _waking_product(method: str, path: str) -> str | None:
+        """The Compass or Compound a read of ``path`` needs, which Cloud may wake while it holds
+        the read (`_WAKING_ROUTES`); None for a write or any other route."""
+
+        if method.upper() not in _READ_METHODS:
+            return None
+        return next(
+            (
+                product
+                for route, product in _WAKING_ROUTES.items()
+                if path == route or path.startswith(route + "/")
+            ),
+            None,
+        )
+
+    def _no_answer_wait(self, *, elapsed: float) -> float | None:
+        """How long to wait before sending again a read that got no answer while Cloud held it
+        (`_NO_ANSWER_WHILE_WAKING`), or None once that would end past
+        `agent_start_wait_seconds`. The read itself already waited for Cloud's hold, so the
+        wait is the shortest one a starting answer gets."""
+
+        wait = float(_MIN_STARTING_WAIT_SECONDS)
+        return None if elapsed + wait > self.agent_start_wait_seconds else wait
+
+    def _no_answer_while_waking(
+        self, error: CloudApiError, product: str, *, timeout: float, waited: float
+    ) -> CloudApiError:
+        """A read that got no answer while Cloud may have been waking ``product``, reported as
+        the product still starting, with Cloud's own code for that and how the read failed."""
+
+        hint = ""
+        if timeout < CLOUD_READ_HOLD_LIMIT_SECONDS:
+            hint = (
+                f", or raise --timeout-seconds to {CLOUD_READ_HOLD_LIMIT_SECONDS:g}, how long "
+                f"Cayu Cloud may hold a read while {product} starts"
+            )
+        return CloudApiError(
+            "agent_starting",
+            f"{product} is still starting: Cayu Cloud didn't answer {error.request} "
+            f"({str(error.transport_error).replace('_', ' ')}) after {math.ceil(waited)} "
+            f"seconds of waiting; run the same command again in a minute{hint}.",
+            code=_STARTING_CODES[product],
+            transport_error=error.transport_error,
+            request=error.request,
+        )
 
     def download(
         self,
@@ -990,7 +1104,13 @@ class CloudApiClient:
         payload: dict[str, object] | None,
         idempotency_key: str | None,
         query: Mapping[str, str | Sequence[str]] | None,
+        timeout: float,
+        held: bool,
     ) -> httpx.Response:
+        """Cloud's whole answer. For a ``held`` read (`_WAKING_ROUTES`), a failure before the
+        answer began raises `_NoAnswerError`, and one while its body arrived the plain
+        `_unavailable`, which every other request raises for both."""
+
         headers = {
             "Accept": "application/json",
             "Authorization": f"Bearer {api_key}",
@@ -1001,22 +1121,33 @@ class CloudApiClient:
             body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
         if idempotency_key is not None:
             headers["Idempotency-Key"] = idempotency_key
+        request = f"{method} {path}"
+        # A sequence value repeats its name (`label=a=1&label=b=2`).
+        url = (
+            self.api_url.rstrip("/") + path + (f"?{urlencode(query, doseq=True)}" if query else "")
+        )
         try:
             with httpx.Client(
                 follow_redirects=False,
-                timeout=self.timeout_seconds,
+                timeout=timeout,
             ) as client:
-                return client.request(
-                    method,
-                    # A sequence value repeats its name (`label=a=1&label=b=2`).
-                    self.api_url.rstrip("/")
-                    + path
-                    + (f"?{urlencode(query, doseq=True)}" if query else ""),
-                    content=body,
-                    headers=headers,
+                if not held:
+                    return client.request(method, url, content=body, headers=headers)
+                response = client.send(
+                    client.build_request(method, url, content=body, headers=headers),
+                    stream=True,
                 )
+                try:
+                    response.read()
+                except httpx.RequestError as exc:
+                    raise _unavailable(exc, request) from None
+                finally:
+                    response.close()
+                return response
         except httpx.RequestError as exc:
-            raise _unavailable(exc, f"{method} {path}") from None
+            raise _unavailable(
+                exc, request, kind=_NoAnswerError if held else CloudApiError
+            ) from None
 
     def _current_api_key(self) -> str:
         return self._validated_api_key(
