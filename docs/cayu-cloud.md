@@ -83,6 +83,8 @@ top-level commands are:
   Organization's [AI connections](#ai-connections) and what its AI runs on;
 - `features list|show|enable|disable` for the Organization's
   [built-in features](#built-in-features), such as continuous improvement and Console;
+- `cases status|enable|disable` to turn [Arena case review for an Agent](#arena-case-review-for-an-agent)
+  on or off;
 - `reach list|grant|end|rotate` for [which of the Organization's Agents may reach which](#reach-between-agents);
 - `connectors` and `connections list|show|add|connect|authorize|check|activity|repositories|agents|rotate|remove|bound|bind|unbind` for the
   Organization's [connections](#connections) and [people's own](#peoples-own-connections);
@@ -1768,7 +1770,7 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `compass model-runs allow|off`, `compass probe plan|run`,
 `eval run|baseline`, `eval runs cancel`,
 `api-keys create|revoke`, `team invite|revoke|set-role|remove|set-agent-people`,
-`reach grant|end|rotate`,
+`reach grant|end|rotate`, `cases enable|disable`,
 `gateway keys create|rotate|restrict|revoke`,
 `gateway models set`, `gateway limits set|alerts`, `organizations limits set`,
 `organizations telemetry enable|disable`,
@@ -3755,6 +3757,59 @@ refusals of a change come through with their code and message too, such as
 can read; `enable` and `disable` need a signed-in Organization admin and take `--organization`
 like every change, since Cloud refuses an API key there. A Cayu Cloud older than built-in
 features answers that it doesn't support them (`builtin_features_unsupported`).
+
+## Arena case review for an Agent
+
+Where the Organization runs its own Arena case service (the `case_review` built-in feature, which
+an admin turns on with `cayu cloud features enable case_review`), a developer or admin turns case
+review on or off for each Agent:
+
+```console
+cayu cloud cases status --application example-agent
+cayu cloud cases enable --application example-agent
+cayu cloud cases disable --application example-agent --yes
+```
+
+`enable` has Cayu Cloud enroll the Agent's current Release at the case service and bind the
+Agent to it, and, where the Organization's Compass watches the Agent, grant Compass the right to
+propose cases for it. `disable` ends that grant and unbinds the Agent; its cases stay at the case
+service and come back when case review is turned on again. `disable` asks first unless `--yes`.
+Each step is safe to repeat. A turn-on or turn-off that stopped part way stays `enabling` or
+`disabling`: the same command again finishes it, and `disable` also turns off an Agent whose
+turn-on stopped. On an Agent that is already on, `enable` enrolls nothing again and only makes
+Compass's grant, for instance after Compass started watching the Agent. Both wait up to 400
+seconds for Cloud's answer, what one change may take there (waking the case service and six
+exchanges with it); when the answer is lost, the error says the change may have gone on and
+names the command that finishes it.
+
+`status` prints the state (`off`, `on`, or turning on or off and stopped before it finished, with
+the command that finishes it and, for a stopped turn-on, the one that turns it off), who turned
+it on and when, the Agent's id at Arena, whether Compass watches the Agent, whether Compass
+proposes cases from the Agent's sessions (or, while case review is on and Compass watches the
+Agent without a grant yet, the `enable` command that lets it), the case service's state
+(`not_enabled`, `setting_up`, `ready` or `paused`, with Cloud's sentence whenever it sends one),
+and the last refusal as Cloud's sentence and code. `--json` prints the JSON envelope with Cloud's
+answer as `result`, and the commands `again_command`, `off_command` and `grant_command` (each
+null when it doesn't apply).
+
+`status` needs a developer or an admin, or an API key that can read. `enable` and `disable`
+need a developer or an admin signed in with `cayu cloud login`, since Cloud records who turned
+case review on; Cloud refuses an API key with `person_required`. Cloud's other refusals come
+through with its sentence and code: the Organization's feature is off (`case_review_not_enabled`),
+being set up (`case_review_setting_up`) or turned off (`case_review_paused`); another change of
+the same Agent is under way (`case_review_changing`); the Agent has no current Release
+(`case_review_no_release`), or Cloud can't send its source (`case_review_source_unreadable`,
+`case_review_source_too_large`, `case_review_source_unsupported` for a link that leads out of
+it); Arena refused the change (`case_review_refused`, with Arena's code, such as
+`declaration_invalid` for an improvement declaration it can't read); the case service didn't
+answer (`case_review_unavailable`), can't be used by this Cloud (`case_review_incompatible`), or a
+step's outcome is unknown (`case_review_outcome_unknown`); the install has no case service per
+Organization (`case_review_unconfigured`) or can't make Compass's grant (`reach_unavailable`);
+the Agent isn't one of the Organization's (`agent_not_found`), is a built-in (`builtin_agent`) or
+is quarantined (`agent_quarantined`). After `case_review_changing`, `case_review_unavailable` or
+`case_review_outcome_unknown` the error names the command that finishes the change. A Cayu Cloud
+without the route (a 404 without a code) answers that it doesn't offer case review per Agent yet
+(`case_review_unsupported`).
 
 ## Reach between Agents
 

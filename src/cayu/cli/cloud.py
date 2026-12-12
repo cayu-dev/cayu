@@ -59,6 +59,8 @@ from cayu.cli._cloud_auth import (
     fresh_cloud_credentials,
     switch_cloud_organization,
 )
+from cayu.cli._cloud_cases import WRITES as CASES_WRITES
+from cayu.cli._cloud_cases import add_cases_parser, cases_command
 from cayu.cli._cloud_cli_sign_in import (
     CLI_SESSION_FILE,
     CliSession,
@@ -319,6 +321,8 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
         )
         for action in TOOL_GUARD_WRITES
     },
+    # Turning an Agent's case review on or off changes that Agent's.
+    **{("cases", action): "agent" for action in CASES_WRITES},
     # Making, ending or rotating a grant changes one Agent's fork controller.
     **{("reach", action): "agent" for action in REACH_WRITES},
     # An optional --application names the Agent a Gateway change acts on.
@@ -1916,6 +1920,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     add_gateway_parser(commands)
     add_ai_connections_parser(commands)
     add_features_parser(commands)
+    add_cases_parser(commands)
     add_reach_parser(commands)
 
     add_connections_parsers(commands, seconds=_positive_finite_seconds)
@@ -3195,6 +3200,13 @@ def _client_command(
         return ai_connections_command(arguments, client=client)
     if arguments.command == "features":
         return features_command(arguments, client=client)
+    if arguments.command == "cases":
+        return cases_command(
+            arguments,
+            client=client,
+            application_id=_application_id(client, arguments.application),
+            recovery_arguments=_cloud_recovery_arguments(arguments),
+        )
     if arguments.command == "reach":
         application_id = caller_id = None
         if getattr(arguments, "caller", None) is not None:

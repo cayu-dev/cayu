@@ -236,6 +236,23 @@ _REPORTED_API_REFUSALS = frozenset(
         (409, "service_not_running"),
         (502, "agent_unreachable"),
         (503, "operator_credentials_unavailable"),
+        # `cayu cloud cases`: why Cloud couldn't read or turn an Agent's case review on or off;
+        # each message says what to do (`reach_unavailable` and `builtin_agent` are above).
+        (409, "agent_quarantined"),
+        (409, "case_review_changing"),
+        (409, "case_review_no_release"),
+        (409, "case_review_not_enabled"),
+        (409, "case_review_paused"),
+        (409, "case_review_refused"),
+        (409, "case_review_setting_up"),
+        (409, "case_review_source_too_large"),
+        (409, "case_review_source_unreadable"),
+        (409, "case_review_source_unsupported"),
+        (422, "case_review_refused"),
+        (502, "case_review_outcome_unknown"),
+        (503, "case_review_incompatible"),
+        (503, "case_review_unavailable"),
+        (503, "case_review_unconfigured"),
         # `cayu cloud admin arena-enrollments`: why Cloud couldn't list Arena's enrollments;
         # each message names the setting to fix.
         (502, "arena_inventory_refused"),
