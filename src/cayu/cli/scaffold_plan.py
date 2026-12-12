@@ -397,6 +397,9 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         owned_files=(
             "evals/__init__.py",
             "evals/agent.py",
+            "evals/agent_scorer.py",
+            "evals/private/expected-output.json",
+            "evals/private/held-out.toml",
             "cayu-objectives.toml",
             "evals/CAPABILITY.md",
         ),

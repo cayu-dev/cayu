@@ -64,6 +64,10 @@ _GUIDES = {
         "evals-production.md",
         "Production sessions, scenarios, tools, memory, and Compass objectives.",
     ),
+    "improvable-agents": (
+        "improvable-agents.md",
+        "Make an Agent ready for improvement missions: objectives, host scorer, held-out split.",
+    ),
     "external-agents": (
         "external-agents.md",
         "Run Claude Code or Codex as a step in your app; choose a launcher and record usage.",
@@ -143,6 +147,7 @@ _RELATED = {
     "evals-ai-quality": ("evals-first", "evals-production", "authoring"),
     "evals-first": ("evals-ai-quality", "evals-production", "authoring"),
     "evals-production": ("evals-first", "evals-ai-quality", "durable-operations"),
+    "improvable-agents": ("evals-production", "evals-first"),
     "long-running": (
         "restart-tests",
         "lost-worker",

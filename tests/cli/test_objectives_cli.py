@@ -14,9 +14,10 @@ def test_objectives_validate_prints_the_fingerprint_of_a_valid_project(capsys) -
     declaration = load_project_improvement(_EXAMPLE)
 
     assert main(["objectives", "validate", str(_EXAMPLE / "prompts")]) == 0
-    assert capsys.readouterr().out == (
+    assert capsys.readouterr().out.startswith(
         f"Valid improvement declaration {declaration.declaration_fingerprint}\n"
         f"Objectives {declaration.objectives_fingerprint} (cayu-objectives.toml)\n"
+        "Not ready for improvement missions on Cayu Cloud:\n- no_eval_target: "
     )
 
 
@@ -38,6 +39,10 @@ def test_objectives_validate_json_describes_the_declaration(tmp_path: Path, caps
         "approval_gate": "refund-over-limit",
     }
     assert document["problems"] == []
+    assert document["improvement_readiness"]["ready_for_missions"] is False
+    assert [item["code"] for item in document["improvement_readiness"]["missing"]] == [
+        "no_eval_target"
+    ]
     assert capsys.readouterr().out == ""
 
 
@@ -70,6 +75,9 @@ def test_objectives_validate_reports_a_project_without_a_declaration(
     assert document["schema_version"] == 1
     assert document["error"]["code"] == "OBJECTIVES_COMMAND_FAILED"
     assert "[tool.cayu.improvement]" in document["error"]["message"]
+    readiness = document["improvement_readiness"]
+    assert readiness["ready_for_missions"] is False
+    assert [item["code"] for item in readiness["missing"]] == ["no_improvement_declaration"]
 
 
 def test_objectives_validate_rejects_a_project_dir_that_does_not_exist(capsys) -> None:
@@ -130,3 +138,72 @@ def test_objectives_validate_reports_scorers_and_splits_for_undeclared_targets(
         "`held_out` names evals.questions:build_eval, which is not one of `eval_targets`."
         in capsys.readouterr().err
     )
+
+
+def _with_eval_target(root: Path, tables: str = "") -> None:
+    pyproject = root / "pyproject.toml"
+    text = pyproject.read_text(encoding="utf-8")
+    text = text.replace(
+        "[tool.cayu.improvement]\n",
+        '[tool.cayu.improvement]\neval_targets = ["evals.agent:build_eval"]\n',
+        1,
+    )
+    pyproject.write_text(text + tables, encoding="utf-8")
+    (root / "evals" / "__init__.py").write_text("", encoding="utf-8")
+    (root / "evals" / "agent.py").write_text("def build_eval(): ...\n", encoding="utf-8")
+    (root / "evals" / "agent_scorer.py").write_text("def build_scorer(): ...\n", encoding="utf-8")
+
+
+def _readiness(root: Path, capsys) -> tuple[int, dict]:
+    status = main(["objectives", "validate", str(root), "--json"])
+    return status, json.loads(capsys.readouterr().out)["improvement_readiness"]
+
+
+def test_objectives_validate_reports_what_an_improvement_mission_still_needs(
+    tmp_path: Path, capsys
+) -> None:
+    root = tmp_path / "project"
+    shutil.copytree(_EXAMPLE, root)
+    _with_eval_target(root)
+
+    # Neither a host scorer nor a held-out split is a validation error.
+    status, readiness = _readiness(root, capsys)
+    assert status == 0
+    assert readiness["ready_for_missions"] is False
+    assert [(item["code"], item["eval_target"]) for item in readiness["missing"]] == [
+        ("no_host_scorer", "evals.agent:build_eval"),
+        ("no_held_out_split", "evals.agent:build_eval"),
+    ]
+    assert all(item["message"] and item["fix"] for item in readiness["missing"])
+
+    assert main(["objectives", "validate", str(root)]) == 0
+    text = capsys.readouterr().out
+    assert "Not ready for improvement missions on Cayu Cloud:" in text
+    assert "- no_host_scorer evals.agent:build_eval: " in text
+    assert "cayu guide improvable-agents" in text
+
+
+def test_objectives_validate_reports_a_project_ready_for_missions(tmp_path: Path, capsys) -> None:
+    root = tmp_path / "project"
+    shutil.copytree(_EXAMPLE, root)
+    _with_eval_target(
+        root,
+        '\n[tool.cayu.improvement.host_scorers."evals.agent:build_eval"]\n'
+        'entry_point = "evals.agent_scorer:build_scorer"\n'
+        '\n[tool.cayu.improvement.held_out."evals.agent:build_eval"]\n'
+        'split = "evals/reference/held-out.toml"\n',
+    )
+    split = root / "evals" / "reference" / "held-out.toml"
+
+    # A split that is declared but missing is a problem and a missing item.
+    status, readiness = _readiness(root, capsys)
+    assert status == 2
+    assert [item["code"] for item in readiness["missing"]] == [
+        "invalid_improvement_declaration",
+        "held_out_split_missing",
+    ]
+
+    split.write_text('sealed = ["case-b"]\nsubmission_limit = 2\n', encoding="utf-8")
+    assert _readiness(root, capsys) == (0, {"ready_for_missions": True, "missing": []})
+    assert main(["objectives", "validate", str(root)]) == 0
+    assert "Ready for improvement missions on Cayu Cloud." in capsys.readouterr().out

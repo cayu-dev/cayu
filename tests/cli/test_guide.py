@@ -179,6 +179,30 @@ def test_package_shipped_eval_guides_cover_the_three_user_journeys(capsys) -> No
     assert "cayu eval corpora download REVISION --json-output evals.json" in production
 
 
+def test_improvable_agents_guide_examples_match_what_cayu_new_writes(capsys) -> None:
+    import tomllib
+
+    from cayu.cli.scaffold import project_files
+    from cayu.evals import ProjectImprovementConfigV1
+
+    assert main(["guide", "improvable-agents"]) == 0
+    guide = capsys.readouterr().out
+    assert "cayu objectives validate" in guide
+    assert "cayu cloud compound readiness --application my-agent" in guide
+    for code in ("no_host_scorer", "no_held_out_split", "held_out_split_missing"):
+        assert f"`{code}`" in guide
+    [scorer] = re.findall(r"```python\n(.*?)```", guide, re.DOTALL)
+    compile(scorer, "improvable-agents", "exec")
+    split, declaration = re.findall(r"```toml\n(.*?)```", guide, re.DOTALL)
+    config = ProjectImprovementConfigV1.model_validate(
+        tomllib.loads(declaration)["tool"]["cayu"]["improvement"]
+    )
+    files = project_files("guide-agent")
+    generated = tomllib.loads(files["pyproject.toml"])["tool"]["cayu"]["improvement"]
+    assert config == ProjectImprovementConfigV1.model_validate(generated)
+    assert tomllib.loads(split) == tomllib.loads(files["evals/private/held-out.toml"])
+
+
 def test_objectives_guide_examples_parse_as_cloud_compass_reads_them(capsys) -> None:
     import tomllib
 

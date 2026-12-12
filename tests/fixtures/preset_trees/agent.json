@@ -7,10 +7,10 @@
     "agents/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "tests/test_agent.py": "523d010664be804a2aa44925a4ebf6edc5deb42ba6b2265e8836c14c65143027",
     "evals/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "evals/agent.py": "da3badf7fd30d8aff5f129befc7e751472bd48fbb5fa43bbda0527411a009197",
-    "pyproject.toml": "21d0ebe713afbfa64dd31927925fa502d8bfa98121c44b3344aaeef03bb7a0eb",
+    "evals/agent.py": "9594fc5df52d87849de17aa1488060776848efa4837366c5c3ef7d4c62912b57",
+    "pyproject.toml": "82bcd0ec3d4905ebd42f5e24b58642b29c5136a09103bb09412efe600d8f442e",
     "README.md": "fcd534f30fcd170fb1247ac4ae35caeef79964e2134f816a12c4328cdfb8586f",
-    "AGENTS.md": "14d524dd5e6b7048e60be58cdfaa5d6276752d59d25f8bcaf108270b085c8a24",
+    "AGENTS.md": "3adc8df567ed4831ea44a27f585b3fe37ca54206654c5a094c99f7b9e3085e7f",
     ".gitignore": "5445abda44e437cf821fe71cb903c0b165f63bdf7e331e75d93b8e0f83daca92",
     "prompts/__init__.py": "8976b112f24bab9fad5523eb4f81dc2bb5fbc26f6cd60a9f6f88092ade9b83c3",
     "tools/__init__.py": "cb7d16f8eef087d6cb76b20b2f1b3199f0914f88cfb3df5ab601b7849d790ac4",
@@ -73,6 +73,9 @@
     "evals/CAPABILITY.md": "6c6fb9a6b68576372eae80f18a57519c7cf3da57db3f4f668d639f20204e15d4",
     "observability/CAPABILITY.md": "19cfb82dd66198521a28242b3946386d8af2d08438a05a549b6e53b9400b91d7",
     "cayu-objectives.toml": "21d1ff3185bebdcb45c4a0986d136357f50147891684b0ccbd7e28a8a59420ca",
+    "evals/agent_scorer.py": "d782c1155b0f519c32986cf66a6ed55b7e4199afc7e4f9918f1b11d815054f4c",
+    "evals/private/expected-output.json": "28c4fcff723e4dcf2c9eb5ba3969b99ff6b94d54381585ea83508661758fced3",
+    "evals/private/held-out.toml": "e15293faf77e167b30371b61d4b498e47fd30742ed571e0f96574e55fcd1a8a1",
     ".github/workflows/ci.yml": "a5236c06ffb90a7e25ad45ade61df5dbb08ac118be72a86b57e5481277c837b9"
   }
 }

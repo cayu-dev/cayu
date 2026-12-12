@@ -3299,6 +3299,9 @@ def test_scaffolded_default_eval_runs_from_nested_directory_without_api_keys(
     assert report.status == EvalStatus.PASSED
     assert report.suite_id == "agent-output"
     assert not (nested / "eval-run.json").exists()
+    # Its cases share one provider that also answers them at once.
+    assert main(["eval", "run", "--max-concurrency", "2", "--output", "concurrent.json"]) == 0
+    assert load_eval_run(project / "concurrent.json").status == EvalStatus.PASSED
 
 
 def test_cayu_new_refuses_a_nonempty_directory(tmp_path: Path) -> None:
@@ -3653,6 +3656,57 @@ def test_presets_with_evals_declare_valid_compass_objectives(
     assert declaration.config.eval_targets == ("evals.agent:build_eval",)
     assert [entry.suite_id for entry in declaration.objectives.correctness_floor] == [suite_id]
     assert validate_project_improvement(declaration) == ()
+    # The long-running eval checks an approval stop, which a host scorer cannot read from
+    # the recorded output, so only the presets whose eval checks output get one.
+    scored = preset != "long-running"
+    assert ("evals/agent_scorer.py" in files) is scored
+    assert list(declaration.config.host_scorers) == (["evals.agent:build_eval"] if scored else [])
+    assert list(declaration.config.held_out) == (["evals.agent:build_eval"] if scored else [])
+    assert "cayu guide improvable-agents" in files["AGENTS.md"]
+
+
+@pytest.mark.parametrize("preset", ["agent", "service", "coding", "b2b"])
+def test_generated_host_scorer_decides_every_case_from_the_recorded_output(
+    preset: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cayu.cli.scaffold import project_files
+    from cayu.evals import EvalOutcome, Trajectory, evaluate_assertions
+
+    files = project_files("scored-agent", preset=preset)
+    split = tomllib.loads(files["evals/private/held-out.toml"])
+    cases = re.findall(r'^    "([a-z-]+)": "', files["evals/agent.py"], re.MULTILINE)
+    # A split needs a sealed case and a development case.
+    assert set(split["sealed"]) < set(cases)
+    assert split["submission_limit"] == 2
+    for relative in (path for path in files if path.startswith("evals/")):
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / relative).write_text(files[relative], encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "evals", raising=False)
+    monkeypatch.delitem(sys.modules, "evals.agent_scorer", raising=False)
+    scorer = importlib.import_module("evals.agent_scorer")
+
+    async def outcomes(output: str) -> dict[str, list[EvalOutcome]]:
+        decided = {}
+        for case_id, checks in scorer.build_scorer().items():
+            assert all(check.reads_final_output_only for check in checks)
+            results = await evaluate_assertions(
+                Trajectory(final_output=output), tuple(checks), suite_id="s", case_id=case_id
+            )
+            decided[case_id] = [result.outcome for result in results]
+        return decided
+
+    assert asyncio.run(outcomes("Agent result.")) == {case: [EvalOutcome.PASSED] for case in cases}
+    assert asyncio.run(outcomes("Something else.")) == {
+        case: [EvalOutcome.FAILED] for case in cases
+    }
+    # Where the reference is withheld, the eval's own check leaves the case to the scorer.
+    (tmp_path / "evals/private/expected-output.json").unlink()
+    check = scorer.ExpectedOutput(cases[0])
+    [result] = asyncio.run(
+        evaluate_assertions(Trajectory(final_output="x"), (check,), suite_id="s", case_id="c")
+    )
+    assert result.outcome is EvalOutcome.UNAVAILABLE
 
 
 def test_a_project_without_evals_gets_no_objectives() -> None:

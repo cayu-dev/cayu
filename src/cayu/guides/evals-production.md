@@ -348,6 +348,9 @@ whole list, so an agent left out is no longer watched. `cayu cloud compass
 `findings show|accept|dismiss`. The full schema and the Python API are in the
 repository's `docs/evals.md`.
 
+To make an Agent ready for improvement missions, and for who decides its
+objectives, run `cayu guide improvable-agents`.
+
 ## Compare and automate
 
 Captured, fresh simple, and scenario results share the same result, baseline,

@@ -7,10 +7,10 @@
     "agents/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "tests/test_agent.py": "2a8f6c2bb12af5fe701dca3136a90acbfa675b5797f938ade4667f14d177c20f",
     "evals/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "evals/agent.py": "015861bc022b4babbba79944961869e477b63332aa90396c0538b2c677a0f99d",
-    "pyproject.toml": "cd7751e994ed341a17b2dbc5d55921519f9c7883254662e55d1a58c072a1c4cb",
+    "evals/agent.py": "94d935458fef26ee863f7a81422cda31af3a6c0effb14d9927d286bdb80a98a7",
+    "pyproject.toml": "e0c776e815358aa388d3df74e3c186ac5680c7cb292f7efc4c0b1c3a428ba66a",
     "README.md": "2f41ad6faa8b0f0e2674d666411fa7679dc0dd7db7e298176647efe6d713f937",
-    "AGENTS.md": "8c1ebb34d689ba9e882eb4aa33d0d4b557a0d54ff4877e3cca79b310fac1b581",
+    "AGENTS.md": "d1b369138995f8089bf56a446919698f78f9967a1f9a9f7bc18ef1d6ad067b56",
     ".gitignore": "5445abda44e437cf821fe71cb903c0b165f63bdf7e331e75d93b8e0f83daca92",
     "prompts/__init__.py": "8976b112f24bab9fad5523eb4f81dc2bb5fbc26f6cd60a9f6f88092ade9b83c3",
     "tools/__init__.py": "cb7d16f8eef087d6cb76b20b2f1b3199f0914f88cfb3df5ab601b7849d790ac4",
@@ -74,6 +74,9 @@
     "service.py": "3f7e8f6576570735a29bbd03a4a8bfd252c880b312180e24d04be2476ae33371",
     "tests/test_public_service_security.py": "754e4bd5015e2aaae8ccddcf084b37e58a40f8ed9b234f50937ac1cb0d0f9a68",
     "cayu-objectives.toml": "21d1ff3185bebdcb45c4a0986d136357f50147891684b0ccbd7e28a8a59420ca",
+    "evals/agent_scorer.py": "d782c1155b0f519c32986cf66a6ed55b7e4199afc7e4f9918f1b11d815054f4c",
+    "evals/private/expected-output.json": "28c4fcff723e4dcf2c9eb5ba3969b99ff6b94d54381585ea83508661758fced3",
+    "evals/private/held-out.toml": "e15293faf77e167b30371b61d4b498e47fd30742ed571e0f96574e55fcd1a8a1",
     ".github/workflows/ci.yml": "68280a939a579e27878d19363435dbfa157c3f33ec5d5065874fcab58d530f0b"
   }
 }

@@ -633,6 +633,14 @@ propose changes, choose cohorts or grant autonomy read it and apply it themselve
 [`examples/improvement_objectives`](../examples/improvement_objectives/) is a
 complete project that declares objectives and validates.
 
+Every run also reports `improvement_readiness` (in `--json`, an object with
+`ready_for_missions` and a `missing` list): what an improvement mission on Cayu
+Cloud still needs, each item with a stable `code`, the eval target it concerns,
+a message and a fix. The codes are `no_improvement_declaration`,
+`invalid_improvement_declaration`, `no_eval_target`, `no_host_scorer`,
+`no_held_out_split` and `held_out_split_missing`. Readiness never changes the
+exit status. `cayu guide improvable-agents` says how to add each item.
+
 ## Author-first suite contracts
 
 `EvalSuiteDraftV1` remains the closed deterministic authoring contract.

@@ -717,7 +717,6 @@ _EVAL_PY = """from cayu.evals import (
     EvalCase,
     EvalPlan,
     EvalSuite,
-    FinalOutputContains,
     ScriptedModelProvider,
     SessionCompleted,
 )
@@ -725,17 +724,44 @@ from cayu.sessions import InMemorySessionStore
 from cayu.tasks import InMemoryTaskStore
 from cayu import Message, RunRequest
 from cayu.providers import ModelStreamEvent
+from cayu.runtime import ExecutionProfileBehaviorIdentity
 
 from app import build_app
+from evals.agent_scorer import ExpectedOutput
+
+# Each case's request by case id. evals/private/held-out.toml seals some of them
+# for improvement missions on Cayu Cloud; the rest are development cases.
+REQUESTS = {
+    "returns-output": "Handle this request",
+    "returns-output-reworded": "Please take care of this request",
+}
+
+
+def scripted_reply(request):
+    return [
+        ModelStreamEvent.text_delta("Agent result."),
+        ModelStreamEvent.completed({"finish_reason": "stop"}),
+    ]
+
+
+# The same reply to every request, so the cases may run in any order or at once.
+class ScriptedReply(ScriptedModelProvider):
+    def __init__(self) -> None:
+        super().__init__(response_factory=scripted_reply)
+
+    @property
+    def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
+        # A reply function is opaque; this names it the same way in every process,
+        # so `cayu eval run --processes` admits each worker.
+        return ExecutionProfileBehaviorIdentity(
+            name="__PROJECT_NAME__.evals.scripted-reply",
+            behavior_version="1",
+            implementation_version="1",
+        )
 
 
 def build_eval() -> EvalPlan:
-    provider = ScriptedModelProvider(
-        [
-            ModelStreamEvent.text_delta("Agent result."),
-            ModelStreamEvent.completed({"finish_reason": "stop"}),
-        ]
-    )
+    provider = ScriptedReply()
     app = build_app(
         provider=provider,
         session_store=InMemorySessionStore(),
@@ -745,16 +771,16 @@ def build_eval() -> EvalPlan:
         id="agent-output",
         cases=[
             EvalCase(
-                id="returns-output",
+                id=case_id,
                 request=RunRequest(
                     agent_name="__AGENT_NAME__",
-                    messages=[Message.text("user", "Handle this request")],
+                    messages=[Message.text("user", text)],
                 ),
-                assertions=[
-                    SessionCompleted(),
-                    FinalOutputContains("Agent result"),
-                ],
+                # evals/agent_scorer.py defines ExpectedOutput, which Cayu Cloud's
+                # evaluator also runs on its own to decide each case.
+                assertions=[SessionCompleted(), ExpectedOutput(case_id)],
             )
+            for case_id, text in REQUESTS.items()
         ],
     )
     return EvalPlan(app=app, suite=suite)
@@ -3028,6 +3054,7 @@ def _rendered_project_files(
     application_plan: ApplicationPlan | None = None,
 ) -> dict[str, str]:
     from cayu.cli.scaffold_ci import ci_files, ci_guidance
+    from cayu.cli.scaffold_improvement import improvement_files
 
     if application_plan is None:
         application_plan = normalize_application_plan(
@@ -3054,6 +3081,7 @@ def _rendered_project_files(
         if suite is None:
             raise ValueError("evals/agent.py defines no EvalSuite id for the objectives file.")
         files[_OBJECTIVES_PATH] = _OBJECTIVES_TOML.replace("__SUITE_ID__", suite.group(1))
+        files.update(improvement_files(files, _IMPROVEMENT_TOML))
     # Last, so the workflow sees every file the preset added, such as a web app.
     guidance = ci_guidance(application_plan, files)
     for guidance_name in ("README.md", "AGENTS.md"):
