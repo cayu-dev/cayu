@@ -26,6 +26,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 from urllib.parse import quote
 
+from cayu.cli._cloud_activity_runs import add_runs_parser, runs_command
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_reference import APPLICATION_HELP
 from cayu.cli._cloud_releases import add_output_argument, render_failure
@@ -49,7 +50,8 @@ def add_activity_parser(commands: argparse._SubParsersAction[argparse.ArgumentPa
         help="Read how Cayu Cloud reads an Agent's activity.",
         description=(
             "Read how Cayu Cloud reads an Agent's runs and human touches through the "
-            "cayu.cloud-agent contract."
+            "cayu.cloud-agent contract,"
+            " and list those runs with their model cost (runs)."
         ),
     )
     actions = activity.add_subparsers(dest="activity_command", required=True)
@@ -64,11 +66,14 @@ def add_activity_parser(commands: argparse._SubParsersAction[argparse.ArgumentPa
     )
     status.add_argument("--application", required=True, help=APPLICATION_HELP)
     add_output_argument(status, render_status, failure=render_failure)
+    add_runs_parser(actions)
 
 
 def activity_command(
     arguments: argparse.Namespace, *, client: CloudApiClient, application_id: str
 ) -> dict[str, Any]:
+    if arguments.activity_command == "runs":
+        return runs_command(arguments, client=client, application_id=application_id)
     return {
         "operation": "activity.status",
         "result": {

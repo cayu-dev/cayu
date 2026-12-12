@@ -60,6 +60,8 @@ top-level commands are:
   [snapshot, dump, restore and query an Agent's database](#snapshots-dumps-and-queries-of-an-agents-database);
 - `sandboxes list|show|archives|logs` to [read an Agent's brokered sandboxes](#reading-an-agents-sandboxes);
 - `activity status` to [read how Cloud reads an Agent's activity](#clouds-activity-reader);
+- `activity runs` to [list an Agent's runs with their model cost and total it by
+  day](#an-agents-runs-and-their-cost);
 - `sessions chains|chain-check` to [read the event-chain hashes Cloud keeps for an Agent's
   sessions and check the Agent against them](#session-chain-hashes-kept-by-cloud);
 - `compass agents|show|enroll|disable|verify|pass|passes|job|missions|findings|grants|model-runs|probe`
@@ -3152,6 +3154,56 @@ and only the cursor's event position, never the cursor. A Cloud without the rout
 with category `activity_status_unsupported`. The command reads
 `GET /v1/applications/{id}/activity/reader`; `cayu.cli._cloud_activity.read_activity_reader_status`
 reads it with any signed-in `CloudApiClient`.
+
+### An Agent's runs and their cost
+
+`cayu cloud activity runs --application NAME` lists the runs Cloud has read from an Agent,
+newest first, with each run's model cost summed over the runs it started, and totals them by
+the UTC day each run started and overall, per currency. Anyone who may see the Agent can read
+it:
+
+```bash
+cayu cloud activity runs --application my-agent
+cayu cloud activity runs --application my-agent --since 7d --total
+cayu cloud activity runs --application my-agent --session SESSION_ID
+cayu cloud activity runs --application my-agent --show failed --json
+```
+
+```text
+STARTED               SESSION    AGENT    STATUS     STEPS  TOOLS  COST
+2026-12-03 22:00:00Z  session-b  support  completed  3      2      0.50 USD
+2026-12-02 23:30:00Z  session-a  support  completed  7      4      at least 1.25 USD
+
+By UTC day the run started:
+DAY         RUNS  INCOMPLETE  COST
+2026-12-02  1     1           at least 1.25 USD
+2026-12-03  1     0           0.50 USD
+
+Total: 2 runs, at least 1.75 USD (1 runs without a complete cost)
+```
+
+A run's cost is incomplete when one of its model calls had no price. Its priced part still
+counts, and every total names how many such runs it holds and reads "at least", so a partial
+sum is never shown as the whole. Amounts are decimals, summed per currency.
+
+The command reads every page Cloud offers, up to the 100 runs a page Cloud's route allows, and
+stops early only at `--limit N` runs, printing the `--cursor` to go on from (the totals then
+say "so far"). `--show waiting|failed|person` and `--session ID` are Cloud's own filters, one
+at a time. Cloud lists the Agent's top-level runs, leaving out forks and eval trials; with
+`--session` it lists every run of that session instead, child runs included, and a run that
+another listed run started is counted once, in that run's cost. Cloud's route has no time
+range, so `--since` and `--until` (`15m`, `1h`, `2d` or ISO 8601) are applied by the CLI:
+reading stops at the first run older than `--since`, while the runs newer than `--until` are
+still read to get past them. When Cloud's reader for the Agent isn't `ready`, the output says
+so, since runs it hasn't read yet aren't listed (`cayu cloud activity status`).
+
+`--total` prints only the totals; `--json` prints the JSON envelope with `schema_version`,
+the runs as Cloud lists them, `next_cursor`, `complete` and `totals` (`runs`,
+`runs_cost_incomplete`, `cost_complete`, `cost`, `runs_within_another` and `by_day`). A Cloud
+without the route answers with category `activity_runs_unsupported`, and one that lists runs
+without their cost with `activity_runs_cost_unsupported`. The command reads
+`GET /v1/applications/{id}/activity/runs`; `cayu.cli._cloud_activity_runs.list_runs` reads it
+with any signed-in `CloudApiClient`.
 
 ### Session chain hashes kept by Cloud
 
