@@ -1,5 +1,182 @@
 # Release notes
 
+## v0.27.0
+
+Upgrade: Run `cayu storage migrate`: storage goes from revision 167 to 169,
+two additive revisions, and the compatibility floor stays 161, so a deploy can
+be rolled back to 0.26.1 by redeploying it, skipping that release's `cayu
+storage migrate`, which refuses the newer database. Server contract stays 94
+and app manifest schema stays 19; no CLI JSON `schema_version` changed. Stop
+earlier releases before starting this one on a shared workspace or temporary
+directory (see Changed). Read Breaking changes if you write a custom
+`NoticeWriter`, repeat queued on-idle messages in a resumed turn, use agent
+rechecks or knowledge check defaults, edit knowledge to settle flags, run
+`--until-idle` workers, script `cayu cloud eval runs show`, Compass or
+Compound reads or the removed `cayu cloud` commands, or register with Cayu
+Cloud.
+
+### Breaking changes
+
+- Session messages queued with `delivery_mode="on_idle"` before a new turn's
+  first model step is prepared (a run, or a resume that doesn't continue a
+  pending tool round) are delivered in that step, after the turn's own input,
+  instead of at the turn's end. Callers that copy such a message into a
+  resumed turn's input should stop, or the model reads it twice. In eval
+  scenarios a "When idle" step, and every step listed after it, waits for the
+  turn's first completed model step.
+- Knowledge checks: a confirmation lasts until what the entry rests on
+  changes, not one hour. Plain checks run at use and rest 60 seconds after a
+  confirmation (an hour on a scheduled pass); agent rechecks run only on an
+  unconfirmed entry or after a plain check sees a change. `KnowledgeChecks`
+  takes `plain_floor`, `recheck_floor` and `unwatched_floor`, a `fresh_for`
+  window now means at most that long, and `DEFAULT_KNOWLEDGE_CHECK_FRESHNESS`
+  is removed; pass `fresh_for=timedelta(hours=1)` for a one-hour window.
+  Registering more until-changed rechecks that may apply to every revision
+  than `max_concurrency` is refused.
+- An agent recheck started at use reads knowledge with the recheck agent's
+  own knowledge scope, not narrowed by the reading agent's, so its verdicts
+  can change, and readers under different member bindings no longer share a
+  run. Give the recheck agent a `knowledge_scope` no wider than the agents
+  that read its entries.
+- `NoticeWriter.raise_notice` takes `text_audience=`. A custom writer without
+  it fails with `TypeError` when an agent recheck raises a flag, and a
+  scheduled pass then fails; add the keyword. A custom `NoticeStore` must
+  keep `Notice.text_audience` beside its record.
+- A knowledge edit that changes nothing, resending identical text included,
+  succeeds with `changed: false`, writes no revision and settles no flags; it
+  used to publish a new revision. An edit that keeps the text is refused
+  while the revision has an open flag. Settle a flag with `cayu knowledge
+  confirm` or an edit that changes the text.
+- `cayu cloud eval runs show` exits 2 for an isolated run that failed, was
+  cancelled, or completed with no trial that produced a result; the output is
+  unchanged. Scripts that treat any non-zero exit as a failed read should
+  check `ok` in the `--json` output.
+- Registration with Cayu Cloud reports more knowledge entries, each with its
+  id, title, kind and the kind of author (`app`, `user`, `model` or
+  `system`): entries in stores built with `knowledge_store_for`, entries
+  people wrote, and a model's entry once a person's review approved its
+  current revision, directly or by keeping a correction of the revision
+  before it. Only `app` entries in the application's own store were
+  sent before, so more titles now reach Cayu Cloud. Pending, expired and
+  archived entries stay out, as do entries with a `user`, `session` or
+  `task` visibility; give an entry one of those visibilities to keep its
+  title in the app.
+- `cayu check --deploy` warns with `WORKER_UNTIL_IDLE_STRANDS_WORK` when a
+  `[worker]` command passes `--until-idle` but its entrypoint creates task
+  types no pause hook in the app factory creates, so `--fail-on warning` can
+  now fail; `cayu cloud deploy` doesn't block on it. `cayu cloud init` writes
+  the flag only when a pause hook creates the same task types. Create those
+  tasks from a pause hook, as `PauseTimers` does, or remove `--until-idle`.
+- `cayu cloud compass` and `cayu cloud compound` reads wait up to 60 seconds
+  for Cayu Cloud's answer while the product wakes, and a read that gets none
+  is sent again within the 2-minute starting wait, then fails with category
+  `agent_starting` and the product's code instead of `api_unavailable`.
+  Scripts that matched `api_unavailable` on those reads should match
+  `agent_starting` too. `--timeout-seconds`, when given, still bounds every
+  request.
+- Removed `cayu cloud admin system-agents`, `cayu cloud organizations
+  add-member`, and `--organization` on `cayu cloud database query` and
+  `statements`: Cayu Cloud no longer serves their routes. An Organization's
+  admins invite their own people with `cayu cloud team invite` and query
+  their own Agents' databases with `cayu cloud database query`.
+
+### Deprecations
+
+- `cayu.managed_settings.model_setting()`, deprecated in 0.19.0, and fencing
+  a claimed task mutation with only `lease_expires_at`, deprecated in 0.18.0,
+  are due for removal in the next minor release. Use
+  `CayuApp.require_model()` with `register_agent(..., model_slot=...)`, and
+  pass the claim's `claim_generation`.
+
+### Added
+
+- `cayu knowledge edit` takes `--kind`, `--metadata KEY=VALUE` and
+  `--remove-metadata KEY`, and its text is optional; `POST
+  /api/knowledge/{entry_id}/revise` takes `kind` and `metadata`. `cayu
+  knowledge show` and `GET /api/knowledge/kept/{entry_id}` say whether the
+  registry exempts the entry and which checks apply to it.
+- `cayu cloud eval runs list --release RELEASE`, with trials finished and
+  each runner's exit, and `cayu cloud compound status` names the command that
+  lists a mission's evaluations.
+- `cayu cloud compound start --title TEXT --requirement TEXT` starts a plain
+  mission without a brief file.
+- `ModelProvider.streams_requests` lets an adapter say it streams every
+  request.
+- `[tool.cayu.improvement]` takes `host_scorers` (a scorer per eval target
+  that runs in the evaluator's process, with withheld reference files) and
+  `held_out` (a sealed case split per target), both under evaluator-only
+  paths. 0.26 refuses a declaration that uses them, so remove them before
+  rolling back.
+- The bundled model catalog and price book include OpenAI's GPT-6.3 Astra.
+- `cayu new` projects with evals get a host scorer, a withheld reference
+  file and a held-out split, so an improvement mission can start on them,
+  and `cayu objectives validate` reports what a mission still needs
+  (`improvement_readiness` in `--json`; the exit status is unchanged). `cayu
+  guide improvable-agents` explains each part.
+- `CayuApp.get_sessions_cost(query, pricing)` prices every session an
+  `EventQuery` selects, with per-session totals, under the caller's access
+  bounds.
+- `cayu cloud activity runs` lists an Agent's runs with their cost, follows
+  every page, and totals cost per currency by UTC day and overall, saying
+  how many runs have an incomplete cost.
+- `cayu cloud reach grant` lets one of an Organization's Agents reach
+  another, naming the calling Agent, the controller and the agents it may
+  read, and prints the grant as `cayu cloud reach list` does.
+
+### Changed
+
+- At use, a model whose knowledge scope doesn't cover the audience recorded
+  with a flag's evidence is told the revision is flagged, with the flag's
+  title and reason, but not the evidence or a proposed correction's text.
+  People's views are unchanged.
+- An agent recheck that ends without a verdict isn't started again on the
+  same revision within `recheck_floor`.
+- The flags one knowledge check result raises take turns, at most
+  `max_concurrency` at once.
+- `cayu cloud compound start` checks a brief before sending it and names the
+  wrong field, and fills in a missing `agent_id` or `schema_version`.
+- `cayu cloud eval runs show` says when a run's runner failed and no trial
+  produced a result, with each runner's exit and missing outputs.
+- Per-path lock files (snapshots, exports, bundle containers, Docker coding
+  allocation, tree publication and workspace writes) are deleted on release,
+  so the temporary directory no longer grows with every name locked. Each
+  holder checks after locking that its file is still at the path; an earlier
+  release doesn't, so two releases must not share one workspace or temporary
+  directory at once.
+- The worker `--until-idle` check follows an entrypoint bound under another
+  name or imported from another project module. An entrypoint it can't
+  read is reported as `WORKER_UNTIL_IDLE_UNVERIFIED` (information) instead
+  of `WORKER_UNTIL_IDLE_UNSUPPORTED`, and `cayu cloud init` leaves the flag
+  out and says why.
+- `load_activation_receipt` on a bound knowledge store accepts the store's
+  review scope, as entry, chunk and evidence reads already do; a caller
+  passing the bound scope or none reads as before.
+- `LocalArtifactStore` documents that its locks hold only on one machine,
+  and `cayu check --deploy` reports `LOCAL_ARTIFACT_STORE_ACROSS_MACHINES`
+  (information) when `cayu-cloud.toml` runs the app in several containers
+  sharing `/data`; use `S3ArtifactStore` there.
+- Refreshed the bundled model catalog and price data.
+
+### Fixed
+
+- A compaction call that the provider's HTTP response refused before any
+  stream output is recorded with zero usage, so a budget that refuses
+  unpriced steps no longer stops its whole scope. This covers 400, 401, 402,
+  403, 404 and 429 on a streamed request from an adapter that reports where
+  the error came from.
+- The publication children `cayu doctor` starts no longer import the
+  application and its stores, and its staging cleanup child imports only the
+  standard library, so support bundles publish and clean up within their
+  deadlines.
+- `cayu doctor`'s worker limit starts when the worker has finished importing
+  the checks, so a busy machine no longer fails a healthy project's bundle.
+  Startup has its own bound equal to the worker limit, so the command's own
+  deadline can reach 60 seconds after it starts counting, where it was 40.
+- Two PostgreSQL knowledge store tests turn off pgvector's iterative HNSW
+  scans, so they keep their premise on pgvector 1.0.
+- Runner workspace branch operations send their guest program on stdin, so
+  they no longer exceed the Docker runner's command argument limit.
+
 ## v0.26.1
 
 Upgrade: No migration or configuration change is needed when moving from

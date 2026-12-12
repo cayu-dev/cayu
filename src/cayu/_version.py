@@ -9,7 +9,7 @@ def package_version() -> str:
     try:
         return version("cayu")
     except PackageNotFoundError:
-        return "0.26.1"
+        return "0.27.0"
 
 
 __version__ = package_version()
