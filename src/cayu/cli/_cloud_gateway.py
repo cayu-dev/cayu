@@ -20,6 +20,8 @@ serves when its operator turns it on (with WorkOS or OIDC sign-in):
 - `usage` reads an Agent's settled requests and spend (`/v1/gateway/agents/{id}/usage`),
   one request (`/v1/gateway/requests/{id}`), and the Organization's month
   (`_cloud_gateway_month`).
+  `usage agent-month` reads Cloud's sum of one UTC month of an Agent's requests per day and
+  per model (`/v1/gateway/agents/{id}/usage/summary`).
 
 Organization admins manage everything. Personal keys (a developer's own, within an admin's
 allowance) exist only where the install offers them (`/v1/me`'s
@@ -43,7 +45,7 @@ from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_api_keys import new_private_file, write_private_file
-from cayu.cli._cloud_gateway_month import add_month_parser, month_usage
+from cayu.cli._cloud_gateway_month import add_month_parser, month_argument, month_usage
 from cayu.cli._cloud_gateway_timezone import (
     TimezoneRefused,
     add_timezone_parser,
@@ -130,6 +132,12 @@ _FORBIDDEN = {
         "but not made, rotated or restricted here."
     ),
 }
+# An install from before the Agent's month summary has no route for it.
+AGENT_MONTH_UNAVAILABLE = (
+    "This Cayu Cloud doesn't have an Agent's monthly usage summary yet. `cayu cloud gateway "
+    "usage agent --application APP --since YYYY-MM-01T00:00:00Z` lists the Agent's requests "
+    "instead."
+)
 NO_MODELS_NEXT = "Choose them with `cayu cloud gateway models set --model MODEL`."
 # What to do next after a Gateway refusal whose own message stays as it is.
 _NEXT_STEPS = {
@@ -446,6 +454,25 @@ def _add_usage_parser(areas: argparse._SubParsersAction[argparse.ArgumentParser]
     )
     _add_json_argument(agent)
     agent.set_defaults(_cloud_render=render_usage)
+
+    agent_month = actions.add_parser(
+        "agent-month",
+        help="An Agent's requests and spend for one month, per day and per model.",
+        description=(
+            "Sum one UTC month of the Agent's settled requests and their cost, per day and per "
+            "model. Cloud reads a bounded number of requests for one summary; past that the "
+            "totals are partial and the command says so."
+        ),
+    )
+    agent_month.add_argument("--application", required=True, help=APPLICATION_HELP)
+    agent_month.add_argument(
+        "month",
+        nargs="?",
+        type=month_argument,
+        help="The UTC month as YYYY-MM, such as 2026-11 (default: the current UTC month).",
+    )
+    _add_json_argument(agent_month)
+    agent_month.set_defaults(_cloud_render=render_agent_month)
 
     request = actions.add_parser(
         "request",
@@ -1693,6 +1720,25 @@ def _summed(
     return summed
 
 
+def _agent_month(
+    arguments: argparse.Namespace, client: CloudApiClient, agent: str | None
+) -> dict[str, Any]:
+    assert agent is not None
+    path = f"{_AGENTS}/{quote(agent, safe='')}/usage/summary"
+    month = arguments.month or datetime.now(UTC).strftime("%Y-%m")
+    try:
+        return client.request("GET", path, query={"month": month})
+    except CloudApiError as exc:
+        if not _route_missing(exc):
+            raise
+        # Cloud refuses an Agent that isn't the Organization's with 403, never 404, so a
+        # missing route is Gateway management turned off or an install older than the summary.
+        explained = _explained(exc, client, _USAGE_FLAG)
+        if explained is not exc:
+            raise explained from None
+        raise _error("gateway_usage_summary_unavailable", AGENT_MONTH_UNAVAILABLE) from None
+
+
 def _request(arguments: argparse.Namespace, client: CloudApiClient, _: str | None) -> Any:
     path = f"{_REQUESTS}/{quote(arguments.request_id, safe='')}"
     return client.request("GET", f"{path}/evidence" if arguments.evidence else path)
@@ -1757,6 +1803,7 @@ _ACTIONS: dict[tuple[str, str], tuple[_Action, str]] = {
     ("timezone", "show"): (_show_timezone, _POLICY_FLAG),
     ("timezone", "set"): (_set_timezone, _POLICY_FLAG),
     ("usage", "agent"): (_agent_usage, _USAGE_FLAG),
+    ("usage", "agent-month"): (_agent_month, _USAGE_FLAG),
     ("usage", "request"): (_request, _KEYS_FLAG),
 }
 
@@ -1912,6 +1959,38 @@ def render_usage(outcome: Mapping[str, Any]) -> str:
             "--cursor below."
         )
     return "\n".join([*lines, *_next_page(result)])
+
+
+def render_agent_month(outcome: Mapping[str, Any]) -> str:
+    result = outcome["result"]
+    lines = [
+        f"Agent {_cell(result.get('agent_id'))}, {_cell(result.get('month'))} (UTC): "
+        f"{_cell(result.get('requests'))} settled requests, "
+        f"{nano_to_dollars(result.get('customer_cost_nano_usd'))}"
+    ]
+    if result.get("complete") is False:
+        lines.append(
+            "Partial: the Agent has more settled requests this month than one summary reads, "
+            "so these totals leave some out. `usage agent` with --since and --until lists the "
+            "month's requests."
+        )
+    for header, key, rows in (
+        ("DAY", "day", result.get("by_day") or []),
+        ("MODEL", "model_id", result.get("by_model") or []),
+    ):
+        lines.append("")
+        lines += _table(
+            (header, "REQUESTS", "COST"),
+            [
+                (
+                    _cell(row.get(key)),
+                    _cell(row.get("requests")),
+                    nano_to_dollars(row.get("customer_cost_nano_usd")),
+                )
+                for row in rows
+            ],
+        )
+    return "\n".join(lines)
 
 
 def _next_page(result: Mapping[str, Any]) -> list[str]:

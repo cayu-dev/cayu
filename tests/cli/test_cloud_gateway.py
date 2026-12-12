@@ -1950,3 +1950,154 @@ def test_usage_totals_say_they_are_partial_when_pages_remain(
     assert code == 0
     assert output["result"]["complete"] is False
     assert output["result"]["next_cursor"] == "c" * 64
+
+
+_SUMMARY = "/v1/gateway/agents/my-agent/usage/summary"
+
+
+def _summary(month: str = "2026-10", *, complete: bool = True) -> dict[str, Any]:
+    return {
+        "organization_id": "org_1",
+        "agent_id": "my-agent",
+        "month": month,
+        "requests": 3,
+        "customer_cost_nano_usd": 420_000_000,
+        "currency": "USD",
+        "by_day": [
+            {"day": "2026-10-02", "requests": 1, "customer_cost_nano_usd": 20_000_000},
+            {"day": "2026-10-05", "requests": 2, "customer_cost_nano_usd": 400_000_000},
+        ],
+        "by_model": [
+            {"model_id": "claude-haiku", "requests": 3, "customer_cost_nano_usd": 420_000_000}
+        ],
+        "complete": complete,
+    }
+
+
+def test_usage_agent_month_reads_the_agents_month_summary(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", f"{_SUMMARY}?month=2026-10"): httpx.Response(200, json=_summary()),
+        }
+    )
+
+    code, output = _run(
+        ["usage", "agent-month", "--application", "my-agent", "2026-10", "--json"], capsys
+    )
+
+    assert (code, output["operation"], output["result"]) == (
+        0,
+        "gateway.usage.agent-month",
+        _summary(),
+    )
+    assert fake.requests[-1].url.raw_path.decode() == f"{_SUMMARY}?month=2026-10"
+
+    arguments = ["cloud", "gateway", "usage", "agent-month", "--application", "my-agent"]
+    assert main([*arguments, "2026-10"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "Agent my-agent, 2026-10 (UTC): 3 settled requests, $0.42"
+    assert not any(line.startswith("Partial") for line in lines)
+    assert lines[2].split() == ["DAY", "REQUESTS", "COST"]
+    assert lines[3].split() == ["2026-10-02", "1", "$0.02"]
+    assert ["MODEL", "REQUESTS", "COST"] in [line.split() for line in lines]
+    assert lines[-1].split() == ["claude-haiku", "3", "$0.42"]
+    assert len(fake.requests) == 4
+
+
+def test_usage_agent_month_defaults_to_the_current_utc_month(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from datetime import UTC, datetime
+
+    month = datetime.now(UTC).strftime("%Y-%m")
+    fake = cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", f"{_SUMMARY}?month={month}"): httpx.Response(200, json=_summary(month)),
+        }
+    )
+
+    code, output = _run(["usage", "agent-month", "--application", "my-agent", "--json"], capsys)
+
+    assert code == 0, output
+    assert output["result"]["month"] == month
+    assert len(fake.requests) == 2
+
+
+def test_usage_agent_month_refuses_a_month_that_is_not_yyyy_mm(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({})
+
+    code, output = _run(["usage", "agent-month", "--application", "my-agent", "2026-13"], capsys)
+
+    assert code != 0
+    assert output["error"]["category"] == "invalid_input"
+    assert "YYYY-MM" in output["error"]["message"]
+    assert fake.requests == []
+
+
+def test_usage_agent_month_says_when_the_summary_is_partial(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", f"{_SUMMARY}?month=2026-10"): httpx.Response(
+                200, json=_summary(complete=False)
+            ),
+        }
+    )
+
+    arguments = ["cloud", "gateway", "usage", "agent-month", "--application", "my-agent"]
+    assert main([*arguments, "2026-10"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1].startswith("Partial: the Agent has more settled requests this month")
+
+
+@pytest.mark.parametrize(
+    ("identity", "category"),
+    [
+        (_IDENTITY, "gateway_usage_summary_unavailable"),
+        ({**_IDENTITY, "gateway_keys_available": False}, "gateway_management_off"),
+        ({"organization_id": "org_1"}, "gateway_management_unavailable"),
+    ],
+)
+def test_usage_agent_month_on_an_install_without_the_summary_says_so(
+    cloud, capsys: pytest.CaptureFixture[str], identity: dict[str, Any], category: str
+) -> None:
+    cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", f"{_SUMMARY}?month=2026-10"): httpx.Response(404, json={"detail": "Not Found"}),
+            ("GET", _ME): httpx.Response(200, json=identity),
+        }
+    )
+
+    code, output = _run(["usage", "agent-month", "--application", "my-agent", "2026-10"], capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == category
+    assert "HTTP 404" not in output["error"]["message"]
+
+
+def test_usage_agent_month_keeps_clouds_refusal_for_an_agent_it_wont_show(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", f"{_SUMMARY}?month=2026-10"): _refusal(
+                403, "forbidden", "The requested inference operation is not permitted."
+            ),
+        }
+    )
+
+    code, output = _run(["usage", "agent-month", "--application", "my-agent", "2026-10"], capsys)
+
+    assert code != 0
+    assert output["error"]["code"] == "forbidden"
+    assert "Organization admin" in output["error"]["message"]

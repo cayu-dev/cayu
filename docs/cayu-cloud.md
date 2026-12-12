@@ -3629,6 +3629,7 @@ cayu cloud gateway usage agent --application my-agent
 cayu cloud gateway usage agent --application my-agent --since 2026-11-01T00:00:00Z
 cayu cloud gateway usage request REQUEST_ID
 cayu cloud gateway usage month 2026-10
+cayu cloud gateway usage agent-month --application my-agent 2026-10
 ```
 
 `usage agent` lists the Agent's settled requests with their cost, and totals by model, model
@@ -3639,6 +3640,13 @@ only so far: `complete` is false, the text says "Total so far", and `--cursor` g
 evaluation's requests, made with its own key, count apart as `by_evaluation`; Cloud gives them
 no times, so in a time window they still cover every page read (`evaluations_windowed: false`). `usage request` shows one request (`X-Cayu-Request-Id`) and its
 settlement, or with `--evidence` its retained evidence.
+
+`usage agent-month` is one Agent's settled requests and cost for one UTC calendar month
+(`YYYY-MM`, the current month by default), summed per day and per model
+(`GET /v1/gateway/agents/{id}/usage/summary`). Cloud reads a bounded number of the month's
+requests for one summary; when the Agent has more, `complete` is false, the totals leave some
+out, and the text says so (`usage agent` with `--since` and `--until` lists them). An install
+older than the summary answers `gateway_usage_summary_unavailable`.
 
 A platform administrator reads every Organization's month at once with `cayu cloud admin
 gateway usage` ([Platform administration](#platform-administration)).
