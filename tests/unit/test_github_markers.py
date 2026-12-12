@@ -496,9 +496,11 @@ def test_an_issue_is_filed_once_through_the_issues_listing(fakes: Fakes) -> None
     assert all(not call.path.startswith("/search") for call in fake.requests)
 
 
-def test_an_old_untouched_issue_is_still_found(fakes: Fakes) -> None:
+def test_an_old_untouched_issue_is_still_found(fakes: Fakes, now: list[datetime]) -> None:
     fake = fakes(BOT)
-    month_ago = datetime.now(UTC) - timedelta(days=30)
+    # A month before the fakes' clock, not the real one: an issue made after the fakes'
+    # clock is not listed yet, so the real clock stops this test a month after that date.
+    month_ago = now[0] - timedelta(days=30)
     body = github.with_marker("Filed long ago", github.Marker("bot/finding/f1"))
     old = fake.add_issue(
         REPO, body=body, author=BOT, labels=[LABEL], created_at=month_ago, updated_at=month_ago
