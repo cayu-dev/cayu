@@ -344,14 +344,18 @@ def test_until_idle_for_a_worker_that_does_not_support_it_is_a_warning(tmp_path:
     assert _wake_codes(project, "cayu worker keeper --until-idle") == [
         ("WORKER_UNTIL_IDLE_UNSUPPORTED", "warning")
     ]
-    # An entrypoint outside the project can't be read, so it isn't reported.
+    # An entrypoint outside the project can't be read, so the check can't tell.
     (project / "pyproject.toml").write_text(
         (project / "pyproject.toml")
         .read_text()
         .replace(f'"{_MODULE}:run_keeper"', '"cayu.tasks:run_task_worker"'),
         encoding="utf-8",
     )
-    assert _wake_codes(project, "cayu worker keeper --until-idle") == []
+    assert worker_supports_until_idle(project, "cayu.tasks:run_task_worker") is None
+    assert _wake_codes(project, "cayu worker keeper --until-idle") == [
+        ("WORKER_UNTIL_IDLE_UNVERIFIED", "info")
+    ]
+    assert _wake_codes(project, "cayu worker keeper") == []
 
 
 def test_check_deploy_reports_a_worker_cloud_could_start_only_when_work_is_due(
@@ -396,7 +400,7 @@ _SWEEPING_WORKER = (
     .replace(
         "def _run(app, stop):\n",
         "async def _sweep(app):\n"
-        "    await app.create_task(TaskCreate(task_type='timer', payload={}))\n\n\n"
+        "    await app.create_task(TaskCreate(type='timer', payload={}))\n\n\n"
         "def _run(app, stop):\n",
     )
     .replace(
@@ -409,7 +413,7 @@ _PAUSE_HOOK = """
 
 class PauseTimers:
     async def after_session_interrupted(self, context):
-        await context.create_task(TaskCreate(task_type='timer', payload={}))
+        await context.create_task(TaskCreate(type='timer', payload={}))
 """
 
 
@@ -449,3 +453,129 @@ def test_a_worker_that_creates_its_own_tasks_fits_until_idle_only_with_a_pause_h
         encoding="utf-8",
     )
     assert until_idle_fit(imported, "app:build_app", target) == "fits"
+
+
+def test_a_hand_set_flag_on_a_worker_whose_tasks_no_pause_creates_is_a_warning(
+    tmp_path: Path,
+) -> None:
+    project = _project(tmp_path / "sweeps", source=_SWEEPING_WORKER)
+    assert _wake_codes(project, "cayu worker keeper --until-idle") == [
+        ("WORKER_UNTIL_IDLE_STRANDS_WORK", "warning")
+    ]
+    # A pause hook that creates tasks of another type doesn't create these.
+    other = _project(
+        tmp_path / "other",
+        source=(_SWEEPING_WORKER + _PAUSE_HOOK.replace("type='timer'", "type='notice'")).replace(
+            "    return app\n", "    app.hooks = (PauseTimers(),)\n    return app\n"
+        ),
+    )
+    assert until_idle_fit(other, f"{_MODULE}:build_app", f"{_MODULE}:run_keeper") == (
+        "creates-own-tasks"
+    )
+    assert _wake_codes(other, "cayu worker keeper --until-idle") == [
+        ("WORKER_UNTIL_IDLE_STRANDS_WORK", "warning")
+    ]
+
+
+def test_the_types_compared_are_the_values_module_constants_bind(tmp_path: Path) -> None:
+    # The sweep and the hook name the type through constants of different modules.
+    project = _project(
+        tmp_path,
+        source=_SWEEPING_WORKER.replace("type='timer'", "type=TIMER").replace(
+            "from cayu.tasks import ", "from kinds import TIMER\nfrom cayu.tasks import "
+        ),
+    )
+    (project / "kinds.py").write_text("TIMER = 'timer'\n", encoding="utf-8")
+    (project / "hooks.py").write_text(
+        "from cayu.tasks import TaskCreate\n" + _PAUSE_HOOK, encoding="utf-8"
+    )
+    (project / "app.py").write_text(
+        f"from hooks import PauseTimers\nfrom {_MODULE} import build_app as _build\n\n\n"
+        "def build_app():\n    app = _build()\n    app.hooks = (PauseTimers(),)\n    return app\n",
+        encoding="utf-8",
+    )
+    assert until_idle_fit(project, "app:build_app", f"{_MODULE}:run_keeper") == "fits"
+
+
+def test_an_entrypoint_bound_under_another_name_is_followed(tmp_path: Path) -> None:
+    project = _project(tmp_path, source=_UNTIL_IDLE_WORKER)
+    (project / "pyproject.toml").write_text(
+        (project / "pyproject.toml")
+        .read_text()
+        .replace(f'"{_MODULE}:run_keeper"', '"workers.entry:run"'),
+        encoding="utf-8",
+    )
+    package = project / "workers"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        f"from {_MODULE} import run_keeper as run_all\n", encoding="utf-8"
+    )
+    # A relative import of the package, then a top-level alias.
+    (package / "entry.py").write_text("from . import run_all\n\nrun = run_all\n", encoding="utf-8")
+    assert worker_supports_until_idle(project, "workers.entry:run")
+    assert until_idle_fit(project, None, "workers.entry:run") == "fits"
+    assert _wake_codes(project, "cayu worker keeper --until-idle") == []
+    assert _wake_codes(project, "cayu worker keeper") == [("WORKER_RUNS_CONTINUOUSLY", "info")]
+
+    # One a call builds can't be read: the check says it can't tell.
+    (package / "entry.py").write_text(
+        "from . import run_all\n\nrun = make(run_all)\n", encoding="utf-8"
+    )
+    assert worker_supports_until_idle(project, "workers.entry:run") is None
+    assert until_idle_fit(project, None, "workers.entry:run") == "unknown"
+    (finding,) = worker_wake_findings(project, "cayu worker keeper --until-idle")
+    assert finding.code == "WORKER_UNTIL_IDLE_UNVERIFIED"
+    assert finding.message.startswith("Can't tell whether worker 'keeper'")
+
+
+def test_a_hook_whose_task_types_cant_be_read_counts_as_creating_them(tmp_path: Path) -> None:
+    hook = (
+        "\n\nclass PauseTimers:\n"
+        "    async def after_session_interrupted(self, context):\n"
+        "        for request in self._requests():\n"
+        "            await context.create_task(request)\n\n"
+        "    def _requests(self):\n"
+        "        return [TaskCreate(type='timer', payload={})]\n"
+    )
+    project = _project(
+        tmp_path,
+        source=(_SWEEPING_WORKER + hook).replace(
+            "    return app\n", "    app.hooks = (PauseTimers(),)\n    return app\n"
+        ),
+    )
+    assert until_idle_fit(project, f"{_MODULE}:build_app", f"{_MODULE}:run_keeper") == "fits"
+
+
+def test_a_function_local_import_does_not_rebind_the_module_name(tmp_path: Path) -> None:
+    (tmp_path / "continuous.py").write_text(
+        "async def run(app, stop):\n    await stop.wait()\n", encoding="utf-8"
+    )
+    (tmp_path / "timers.py").write_text(
+        "from cayu.tasks import run_task_worker_until_idle, worker_until_idle_requested\n\n\n"
+        "async def run(app, stop):\n"
+        "    if worker_until_idle_requested():\n"
+        "        return await run_task_worker_until_idle(app, app.task_store, None, stop=stop)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "entry.py").write_text(
+        "from continuous import run\n\n\ndef other():\n    from timers import run\n    return run\n",
+        encoding="utf-8",
+    )
+    assert worker_supports_until_idle(tmp_path, "entry:run") is False
+    assert until_idle_fit(tmp_path, None, "entry:run") == "unsupported"
+
+
+def test_the_definition_python_binds_is_read_after_overload_stubs(tmp_path: Path) -> None:
+    (tmp_path / "w.py").write_text(
+        "from typing import overload\n"
+        "from cayu.tasks import run_task_worker_until_idle, worker_until_idle_requested\n\n\n"
+        "@overload\ndef helper(app: int, stop: int) -> int: ...\n"
+        "@overload\ndef helper(app: str, stop: str) -> str: ...\n"
+        "def helper(app, stop):\n"
+        "    if worker_until_idle_requested():\n"
+        "        return run_task_worker_until_idle(app, app.task_store, None, stop=stop)\n\n\n"
+        "async def run(app, stop):\n    return await helper(app, stop)\n",
+        encoding="utf-8",
+    )
+    assert worker_supports_until_idle(tmp_path, "w:run")
+    assert until_idle_fit(tmp_path, None, "w:run") == "fits"

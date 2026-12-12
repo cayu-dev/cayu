@@ -258,9 +258,10 @@ the preset's `operations/timers.py` runs as `cayu worker timers`. Where no
 process can stay up, `cayu worker timers --until-idle` runs the due timers, exits
 and prints one JSON line with `next_available_at`, the time to start it again;
 an entrypoint supports the flag by returning `run_task_worker_until_idle(...)`
-when `worker_until_idle_requested()` is true. The preset creates timers in its
-sweep, so a run only sees pauses that exist when it starts: also start the
-worker after a session pauses, and `ABANDONED_AFTER` after one stalls.
+when `worker_until_idle_requested()` is true. The preset's `PauseTimers` hook
+creates a pause's timers in whichever process the session pauses, so the
+store's next due time covers them; a session whose process died mid-turn waits
+for the next run's sweep.
 Deep guide: [task scheduling](https://github.com/cayu-dev/cayu/blob/main/docs/task-scheduling.md).
 
 For the agent itself to wait, register `SleepUntilTool()`. The session sleeps with

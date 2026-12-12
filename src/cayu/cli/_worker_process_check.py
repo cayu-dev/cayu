@@ -11,7 +11,8 @@ reports a worker that would refuse to start. `cayu check --deploy` runs it on th
 :func:`worker_supports_until_idle` reads the same source to tell whether the entrypoint
 answers `--until-idle`, the form Cayu Cloud starts only when work is due: `cayu cloud
 init` writes the flag for such a worker, and :func:`worker_wake_findings` reports a
-command that leaves it out or uses it for an entrypoint that doesn't answer it.
+command that leaves it out, uses it for an entrypoint that doesn't answer it, or uses
+it where :func:`until_idle_fit` finds work no task would start the worker for.
 :func:`until_idle_fit` adds what the flag also needs: work the worker creates as tasks
 itself must also be created where it arises, or no task is due to start the worker.
 """
@@ -20,9 +21,10 @@ from __future__ import annotations
 
 import ast
 import shlex
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeGuard
 
 from cayu.cli.project import ProjectError
 from cayu.cli.worker import (
@@ -49,7 +51,8 @@ _TASK_REQUEST = "TaskCreate"
 _PAUSE_EVENT = "after_session_interrupted"
 _CREATE_TASK = "create_task"
 
-UntilIdleFit = Literal["fits", "unsupported", "creates-own-tasks"]
+UntilIdleFit = Literal["fits", "unsupported", "unknown", "creates-own-tasks"]
+_Function = ast.FunctionDef | ast.AsyncFunctionDef
 
 
 def is_cayu_worker_command(command: str | None) -> bool:
@@ -122,8 +125,10 @@ def worker_wake_findings(
 
     A command without `--until-idle` for a worker :func:`until_idle_fit` finds fit for
     it is reported as information, since a worker may have to run all the time. A
-    command with the flag whose entrypoint, a module of the project, doesn't visibly
-    answer it is a warning: each run would fail. An invalid command is left to :func:`worker_command_findings`.
+    command with the flag is a warning when the entrypoint doesn't answer it (each run
+    would fail) or creates tasks itself that no pause creates (that work would wait),
+    and information when the check can't read the entrypoint to tell. An invalid
+    command is left to :func:`worker_command_findings`.
     """
 
     if not is_cayu_worker_command(command):
@@ -134,18 +139,19 @@ def worker_wake_findings(
     except (ProjectError, WorkerError):
         return ()
     target = project.worker_target
-    supported = worker_supports_until_idle(project.root, target)
-    fits = until_idle_fit(project.root, project.factory_target, target) == "fits"
-    if not args.until_idle and fits:
+    fit = until_idle_fit(project.root, project.factory_target, target)
+    worker = f"worker {args.name!r} ({target})"
+    if not args.until_idle:
+        if fit != "fits":
+            return ()
         return (
             _finding(
                 "WORKER_RUNS_CONTINUOUSLY",
                 severity=DiagnosticSeverity.INFO,
                 path=path,
                 message=(
-                    f"`{command}` runs all the time, though worker {args.name!r} "
-                    f"({target}) supports --until-idle, with which Cayu Cloud starts it "
-                    "only when work is due."
+                    f"`{command}` runs all the time, though {worker} supports --until-idle, "
+                    "with which Cayu Cloud starts it only when work is due."
                 ),
                 hint=(
                     f"Add --until-idle to the command (`{shlex.join(('cayu', 'worker', args.name))} "
@@ -154,26 +160,62 @@ def worker_wake_findings(
                 anchor="worker-runs-continuously",
             ),
         )
-    if (
-        args.until_idle
-        and not supported
-        and _module_source(project.root, target.partition(":")[0].strip()) is not None
-    ):
+    if fit == "unsupported":
         return (
             _finding(
                 "WORKER_UNTIL_IDLE_UNSUPPORTED",
                 severity=DiagnosticSeverity.WARNING,
                 path=path,
                 message=(
-                    f"`{command}` asks for a run until idle, but worker {args.name!r} "
-                    f"({target}) doesn't use worker_until_idle_requested and "
-                    "run_task_worker_until_idle, so each run would fail."
+                    f"`{command}` asks for a run until idle, but {worker} doesn't use "
+                    "worker_until_idle_requested and run_task_worker_until_idle, so each "
+                    "run would fail."
                 ),
                 hint=(
                     "When worker_until_idle_requested() is true, return the result of "
                     "run_task_worker_until_idle from the entrypoint, or remove --until-idle."
                 ),
                 anchor="worker-until-idle-unsupported",
+            ),
+        )
+    if fit == "unknown":
+        return (
+            _finding(
+                "WORKER_UNTIL_IDLE_UNVERIFIED",
+                severity=DiagnosticSeverity.INFO,
+                path=path,
+                message=(
+                    f"Can't tell whether {worker} supports --until-idle: its entrypoint "
+                    "isn't a function defined in the project's source, so the check can't "
+                    "read it."
+                ),
+                hint=(
+                    f"Run `{shlex.join(('cayu', 'worker', args.name))} --until-idle` once: "
+                    "an entrypoint that doesn't support the flag fails at once and says so."
+                ),
+                anchor="worker-until-idle-unverified",
+            ),
+        )
+    if fit == "creates-own-tasks":
+        return (
+            _finding(
+                "WORKER_UNTIL_IDLE_STRANDS_WORK",
+                severity=DiagnosticSeverity.WARNING,
+                path=path,
+                message=(
+                    f"`{command}` runs {worker} until idle, but its entrypoint creates "
+                    "tasks itself when it runs (it builds a TaskCreate), and no runtime "
+                    "hook built in the app factory creates tasks of the same type when a "
+                    "session pauses. Cayu Cloud starts the worker only when a task is "
+                    "due, so the work those tasks are for waits until something else "
+                    "starts it."
+                ),
+                hint=(
+                    "Create the tasks where the work arises, as the long-running preset's "
+                    "PauseTimers does from after_session_interrupted, or remove "
+                    "--until-idle so the worker keeps running."
+                ),
+                anchor="worker-until-idle-strands-work",
             ),
         )
     return ()
@@ -232,98 +274,267 @@ def _passes_single_process_option(root: Path, target: str) -> str | None:
     return None
 
 
-def worker_supports_until_idle(root: Path, target: str) -> bool:
+def worker_supports_until_idle(root: Path, target: str) -> bool | None:
     """Whether the entrypoint ``target`` (``module:function``) answers `--until-idle`.
 
-    It does when the entrypoint, or a function of its module it calls by name, uses
-    both ``worker_until_idle_requested`` and ``run_task_worker_until_idle``. Only the
-    project's own module is read, without importing it, and an entrypoint that isn't
-    defined there (imported or assigned another name) doesn't count, since the other
-    functions of the module say nothing about it.
+    It does when the entrypoint, or a project function it calls by name, uses both
+    ``worker_until_idle_requested`` and ``run_task_worker_until_idle``. The project's
+    own modules are read without importing them, and an entrypoint bound under another
+    name (``run = run_timers``, or imported from another module of the project) is
+    followed to its definition. ``None``: the check can't tell, because the entrypoint
+    isn't a function defined in the project's source, such as one from a library or
+    one a call builds.
     """
 
-    nodes = _located_entrypoint_nodes(root, target)
-    used = {name for node in nodes for name in _used_name(node)}
-    return used >= _UNTIL_IDLE_NAMES
+    return _until_idle_support(_Sources(root), target)[0]
 
 
 def until_idle_fit(root: Path, factory_target: str | None, target: str) -> UntilIdleFit:
     """Whether Cayu Cloud can run the worker ``target`` with `--until-idle`.
 
     Cloud starts such a worker only when a task in the store is due. ``"unsupported"``:
-    the entrypoint doesn't answer the flag (:func:`worker_supports_until_idle`).
-    ``"creates-own-tasks"``: the entrypoint, or a function of its module it calls by
-    name, builds a ``TaskCreate``, so it creates tasks itself when it runs, such as
-    timers for the pauses a sweep finds, and nothing shows that they are also created
-    where the work arises: run until idle, it would start only for tasks that already
-    exist. A runtime hook that the app factory (``factory_target``) constructs, whose
+    the entrypoint doesn't answer the flag (:func:`worker_supports_until_idle`);
+    ``"unknown"``: the check can't read the entrypoint to tell.
+    ``"creates-own-tasks"``: the entrypoint, or a project function it calls by name,
+    builds a ``TaskCreate``, so it creates tasks itself when it runs, such as timers for
+    the pauses a sweep finds, and nothing shows that they are also created where the
+    work arises: run until idle, it would start only for tasks that already exist. A
+    runtime hook that the app factory (``factory_target``) constructs, whose
     ``after_session_interrupted`` creates tasks through its context, creates them when
-    a session pauses, so the worker then fits. ``"fits"`` otherwise. Only the project's
-    own modules are read, without importing them: the entrypoint's, the factory's and
-    those the factory imports the hook from.
+    a session pauses, so the worker fits once that hook creates every task ``type`` the
+    entrypoint does, or creates tasks whose types the check can't read. ``"fits"`` otherwise. Only the project's own modules are read,
+    without importing them.
     """
 
-    if not worker_supports_until_idle(root, target):
+    sources = _Sources(root)
+    supported, nodes = _until_idle_support(sources, target)
+    if supported is None:
+        return "unknown"
+    if not supported:
         return "unsupported"
-    nodes = _located_entrypoint_nodes(root, target)
-    creates_tasks = any(
-        isinstance(node, ast.Call) and _TASK_REQUEST in _used_name(node.func) for node in nodes
-    )
-    if creates_tasks and not _pause_creates_tasks(root, factory_target):
+    created = {_task_type(sources, source, node) for source, node in nodes if _builds_task(node)}
+    if not created:
+        return "fits"
+    covered = _pause_task_types(sources, factory_target)
+    if covered is not None and not created <= covered:
         return "creates-own-tasks"
     return "fits"
 
 
-def _located_entrypoint_nodes(root: Path, target: str) -> list[ast.AST]:
-    """The nodes of the entrypoint and the module functions it calls by name, or none
-    when the entrypoint isn't defined in its module."""
+def _until_idle_support(
+    sources: _Sources, target: str
+) -> tuple[bool | None, list[tuple[_Source, ast.AST]]]:
+    module, _, function = target.partition(":")
+    found = sources.lookup(module.strip(), function.strip())
+    if found is None:
+        return None, []
+    source, entry = found
+    if not isinstance(entry, _Function):
+        return None, []
+    nodes = sources.reachable(source, entry)
+    used = {name for _source, node in nodes for name in _used_name(node)}
+    return used >= _UNTIL_IDLE_NAMES, nodes
 
-    source = _module_source(root, target.partition(":")[0].strip())
-    if source is None:
-        return []
-    nodes, _constants = _entrypoint_nodes(source, target)
-    if not nodes or isinstance(nodes[0], ast.Module):
-        return []
+
+@dataclass(frozen=True)
+class _Source:
+    """One parsed module of the project and the names it binds at top level."""
+
+    name: str
+    # The package a relative import counts from: the module itself for a package's
+    # __init__.py.
+    package: tuple[str, ...]
+    tree: ast.Module
+    constants: dict[str, ast.expr]
+    # Each name a top-level `from module import name` binds, with the absolute module
+    # and the name there.
+    imported: dict[str, tuple[str, str]]
+
+    def imports_in(self, function: ast.AST) -> dict[str, tuple[str, str]]:
+        """The names the `from` imports inside ``function`` bind there."""
+
+        return _from_imports(self.package, ast.walk(function))
+
+
+class _Sources:
+    """The project's modules, read once each, without importing them."""
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+        self._read: dict[str, _Source | None] = {}
+
+    def module(self, name: str) -> _Source | None:
+        if name not in self._read:
+            path = _module_source(self._root, name)
+            tree = None if path is None else _parse(path)
+            parts = tuple(name.split("."))
+            package = parts if path is not None and path.name == "__init__.py" else parts[:-1]
+            self._read[name] = (
+                None
+                if tree is None
+                else _Source(
+                    name=name,
+                    package=package,
+                    tree=tree,
+                    constants=_module_constants(tree),
+                    imported=_from_imports(package, _module_level(tree)),
+                )
+            )
+        return self._read[name]
+
+    def lookup(
+        self, module: str, name: str, local: Mapping[str, tuple[str, str]] | None = None
+    ) -> tuple[_Source, ast.AST] | None:
+        """Where ``name``, as ``module`` binds it, is defined: a top-level function,
+        class or constant's value, following imports from project modules and
+        top-level aliases (``run = run_timers``). ``local``: the imports of the
+        function the name is used in, which bind it there first."""
+
+        if local is not None and name in local:
+            module, name = local[name]
+        seen: set[tuple[str, str]] = set()
+        while (module, name) not in seen:
+            seen.add((module, name))
+            source = self.module(module)
+            if source is None:
+                return None
+            # The last definition is the one Python binds, as after @overload stubs.
+            for statement in reversed(source.tree.body):
+                if (
+                    isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                    and statement.name == name
+                ):
+                    return source, statement
+            value = source.constants.get(name)
+            if isinstance(value, ast.Name):
+                name = value.id
+            elif value is not None:
+                return source, value
+            elif name in source.imported:
+                module, name = source.imported[name]
+            else:
+                return None
+        return None
+
+    def reachable(self, source: _Source, start: _Function) -> list[tuple[_Source, ast.AST]]:
+        """Every node of ``start`` and of the project functions it calls by name, each
+        with the module it is in."""
+
+        pending: list[tuple[_Source, _Function]] = [(source, start)]
+        visited = {(source.name, start.lineno, start.col_offset)}
+        nodes: list[tuple[_Source, ast.AST]] = []
+        while pending:
+            current, function = pending.pop()
+            local = current.imports_in(function)
+            for node in ast.walk(function):
+                nodes.append((current, node))
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                    continue
+                found = self.lookup(current.name, node.func.id, local)
+                if found is None:
+                    continue
+                module, called = found
+                if not isinstance(called, _Function):
+                    continue
+                key = (module.name, called.lineno, called.col_offset)
+                if key not in visited:
+                    visited.add(key)
+                    pending.append((module, called))
+        return nodes
+
+
+def _module_level(tree: ast.Module) -> list[ast.AST]:
+    """The module's nodes outside its functions and classes."""
+
+    nodes: list[ast.AST] = []
+    pending: list[ast.AST] = list(tree.body)
+    while pending:
+        node = pending.pop()
+        nodes.append(node)
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            pending.extend(ast.iter_child_nodes(node))
     return nodes
 
 
-def _pause_creates_tasks(root: Path, factory_target: str | None) -> bool:
-    """Whether the factory's module constructs a runtime hook whose
-    ``after_session_interrupted`` creates a task through its context.
+def _from_imports(package: tuple[str, ...], nodes: Iterable[ast.AST]) -> dict[str, tuple[str, str]]:
+    imported: dict[str, tuple[str, str]] = {}
+    for node in nodes:
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        if node.level:
+            if node.level - 1 > len(package):
+                continue
+            base = package[: len(package) - (node.level - 1)]
+            module = ".".join([*base, *(node.module.split(".") if node.module else ())])
+        else:
+            module = node.module or ""
+        for alias in node.names:
+            if module and alias.name != "*":
+                imported[alias.asname or alias.name] = (module, alias.name)
+    return imported
 
-    The hook class is looked up in the factory's module and in the project modules it
-    imports names from (``from module import Hook``).
-    """
+
+def _builds_task(node: ast.AST) -> TypeGuard[ast.Call]:
+    return isinstance(node, ast.Call) and _TASK_REQUEST in _used_name(node.func)
+
+
+def _task_type(sources: _Sources, source: _Source, call: ast.Call) -> str | None:
+    """What a ``TaskCreate(...)`` call passes as ``type``: its value when the module or
+    a project module it imports from binds it to a literal, otherwise the expression
+    as written; ``None`` when it passes none by keyword."""
+
+    value = next((item.value for item in call.keywords if item.arg == "type"), None)
+    if value is None:
+        return None
+    if isinstance(value, ast.Name):
+        found = sources.lookup(source.name, value.id)
+        if found is not None and isinstance(found[1], ast.expr):
+            value = found[1]
+    if isinstance(value, ast.Constant):
+        return f"={value.value!r}"
+    return ast.unparse(value)
+
+
+def _pause_task_types(sources: _Sources, factory_target: str | None) -> set[str] | None:
+    """The task types created when a session pauses: by the runtime hooks the factory's
+    module constructs whose ``after_session_interrupted`` creates a task through its
+    context. The hook class may be defined in another module of the project. ``None``
+    when such a hook creates tasks whose types the check can't read, such as through
+    a method of its own: it may create any type."""
 
     if factory_target is None:
-        return False
-    factory = _module_source(root, factory_target.partition(":")[0].strip())
-    tree = None if factory is None else _parse(factory)
-    if tree is None:
-        return False
-    constructed = {
-        node.func.id
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-    }
-    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.ImportFrom) or node.level or node.module is None:
+        return set()
+    factory = sources.module(factory_target.partition(":")[0].strip())
+    if factory is None:
+        return set()
+    hooks: list[tuple[_Source, ast.AST]] = []
+    for statement in factory.tree.body:
+        local = factory.imports_in(statement) if isinstance(statement, _Function) else None
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                found = sources.lookup(factory.name, node.func.id, local)
+                if found is not None:
+                    hooks.append(found)
+    types: set[str] = set()
+    for source, cls in hooks:
+        method = _pause_method(cls) if isinstance(cls, ast.ClassDef) else None
+        if method is None:
             continue
-        wanted = {
-            alias.name: alias.asname or alias.name
-            for alias in node.names
-            if (alias.asname or alias.name) in constructed
+        created = {
+            _task_type(sources, module, node)
+            for module, node in sources.reachable(source, method)
+            if _builds_task(node)
         }
-        source = _module_source(root, node.module) if wanted else None
-        imported = None if source is None else _parse(source)
-        for statement in () if imported is None else imported.body:
-            if isinstance(statement, ast.ClassDef) and statement.name in wanted:
-                classes[wanted[statement.name]] = statement
-    return any(name in constructed and _creates_task_on_pause(cls) for name, cls in classes.items())
+        if not created or None in created:
+            return None
+        types |= {item for item in created if item is not None}
+    return types
 
 
-def _creates_task_on_pause(cls: ast.ClassDef) -> bool:
+def _pause_method(cls: ast.ClassDef) -> _Function | None:
+    """The class's ``after_session_interrupted`` when it creates a task through its
+    context."""
+
     for method in cls.body:
         if (
             not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -332,7 +543,7 @@ def _creates_task_on_pause(cls: ast.ClassDef) -> bool:
         ):
             continue
         context = method.args.args[1].arg
-        return any(
+        creates = any(
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
             and node.func.attr == _CREATE_TASK
@@ -340,7 +551,8 @@ def _creates_task_on_pause(cls: ast.ClassDef) -> bool:
             and node.func.value.id == context
             for node in ast.walk(method)
         )
-    return False
+        return method if creates else None
+    return None
 
 
 def _parse(source: Path) -> ast.Module | None:

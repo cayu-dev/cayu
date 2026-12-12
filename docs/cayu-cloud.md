@@ -331,9 +331,11 @@ writes `cayu worker NAME --until-idle`, which Cloud starts only when work is due
 otherwise a note says the worker runs all the time and why.
 An entrypoint that creates tasks itself when it runs (it builds a `TaskCreate`), such as
 timers for the pauses a sweep finds, gets the flag only when the app factory also builds a
-runtime hook whose `after_session_interrupted` creates them through its context, as the
-long-running preset's `PauseTimers` does: otherwise no task would be due to start the
-worker after a session pauses. Cayu Cloud runs one worker process per Agent,
+runtime hook whose `after_session_interrupted` creates tasks of the same `type` through
+its context, as the long-running preset's `PauseTimers` does: otherwise no task would be
+due to start the worker after a session pauses. An entrypoint init can't read, such as one
+from a library or one a call builds, gets no flag, and the note says so; add it yourself
+when the entrypoint supports it. Cayu Cloud runs one worker process per Agent,
 so with several workers init writes the first one declared and names the others in
 `result.notes`; combine them into one worker entrypoint, or run the ones that work on a
 timetable as [`[[schedules]]`](#schedules). A project with neither
@@ -3274,7 +3276,10 @@ reads the entrypoint's source without importing it; see
 `cayu guide diagnostics#worker-single-process-required` for what it sees. From the same
 source it reports a command without `--until-idle` for a worker init would write it for
 (`WORKER_RUNS_CONTINUOUSLY`, information) and one with the flag whose entrypoint doesn't
-(`WORKER_UNTIL_IDLE_UNSUPPORTED`, a warning); `cayu cloud deploy` doesn't block on either.
+(`WORKER_UNTIL_IDLE_UNSUPPORTED`, a warning). A command with the flag also gets
+`WORKER_UNTIL_IDLE_STRANDS_WORK`, a warning, when the entrypoint creates tasks that no
+pause creates, as above, and `WORKER_UNTIL_IDLE_UNVERIFIED`, information, when the check
+can't read the entrypoint. `cayu cloud deploy` blocks on none of these.
 
 `cayu cloud deploy` and `cayu cloud init --check` run the same worker check before
 uploading anything, with the same codes and hints, for worker-only Agents too. Either

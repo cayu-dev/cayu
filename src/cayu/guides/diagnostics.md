@@ -249,8 +249,40 @@ project, doesn't use both `worker_until_idle_requested` and
 `run_task_worker_until_idle`, so `cayu worker` would fail each run with
 "doesn't support --until-idle". When `worker_until_idle_requested()` is true,
 return the result of `run_task_worker_until_idle` from the entrypoint, or remove
-the flag. Like the process check, it reads the entrypoint function and the
-functions of its module it calls by name, without importing them.
+the flag. It reads the entrypoint function and the project functions it calls
+by name, without importing them, and follows an entrypoint bound under another
+name (`run = run_timers`, or imported from another module of the project) to
+its definition.
+
+## worker-until-idle-unverified
+
+`WORKER_UNTIL_IDLE_UNVERIFIED` is `cayu check --deploy` information: the
+`[worker]` command uses `--until-idle`, but the check can't tell whether the
+entrypoint supports it, because it isn't a function defined in the project's
+source: it comes from a library, or a call builds it (`run = make_worker()`).
+Run `cayu worker NAME --until-idle` once; an entrypoint that doesn't support
+the flag fails at once with "doesn't support --until-idle". `cayu cloud init`
+leaves the flag out for such a worker and says why.
+
+## worker-until-idle-strands-work
+
+`WORKER_UNTIL_IDLE_STRANDS_WORK` is a `cayu check --deploy` warning: the
+`[worker]` command uses `--until-idle`, but its entrypoint creates tasks itself
+when it runs (it builds a `TaskCreate`), and no runtime hook built in the app
+factory creates tasks of the same `type` from `after_session_interrupted`.
+Cayu Cloud starts such a worker only when a task is already due, so the work
+those tasks are for, such as the timers of a pause a sweep would find, waits
+until something else starts it. Create the tasks where the work arises, as the
+long-running preset's `PauseTimers` does, or remove the flag so the worker
+keeps running. The check compares the `type` each `TaskCreate` passes, as a
+literal or a name a project module binds to one. A hook whose task types it
+can't read, such as one that builds them in a method of its own, counts as
+creating them.
+
+The check sees only tasks. Work the entrypoint finds any other way, such as
+polling an outside service or continuing sessions it finds stalled, also runs
+only when something else starts the worker; keep a worker that depends on it
+running.
 
 ## worker-command-invalid
 

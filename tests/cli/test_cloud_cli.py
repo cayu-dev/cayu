@@ -926,8 +926,12 @@ def test_cloud_init_quotes_a_worker_name_for_the_command(
     result = json.loads(capsys.readouterr().out)["result"]
     manifest = cloud_project.CloudProjectManifest.load(tmp_path / "cayu-cloud.toml")
     assert result["runtime"] == "worker"
-    # mail/sync.py doesn't exist, so nothing shows the worker supports --until-idle.
-    assert result["notes"][0].startswith("Cayu Cloud keeps `mail sync` running all the time")
+    # mail/sync.py doesn't exist, so init can't tell whether the worker supports
+    # --until-idle, and says so.
+    assert result["notes"][0].startswith(
+        "Cayu Cloud keeps `mail sync` running all the time: init can't tell whether its "
+        "entrypoint supports --until-idle"
+    )
     assert "worker" not in result
     assert manifest.web is None
     assert manifest.entrypoint == "cayu worker 'mail sync'"

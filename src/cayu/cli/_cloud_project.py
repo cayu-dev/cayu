@@ -1289,6 +1289,14 @@ def initialize_project(
                 "from after_session_interrupted, as the long-running preset's PauseTimers "
                 "(operations/timers.py) does, and run init again to write --until-idle."
             )
+        elif fit == "unknown":
+            notes.append(
+                f"Cayu Cloud keeps `{worker_names[0]}` running all the time: init can't "
+                "tell whether its entrypoint supports --until-idle, since it isn't a "
+                "function defined in the project's source. If it returns "
+                "run_task_worker_until_idle's result when worker_until_idle_requested() "
+                "is true, add --until-idle to the [worker] command yourself."
+            )
         else:
             notes.append(
                 f"Cayu Cloud keeps `{worker_names[0]}` running all the time: its entrypoint "
