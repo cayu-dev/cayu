@@ -1,6 +1,6 @@
 {
-  "catalog_version": "2026-12-12",
-  "generated_at": "2026-12-12",
+  "catalog_version": "2026-12-13",
+  "generated_at": "2026-12-13",
   "models": [
     {
       "aliases": [],
@@ -878,7 +878,7 @@
       "model": "gpt-6-astra",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-11-26",
+        "as_of": "2026-12-13",
         "source": "official",
         "url": "https://developers.openai.com/api/docs/models/gpt-6-astra.md"
       },
