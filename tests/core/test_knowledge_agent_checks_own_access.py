@@ -1,16 +1,19 @@
 """An agent's recheck started at use reads knowledge with its own agent's scope, whatever
 agent's use started it; it still runs inside the caller's session labels and member
-binding, and callers under different bindings never share a run."""
+binding, and callers under different bindings never share a run. A still-correct verdict
+from a run under a binding stands for that binding alone."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Iterator
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
 
 import pytest
 from tests.core.test_knowledge_agent_checks import (
+    _OBSERVED,
     AGENT,
     MODEL,
     NAMESPACE,
@@ -31,18 +34,26 @@ from cayu.evals.testing import ScriptedModelProvider, model_facing_text
 from cayu.knowledge.access import agent_knowledge_scope, session_knowledge_labels
 from cayu.knowledge.at_use import knowledge_use_notes
 from cayu.knowledge.checks import (
+    KnowledgeBasisRefresh,
+    KnowledgeCheck,
     KnowledgeCheckBinding,
     KnowledgeChecks,
+    KnowledgeCheckVerdict,
     knowledge_check_producer,
     scoped_knowledge_reader,
 )
 from cayu.knowledge.flag_maintenance import KnowledgeFlagMaintenance
 from cayu.knowledge.flags import knowledge_evidence_audience, knowledge_flag_key
-from cayu.knowledge.records import KnowledgeRevisionRef
+from cayu.knowledge.records import KnowledgeBasisItem, KnowledgeRevisionRef
 from cayu.knowledge.scopes import AgentKnowledgeScope, inherited_agent_knowledge_lineage
 from cayu.notices import InMemoryNoticeStore, notice_text_audience
 from cayu.providers import ModelRequest, ModelStreamEvent, UsageDialect
-from cayu.resource_access import ResourceAccessPolicy, encode_scope, execution_access
+from cayu.resource_access import (
+    ResourceAccessPolicy,
+    current_binding,
+    encode_scope,
+    execution_access,
+)
 from cayu.sessions._access_rules import SessionAccessRule, SessionAccessScope
 from cayu.sessions.records import SessionStatus
 from cayu.storage import InMemoryKnowledgeStore, KnowledgeAccessScope
@@ -151,9 +162,11 @@ def _narrowed(how: str) -> Iterator[None]:
         yield
 
 
-async def _use(store: Any, checks: KnowledgeChecks, notices: Any) -> Any:
+async def _use(
+    store: Any, checks: KnowledgeChecks, notices: Any, ref: KnowledgeRevisionRef = REF
+) -> Any:
     return await knowledge_use_notes(
-        [REF],
+        [ref],
         flags=notices,
         knowledge=scoped_knowledge_reader(store, ALL),
         checks=KnowledgeCheckBinding(checks, notices=notices),
@@ -486,3 +499,565 @@ async def test_a_scheduled_pass_reads_as_a_narrowed_readers_recheck_now_does(
     assert notice_text_audience(notice) == knowledge_evidence_audience(
         [OWN.narrow(ALL, write=False)]
     )
+
+
+async def _settled(checks: KnowledgeChecks) -> None:
+    async with asyncio.timeout(WAIT):
+        while checks.health().running or checks.health().rechecking:
+            await asyncio.sleep(0.01)
+
+
+async def _confirmation(store: Any) -> Any:
+    return await store.read_confirmation(REF.entry_id, access_scope=ALL)
+
+
+class ReadsUnbound(ReadOthers):
+    """Finds the other note only in a run under no member binding: a bound run says
+    still correct, an unbound one wrong."""
+
+    async def run(self, ctx: ToolContext, args: dict) -> ToolResult:
+        if current_binding() is not None:
+            self.found.append([])
+            return ToolResult(content="other=none")
+        return await super().run(ctx, args)
+
+
+def _plain(
+    kind: str,
+    fingerprints: dict[str, str | None],
+    calls: list[str] | None = None,
+    fresh_for: Any = None,
+) -> KnowledgeCheck:
+    """A plain check that watches ``kind`` and refreshes its item to
+    ``fingerprints[kind]``, or can't tell while that is ``None``; each run is added to
+    ``calls``."""
+
+    async def run(subject: Any) -> KnowledgeCheckVerdict:
+        if calls is not None:
+            calls.append(kind)
+        found = fingerprints[kind]
+        if found is None:
+            return KnowledgeCheckVerdict.cannot_tell()
+        [item] = [item for item in subject.entry.basis if item.kind == kind]
+        return KnowledgeCheckVerdict.still_correct(
+            [KnowledgeBasisRefresh(kind=kind, reference=item.reference, fingerprint=found)]
+        )
+
+    return KnowledgeCheck(
+        id=f"plain-{kind}",
+        reasons=frozenset({f"{kind}_changed"}),
+        run=run,
+        basis_kinds=frozenset({kind}),
+        fresh_for=fresh_for,
+    )
+
+
+Z = timedelta(0)
+#: Step: who reads (a member, or ``None`` unbound), how long after the previous step,
+#: and the fingerprints the plain checks find from then on.
+_Step = tuple[str | None, timedelta, dict[str, str | None] | None]
+
+
+async def _runs(
+    steps: list[_Step],
+    *,
+    watched: dict[str, str | None] | None = None,
+    mode: Literal["wait", "proceed"] = "wait",
+    tool: type[ReadOthers] = ReadOthers,
+    between: Any = None,
+    calls: list[str] | None = None,
+    plain_fresh_for: Any = None,
+    agent_options: dict[str, Any] | None = None,
+    registry_options: dict[str, Any] | None = None,
+    provider: ScriptedModelProvider | None = None,
+    after: Any = None,
+    store: Any = None,
+) -> tuple[list[int], list[Any], Any, Any]:
+    """Run each step's use and count the recheck sessions after it. ``watched`` gives
+    plain checks by kind (a watched revision); without it the revision is unwatched.
+    ``between(index, store)`` runs before each step and may return the revision that
+    step reads. ``calls`` collects the plain checks' runs; the other options go to the
+    plain checks, the agent check, the registry and the app."""
+
+    store = InMemoryKnowledgeStore() if store is None else store
+    notices = InMemoryNoticeStore()
+    entry = _entry()
+    if watched and "ticket" in watched:
+        ticket = KnowledgeBasisItem(
+            kind="ticket", reference="ORD-1", fingerprint="t1", observed_at=_OBSERVED
+        )
+        entry = entry.model_copy(update={"basis": [*entry.basis, ticket]})
+    await store.create_entry(entry, access_scope=ALL)
+    await _notes_other(store)
+    # A plain reader finds nothing else (still correct); see ReadsUnbound.
+    reads = tool(store, ALL, ("other-note",) if tool is ReadsUnbound else ())
+    app = _app(reads, provider or Judge(), resource_access_policy=POLICY)
+    # Started in the past, so a confirmation is never dated ahead of the store's clock.
+    # It starts just over two days back: a test must not advance past the store's present.
+    times = [datetime.now(UTC) - timedelta(days=2, hours=1)]
+    counts: list[int] = []
+    results: list[Any] = []
+    try:
+        registered = [
+            _check(app, at_use="budget", at_use_wait_seconds=WAIT, **(agent_options or {}))
+        ]
+        fingerprints = watched if watched is not None else {}
+        # One freshness for every plain check, or one per kind.
+        fresh = plain_fresh_for if isinstance(plain_fresh_for, dict) else {}
+        registered += [
+            _plain(
+                kind, fingerprints, calls, fresh.get(kind, plain_fresh_for if not fresh else None)
+            )
+            for kind in fingerprints
+        ]
+        checks = KnowledgeChecks(
+            registered,
+            while_rechecking=mode,
+            clock=lambda: times[0],
+            **(registry_options or {}),
+        )
+        ref = REF
+        for index, (member, advance, found) in enumerate(steps):
+            if between is not None:
+                ref = await between(index, store) or ref
+            times[0] += advance
+            fingerprints.update(found or {})
+            async with _as(member):
+                results.append(await _use(store, checks, notices, ref))
+            await _settled(checks)
+            counts.append(len(await _recheck_sessions(app)))
+            if after is not None:
+                await after(index, store)
+        confirmation = await _confirmation(store)
+    finally:
+        await app.aclose()
+    return counts, results, confirmation, notices
+
+
+def _checked(results: list[Any]) -> list[bool]:
+    return [REF not in result.unchecked and not result.flags.get(REF) for result in results]
+
+
+@pytest.mark.parametrize("mode", ["wait", "proceed"])
+@pytest.mark.parametrize("other", ["bob", None])
+async def test_a_bound_readers_still_correct_is_not_stored_for_other_readers(mode, other) -> None:
+    counts, results, confirmation, _ = await _runs(
+        [("alice", Z, None), (other, Z, None)], mode=mode
+    )
+
+    # The bound reader is shown the revision as checked (or being rechecked), but nothing
+    # is stored for anyone else: the other reader runs its own recheck, and only a run
+    # under no binding is stored as the revision's confirmation.
+    assert REF not in results[0].unchecked
+    assert counts == [1, 2]
+    assert (confirmation is not None) is (other is None)
+
+
+async def test_a_bound_verdict_lapses_after_its_rolling_ceiling() -> None:
+    ceiling = timedelta(days=1)
+    counts, results, _, _ = await _runs(
+        [
+            ("alice", Z, None),
+            ("alice", ceiling - timedelta(seconds=1), None),
+            ("alice", timedelta(seconds=1), None),
+            ("alice", ceiling - timedelta(seconds=1), None),
+        ],
+        watched={"file": "v1"},
+    )
+
+    # Nothing durable backs it: a day after the run that gave it, the next use reruns,
+    # and that run's verdict counts afresh.
+    assert counts == [1, 1, 2, 2]
+    assert all(_checked(results))
+
+
+async def test_a_bound_verdict_that_stands_is_never_recorded_for_other_readers() -> None:
+    stored: list[Any] = []
+
+    async def look(index: int, store: Any) -> None:
+        stored.append(await _confirmation(store))
+
+    counts, results, _, _ = await _runs(
+        [
+            (None, Z, None),
+            ("alice", timedelta(minutes=11), {"file": "v2"}),
+            ("alice", timedelta(minutes=1), None),
+            (None, timedelta(minutes=1), None),
+        ],
+        watched={"file": "v1"},
+        between=look,
+    )
+
+    # The source moved after the unbound confirmation: the member reruns, then stands on
+    # her own kept verdict; the unbound reader still runs its own recheck, and until it
+    # does, the stored confirmation keeps its time and the old fingerprint.
+    assert counts == [1, 2, 2, 3]
+    assert _checked(results)[2]
+    first, *bound = stored[1:]
+    assert first is not None and [item.fingerprint for item in first.basis] == ["v1"]
+    assert bound == [first, first]
+
+
+async def test_bindings_a_then_b_then_a_each_keep_their_own_verdict() -> None:
+    counts, _, confirmation, _ = await _runs(
+        [("alice", Z, None), ("bob", Z, None), ("alice", Z, None), ("bob", Z, None)]
+    )
+
+    assert counts == [1, 2, 2, 2]
+    assert confirmation is None
+
+
+async def test_an_open_flag_of_the_checks_own_wins_over_a_bound_verdict() -> None:
+    # The member's run says still correct; an unbound run then finds the entry wrong.
+    counts, results, confirmation, notices = await _runs(
+        [("alice", Z, None), (None, Z, None), ("alice", Z, None)], tool=ReadsUnbound
+    )
+
+    notice = await notices.get_notice(knowledge_flag_key(REF, REASON))
+    assert notice is not None and notice.status == "open"
+    assert counts == [1, 2, 2]
+    [flag] = results[2].flags[REF]
+    assert flag.reason == REASON
+    assert confirmation is None
+
+
+async def test_a_bound_verdict_is_for_its_revision_only() -> None:
+    async def edit(index: int, store: Any) -> KnowledgeRevisionRef | None:
+        if index != 1:
+            return None
+        stored = await store.get_entry(REF.entry_id, access_scope=ALL)
+        edited = stored.model_copy(update={"revision": 2, "text": "Edited."})
+        await store.append_entry_revision(edited, expected_revision=1, access_scope=ALL)
+        return KnowledgeRevisionRef(entry_id=REF.entry_id, revision=2)
+
+    counts, _, _, _ = await _runs([("alice", Z, None), ("alice", Z, None)], between=edit)
+
+    assert counts == [1, 2]
+
+
+async def test_a_bound_and_an_unbound_reader_at_once_keep_their_own_verdicts() -> None:
+    store = InMemoryKnowledgeStore()
+    notices = InMemoryNoticeStore()
+    await _notes(store, notices)
+    tool = ReadsUnbound(store, ALL, ("other-note",))
+    provider = Judge(held=True)
+    app = _app(tool, provider, resource_access_policy=POLICY)
+    try:
+        check = _check(app, at_use="budget", at_use_wait_seconds=WAIT)
+        checks = KnowledgeChecks([check])
+
+        async def use(member: str | None) -> Any:
+            async with _as(member):
+                return await _use(store, checks, notices)
+
+        both = asyncio.gather(use("alice"), use(None))
+        async with asyncio.timeout(WAIT):
+            while sum(shared.waiting for shared in check.run._running.values()) < 2:
+                await asyncio.sleep(0)
+        provider.go.set()
+        bound, unbound = await both
+        sessions = await _recheck_sessions(app)
+        confirmation = await _confirmation(store)
+    finally:
+        await app.aclose()
+
+    # Two runs; the store holds the unbound run's verdict (wrong), never the bound
+    # run's still correct, which only the member's own use was shown.
+    assert len(sessions) == 2
+    assert REF not in bound.unchecked and not bound.flags.get(REF)
+    [flag] = unbound.flags[REF]
+    assert flag.reason == REASON
+    assert confirmation is None
+
+
+async def test_a_bound_readers_wrong_verdict_is_flagged_for_every_reader_as_before() -> None:
+    store = InMemoryKnowledgeStore()
+    notices = InMemoryNoticeStore()
+    await _notes(store, notices)
+    tool = ReadOthers(store, ALL, ("other-note",))
+    app = _app(tool, Judge(), resource_access_policy=POLICY)
+    try:
+        checks = KnowledgeChecks([_check(app, at_use="budget", at_use_wait_seconds=WAIT)])
+        async with _as("alice"):
+            await _use(store, checks, notices)
+        # The flag is the store's: an unbound reader is shown it and starts no run.
+        unbound = await _use(store, checks, notices)
+        sessions = await _recheck_sessions(app)
+    finally:
+        await app.aclose()
+
+    notice = await notices.get_notice(knowledge_flag_key(REF, REASON))
+    assert notice is not None and notice.status == "open"
+    [flag] = unbound.flags[REF]
+    assert flag.reason == REASON
+    assert len(sessions) == 1
+    assert await _confirmation(store) is None
+
+
+HOUR = timedelta(hours=1)
+FIVE = timedelta(minutes=5)
+TEN = timedelta(minutes=10)
+
+
+class UnsureUnbound(ReadOthers):
+    """Reads nothing; a run under no member binding is told it can't tell."""
+
+    async def run(self, ctx: ToolContext, args: dict) -> ToolResult:
+        self.found.append([])
+        return ToolResult(
+            content="other=none" if current_binding() is not None else "other=unknown"
+        )
+
+
+class Hesitant(Judge):
+    """As ``Judge``, but answers can't tell to ``other=unknown``."""
+
+    async def stream(self, request: ModelRequest):
+        if "other=unknown" in model_facing_text(request):
+            for event in _answer("cannot_tell"):
+                yield event
+            return
+        async for event in super().stream(request):
+            yield event
+
+
+async def test_an_owed_change_a_binding_judged_stays_owed_for_every_other_reader() -> None:
+    counts, results, _, _ = await _runs(
+        [
+            # Unbound: the recheck can't tell, so the change it watches is owed.
+            (None, Z, None),
+            # The member's run judges it, and her next use is spared.
+            ("alice", timedelta(minutes=1), None),
+            ("alice", timedelta(minutes=1), None),
+            # Another binding is still owed it.
+            ("bob", timedelta(minutes=1), None),
+            # So is a reader under none, once its own can't-tell hold has passed.
+            (None, timedelta(minutes=10), None),
+            # A new change wakes it again for the member.
+            ("alice", timedelta(minutes=1), {"file": "v3"}),
+        ],
+        watched={"file": "v2"},
+        plain_fresh_for="every_use",
+        agent_options={"fresh_for": HOUR},
+        tool=UnsureUnbound,
+        provider=Hesitant(),
+    )
+
+    assert counts == [1, 2, 2, 3, 4, 5]
+    assert _checked(results)[1:3] == [True, True]
+
+
+async def test_an_owed_change_owed_again_by_another_reader_is_owed_again_for_a_binding() -> None:
+    counts, _, _, _ = await _runs(
+        [
+            ("alice", Z, None),
+            # The source changes; an unbound run can't tell, so it is owed.
+            (None, FIVE, {"file": "v2"}),
+            # Alice's run settles it for her alone.
+            ("alice", timedelta(minutes=1), None),
+            # It changes again, and is owed again: nobody with her access judged that.
+            (None, timedelta(minutes=1), {"file": "v3"}),
+            ("alice", timedelta(minutes=1), None),
+        ],
+        watched={"file": "v1"},
+        registry_options={"fresh_for": HOUR},
+        tool=UnsureUnbound,
+        provider=Hesitant(),
+    )
+
+    assert counts == [1, 2, 3, 3, 4]
+
+
+async def test_a_binding_never_settles_an_owed_change_for_another_binding() -> None:
+    counts, _, _, _ = await _runs(
+        [
+            # Bob's run keeps the revision fresh for him for the window.
+            ("bob", Z, None),
+            # The source changes; an unbound run can't tell, so the change is owed.
+            (None, timedelta(minutes=1), {"file": "v2"}),
+            # Alice's run judges it for her alone.
+            ("alice", timedelta(minutes=1), None),
+            # Bob is fresh, so only the owed change runs his recheck again; once he
+            # has judged it, it is settled for him too.
+            ("bob", timedelta(minutes=1), None),
+            ("bob", timedelta(minutes=1), None),
+        ],
+        watched={"file": "v1"},
+        registry_options={"fresh_for": HOUR},
+        tool=UnsureUnbound,
+        provider=Hesitant(),
+    )
+
+    assert counts == [1, 2, 3, 4, 4]
+
+
+#: Uses, each (minutes after the previous one, the fingerprints the plain checks find
+#: from then on, and whether the reader under test makes it or a reader under none),
+#: run once with a reader under no binding as that reader and once with a member.
+SEQUENCES: dict[str, list[tuple[float, dict[str, str | None] | None, bool]]] = {
+    "steady": [(0, None, True), (15, None, True), (15, None, True)],
+    "changed": [(0, {"file": "v2"}, True), (5, None, True), (5, None, True)],
+    "change_in_floor": [
+        (0, None, True),
+        (2, {"file": "v2"}, True),
+        (9, None, True),
+        (1, None, True),
+    ],
+    "seconds_apart": [
+        (0, None, True),
+        (0.5, None, True),
+        (0.5, {"file": "v2"}, True),
+        (0.5, None, True),
+    ],
+    "cannot_tell": [(0, {"file": None}, True), (1, {"file": "v1"}, True), (5, None, True)],
+    # The store moves a fingerprint keeping its confirmation's time, after the shadow.
+    "stored_moves": [
+        (0, None, False),
+        (70, None, True),
+        (5, {"file": "v2"}, False),
+        (5, None, True),
+        (15, None, True),
+    ],
+    # The shadow moves a fingerprint keeping its confirmation's time.
+    "shadow_moves": [
+        (0, None, False),
+        (5, {"file": "v2"}, True),
+        (5, None, True),
+        (15, None, True),
+    ],
+}
+KINDS: dict[str, dict[str, Any]] = {
+    "until_changed": {},
+    "own_window": {"agent_options": {"fresh_for": HOUR}},
+    "registry_window": {"registry_options": {"fresh_for": HOUR}},
+}
+#: The plain checks beside the recheck: none, or their freshness.
+COMPANIONS: dict[str, Any] = {
+    "none": "none",
+    "default": None,
+    "every_use": "every_use",
+    "window": TEN,
+    "two": {"file": None, "ticket": HOUR},
+}
+#: One case for each kind and companion, and the sequences where the paths differ.
+CASES = [
+    *(("changed", kind, companion, "wait") for kind in KINDS for companion in list(COMPANIONS)[:4]),
+    *(("change_in_floor", kind, "default", "wait") for kind in KINDS),
+    ("seconds_apart", "until_changed", "default", "wait"),
+    ("seconds_apart", "registry_window", "default", "wait"),
+    ("cannot_tell", "until_changed", "default", "wait"),
+    ("cannot_tell", "own_window", "every_use", "wait"),
+    ("steady", "own_window", "window", "wait"),
+    ("steady", "registry_window", "default", "wait"),
+    ("changed", "until_changed", "default", "proceed"),
+    ("changed", "own_window", "window", "proceed"),
+    ("changed", "registry_window", "default", "proceed"),
+    ("stored_moves", "until_changed", "two", "wait"),
+    ("shadow_moves", "until_changed", "two", "wait"),
+]
+
+
+@pytest.mark.parametrize(("sequence", "kind", "companion", "mode"), CASES)
+async def test_a_member_sees_and_pays_what_an_unbound_reader_does(
+    sequence, kind, companion, mode
+) -> None:
+    async def trace(member: str | None) -> tuple[list[Any], Any]:
+        calls: list[str] = []
+        plain_runs: list[int] = []
+        renewals: list[Any] = []
+
+        async def after(index: int, store: Any) -> None:
+            plain_runs.append(len(calls))
+            renewals.append(await store.read_check_renewals(REF.entry_id, access_scope=ALL))
+
+        steps = SEQUENCES[sequence]
+        counts, results, confirmation, _ = await _runs(
+            [(member if test else None, timedelta(minutes=m), found) for m, found, test in steps],
+            watched=None
+            if companion == "none"
+            else {"file": "v1", "ticket": "t1"}
+            if companion == "two"
+            else {"file": "v1"},
+            plain_fresh_for=COMPANIONS[companion],
+            mode=mode,
+            calls=calls,
+            after=after,
+            **KINDS[kind],
+        )
+        shown = [
+            (
+                REF in r.unchecked,
+                REF in r.rechecking,
+                sorted(f.reason for f in r.flags.get(REF, ())),
+            )
+            for r in results
+        ]
+        return list(zip(counts, plain_runs, shown, strict=True)), (confirmation, renewals[-1])
+
+    unbound, _ = await trace(None)
+    bound, (confirmation, renewed) = await trace("alice")
+
+    # Runs of the recheck and of the plain checks, and what each use is shown, are the
+    # same; and nothing the member's recheck found is in the store.
+    assert bound == unbound
+    if all(test for _, _, test in SEQUENCES[sequence]):
+        assert confirmation is None
+        assert "file-notes" not in renewed
+
+
+async def test_a_members_plain_floor_spares_no_other_reader() -> None:
+    calls: list[str] = []
+    plain_runs: list[int] = []
+
+    async def after(index: int, store: Any) -> None:
+        plain_runs.append(len(calls))
+
+    counts, _, _, _ = await _runs(
+        [
+            (None, Z, None),
+            ("alice", timedelta(minutes=11), {"file": "v2"}),
+            ("alice", timedelta(minutes=2), None),
+            # Within the member's plain floor: an unbound reader still checks v2 itself.
+            (None, timedelta(seconds=15), None),
+        ],
+        watched={"file": "v1"},
+        calls=calls,
+        after=after,
+    )
+
+    assert counts == [1, 2, 2, 3]
+    assert plain_runs[3] == plain_runs[2] + 1
+
+
+class Unidentified:
+    """A store that can't be weakly referenced, so readers of it can't be told apart
+    and the checks keep nothing for them."""
+
+    __slots__ = ("store",)
+
+    def __init__(self) -> None:
+        self.store = InMemoryKnowledgeStore()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.store, name)
+
+
+async def test_through_a_store_whose_readers_cant_be_told_apart_nothing_bound_is_stored() -> None:
+    counts, results, confirmation, _ = await _runs(
+        [("alice", Z, None), (None, Z, None)], tool=ReadsUnbound, store=Unidentified()
+    )
+
+    # Alice's run says still correct and keeps nothing; the unbound reader runs its own
+    # recheck and finds the entry wrong.
+    assert counts == [1, 2]
+    assert _checked(results) == [True, False]
+    assert confirmation is None
+
+
+async def test_through_such_a_store_an_unbound_reader_still_stores_its_verdict() -> None:
+    counts, _, confirmation, _ = await _runs(
+        [(None, Z, None), (None, Z, None)], store=Unidentified()
+    )
+
+    assert counts == [1, 1]
+    assert confirmation is not None

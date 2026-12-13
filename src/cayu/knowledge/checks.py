@@ -134,7 +134,14 @@ from cayu.knowledge._cannot_tell_flags import (
     may_ask,
 )
 from cayu.knowledge._check_slots import CheckSlots
+from cayu.knowledge._confirmation_rules import (
+    _confirmation_arguments,
+    _knowledge_check_renewals,
+    _knowledge_confirmation,
+    _newer_items,
+)
 from cayu.knowledge._store_tokens import STORE_TOKENS
+from cayu.knowledge.access import intersect_scope, runtime_knowledge_operation
 from cayu.knowledge.activation_contracts import (
     KnowledgeActivationDisposition,
     KnowledgeGovernanceConfig,
@@ -177,6 +184,7 @@ from cayu.knowledge.records import (
     KnowledgeStatus,
     KnowledgeValidity,
     current_knowledge_validity,
+    refreshed_knowledge_basis,
 )
 from cayu.knowledge.scopes import (
     KnowledgeAccessDenied,
@@ -223,6 +231,8 @@ DEFAULT_UNWATCHED_FLOOR = timedelta(hours=1)
 _PLAIN_FLOOR_SCHEDULED = timedelta(hours=1)
 #: The unwatched floor on a scheduled pass, and at use for a recheck that doesn't run at
 #: use: sized for a model run per entry.
+#: Also the ceiling on how long a remembered verdict stands at use without a rerun (a
+#: session's, and a member binding's shadow of the record): sessions can run for months.
 _UNWATCHED_FLOOR_SCHEDULED = timedelta(days=1)
 #: At use, a plain check that couldn't run (no slot, out of time) on a revision confirmed
 #: within this doesn't mark it "Not checked".
@@ -533,6 +543,17 @@ def _reader_identity(reader: Any) -> tuple[int, str | None] | None:
     if token is None:
         return None
     return token, None if scope is None else scope.model_dump_json()
+
+
+#: Whose in-process memory of a revision a use reads and writes: the store and scope it
+#: reads through (``_reader_identity``) and, under a member binding, the binding and the
+#: labels its work runs as (``_caller_access``).
+_Here = tuple[int, str | None] | tuple[int, str | None, _CallerAccess]
+
+
+def _here(identity: tuple[int, str | None] | None) -> _Here | None:
+    access = _caller_access(False)
+    return identity if identity is None or access is None else (*identity, access)
 
 
 def _run_key(check: KnowledgeCheck, ref: KnowledgeRevisionRef, reader: Any) -> _RunKey | None:
@@ -897,13 +918,19 @@ class KnowledgeChecks:
         # store and scope read through (``_reader_identity``): they spare the plain checks
         # for ``plain_floor`` where no confirmation was written (a recheck's confirmation
         # that stands isn't rewritten).
-        self._watched_at: OrderedDict[
-            tuple[tuple[int, str | None], KnowledgeRevisionRef], datetime
-        ] = OrderedDict()
+        self._watched_at: OrderedDict[tuple[_Here, KnowledgeRevisionRef], datetime] = OrderedDict()
         # Checks a withheld change is waiting on (_owe_watchers), by the same key: due on
         # the next use or pass, whatever their window or floor, until they judge it.
-        self._owed: OrderedDict[
-            tuple[tuple[int, str | None], KnowledgeRevisionRef], frozenset[str]
+        self._owed: OrderedDict[tuple[_Here, KnowledgeRevisionRef], frozenset[str]] = OrderedDict()
+        # The store's owed checks a member binding's own uses settled (_owe), by that
+        # binding's key and check id: still owed for every other reader.
+        self._owed_settled: OrderedDict[tuple[_Here, KnowledgeRevisionRef, str], None] = (
+            OrderedDict()
+        )
+        # Per member binding (``_here``), the record its uses would have written had their
+        # agent rechecks' verdicts been stored, and when (_keep_shadow, _shadowed).
+        self._shadows: OrderedDict[
+            tuple[_Here, KnowledgeRevisionRef], tuple[datetime, KnowledgeValidity]
         ] = OrderedDict()
         self._noisy_warned: set[tuple[str, str, str]] = set()
         self._group_warned = False
@@ -1112,7 +1139,7 @@ class KnowledgeChecks:
 
     def _recently_watched(
         self,
-        identity: tuple[int, str | None] | None,
+        identity: _Here | None,
         ref: KnowledgeRevisionRef,
         renewed_at: datetime | None,
         floor: timedelta,
@@ -1127,6 +1154,8 @@ class KnowledgeChecks:
         self._purge_freed()
         if identity is None:
             return False
+        if len(identity) == 3 and self._recently_watched(identity[:2], ref, None, floor, now):
+            return True
         key = (identity, ref)
         seen = self._watched_at.get(key)
         if seen is None:
@@ -1136,30 +1165,51 @@ class KnowledgeChecks:
             return False
         return True
 
-    def _owed_checks(
-        self, identity: tuple[int, str | None] | None, ref: KnowledgeRevisionRef
-    ) -> frozenset[str]:
-        """The checks a withheld change on ``ref`` waits on, read through ``identity``."""
+    def _owed_checks(self, identity: _Here | None, ref: KnowledgeRevisionRef) -> frozenset[str]:
+        """The checks a withheld change on ``ref`` waits on, read through ``identity``;
+        under a member binding, what its own uses owe and the store's but those its own
+        uses settled."""
 
         self._purge_freed()
         if identity is None:
             return frozenset()
-        return self._owed.get((identity, ref), frozenset())
+        own = self._owed.get((identity, ref), frozenset())
+        if len(identity) == 2:
+            return own
+        shared = self._owed.get((identity[:2], ref), frozenset())
+        return own | {c for c in shared if (identity, ref, c) not in self._owed_settled}
 
     def _owe(
         self,
-        identity: tuple[int, str | None] | None,
+        identity: _Here | None,
         ref: KnowledgeRevisionRef,
         owed: Iterable[str],
         settled: Iterable[str],
     ) -> None:
-        """Make ``owed`` due on ``ref`` and drop ``settled`` (those that judged it)."""
+        """Make ``owed`` due on ``ref`` and drop ``settled`` (those that judged it). A
+        member binding's uses owe only for that binding, and settle the store's owed
+        checks for it alone; a check owed again, or settled, for every reader is owed
+        again for every binding."""
 
         self._purge_freed()
         if identity is None:
             return
         key = (identity, ref)
-        now_owed = (self._owed.get(key, frozenset()) - frozenset(settled)) | frozenset(owed)
+        owed, settled = frozenset(owed), frozenset(settled)
+        before = self._owed.get(key, frozenset())
+        now_owed = (before - settled) | owed
+        marks = self._owed_settled
+        if len(identity) == 2:
+            dropped = owed | (before - now_owed)
+            for mark in [m for m in marks if m[0][:2] == identity and m[1] == ref]:
+                if mark[2] in dropped:
+                    del marks[mark]
+        else:
+            for check_id in (self._owed.get((identity[:2], ref), frozenset()) & settled) - owed:
+                marks[(identity, ref, check_id)] = None
+                marks.move_to_end((identity, ref, check_id))
+            while len(marks) > MAX_REMEMBERED_WATCHED:
+                marks.popitem(last=False)
         if not now_owed:
             self._owed.pop(key, None)
             return
@@ -1168,9 +1218,55 @@ class KnowledgeChecks:
         while len(self._owed) > MAX_REMEMBERED_WATCHED:
             self._owed.popitem(last=False)
 
-    def _watched_now(
-        self, identity: tuple[int, str | None], ref: KnowledgeRevisionRef, now: datetime
+    def _shadowed(
+        self,
+        here: _Here | None,
+        ref: KnowledgeRevisionRef,
+        validity: KnowledgeValidity,
+        now: datetime,
+    ) -> KnowledgeValidity:
+        """The validity a use decides with: ``validity`` as stored, but under a member
+        binding merged with that binding's shadow of the record (_keep_shadow,
+        _merged_record) for at most ``_UNWATCHED_FLOOR_SCHEDULED``."""
+
+        self._purge_freed()
+        if here is None or len(here) == 2:
+            return validity
+        key = (here, ref)
+        found = self._shadows.get(key)
+        if found is None:
+            return validity
+        if not self._within(found[0], _UNWATCHED_FLOOR_SCHEDULED, now):
+            del self._shadows[key]
+            return validity
+        self._shadows.move_to_end(key)
+        return _merged_record(validity, found[1])
+
+    def _keep_shadow(
+        self,
+        here: _Here,
+        ref: KnowledgeRevisionRef,
+        shadow: KnowledgeValidity,
+        at: datetime,
+        rechecked: bool,
     ) -> None:
+        """Keep ``shadow`` for ``here``, merged with the one kept before (a run left in the
+        background may end after a later use kept a newer one); its ceiling counts from
+        the latest use in which an agent's recheck judged the revision (``rechecked``)."""
+
+        self._purge_freed()
+        before = self._shadows.get((here, ref))
+        if before is None:
+            kept = (at, shadow)
+        else:
+            since = max(at, before[0]) if rechecked else before[0]
+            kept = (since, _merged_record(before[1], shadow))
+        self._shadows[(here, ref)] = kept
+        self._shadows.move_to_end((here, ref))
+        while len(self._shadows) > MAX_REMEMBERED_SESSION_VERDICTS:
+            self._shadows.popitem(last=False)
+
+    def _watched_now(self, identity: _Here, ref: KnowledgeRevisionRef, now: datetime) -> None:
         self._purge_freed()
         key = (identity, ref)
         self._watched_at[key] = now
@@ -1407,6 +1503,10 @@ class KnowledgeChecks:
             del self._watched_at[watched]
         for owed in [key for key in self._owed if not STORE_TOKENS.live(key[0][0])]:
             del self._owed[owed]
+        for mark in [key for key in self._owed_settled if not STORE_TOKENS.live(key[0][0])]:
+            del self._owed_settled[mark]
+        for shadow in [key for key in self._shadows if not STORE_TOKENS.live(key[0][0])]:
+            del self._shadows[shadow]
         for key in [key for key in self._inconclusive if not STORE_TOKENS.live(_token_of(key))]:
             del self._inconclusive[key]
 
@@ -2577,7 +2677,7 @@ def _owe_watchers(
         and getattr(verdicts.get(check.id), "outcome", None) != "wrong"
     ]
     ref = KnowledgeRevisionRef(entry_id=validity.entry_id, revision=validity.entry_revision)
-    checks._owe(_reader_identity(knowledge), ref, owed, settled=[*verdicts, *flagged])
+    checks._owe(_here(_reader_identity(knowledge)), ref, owed, settled=[*verdicts, *flagged])
     return bool(owed)
 
 
@@ -2632,6 +2732,180 @@ def _plain_floor_earned(
         )
         and _basis_seen(validity, plain) == _basis_seen(validity)
     )
+
+
+def _merged_record(record: KnowledgeValidity, other: KnowledgeValidity) -> KnowledgeValidity:
+    """``record`` with ``other``'s writes applied as a store applies a confirmation and
+    renewals: each check's later renewal, each basis item's later observation
+    (``_newer_items``), and the later confirmation time with who made it. A store keeps
+    a confirmation's time when it only moves fingerprints, so the times tie and the
+    items decide; an item's latest fingerprint is one the record that observed it last
+    judged."""
+
+    renewed = dict(record.renewed)
+    for check_id, at in other.renewed.items():
+        renewed[check_id] = max(at, renewed.get(check_id, at))
+    newer = _newer_items(record.basis, list(other.basis))
+    update: dict[str, Any] = {
+        "renewed": renewed,
+        "basis": refreshed_knowledge_basis(record.basis, newer),
+    }
+    later = other.last_confirmed_at
+    if later is not None and (record.last_confirmed_at is None or later > record.last_confirmed_at):
+        update.update(last_confirmed_at=later, last_confirmed_by=other.last_confirmed_by)
+    return record.model_copy(update=update)
+
+
+class _Shadow:
+    """A record of one revision that is never stored: what ``_record_judgements`` writes
+    to it is applied by the same rules, and refused for the same reader and binding,
+    as a store applies (``_knowledge_confirmation``, ``_knowledge_check_renewals``,
+    ``runtime_knowledge_operation``), starting from ``validity``; ``scope`` is the
+    reader's (None refuses, as a store without one does)."""
+
+    def __init__(
+        self,
+        entry: KnowledgeEntry,
+        validity: KnowledgeValidity,
+        scope: KnowledgeAccessScope | None,
+    ) -> None:
+        self.entry = entry
+        self.scope = scope
+        self.written = False
+        self.renewed = dict(validity.renewed)
+        self.confirmation = (
+            None
+            if validity.last_confirmed_at is None
+            else KnowledgeConfirmation(
+                entry_id=entry.id,
+                entry_revision=entry.revision,
+                confirmed_at=validity.last_confirmed_at,
+                basis=validity.basis,
+                confirmed_by=validity.last_confirmed_by,
+            )
+        )
+
+    def _operation_scope(self) -> KnowledgeAccessScope:
+        if self.scope is None:
+            raise KnowledgeAccessDenied("confirm_entry")
+        return intersect_scope(self.scope)
+
+    @runtime_knowledge_operation("modify")
+    async def confirm_entry(
+        self,
+        entry_id: str,
+        *,
+        expected_revision: int,
+        confirmed_at: datetime,
+        basis: Sequence[KnowledgeBasisItem] | None = None,
+        confirmed_by: KnowledgeConfirmer | None = None,
+    ) -> KnowledgeConfirmation:
+        _, at, refreshed = _confirmation_arguments(
+            entry_id,
+            expected_revision=expected_revision,
+            confirmed_at=confirmed_at,
+            basis=basis,
+            confirmed_by=confirmed_by,
+        )
+        self.confirmation = _knowledge_confirmation(
+            self._operation_scope(),
+            entry_id,
+            self.entry,
+            expected_revision=expected_revision,
+            confirmed_at=at or confirmed_at,
+            basis=refreshed,
+            previous=self.confirmation,
+            confirmed_by=confirmed_by,
+        )
+        self.written = True
+        return self.confirmation
+
+    @runtime_knowledge_operation("modify")
+    async def record_check_renewals(
+        self, entry_id: str, *, expected_revision: int, renewed: Mapping[str, datetime]
+    ) -> dict[str, datetime]:
+        self.renewed = _knowledge_check_renewals(
+            self._operation_scope(),
+            entry_id,
+            self.entry,
+            expected_revision=expected_revision,
+            renewed=renewed,
+            previous=self.renewed,
+        )
+        self.written = True
+        return dict(self.renewed)
+
+
+async def _record_use(
+    checks: KnowledgeChecks,
+    knowledge: Any,
+    entry: KnowledgeEntry,
+    validity: KnowledgeValidity,
+    view: KnowledgeValidity,
+    ran: Sequence[tuple[KnowledgeCheck, KnowledgeCheckVerdict]],
+    at: datetime,
+    *,
+    applicable: Sequence[KnowledgeCheck],
+    judged: Collection[str],
+    acknowledged: Collection[str] = (),
+) -> None:
+    """Record what a use at use found, through ``_record_judgements``. Under a member
+    binding an agent's recheck read only what that member may read, so the store gets
+    the record as if no agent recheck had judged the revision; the binding keeps, in
+    process, the whole record written onto what it decided with (``view``) in a
+    ``_Shadow``, which its later uses decide with (``KnowledgeChecks._shadowed``).
+    What the store gets depends on the binding alone: a reader that can't be told apart
+    (``_reader_identity``) keeps no shadow, but its agent rechecks are left out all the
+    same."""
+
+    from cayu.resource_access import current_binding
+
+    here = _here(_reader_identity(knowledge))
+    bound = current_binding() is not None
+    agents = {check.id for check in applicable if bound and _is_agent_recheck(check)}
+    shared = [(check, verdict) for check, verdict in ran if check.id not in agents]
+    if shared:
+        await _record_judgements(
+            checks,
+            knowledge,
+            validity,
+            shared,
+            at,
+            applicable=applicable,
+            unjudged=[
+                check for check in applicable if check.id in agents or check.id not in judged
+            ],
+            acknowledged=acknowledged,
+        )
+    if not bound or here is None or len(here) == 2:
+        return
+    bound_scope = getattr(knowledge, "bound_access_scope", None)
+    shadow = _Shadow(entry, view, bound_scope() if callable(bound_scope) else None)
+    for write in ("confirm_entry", "record_check_renewals"):
+        if not callable(getattr(knowledge, write, None)):
+            # What the store can't record, the shadow doesn't either.
+            setattr(shadow, write, None)
+    await _record_judgements(
+        checks,
+        shadow,
+        view,
+        ran,
+        at,
+        applicable=applicable,
+        unjudged=[check for check in applicable if check.id not in judged],
+        acknowledged=acknowledged,
+    )
+    if shadow.written:
+        ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
+        checks._keep_shadow(
+            here,
+            ref,
+            current_knowledge_validity(entry, shadow.confirmation, shadow.renewed),
+            at,
+            any(
+                check.id in agents and verdict.outcome == "still_correct" for check, verdict in ran
+            ),
+        )
 
 
 async def _record_judgements(
@@ -3171,6 +3445,10 @@ async def _check_one_at_use(
     applicable, failed = _partition(checks, subject)
     if not applicable:
         return [], bool(failed)
+    # Under a member binding every decision below reads its shadow of the record; what
+    # is written to the store is still decided on ``validity`` (_record_use).
+    here = _here(_reader_identity(knowledge))
+    view = checks._shadowed(here, ref, validity, now)
     windowed = checks._windowed(applicable)
     window = checks._window([*applicable, *failed])
     # Fresh while every check with a window was renewed within the shortest window.
@@ -3182,15 +3460,14 @@ async def _check_one_at_use(
     fresh = (
         not failed
         and bool(renewing)
-        and checks._within(checks._windowed_renewed_at(renewing, validity), window, now)
+        and checks._within(checks._windowed_renewed_at(renewing, view), window, now)
     )
     until_changed = checks._until_changed(applicable)
-    identity = _reader_identity(knowledge)
-    plain_renewed = checks._plain_renewed_at(applicable, validity)
+    plain_renewed = checks._plain_renewed_at(applicable, view)
     # Renewed (or watched in this process) within the plain floor: plain checks that set
     # no freshness, and rechecks, don't run.
     recent = not failed and checks._recently_watched(
-        identity, ref, plain_renewed, checks.plain_floor, now
+        here, ref, plain_renewed, checks.plain_floor, now
     )
     # Renewed within the grace: such a plain check that couldn't run (no slot, out of
     # time) doesn't mark the revision "Not checked".
@@ -3383,7 +3660,7 @@ async def _check_one_at_use(
                     )
 
     # Checks a change withheld earlier waits on: due now, whatever would spare them.
-    owed = checks._owed_checks(identity, ref)
+    owed = checks._owed_checks(here, ref)
     first: list[KnowledgeCheck] = []
     # Spared by their freshness (a window, the plain floor, the session's memory): run
     # after all when the checks that ran saw an item they watch change (_watching).
@@ -3404,12 +3681,12 @@ async def _check_one_at_use(
         first.append(check)
     if first:
         await run(first)
-    await _wake_watchers(checks, spared, validity, ran, run)
+    await _wake_watchers(checks, spared, view, ran, run)
     verdicts = [verdict for _, verdict in ran]
     checks._warn_if_noisy(validity, verdicts, now)
     if until_changed:
         # Decided on what the plain checks just found (see _until_changed_standing).
-        seen = _basis_seen(validity, verdicts)
+        seen = _basis_seen(view, verdicts)
         refreshed = _refreshed_now(verdicts)
         news = news or _refresh_conflict(ran) is not None
         # Already shown as out of date by a flag in the notice store: a recheck could
@@ -3427,7 +3704,7 @@ async def _check_one_at_use(
                 continue
             standing = checks._recheck_standing(
                 check,
-                validity,
+                view,
                 refreshed=refreshed,
                 news=news,
                 shown_wrong=shown_wrong,
@@ -3446,22 +3723,22 @@ async def _check_one_at_use(
                 later.append(check)
     if later:
         await run(later, seen)
-        await _wake_watchers(checks, spared, validity, ran, run)
+        await _wake_watchers(checks, spared, view, ran, run)
     if not ran and not proceeding:
         return shown, unsure
     if _disagree(ran, ref):
         unsure = True
     # A check whose own flag shows (open, or kept with no notice store) is never owed.
     showing = own_open | {check_id for check_id in kept_flags if check_id not in due}
-    if _owe_watchers(checks, knowledge, validity, ran, applicable, judged_ids, showing):
+    if _owe_watchers(checks, knowledge, view, ran, applicable, judged_ids, showing):
         # A change some watching check hasn't judged: not shown as checked.
         unsure = True
     if (
-        identity is not None
+        here is not None
         # A windowed check spared as fresh, or another check's open flag, doesn't stop
         # it: the floor spares only the default plain checks, and the flag already spares
         # the recheck.
-        and _plain_floor_earned(checks, applicable, ran, validity, judged_ids, own_open)
+        and _plain_floor_earned(checks, applicable, ran, view, judged_ids, own_open)
         and not wrong_by
         and not unsure
         and not incomplete
@@ -3473,7 +3750,7 @@ async def _check_one_at_use(
         # recheck remembered in the session never counts toward one, and another check's
         # open flag in the notice store blocks one). Checks left running record it when
         # they settle, and only when they found it still correct.
-        checks._watched_now(identity, ref, now)
+        checks._watched_now(here, ref, now)
     if any(verdict.correction is not None for _, verdict in wrong):
         # The verdicts and flags are recorded; what becomes of a correction (asking the
         # application's rule, publishing or proposing) runs to its end on its own, so a
@@ -3516,19 +3793,22 @@ async def _check_one_at_use(
             judged_ids=frozenset(judged_ids),
             acknowledged=frozenset(acked_ids),
             flagged=frozenset(showing),
+            view=view,
         )
         if started and rechecking is not None:
             rechecking.add(ref)
         return shown, unsure or not started
     if judged and ran:
-        await _record_judgements(
+        await _record_use(
             checks,
             knowledge,
+            entry,
             validity,
+            view,
             ran,
             now,
             applicable=applicable,
-            unjudged=[check for check in applicable if check.id not in judged_ids],
+            judged=judged_ids,
             acknowledged=acked_ids,
         )
     return shown, unsure
@@ -3549,6 +3829,7 @@ def _recheck_in_background(
     judged_ids: frozenset[str] = frozenset(),
     acknowledged: frozenset[str] = frozenset(),
     flagged: frozenset[str] = frozenset(),
+    view: KnowledgeValidity | None = None,
 ) -> bool:
     """Leave ``proceeding`` running on ``subject`` after the use; whether every one of
     them is now being rechecked, by a run started here or one already in flight.
@@ -3610,6 +3891,7 @@ def _recheck_in_background(
             judged_ids=judged_ids,
             acknowledged=acknowledged,
             flagged=flagged,
+            view=view,
         )
     )
     run.add_done_callback(functools.partial(_recheck_ended, started, landings))
@@ -3656,6 +3938,7 @@ async def _record_recheck(
     judged_ids: frozenset[str] = frozenset(),
     acknowledged: frozenset[str] = frozenset(),
     flagged: frozenset[str] = frozenset(),
+    view: KnowledgeValidity | None = None,
 ) -> None:
     """Wait for the checks a use left running and record their verdicts as a waited use
     would, through _record_judgements, when the use found nothing wrong (``record``), at the use's time and in its reader's scope (``knowledge``). It holds the
@@ -3669,6 +3952,8 @@ async def _record_recheck(
     checks = binding.checks
     ref = subject.ref
     now = subject.checked_at
+    # What the use decided with (_shadowed); the store's record is the subject's.
+    view = subject.validity if view is None else view
     try:
         verdicts = list(
             await asyncio.gather(
@@ -3733,7 +4018,7 @@ async def _record_recheck(
         # A change found here that a spared check watches makes that check due on the
         # next use, which runs it (_owe_watchers); the use that left this running already
         # showed the revision as being rechecked.
-        _owe_watchers(checks, knowledge, subject.validity, every, applicable, judged, flagged)
+        _owe_watchers(checks, knowledge, view, every, applicable, judged, flagged)
         # The use's flags in force, but for the kept verdicts of checks this run found
         # the revision still correct with (a check that stood never supersedes one).
         superseded = {
@@ -3744,21 +4029,23 @@ async def _record_recheck(
             # As a waited use would: the plain floor counts from here in this process
             # when every plain check judged it, finding nothing changed, and every
             # recheck judged it too. One that got no slot never earns it for the others.
-            identity = _reader_identity(knowledge)
+            here = _here(_reader_identity(knowledge))
             if (
-                identity is not None
+                here is not None
                 and not checks._until_changed(unjudged)
-                and _plain_floor_earned(checks, applicable, every, subject.validity, judged)
+                and _plain_floor_earned(checks, applicable, every, view, judged)
             ):
-                checks._watched_now(identity, ref, now)
-            await _record_judgements(
+                checks._watched_now(here, ref, now)
+            await _record_use(
                 checks,
                 knowledge,
+                subject.entry,
                 subject.validity,
+                view,
                 every,
                 now,
                 applicable=applicable,
-                unjudged=unjudged,
+                judged=judged,
                 acknowledged=acknowledged,
             )
     except asyncio.CancelledError:

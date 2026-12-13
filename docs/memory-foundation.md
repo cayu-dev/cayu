@@ -2306,6 +2306,9 @@ Comparing a fingerprint is cheap; a real recheck, a model run, is not. So by def
   on at use (no `at_use`) would only count as can't tell, so it follows the scheduled
   pass: the revision isn't marked "Not checked" while that confirmation is younger than
   the same day.
+  For readers under a member binding, the hour above holds per binding and per worker:
+  their still-correct verdicts at use are kept in the process, not stored (see "What a
+  recheck runs with").
 
 At use, a plain check left to its default that gets no slot or runs out of time on a
 revision confirmed within the last hour doesn't mark it "Not checked": the
@@ -2773,9 +2776,14 @@ the key holds nothing of the caller's session labels: callers whose labels diffe
 share one run, which reads inside the labels of the caller that started it. The checks'
 own memory of runs (in flight, held after a run that couldn't tell, a wrong verdict kept without a notice store)
 is kept apart the same way as the runs.
+So is a still-correct verdict at use under a member binding, which is kept only in that
+memory (see "What a recheck runs with").
 What the run could read is recorded with its evidence (see "Who sees the evidence");
 each caller records the verdict through its own
-reader, into its own store and notice store. With `at_use="session"`, sharing is among
+reader, into its own store and notice store.
+A still-correct verdict at use under a member binding is the exception: it is not
+recorded in the store, only kept for that binding.
+With `at_use="session"`, sharing is among
 readers on one causal budget (a session and its subagents); the run's metadata names the
 session that started it (`reading_session_id`). A shared run is one recheck, with one
 `timeout_seconds` from its own start: a caller that joins late gets what is left of it,
@@ -2816,8 +2824,34 @@ own labels would, never wider:
   member's grant, and the recheck session is that member's. Under a binding, a store
   scope that pins a session label the run doesn't carry is refused. Unbound, its
   knowledge reads stay pinned to the session labels of that work, as before. It doesn't
-  take that work's agents' knowledge scopes. A still-correct verdict from a run under a
-  binding is stored as the revision's confirmation for every reader, as any check's is.
+  take that work's agents' knowledge scopes.
+  At use, a still-correct verdict from a run under a binding read only what that member
+  may read, so the store records that use as if no agent's recheck had judged the
+  revision: no confirmation, renewal or moved fingerprint rests on it, and since such a
+  use never writes the confirmation every check agrees on, other readers may pay a run
+  it would have spared. The member's use is shown the revision as checked. The process
+  keeps instead, for that binding (with the labels its work runs as), store, access
+  scope and revision, a shadow of the record: what the store would hold had the whole
+  use been recorded, written by the same rules onto what the use decided with, and
+  refused where the store would refuse that reader the write. That
+  binding's later uses decide with the stored record merged with its shadow as a store
+  merges writes: each check's later renewal, each item of the basis as it was last
+  observed, and the later confirmation time. So its member sees and pays exactly what an
+  unbound reader would had that record been stored, on every freshness, window and
+  floor. Its plain floor and the changes it owes are kept for it alone too, and an owed
+  change its uses settled stays owed for every other reader, which sees and pays as if
+  those uses had never happened. Nothing durable backs the shadow, so it lapses a day
+  (`_UNWATCHED_FLOOR_SCHEDULED`, the ceiling a session's remembered verdict has) after
+  an agent's recheck last judged the revision in it, and is bounded as the hold after a
+  recheck that couldn't tell is (`MAX_REMEMBERED_SESSION_VERDICTS`). Each worker, and
+  each restart, keeps its own, so each pays for its own first run per binding. A
+  reader whose store and scope can't be told apart (`_reader_identity`) keeps nothing
+  and reruns on each use, as it shares no run; nothing of its agent rechecks is stored
+  for others either. The scheduled pass, and
+  `recheck_knowledge_on_change` even when application code calls it inside bound work,
+  still store a still-correct verdict for every reader. A verdict of wrong from a bound
+  run raises its flag for every reader, as any check's does, and with
+  `ask_on_cannot_tell` a bound run that couldn't tell asks a person for every reader.
 - Environment and files: the agent's default environment, as for any new run of it; the
   session's artifacts are its own.
 - The prompt hands over the entry and its basis between markers as data to check, not
@@ -2841,9 +2875,11 @@ source the run could read is one the model can read, every label it is held to h
 run too, every resource predicate it is held to held the run too (compared by digest),
 and expired entries only if it reads them. Otherwise the model is told that the revision
 is flagged, with the flag's title and reason, and a revision with a proposed correction
-is withheld rather than shown in the correction's words. The verdict, the confirmation
-and the flag are the same for every reader, whatever its binding: they belong to the
-store. Runs, and the checks' memory of them, are shared only under one member binding
+is withheld rather than shown in the correction's words.
+The flag, and a confirmation from a run under no binding, are the same for every reader,
+whatever its binding: they belong to the store. A still-correct verdict at use from a run
+under a binding is kept for that binding alone (see "What a recheck runs with").
+Runs, and the checks' memory of them, are shared only under one member binding
 (or none).
 Only a model that reads all knowledge is
 given the text when the audience was recorded as what can't be told (the run started
