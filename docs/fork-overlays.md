@@ -106,8 +106,9 @@ Everything after `agents` is keyword-only.
   so its tools run on the controller's side, and may not use `secret_env` or
   `secret_headers`, so no host secret is resolved for it.
 - `allow_model_runs` is False by default: the controller can create forks,
-  but not run them. Turning it on requires `fork_budget_limit`, the host's
-  spend cap for each fork. See [Running forks](#running-forks).
+  but not run them. Turning it on sets no cap of its own; `fork_budget_limit`,
+  the host's spend cap for each fork, and `total_budget_limit` are options.
+  See [Running forks](#running-forks).
 
 When a controller serves tools, enrollment registers one extra body per agent,
 named `<agent>@fork-controller:<controller>`. It is the host agent's exact
@@ -137,13 +138,13 @@ controller's own bearer token, never the Developer dashboard login.
 | `CAYU_FORK_CONTROLLER_SIMULATE_HOST_TOOLS` | Optional. `true` or `false`; the default is `false`. `true` lets forks hold the agent's other tools as [simulated tools](#simulated-tools). |
 | `CAYU_FORK_CONTROLLER_STAND_IN_TOOLS` | Optional. Comma-separated simulated tools whose [stand-in](#stand-ins) the host trusts to answer. Needs `SIMULATE_HOST_TOOLS=true`. |
 | `CAYU_FORK_CONTROLLER_MAX_TOOL_CALLS_PER_FORK` | Optional. A whole number of at least 1: the [limit on each fork's tool calls](#a-limit-on-each-forks-tool-calls). Unset or empty means no limit. |
-| `CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS` | Optional. `true` or `false`; the default is `false`. `true` needs the three cap variables below. |
-| `CAYU_FORK_CONTROLLER_FORK_BUDGET_USD` | The per-fork cap in US dollars, priced with Cayu's bundled price book plus the live prices of any Cayu Gateway the controller's agents run on, unless `CAYU_FORK_CONTROLLER_PRICE_BOOK` names a book. See [Running forks](#running-forks). |
-| `CAYU_FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS` | The cap's reservation: the most input tokens one model step may use. |
-| `CAYU_FORK_CONTROLLER_FORK_RESERVATION_OUTPUT_TOKENS` | The cap's reservation: the most output tokens one model step may use. |
-| `CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD` | Optional. The [controller total](#a-total-across-the-controllers-forks) in US dollars. Needs the three cap variables and shares their reservation and price book. |
+| `CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS` | Optional. `true` or `false`; the default is `false`. |
+| `CAYU_FORK_CONTROLLER_FORK_BUDGET_USD` | Optional. The per-fork cap in US dollars, priced with Cayu's bundled price book plus the live prices of any Cayu Gateway the controller's agents run on, unless `CAYU_FORK_CONTROLLER_PRICE_BOOK` names a book. See [Running forks](#running-forks). |
+| `CAYU_FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS` | The caps' reservation: the most input tokens one model step may use. Needs `FORK_BUDGET_USD` or `TOTAL_BUDGET_USD`, and each of them needs it. |
+| `CAYU_FORK_CONTROLLER_FORK_RESERVATION_OUTPUT_TOKENS` | The caps' reservation: the most output tokens one model step may use. Needs `FORK_BUDGET_USD` or `TOTAL_BUDGET_USD`, and each of them needs it. |
+| `CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD` | Optional. The [controller total](#a-total-across-the-controllers-forks) in US dollars. It needs the two reservation variables and shares them and the price book with the per-fork cap when that is set too. |
 | `CAYU_FORK_CONTROLLER_TOTAL_BUDGET_EPOCH` | Optional. The total's [epoch](#a-new-total-for-each-period): a name for the period the total is for. Each epoch charges its own ledger, so changing it starts the total from nothing. Needs `TOTAL_BUDGET_USD`. |
-| `CAYU_FORK_CONTROLLER_PRICE_BOOK` | Optional. The path to a price-book JSON file (as `dump_price_book` writes and `load_price_book` reads) that prices both the per-fork cap and the total instead of the bundled book and any Gateway prices. It is read once at startup. Needs the three cap variables. |
+| `CAYU_FORK_CONTROLLER_PRICE_BOOK` | Optional. The path to a price-book JSON file (as `dump_price_book` writes and `load_price_book` reads) that prices both the per-fork cap and the total instead of the bundled book and any Gateway prices. It is read once at startup. Needs `FORK_BUDGET_USD` or `TOTAL_BUDGET_USD`. |
 
 ```bash
 token=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
@@ -165,11 +166,13 @@ curl -H "Authorization: Bearer $token" http://127.0.0.1:8000/api/fork-controller
   repeated or malformed digest, an unknown mode, `ALLOW_MODEL_RUNS` or
   `SIMULATE_HOST_TOOLS` value,
   a `MAX_TOOL_CALLS_PER_FORK` that isn't a whole number of at least 1,
-  `ALLOW_MODEL_RUNS=true` without all three cap variables, a malformed cap or
-  total, `TOTAL_BUDGET_USD` or `PRICE_BOOK` without the cap variables,
+  `FORK_BUDGET_USD` without both reservation variables, `TOTAL_BUDGET_USD`
+  without them, a malformed cap or total, a reservation variable or
+  `PRICE_BOOK` without `FORK_BUDGET_USD` or `TOTAL_BUDGET_USD`,
   `TOTAL_BUDGET_EPOCH` without `TOTAL_BUDGET_USD` or blank, a price
   book that can't be read or isn't valid, a
-  durable session store without a durable budget ledger when model runs are on, an
+  durable session store without a durable budget ledger when model runs are on
+  under a cap, an
   unregistered specialist, an unknown host tool, an unknown `HOST_TOOL_RULE`,
   `EXCLUDED_HOST_TOOLS` without the rule or naming a tool `HOST_TOOLS` also
   names, or a name or subject already
@@ -299,8 +302,9 @@ of them: serialize it with `exclude_unset=True` so omitted settings stay omitted
 ### Running forks
 
 A fork runs the host's model, and possibly the controller's tools, at the
-host's expense. Running a controller's forks is the host's explicit choice,
-and it always comes with a hard spend cap:
+host's expense. Running a controller's forks is the host's explicit choice.
+A spend cap is the host's option, never a requirement; a host that sets one
+gets a hard cap:
 
 ```python
 ForkController(
@@ -316,8 +320,11 @@ ForkController(
 )
 ```
 
-`allow_model_runs=True` without `fork_budget_limit` fails at construction, so
-model runs are never unbounded. The cap is an ordinary session-scoped
+`allow_model_runs=True` without `fork_budget_limit` or `total_budget_limit`
+runs the forks' model steps uncapped by the controller: nothing is reserved,
+no request is held to a reservation, and the enrollment reports both as `None`.
+The host's own budget limits and the controller's own `budget_limits` still
+apply as they do to any run. The cap is an ordinary session-scoped
 `BudgetLimit`, so it can use the bundled price book or the host's own
 (`pricing=my_prices`). It must keep the defaults that make it a hard cap:
 `scope="session"`, `action="interrupt"`, an all-time window and
@@ -366,6 +373,13 @@ sessions do, so with a durable session store, enrolling a controller with
 `allow_model_runs=True` fails unless the app has a durable `budget_ledger`
 (`SQLiteBudgetLedger` or `PostgresBudgetLedger`). An in-memory session store
 can keep the default in-memory ledger.
+This applies only to a controller with a cap: an uncapped controller reserves
+nothing, so it keeps the default ledger with any store.
+
+A cap set after a fork has already spent without it, such as a per-fork cap
+added to a fork that ran uncapped or under a total alone, cannot hold that
+earlier spend, so the fork fails closed with `ForkControllerDenied` before its
+next step. Fork again from the source to run under the cap.
 
 With the default, `allow_model_runs=False`:
 
@@ -470,6 +484,8 @@ the step that crosses the cap finishes. Every later resume stops at once.
   ceiling, so a cap cannot bound them. A controller allowed to run models
   cannot name a hosted tool type in `host_tools`; enrollment fails. A
   hosted-tool agent the host runs under a fork fails at its first model step.
+  Both apply only to a controller with a cap; an uncapped controller may name
+  hosted tool types, and its forks run them.
 - A session without a lineage marker, such as one written before markers
   existed, settles its owner through its parents (see
   [Sessions without a marker](#sessions-without-a-marker)). One whose lineage
@@ -498,7 +514,8 @@ ForkController(
 The total is a `BudgetLimit` with the same hard shape as the per-fork cap:
 the default `scope="session"`, `action="interrupt"`, an all-time window, no
 `allow_unpriced` and a `reservation`. Construction refuses anything looser.
-It applies on top of the per-fork cap, through the same entrances and checks:
+It applies on top of the per-fork cap when that is set, and works the same
+without one, through the same entrances and checks:
 
 - Every session in the controller's lineage gets the same ledger identity for
   the total, keyed by the controller and currency. Each model step,

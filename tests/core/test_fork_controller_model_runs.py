@@ -40,7 +40,7 @@ __all__ = ["conformance_postgres_dsn", "session_store_case"]
 
 DENIED = (
     "The host has not allowed this controller to run its forks: it is enrolled without "
-    "allow_model_runs. Ask the host to enroll it with allow_model_runs and a fork_budget_limit."
+    "allow_model_runs. Ask the host to enroll it with allow_model_runs."
 )
 CHILD = "compass-child"
 RUN_CHILD = "compass-run-child"
@@ -261,7 +261,7 @@ async def _cap_id(app, session_id: str = CHILD) -> str:
     return limit.budget_limit_id
 
 
-def test_model_runs_require_a_hard_per_fork_cap() -> None:
+def test_a_cap_that_is_set_must_be_hard() -> None:
     from cayu.budgets import BudgetLimit, BudgetReservation, BudgetWindow
     from cayu.fork_controllers import ForkController
 
@@ -271,8 +271,14 @@ def test_model_runs_require_a_hard_per_fork_cap() -> None:
         )
 
     reservation = BudgetReservation(max_input_tokens=1000, max_output_tokens=100)
-    with pytest.raises(ValueError, match="allow_model_runs=True requires fork_budget_limit"):
-        enroll(allow_model_runs=True)
+    # A cap is the host's option, never required: model runs need neither cap.
+    uncapped = enroll(allow_model_runs=True)
+    assert uncapped.fork_budget_limit is None and uncapped.total_budget_limit is None
+    total_only = enroll(allow_model_runs=True, total_budget_limit=fork_budget_limit("20"))
+    assert total_only.fork_budget_limit is None
+    assert total_only.total_budget_limit is not None
+    with pytest.raises(ValueError, match="total_budget_limit needs a reservation"):
+        enroll(allow_model_runs=True, total_budget_limit=BudgetLimit.usd(20))
     refused = {
         "must have scope='session'": BudgetLimit.usd(5, scope="run"),
         "must use action='interrupt'": BudgetLimit.usd(5, action="notify"),
@@ -807,3 +813,201 @@ def test_a_provider_that_cannot_cap_output_cannot_run_a_capped_fork(session_stor
     refused, provider = _in_store(session_store_case, scenario)
     assert refused[-1].type is EventType.SESSION_FAILED
     assert len(provider.requests) == 1  # only the host's own trunk, which has no cap
+
+
+def _enroll_caps(app, toolset, **caps) -> None:
+    from cayu.fork_controllers import ForkController
+
+    app.enroll_fork_controller(
+        ForkController(
+            name=CONTROLLER,
+            subjects=(SUBJECT,),
+            agents=(HOST_AGENT,),
+            mcp_toolsets=(toolset,),
+            allow_model_runs=True,
+            **caps,
+        )
+    )
+
+
+def _budget_events(events) -> list[str]:
+    return [event.type.value for event in events if event.type.value.startswith("budget.")]
+
+
+def test_an_uncapped_controller_runs_its_forks_without_reserving_or_holding(session_store_case):
+    async def scenario(store):
+        toolset, _server = _controller_toolset()
+        provider = ScriptedProvider([_completed("closed"), _completed("unheld")])
+        # No cap reserves anything, so even a durable store keeps the in-memory ledger.
+        app, _journal = _host_app(store, provider, enroll=False)
+        _enroll_caps(app, toolset)
+        await _run_trunk(app)
+        controller = app.fork_controller_access(SUBJECT)
+        enrollment = await _http(_controller_server(app), "GET", "/fork-controller/enrollment")
+        await _drain(controller.fork(_fork_request(CHILD)))
+        # Larger than any reservation the capped scenarios use: nothing holds it.
+        big = ResumeRequest(session_id=CHILD, messages=[Message.text("user", "x" * 60_000)])
+        resumed = await _drain(controller.resume(big))
+        return controller.enrollment(), enrollment.json(), resumed, provider
+
+    enrollment, answered, resumed, provider = _in_store(session_store_case, scenario)
+    assert enrollment.allow_model_runs is True
+    assert enrollment.fork_budget_limit is None and enrollment.total_budget_limit is None
+    # An absent cap reads as null over HTTP, never as zero or a large number.
+    assert answered["fork_budget_limit"] is None and answered["total_budget_limit"] is None
+    assert [item.forkable for item in enrollment.agent_availability] == [True]
+    assert resumed[-1].type is EventType.SESSION_COMPLETED
+    assert "fake" not in provider.requests[-1].options
+    assert _budget_events(resumed) == []
+    assert len(provider.requests) == 2
+
+
+def test_a_total_without_a_per_fork_cap_holds_each_request_to_its_own_reservation(
+    session_store_case,
+):
+    from tests.core.test_session_fork_overlays import durable_budget_ledger
+
+    async def scenario(store):
+        toolset, _server = _controller_toolset()
+        provider = ScriptedProvider([_completed("closed"), _completed("bounded")])
+        app, _journal = _host_app(
+            store, provider, enroll=False, budget_ledger=durable_budget_ledger(store)
+        )
+        _enroll_caps(app, toolset, total_budget_limit=fork_budget_limit("20"))
+        await _run_trunk(app)
+        controller = app.fork_controller_access(SUBJECT)
+        await _drain(controller.fork(_fork_request(CHILD)))
+        bounded = await _drain(controller.resume(_invocation(CHILD)))
+        huge = ResumeRequest(session_id=CHILD, messages=[Message.text("user", "x" * 60_000)])
+        oversized = await _drain(controller.resume(huge))
+        return controller.enrollment(), bounded, oversized, provider
+
+    enrollment, bounded, oversized, provider = _in_store(session_store_case, scenario)
+    assert enrollment.fork_budget_limit is None
+    assert enrollment.total_budget_limit is not None
+    assert enrollment.total_budget_limit.max_estimated_cost == Decimal("20")
+    assert bounded[-1].type is EventType.SESSION_COMPLETED
+    assert "budget.reserved" in _budget_events(bounded)
+    # The total's reservation holds output to its 500 tokens and refuses oversized input.
+    assert provider.requests[-1].options["fake"]["max_output_tokens"] == 500
+    assert oversized[-1].type is EventType.SESSION_FAILED
+    assert len(provider.requests) == 2
+
+
+def test_only_a_cap_needs_a_durable_budget_ledger(tmp_path) -> None:
+    from cayu.storage import SQLiteSessionStore
+
+    def host(**caps):
+        toolset, _server = _controller_toolset()
+        app, _journal = _host_app(
+            SQLiteSessionStore(tmp_path / "sessions.sqlite"), ScriptedProvider([]), enroll=False
+        )
+        _enroll_caps(app, toolset, **caps)
+
+    host()
+    with pytest.raises(ValueError, match="needs a durable budget ledger"):
+        host(total_budget_limit=fork_budget_limit("20"))
+
+
+@pytest.mark.parametrize("earlier", ["uncapped", "total only"])
+def test_a_per_fork_cap_set_after_the_fork_spent_fails_closed(session_store_case, earlier):
+    async def scenario(store, ledger):
+        toolset, _server = _controller_toolset()
+        first, _journal = _host_app(
+            store,
+            ScriptedProvider([_completed("closed"), _completed("spent")]),
+            enroll=False,
+            budget_ledger=ledger,
+        )
+        caps = {} if earlier == "uncapped" else {"total_budget_limit": fork_budget_limit("20")}
+        _enroll_caps(first, toolset, **caps)
+        await _run_trunk(first)
+        controller = first.fork_controller_access(SUBJECT)
+        await _drain(controller.fork(_fork_request(CHILD)))
+        await _drain(controller.fork(_fork_request(RUN_CHILD)))
+        # The fork spends 0.15 with no per-fork cap to reserve against.
+        await _drain(controller.resume(_invocation(CHILD)))
+
+        # The host restarts with a per-fork cap; its ledger entry holds none of
+        # that spend, so the fork could pass the cap by it, and is refused instead.
+        toolset, _server = _controller_toolset()
+        provider = ScriptedProvider([_completed("clean")])
+        restarted, _journal = _host_app(store, provider, enroll=False, budget_ledger=ledger)
+        _enroll_caps(restarted, toolset, fork_budget_limit=fork_budget_limit("0.20"), **caps)
+        access = restarted.fork_controller_access(SUBJECT)
+        refused = await _refusal(access.resume(_invocation(CHILD)))
+        # A fork that never spent before the cap runs under it.
+        clean = await _drain(access.resume(_invocation(RUN_CHILD)))
+        return refused, clean, provider
+
+    refused, clean, provider = _with_ledger(session_store_case, scenario)
+    assert refused is not None and "spent before its controller's fork_budget_limit" in refused
+    assert clean[-1].type is EventType.SESSION_COMPLETED
+    assert len(provider.requests) == 1
+
+
+def _worker(store, ledger, provider, **caps):
+    """One worker process serving the controller, with its own enrollment."""
+
+    toolset, _server = _controller_toolset()
+    app, _journal = _host_app(store, provider, enroll=False, budget_ledger=ledger)
+    _enroll_caps(app, toolset, **caps)
+    return app
+
+
+def test_a_worker_without_the_cap_spending_between_steps_stops_a_capped_fork(
+    session_store_case,
+):
+    # A rollout: the new worker caps each fork, the old one does not, and both
+    # serve the same fork. What the old one spends never reserves against the cap.
+    async def scenario(store, ledger):
+        provider = ScriptedProvider([_completed("closed"), *([_completed("step")] * 3)])
+        old_app = _worker(store, ledger, provider)
+        new_app = _worker(store, ledger, provider, fork_budget_limit=fork_budget_limit("0.35"))
+        old, new = (app.fork_controller_access(SUBJECT) for app in (old_app, new_app))
+        await _run_trunk(old_app)
+        await _drain(old.fork(_fork_request(CHILD)))
+        first = await _drain(new.resume(_invocation(CHILD)))
+        await _drain(old.resume(_invocation(CHILD)))
+        refused = await _refusal(new.resume(_invocation(CHILD)))
+        return first, refused, provider
+
+    first, refused, provider = _with_ledger(session_store_case, scenario)
+    assert first[-1].type is EventType.SESSION_COMPLETED
+    assert refused is not None and "spent before its controller's fork_budget_limit" in refused
+    # The trunk, the capped step and the old worker's step; the refused step never dispatched.
+    assert len(provider.requests) == 3
+
+
+def test_a_capped_fork_moving_between_capped_workers_keeps_running(session_store_case):
+    async def scenario(store, ledger):
+        provider = ScriptedProvider([_completed("closed"), *([_completed("step")] * 3)])
+        cap = {"fork_budget_limit": fork_budget_limit()}
+        apps = [_worker(store, ledger, provider, **cap) for _ in range(2)]
+        one, two = (app.fork_controller_access(SUBJECT) for app in apps)
+        await _run_trunk(apps[0])
+        await _drain(one.fork(_fork_request(CHILD)))
+        return [
+            (await _drain(worker.resume(_invocation(CHILD))))[-1].type for worker in (one, two, one)
+        ]
+
+    assert _with_ledger(session_store_case, scenario) == [EventType.SESSION_COMPLETED] * 3
+
+
+def test_a_capped_fork_of_a_fork_that_ran_uncapped_runs_under_its_own_cap(session_store_case):
+    # The source's unreserved spend is the source's, never the new fork's.
+    async def scenario(store, ledger):
+        provider = ScriptedProvider([_completed("closed"), *([_completed("step")] * 2)])
+        old_app = _worker(store, ledger, provider)
+        old = old_app.fork_controller_access(SUBJECT)
+        await _run_trunk(old_app)
+        await _drain(old.fork(_fork_request(CHILD)))
+        await _drain(old.resume(_invocation(CHILD)))
+        new = _worker(store, ledger, provider, fork_budget_limit=fork_budget_limit())
+        new = new.fork_controller_access(SUBJECT)
+        await _drain(new.fork(_fork_request(RUN_CHILD, source_session_id=CHILD)))
+        return await _drain(new.resume(_invocation(RUN_CHILD))), provider
+
+    resumed, provider = _with_ledger(session_store_case, scenario)
+    assert resumed[-1].type is EventType.SESSION_COMPLETED
+    assert len(provider.requests) == 3

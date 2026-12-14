@@ -103,7 +103,7 @@ def _revoked_host_tools_message(
 #: Why a controller's fork may not run: the host enrolled the controller without model runs.
 FORK_CONTROLLER_MODEL_RUNS_OFF = (
     "The host has not allowed this controller to run its forks: it is enrolled without "
-    "allow_model_runs. Ask the host to enroll it with allow_model_runs and a fork_budget_limit."
+    "allow_model_runs. Ask the host to enroll it with allow_model_runs."
 )
 #: Why a controller's fork may not run: the controller that owns it is no longer enrolled.
 FORK_CONTROLLER_NOT_ENROLLED = (
@@ -178,10 +178,13 @@ class ForkController:
     mode; only ``observe`` exists. ``allow_model_runs`` is False by default:
     the controller may create forks but not run them, so a fork with an
     ``initial_invocation`` and every resume are refused before any work starts.
-    Turning it on requires ``fork_budget_limit``, the host's spend cap for each
+    Turning it on sets no cap of its own.
+    ``fork_budget_limit`` is optional: the host's spend cap for each
     session in the controller's fork lineage; see ``fork_lineage_budget_limits``.
     ``total_budget_limit`` is optional: a host that sets it also caps what the
     whole lineage spends together, across every fork, resume and subagent.
+    Either needs no other. With neither, the forks' model steps run uncapped by
+    the controller: nothing is reserved and no request is held to a reservation.
     ``total_budget_epoch`` is optional and needs ``total_budget_limit``: each
     epoch keeps the total in its own ledger, so a host that grants a new total
     for a new period sets a new epoch and the new total starts from nothing.
@@ -278,12 +281,6 @@ class ForkController:
                 "total_budget_limit",
                 _validated_fork_budget_limit(self.total_budget_limit, "total_budget_limit"),
             )
-        if self.allow_model_runs and self.fork_budget_limit is None:
-            raise ValueError(
-                "allow_model_runs=True requires fork_budget_limit, the host's spend cap "
-                "for each fork, such as BudgetLimit.usd(5, reservation=BudgetReservation("
-                "max_input_tokens=200_000, max_output_tokens=16_000))."
-            )
         object.__setattr__(
             self,
             "subjects",
@@ -376,6 +373,9 @@ def _validated_fork_budget_limit(value: object, field: str = "fork_budget_limit"
     Both are hard limits of the same shape. The total keeps the default
     ``scope='session'`` too: the runtime, not the scope, makes it count the
     controller's whole lineage.
+    Each needs a reservation because the reservation is how a cap is enforced:
+    each step's worst case is held against the cap before it runs, and the
+    request is held to it, so the step cannot cost more than the cap admitted.
     """
 
     if type(value) is not BudgetLimit:
@@ -1239,7 +1239,8 @@ def fork_lineage_budget_limits(
     or anything created under the fork), or ``None`` outside any controller's
     lineage, which gets no limits. A controller's lineage runs only while that
     controller is enrolled with ``allow_model_runs``, and then under its
-    per-fork cap, and under its total when the host set one. The runtime
+    per-fork cap and its total, each only when the host set it; with neither
+    this returns no limits and the lineage runs uncapped by the controller. The runtime
     applies this before each model step, whatever started the run, so a host
     resume, a dispatch, a recovery or a subagent under the fork is gated and
     capped exactly like the controller's own resume.

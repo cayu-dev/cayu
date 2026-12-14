@@ -2,11 +2,12 @@
 
 An enrollment lets Compass read and prepare, never run the model. A probe forks a session and
 may run the model, so it needs a person twice: a signed-in developer or admin allows model runs
-on the Agent, under a per-fork cap and a total, for a set time (`model-runs allow`, through
-Cloud's `/v1/applications/{agent}/compass/model-runs`); and a signed-in person plans, starts and
-reads each probe (`probe plan|run|show`, through `/v1/compass/agents/{agent}/probes`). Cloud
-names that person to Compass; an API key is refused with `person_required`. The allowance ends
-on its own at its expiry or once its total is spent, or with `model-runs off`.
+on the Agent, for a set time, under a per-fork cap, a total, both or neither as the person
+sets them (`model-runs allow`, through Cloud's `/v1/applications/{agent}/compass/model-runs`);
+and a signed-in person plans, starts and reads each probe (`probe plan|run|show`, through
+`/v1/compass/agents/{agent}/probes`). Cloud names that person to Compass; an API key is
+refused with `person_required`. The allowance ends on its own at its expiry or once its total
+is spent, or with `model-runs off`.
 
 `probe run` takes the options of Compass's own `compass probe run`, as request fields of the
 same names (`--fact` as `facts`, `--host-tool` as `host_tools`); Cloud passes them on to Compass
@@ -69,6 +70,18 @@ def _usd(value: str) -> str:
     return text
 
 
+def _positive_whole_number(value: str) -> int:
+    """A whole number above 0; Cloud checks any upper limit."""
+
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a whole number") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return number
+
+
 def _time(value: str) -> str:
     try:
         moment = datetime.fromisoformat(value.strip())
@@ -113,17 +126,33 @@ def add_model_runs_parser(
     allow.add_argument(
         "--fork-budget-usd",
         type=_usd,
-        required=True,
         metavar="AMOUNT",
-        help="The most one fork may spend, in US dollars; at most the total.",
+        help=(
+            "The most one fork may spend, in US dollars; at most the total. Optional: "
+            "without it no fork has a cap of its own."
+        ),
     )
     allow.add_argument(
         "--total-budget-usd",
         type=_usd,
-        required=True,
         metavar="AMOUNT",
-        help="The most all of Compass's forks may spend together, in US dollars.",
+        help=(
+            "The most all of Compass's forks may spend together, in US dollars. Optional: "
+            "without it there is no cap on all of them together."
+        ),
     )
+    for side in ("input", "output"):
+        allow.add_argument(
+            f"--reservation-{side}-tokens",
+            type=_positive_whole_number,
+            metavar="TOKENS",
+            help=(
+                f"The most {side} tokens one model step of a fork may use, reserved against "
+                "the caps before each step. Give it, with the other reservation option, when "
+                "Cayu Cloud can't read the Agent's models' limits; otherwise Cloud takes them "
+                "from the models."
+            ),
+        )
     allow.add_argument(
         "--expires-in-hours",
         type=_whole_number(1, _MAX_EXPIRY_HOURS),
@@ -327,17 +356,24 @@ def model_runs_command(
     if action == "show":
         return answer(operation, client.request("GET", path))
     if action == "allow":
-        if Decimal(arguments.fork_budget_usd) > Decimal(arguments.total_budget_usd):
+        fork, total = arguments.fork_budget_usd, arguments.total_budget_usd
+        if fork is not None and total is not None and Decimal(fork) > Decimal(total):
             raise ValueError(
                 "--fork-budget-usd is the most one fork may spend, so it can't be above "
                 "--total-budget-usd."
             )
+        # Only what was given is sent: a cap left out is no cap, never zero.
         allowance: dict[str, object] = {
-            "fork_budget_usd": arguments.fork_budget_usd,
-            "total_budget_usd": arguments.total_budget_usd,
+            field: value
+            for field, value in (
+                ("fork_budget_usd", fork),
+                ("total_budget_usd", total),
+                ("reservation_input_tokens", arguments.reservation_input_tokens),
+                ("reservation_output_tokens", arguments.reservation_output_tokens),
+                ("expires_in_hours", arguments.expires_in_hours),
+            )
+            if value is not None
         }
-        if arguments.expires_in_hours is not None:
-            allowance["expires_in_hours"] = arguments.expires_in_hours
         return answer(operation, client.request("PUT", path, payload=allowance))
     if arguments.note is not None and not 1 <= len(arguments.note) <= 1_000:
         raise ValueError("--note is 1 to 1000 characters.")

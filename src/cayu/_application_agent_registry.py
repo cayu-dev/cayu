@@ -1039,22 +1039,29 @@ class ApplicationAgentRegistry:
 
         if type(controller) is not ForkController:
             raise TypeError("controller must be a ForkController.")
+        capped = (
+            controller.fork_budget_limit is not None or controller.total_budget_limit is not None
+        )
         if cap_pricing is not None:
             if not callable(cap_pricing):
                 raise TypeError("cap_pricing must be an async callable returning a PriceBook.")
-            if controller.fork_budget_limit is None:
-                raise ValueError("cap_pricing needs fork_budget_limit, the cap it prices.")
+            if not capped:
+                raise ValueError(
+                    "cap_pricing needs fork_budget_limit or total_budget_limit, a cap it prices."
+                )
         if (
             controller.allow_model_runs
+            and capped
             and type(budget_ledger) is InMemoryBudgetLedger
             and _session_store_survives_restart(self._session_store)
         ):
-            # Each fork's cap reserves through the ledger. Sessions that outlive
+            # Each cap reserves through the ledger; an uncapped controller reserves
+            # nothing, so it needs no durable ledger. Sessions that outlive
             # a process with reservations that do not would fail on their next
             # step after a restart, so refuse the configuration up front.
             raise ValueError(
                 "A fork controller with allow_model_runs=True needs a durable budget ledger "
-                "for its per-fork caps: pass CayuApp(budget_ledger=SQLiteBudgetLedger(...)) "
+                "for its caps: pass CayuApp(budget_ledger=SQLiteBudgetLedger(...)) "
                 "or PostgresBudgetLedger(...) alongside a durable session store."
             )
         if controller.name in self._fork_controllers:
@@ -1117,12 +1124,17 @@ class ApplicationAgentRegistry:
                     "(CAYU_FORK_CONTROLLER_STAND_IN_TOOLS), or give each tool its stand_in "
                     "method back."
                 )
-        if controller.allow_model_runs and hosted_types.intersection(controller.host_tools):
-            # The per-fork cap is a strict budget, and provider-hosted tools have
-            # no hard per-response ceiling, so such a fork could never run.
+        if (
+            controller.allow_model_runs
+            and capped
+            and hosted_types.intersection(controller.host_tools)
+        ):
+            # A cap is a strict budget, and provider-hosted tools have no hard
+            # per-response ceiling, so such a fork could never run. An uncapped
+            # controller has no cap for them to pass.
             raise ValueError(
-                "A controller allowed to run models cannot be allowed provider-hosted tools; "
-                "the per-fork cap cannot bound their spend."
+                "A controller allowed to run models under a cap cannot be allowed "
+                "provider-hosted tools; the cap cannot bound their spend."
             )
         bodies: dict[str, runtime_records.RegisteredAgentState] = {}
         for agent_name, base in zip(controller.agents, enrolled_bases, strict=True):

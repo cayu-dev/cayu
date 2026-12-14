@@ -841,30 +841,55 @@ def _environment_price_book(configured: Mapping[str, str]) -> PriceBook | None:
         ) from None
 
 
-def _environment_fork_budget_limit(
-    configured: Mapping[str, str], pricing: PriceBook | None
-) -> BudgetLimit | None:
-    """Build the per-fork cap from its three variables, or nothing when none is set."""
+_FORK_RESERVATION_VARIABLES = _FORK_BUDGET_VARIABLES[1:]
+_CAP_AMOUNT_VARIABLES = (
+    FORK_CONTROLLER_FORK_BUDGET_USD_VARIABLE,
+    FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE,
+)
 
-    present = [name for name in _FORK_BUDGET_VARIABLES if name in configured]
-    if not present:
-        if pricing is not None:
+
+def _require_a_cap_for_cap_variables(configured: Mapping[str, str]) -> None:
+    """Refuse the reservation or price book when no cap is set, since nothing would use them.
+
+    Without either amount the controller has no cap: its forks run uncapped by it.
+    """
+
+    if any(name in configured for name in _CAP_AMOUNT_VARIABLES):
+        return
+    for variable in (*_FORK_RESERVATION_VARIABLES, FORK_CONTROLLER_PRICE_BOOK_VARIABLE):
+        if variable in configured:
             raise ValueError(
-                f"{FORK_CONTROLLER_PRICE_BOOK_VARIABLE} needs the per-fork cap variables, "
-                "whose cap it prices."
+                f"{variable} needs {FORK_CONTROLLER_FORK_BUDGET_USD_VARIABLE} or "
+                f"{FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE}, a cap for it to apply to."
             )
-        return None
-    if len(present) != len(_FORK_BUDGET_VARIABLES):
-        raise ValueError("The per-fork cap needs all of " + ", ".join(_FORK_BUDGET_VARIABLES) + ".")
+
+
+def _environment_reservation_tokens(configured: Mapping[str, str]) -> tuple[int, int]:
+    """Read the reservation: the most input and output tokens one model step of a fork may use.
+
+    It belongs to the step, not to one cap, so the per-fork cap and the total share it.
+    """
+
     tokens: list[int] = []
-    for variable in (
-        FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS_VARIABLE,
-        FORK_CONTROLLER_FORK_RESERVATION_OUTPUT_TOKENS_VARIABLE,
-    ):
+    for variable in _FORK_RESERVATION_VARIABLES:
         raw = configured[variable].strip()
         if not raw.isdigit():
             raise ValueError(f"{variable} must be a whole number of tokens.")
         tokens.append(int(raw))
+    return tokens[0], tokens[1]
+
+
+def _environment_fork_budget_limit(
+    configured: Mapping[str, str], pricing: PriceBook | None
+) -> BudgetLimit | None:
+    """Build the per-fork cap from its three variables, or nothing without its amount."""
+
+    if FORK_CONTROLLER_FORK_BUDGET_USD_VARIABLE not in configured:
+        return None
+    present = [name for name in _FORK_BUDGET_VARIABLES if name in configured]
+    if len(present) != len(_FORK_BUDGET_VARIABLES):
+        raise ValueError("The per-fork cap needs all of " + ", ".join(_FORK_BUDGET_VARIABLES) + ".")
+    tokens = _environment_reservation_tokens(configured)
     try:
         return BudgetLimit.usd(
             configured[FORK_CONTROLLER_FORK_BUDGET_USD_VARIABLE].strip(),
@@ -876,25 +901,36 @@ def _environment_fork_budget_limit(
 
 
 def _environment_total_budget_limit(
-    configured: Mapping[str, str], fork_budget_limit: BudgetLimit | None
+    configured: Mapping[str, str],
+    fork_budget_limit: BudgetLimit | None,
+    pricing: PriceBook | None = None,
 ) -> BudgetLimit | None:
     """Build the controller total from its variable, sharing the per-fork cap's reservation.
 
     It shares the per-fork cap's price book too, so both caps price a model alike.
+    Without a per-fork cap it reads the same reservation variables and price book itself.
     """
 
     if FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE not in configured:
         return None
-    if fork_budget_limit is None:
+    if fork_budget_limit is None and any(
+        name not in configured for name in _FORK_RESERVATION_VARIABLES
+    ):
         raise ValueError(
-            f"{FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE} needs the per-fork cap variables, "
-            "whose reservation the total shares."
+            f"{FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE} without a per-fork cap needs "
+            + " and ".join(_FORK_RESERVATION_VARIABLES)
+            + ", the most tokens one model step may use, which the total reserves."
         )
     try:
+        if fork_budget_limit is not None:
+            pricing, reservation = fork_budget_limit.pricing, fork_budget_limit.reservation
+        else:
+            tokens = _environment_reservation_tokens(configured)
+            reservation = BudgetReservation(max_input_tokens=tokens[0], max_output_tokens=tokens[1])
         return BudgetLimit.usd(
             configured[FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE].strip(),
-            pricing=fork_budget_limit.pricing,
-            reservation=fork_budget_limit.reservation,
+            pricing=pricing,
+            reservation=reservation,
         )
     except (TypeError, ValueError) as exc:
         raise ValueError(f"The controller total is invalid: {exc}") from None
@@ -946,18 +982,20 @@ def fork_controller_from_environment(
     ``_MAX_TOOL_CALLS_PER_FORK`` (a whole number of at least 1; unset or empty
     is no limit) and
     ``_ALLOW_MODEL_RUNS`` (``true`` or ``false``, default ``false``) are optional. ``_ALLOW_MODEL_RUNS=true``
-    needs the per-fork cap: ``_FORK_BUDGET_USD`` and the reservation's
+    sets no cap of its own: without a cap the controller's forks run uncapped by it.
+    The per-fork cap is ``_FORK_BUDGET_USD`` with the reservation's
     ``_FORK_RESERVATION_INPUT_TOKENS`` and ``_FORK_RESERVATION_OUTPUT_TOKENS``.
     The caps are priced with Cayu's bundled price book, or with the book at the
     path ``_PRICE_BOOK`` names (a JSON file ``load_price_book`` reads, such as
-    one ``dump_price_book`` wrote), which needs the per-fork cap. Without
+    one ``dump_price_book`` wrote), which needs a cap. Without
     ``_PRICE_BOOK``, ``environment_fork_controller_router`` adds the live
     prices of any Cayu Gateway the controller's agents run on. A model the
     book does not price, under its provider's billing name or registered name,
     stops the fork, and the enrollment reports its agent ``model_unpriced``.
     ``_TOTAL_BUDGET_USD`` optionally caps what all of the controller's forks
-    spend together; it needs the per-fork cap and shares its reservation and
-    price book. ``_TOTAL_BUDGET_EPOCH`` optionally names the period the total
+    spend together; with the per-fork cap it shares its reservation and
+    price book, and without one it needs the two reservation variables itself.
+    The reservation or price book without either amount is refused. ``_TOTAL_BUDGET_EPOCH`` optionally names the period the total
     is for: each epoch charges its own ledger, so a new epoch starts the total
     from nothing. It needs ``_TOTAL_BUDGET_USD``. The controller acts
     as subject ``fork-controller:<name>``. Any malformed or partial
@@ -1019,9 +1057,9 @@ def fork_controller_from_environment(
     if mode not in {item.value for item in ForkControllerMode}:
         raise ValueError(f"{FORK_CONTROLLER_MODE_VARIABLE} must be 'observe'.")
     try:
-        fork_budget_limit = _environment_fork_budget_limit(
-            configured, _environment_price_book(configured)
-        )
+        _require_a_cap_for_cap_variables(configured)
+        cap_pricing = _environment_price_book(configured)
+        fork_budget_limit = _environment_fork_budget_limit(configured, cap_pricing)
         controller = ForkController(
             name=name,
             subjects=(ENVIRONMENT_FORK_CONTROLLER_SUBJECT_PREFIX + name,),
@@ -1035,7 +1073,9 @@ def fork_controller_from_environment(
             stand_in_tools=stand_in_tools,
             max_tool_calls_per_fork=_environment_max_tool_calls_per_fork(configured),
             fork_budget_limit=fork_budget_limit,
-            total_budget_limit=_environment_total_budget_limit(configured, fork_budget_limit),
+            total_budget_limit=_environment_total_budget_limit(
+                configured, fork_budget_limit, cap_pricing
+            ),
             total_budget_epoch=_environment_total_budget_epoch(configured),
         )
     except (TypeError, ValueError) as exc:
@@ -1068,7 +1108,10 @@ def _environment_gateway_cap_pricing(
     replaces the one it replaced. Without any Gateway the caps keep their own book.
     """
 
+    # Both caps read from the environment share one price book, so either one gives it.
     limit = controller.fork_budget_limit
+    if limit is None:
+        limit = controller.total_budget_limit
     if limit is None:
         return None
     base = limit.pricing

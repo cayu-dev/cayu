@@ -92,7 +92,7 @@ def _option_path(provider: ModelProvider) -> tuple[str, ...]:
     if path is None:
         raise ForkCapRequestRefused(
             f"Provider {provider.name!r} cannot cap a request's output tokens, so it cannot "
-            "run a fork under a per-fork cap."
+            "run a fork under a cap."
         )
     return path
 
@@ -102,11 +102,11 @@ def _require_input_within(request: ModelRequest, max_input_tokens: int) -> None:
     if bound is None:
         raise ForkCapRequestRefused(
             "A request with files, hosted tools or other input its size can't bound cannot "
-            "run under a per-fork cap."
+            "run under a fork's cap."
         )
     if bound > max_input_tokens:
         raise ForkCapRequestRefused(
-            f"The request may use up to {bound} input tokens, more than the per-fork cap "
+            f"The request may use up to {bound} input tokens, more than the fork's cap "
             f"reserves ({max_input_tokens}); raise the reservation's max_input_tokens."
         )
 
@@ -246,6 +246,6 @@ def require_fork_cap_request(
         value = value.get(key) if isinstance(value, dict) else None
     if not (type(value) is int and 0 < value <= max_output_tokens):
         raise ForkCapRequestRefused(
-            "This request does not cap its output tokens within the per-fork cap's "
+            "This request does not cap its output tokens within the fork cap's "
             f"reservation ({max_output_tokens})."
         )

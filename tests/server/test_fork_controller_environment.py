@@ -132,8 +132,6 @@ def test_variables_build_the_controller_with_safe_defaults() -> None:
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
-        # Model runs never start without a cap.
-        ({"CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS": "true"}, "requires fork_budget_limit"),
         (
             {
                 "CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS": "true",
@@ -181,12 +179,120 @@ def test_a_total_from_the_environment_shares_the_per_fork_reservation() -> None:
     cap = configured.controller.fork_budget_limit
     assert total is not None and total.max_estimated_cost == Decimal("20")
     assert cap is not None and total.reservation == cap.reservation
-    with pytest.raises(ValueError, match="needs the per-fork cap variables"):
+    with pytest.raises(ValueError, match="without a per-fork cap needs CAYU_FORK_CONTROLLER_FORK_"):
         fork_controller_from_environment(_environment(CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD="20"))
     with pytest.raises(ValueError, match="controller total is invalid"):
         fork_controller_from_environment(
             _environment(**variables, CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD="lots")
         )
+
+
+_RESERVATION = {
+    "CAYU_FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS": "200000",
+    "CAYU_FORK_CONTROLLER_FORK_RESERVATION_OUTPUT_TOKENS": "16000",
+}
+_FORK_CAP = {"CAYU_FORK_CONTROLLER_FORK_BUDGET_USD": "2.50", **_RESERVATION}
+_TOTAL_ONLY = {"CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD": "20", **_RESERVATION}
+
+
+@pytest.mark.parametrize(
+    ("variables", "fork_cap", "total"),
+    [
+        # Neither cap: the forks run uncapped by the controller.
+        ({}, None, None),
+        (_FORK_CAP, Decimal("2.50"), None),
+        (_TOTAL_ONLY, None, Decimal("20")),
+        (
+            {**_FORK_CAP, "CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD": "20"},
+            Decimal("2.50"),
+            Decimal("20"),
+        ),
+        (
+            {**_TOTAL_ONLY, "CAYU_FORK_CONTROLLER_TOTAL_BUDGET_EPOCH": "period-2"},
+            None,
+            Decimal("20"),
+        ),
+    ],
+)
+def test_model_runs_from_the_environment_take_the_caps_that_are_set(
+    variables, fork_cap, total
+) -> None:
+    configured = fork_controller_from_environment(
+        _environment(CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS="true", **variables)
+    )
+    assert configured is not None
+    controller = configured.controller
+    assert controller.allow_model_runs is True
+    caps = (controller.fork_budget_limit, controller.total_budget_limit)
+    assert tuple(None if cap is None else cap.max_estimated_cost for cap in caps) == (
+        fork_cap,
+        total,
+    )
+    # Each cap that is set holds the one reservation the variables give.
+    for cap in caps:
+        if cap is not None:
+            assert cap.reservation is not None
+            assert (cap.reservation.max_input_tokens, cap.reservation.max_output_tokens) == (
+                200_000,
+                16_000,
+            )
+    expected_epoch = variables.get("CAYU_FORK_CONTROLLER_TOTAL_BUDGET_EPOCH")
+    assert controller.total_budget_epoch == expected_epoch
+
+
+@pytest.mark.parametrize(
+    ("variables", "message"),
+    [
+        # A reservation with no cap would reserve for nothing.
+        (_RESERVATION, "RESERVATION_INPUT_TOKENS needs CAYU_FORK_CONTROLLER_FORK_BUDGET_USD or"),
+        (
+            {"CAYU_FORK_CONTROLLER_FORK_RESERVATION_OUTPUT_TOKENS": "16000"},
+            "RESERVATION_OUTPUT_TOKENS needs CAYU_FORK_CONTROLLER_FORK_BUDGET_USD or",
+        ),
+        (
+            {
+                "CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD": "20",
+                "CAYU_FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS": "200000",
+            },
+            "without a per-fork cap needs",
+        ),
+        (
+            {**_TOTAL_ONLY, "CAYU_FORK_CONTROLLER_FORK_RESERVATION_OUTPUT_TOKENS": "many"},
+            "controller total is invalid: .*whole number of tokens",
+        ),
+        # With a per-fork cap, the per-fork cap still needs all three of its variables.
+        (
+            {
+                "CAYU_FORK_CONTROLLER_FORK_BUDGET_USD": "2.50",
+                "CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD": "20",
+                "CAYU_FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS": "200000",
+            },
+            "per-fork cap needs all of",
+        ),
+        (
+            {"CAYU_FORK_CONTROLLER_TOTAL_BUDGET_EPOCH": "period-2"},
+            "TOTAL_BUDGET_EPOCH needs CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD",
+        ),
+    ],
+)
+def test_the_environment_refuses_cap_variables_that_are_incomplete_or_unused(
+    variables, message
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        fork_controller_from_environment(
+            _environment(CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS="true", **variables)
+        )
+
+
+def test_an_uncapped_controller_from_the_environment_reports_no_caps(environ) -> None:
+    environ(_environment(CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS="true"))
+    host = FastAPI()
+    mount_cayu(host, _app(), access=AuthenticatedAccess(dependency=_operator), dashboard=False)
+    response = TestClient(host).get("/cayu/api/fork-controller/enrollment", headers=_bearer(TOKEN))
+    assert response.status_code == 200
+    body = response.json()
+    assert body["allow_model_runs"] is True
+    assert body["fork_budget_limit"] is None and body["total_budget_limit"] is None
 
 
 def test_a_total_epoch_from_the_environment_names_the_totals_ledger(environ) -> None:
@@ -264,8 +370,21 @@ def test_a_price_book_from_the_environment_prices_both_caps(tmp_path) -> None:
     assert cap is not None and total is not None
     assert cap.pricing == book and total.pricing == book
 
-    with pytest.raises(ValueError, match="PRICE_BOOK needs the per-fork cap variables"):
+    with pytest.raises(ValueError, match="PRICE_BOOK needs CAYU_FORK_CONTROLLER_FORK_BUDGET_USD"):
         fork_controller_from_environment(_environment(CAYU_FORK_CONTROLLER_PRICE_BOOK=str(path)))
+    # Without a per-fork cap the book prices the total alone.
+    total_only = fork_controller_from_environment(
+        _environment(
+            CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS="true",
+            CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD="20",
+            CAYU_FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS="200000",
+            CAYU_FORK_CONTROLLER_FORK_RESERVATION_OUTPUT_TOKENS="16000",
+            CAYU_FORK_CONTROLLER_PRICE_BOOK=str(path),
+        )
+    )
+    assert total_only is not None and total_only.controller.fork_budget_limit is None
+    assert total_only.controller.total_budget_limit is not None
+    assert total_only.controller.total_budget_limit.pricing == book
     with pytest.raises(ValueError, match="PRICE_BOOK cannot be read"):
         fork_controller_from_environment(
             _environment(

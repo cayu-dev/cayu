@@ -2562,6 +2562,30 @@ def test_a_controller_that_runs_models_cannot_hold_hosted_tools() -> None:
         )
 
 
+def test_an_uncapped_controller_that_runs_models_may_hold_hosted_tools() -> None:
+    from cayu.providers.hosted import OpenAIWebSearch
+
+    app, _journal = _host_app(
+        InMemorySessionStore(),
+        HostedSearchProvider([]),
+        hosted_tools=(OpenAIWebSearch(),),
+        enroll=False,
+    )
+    # No cap for the hosted tool to pass, so nothing refuses the allowance.
+    app.enroll_fork_controller(
+        ForkController(
+            name=CONTROLLER,
+            subjects=(SUBJECT,),
+            agents=(HOST_AGENT,),
+            allow_model_runs=True,
+            host_tools=("openai_web_search",),
+        )
+    )
+    enrollment = app.fork_controller_access(SUBJECT).enrollment()
+    assert enrollment.host_tools == ("openai_web_search",)
+    assert [item.forkable for item in enrollment.agent_availability] == [True]
+
+
 def test_a_hosted_tool_no_enrolled_agent_has_fails_enrollment() -> None:
     with pytest.raises(ValueError, match="no enrolled agent registers"):
         _host_app(InMemorySessionStore(), ScriptedProvider([]), host_tools=("openai_web_search",))

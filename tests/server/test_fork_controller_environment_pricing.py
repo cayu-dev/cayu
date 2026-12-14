@@ -463,3 +463,29 @@ def test_forks_on_the_gateway_keep_its_prices_after_their_slot_moves_off_it() ->
     events, gateway_calls, direct_requests = asyncio.run(scenario())
     assert gateway_calls == 1 and not direct_requests
     assert events[-1].type is EventType.SESSION_COMPLETED
+
+
+def test_cap_pricing_prices_a_total_without_a_per_fork_cap() -> None:
+    from cayu.server.fork_controller import _environment_gateway_cap_pricing
+
+    async def fixed() -> PriceBook:
+        return OTHER_BOOK
+
+    def controller(**caps) -> ForkController:
+        return ForkController(
+            name=NAME, subjects=("svc:probe",), agents=(AGENT,), allow_model_runs=True, **caps
+        )
+
+    total = BudgetLimit.usd(
+        "500", reservation=BudgetReservation(max_input_tokens=100_000, max_output_tokens=600)
+    )
+    app = CayuApp(session_store=InMemorySessionStore(), enable_logging=False)
+    app.register_agent(AgentSpec(name=AGENT, model="example/model"))
+    # An uncapped controller has nothing to price, from the environment or in code.
+    assert _environment_gateway_cap_pricing(app, controller()) is None
+    assert _environment_gateway_cap_pricing(app, controller(total_budget_limit=total)) is not None
+    app.enroll_fork_controller(controller(total_budget_limit=total), cap_pricing=fixed)
+    asyncio.run(app._agent_registry.price_fork_controller_caps(NAME))
+    priced = app._agent_registry.priced_fork_controller(NAME)
+    assert priced.fork_budget_limit is None
+    assert priced.total_budget_limit is not None and priced.total_budget_limit.pricing == OTHER_BOOK

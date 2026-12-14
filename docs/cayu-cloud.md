@@ -5153,13 +5153,21 @@ member is refused with `code` `developer_required`. They mirror Cloud's operator
   on. It ends on its own at its expiry or once its probes have spent the total,
   and `model-runs off AGENT [--note TEXT]` ends it now; with none on, nothing
   changes. Allowing and turning off each restart the Agent's live service once,
-  and the Cayu runtime holds both caps inside the Agent before every model
-  step. `model-runs show AGENT` prints the allowance on now (`model_runs`, null
+  and the Cayu runtime holds the caps that are set inside the Agent before
+  every model step. `model-runs show AGENT` prints the allowance on now (`model_runs`, null
   when none is) and every allowance, newest first (`history`), with who allowed
   it, when it expires, what its probes spent as Cloud last read it
   (`spent_usd`), and how it ended (`end_reason`: `turned_off`, `expired`,
   `total_spent`, `replaced` or `enrollment_ended`). An API key may read the
   allowances but not change them.
+  Each cap is optional to the CLI: a cap left out is not sent, never sent as
+  zero, and the fork cap is compared with the total only when both are given.
+  Without `--fork-budget-usd` no fork has a cap of its own, and without
+  `--total-budget-usd` nothing caps all of them together; Cloud refuses a
+  combination it doesn't take. `--reservation-input-tokens N` and
+  `--reservation-output-tokens N` are the most tokens one model step of a fork
+  may use, which the caps reserve before each step. Give them when Cloud can't
+  read the Agent's models' limits; otherwise Cloud takes them from the models.
 - **Probes.** A probe investigates one step of a session, or reruns it with a
   change in trials beside a control arm, in forks of the session. Every probe
   command needs a developer or admin signed in as a person: Cloud names that

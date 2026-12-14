@@ -52,6 +52,7 @@ from cayu.budgets.base import (
     _EffectiveBudgetLimit,
     _expired_reservation_reason,
     _is_expired_reservation_reason,
+    _is_reserved_session_cap,
     _operation_budget_limits_for_session,
     _reservation_result,
     _unpriced_cost,
@@ -1511,6 +1512,8 @@ class RunLimitController:
                 # ledger entry, so spend outside it is another period's, never
                 # this one's: there is nothing for the ledger to miss.
                 await self._require_total_holds_lineage_spend(lineage_owner, limit)
+            elif owner is not None and _is_reserved_session_cap(limit):
+                await self._require_fork_cap_holds_session_spend(session, limit)
         return (*limits, *caps)
 
     async def _fork_lineage_owner(self, session: Session) -> str | None:
@@ -1561,30 +1564,63 @@ class RunLimitController:
         forks jointly pass the total, so the lineage fails closed instead.
         """
 
-        from cayu.runtime._cost_accounting import CostAccountingOutputTooLarge
-
-        # Any cost line counts, priced or not: provider-hosted evidence without
-        # a completion is a line that neither step counter records.
-        try:
-            snapshot = await self._session_store.read_cost_accounting(
-                EventQuery(),
-                limit.pricing,
-                currency=limit.currency,
-                details=True,
-                max_detail_bytes=_UNRESERVED_SPEND_DETAIL_BYTES,
-                fork_lineage_owner=owner,
-                without_reservation_for=limit.budget_limit_id,
-            )
-            unreserved = snapshot.details is None or bool(snapshot.details.line_items)
-        except CostAccountingOutputTooLarge:
-            unreserved = True
-        if unreserved:
+        if await self._spent_without_reserving(limit, EventQuery(), fork_lineage_owner=owner):
             raise ForkControllerDenied(
                 "The controller's forks spent before its total_budget_limit was set, so the "
                 "budget ledger cannot hold that spend against the total; they cannot run "
                 "under it. Give the total an epoch, or enroll the controller under a new "
                 "name, to start a new total."
             )
+
+    async def _require_fork_cap_holds_session_spend(
+        self, session: Session, limit: _EffectiveBudgetLimit
+    ) -> None:
+        """Refuse a per-fork cap whose ledger entry does not hold all of the fork's spend.
+
+        A cap is optional, so a fork may have run uncapped, or under a total alone,
+        before the host set a per-fork cap. The ledger entry holds only attempts
+        that reserved against the cap, so that spend would go uncounted and the
+        fork could pass the cap by it. It is read before every step, never
+        remembered: another process serving the same fork without the cap, such
+        as one still on the previous enrollment during a rollout, can add such
+        spend between two steps here. One step of a capped fork reads this
+        session's cost lines that have no accepted reservation for the cap; an
+        uncapped fork reads nothing.
+        """
+
+        if await self._spent_without_reserving(limit, EventQuery(session_id=session.id)):
+            raise ForkControllerDenied(
+                "The fork spent before its controller's fork_budget_limit was set, so the "
+                "budget ledger cannot hold that spend against the cap; it cannot run under "
+                "it. Fork again from the source to run under the cap."
+            )
+
+    async def _spent_without_reserving(
+        self,
+        limit: _EffectiveBudgetLimit,
+        query: EventQuery,
+        *,
+        fork_lineage_owner: str | None = None,
+    ) -> bool:
+        """Whether any cost line the query reads did not reserve against ``limit``."""
+
+        from cayu.runtime._cost_accounting import CostAccountingOutputTooLarge
+
+        # Any cost line counts, priced or not: provider-hosted evidence without
+        # a completion is a line that neither step counter records.
+        try:
+            snapshot = await self._session_store.read_cost_accounting(
+                query,
+                limit.pricing,
+                currency=limit.currency,
+                details=True,
+                max_detail_bytes=_UNRESERVED_SPEND_DETAIL_BYTES,
+                fork_lineage_owner=fork_lineage_owner,
+                without_reservation_for=limit.budget_limit_id,
+            )
+        except CostAccountingOutputTooLarge:
+            return True
+        return snapshot.details is None or bool(snapshot.details.line_items)
 
     def known_fork_lineage_budget_limits(
         self, session: Session

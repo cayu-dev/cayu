@@ -2293,6 +2293,57 @@ def test_model_runs_allow_leaves_the_expiry_to_cloud(
     assert fake.bodies() == [{"fork_budget_usd": "1", "total_budget_usd": "1"}]
 
 
+@pytest.mark.parametrize(
+    ("options", "body"),
+    [
+        # No cap: nothing is sent for one, so Cloud never reads a zero or a made-up bound.
+        ([], {}),
+        (["--total-budget-usd", "20"], {"total_budget_usd": "20"}),
+        (["--fork-budget-usd", "2.50"], {"fork_budget_usd": "2.50"}),
+        (
+            [
+                "--total-budget-usd",
+                "20",
+                "--reservation-input-tokens",
+                "200000",
+                "--reservation-output-tokens",
+                "16000",
+            ],
+            {
+                "total_budget_usd": "20",
+                "reservation_input_tokens": 200_000,
+                "reservation_output_tokens": 16_000,
+            },
+        ),
+        # Cloud checks the pair and its upper limit; the CLI passes on what it was given.
+        (["--reservation-output-tokens", "16000"], {"reservation_output_tokens": 16_000}),
+    ],
+)
+def test_model_runs_allow_sends_only_the_caps_and_reservation_given(
+    cloud, options: list[str], body: dict[str, object], capsys: pytest.CaptureFixture[str]
+) -> None:
+    allowed = {"model_runs": _ALLOWANCE, "fork_controller": {}, "service": None}
+    fake = cloud({("PUT", _MODEL_RUNS): [httpx.Response(200, json=allowed)]})
+
+    code, _output = _run(["model-runs", "allow", "acme-agent", *options], capsys)
+
+    assert code == 0
+    assert fake.bodies() == [body]
+
+
+def test_model_runs_allow_help_says_the_caps_are_optional(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as raised:
+        main(["cloud", "compass", "model-runs", "allow", "--help"])
+
+    assert raised.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "without it no fork has a cap of its own" in help_text
+    assert "--reservation-input-tokens TOKENS" in help_text
+    assert "can't read the Agent's models' limits" in help_text
+
+
 def test_model_runs_allow_refuses_a_fork_cap_above_the_total_before_sending(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2321,7 +2372,9 @@ def test_model_runs_allow_refuses_a_fork_cap_above_the_total_before_sending(
         ["--fork-budget-usd", "1", "--total-budget-usd", "-2"],
         ["--fork-budget-usd", "1", "--total-budget-usd", "2", "--expires-in-hours", "721"],
         ["--fork-budget-usd", "1", "--total-budget-usd", "2", "--expires-in-hours", "0"],
-        ["--total-budget-usd", "2"],
+        ["--reservation-input-tokens", "0"],
+        ["--reservation-output-tokens", "-5"],
+        ["--reservation-input-tokens", "many"],
     ],
 )
 def test_model_runs_allow_refuses_caps_and_expiries_cloud_doesnt_take(
