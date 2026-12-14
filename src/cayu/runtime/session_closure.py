@@ -10,9 +10,9 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
-from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass, replace
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
@@ -39,6 +39,7 @@ from cayu._validation import (
     require_durable_clean_nonblank,
 )
 from cayu.artifacts import ArtifactListResult, ArtifactMetadata, ArtifactScope
+from cayu.artifacts import access as _artifact_access
 from cayu.artifacts._closure import copy_artifact_closure_claim, encode_artifact_closure_claim
 from cayu.memory.evidence import (
     MAX_MEMORY_EVIDENCE_ID_CHARS,
@@ -472,7 +473,9 @@ class KnowledgeSessionClosureStore:
         self._session_store = session_store
         self._artifact_stores = tuple(artifact_stores)
 
-    async def _inventory(self, session_id: str, policy: SessionClosurePolicy):
+    async def _inventory(
+        self, session_id: str, policy: SessionClosurePolicy, work: _ClosureWork | None = None
+    ):
         loader = getattr(self._session_store, "load_session_closure_records", None)
         inspect_sources = getattr(self._store, "inspect_closure_sources", None)
         if loader is None or inspect_sources is None:
@@ -494,7 +497,14 @@ class KnowledgeSessionClosureStore:
                 raise ValueError("Knowledge closure event ownership conflicts.")
             sources.append(("session_event", event.get("id")))
         for artifact_store in self._artifact_stores:
-            artifacts, truncated = await artifact_store._source_inventory(session_id, policy)
+            if work is not None and type(artifact_store) is ArtifactSessionClosureStore:
+                # The claim lookup and the listing are the artifact store's time.
+                with work.measure(artifact_store.store_id):
+                    artifacts, truncated = await artifact_store._source_inventory(
+                        session_id, policy, work
+                    )
+            else:
+                artifacts, truncated = await artifact_store._source_inventory(session_id, policy)
             if truncated:
                 raise ValueError("Knowledge closure artifact sources are truncated.")
             for artifact in artifacts:
@@ -512,7 +522,12 @@ class KnowledgeSessionClosureStore:
         return validate_knowledge_closure_inventory(await inspect_sources(query), query)
 
     async def inspect_session_closure(self, session_id: str, *, policy: SessionClosurePolicy):
-        inventory = await self._inventory(session_id, policy)
+        return await self._inspect(session_id, policy, None)
+
+    async def _inspect(
+        self, session_id: str, policy: SessionClosurePolicy, work: _ClosureWork | None
+    ) -> SessionClosureRecord:
+        inventory = await self._inventory(session_id, policy, work)
         return SessionClosureRecord(
             store_id=self.store_id,
             record_class="knowledge_references",
@@ -660,6 +675,65 @@ class _ClosureArtifact:
     size_bytes: int
 
 
+class _ClosureWork:
+    """One closure operation's artifact listings, and the time each dependent store took.
+
+    A listing is reused only inside the operation that took it, and only for the same
+    store instance, session, bounds and artifact access scope; an entry holds the store
+    and the scope, so no other object can take their identity while it lives. A listing
+    is never authority to erase: each store's claim lists the session under its lock.
+    """
+
+    def __init__(self) -> None:
+        self._listings: dict[tuple[int, str, int, int], tuple[Any, Any, Any, bool]] = {}
+        self.seconds: dict[str, float] = {}
+        self._inner: list[float] = []
+
+    def _entry(self, adapter: ArtifactSessionClosureStore, session_id: str, policy):
+        key = (id(adapter._store), session_id, policy.max_records, policy.max_bytes)
+        entry = self._listings.get(key)
+        if entry is None or entry[1] is not _artifact_access._active.get():
+            return key, None
+        return key, entry
+
+    async def listing(self, adapter, session_id, policy, read):
+        key, entry = self._entry(adapter, session_id, policy)
+        if entry is not None and entry[2] is not None:
+            return entry[2], entry[3]
+        with self.measure(adapter.store_id):
+            artifacts, truncated = await read(session_id, policy)
+        self._listings[key] = (adapter._store, _artifact_access._active.get(), artifacts, truncated)
+        return artifacts, truncated
+
+    def listed_whole(self, adapter, session_id, policy) -> bool:
+        """Whether this operation listed the session in that store with nothing left out."""
+        _key, entry = self._entry(adapter, session_id, policy)
+        return entry is not None and entry[3] is False
+
+    def detached(self) -> _ClosureWork:
+        """For a later step of the operation: what each listing proved, without its items."""
+        work = _ClosureWork()
+        work._listings = {
+            key: (store, access, None, truncated)
+            for key, (store, access, _items, truncated) in self._listings.items()
+        }
+        return work
+
+    @contextmanager
+    def measure(self, store_id: str) -> Iterator[None]:
+        """Charge the time inside to ``store_id``, less what nested stores took."""
+        started = perf_counter()
+        self._inner.append(0.0)
+        try:
+            yield
+        finally:
+            elapsed = perf_counter() - started
+            own = elapsed - self._inner.pop()
+            self.seconds[store_id] = self.seconds.get(store_id, 0.0) + own
+            if self._inner:
+                self._inner[-1] += elapsed
+
+
 class ArtifactSessionClosureStore:
     """Bounded adapter for one registered session-scoped artifact store."""
 
@@ -686,7 +760,7 @@ class ArtifactSessionClosureStore:
             raise ValueError("Artifact closure claim exceeds its requested bounds.")
         return claim
 
-    async def _source_inventory(self, session_id, policy):
+    async def _source_inventory(self, session_id, policy, work=None):
         # A retained claim remains positive source-reference evidence after
         # partial deletion. It does not assert the artifacts still exist or
         # authorize a different closure plan to mutate them.
@@ -704,18 +778,23 @@ class ArtifactSessionClosureStore:
                 return tuple(
                     _ClosureArtifact(item.artifact_id, item.size_bytes) for item in claim.artifacts
                 ), False
-        return await self._inventory(session_id, policy)
+        return await self._inventory(session_id, policy, work)
 
     @property
     def can_fence_closure(self) -> bool:
         """Whether the store can claim its session artifacts, which erasure requires."""
         return getattr(self._store, "supports_session_closure_claims", False) is True
 
-    async def claim_session_closure(self, session_id, policy, plan_id):
+    async def claim_session_closure(self, session_id, policy, plan_id, work=None):
         retained = await self._retained_claim(session_id, policy)
         if retained is not None:
             if retained.plan_id != plan_id:
                 raise ValueError("Artifact closure claim authority conflicts.")
+        elif work is not None and work.listed_whole(self, session_id, policy):
+            # This operation already admitted the store from a whole listing of the
+            # session. The store's claim lists again under its lock, which is what
+            # decides the set, and refuses a set it can't capture whole.
+            pass
         else:
             _artifacts, truncated = await self._inventory(session_id, policy)
             if truncated:
@@ -742,8 +821,10 @@ class ArtifactSessionClosureStore:
         return claim
 
     async def _inventory(
-        self, session_id: str, policy: SessionClosurePolicy
+        self, session_id: str, policy: SessionClosurePolicy, work: _ClosureWork | None = None
     ) -> tuple[tuple[_ClosureArtifact, ...], bool]:
+        if work is not None:
+            return await work.listing(self, session_id, policy, self._inventory)
         result = await self._store.list(
             scope=ArtifactScope.SESSION,
             session_id=session_id,
@@ -814,6 +895,11 @@ class ArtifactSessionClosureStore:
         return tuple(selected), truncated
 
     async def inspect_session_closure(self, session_id: str, *, policy: SessionClosurePolicy):
+        return await self._inspect(session_id, policy, None)
+
+    async def _inspect(
+        self, session_id: str, policy: SessionClosurePolicy, work: _ClosureWork | None
+    ) -> SessionClosureRecord:
         claim = await self._retained_claim(session_id, policy)
         if claim is not None:
             return SessionClosureRecord(
@@ -825,7 +911,7 @@ class ArtifactSessionClosureStore:
                 detail="Retained cleanup authority; counts describe the original claimed set, not live artifacts.",
                 capability="artifact.load_session_closure_claim",
             )
-        artifacts, truncated = await self._inventory(session_id, policy)
+        artifacts, truncated = await self._inventory(session_id, policy, work)
         if truncated:
             return SessionClosureRecord(
                 store_id=self.store_id,
@@ -1417,9 +1503,15 @@ class SessionClosureCoordinator:
         session_id: str,
         policy: SessionClosurePolicy,
         inspection: SessionClosureManifest | None = None,
+        work: _ClosureWork | None = None,
     ) -> None:
-        """Each dependent store admits the closure; ``inspection`` spares a second inventory."""
+        """Each dependent store admits the closure; ``inspection`` spares a second inventory.
 
+        Without one, the stores are inspected again and their listings kept in ``work``,
+        which the same operation's claims then use.
+        """
+
+        work = _ClosureWork() if work is None else work
         for store in self._dependent_stores:
             if type(store) is ArtifactSessionClosureStore and not store.can_fence_closure:
                 # Refuse before the closure claims anything: the claim step would
@@ -1436,20 +1528,26 @@ class SessionClosureCoordinator:
                 continue
             try:
                 record = self._copy_adapter_record(
-                    await store.inspect_session_closure(session_id, policy=policy)
+                    await self._inspect_dependent(store, session_id, policy, work)
                 )
             except Exception:
                 raise ValueError("Dependent closure admission is unavailable.") from None
             _require_admitted_dependent(store, record)
 
     async def _claim_dependent_sets(
-        self, session_id: str, policy: SessionClosurePolicy, plan_id: str
+        self,
+        session_id: str,
+        policy: SessionClosurePolicy,
+        plan_id: str,
+        work: _ClosureWork,
     ) -> None:
         for store in self._dependent_stores:
             if type(store) is TaskSessionClosureStore:
-                await store.claim_session_closure(session_id, policy=policy, plan_id=plan_id)
+                with work.measure(store.store_id):
+                    await store.claim_session_closure(session_id, policy=policy, plan_id=plan_id)
             elif type(store) is ArtifactSessionClosureStore:
-                await store.claim_session_closure(session_id, policy, plan_id)
+                with work.measure(store.store_id):
+                    await store.claim_session_closure(session_id, policy, plan_id, work)
 
     def _validated_settlement(
         self, store: SessionClosureStore, result: Any
@@ -1545,6 +1643,28 @@ class SessionClosureCoordinator:
         """
 
         policy = SessionClosurePolicy() if policy is None else policy
+        return await self._inspect(session_id, policy, include_native, _ClosureWork())
+
+    async def _inspect_dependent(
+        self, store: Any, session_id: str, policy: SessionClosurePolicy, work: _ClosureWork
+    ) -> Any:
+        """One dependent store's inspection, timed; built-in adapters share ``work``'s listings."""
+
+        with work.measure(store.store_id):
+            if type(store) in (ArtifactSessionClosureStore, KnowledgeSessionClosureStore):
+                return await store._inspect(session_id, policy, work)
+            inspect_store = getattr(store, "inspect_session_closure", None)
+            if inspect_store is None:
+                raise NotImplementedError
+            return await inspect_store(session_id, policy=policy)
+
+    async def _inspect(
+        self,
+        session_id: str,
+        policy: SessionClosurePolicy,
+        include_native: bool,
+        work: _ClosureWork,
+    ) -> SessionClosureManifest:
         plan_id = self._plan_id(session_id, policy)
         generated_at = self._clock()
         if generated_at.tzinfo is None or generated_at.utcoffset() is None:
@@ -1628,10 +1748,9 @@ class SessionClosureCoordinator:
             }
         for store in self._dependent_stores:
             try:
-                inspect_store = getattr(store, "inspect_session_closure", None)
-                if inspect_store is None:
-                    raise NotImplementedError
-                record = self._copy_adapter_record(await inspect_store(session_id, policy=policy))
+                record = self._copy_adapter_record(
+                    await self._inspect_dependent(store, session_id, policy, work)
+                )
                 if record.store_id != store.store_id:
                     raise ValueError("Closure adapter returned conflicting store authority.")
                 records.append(record)
@@ -1763,27 +1882,42 @@ class SessionClosureCoordinator:
         started = perf_counter()
         roots = tuple(dict.fromkeys(session_ids))
         plans: list[SessionClosureSetPlan] = []
+        seconds: dict[str, float] = {}
         for session_id in roots:
+            work = _ClosureWork()
             try:
-                plan = await self._plan_set_member(session_id, policy)
+                plan = await self._plan_set_member(session_id, policy, work)
             except Exception:
                 # Any refusal (an adapter's included) is the per-session erase's to report.
                 plan = None
+            _add_seconds(seconds, work.seconds)
             if plan is not None:
                 plans.append(plan)
         inside = {child for plan in plans for child in plan.descendant_ids}
         plans = [plan for plan in plans if plan.session_id not in inside]
         _logger.info(
-            "Session set closure planned %d of %d trees (%d sessions) in %.3fs.",
+            "Session set closure planned %d of %d trees (%d sessions) in %.3fs. By store: %s.",
             len(plans),
             len(roots),
             sum(len(plan.targets) for plan in plans),
             perf_counter() - started,
+            self._store_seconds(seconds),
         )
         return tuple(plans)
 
+    def _store_seconds(self, seconds: dict[str, float]) -> str:
+        """Time per dependent store, by its stable identity, in the configured order."""
+
+        return (
+            ", ".join(
+                f"{store.store_id} {seconds.get(store.store_id, 0.0):.3f}s"
+                for store in self._dependent_stores
+            )
+            or "none"
+        )
+
     async def _plan_set_member(
-        self, session_id: str, policy: SessionClosurePolicy
+        self, session_id: str, policy: SessionClosurePolicy, work: _ClosureWork
     ) -> SessionClosureSetPlan | None:
         plan_id = self._plan_id(session_id, policy)
         load_receipt = getattr(self._session_store, "load_session_closure_receipt", None)
@@ -1796,7 +1930,7 @@ class SessionClosureCoordinator:
             return None
         # The session store's own records are read once, by the claim, under its lock;
         # each tree's claim refuses the bounds the per-session admission refuses.
-        inspection = await self.inspect(session_id, policy=policy, include_native=False)
+        inspection = await self._inspect(session_id, policy, False, work)
         if not inspection.complete:
             return None
         descendants = tuple(
@@ -1809,12 +1943,13 @@ class SessionClosureCoordinator:
             child = await self._session_store.load(child_id)
             if child is None or child.status.value not in _FINISHED_STATUSES:
                 return None
-            await self._require_dependent_admission(child_id, policy)
+            await self._require_dependent_admission(child_id, policy, work=work)
         return SessionClosureSetPlan(
             session_id=session_id,
             plan_id=plan_id,
             descendants=descendants,
             inspection=inspection,
+            work=work.detached(),
         )
 
     async def erase_set(
@@ -1856,11 +1991,15 @@ class SessionClosureCoordinator:
         )
         claim_done = perf_counter()
         ready: list[tuple[SessionClosureSetPlan, list[tuple[str, dict[str, Any]]]]] = []
+        seconds: dict[str, float] = {}
         for plan in claimed:
+            work = (plan.work or _ClosureWork()).detached()
             try:
-                ready.append((plan, await self._settle_set_dependents(plan, policy)))
+                ready.append((plan, await self._settle_set_dependents(plan, policy, work)))
             except Exception:
                 continue
+            finally:
+                _add_seconds(seconds, work.seconds)
         settle_done = perf_counter()
         deleted = await self._delete_set(ready)
         delete_done = perf_counter()
@@ -1877,7 +2016,8 @@ class SessionClosureCoordinator:
             self._completed_plan_ids.popitem(last=False)
         _logger.info(
             "Session set closure erased %d of %d trees (%d sessions): claim %.3fs, "
-            "dependent stores %.3fs, delete and verify %.3fs, progress %.3fs.",
+            "dependent stores %.3fs, delete and verify %.3fs, progress %.3fs."
+            " Dependent stores by store: %s.",
             len(deleted),
             len(batch),
             sum(len(plan.targets) for plan in deleted),
@@ -1885,6 +2025,7 @@ class SessionClosureCoordinator:
             settle_done - claim_done,
             delete_done - settle_done,
             perf_counter() - delete_done,
+            self._store_seconds(seconds),
         )
         return [plan.session_id for plan in deleted]
 
@@ -1935,15 +2076,15 @@ class SessionClosureCoordinator:
         return claimed
 
     async def _settle_set_dependents(
-        self, plan: SessionClosureSetPlan, policy: SessionClosurePolicy
+        self, plan: SessionClosureSetPlan, policy: SessionClosurePolicy, work: _ClosureWork
     ) -> list[tuple[str, dict[str, Any]]]:
         """Settle one claimed tree's dependent stores; its sessions' deletions, children first."""
 
         session_id, plan_id = plan.session_id, plan.plan_id
-        await self._claim_dependent_sets(session_id, policy, plan_id)
+        await self._claim_dependent_sets(session_id, policy, plan_id, work)
         for child_id in plan.descendant_ids:
             await self._claim_dependent_sets(
-                child_id, policy, session_closure_target_plan_id(plan_id, child_id)
+                child_id, policy, session_closure_target_plan_id(plan_id, child_id), work
             )
         load_stage = getattr(self._session_store, "load_active_model_completion_stage", None)
         if load_stage is not None:
@@ -1956,16 +2097,20 @@ class SessionClosureCoordinator:
         for child_id, parent_id in reversed(plan.descendants):
             child_plan_id = session_closure_target_plan_id(plan_id, child_id)
             for store in self._dependent_stores:
-                outcome = await store.erase_session_closure(
-                    child_id, policy=policy, plan_id=child_plan_id
-                )
+                with work.measure(store.store_id):
+                    outcome = await store.erase_session_closure(
+                        child_id, policy=policy, plan_id=child_plan_id
+                    )
                 self._validated_settlement(store, outcome)
             deletions.append(
                 (child_id, _recursive_child_receipt(session_id, child_id, parent_id, child_plan_id))
             )
         records = list(plan.inspection.records)
         for store in self._dependent_stores:
-            outcome = await store.erase_session_closure(session_id, policy=policy, plan_id=plan_id)
+            with work.measure(store.store_id):
+                outcome = await store.erase_session_closure(
+                    session_id, policy=policy, plan_id=plan_id
+                )
             for index, existing in enumerate(records):
                 if existing.store_id == store.store_id:
                     records[index] = self._validated_settlement(store, outcome)
@@ -2130,7 +2275,10 @@ class SessionClosureCoordinator:
             )
         await self._require_quiescent_session(session_id)
         await self._require_context_view_closure(session_id)
-        await self._require_dependent_admission(session_id, policy)
+        # Admission lists each store again, now that the session is known to be
+        # finished; this operation's claims use what it listed.
+        admitted = _ClosureWork()
+        await self._require_dependent_admission(session_id, policy, work=admitted)
         saved_progress = (
             await self._load_progress(session_id, plan_id)
             if policy.child_policy is SessionClosureChildPolicy.RECURSIVE
@@ -2170,7 +2318,7 @@ class SessionClosureCoordinator:
                 if policy.child_policy is SessionClosureChildPolicy.REJECT
                 else "target",
             )
-            await self._claim_dependent_sets(session_id, policy, plan_id)
+            await self._claim_dependent_sets(session_id, policy, plan_id, admitted)
         if (
             (child_record is not None and child_record.count)
             or saved_progress is not None
@@ -2255,12 +2403,15 @@ class SessionClosureCoordinator:
                     for child_id, _parent_id in planned_descendants:
                         if child_id not in completed:
                             await self._require_quiescent_session(child_id)
-                            await self._require_dependent_admission(child_id, policy)
-                    await self._claim_dependent_sets(session_id, policy, plan_id)
+                            await self._require_dependent_admission(child_id, policy, work=admitted)
+                    await self._claim_dependent_sets(session_id, policy, plan_id, admitted)
                     for child_id, _parent_id in planned_descendants:
                         if child_id not in completed:
                             await self._claim_dependent_sets(
-                                child_id, policy, session_closure_target_plan_id(plan_id, child_id)
+                                child_id,
+                                policy,
+                                session_closure_target_plan_id(plan_id, child_id),
+                                admitted,
                             )
                     for child_id, _parent_id in reversed(planned_descendants):
                         if child_id in completed:
@@ -2621,6 +2772,8 @@ class SessionClosureSetPlan:
     #: ``(child, parent)`` pairs, parents before children.
     descendants: tuple[tuple[str, str], ...]
     inspection: SessionClosureManifest
+    #: Which listings planning took covered their session whole, for the tree's claims.
+    work: _ClosureWork | None = field(default=None, repr=False, compare=False)
 
     @property
     def descendant_ids(self) -> tuple[str, ...]:
@@ -2667,6 +2820,11 @@ def _set_batches(
         batches[-1].append(plan)
         size += len(plan.targets)
     return batches
+
+
+def _add_seconds(total: dict[str, float], seconds: dict[str, float]) -> None:
+    for store_id, value in seconds.items():
+        total[store_id] = total.get(store_id, 0.0) + value
 
 
 class _NativeDeferred(Exception):

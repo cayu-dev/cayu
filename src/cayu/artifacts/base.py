@@ -473,6 +473,11 @@ class ArtifactStore(ABC):
 
         Implementations should raise ``ArtifactStoreUnavailableError`` for
         operational backend failures.
+
+        Session closure calls ``list(scope=SESSION, session_id=...)`` on every
+        session delete, and the store's own ``claim_session_closure`` lists the
+        session again. Find a session's artifacts through an index by session,
+        so the cost grows with that session's artifacts, not with the whole store.
         """
 
     async def count_session_artifacts(self, session_ids: Sequence[str]) -> dict[str, int]:
@@ -552,6 +557,9 @@ class ArtifactStore(ABC):
         cannot be treated as quiescent. Exact replay returns the original set,
         including artifacts already deleted; a different plan is a conflict.
         The claim remains durable after the last artifact is deleted.
+        A set larger than ``max_records`` or ``max_bytes`` is refused, never cut
+        short. A closure may claim on the strength of a listing it took earlier,
+        so this check, made under the store's lock, is the one that decides.
         """
         raise NotImplementedError("Artifact store does not support closure claims.")
 

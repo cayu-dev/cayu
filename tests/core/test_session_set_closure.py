@@ -384,7 +384,7 @@ def test_a_claimed_set_fences_writes_until_it_is_deleted(backend, monkeypatch) -
         original = SessionClosureCoordinator._settle_set_dependents
         refused: list[str] = []
 
-        async def settle(self, plan, policy):
+        async def settle(self, plan, policy, work):
             for session_id in plan.targets:
                 with pytest.raises(ValueError, match="owned by an unfinished recursive closure"):
                     await store.append_event(
@@ -402,7 +402,7 @@ def test_a_claimed_set_fences_writes_until_it_is_deleted(backend, monkeypatch) -
                 with pytest.raises(ValueError, match="unfinished recursive closure"):
                     await _session(store, f"{session_id}-late-child", parent=session_id)
                 refused.append(session_id)
-            return await original(self, plan, policy)
+            return await original(self, plan, policy, work)
 
         monkeypatch.setattr(SessionClosureCoordinator, "_settle_set_dependents", settle)
         async with _app(store) as app:

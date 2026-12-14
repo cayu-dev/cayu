@@ -21232,6 +21232,19 @@ and truncation evidence. Erasure captures detached identities before its first
 delete call; later mutation of an adapter-owned metadata object cannot redirect
 the remaining deletes. Unused metadata fields are not serialized into closure
 authority or exported records.
+Every session delete calls `list(scope=SESSION, session_id=...)` on each
+registered artifact store, and the store's `claim_session_closure` lists the
+session once more under its lock. A store should find a session's artifacts
+through an index by session: one that reads every artifact's metadata to answer
+makes each delete cost a scan of the whole store. `LocalArtifactStore` and
+`S3ArtifactStore` read every artifact's metadata for this call.
+Within one closure, a listing of a session in one store instance, taken under
+one artifact access scope, is reused by that closure's later inspections and
+admission and stands in for the listing before the claim. The single-session
+erase lists again at admission, after it has checked the session is finished;
+a set erase reuses what its plan listed. A listing is never authority to erase:
+the claim lists under the store's lock, decides the set, and refuses a set larger
+than the closure's bounds rather than cutting it short.
 Artifact erasure additionally requires `supports_session_closure_claims` and the
 `load_session_closure_claim`, `claim_session_closure`, and
 `delete_session_closure_artifact` operations. Listing alone is not deletion
