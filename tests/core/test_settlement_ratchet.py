@@ -108,6 +108,7 @@ _ALLOWED_HANDLERS: dict[str, dict[tuple[str, str], int]] = {
         ("SessionEngine._run_session_with_deadline", "BaseExceptionGroup"): 1,
         ("SessionEngine._run_session_with_deadline", "CancelledError"): 1,
         ("SessionEngine._run_session_with_deadline", "GeneratorExit"): 1,
+        ("SessionEngine._run_session_with_deadline.publish_pause", "CancelledError"): 1,
         ("SessionEngine._run_session_with_group_observation", "BaseException"): 1,
         ("SessionEngine.compact_session", "BaseExceptionGroup"): 1,
         ("SessionEngine.compact_session", "CancelledError"): 1,
@@ -317,6 +318,9 @@ _ALLOWED_SETTLING_HANDLERS: dict[str, dict[str, int]] = {
     },
     "runtime/_session_engine.py": {
         "SessionEngine._run_session_with_deadline": 3,
+        # A stop that cancelled a pause's write, published as the run's own
+        # cancellation handler publishes it, before the run gives up its fence.
+        "SessionEngine._run_session_with_deadline.publish_pause": 1,
         "SessionEngine.run": 2,
     },
     # The task handler's cancellation exits: they settle a cancelled claim through

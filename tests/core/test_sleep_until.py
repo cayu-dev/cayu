@@ -1900,6 +1900,16 @@ def test_a_stop_that_crashes_while_a_sleep_opens_recovers_as_interrupted(
         control = app._session_control
         observe = control.wait_for_active_interrupted_event
         crashed: list[bool] = []
+        run_cancelled = asyncio.Event()
+        run_finished = asyncio.Event()
+        cancel_active_runs = control.cancel_active_runs
+
+        def cancel_then_release(session_id):
+            signalled = cancel_active_runs(session_id)
+            run_cancelled.set()
+            return signalled
+
+        monkeypatch.setattr(control, "cancel_active_runs", cancel_then_release)
 
         async def crash_point(session_id, **options):
             # The stop transition is durable and terminal publication has not
@@ -1908,6 +1918,9 @@ def test_a_stop_that_crashes_while_a_sleep_opens_recovers_as_interrupted(
                 crashed.append(True)
                 snapshot("sessions")
                 snapshot("tasks")
+                # The live process goes on: the stop observes the run's
+                # publication after it, whatever the machine's load.
+                await run_finished.wait()
             return await observe(session_id, **options)
 
         monkeypatch.setattr(control, "wait_for_active_interrupted_event", crash_point)
@@ -1926,11 +1939,13 @@ def test_a_stop_that_crashes_while_a_sleep_opens_recovers_as_interrupted(
                     pass
 
             stops.append(asyncio.create_task(interrupt()))
-            await asyncio.sleep(0.05)
+            # The stop cancels the run here, before the wake task is created.
+            await run_cancelled.wait()
             await publish(app, pending)
 
         monkeypatch.setattr(session_wakes, "_publish_session_wake", stop_then_publish)
         await _run(app, "s_crash")
+        run_finished.set()
         await asyncio.gather(*stops)
         await app.aclose()
         assert crashed
@@ -1973,6 +1988,295 @@ def test_a_stop_that_crashes_while_a_sleep_opens_recovers_as_interrupted(
             )
         finally:
             await restarted.aclose()
+
+    asyncio.run(scenario())
+
+
+def _pause_on_request(request: ModelRequest):
+    # The latest user message names what this turn does: sleep, ask, or answer.
+    [said] = request.messages[-1].content if request.messages[-1].role == "user" else [None]
+    word = getattr(said, "text", None)
+    if word == "sleep":
+        call = ModelStreamEvent.tool_call(
+            id=f"call_{len(request.messages)}",
+            name="sleep_until",
+            arguments={"duration_seconds": 30},
+        )
+    elif word == "ask":
+        call = ModelStreamEvent.tool_call(
+            id=f"call_{len(request.messages)}", name="ask_user", arguments={"question": "Which?"}
+        )
+    else:
+        return [ModelStreamEvent.text_delta("done"), ModelStreamEvent.completed()]
+    return [call, ModelStreamEvent.completed({"finish_reason": "tool_calls"})]
+
+
+async def _stop_while_pausing(root, monkeypatch, *, where: str, start: str, pause: str) -> dict:
+    """Stop one run at an ordinary await or inside its pause write; say how it ended."""
+
+    from cayu import ResumeRequest
+    from cayu.runtime._session_finalization import SessionFinalization
+    from cayu.sessions._invocation_terminal_decision import (
+        invocation_terminal_decision_from_checkpoint,
+        settled_invocation_terminal_decision_from_checkpoint,
+    )
+
+    root.mkdir()
+    clock = _Clock(datetime.now(UTC))
+
+    def build(sessions, tasks) -> CayuApp:
+        app = CayuApp(session_store=sessions, task_store=tasks, enable_logging=False, clock=clock)
+        app.register_provider(
+            _StableScriptedProvider(response_factory=_pause_on_request), default=True
+        )
+        app.register_agent(
+            AgentSpec(name="sleeper", model="scripted-model"),
+            tools=[SleepUntilTool(), UserInputTool()],
+        )
+        return app
+
+    sessions = SQLiteSessionStore(root / "sessions.db")
+    tasks = SQLiteTaskStore(root / "tasks.db")
+    app = build(sessions, tasks)
+    session_id = "s_stop"
+    run_cancelled = asyncio.Event()
+    stops: list[asyncio.Task] = []
+    cancelled_here: list[bool] = []
+
+    def resume(on: CayuApp, word: str):
+        return on.resume(
+            ResumeRequest(session_id=session_id, messages=[Message.text("user", word)])
+        )
+
+    if start == "resume":
+        [
+            _
+            async for _ in app.run(
+                RunRequest(
+                    agent_name="sleeper",
+                    session_id=session_id,
+                    messages=[Message.text("user", "hello")],
+                )
+            )
+        ]
+        stream = resume(app, pause)
+    else:
+        stream = app.run(
+            RunRequest(
+                agent_name="sleeper", session_id=session_id, messages=[Message.text("user", pause)]
+            )
+        )
+    control = app._session_control
+    cancel_active_runs = control.cancel_active_runs
+
+    def cancel_then_release(stopped_id):
+        signalled = cancel_active_runs(stopped_id)
+        run_cancelled.set()
+        return signalled
+
+    async def stop_here() -> None:
+        # A stop decides and cancels the run while it waits at this point.
+        if stops:
+            return
+        stops.append(
+            asyncio.create_task(
+                _collect(app.interrupt_session(InterruptSessionRequest(session_id=session_id)))
+            )
+        )
+        try:
+            await run_cancelled.wait()
+        except asyncio.CancelledError:
+            cancelled_here.append(True)
+            raise
+
+    monkeypatch.setattr(control, "cancel_active_runs", cancel_then_release)
+    if where == "ordinary":
+        # The sleep is being opened: an ordinary await inside the tool round.
+        publish_wake = session_wakes._publish_session_wake
+
+        async def stop_while_opening(app, pending):
+            await stop_here()
+            await publish_wake(app, pending)
+
+        monkeypatch.setattr(session_wakes, "_publish_session_wake", stop_while_opening)
+    else:
+        publish = SessionFinalization.publish_interaction_transition
+
+        async def stop_before_the_pause_is_written(self, **options):
+            if options.get("owed_outcome") is not None:
+                await stop_here()
+            return await publish(self, **options)
+
+        monkeypatch.setattr(
+            SessionFinalization, "publish_interaction_transition", stop_before_the_pause_is_written
+        )
+    try:
+        run_events = await _collect(stream)
+        [stopped] = await asyncio.gather(*stops)
+    finally:
+        monkeypatch.undo()
+    session = await sessions.load(session_id)
+    assert session is not None
+    checkpoint = await sessions.load_checkpoint(session_id) or {}
+    settled = settled_invocation_terminal_decision_from_checkpoint(checkpoint)
+    seen = {
+        "cancelled_here": cancelled_here,
+        "status": session.status,
+        "run_tail": [event.type for event in run_events][-3:],
+        "stop": [event.type for event in stopped],
+        "interrupted": [
+            record.event.payload.get("interruption_type")
+            for record in await sessions.query_events(EventQuery(session_id=session_id, limit=500))
+            if record.event.type is EventType.SESSION_INTERRUPTED
+        ],
+        "decision_owed": invocation_terminal_decision_from_checkpoint(checkpoint) is not None,
+        "settled_outcome": None if settled is None else settled.outcome.value,
+        "pending": sorted(
+            key for key in checkpoint if key in {"pending_wake", "pending_user_input"}
+        ),
+    }
+    # The fence was given up: the same process, then a fresh one, continue it.
+    seen["resumed"] = [(await _collect(resume(app, "go on")))[-1].type]
+    await app.aclose()
+    fresh = build(sessions, tasks)
+    try:
+        seen["resumed"].append((await _collect(resume(fresh, "and on")))[-1].type)
+    finally:
+        await fresh.aclose()
+    return seen
+
+
+async def _collect(stream) -> list:
+    return [event async for event in stream]
+
+
+@pytest.mark.parametrize("pause", ["sleep", "ask"])
+@pytest.mark.parametrize("start", ["run", "resume"])
+def test_a_stop_inside_a_pause_write_ends_as_a_stop_at_any_other_await(
+    start, pause, tmp_path, monkeypatch
+) -> None:
+    async def scenario() -> None:
+        ordinary = await _stop_while_pausing(
+            tmp_path / "ordinary", monkeypatch, where="ordinary", start=start, pause="sleep"
+        )
+        pausing = await _stop_while_pausing(
+            tmp_path / "pausing", monkeypatch, where="pause", start=start, pause=pause
+        )
+        assert ordinary["cancelled_here"] and pausing["cancelled_here"]
+        assert pausing == ordinary
+        assert ordinary == {
+            "cancelled_here": [True],
+            "status": SessionStatus.INTERRUPTED,
+            "run_tail": [
+                EventType.INTERACTION_INTERRUPTED,
+                EventType.TURN_COMPLETED,
+                EventType.SESSION_INTERRUPTED,
+            ],
+            "stop": [EventType.SESSION_INTERRUPTED],
+            "interrupted": ["operator_requested"],
+            "decision_owed": False,
+            "settled_outcome": "interrupted",
+            "pending": [],
+            "resumed": [EventType.SESSION_COMPLETED, EventType.SESSION_COMPLETED],
+        }
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stop_from", ["same_app", "other_app"])
+@pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
+def test_a_stop_after_an_abandoned_sleep_cleanup_starts_keeps_its_decision(
+    backend, stop_from, tmp_path, request, monkeypatch
+) -> None:
+    from cayu.runtime._session_finalization import SessionFinalization
+    from cayu.sessions._invocation_terminal_decision import (
+        invocation_terminal_decision_from_checkpoint,
+    )
+    from cayu.sessions.records import SessionStatusConflict
+
+    async def scenario() -> None:
+        clock = _Clock(datetime.now(UTC))
+        sessions, tasks = _stores(backend, tmp_path, request, clock)
+        app = _app(sessions, tasks, clock)
+        stopper = app if stop_from == "same_app" else _app(sessions, tasks, clock)
+        session_id = f"s_late_{backend}_{stop_from}"
+        stopping = asyncio.Event()
+        stops: list[asyncio.Task] = []
+        transition = type(sessions).transition_status_and_checkpoint
+
+        async def note_stopping(store, stopped_id, **options):
+            session = await transition(store, stopped_id, **options)
+            if session.status is SessionStatus.INTERRUPTING:
+                stopping.set()
+            return session
+
+        monkeypatch.setattr(type(sessions), "transition_status_and_checkpoint", note_stopping)
+        publish = SessionFinalization.publish_interaction_transition
+        cancelled: list[bool] = []
+
+        async def cancel_before_the_pause_is_written(self, **options):
+            # Something other than a stop (a shutdown, a timeout) cancels the run
+            # as it writes its sleep pause.
+            if options.get("owed_outcome") is not None and not cancelled:
+                cancelled.append(True)
+                current = asyncio.current_task()
+                assert current is not None
+                current.cancel()
+                await asyncio.sleep(0)
+            return await publish(self, **options)
+
+        monkeypatch.setattr(
+            SessionFinalization,
+            "publish_interaction_transition",
+            cancel_before_the_pause_is_written,
+        )
+        finalize = SessionFinalization.finalize_abandoned_session_run
+
+        async def stop_before_the_abandoned_run_is_finalized(self, recovery):
+            # A stop records its decision after the cleanup began and before it
+            # finalizes the run as abandoned.
+            if not stops:
+
+                async def stop() -> list:
+                    interrupt = InterruptSessionRequest(session_id=session_id)
+                    return [event async for event in stopper.interrupt_session(interrupt)]
+
+                stops.append(asyncio.create_task(stop()))
+                await stopping.wait()
+            return await finalize(self, recovery)
+
+        monkeypatch.setattr(
+            SessionFinalization,
+            "finalize_abandoned_session_run",
+            stop_before_the_abandoned_run_is_finalized,
+        )
+        try:
+            [run_outcome] = await asyncio.gather(_run(app, session_id), return_exceptions=True)
+            [stop_outcome] = await asyncio.gather(*stops, return_exceptions=True)
+            session = await sessions.load(session_id)
+            checkpoint = await sessions.load_checkpoint(session_id)
+            interrupted = [
+                record.event
+                for record in await sessions.query_events(
+                    EventQuery(session_id=session_id, limit=500)
+                )
+                if record.event.type is EventType.SESSION_INTERRUPTED
+            ]
+        finally:
+            await app.aclose()
+            if stopper is not app:
+                await stopper.aclose()
+        assert cancelled and stops and session is not None
+        assert not isinstance(run_outcome, SessionStatusConflict), run_outcome
+        assert all("abandoned" not in event.payload for event in interrupted), interrupted
+        # The cancelled run finds the stop recorded under its epoch and publishes
+        # it, as it would at any other await, whichever process stopped it.
+        assert session.status is SessionStatus.INTERRUPTED
+        [event] = interrupted
+        assert event.payload["interruption_type"] == "operator_requested"
+        assert invocation_terminal_decision_from_checkpoint(checkpoint) is None
+        assert isinstance(stop_outcome, list), stop_outcome
+        assert [event.type for event in stop_outcome] == [EventType.SESSION_INTERRUPTED]
 
     asyncio.run(scenario())
 

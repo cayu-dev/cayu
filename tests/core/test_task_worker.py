@@ -7383,6 +7383,122 @@ def test_recovery_finishes_failure_decision_committed_before_task_terminalizatio
 
 
 @pytest.mark.parametrize("store_kind", ["memory", "sqlite"])
+def test_recovery_publishes_a_failure_whose_publication_was_cancelled(
+    store_kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.runtime.runtime_tool_hook_support import _RecordingEchoTool, _tool_call_provider
+
+    from cayu.runtime._session_finalization import SessionFinalization
+
+    async def scenario() -> None:
+        task_store: TaskStore = (
+            InMemoryTaskStore()
+            if store_kind == "memory"
+            else SQLiteTaskStore(tmp_path / "cancelled-failure-task.sqlite")
+        )
+        session_store: SessionStore = (
+            InMemorySessionStore()
+            if store_kind == "memory"
+            else SQLiteSessionStore(tmp_path / "cancelled-failure-session.sqlite")
+        )
+        provider = _tool_call_provider()
+        tool = _RecordingEchoTool()
+
+        def application() -> CayuApp:
+            app = CayuApp(session_store=session_store, task_store=task_store, enable_logging=False)
+            app.register_provider(provider, default=True)
+            app.register_agent(AgentSpec(name="worker-agent", model="fake-model"), tools=[tool])
+            return app
+
+        app = application()
+        await task_store.create_task(TaskCreate(task_id="cancelled-failure", type="job"))
+        claimed = await task_store.claim_task("worker", lease_seconds=60)
+        assert claimed is not None and claimed.lease_expires_at is not None
+
+        async def fail_after_the_tool_round(self, session):
+            del self, session
+            raise RuntimeError("runtime failure after the tool round")
+
+        monkeypatch.setattr(
+            SessionFinalization, "stop_at_requested_tool_round_boundary", fail_after_the_tool_round
+        )
+        publish = SessionFinalization.publish_interaction_transition
+        cancelled: list[bool] = []
+
+        async def cancel_before_the_failure_is_written(self, **options):
+            # The run recorded its failure decision and failed its task; it is
+            # cancelled before it writes the failed status.
+            decision = options.get("terminal_decision")
+            if (
+                decision is not None
+                and decision.outcome is InvocationTerminalOutcome.FAILED
+                and not cancelled
+            ):
+                cancelled.append(True)
+                current = asyncio.current_task()
+                assert current is not None
+                current.cancel()
+                await asyncio.sleep(0)
+            return await publish(self, **options)
+
+        monkeypatch.setattr(
+            SessionFinalization,
+            "publish_interaction_transition",
+            cancel_before_the_failure_is_written,
+        )
+
+        async def run() -> None:
+            async for _event in app.run(
+                RunRequest(
+                    agent_name="worker-agent",
+                    session_id="cancelled-failure",
+                    task_id=claimed.id,
+                    task_worker_id="worker",
+                    task_lease_expires_at=claimed.lease_expires_at,
+                    messages=[Message.text("user", "fail this attempt")],
+                )
+            ):
+                pass
+
+        [outcome] = await asyncio.gather(run(), return_exceptions=True)
+        assert cancelled and isinstance(outcome, asyncio.CancelledError)
+        monkeypatch.undo()
+        await app.aclose()
+        # The decision is left to recovery rather than overwritten as abandoned.
+        session = await session_store.load("cancelled-failure")
+        checkpoint = await session_store.load_checkpoint("cancelled-failure")
+        decision = invocation_terminal_decision_from_checkpoint(checkpoint)
+        assert session is not None and session.status is SessionStatus.RUNNING
+        assert decision is not None and decision.outcome is InvocationTerminalOutcome.FAILED
+        failed_task = await task_store.load_task(claimed.id)
+        assert failed_task is not None and failed_task.status is TaskStatus.FAILED
+
+        recovered_app = application()
+        try:
+            recovered = await recovered_app.recover_incomplete_session(
+                IncompleteSessionRecoveryRequest(
+                    session_id="cancelled-failure",
+                    inactive_for_seconds=None,
+                    reason="recover_cancelled_failure",
+                )
+            )
+        finally:
+            await recovered_app.aclose()
+        assert recovered.status is SessionStatus.FAILED
+        events = await session_store.load_events("cancelled-failure")
+        assert not any(event.type is EventType.SESSION_INTERRUPTED for event in events)
+        assert sum(event.type is EventType.SESSION_FAILED for event in events) == 1
+        assert sum(event.type is EventType.TASK_FAILED for event in events) == 1
+
+        if isinstance(task_store, SQLiteTaskStore):
+            await task_store.close()
+        if isinstance(session_store, SQLiteSessionStore):
+            await session_store.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("store_kind", ["memory", "sqlite"])
 @pytest.mark.parametrize("recovery_entrance", ["single", "batch"])
 @pytest.mark.parametrize("terminalization_ack_lost", [False, True])
 def test_recovery_finishes_failure_after_claimed_task_terminalization_commits(

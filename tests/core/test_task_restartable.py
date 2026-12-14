@@ -474,6 +474,11 @@ def test_retired_session_cannot_resume_after_new_worker_claims(backend, cleanup_
                     session_id, from_statuses=from_statuses, to_status=to_status
                 )
 
+            async def transition_status_and_checkpoint(self, session_id, **kwargs):
+                if self.fail_cleanup:
+                    raise RuntimeError("terminal evidence unavailable")
+                return await super().transition_status_and_checkpoint(session_id, **kwargs)
+
         sessions = (
             FaultingSessions() if backend == "memory" else FaultingSessions(tmp_path / "old.db")
         )

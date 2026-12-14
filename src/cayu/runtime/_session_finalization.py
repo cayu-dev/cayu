@@ -5348,16 +5348,37 @@ class SessionFinalization:
                 raise transition_failure from inspection_failure
             if active_model_completion is not None:
                 raise
+            decision_recorded = False
+
+            def refuse_recorded_terminal_decision(
+                _session: Session, checkpoint: dict[str, Any] | None
+            ) -> dict[str, Any] | None:
+                # A recorded terminal decision owns this outcome: a stop's, or the
+                # run's own failure. The cancelled run publishes a stop recorded
+                # under its epoch; recovery publishes what a run that is gone left.
+                # Interrupting here as abandoned would strand it, so the store
+                # checks in the status write's own transaction.
+                nonlocal decision_recorded
+                if invocation_terminal_decision_from_checkpoint(checkpoint) is not None:
+                    decision_recorded = True
+                    raise SessionRunFenced("A recorded terminal decision owns this outcome.")
+                return checkpoint
+
             try:
-                finalized = await self.session_store.transition_status(
-                    request.session.id,
-                    from_statuses={
-                        SessionStatus.PENDING,
-                        SessionStatus.RUNNING,
-                        SessionStatus.INTERRUPTING,
-                    },
-                    to_status=SessionStatus.INTERRUPTED,
-                )
+                with _invocation_lifecycle_authority_read_scope():
+                    finalized = await self.session_store.transition_status_and_checkpoint(
+                        request.session.id,
+                        from_statuses={
+                            SessionStatus.PENDING,
+                            SessionStatus.RUNNING,
+                            SessionStatus.INTERRUPTING,
+                        },
+                        to_status=SessionStatus.INTERRUPTED,
+                        checkpoint_transform=refuse_recorded_terminal_decision,
+                    )
+            except SessionRunFenced:
+                if not decision_recorded:
+                    raise
             except KeyError:
                 return
             except ValueError:
@@ -5367,6 +5388,8 @@ class SessionFinalization:
                         await clear_provider_interrupt_marker(require_interrupted=False)
                     return
                 finalized = loaded
+            if decision_recorded:
+                raise
 
         terminal_event: Event | None = None
 
