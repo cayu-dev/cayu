@@ -85,6 +85,9 @@ top-level commands are:
   [built-in features](#built-in-features), such as continuous improvement and Console;
 - `cases status|enable|disable` to turn [Arena case review for an Agent](#arena-case-review-for-an-agent)
   on or off;
+- `cases write` and `cases writes list|show` to have Compass
+  [write an Agent's cases](#writing-an-agents-cases-with-compass), and
+  `cases list|show|confirm|discard` to [review the cases proposed](#reviewing-proposed-cases);
 - `reach list|grant|end|rotate` for [which of the Organization's Agents may reach which](#reach-between-agents);
 - `connectors` and `connections list|show|add|connect|authorize|check|activity|repositories|agents|rotate|remove|bound|bind|unbind` for the
   Organization's [connections](#connections) and [people's own](#peoples-own-connections);
@@ -1770,7 +1773,7 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `compass model-runs allow|off`, `compass probe plan|run`,
 `eval run|baseline`, `eval runs cancel`,
 `api-keys create|revoke`, `team invite|revoke|set-role|remove|set-agent-people`,
-`reach grant|end|rotate`, `cases enable|disable`,
+`reach grant|end|rotate`, `cases enable|disable|write|confirm|discard`,
 `gateway keys create|rotate|restrict|revoke`,
 `gateway models set`, `gateway limits set|alerts`, `organizations limits set`,
 `organizations telemetry enable|disable`,
@@ -3818,6 +3821,176 @@ is quarantined (`agent_quarantined`). After `case_review_changing`, `case_review
 `case_review_outcome_unknown` the error names the command that finishes the change. A Cayu Cloud
 without the route (a 404 without a code) answers that it doesn't offer case review per Agent yet
 (`case_review_unsupported`).
+
+### Writing an Agent's cases with Compass
+
+While case review is on for an Agent and the Organization's Compass watches it and may propose its
+cases, a developer or admin asks Compass to write eval cases from the Agent's sessions over a
+window and propose them for review:
+
+```console
+cayu cloud cases write --application example-agent --dry-run
+cayu cloud cases write --application example-agent --since 7d
+cayu cloud cases write --application example-agent --at-most-usd 5 --yes --wait
+cayu cloud cases writes show --application example-agent JOB_ID --wait
+cayu cloud cases writes list --application example-agent
+```
+
+Each case writer is a fork of one of the Agent's sessions that runs its model under the model-run
+allowance (`cayu cloud compass model-runs allow`), so `write` first prints Cloud's estimate: the
+window (in UTC, as every `cayu cloud` command prints times), what writing cases there can spend, up to about, and what bounds it, which
+is the least of what the allowance has left of its total and the forks Compass's enrollment has
+left at the per-fork cap. The Agent checks its caps before each model step, so a fork can pass its
+cap by its last step. `write` then asks before it starts anything. `--yes` starts without asking
+and needs `--at-most-usd`, the most you agree to spend: nothing starts when the estimate is above
+it. The start carries the figure you confirmed (`--at-most-usd`, or else the estimate's figure you
+said yes to), and Cloud starts no job whose figure has grown past it; it refuses with
+`case_writes_cost_changed` and the new estimate, which `write` shows and asks about again (with
+`--yes`, it stops with `case_writes_over_ceiling`). `--dry-run` prints the estimate and the command
+that starts it, and starts nothing.
+
+`--since` and `--until` take a time with its zone (`2026-12-01T00:00:00Z`) or a duration back from
+now (`3d`, `12h`, `30m`). Left out, the window ends now and reaches back as far as Compass's passes
+read; it is at most 90 days and can't end in the future (`invalid_case_window`). `--agent` names
+the watched agent when Compass watches several of the Agent's (`agent_required` lists them).
+
+The start sends the estimate's own window. Cloud names a request by its window, the person and the
+job the request says it holds, and answers a request it has seen with the job it started, even one
+that has finished since, before it prices anything. `write` keeps the request beside the CLI's
+config before it sends it, and drops it once Cloud answers. When the answer may be lost (a
+timeout or cut connection after sending, a server error without Cloud's code, or
+`compass_outcome_unknown` or `compass_unavailable`), the error says Cloud may have started the job
+(`case_writes_outcome_unknown`). A server error carrying another of Cloud's codes is a refusal that
+started nothing, and nothing is kept. The next `write` for the Agent first prints the kept request
+(when it was kept, its window and the figure confirmed for it) and sends it again without the
+confirmed figure, which starts nothing: Cloud answers the job it started, or, having never seen
+the request, refuses it with `case_writes_cost_changed` (or another refusal Cloud gives only after
+it has looked for the request's job: `model_runs_not_allowed`, `model_runs_used_up`,
+`forks_used_up`, `case_writes_unpriced`, `cost_budget_unpriced`, and `invalid_case_window`, which
+the kept window would have had the first time too). Either way the kept request is dropped, and the
+command goes on with its own estimate and question, unless it asked for that same request, in which
+case the job is its answer. A refusal Cloud gives before it looks for the job (the role gate, the
+Agent, case review off or paused, the case service unavailable or not configured, Compass not
+watching the Agent or without its grant) proves nothing about it: the kept request stays, the
+command starts nothing and says so, and the next `write` asks again. So a lost answer never starts
+a job without a yes given in that run. A kept request expires with the model-run allowance it was
+confirmed under (or 720 hours after it was kept, the longest an allowance lasts, when that isn't
+known), and `cayu cloud cases write --application AGENT --forget` drops it without asking Cloud: it
+only reads and changes this computer's own record, so it works while Cloud can't answer, and takes
+the Agent's id or a name it was written to by. The kept file is
+updated under a lock, so two terminals keep and drop only their own requests. An answer that names
+a job asked for before says the request was already started and shows that job (`started` false,
+`replayed` true); to write the same window again after it, pass `--after-job JOB_ID`. When the job
+`--after-job` names is still under way, Cloud answers that job (`held` true) and the command says
+to follow it rather than ask again.
+What is kept belongs to the person and Organization the command signs in as, read from the saved
+login or CLI sign-in without renewing it, so `--forget` works offline too, and two people signed in
+on one computer never send or drop each other's requests or decisions.
+
+`--wait` follows the job until it succeeds or fails, reading it every 3 seconds (`--poll-seconds`)
+and backing off to 30 seconds after network or server errors, for up to 30 minutes
+(`--wait-seconds`). It says on standard error when the job's status changes, and once a minute
+that it is still under way; Compass says nothing more about a job's progress until it finishes.
+Ctrl-C stops waiting, not the job. `writes show` reads one job: who asked, its window, and once it
+finished, what came of it: the cases proposed for review, or waiting to be proposed, or that no
+case came of it, with Cloud's sentence and code for why (`agent_refused`, `case_writers_failed`,
+`suite_not_chosen`, `reach_not_granted`, `fork_budget_used` and the like), or why the job failed.
+It also prints, where the job carries them, the writers run and failed and the sources left
+unwritten. The job doesn't say why each failed writer failed; each writer is a Compass probe, which
+keeps its error (`cayu cloud compass probe show`). Cayu Cloud has no route
+that lists an Agent's jobs, so `writes list` reads again each job this computer started or was
+answered (the newest 20); a job started in the portal or on another computer is read by its id.
+A job that failed, or finished with no case proposed or waiting, exits 1, as a job that achieved
+nothing. `--json` prints the JSON envelope with Cloud's answer as `result`, the job's `outcome`
+(`running`, `failed`, `cases_proposed`, `cases_waiting` or `no_cases`), and for `write` whether
+this request `started` a job, whether Cloud answered a job asked for before (`replayed`) or the
+job `--after-job` named, still under way (`held`), what became of kept requests asked about first
+(`earlier_requests`), `follow_command` and `again_command` (null while `held`). "Asked by" prints
+Cloud's own label for the person (`user:...`), as every `cayu cloud` command prints who did
+something.
+
+| Exit | `write`, `writes show`, `writes list` |
+| --- | --- |
+| 0 | A job proposed cases or has cases waiting; a job still under way (without `--wait`, or after Ctrl-C stopped the wait, with `stopped_waiting` true); a dry run (`started` false, no job); `--forget`; `writes list` |
+| 1 | The job failed or finished with no case proposed or waiting (`outcome` `failed` or `no_cases`); the JSON envelope is `ok` with the job as Cloud gave it |
+| 2 | A refusal, a usage error, `wait_timeout` (the job goes on), a lost answer (`case_writes_outcome_unknown`), an estimate above `--at-most-usd`; the error envelope, whose `category` tells them apart |
+
+All three routes need a developer or admin signed in with `cayu cloud login`; Cloud refuses an API
+key with `person_required`. Cloud's other refusals come through with its sentence and code, and
+nothing starts: case review is off for the Agent (`case_review_off`) or the case service isn't on
+(`case_review_paused`, `case_review_setting_up`, `case_review_not_enabled`); Compass doesn't watch
+the Agent (`compass_not_watching`), may not propose its cases (`case_proposals_not_granted`, which
+`cayu cloud cases enable` grants) or is too old to write cases (`case_writes_unsupported`); model
+runs aren't allowed (`model_runs_not_allowed`) or the allowance or forks are used up
+(`model_runs_used_up`, `forks_used_up`); the cost can't be priced (`case_writes_unpriced`,
+`cost_budget_unpriced`); the install doesn't run both Compass and case services per Organization
+(`case_writes_unconfigured`); or Compass didn't answer (`compass_unavailable`, or
+`compass_outcome_unknown` for a start, which the same command finishes). A Cayu Cloud without the
+routes answers that it doesn't offer writing cases yet (`case_writes_not_offered`).
+
+### Reviewing proposed cases
+
+Cases proposed for an Agent, by Compass's case writers or from the Agent's own eval suite, wait at
+the Organization's case service until a developer or admin confirms each one, which makes it a
+development case, or discards it with a reason:
+
+```console
+cayu cloud cases list --application example-agent
+cayu cloud cases show --application example-agent CASE_ID
+cayu cloud cases confirm --application example-agent CASE_ID [CASE_ID ...] --note "Looks right."
+cayu cloud cases discard --application example-agent CASE_ID --reason "Duplicate of another case."
+```
+
+`list` prints the counts of proposals waiting, development cases and sealed cases, then a page of
+proposals (`--limit`, 20 by default, up to 100; `--cursor` for the next page, whose command it
+prints): each case's id, when it was proposed, its suite, and where it came from. For a case drawn
+from a session it looks the session up in the Agent's activity (its runs, or the source run when
+the case names one) and prints the session's agent and when it started, or else the session id
+when the activity doesn't know it. `list --development` lists the development cases instead: each
+one's id (what a Compound mission's start asks for), when it was confirmed and by whom (CONFIRMED
+BY prints the case service's own name for the reviewer, as Cloud gives it), its suite
+and where it came from. The case service shows a development case's content to no one, so there
+is no `show` for it. The route gives no preview of a case's input; `show` prints
+it: the input and the assertions the case expects, or a portable case's input and assertions as
+JSON, as the portal's review shows them. `show` finds the case's content revision in the list,
+unless `--revision` gives it.
+
+`confirm` and `discard` decide each case on the revisions the list shows now; a case that no
+longer waits is refused before anything is decided (`case_not_proposed`). `discard` needs
+`--reason`; `confirm` takes an optional `--note`. Each decision is sent under an idempotency key
+made from the person, the Agent and the decision, and kept beside the CLI's config, with the case
+service's receipt once it answers, until every decision of the command is answered. So when an
+answer is lost the same command finishes the whole command: a case recorded before it is answered
+from its kept receipt (it no longer waits, so it isn't looked for in the list), the decision whose
+answer was lost is sent again and the case service answers the decision it recorded, and the rest
+are decided. A decision on a case whose kept decision is a different one (the other decision, or
+another note or reason) is refused (`case_decision_pending`) with the command that finishes the
+kept one, and nothing is decided. A decision on other cases goes ahead and says on standard error
+which kept decisions still wait and the command that finishes them (`earlier_decisions` in
+`--json`); it neither sends nor drops them. A kept decision stays until it is answered: the case
+service keeps the decision recorded under a key for good, so sending it again always settles it.
+It is dropped when the case service refuses it with `case_review_refused` as a conflict (409),
+which it gives only after finding no decision under the key; a refusal that can come before it
+looked (Cloud's own, or the case service's other ones) keeps it. When a case among several is
+refused, the error names it and the ones recorded before it. `--json` prints the JSON envelope
+with Cloud's answers as `result`
+(`summary` and `proposals`, or `development_cases`, for `list`, with `source_sessions` and
+`next_command` beside it; the
+snapshot for `show`; each case's `receipt` for a decision). Times are printed in UTC. `list` and
+`show` look each distinct source up once, at most 40 activity reads in all, and stop after the
+first read Cloud doesn't answer; a row past that shows its session id. A session's start is its
+earliest run, read through up to two pages of its runs (its share of the 40 reads, which are two
+for each row of a default page); past that the row says "started by" the earliest run read. `list`, `show`, `confirm` and `discard` exit 0 on success and 2 on a refusal or
+a usage error. Decisions outlive their command only when an answer of that command may be lost
+(a timeout after sending, a server error without Cloud's code, or `case_review_outcome_unknown`).
+
+The review routes need a developer or admin signed in with `cayu cloud login`; Cloud refuses an
+API key, which the CLI reports as `person_required`. Cloud's other refusals come through with its
+sentence and code: the Agent's cases aren't set up at the case service (`case_review_not_set_up`,
+which `cayu cloud cases enable` sets up), the case service refused the decision or the proposal
+changed (`case_review_refused`), the request was malformed (`invalid_case_review`), case review is
+paused, unconfigured or unavailable, or a decision's outcome is unknown
+(`case_review_outcome_unknown`, which the same command resolves).
 
 ## Reach between Agents
 

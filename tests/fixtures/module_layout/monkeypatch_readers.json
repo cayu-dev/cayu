@@ -726,7 +726,7 @@
     "run_auth"
   ],
   "cayu.cli.cloud:_PRODUCTION_API_URL": [
-    "_cloud_client",
+    "_cloud_sign_in",
     "_login",
     "_login_api_url",
     "_login_command",

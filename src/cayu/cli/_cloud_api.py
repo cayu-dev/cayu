@@ -253,6 +253,25 @@ _REPORTED_API_REFUSALS = frozenset(
         (503, "case_review_incompatible"),
         (503, "case_review_unavailable"),
         (503, "case_review_unconfigured"),
+        # `cayu cloud cases list|show|confirm|discard`: an Agent the case service has no
+        # binding for, a decision the case service or Cloud refused, a membership that no
+        # longer permits review, or a proposal no longer there.
+        (403, "case_review_refused"),
+        (404, "case_review_not_set_up"),
+        (404, "case_review_refused"),
+        (422, "invalid_case_review"),
+        # `cayu cloud cases write|writes`: why Compass can't write the Agent's cases now; each
+        # message says what to do. `case_writes_cost_changed` carries the new `estimate`.
+        (409, "case_proposals_not_granted"),
+        (409, "case_review_off"),
+        (409, "case_writes_cost_changed"),
+        (409, "case_writes_unpriced"),
+        (409, "case_writes_unsupported"),
+        (409, "compass_not_watching"),
+        (409, "forks_used_up"),
+        (409, "model_runs_used_up"),
+        (422, "invalid_case_window"),
+        (503, "case_writes_unconfigured"),
         # `cayu cloud admin arena-enrollments`: why Cloud couldn't list Arena's enrollments;
         # each message names the setting to fix.
         (502, "arena_inventory_refused"),

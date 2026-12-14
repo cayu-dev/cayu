@@ -1,4 +1,8 @@
-"""`cayu cloud cases status|enable|disable`: Arena case review for one Agent.
+"""`cayu cloud cases`: Arena case review for one Agent.
+
+`status`, `enable` and `disable` (here) turn case review on or off; `write` and `writes`
+(`_cloud_case_writes`) have Compass write cases from the Agent's sessions; `list`, `show`,
+`confirm` and `discard` (`_cloud_case_proposals`) review the cases proposed.
 
 Where the Organization runs its own Arena case service (the `case_review` built-in feature),
 a signed-in developer or admin turns case review on for an Agent: Cayu Cloud enrolls the
@@ -27,11 +31,20 @@ import argparse
 import dataclasses
 import shlex
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
+from cayu.cli._cloud_case_proposals import add_review_parsers, render_review, review_command
+from cayu.cli._cloud_case_state import CaseReviewState, SignedIn
+from cayu.cli._cloud_case_writes import (
+    add_write_parsers,
+    render_writes,
+    write_command,
+    writes_command,
+)
 from cayu.cli._cloud_compass_probes import _clouds_message
 from cayu.cli._cloud_features import _reworded
 from cayu.cli._cloud_gateway import _route_missing
@@ -39,8 +52,14 @@ from cayu.cli._cloud_reference import APPLICATION_HELP
 from cayu.cli._cloud_releases import add_output_argument
 from cayu.cli._cloud_settings import _cell
 
-#: The `cases` commands that change something.
+#: The `cases` commands that turn case review on or off.
 WRITES = ("enable", "disable")
+#: The `cases` commands that change the Agent's: turning case review on or off, starting
+#: Compass's case writers, and deciding a proposed case.
+CHANGES = (*WRITES, "write", "confirm", "discard")
+#: The `cases` commands that keep requests on this computer, as the person signed in
+#: (`_cloud_case_state`).
+KEEPING = ("write", "writes", "list", "show", "confirm", "discard")
 
 #: How long `enable` and `disable` wait for Cloud's answer, from what one change may take there:
 #: the router's wait for a sleeping case service (40 s, Cloud's `WAKE_SECONDS`) and six operator
@@ -75,15 +94,20 @@ _LABEL_WIDTH = len("Last attempt failed:")
 _MESSAGE_LIMIT = 500
 
 
-def add_cases_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+def add_cases_parser(
+    commands: argparse._SubParsersAction[argparse.ArgumentParser],
+    *,
+    seconds: Callable[[str], float],
+) -> None:
     """Add `cases` to `cayu cloud`."""
 
     group = commands.add_parser(
         "cases",
-        help="Show and turn on or off Arena case review for an Agent.",
+        help="Arena case review for an Agent: turn it on, write cases, review them.",
         description=(
-            "Show whether Arena case review is on for one of the Organization's Agents, and "
-            "turn it on or off. Needs the Organization's case review feature "
+            "Show whether Arena case review is on for one of the Organization's Agents and "
+            "turn it on or off, write cases from the Agent's sessions, and review "
+            "the cases proposed. Needs the Organization's case review feature "
             "(`cayu cloud features enable case_review`, by an admin)."
         ),
     )
@@ -130,6 +154,8 @@ def add_cases_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
     disable.add_argument("--application", required=True, help=APPLICATION_HELP)
     disable.add_argument("--yes", action="store_true", help="Turn it off without asking first.")
     add_output_argument(disable, render_cases)
+    add_write_parsers(actions, seconds=seconds, render=render_writes)
+    add_review_parsers(actions, render=render_review)
 
 
 def cases_command(
@@ -138,13 +164,33 @@ def cases_command(
     client: CloudApiClient,
     application_id: str,
     recovery_arguments: Sequence[str] = (),
+    state_directory: Path | None = None,
+    signed_in: SignedIn | None = None,
 ) -> dict[str, Any]:
     """Run one `cayu cloud cases` command and return its JSON answer. ``recovery_arguments``
     are the command's own ``--context``, ``--api-key-file`` and ``--organization``; the commands
     it suggests keep them, but never the API key file, since only a person changes case
-    review."""
+    review. ``state_directory`` is where requests whose answer may be lost are kept
+    (`_cloud_case_state`): the CLI's config directory, and ``signed_in`` whose they are."""
 
     action = arguments.cases_command
+    if action in KEEPING:
+        if state_directory is None or signed_in is None:
+            raise ValueError("`cayu cloud cases` needs a directory for its kept requests.")
+        state = CaseReviewState.for_agent(
+            state_directory,
+            signed_in,
+            application_id,
+            getattr(arguments, "_application_reference", None),
+        )
+        run = {"write": write_command, "writes": writes_command}.get(action, review_command)
+        return run(
+            arguments,
+            client=client,
+            application_id=application_id,
+            state=state,
+            recovery_arguments=recovery_arguments,
+        )
     path = f"/v1/applications/{quote(application_id, safe='')}/case-review"
     if action == "disable" and not arguments.yes and not _confirmed(application_id):
         raise _command_error("not_confirmed", "Nothing was changed.")

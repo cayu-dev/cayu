@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import hashlib
 import json
 import math
@@ -59,7 +60,10 @@ from cayu.cli._cloud_auth import (
     fresh_cloud_credentials,
     switch_cloud_organization,
 )
-from cayu.cli._cloud_cases import WRITES as CASES_WRITES
+from cayu.cli._cloud_case_state import SignedIn
+from cayu.cli._cloud_case_writes import forget_command as cases_forget
+from cayu.cli._cloud_cases import CHANGES as CASES_CHANGES
+from cayu.cli._cloud_cases import KEEPING as CASES_KEEPING
 from cayu.cli._cloud_cases import add_cases_parser, cases_command
 from cayu.cli._cloud_cli_sign_in import (
     CLI_SESSION_FILE,
@@ -321,8 +325,9 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
         )
         for action in TOOL_GUARD_WRITES
     },
-    # Turning an Agent's case review on or off changes that Agent's.
-    **{("cases", action): "agent" for action in CASES_WRITES},
+    # Turning an Agent's case review on or off, writing its cases and deciding one change that
+    # Agent's.
+    **{("cases", action): "agent" for action in CASES_CHANGES},
     # Making, ending or rotating a grant changes one Agent's fork controller.
     **{("reach", action): "agent" for action in REACH_WRITES},
     # An optional --application names the Agent a Gateway change acts on.
@@ -1924,7 +1929,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     add_gateway_parser(commands)
     add_ai_connections_parser(commands)
     add_features_parser(commands)
-    add_cases_parser(commands)
+    add_cases_parser(commands, seconds=_positive_finite_seconds)
     add_reach_parser(commands)
 
     add_connections_parsers(commands, seconds=_positive_finite_seconds)
@@ -2995,11 +3000,26 @@ def _execute(arguments: argparse.Namespace) -> dict[str, Any]:
             api_url=api_url or _PRODUCTION_API_URL,
             timeout_seconds=arguments.timeout_seconds,
         )
+    sign_in = None
+    if arguments.command == "cases" and arguments.cases_command in CASES_KEEPING:
+        # What `cases` keeps on this computer is the signed-in person's, in the Organization the
+        # command acts in, read before any client renews a login or checks a membership.
+        sign_in = _cloud_sign_in(arguments, context=context, context_path=selected_context)
+        arguments._cloud_signed_in = _signed_in_as(
+            sign_in, organization=arguments._cloud_organization
+        )
+        if getattr(arguments, "forget", False):
+            # Forgetting kept requests only deletes this computer's own record of them, so it
+            # neither asks Cloud where it acts nor resolves the Agent there.
+            return cases_forget(
+                _agent_homes_directory(), arguments._cloud_signed_in, arguments.application
+            )
     client = _cloud_client(
         arguments,
         context=context,
         context_path=selected_context,
         organization=arguments._cloud_organization,
+        sign_in=sign_in,
     )
     if isinstance(project, RepositoryDeploySource):
         # Before any Agent is created or resolved: the Agent is the one the manifest names.
@@ -3015,6 +3035,7 @@ def _execute(arguments: argparse.Namespace) -> dict[str, Any]:
     if agent is not None and arguments._cloud_change == "agent":
         # The command acts on the Agent just checked, even if another one has since taken
         # the name or slug it was given.
+        arguments._application_reference = arguments.application
         arguments.application = agent
     response = _client_command(
         arguments, client=client, recorder=recorder, project=project, deploy_check=deploy_check
@@ -3210,6 +3231,8 @@ def _client_command(
             client=client,
             application_id=_application_id(client, arguments.application),
             recovery_arguments=_cloud_recovery_arguments(arguments),
+            state_directory=_agent_homes_directory(),
+            signed_in=getattr(arguments, "_cloud_signed_in", None),
         )
     if arguments.command == "reach":
         application_id = caller_id = None
@@ -8484,9 +8507,64 @@ def _cloud_client(
     context: dict[str, Any] | None = None,
     context_path: Path | None = None,
     organization: str | None = None,
+    sign_in: _SignIn | None = None,
 ) -> CloudApiClient:
     """The client a command acts with. ``organization`` makes a login act in that one of the
-    person's Organizations for this command; an API key can't, and acts in its own."""
+    person's Organizations for this command; an API key can't, and acts in its own.
+    ``sign_in`` is the command's own `_cloud_sign_in`, when it has read it already."""
+
+    if sign_in is None:
+        sign_in = _cloud_sign_in(arguments, context=context, context_path=context_path)
+    if sign_in.cli_session is not None:
+        assert sign_in.cli_sessions is not None
+        return _cli_session_client(
+            arguments,
+            sign_in.cli_sessions,
+            sign_in.cli_session,
+            api_url=sign_in.api_url,
+            organization=organization,
+        )
+    if sign_in.login is not None:
+        return _login_client(
+            arguments, sign_in.login, api_url=sign_in.api_url, organization=organization
+        )
+    if sign_in.api_key_file is not None:
+        return CloudApiClient.from_key_file(
+            api_url=sign_in.api_url,
+            api_key_file=sign_in.api_key_file,
+            timeout_seconds=arguments.timeout_seconds,
+            wake_read_timeout_seconds=_wake_read_timeout(arguments),
+        )
+    assert sign_in.api_key is not None
+    return CloudApiClient(
+        api_url=sign_in.api_url,
+        api_key=sign_in.api_key,
+        timeout_seconds=arguments.timeout_seconds,
+        wake_read_timeout_seconds=_wake_read_timeout(arguments),
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _SignIn:
+    """What a command signs in with, read from this computer alone: `CAYU_CLOUD_API_KEY`, an
+    API-key file, a CLI sign-in through the portal, or a saved login, for the Cloud at
+    ``api_url``."""
+
+    api_url: str
+    api_key: str | None = dataclasses.field(default=None, repr=False)
+    api_key_file: Path | None = None
+    cli_sessions: CliSessionStore | None = None
+    cli_session: CliSession | None = None
+    login: CloudAuthStore | None = None
+
+
+def _cloud_sign_in(
+    arguments: argparse.Namespace,
+    *,
+    context: dict[str, Any] | None = None,
+    context_path: Path | None = None,
+) -> _SignIn:
+    """What `_cloud_client` signs in with. Nothing is renewed and Cloud is not asked."""
 
     context = context or {}
     context_is_selected = context_path is not None
@@ -8500,12 +8578,7 @@ def _cloud_client(
     environment_key = os.environ.get("CAYU_CLOUD_API_KEY")
     if environment_key:
         api_url = configured_api_url or _PRODUCTION_API_URL
-        return CloudApiClient(
-            api_url=str(api_url).rstrip("/"),
-            api_key=environment_key,
-            timeout_seconds=arguments.timeout_seconds,
-            wake_read_timeout_seconds=_wake_read_timeout(arguments),
-        )
+        return _SignIn(api_url=str(api_url).rstrip("/"), api_key=environment_key)
     if context_is_selected and key_file_value is None:
         context_api_url = _context_api_url(context)
         if configured_api_url != context_api_url:
@@ -8517,14 +8590,10 @@ def _cloud_client(
         assert context_path is not None
         sessions = _context_cli_session(context_path, context)
         if sessions is not None and (session := sessions.load()) is not None:
-            return _cli_session_client(
-                arguments, sessions, session, api_url=context_api_url, organization=organization
-            )
+            return _SignIn(api_url=context_api_url, cli_sessions=sessions, cli_session=session)
         install_login = _context_login(context_path, context)
         if install_login is not None:
-            return _login_client(
-                arguments, install_login, api_url=context_api_url, organization=organization
-            )
+            return _SignIn(api_url=context_api_url, login=install_login)
     if key_file_value is not None or context_is_selected:
         api_url = configured_api_url or _PRODUCTION_API_URL
         selected_key_file = key_file_value or context.get("api_key_file")
@@ -8540,12 +8609,7 @@ def _cloud_client(
             and context_path is not None
         ):
             key_file_path = _context_file_path(context_path, str(selected_key_file))
-        return CloudApiClient.from_key_file(
-            api_url=str(api_url),
-            api_key_file=key_file_path,
-            timeout_seconds=arguments.timeout_seconds,
-            wake_read_timeout_seconds=_wake_read_timeout(arguments),
-        )
+        return _SignIn(api_url=str(api_url), api_key_file=key_file_path)
 
     auth_store = CloudAuthStore()
     saved = auth_store.load()
@@ -8554,14 +8618,27 @@ def _cloud_client(
         # Cloud is refused first, so the address refusal below names the Cloud it is really for.
         _require_login_for(saved, api_url=_PRODUCTION_API_URL)
         _require_default_cloud_address(configured_api_url)
-        return _login_client(
-            arguments, auth_store, api_url=_PRODUCTION_API_URL, organization=organization
-        )
+        return _SignIn(api_url=_PRODUCTION_API_URL, login=auth_store)
 
     raise CloudAuthError(
         "login_required",
         "Sign in with `cayu cloud login`, select a private context, or provide an API key.",
     )
+
+
+def _signed_in_as(sign_in: _SignIn, *, organization: str | None) -> SignedIn:
+    """Who a client made from ``sign_in`` acts as, from this computer alone: the person and the
+    Organization of its CLI sign-in or saved login (``organization`` when it names another of
+    the login's), and neither for an API key. A saved login is not renewed, so this answers
+    while the authentication service or Cloud can't."""
+
+    if sign_in.cli_session is not None:
+        session = _require_cli_session_organization(sign_in.cli_session, organization)
+        return SignedIn(sign_in.api_url, session.organization_id, session.user_id)
+    if sign_in.login is not None:
+        saved = _require_login_for(sign_in.login.load(), api_url=sign_in.api_url)
+        return SignedIn(sign_in.api_url, organization or saved.organization_id, saved.user_id)
+    return SignedIn(sign_in.api_url, None, None)
 
 
 def member_client(*, timeout_seconds: float) -> CloudApiClient | None:
@@ -8591,12 +8668,7 @@ def _cli_session_client(
     """A client signed in with the CLI sign-in ``session``, which acts in its one Organization."""
 
     _require_cli_session_for(session, api_url=api_url)
-    if organization not in {None, session.organization_id}:
-        raise CloudAuthError(
-            "organization_unavailable",
-            f"This sign-in acts in Organization {terminal_safe(session.organization_id)} only, "
-            f"not {terminal_safe(str(organization))}.",
-        )
+    _require_cli_session_organization(session, organization)
 
     def ended(error: CloudApiError) -> Exception:
         # Cloud ended the sign-in (revoked, idle, or refused by the identity provider). It can't
@@ -8620,6 +8692,19 @@ def _cli_session_client(
         wake_read_timeout_seconds=_wake_read_timeout(arguments),
         ended_credential=ended,
     )
+
+
+def _require_cli_session_organization(session: CliSession, organization: str | None) -> CliSession:
+    """The CLI sign-in ``session``, which acts in its one Organization: ``organization`` is
+    refused when it names another."""
+
+    if organization not in {None, session.organization_id}:
+        raise CloudAuthError(
+            "organization_unavailable",
+            f"This sign-in acts in Organization {terminal_safe(session.organization_id)} only, "
+            f"not {terminal_safe(str(organization))}.",
+        )
+    return session
 
 
 def _login_client(
