@@ -134,6 +134,7 @@ controller's own bearer token, never the Developer dashboard login.
 | `CAYU_FORK_CONTROLLER_HOST_TOOLS` | Optional. Comma-separated host-tool allowance; the default is none. |
 | `CAYU_FORK_CONTROLLER_HOST_TOOL_RULE` | Optional. `effect_free_without_approval` to [allow tools by a rule](#allowing-tools-by-a-rule). Unset or empty means no rule. |
 | `CAYU_FORK_CONTROLLER_EXCLUDED_HOST_TOOLS` | Optional. Comma-separated tools the rule never admits. Needs `HOST_TOOL_RULE`. A name no agent registers is ignored. |
+| `CAYU_FORK_CONTROLLER_SIMULATE_HOST_TOOLS` | Optional. `true` or `false`; the default is `false`. `true` lets forks hold the agent's other tools as [simulated tools](#simulated-tools). |
 | `CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS` | Optional. `true` or `false`; the default is `false`. `true` needs the three cap variables below. |
 | `CAYU_FORK_CONTROLLER_FORK_BUDGET_USD` | The per-fork cap in US dollars, priced with Cayu's bundled price book plus the live prices of any Cayu Gateway the controller's agents run on, unless `CAYU_FORK_CONTROLLER_PRICE_BOOK` names a book. See [Running forks](#running-forks). |
 | `CAYU_FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS` | The cap's reservation: the most input tokens one model step may use. |
@@ -159,7 +160,8 @@ curl -H "Authorization: Bearer $token" http://127.0.0.1:8000/api/fork-controller
   characters.
 - Malformed configuration stops the server from starting: a missing required
   variable, any of these variables set without a name, an empty list entry, a
-  repeated or malformed digest, an unknown mode or `ALLOW_MODEL_RUNS` value,
+  repeated or malformed digest, an unknown mode, `ALLOW_MODEL_RUNS` or
+  `SIMULATE_HOST_TOOLS` value,
   `ALLOW_MODEL_RUNS=true` without all three cap variables, a malformed cap or
   total, `TOTAL_BUDGET_USD` or `PRICE_BOOK` without the cap variables,
   `TOTAL_BUDGET_EPOCH` without `TOTAL_BUDGET_USD` or blank, a price
@@ -1004,7 +1006,8 @@ rule:
   a call the model had proposed and the fork never ran is closed as refused,
   with one `tool.call.blocked` and no hook, whatever the tool's effect. It is
   never turned into an approval or an effect reconciliation nobody may settle,
-  and the fork continues with a fresh step. Forking again from the source
+  and the fork continues with a fresh step. A simulated call is closed with
+  them, not answered as simulated. Forking again from the source
   works whether or not the host restores anything. Before a restore, a host's
   `recover_incomplete_sessions` sweep that takes failed sessions closes such a
   call the same way, as refused with no hook, and leaves the fork
@@ -1018,7 +1021,10 @@ rule:
   no hook and no tool, live or in recovery. That holds for every call of every
   session in the lineage once the controller is no longer enrolled or may no
   longer run models, and for a host tool outside the allowance in a fork the
-  controller made.
+  controller made. A tool the fork
+  [simulates](#simulated-tools) is not refused this way while the controller
+  is enrolled with model runs: it runs nothing, and its call is answered as
+  simulated.
 
 A call already running when the host changes the allowance finishes. With an
 unchanged allowance nothing differs: a fork's ceiling holds only what the
@@ -1066,6 +1072,127 @@ theirs. So a child that is still running, or that its own wake continues, can
 call its agent's tools after the host has narrowed the allowance and the fork
 itself has been refused.
 
+### Simulated tools
+
+A host can also let a controller's forks hold the agent's other tools as
+simulated ones, so a fork offers the model the same tools the agent offers and
+still runs nothing outside its allowance:
+
+```python
+ForkController(
+    name="compass",
+    subjects=("svc:compass",),
+    agents=("finance-monthend",),
+    host_tool_rule=ForkHostToolRule.EFFECT_FREE_WITHOUT_APPROVAL,
+    simulate_host_tools=True,
+)
+```
+
+With `simulate_host_tools`, a fork may hold every tool its agent registers
+except tools that pause the session for a person or a timer (`ask_user`,
+`sleep_until`). A tool in the allowance runs for real, as above; every other one
+is simulated. A fork that omits its ceiling keeps all of its source's tools,
+split that way; an explicit ceiling may name any of them. A pausing tool
+outside the allowance is still refused, and a fork that reaches one in the
+allowance stops there (see [Gates in a controller's fork](#gates-in-a-controllers-fork)).
+
+A call to a simulated tool runs neither the tool nor any `before_tool_call` or
+`after_tool_call` hook, and the tool's policy is never asked (a policy can have
+effects of its own). What production would do is still decided, from what can
+be read without running anything:
+
+- A call production refuses before running it is refused the same way: a call
+  whose arguments don't match the tool's schema, and a call to a tool the
+  agent's policy always denies (its static policy coverage is `denied`). The
+  fork gets production's `tool.call.blocked` terminal, with the same result
+  text, decision and reason; only the policy's own metadata, which a static
+  reading can't reproduce, is left out. It is planned as denied, as production
+  plans it, so it adds no taint to the round's later calls.
+- Every other call is planned as allowed, so it never becomes an approval and
+  never stops the fork. The runtime records it (`tool.call.started`) and answers
+  it with the result "This call was recorded and not carried out: the tool is
+  simulated in this fork.", structured as
+  `{"status": "simulated", "source": "not_carried_out"}`.
+
+Every event of a simulated call is marked, so a reader can tell it from a real
+one and see what production would have done:
+
+- the start event and every terminal carry `"simulated": true`;
+- a terminal carries `simulated_by`, where its result came from:
+  `not_carried_out` for the fixed result, `blocked` for production's refusal. A
+  call the fork was cancelled before answering gets the ordinary interrupted
+  terminal, still marked `simulated`, with `simulated_by` `not_carried_out` (or
+  `blocked` for a call production refuses);
+- a terminal carries `policy_coverage`, the agent's policy for that tool read
+  statically: `allowed` (production runs it), `denied` (production refuses it;
+  the terminal is that refusal), `approval_required` (production would ask a
+  person first), or `conditional` or `unknown` (production decides each call, by
+  its arguments, taint or a policy Cayu can't read). For the last three the
+  simulated answer stands, and the coverage says that in production the call
+  would have waited for a person or a per-call decision.
+
+A simulated call's arguments are published by the tool's own rule, as for a
+call that ran, and controller reads carry these fields, so a controller can
+count a fork's simulated calls, and judge them, from its events. A simulated
+call taints the fork like the call it stands for, and counts for
+`RequireFinalTool` when its result is not an error.
+
+Which tools a fork simulates is fixed when the fork is created, in a
+runtime-owned record (`cayu:fork_simulated_tools`) written with the fork. A tool
+the fork's initial invocation narrows away (its `tool_capability_ceiling`) is
+neither held nor simulated: the fork's ceiling, its record and its profile
+all describe what the fork ends up with, so turning simulation on never changes
+whether such a request is accepted. No
+request can set, change or remove it, and a session without a controller's
+overlay record never simulates anything. A tool that later joins the allowance
+stays simulated in that fork, and a fork of a simulating fork keeps every tool
+its source simulated. Turning `simulate_host_tools` off revokes every fork that
+simulates a tool, even one whose simulated tools have since joined the
+allowance: its replay and resume through the controller entrance are refused,
+and so is a new fork of it.
+
+The simulated tools are part of the fork's execution profile: its effect
+authority records them, so the fork's profile differs from its source's only in
+its tools. A
+fork that keeps its source's profile (`inherit_parent`) needs no adoption, as
+with a narrower ceiling; a `current_child` fork is admitted by the built-in
+overlay adoption. A fork of a simulating fork that keeps its source's profile
+and simulates none of its tools (narrowed to real ones) carries the effect
+authority its source wrapped, which its source's record names, and its own
+record says so; it is accepted with simulation on exactly as with it off.
+Every other session, the agent's own included, keeps its profile byte for
+byte.
+
+After a crash, recovery answers a simulated call exactly as a live call is
+answered (one function decides both, with the same argument validation and
+policy coverage), since nothing ran: it never hands one to a person to
+reconcile, never replays it, and never pauses a round to ask about it, whatever
+the tool's declared effect. A recovery plan, such as the one a server runs at
+startup, offers automatic repair for it and still checks the round's real
+calls. The same holds in a round a wake continues (a fork
+that holds `sleep_until` for real), including when the process is lost inside
+it: a simulated call that started without an answer is answered again, never
+handed to manual recovery, which nobody can settle in a fork. A call the
+round's plan already refused (one the step didn't expose, or production
+refuses) keeps that refusal after a crash: it is never answered as simulated. As for any session,
+work a fork had in flight continues only under the profile it started with: a
+release that drops a tool the fork holds is profile drift, and recovery refuses
+it with an `ExecutionProfileMismatchError` until the tool is restored. Turning
+simulation off doesn't change how
+a round already in flight is recovered: its simulated calls keep their simulated
+answers and never run.
+
+With simulation on, the enrollment answer reports `"simulate_host_tools": true`,
+and each `agent_host_tools` entry lists `simulated_tools`: the agent's tools a
+fork may hold as simulated, sorted. A fork's request may name any tool in
+`host_tools` or `simulated_tools`. Without simulation both fields are left out,
+and their absence means no simulation.
+
+What simulation doesn't cover: a provider-hosted tool runs at the provider and
+still needs its type named in `host_tools`; a subagent the fork starts for real
+holds its own agent's tools under the host's usual rules; and a simulated write
+changes nothing, so a later real read won't see it.
+
 ## Gates in a controller's fork
 
 A fork runs under the host agent's tool policy, so a host tool in `host_tools`
@@ -1090,7 +1217,9 @@ The gate is the controller's, not a person's:
 
 So give a fork a gated tool only to see what the agent would propose. A tool
 whose call should run in the fork must be one the host's policy allows without
-approval.
+approval. With [simulated tools](#simulated-tools) a gated tool outside the allowance
+doesn't stop the fork: its calls are simulated, and their terminals say
+`policy_coverage` `approval_required`.
 
 A wake is the one continuation that needs no decision: a fork holding a
 `sleep_until` the host named in `host_tools` is continued by its wake. The

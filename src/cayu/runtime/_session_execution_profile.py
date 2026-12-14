@@ -21,6 +21,7 @@ from cayu.context.structured_output import (
 from cayu.context.thinking import ThinkingConfig, thinking_config_payload
 from cayu.execution_profiles import (
     ExecutionProfileIdentity,
+    _execution_profile_with_simulated_tools,
 )
 from cayu.providers.retry_policy import RetryPolicy, copy_retry_policy
 from cayu.runtime import _execution_profile_admission as execution_profile_admission
@@ -94,6 +95,7 @@ def _execution_profile_identity(
     tool_completion: ToolCompletionPolicy | None = None,
     tool_capability_ceiling: ToolCapabilityCeiling | None = None,
     runtime_identity: SessionRuntimeIdentity | None = None,
+    simulated_tools: frozenset[str] = frozenset(),
 ) -> ExecutionProfileIdentity:
     tool_completion = copy_tool_completion_policy(tool_completion)
     require_registered_completion_tools(tool_completion, registered_agent)
@@ -141,7 +143,7 @@ def _execution_profile_identity(
             agent_name=registered_agent.spec.name,
             causal_budget_id=causal_budget_id,
         )
-    return execution_profile_admission.resolve_execution_profile_identity(
+    profile = execution_profile_admission.resolve_execution_profile_identity(
         registered_agent=registered_agent,
         provider_name=provider_name,
         model=model,
@@ -188,3 +190,5 @@ def _execution_profile_identity(
             None if tool_capability_ceiling is None else tool_capability_ceiling.tool_names
         ),
     )
+    # A controller's fork that simulates tools has their effects taken away.
+    return _execution_profile_with_simulated_tools(profile, sorted(simulated_tools))

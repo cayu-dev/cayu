@@ -617,6 +617,7 @@ from cayu.sessions._execution_profile_checkpoint import (
     execution_profile_from_session_metadata,
     session_execution_profiles,
 )
+from cayu.sessions._fork_simulation import fork_simulated_tools
 from cayu.sessions._model_failover import ModelTarget
 from cayu.sessions._model_stage import (
     ModelCompletionManualRecoveryRequest,
@@ -6337,14 +6338,17 @@ class CayuApp(
         is, is allowed after one metadata lookup. In a controller's lineage,
         nothing runs once the controller is no longer enrolled or may no longer
         run models; a fork the controller made (it carries the overlay record)
-        is also held to its allowance. A malformed record or marker refuses.
+        is also held to its allowance, which a tool its own simulation record
+        names meets: that call never runs for real, it is simulated. A
+        malformed record or marker refuses.
         """
 
         if not session_metadata_in_fork_lineage(session.metadata):
             return True
         try:
             lineage = resolve_fork_lineage(session, None)
-        except ValueError:
+            simulated = fork_simulated_tools(session.metadata)
+        except (TypeError, ValueError):
             return False
         owner = lineage.owner() if lineage.settled else None
         return owner is None or self._agent_registry.fork_lineage_holds_tool(
@@ -6352,6 +6356,7 @@ class CayuApp(
             registered_agent,
             tool_name,
             own_fork=carries_fork_overlay(session.metadata),
+            simulated=simulated,
         )
 
     def resolve_run_model_target(self, request: RunRequest) -> ModelTarget:

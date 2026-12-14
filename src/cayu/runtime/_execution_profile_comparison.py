@@ -41,6 +41,7 @@ from cayu.runtime._execution_profile_continuation import (
     ExecutionProfileContinuation,
     _runtime_version,
 )
+from cayu.runtime._fork_simulation import session_simulated_tools
 from cayu.runtime._manual_recovery.effective_settings import recorded_pending_invocation_semantics
 from cayu.runtime._resume_configuration import (
     admitted_resume_configuration,
@@ -440,6 +441,7 @@ def _resume_candidate(
 
     def build(provider: runtime_records.RegisteredProvider, model: str) -> ExecutionProfileIdentity:
         candidate = _session_execution_profile._execution_profile_identity(
+            simulated_tools=session_simulated_tools(session),
             registered_agent=registered_agent,
             provider_name=provider.name,
             registered_provider=provider,

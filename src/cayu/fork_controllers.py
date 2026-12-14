@@ -17,7 +17,7 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from cayu._fork_controller_errors import ForkControllerDenied
 from cayu._fork_controller_reads import (
@@ -41,6 +41,7 @@ from cayu.budgets.base import (
 from cayu.budgets.pricing import PriceBook, default_price_book
 from cayu.mcp.tools import McpToolset
 from cayu.sessions._fork_controller_bounds import fork_lineage_admits
+from cayu.sessions._fork_simulation import fork_simulated_tools
 from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.fork_overlays import (
     ForkOverlay,
@@ -189,6 +190,12 @@ class ForkController:
     so the allowance follows every release without a list of names.
     ``excluded_host_tools`` narrows the rule and needs it; a name no agent
     registers is ignored, and a name ``host_tools`` also lists is refused.
+    ``simulate_host_tools`` is False by default. With it a fork may also hold
+    any other tool its agent registers, except tools that pause the session
+    (such as ``ask_user``): those tools are simulated. A call to one is answered
+    by the runtime without running the tool, its policy or its hooks, never
+    waits for a person, and is marked on its events. Which tools a fork
+    simulates is fixed when the fork is created.
     """
 
     name: str
@@ -205,6 +212,7 @@ class ForkController:
     total_budget_epoch: str | None = None
     host_tool_rule: ForkHostToolRule | None = None
     excluded_host_tools: tuple[str, ...] = ()
+    simulate_host_tools: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", validate_fork_controller_name(self.name, "name"))
@@ -220,6 +228,8 @@ class ForkController:
                 )
         if type(self.allow_model_runs) is not bool:
             raise TypeError("allow_model_runs must be a bool.")
+        if type(self.simulate_host_tools) is not bool:
+            raise TypeError("simulate_host_tools must be a bool.")
         if self.fork_budget_limit is not None:
             object.__setattr__(
                 self, "fork_budget_limit", _validated_fork_budget_limit(self.fork_budget_limit)
@@ -426,6 +436,10 @@ class ForkAgentHostTools(BaseModel):
     these, within the source session's own ceiling; a ceiling naming any other
     host tool is refused. ``by_rule`` are those the rule admits, empty without
     a rule. Provider-hosted tool types are not listed; they ride on the agent.
+    ``simulated_tools`` are the agent's other registered tools a fork may hold
+    as simulated when the controller is enrolled with ``simulate_host_tools``,
+    sorted; left out of a serialized answer without simulation. Tools that
+    pause the session are never simulated.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -433,6 +447,8 @@ class ForkAgentHostTools(BaseModel):
     agent: str
     host_tools: tuple[str, ...]
     by_rule: tuple[str, ...] = ()
+    # Absent without simulation, so the answer of a host that doesn't simulate is unchanged.
+    simulated_tools: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
 
 
 class ForkControllerEnrollment(BaseModel):
@@ -458,6 +474,7 @@ class ForkControllerEnrollment(BaseModel):
     host_tool_rule: ForkHostToolRule | None = None
     excluded_host_tools: tuple[str, ...] = ()
     agent_host_tools: tuple[ForkAgentHostTools, ...] = ()
+    simulate_host_tools: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -535,6 +552,7 @@ class ForkControllerAccess:
             host_tool_rule=controller.host_tool_rule,
             excluded_host_tools=controller.excluded_host_tools,
             agent_host_tools=tuple(self._agent_host_tools(agent) for agent in controller.agents),
+            simulate_host_tools=controller.simulate_host_tools,
         )
 
     def _agent_host_tools(self, agent_name: str) -> ForkAgentHostTools:
@@ -552,6 +570,7 @@ class ForkControllerAccess:
                 )
             ),
             by_rule=by_rule,
+            simulated_tools=fork_controller_simulatable_tools(controller, registered_agent),
         )
 
     def _agent_availability(self, agent_name: str) -> ForkAgentAvailability:
@@ -847,6 +866,7 @@ class ForkControllerAccess:
             self.__verified.controller,
             tool_capability_ceiling_from_session_metadata(session.metadata),
             registered_agent,
+            simulated=fork_simulated_tools(session.metadata),
         )
         request = request.model_copy(
             update={"profile_adoption": self._verified_adoption(request.profile_adoption)}
@@ -965,6 +985,7 @@ def require_fork_controller_session_tools(
         controller,
         tool_capability_ceiling_from_session_metadata(session.metadata),
         registered_agent,
+        simulated=fork_simulated_tools(session.metadata),
     )
 
 
@@ -972,6 +993,8 @@ def require_fork_controller_host_tools(
     controller: ForkController,
     ceiling: ToolCapabilityCeiling,
     registered_agent: RegisteredAgentState,
+    *,
+    simulated: frozenset[str] = frozenset(),
 ) -> None:
     """Fail closed when a fork's durable ceiling names a host tool outside the allowance.
 
@@ -979,12 +1002,75 @@ def require_fork_controller_host_tools(
     serve. A name the agent no longer registers cannot run, so it is not one.
     The allowance is evaluated now, so a tool the rule stops admitting in a
     later release is revoked exactly like a name removed from ``host_tools``.
+    A tool the fork simulates (``simulated``, from its record) is admitted only
+    while the controller is still enrolled with ``simulate_host_tools``; a fork
+    with a simulated tool is refused once it isn't.
     """
 
-    allowed = fork_controller_host_tool_allowance(controller, registered_agent)
+    if simulated and not controller.simulate_host_tools:
+        # Even a simulated tool that has since joined the allowance stays simulated
+        # in this fork, so turning simulation off revokes the fork itself.
+        raise ForkControllerDenied("The host no longer lets this controller simulate tools.")
+    allowed = fork_controller_host_tool_allowance(controller, registered_agent) | simulated
     if any(name in registered_agent.tools and name not in allowed for name in ceiling.tool_names):
         raise ForkControllerDenied(_revoked_host_tools_message(ceiling, registered_agent, allowed))
     require_fork_controller_hosted_tools(controller, registered_agent)
+
+
+def fork_controller_simulatable_tools(
+    controller: ForkController,
+    registered_agent: RegisteredAgentState,
+) -> tuple[str, ...]:
+    """The agent's tools a fork may hold as simulated, sorted; empty without simulation.
+
+    Every registered tool outside the allowance, except the controller's own
+    served tools and tools that pause the session for a person or a timer,
+    which a fork can't simulate an answer to.
+    """
+
+    if not controller.simulate_host_tools:
+        return ()
+    allowed = fork_controller_host_tool_allowance(controller, registered_agent)
+    served = registered_agent.fork_controller_tool_names
+    return tuple(
+        sorted(
+            name
+            for name, registered in registered_agent.tools.items()
+            if name not in allowed
+            and name not in served
+            and not tool_pauses_session(registered.tool)
+        )
+    )
+
+
+def fork_controller_simulated_tools(
+    controller: ForkController,
+    ceiling: ToolCapabilityCeiling,
+    registered_agent: RegisteredAgentState,
+    *,
+    source_simulated: frozenset[str],
+) -> tuple[str, ...]:
+    """The tools a new fork with ``ceiling`` simulates, sorted.
+
+    Its ceiling's tools outside the allowance, and every tool its source
+    simulated that the ceiling still holds: a lineage never turns a simulated
+    tool real, even after the tool becomes allowed or simulation is turned off.
+    """
+
+    if not controller.simulate_host_tools and source_simulated:
+        # Read from the source's own record, not the new ceiling (which the
+        # allowance may already have stripped of every simulated name): a
+        # simulating source is revoked once simulation is off, so no new fork
+        # of it is made, whatever it asks for, as its resume is refused.
+        raise ForkControllerDenied("The host no longer lets this controller simulate tools.")
+    simulatable = set(fork_controller_simulatable_tools(controller, registered_agent))
+    return tuple(
+        sorted(
+            name
+            for name in ceiling.tool_names
+            if name in registered_agent.tools and (name in simulatable or name in source_simulated)
+        )
+    )
 
 
 def require_fork_controller_model_runs(controller: ForkController) -> None:
@@ -1176,9 +1262,9 @@ def require_requested_fork_controller_host_tools(
     """
 
     allowed: set[str] = {*controller.host_tools, *controller.served_tool_names}
-    if controller.host_tool_rule is not None:
-        for registered_agent in registered_agents:
-            allowed.update(fork_controller_rule_host_tools(controller, registered_agent))
+    for registered_agent in registered_agents:
+        allowed.update(fork_controller_rule_host_tools(controller, registered_agent))
+        allowed.update(fork_controller_simulatable_tools(controller, registered_agent))
     if any(
         name not in allowed
         for ceiling in requested
@@ -1193,9 +1279,14 @@ def fork_controller_host_tool_ceiling(
     ceiling: ToolCapabilityCeiling,
     registered_agent: RegisteredAgentState,
 ) -> ToolCapabilityCeiling:
-    """Narrow a resolved child ceiling to the agent's allowance plus the controller's tools."""
+    """Narrow a resolved child ceiling to the agent's allowance plus the controller's tools.
 
-    allowed = fork_controller_host_tool_allowance(controller, registered_agent)
+    With ``simulate_host_tools`` the tools a fork may hold as simulated stay too.
+    """
+
+    allowed = fork_controller_host_tool_allowance(controller, registered_agent) | frozenset(
+        fork_controller_simulatable_tools(controller, registered_agent)
+    )
     return ToolCapabilityCeiling(
         tool_names=tuple(name for name in ceiling.tool_names if name in allowed)
     )

@@ -756,6 +756,7 @@ FORK_CONTROLLER_HOST_TOOLS_VARIABLE = "CAYU_FORK_CONTROLLER_HOST_TOOLS"
 FORK_CONTROLLER_HOST_TOOL_RULE_VARIABLE = "CAYU_FORK_CONTROLLER_HOST_TOOL_RULE"
 FORK_CONTROLLER_EXCLUDED_HOST_TOOLS_VARIABLE = "CAYU_FORK_CONTROLLER_EXCLUDED_HOST_TOOLS"
 FORK_CONTROLLER_ALLOW_MODEL_RUNS_VARIABLE = "CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS"
+FORK_CONTROLLER_SIMULATE_HOST_TOOLS_VARIABLE = "CAYU_FORK_CONTROLLER_SIMULATE_HOST_TOOLS"
 FORK_CONTROLLER_FORK_BUDGET_USD_VARIABLE = "CAYU_FORK_CONTROLLER_FORK_BUDGET_USD"
 FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS_VARIABLE = (
     "CAYU_FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS"
@@ -781,6 +782,7 @@ FORK_CONTROLLER_ENVIRONMENT_VARIABLES = (
     FORK_CONTROLLER_HOST_TOOL_RULE_VARIABLE,
     FORK_CONTROLLER_EXCLUDED_HOST_TOOLS_VARIABLE,
     FORK_CONTROLLER_ALLOW_MODEL_RUNS_VARIABLE,
+    FORK_CONTROLLER_SIMULATE_HOST_TOOLS_VARIABLE,
     *_FORK_BUDGET_VARIABLES,
     FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE,
     FORK_CONTROLLER_TOTAL_BUDGET_EPOCH_VARIABLE,
@@ -919,8 +921,9 @@ def fork_controller_from_environment(
     ``_HOST_TOOLS`` (comma-separated, default none), ``_HOST_TOOL_RULE``
     (``effect_free_without_approval``; unset or empty is no rule),
     ``_EXCLUDED_HOST_TOOLS`` (comma-separated names the rule never admits; it
-    needs the rule) and ``_ALLOW_MODEL_RUNS``
-    (``true`` or ``false``, default ``false``) are optional. ``_ALLOW_MODEL_RUNS=true``
+    needs the rule), ``_SIMULATE_HOST_TOOLS`` (``true`` or ``false``, default
+    ``false``: forks may hold the agent's other tools as simulated) and
+    ``_ALLOW_MODEL_RUNS`` (``true`` or ``false``, default ``false``) are optional. ``_ALLOW_MODEL_RUNS=true``
     needs the per-fork cap: ``_FORK_BUDGET_USD`` and the reservation's
     ``_FORK_RESERVATION_INPUT_TOKENS`` and ``_FORK_RESERVATION_OUTPUT_TOKENS``.
     The caps are priced with Cayu's bundled price book, or with the book at the
@@ -982,6 +985,9 @@ def fork_controller_from_environment(
     allow_model_runs = configured.get(FORK_CONTROLLER_ALLOW_MODEL_RUNS_VARIABLE, "false")
     if allow_model_runs not in {"true", "false"}:
         raise ValueError(f"{FORK_CONTROLLER_ALLOW_MODEL_RUNS_VARIABLE} must be true or false.")
+    simulate_host_tools = configured.get(FORK_CONTROLLER_SIMULATE_HOST_TOOLS_VARIABLE, "false")
+    if simulate_host_tools not in {"true", "false"}:
+        raise ValueError(f"{FORK_CONTROLLER_SIMULATE_HOST_TOOLS_VARIABLE} must be true or false.")
     mode = configured.get(FORK_CONTROLLER_MODE_VARIABLE, ForkControllerMode.OBSERVE.value)
     if mode not in {item.value for item in ForkControllerMode}:
         raise ValueError(f"{FORK_CONTROLLER_MODE_VARIABLE} must be 'observe'.")
@@ -998,6 +1004,7 @@ def fork_controller_from_environment(
             excluded_host_tools=excluded_host_tools,
             mode=ForkControllerMode(mode),
             allow_model_runs=allow_model_runs == "true",
+            simulate_host_tools=simulate_host_tools == "true",
             fork_budget_limit=fork_budget_limit,
             total_budget_limit=_environment_total_budget_limit(configured, fork_budget_limit),
             total_budget_epoch=_environment_total_budget_epoch(configured),
@@ -1125,6 +1132,7 @@ __all__ = [
     "FORK_CONTROLLER_MODE_VARIABLE",
     "FORK_CONTROLLER_NAME_VARIABLE",
     "FORK_CONTROLLER_PRICE_BOOK_VARIABLE",
+    "FORK_CONTROLLER_SIMULATE_HOST_TOOLS_VARIABLE",
     "FORK_CONTROLLER_TOKENS_VARIABLE",
     "FORK_CONTROLLER_TOKEN_SHA256_VARIABLE",
     "FORK_CONTROLLER_TOTAL_BUDGET_EPOCH_VARIABLE",

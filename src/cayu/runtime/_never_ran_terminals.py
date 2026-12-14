@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from cayu.events import Event, EventType
 from cayu.runtime._fork_refusals import FORK_ALLOWANCE_BLOCKED_BY
+from cayu.runtime._fork_simulation import is_simulated_terminal
 
 #: ``tool.call.blocked`` sources that refuse a call before it runs.
 _NEVER_RAN_BLOCKED_BY = frozenset({"tool_exposure", FORK_ALLOWANCE_BLOCKED_BY})
@@ -19,8 +20,13 @@ _NEVER_RAN_FAILED_BLOCKED_BY = frozenset(
 
 
 def terminal_never_ran(event: Event) -> bool:
-    """Whether ``event`` is the terminal of a call refused before it ran: its hooks are done."""
+    """Whether ``event`` is the terminal of a call refused before it ran: its hooks are done.
 
+    A simulated call's terminal is one too, whatever its answer: nothing ran.
+    """
+
+    if is_simulated_terminal(event):
+        return True
     blocked_by = event.payload.get("blocked_by")
     if event.type is EventType.TOOL_CALL_BLOCKED:
         return blocked_by in _NEVER_RAN_BLOCKED_BY

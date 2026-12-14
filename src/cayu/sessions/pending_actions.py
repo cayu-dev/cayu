@@ -115,8 +115,9 @@ _PENDING_ACTION_EVENT_PAYLOAD_KEYS: dict[str, frozenset[str]] = {
         }
     )
     | _TOOL_ROUND_IDENTITY_PAYLOAD_KEYS,
+    # ``simulated``: a simulated call's start, which recovery answers itself.
     "tool.call.started": _TOOL_EVENT_EVIDENCE_PAYLOAD_KEYS
-    | frozenset({"arguments", "arguments_state"}),
+    | frozenset({"arguments", "arguments_state", "simulated"}),
     "tool.call.completed": _TOOL_EVENT_EVIDENCE_PAYLOAD_KEYS,
     "tool.call.failed": _TOOL_EVENT_EVIDENCE_PAYLOAD_KEYS,
     "tool.call.blocked": _TOOL_EVENT_EVIDENCE_PAYLOAD_KEYS,
@@ -1273,10 +1274,9 @@ def _tool_round_manual_recovery_action(
     evidence = _pending_tool_round_evidence(records_desc, pending_round)
     if evidence.scope_conflicting:
         return None
+    unresolved_ids = _unresolved_real_starts(records_desc, pending_round, evidence)
     unresolved_calls = [
-        call
-        for call in pending_round.tool_calls
-        if call.tool_call_id in evidence.started_without_terminal_ids
+        call for call in pending_round.tool_calls if call.tool_call_id in unresolved_ids
     ]
     if not unresolved_calls:
         return None
@@ -1724,6 +1724,27 @@ def _delegated_action_from_records(
     return None
 
 
+def _unresolved_real_starts(
+    records_desc: list[EventRecord],
+    pending_round: pending_rounds.PendingToolRound,
+    evidence: tool_call_evidence.ToolCallEvidenceLedger,
+) -> frozenset[str]:
+    """Started calls with no terminal, less simulated ones.
+
+    A simulated call ran nothing: recovery answers it without a person, so its
+    start without a terminal is no unknown effect.
+    """
+
+    simulated = {
+        record.event.payload.get("tool_call_id")
+        for record in records_desc
+        if record.event.type == EventType.TOOL_CALL_STARTED
+        and record.event.payload.get("simulated") is True
+        and pending_action_event_matches_tool_round(record.event, pending_round)
+    }
+    return frozenset(evidence.started_without_terminal_ids) - simulated
+
+
 def pending_action_source_is_invalid(
     session: PendingActionSession,
     checkpoint: dict[str, Any] | None,
@@ -1774,7 +1795,7 @@ def pending_action_source_is_invalid(
         evidence = _pending_tool_round_evidence(records_desc, evidence_round)
         if evidence.scope_conflicting:
             return True
-        if evidence.started_without_terminal_ids:
+        if _unresolved_real_starts(records_desc, evidence_round, evidence):
             if action is not None and action.kind is PendingActionKind.WAKE:
                 # A woken round that died inside a tool still waits on its wake
                 # (projected from this checkpoint): the next attempt settles it as

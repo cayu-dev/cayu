@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from enum import StrEnum
 from functools import lru_cache
 from hashlib import sha256
@@ -1488,15 +1488,111 @@ def execution_profile_with_tool_capability_ceiling(
     projection grants neither tool access nor permission to adopt a profile.
     """
 
+    component = direct_tool_capability_ceiling_component(tool_names)
+    return _execution_profile_with_candidate_components(profile, lambda _candidate: component)
+
+
+def _simulated_effect_authority_component(
+    effect_authority_fingerprint: str, tool_names: Iterable[str]
+) -> ExecutionProfileComponentIdentity:
+    """The effect authority of a fork that simulates ``tool_names``: the wrapped one, narrowed.
+
+    Built from the wrapped component's fingerprint alone, so a fork that keeps
+    its source's profile can be given it without the source's material.
+    """
+
+    return _available_component(
+        ExecutionProfileComponentClass.EFFECT_AUTHORITY,
+        ExecutionProfileIdentityStrength.STRUCTURAL,
+        {
+            "kind": "cayu:fork-simulated-tools",
+            "version": 1,
+            "effect_authority": effect_authority_fingerprint,
+            "simulated_tools": sorted(tool_names),
+        },
+    )
+
+
+def _execution_profile_with_simulated_tools(
+    profile: ExecutionProfileIdentity,
+    tool_names: Iterable[str],
+    *,
+    effect_authority_fingerprint: str | None = None,
+) -> ExecutionProfileIdentity:
+    """Wrap each candidate's effect authority with the tools a fork simulates.
+
+    Without ``tool_names`` the profile is returned unchanged, so every session
+    that simulates nothing keeps its identity byte for byte. By default each
+    candidate's own effect authority is wrapped; a fork that keeps a simulating
+    source's profile passes the fingerprint that source wrapped instead.
+    """
+
+    names = tuple(tool_names)
+    if not names:
+        return profile
+
+    def wrapped(candidate: ExecutionProfileIdentity) -> ExecutionProfileComponentIdentity:
+        fingerprint = (
+            candidate.component(ExecutionProfileComponentClass.EFFECT_AUTHORITY).fingerprint
+            if effect_authority_fingerprint is None
+            else effect_authority_fingerprint
+        )
+        if fingerprint is None:
+            raise ValueError("A simulating fork needs an available effect authority.")
+        return _simulated_effect_authority_component(fingerprint, names)
+
+    return _execution_profile_with_candidate_components(profile, wrapped)
+
+
+def _execution_profile_with_effect_authority(
+    profile: ExecutionProfileIdentity, effect_authority_fingerprint: str
+) -> ExecutionProfileIdentity:
+    """A simulating source's profile with its effect authority unwrapped.
+
+    For a fork that keeps its simulating source's profile and simulates none of
+    its tools: every candidate carries the component its source wrapped, which
+    the source's simulation record names. Refused when the source's candidates
+    wrapped different components, which one fingerprint can't restore.
+    """
+
     profile = ExecutionProfileIdentity.model_validate(
         revalidate_model_input(profile, ExecutionProfileIdentity)
     )
-    component = direct_tool_capability_ceiling_component(tool_names)
+    binding = profile.model_failover
+    candidates = () if binding is None else binding.candidate_profiles
+    wrapped = {
+        candidate.as_profile().component(ExecutionProfileComponentClass.EFFECT_AUTHORITY)
+        for candidate in candidates
+    } | {profile.component(ExecutionProfileComponentClass.EFFECT_AUTHORITY)}
+    if len(wrapped) != 1:
+        raise ValueError(
+            "A fork of a simulating fork whose model candidates differ in their effects "
+            "and simulates none of its tools requires "
+            "execution_profile_selection='current_child' with profile_adoption."
+        )
+    component = ExecutionProfileComponentIdentity(
+        component_class=ExecutionProfileComponentClass.EFFECT_AUTHORITY,
+        strength=ExecutionProfileIdentityStrength.STRUCTURAL,
+        availability=ExecutionProfileIdentityAvailability.AVAILABLE,
+        fingerprint=effect_authority_fingerprint,
+    )
+    return _execution_profile_with_candidate_components(profile, lambda _candidate: component)
+
+
+def _execution_profile_with_candidate_components(
+    profile: ExecutionProfileIdentity,
+    component_for: Callable[[ExecutionProfileIdentity], ExecutionProfileComponentIdentity],
+) -> ExecutionProfileIdentity:
+    """Replace one structural component in the profile and in every frozen candidate."""
+
+    profile = ExecutionProfileIdentity.model_validate(
+        revalidate_model_input(profile, ExecutionProfileIdentity)
+    )
     binding = profile.model_failover
     if binding is None:
-        return execution_profile_with_component(profile, component)
+        return execution_profile_with_component(profile, component_for(profile))
     profiles = tuple(
-        execution_profile_with_component(item.as_profile(), component)
+        execution_profile_with_component(item.as_profile(), component_for(item.as_profile()))
         for item in binding.candidate_profiles
     )
     plan = ModelFailoverPlan(

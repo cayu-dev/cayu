@@ -929,6 +929,7 @@ class ApplicationAgentRegistry:
         tool_name: str,
         *,
         own_fork: bool,
+        simulated: frozenset[str] = frozenset(),
     ) -> bool:
         """Whether a session of ``owner``'s lineage may run ``tool_name`` for real now.
 
@@ -937,6 +938,10 @@ class ApplicationAgentRegistry:
         step already, and this stops the calls left in a round too. A fork the
         controller made (``own_fork``) is also held to the allowance for its
         agent. A session created under a fork keeps its own agent's ceiling.
+        A tool that fork simulates (``simulated``, from its record) is held: it
+        runs nothing, and its call is answered as simulated. It stays so once
+        simulation is turned off, which revokes the fork at its next step, so
+        a call left in a round is answered as recovery answers it.
         """
         controller = self._fork_controllers.get(owner)
         if (
@@ -947,7 +952,7 @@ class ApplicationAgentRegistry:
             or (own_fork and registered_agent.policy_agent_name not in controller.agents)
         ):
             return False
-        if not own_fork or tool_name not in registered_agent.tools:
+        if not own_fork or tool_name not in registered_agent.tools or tool_name in simulated:
             return True
         return tool_name in self._fork_allowance(controller, registered_agent)
 

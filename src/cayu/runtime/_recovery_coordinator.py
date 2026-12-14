@@ -194,6 +194,7 @@ from cayu.runtime._foreground_gate_continuation import ForegroundGatePolicyOwner
 from cayu.runtime._fork_refusals import (
     is_fork_refusal,
 )
+from cayu.runtime._fork_simulation import simulated_call, simulated_in
 from cayu.runtime._fork_workspaces import scoped_event_stream
 from cayu.runtime._incomplete_session_recovery import (
     IncompleteSessionRecovery,
@@ -4188,15 +4189,21 @@ class RecoveryCoordinator:
             resume_events.extend(native_events)
             for native_event in native_events:
                 yield native_event
+            # Simulated calls that started before a crash are answered again,
+            # once: their start is already recorded.
+            started_again: set[str] = set()
             recorded_outcomes = approval_support.recorded_round_tool_outcomes(
                 events=resume_events,
                 pending_calls=pending.tool_calls,
                 input_id=pending.input_id,
                 tool_round_identity=tool_round_identity,
                 staged_terminals=pending.staged_terminals,
+                answered_by_runtime=simulated_in(session, registered_agent),
+                started_again=started_again,
             )
             restarted_staged_ids = await round_owner.fence_restarted_continuation(
                 recorded_ids=set(recorded_outcomes),
+                planned_calls=pending.tool_calls,
                 resume_undispatched_siblings=(
                     foreground_gate is not None and pause_secret_resolution_scope == "static"
                 ),
@@ -4344,6 +4351,9 @@ class RecoveryCoordinator:
                     policy_evidence is ToolPolicyEvidence.AUTHORITATIVE
                     and policy_result is not None
                     and policy_result.decision == ToolPolicyDecision.DENY
+                    # ``execute`` answers a simulated call's planned DENY itself:
+                    # marked, as production refuses it, and with no hook.
+                    and simulated_call(session, registered_agent, tool_call) is None
                 ):
                     await round_owner.record_continuation_scope(tool_call.id)
                     public_policy_result = approval_support.public_policy_denial_result(
@@ -4433,6 +4443,7 @@ class RecoveryCoordinator:
                     policy_result=policy_result,
                     model_step=pending.model_step,
                     taint_labels=call_taint_labels,
+                    emit_started=tool_call.id not in started_again,
                 ):
                     yield event
                     if outcome is not None:
@@ -4988,6 +4999,7 @@ class RecoveryCoordinator:
                     events=approval_events,
                     approval=pending_approval,
                     staged_terminals=publication_round.staged_terminals,
+                    answered_by_runtime=simulated_in(session, registered_agent),
                 )
             except approval_support.ToolApprovalManualRecoveryRequired:
                 # An exact native child may settle this missing outcome below.
@@ -5067,10 +5079,13 @@ class RecoveryCoordinator:
             approval_events.extend(native_events)
             for native_event in native_events:
                 yield native_event
+            approval_started_again: set[str] = set()
             recorded_outcomes = approval_support.recorded_tool_outcomes(
                 events=approval_events,
                 approval=pending_approval,
                 staged_terminals=publication_round.staged_terminals,
+                answered_by_runtime=simulated_in(session, registered_agent),
+                started_again=approval_started_again,
             )
             terminal_outcomes_cover_round = set(recorded_outcomes) == {
                 pending_call.tool_call_id
@@ -5315,6 +5330,7 @@ class RecoveryCoordinator:
 
             restarted_staged_ids = await round_owner.fence_restarted_continuation(
                 recorded_ids=set(recorded_outcomes),
+                planned_calls=pending_round_tool_calls,
                 resume_undispatched_siblings=(
                     foreground_gate is not None and pause_secret_resolution_scope == "static"
                 ),
@@ -5377,6 +5393,9 @@ class RecoveryCoordinator:
                     policy_evidence is ToolPolicyEvidence.AUTHORITATIVE
                     and policy_result is not None
                     and policy_result.decision == ToolPolicyDecision.DENY
+                    # ``execute`` answers a simulated call's planned DENY itself:
+                    # marked, as production refuses it, and with no hook.
+                    and simulated_call(session, registered_agent, tool_call) is None
                 ):
                     await round_owner.record_continuation_scope(tool_call.id)
                     public_policy_result = approval_support.public_policy_denial_result(
@@ -5549,6 +5568,7 @@ class RecoveryCoordinator:
                     ),
                     model_step=publication_round.model_step,
                     taint_labels=call_taint_labels,
+                    emit_started=tool_call.id not in approval_started_again,
                 ):
                     yield event
                     if outcome is not None:

@@ -1785,6 +1785,8 @@ class ToolInvocationAdmission:
             durable_call = durable_by_id.get(tool_call.id)
             policy_result: ToolPolicyResult | None
             policy_evidence: ToolPolicyEvidence
+            # A simulated call is planned as any other: its durable decision, or
+            # none, which a fork refuses below like every orphaned call.
             if durable_call is not None and durable_call.policy_decision in recognized_decisions:
                 restored = approval_support.policy_result_from_pending_tool_call(durable_call)
                 if restored is None:

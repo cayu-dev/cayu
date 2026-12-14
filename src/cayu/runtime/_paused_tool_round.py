@@ -208,7 +208,9 @@ class PausedToolRound:
         taint_labels: frozenset[str] | None,
         policy_result: ToolPolicyResult | None = None,
         approved_arguments: dict[str, Any] | None = None,
+        emit_started: bool = True,
     ) -> AsyncIterator[tuple[Event, runtime_records.ToolCallOutcome | None]]:
+        """Dispatch one call; ``emit_started`` is False for a call whose start is recorded."""
         return self.round.timed_continuation_dispatch(
             self.invocation.execute(
                 session=self.session,
@@ -246,6 +248,7 @@ class PausedToolRound:
                 if isinstance(self.pause, UserInputRoundPause)
                 else None,
                 approved_arguments=approved_arguments,
+                emit_started=emit_started,
             )
         )
 

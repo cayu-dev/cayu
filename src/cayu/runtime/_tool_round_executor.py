@@ -120,6 +120,7 @@ from cayu.runtime._event_writer import RuntimeEventWriter
 from cayu.runtime._fork_refusals import (
     fork_allowance_refusal,
 )
+from cayu.runtime._fork_simulation import simulated_call, simulated_policy_result
 from cayu.runtime._interruption_coordinator import (
     _INTERRUPTION_TYPE_OPERATOR_REQUESTED,
     _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
@@ -474,15 +475,21 @@ class ToolRoundExecutor:
                     )
                 )
                 continue
-
-            policy_result = await self.invocation.admission.authorize(
-                session=session,
-                registered_agent=registered_agent,
-                registered_environment=registered_environment,
-                tool_call=tool_call,
-                request_metadata=request_metadata,
-                taint_labels=taint_labels,
-                tool_round_id=tool_round_id,
+            # A simulated call runs nothing, so its policy and no person are
+            # asked; a tool the policy always denies is planned as denied.
+            simulated = simulated_call(session, registered_agent, tool_call)
+            policy_result = (
+                simulated_policy_result(simulated)
+                if simulated is not None
+                else await self.invocation.admission.authorize(
+                    session=session,
+                    registered_agent=registered_agent,
+                    registered_environment=registered_environment,
+                    tool_call=tool_call,
+                    request_metadata=request_metadata,
+                    taint_labels=taint_labels,
+                    tool_round_id=tool_round_id,
+                )
             )
             policy_outcomes.append(
                 runtime_records.ToolCallPolicyOutcome(

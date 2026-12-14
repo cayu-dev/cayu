@@ -37,6 +37,7 @@ from cayu.sessions._execution_profile_checkpoint import (
     EXECUTION_PROFILE_METADATA_KEY,
     execution_profile_session_metadata,
 )
+from cayu.sessions._fork_simulation import FORK_SIMULATED_TOOLS_METADATA_KEY
 from cayu.sessions._run_identity import (
     EVAL_TRIAL_METADATA_KEY,
     ISOLATED_WORKSPACE_METADATA_KEY,
@@ -183,6 +184,8 @@ def session_metadata_for_creation(
         )
     if FORK_LINEAGE_METADATA_KEY in copied:
         raise ValueError("Session metadata contains runtime-owned fork-lineage authority.")
+    if FORK_SIMULATED_TOOLS_METADATA_KEY in copied:
+        raise ValueError("Session metadata contains runtime-owned fork-simulation authority.")
     if RUN_LINEAGE_METADATA_KEY in copied:
         raise ValueError("Session metadata contains runtime-owned run-lineage authority.")
     if EVAL_TRIAL_METADATA_KEY in copied:

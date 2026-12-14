@@ -81,6 +81,12 @@ from cayu.runtime._fork_refusals import (
     FORK_ALLOWANCE_REFUSAL,
     is_fork_refusal,
 )
+from cayu.runtime._fork_simulation import (
+    SIMULATED_FIELD,
+    simulated_call,
+    simulated_refusal,
+    simulated_tool_result,
+)
 from cayu.runtime._invocation_lifecycle import InvocationContext
 from cayu.runtime._phase_timing import timed_phase
 from cayu.runtime._run_limits import (
@@ -679,6 +685,9 @@ class ToolInvocation:
         argument_error = _registered_tool_argument_error(
             registered_tool, execution_tool_call.arguments
         )
+        # A controller's fork may simulate this tool: answered here, before its
+        # policy, hooks and body, by the runtime-owned record fixed with the fork.
+        simulated = simulated_call(session, registered_agent, tool_call)
         if emit_started and argument_error is None:
             payload: dict[str, Any] = {
                 "tool_call_id": tool_call.id,
@@ -699,6 +708,8 @@ class ToolInvocation:
             }
             if registered_tool is not None:
                 payload["effect"] = registered_tool.effect.value
+            if simulated is not None:
+                payload[SIMULATED_FIELD] = True
             if approval_id is not None:
                 payload["approval_id"] = approval_id
             if input_id is not None:
@@ -882,6 +893,92 @@ class ToolInvocation:
                 yield event
             return
 
+        if simulated is not None:
+            # Answered here, before policy, hooks and the tool. A call production
+            # refuses before running (planned DENY, invalid arguments, a denied
+            # tool) gets production's blocked terminal; any other, the simulated
+            # result. Either way no hook runs: a hook may act.
+            publication_snapshot = await publication.static_scope()
+            refusal = (
+                policy_result
+                if policy_result is not None and policy_result.decision == ToolPolicyDecision.DENY
+                else simulated.refusal
+            )
+            argument_projection = None
+            if refusal is not None:
+                simulated_result, terminal_fields = simulated_refusal(
+                    simulated,
+                    refusal,
+                    tool_name=tool_call.name,
+                    registered_tool=registered_tool,
+                    secret_resolution_scope=policy_output_secret_resolution_scope,
+                )
+                event_type = EventType.TOOL_CALL_BLOCKED
+                if (
+                    refusal.metadata.get("reason") == "invalid_arguments"
+                    and policy_output_secret_resolution_scope == "static"
+                    and registered_tool.publish_arguments
+                ):
+                    argument_projection = tool_argument_publication.finalized_argument_projection(
+                        tool_call.arguments,
+                        redactor=invocation_redactor,
+                        scope_finalized=True,
+                    )
+            else:
+                simulated_result, source = simulated_tool_result()
+                terminal_fields = simulated.fields(source)
+                event_type = (
+                    EventType.TOOL_CALL_FAILED
+                    if simulated_result.is_error
+                    else EventType.TOOL_CALL_COMPLETED
+                )
+                if (
+                    policy_output_secret_resolution_scope == "static"
+                    and registered_tool.publish_arguments
+                    and not publish_arguments_as_unavailable
+                ):
+                    argument_projection = tool_argument_publication.finalized_argument_projection(
+                        tool_call.arguments,
+                        redactor=invocation_redactor,
+                        scope_finalized=True,
+                    )
+            payload = {
+                "tool_call_id": tool_call.id,
+                "idempotency_key": idempotency_key,
+                **terminal_fields,
+                "result": simulated_result.model_dump(),
+                **identity_payload,
+            }
+            if approval_id is not None:
+                payload["approval_id"] = approval_id
+            if input_id is not None:
+                payload["input_id"] = input_id
+            async for event in self.terminals.publish_result(
+                event=Event(
+                    type=event_type,
+                    session_id=session.id,
+                    agent_name=registered_agent.spec.name,
+                    environment_name=environment_name,
+                    tool_name=tool_call.name,
+                    payload=payload,
+                ),
+                session=session,
+                registered_agent=registered_agent,
+                registered_environment=registered_environment,
+                tool_call=tool_call,
+                result=simulated_result,
+                task_id=task_id,
+                execution_profile=execution_profile,
+                invocation_context=invocation_context,
+                redactor=invocation_redactor,
+                output_redactor=provisional_output_redactor,
+                deferred_terminal_stager=deferred_terminal_stager,
+                argument_projection=argument_projection,
+                hooks_already_completed=True,
+                publication_snapshot=publication_snapshot,
+            ):
+                yield event
+            return
         if argument_error is not None:
             # Approval of an older malformed call cannot bypass current input validation.
             check_policy = True

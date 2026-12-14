@@ -64,6 +64,7 @@ from cayu.session_metadata import (
 from cayu.sessions import records as session_record_rules
 from cayu.sessions import transcript_input as session_transcript_input
 from cayu.sessions._execution_profile_checkpoint import EXECUTION_PROFILE_METADATA_KEY
+from cayu.sessions._fork_simulation import FORK_SIMULATED_TOOLS_METADATA_KEY
 from cayu.sessions._model_failover import (
     MODEL_TARGET_PROJECTION_METADATA_KEY,
     ModelFailoverPolicy,
@@ -457,6 +458,7 @@ class RunRequest(BaseModel):
                     FORK_EXECUTION_PROFILE_METADATA_KEY,
                     FORK_OVERLAY_METADATA_KEY,
                     FORK_LINEAGE_METADATA_KEY,
+                    FORK_SIMULATED_TOOLS_METADATA_KEY,
                     RUN_LINEAGE_METADATA_KEY,
                     EVAL_TRIAL_METADATA_KEY,
                     ISOLATED_WORKSPACE_METADATA_KEY,
@@ -488,6 +490,8 @@ class RunRequest(BaseModel):
                 authority_name = "fork-overlay authority"
             elif reserved_key == FORK_LINEAGE_METADATA_KEY:
                 authority_name = "fork-lineage authority"
+            elif reserved_key == FORK_SIMULATED_TOOLS_METADATA_KEY:
+                authority_name = "fork-simulation authority"
             elif reserved_key == RUN_LINEAGE_METADATA_KEY:
                 authority_name = "run-lineage authority"
             elif reserved_key == EVAL_TRIAL_METADATA_KEY:
@@ -971,6 +975,7 @@ class ForkSessionRequest(BaseModel):
             FORK_SOURCE_SNAPSHOT_METADATA_KEY: "fork-source authority",
             FORK_OVERLAY_METADATA_KEY: "fork-overlay authority",
             FORK_LINEAGE_METADATA_KEY: "fork-lineage authority",
+            FORK_SIMULATED_TOOLS_METADATA_KEY: "fork-simulation authority",
             RUN_LINEAGE_METADATA_KEY: "run-lineage authority",
             EVAL_TRIAL_METADATA_KEY: "eval-trial authority",
             ISOLATED_WORKSPACE_METADATA_KEY: "isolated-workspace authority",

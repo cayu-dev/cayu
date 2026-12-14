@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from types import MappingProxyType
 from typing import Any, Literal, NamedTuple
@@ -832,12 +832,17 @@ def recorded_round_tool_outcomes(
     input_id: str,
     tool_round_identity: ToolRoundIdentity,
     staged_terminals: list[tool_round_recovery.StagedToolCallTerminal] | None = None,
+    answered_by_runtime: Callable[[PendingToolCallApproval], bool] = lambda _call: False,
+    started_again: set[str] | None = None,
 ) -> dict[str, runtime_records.ToolCallOutcome]:
     """Reconstruct already-recorded terminal outcomes for a paused user-input round, keyed by
     ``tool_call_id``, scoped to the pause's resume window (see ``user_input_resume_events``).
 
     Lets a retried resume skip re-executing a tool that already completed before a mid-resume
-    failure, without colliding with a prior round that reused the same ids.
+    failure, without colliding with a prior round that reused the same ids. A call
+    ``answered_by_runtime`` names (a simulated call, which runs nothing) is answered again
+    instead of being handed to manual recovery; its id joins ``started_again`` so the
+    answer is published without a second start.
     """
     identity = copy_tool_round_identity(tool_round_identity)
     pending_by_id = {call.tool_call_id: call for call in pending_calls}
@@ -870,6 +875,10 @@ def recorded_round_tool_outcomes(
     for tool_call_id in ledger.started_without_terminal_ids:
         if tool_call_id in staged_ids:
             continue
+        if answered_by_runtime(pending_by_id[tool_call_id]):
+            if started_again is not None:
+                started_again.add(tool_call_id)
+            continue
         pending_call = pending_by_id[tool_call_id]
         raise RoundToolManualRecoveryRequired(
             tool_call_id=tool_call_id,
@@ -883,7 +892,11 @@ def recorded_tool_outcomes(
     events: list[Event],
     approval: PendingToolApproval,
     staged_terminals: list[tool_round_recovery.StagedToolCallTerminal] | None = None,
+    answered_by_runtime: Callable[[PendingToolCallApproval], bool] = lambda _call: False,
+    started_again: set[str] | None = None,
 ) -> dict[str, runtime_records.ToolCallOutcome]:
+    """Recorded outcomes of an approval round; see ``recorded_round_tool_outcomes``."""
+
     identity = _approval_tool_round_identity(approval)
     pending_calls = pending_round_tool_calls(approval)
     pending_by_id = {call.tool_call_id: call for call in pending_calls}
@@ -917,6 +930,10 @@ def recorded_tool_outcomes(
 
     for tool_call_id in ledger.started_without_terminal_ids:
         if tool_call_id in staged_ids:
+            continue
+        if answered_by_runtime(pending_by_id[tool_call_id]):
+            if started_again is not None:
+                started_again.add(tool_call_id)
             continue
         pending_tool_call = pending_by_id[tool_call_id]
         raise ToolApprovalManualRecoveryRequired(

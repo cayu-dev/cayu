@@ -54,6 +54,7 @@ from cayu.runtime._durable_tool_round import _environment_name
 from cayu.runtime._event_writer import RuntimeEventWriter
 from cayu.runtime._execution_profile_admission import ModelFailoverProfileResolution
 from cayu.runtime._execution_profile_continuation import ExecutionProfileContinuation
+from cayu.runtime._fork_simulation import is_simulated_terminal
 from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
 from cayu.runtime._invocation_lifecycle import InvocationContext, reconstruct_invocation_context
 from cayu.runtime._memory_evidence import (
@@ -1980,6 +1981,8 @@ class ModelCompletionRecovery:
                         or limit_skip
                     )
                 )
+                # A simulated call recovery answered before it started executed nothing.
+                and not is_simulated_terminal(terminal)
             ):
                 raise RuntimeError("Durable executed tool evidence has no preceding started event.")
             if (

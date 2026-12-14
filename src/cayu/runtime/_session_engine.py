@@ -96,6 +96,7 @@ from cayu.runtime._execution_profile_continuation import (
     _execution_profile_decision_event_id,
 )
 from cayu.runtime._foreground_gate_continuation import ForegroundGatePolicyOwner
+from cayu.runtime._fork_simulation import session_simulated_tools
 from cayu.runtime._interaction_events import (
     build_interaction_started_event,
     build_interaction_started_event_from_identity,
@@ -961,6 +962,7 @@ class SessionEngine(BeforeStopPolicies):
             candidate_provider: runtime_records.RegisteredProvider, candidate_model: str
         ) -> ExecutionProfileIdentity:
             candidate = _session_execution_profile._execution_profile_identity(
+                simulated_tools=session_simulated_tools(session),
                 registered_agent=registered_agent,
                 provider_name=candidate_provider.name,
                 registered_provider=candidate_provider,
@@ -4040,6 +4042,7 @@ class SessionEngine(BeforeStopPolicies):
             runtime_identity: SessionRuntimeIdentity | None = None,
         ) -> ExecutionProfileIdentity:
             candidate = _session_execution_profile._execution_profile_identity(
+                simulated_tools=session_simulated_tools(loaded_session),
                 registered_agent=registered_agent,
                 provider_name=candidate_provider.name,
                 registered_provider=candidate_provider,
@@ -4626,6 +4629,7 @@ class SessionEngine(BeforeStopPolicies):
                     source_registered_provider = None
                 if source_registered_provider is not None:
                     source_registration_profile = _session_execution_profile._execution_profile_identity(
+                        simulated_tools=session_simulated_tools(loaded_session),
                         registered_agent=registered_agent,
                         provider_name=source_registered_provider.name,
                         registered_provider=source_registered_provider,
@@ -7857,6 +7861,7 @@ class SessionEngine(BeforeStopPolicies):
                 candidate_provider: runtime_records.RegisteredProvider, candidate_model: str
             ) -> ExecutionProfileIdentity:
                 candidate = _session_execution_profile._execution_profile_identity(
+                    simulated_tools=session_simulated_tools(outcome_state.session),
                     registered_agent=registered_agent,
                     provider_name=candidate_provider.name,
                     registered_provider=candidate_provider,

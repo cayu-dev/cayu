@@ -212,6 +212,21 @@ def effective_tool_policy_evidence(
     return ToolPolicyEvidence.UNREGISTERED
 
 
+def tool_call_plan_refused(pending_tool_call: PendingToolCallApproval) -> bool:
+    """Whether the round's durable plan already refused this call.
+
+    Refused: unexposed, unregistered or ambiguous when planned, or planned
+    DENY. Such a call is never run and never answered by anything else: every
+    path leaves it to its own rejection, so a crash can't change its answer.
+    """
+
+    evidence = effective_tool_policy_evidence(pending_tool_call)
+    return (
+        evidence is not ToolPolicyEvidence.AUTHORITATIVE
+        or pending_tool_call.policy_decision == ToolPolicyDecision.DENY.value
+    )
+
+
 def approved_arguments_sha256(arguments: dict[str, Any]) -> str:
     """Bind approved arguments by their canonical durable JSON bytes."""
 

@@ -132,6 +132,7 @@ from cayu.runtime._event_writer import (
     RuntimeEventWriter,
 )
 from cayu.runtime._fork_cap_requests import require_fork_cap_request
+from cayu.runtime._fork_simulation import session_simulated_tools
 from cayu.runtime._model_execution_selection import _session_agent_spec
 from cayu.runtime._recovery_ownership import (
     RecoveryOwnership,
@@ -1371,6 +1372,7 @@ class SessionCompaction:
 
         def current_compaction_profile_candidate() -> ExecutionProfileIdentity:
             candidate = _session_execution_profile._execution_profile_identity(
+                simulated_tools=session_simulated_tools(loaded_session),
                 max_steps=None,
                 registered_agent=registered_agent,
                 provider_name=loaded_session.provider_name,

@@ -76,6 +76,12 @@ from cayu.runtime._fork_refusals import (
     fork_refusal_never_ran,
     is_fork_refusal,
 )
+from cayu.runtime._fork_simulation import (
+    simulated_call,
+    simulated_in,
+    simulated_refusal,
+    simulated_tool_result,
+)
 from cayu.runtime._interruption_coordinator import (
     _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
 )
@@ -1371,6 +1377,8 @@ class PendingToolRoundRecovery:
             session_store=self._session_store,
             event_writer=self._event_writer,
         )
+        # The marks of each simulated call recovery answers, for its terminal.
+        simulated_terminals: dict[str, dict[str, Any]] = {}
         synthesized_outcomes, confirmed_native_effect_records = await owner.recover_outcomes(
             registered_agent=registered_agent,
             pending_round=pending_round,
@@ -1388,6 +1396,7 @@ class PendingToolRoundRecovery:
                 subagent_children=subagent_children,
                 subagent_recovery_checkpoint=subagent_recovery_checkpoint,
                 ambiguous_interrupt_close_intent=ambiguous_interrupt_close_intent,
+                simulated_terminals=simulated_terminals,
             ),
             redactor=self._secret_redactor,
         )
@@ -1405,6 +1414,7 @@ class PendingToolRoundRecovery:
             execution_profile=execution_profile,
             invocation_context=invocation_context,
             confirmed_native_effect_records=confirmed_native_effect_records,
+            simulated_terminals=simulated_terminals,
         ):
             yield event
 
@@ -1486,11 +1496,15 @@ class PendingToolRoundRecovery:
             staged.tool_call_id
             for staged in staged_terminal_reader.staged_terminal_records(pending_round)
         }
+        # Recovery answers a simulated call itself, without policy, so it is
+        # never elected for a replay, which would ask policy again.
+        answered_by_runtime = simulated_in(session, registered_agent)
         unfinished_ids = {
             call.tool_call_id
             for call in pending_round.tool_calls
             if recorded_outcomes.get(call.tool_call_id) is None
             and call.tool_call_id not in staged_ids
+            and not answered_by_runtime(call)
         }
         publication = pending_round.assistant_publication
         call_ids = tool_call_replay.replayable_calls(
@@ -1711,6 +1725,7 @@ class PendingToolRoundRecovery:
         subagent_children: dict[str, Session | None],
         subagent_recovery_checkpoint: dict[str, Any] | None,
         ambiguous_interrupt_close_intent: bool,
+        simulated_terminals: dict[str, dict[str, Any]],
     ) -> tuple[ToolResult | None, ToolEffectRecord | None]:
         """Resolve one missing call through existing native, effect and child authority.
 
@@ -1718,7 +1733,44 @@ class PendingToolRoundRecovery:
         external-effect fences have passed. This operation never dispatches a tool.
         ``tool_call`` carries the model's arguments: a round with a pending
         approval, and so with approved arguments, never reaches round recovery.
+        A call the fork simulates ran nothing, so it has nothing to reconcile:
+        it gets its simulated result, whatever its tool's effect.
         """
+        simulated = simulated_call(session, registered_agent, tool_call)
+        registered_tool = registered_agent.executable_tool(pending_tool_call.tool_name)
+        planned = approval_support.policy_result_from_pending_tool_call(pending_tool_call)
+        # A fork refusal the round planned is final for a simulated call too: it
+        # is closed below as every refused call is, unmarked, never answered as
+        # simulated.
+        if (
+            simulated is not None
+            and registered_tool is not None
+            and not is_fork_refusal(session, planned)
+        ):
+            # Answered as ``execute`` answers it: production's refusal for a call
+            # it never runs (a planned DENY, invalid arguments, a denied tool),
+            # else the simulated result. Nothing ran, so nothing is reconciled.
+            refusal = (
+                planned
+                if planned is not None and planned.decision == ToolPolicyDecision.DENY
+                else simulated.refusal
+            )
+            if refusal is not None:
+                publication = pending_round.assistant_publication
+                simulated_result, fields = simulated_refusal(
+                    simulated,
+                    refusal,
+                    tool_name=tool_call.name,
+                    registered_tool=registered_tool,
+                    secret_resolution_scope=(
+                        "unknown" if publication is None else publication.secret_resolution_scope
+                    ),
+                )
+            else:
+                simulated_result, source = simulated_tool_result()
+                fields = simulated.fields(source)
+            simulated_terminals[pending_tool_call.tool_call_id] = fields
+            return simulated_result, None
         expected_idempotency_key = tool_execution.tool_idempotency_key(
             session_id=session.id,
             tool_round_id=pending_round.tool_round_id,
@@ -2001,6 +2053,7 @@ class PendingToolRoundRecovery:
         invocation_context: InvocationContext | None,
         interrupted: bool = False,
         confirmed_native_effect_records: Mapping[str, ToolEffectRecord] | None = None,
+        simulated_terminals: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> AsyncGenerator[Event, None]:
         """Supply recovery collaborators to the durable round publication owner."""
         async with contextlib.aclosing(
@@ -2028,6 +2081,7 @@ class PendingToolRoundRecovery:
                 ),
                 interrupted=interrupted,
                 confirmed_native_effect_records=confirmed_native_effect_records,
+                simulated_terminals=simulated_terminals,
             )
         ) as events:
             async for event in events:
