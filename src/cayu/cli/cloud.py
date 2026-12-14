@@ -200,7 +200,6 @@ from cayu.cli._cloud_service_logs import add_service_logs_arguments, service_log
 from cayu.cli._cloud_service_switch import ServiceStillSwitchingError, send_when_not_switching
 from cayu.cli._cloud_session_chains import add_sessions_parser, sessions_command
 from cayu.cli._cloud_settings import CloudSettingsError, add_settings_parser, settings_command
-from cayu.cli._cloud_system_agents import system_change_warning
 from cayu.cli._cloud_task_health import fenced_tasks_warning
 from cayu.cli._cloud_team import TEAM_CHANGES, add_team_parser, team_command
 from cayu.cli._cloud_tool_guards import AGENT_WRITES as TOOL_GUARD_AGENT_WRITES
@@ -6585,11 +6584,6 @@ def _service(
                 for warning in (
                     _quarantine_warning(result, arguments, application_id),
                     fenced_tasks_warning(result, application_id),
-                    system_change_warning(
-                        result,
-                        application=application_id,
-                        recovery_arguments=_cloud_recovery_arguments(arguments),
-                    ),
                 )
                 if warning is not None
             ),

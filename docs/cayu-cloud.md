@@ -4642,22 +4642,6 @@ warehouse  snowflake  read   Sales figures
 Bind one with `cayu cloud connections bind SLOT CONNECTION --application AGENT`.
 ```
 
-## The install's system Agents
-
-System Agents are a Cayu Cloud install's own services, which Cloud calls directly, such as
-Compound, Compass and Arena's case service. They stay on: the install's default idle timeout
-never applies to their web processes. The install names each as `<organization id>/<agent
-id>` in `CAYU_SYSTEM_AGENTS`; the deprecated `CAYU_AGENT_ALWAYS_ON` may still name some by a
-bare Agent id. An ECS install sets both in its API's task definition, and an EKS install in the
-Helm chart's `agents.systemAgents` and `agents.alwaysOn` values.
-
-An Agent's service takes a changed list at its next publish or restart. `service status`
-reports `system` from the install's current setting and `recorded_system` from the service's
-last publish or restart, which is what its web process's idle timeout follows. When the two
-differ, the output adds a `warnings` entry saying so and naming the `service restart` command
-that applies the current setting. A Cloud from before `recorded_system` leaves it out and
-reports the recorded value as `system`, and no warning is given.
-
 ## Retained runtime artifacts
 
 Cloud retains the immutable runtime artifacts an Agent's Releases ran on, and retires them once
