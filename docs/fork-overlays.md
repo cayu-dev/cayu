@@ -135,6 +135,7 @@ controller's own bearer token, never the Developer dashboard login.
 | `CAYU_FORK_CONTROLLER_HOST_TOOL_RULE` | Optional. `effect_free_without_approval` to [allow tools by a rule](#allowing-tools-by-a-rule). Unset or empty means no rule. |
 | `CAYU_FORK_CONTROLLER_EXCLUDED_HOST_TOOLS` | Optional. Comma-separated tools the rule never admits. Needs `HOST_TOOL_RULE`. A name no agent registers is ignored. |
 | `CAYU_FORK_CONTROLLER_SIMULATE_HOST_TOOLS` | Optional. `true` or `false`; the default is `false`. `true` lets forks hold the agent's other tools as [simulated tools](#simulated-tools). |
+| `CAYU_FORK_CONTROLLER_STAND_IN_TOOLS` | Optional. Comma-separated simulated tools whose [stand-in](#stand-ins) the host trusts to answer. Needs `SIMULATE_HOST_TOOLS=true`. |
 | `CAYU_FORK_CONTROLLER_MAX_TOOL_CALLS_PER_FORK` | Optional. A whole number of at least 1: the [limit on each fork's tool calls](#a-limit-on-each-forks-tool-calls). Unset or empty means no limit. |
 | `CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS` | Optional. `true` or `false`; the default is `false`. `true` needs the three cap variables below. |
 | `CAYU_FORK_CONTROLLER_FORK_BUDGET_USD` | The per-fork cap in US dollars, priced with Cayu's bundled price book plus the live prices of any Cayu Gateway the controller's agents run on, unless `CAYU_FORK_CONTROLLER_PRICE_BOOK` names a book. See [Running forks](#running-forks). |
@@ -600,7 +601,9 @@ When it is set:
   again after a crash writes no second start). A start is counted unless one of
   these holds:
   - the call is [simulated](#simulated-tools), names a tool the agent doesn't
-    register, or is a dynamic tool search;
+    register, or is a dynamic tool search. A call a [stand-in](#stand-ins)
+    answers is simulated: it is never counted and never refused at the limit,
+    whatever the count;
   - the terminal under its key proves no dispatch happened: the
     `tool.call.blocked` the tool policy's denial writes beside the start
     (`denied_by` `tool_policy` and no `blocked_by`), other than one for invalid
@@ -1238,8 +1241,9 @@ be read without running anything:
   plans it, so it adds no taint to the round's later calls.
 - Every other call is planned as allowed, so it never becomes an approval and
   never stops the fork. The runtime records it (`tool.call.started`) and answers
-  it with the result "This call was recorded and not carried out: the tool is
-  simulated in this fork.", structured as
+  it with the tool's [stand-in](#stand-ins), when the host trusts it, or else with
+  the result "This call was recorded and not carried out: the tool is simulated
+  in this fork.", structured as
   `{"status": "simulated", "source": "not_carried_out"}`.
 
 Every event of a simulated call is marked, so a reader can tell it from a real
@@ -1247,7 +1251,8 @@ one and see what production would have done:
 
 - the start event and every terminal carry `"simulated": true`;
 - a terminal carries `simulated_by`, where its result came from:
-  `not_carried_out` for the fixed result, `blocked` for production's refusal. A
+  `author_stand_in` for a stand-in's answer, `not_carried_out` for the fixed
+  result, `blocked` for production's refusal. A
   call the fork was cancelled before answering gets the ordinary interrupted
   terminal, still marked `simulated`, with `simulated_by` `not_carried_out` (or
   `blocked` for a call production refuses);
@@ -1312,9 +1317,128 @@ answers and never run.
 
 With simulation on, the enrollment answer reports `"simulate_host_tools": true`,
 and each `agent_host_tools` entry lists `simulated_tools`: the agent's tools a
-fork may hold as simulated, sorted. A fork's request may name any tool in
+fork may hold as simulated, sorted. With stand-ins it also reports
+`stand_in_tools`, and each entry lists the agent's simulated tools whose
+stand-in answers them. A fork's request may name any tool in
 `host_tools` or `simulated_tools`. Without simulation both fields are left out,
 and their absence means no simulation.
+
+#### Stand-ins
+
+A tool's author can write a typical answer for its simulated calls,
+`Tool.stand_in(arguments)` (see `cayu guide authoring`, "Answer a simulated
+call"). A stand-in is the author's code run for a call nobody approved, so
+the host names each tool whose stand-in it trusts:
+
+```python
+ForkController(
+    name="compass",
+    subjects=("svc:compass",),
+    agents=("finance-monthend",),
+    simulate_host_tools=True,
+    stand_in_tools=("post_journal",),
+)
+```
+
+`stand_in_tools` (and `CAYU_FORK_CONTROLLER_STAND_IN_TOOLS`, comma-separated)
+needs simulation on and an app tool timeout (`tool_execution.tool_timeout_seconds`):
+a stand-in runs under the limit the real call would have, and without one it
+could hold a call for ever. Each name must be a tool an enrolled agent registers
+with a `stand_in` of its own; enrollment refuses any other name, as it refuses
+an unknown name in `host_tools`. Names rather than one switch let a host trust
+its own tools' stand-ins without trusting every installed package's.
+
+A simulated call to a tool named there gets the stand-in's answer:
+
+- called with a copy of the call's validated arguments; a call production refuses
+  (invalid arguments, a denied tool) is refused before it is reached;
+- run on a thread of its own, never on the event loop, in the call's context
+  (its trace and logs belong to the call), for at most the call's own time limit
+  (the app's tool timeout, within the run's remaining time). A thread can't be
+  stopped: a stand-in that overruns keeps its thread until it returns, the call
+  fails (`stand_in_timed_out`), and Cayu logs a warning with the count of such
+  threads. The threads are daemon threads, so one that never returns doesn't
+  keep the process from exiting;
+- at most as many stand-ins run at once as the machine has CPUs, counted for the
+  whole process (every app and fork in it share them), and one session holds at
+  most half of them (at least one), so one fork whose stand-ins never return
+  can't take them all. When its session's share or every thread is held, a
+  simulated call fails without starting (`stand_in_capacity`). The call's result
+  says only that: the counts, which are the process's and so about other
+  sessions' stand-ins, go to a warning in the log. Overruns never block the
+  event loop or other tools, but several forks' overruns together can still
+  starve other stand-ins until they return;
+- a raise, an awaitable or any other return fails the call (`stand_in_raised`,
+  `stand_in_result_invalid`), without the exception's text, even when it raises
+  after the call's time is up. Whatever it raises (`TimeoutError`,
+  `StopIteration`, `asyncio.CancelledError`, `SystemExit`, `KeyboardInterrupt`)
+  stays on its thread: the call reports `stand_in_raised`, never a timeout, and
+  nothing of the exception's type or text reaches a result, an event or a log.
+  Cancelling the call itself still cancels it; the thread runs on, counted,
+  until it returns. A returned result that can't be serialized fails the call
+  as `stand_in_result_invalid`;
+- its answer is published only within two bounds, each with its own measure:
+  its serialized size (the bytes the call publishes) within the app's inline
+  limit for tool results (an `ArtifactExternalizingToolResultPolicy`'s
+  `max_inline_bytes`, else Cayu's default), and its canonical durable size
+  (numbers in canonical durable form, as the publisher measures a terminal)
+  within the tool's terminal payload limit, when it declares one. The answer
+  is serialized, a copy is built from those bytes, and the copy is prepared by
+  the publisher's own function, as any tool's result is before its terminal:
+  fields the runtime reserves for itself are stripped, and an error with blank
+  content gets the text `Tool returned an error without details.`. Only that
+  prepared answer is measured (the terminal size by the publisher's own
+  measure, so the publisher never replaces it), recorded as the call's outcome
+  and published, so a live call and its recovery can't disagree about it.
+  Outside either bound the call fails
+  (`stand_in_result_too_large`, with `limit_bytes`);
+- its answer is never projected. A stand-in's answer is the tool author's
+  typical result, bounded by its own limits: so it must also be content the
+  app's `ArtifactExternalizingToolResultPolicy` (else Cayu's default one) would
+  leave inline, by that policy's own measure (`max_inline_bytes`,
+  `max_inline_token_estimate` with its `estimate_tokens`, and the projection
+  ceiling), or the call fails as `stand_in_result_too_large` (with
+  `limit_tokens` when the policy has a token limit). A custom projection
+  policy is not applied to it, and it is held to Cayu's default inline limits.
+  No projection policy is asked about a simulated call's result, live, when a
+  paused round continues, before observational hooks or in recovery, so it
+  carries no projection record, writes no artifact, and every path publishes
+  the same bytes. Projection policies see only results already redacted of
+  the session's secrets, so skipping them changes no redaction;
+- a cheap count first refuses, without serializing, only an answer that counts
+  over twice the inline bound (for JSON values it never counts more than 1.25
+  times what is serialized), so a huge answer is never serialized whole, and
+  the serialized bytes are held to the same twice before anything is prepared
+  from them. It must be a plain `ToolResult`, not a subclass (whose own
+  serializer would be the author's code); anything else fails as
+  `stand_in_result_invalid`.
+  All of this (closing a returned awaitable, the type check, counting the
+  answer's size, which stops as soon as it passes the limit, and the validated
+  copy the call publishes) happens on the stand-in's own thread, within the
+  call's time limit and the thread bound, so no author code and no work that
+  grows with the answer runs on the event loop;
+
+Cayu can't stop a stand-in from reaching the network or the tool's credentials;
+naming the tool is the host trusting its author not to. Which tools a fork's
+stand-ins may answer is fixed when the fork is created, in its simulation record,
+and is part of its profile, since it changes what the model sees. Trust is also
+read at the moment of each call: a stand-in runs only while the fork's controller
+is still enrolled naming it, with model runs. A host that stops trusting one
+revokes the fork: a call a crash left is still answered, with the fixed result,
+and every later continuation of the fork, the controller's and the host's own
+alike, is refused with `ForkControllerDenied`. The model can't tell a
+stand-in's answer from a real one; a controller judges from the terminal's
+`simulated_by`.
+
+After a crash, recovery calls the stand-in again for a call that had no answer
+yet, so a stand-in that sometimes raises can fail that call. Every path answers
+through the same function as a live call, a woken round that lost its secret
+scope included, so a crash doesn't change what the model is told unless the
+host stopped trusting the stand-in, and no path projects the answer, so the
+model is told the same bytes on each. An answer already recorded or staged is
+always the one that stands. A stand-in is asked only for a call its round's
+plan let run: a call the step didn't expose, or one the plan refused, keeps
+that refusal on every path, after a crash too.
 
 What simulation doesn't cover: a provider-hosted tool runs at the provider and
 still needs its type named in `host_tools`; a subagent the fork starts for real

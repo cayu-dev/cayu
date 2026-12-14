@@ -1612,6 +1612,7 @@ class CayuApp(
             fork_lineage_tool_allowed=self._fork_lineage_tool_allowed,
             knowledge_flags=knowledge_flag_store,
             knowledge_checks=knowledge_check_binding,
+            trusted_stand_ins=self._trusted_stand_ins,
             fork_tool_call_limit=self._run_limit_controller.fork_tool_call_limit,
         )
 
@@ -6772,6 +6773,20 @@ class CayuApp(
 
     def _get_registered_agent(self, name: str) -> runtime_records.RegisteredAgentState:
         return self._agent_registry._get_registered_agent(name)
+
+    def _trusted_stand_ins(self, controller: str) -> frozenset[str]:
+        """The stand-in tools a controller is enrolled with now.
+
+        None once it isn't enrolled or may no longer run models: its lineage
+        then runs nothing, a stand-in's author code included, so a call still
+        answered (a recovered start) gets the fixed result.
+        """
+
+        try:
+            enrolled = self._agent_registry.fork_controller(controller)
+        except KeyError:
+            return frozenset()
+        return frozenset(enrolled.stand_in_tools) if enrolled.allow_model_runs else frozenset()
 
     def get_provider(self, name: str | None = None) -> ModelProvider:
         return self._get_registered_provider(name).provider

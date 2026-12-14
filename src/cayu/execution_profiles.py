@@ -1493,7 +1493,9 @@ def execution_profile_with_tool_capability_ceiling(
 
 
 def _simulated_effect_authority_component(
-    effect_authority_fingerprint: str, tool_names: Iterable[str]
+    effect_authority_fingerprint: str,
+    tool_names: Iterable[str],
+    stand_ins: Iterable[str] = (),
 ) -> ExecutionProfileComponentIdentity:
     """The effect authority of a fork that simulates ``tool_names``: the wrapped one, narrowed.
 
@@ -1501,15 +1503,20 @@ def _simulated_effect_authority_component(
     its source's profile can be given it without the source's material.
     """
 
+    material: dict[str, Any] = {
+        "kind": "cayu:fork-simulated-tools",
+        "version": 1,
+        "effect_authority": effect_authority_fingerprint,
+        "simulated_tools": sorted(tool_names),
+    }
+    answered = sorted(stand_ins)
+    if answered:
+        # Author code answers these calls, which changes what the model sees.
+        material["stand_ins"] = answered
     return _available_component(
         ExecutionProfileComponentClass.EFFECT_AUTHORITY,
         ExecutionProfileIdentityStrength.STRUCTURAL,
-        {
-            "kind": "cayu:fork-simulated-tools",
-            "version": 1,
-            "effect_authority": effect_authority_fingerprint,
-            "simulated_tools": sorted(tool_names),
-        },
+        material,
     )
 
 
@@ -1518,6 +1525,7 @@ def _execution_profile_with_simulated_tools(
     tool_names: Iterable[str],
     *,
     effect_authority_fingerprint: str | None = None,
+    stand_ins: Iterable[str] = (),
 ) -> ExecutionProfileIdentity:
     """Wrap each candidate's effect authority with the tools a fork simulates.
 
@@ -1528,6 +1536,7 @@ def _execution_profile_with_simulated_tools(
     """
 
     names = tuple(tool_names)
+    answered = tuple(stand_ins)
     if not names:
         return profile
 
@@ -1539,7 +1548,7 @@ def _execution_profile_with_simulated_tools(
         )
         if fingerprint is None:
             raise ValueError("A simulating fork needs an available effect authority.")
-        return _simulated_effect_authority_component(fingerprint, names)
+        return _simulated_effect_authority_component(fingerprint, names, answered)
 
     return _execution_profile_with_candidate_components(profile, wrapped)
 

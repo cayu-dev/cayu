@@ -1087,6 +1087,33 @@ def _prepare_tool_result_event(
     return _validate_and_synchronize_tool_result_event(event=event, result=result)
 
 
+def tool_result_as_published(result: ToolResult) -> ToolResult:
+    """``result`` as this publisher prepares it for a terminal of its own kind.
+
+    For a result the runtime must know in its published form before it is
+    published: a stand-in's answer is measured against its bounds and recorded
+    as a call's outcome on its own thread, and recovery compares what it
+    records with what is published. This is the publisher's own preparation,
+    ``_prepare_tool_result_event``, on a terminal with no runtime-owned
+    controls and no registered secret, so whatever that preparation does (it
+    strips runtime-reserved fields, validates and copies the value, and gives
+    an error with blank content its fixed text) this does too. The session's
+    secrets are redacted later, on every path alike. Publishing what it
+    returns changes nothing more.
+    """
+
+    _event, published = _prepare_tool_result_event(
+        event=Event(
+            type=EventType.TOOL_CALL_FAILED if result.is_error else EventType.TOOL_CALL_COMPLETED,
+            session_id="tool-result-as-published",
+            payload={"result": result.model_dump()},
+        ),
+        result=result,
+        redactor=SecretRedactor(),
+    )
+    return published
+
+
 def _validate_and_synchronize_tool_result_event(
     *,
     event: Event,

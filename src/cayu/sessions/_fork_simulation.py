@@ -23,7 +23,10 @@ _FINGERPRINT_LENGTH = 64
 
 
 def fork_simulation_record(
-    tool_names: Iterable[str], *, effect_authority_fingerprint: str
+    tool_names: Iterable[str],
+    *,
+    effect_authority_fingerprint: str,
+    stand_ins: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Build the record for a fork that simulates ``tool_names``.
 
@@ -35,11 +38,18 @@ def fork_simulation_record(
     """
 
     names = sorted({require_durable_clean_nonblank(name, "tool_name") for name in tool_names})
-    return {
+    answered = sorted(set(stand_ins))
+    if not set(answered) <= set(names):
+        raise ValueError("A fork's stand-ins answer only tools it simulates.")
+    record: dict[str, Any] = {
         "schema_version": _SCHEMA_VERSION,
         "tools": names,
         "effect_authority": _fingerprint(effect_authority_fingerprint),
     }
+    if answered:
+        # Present only with stand-ins, so a record without them is unchanged.
+        record["stand_ins"] = answered
+    return record
 
 
 def _fingerprint(value: object) -> str:
@@ -60,11 +70,20 @@ def _record(metadata: Mapping[str, Any]) -> dict[str, Any] | None:
         return None
     if (
         type(raw) is not dict
-        or set(raw) != {"schema_version", "tools", "effect_authority"}
+        or set(raw) - {"stand_ins"} != {"schema_version", "tools", "effect_authority"}
         or raw["schema_version"] != _SCHEMA_VERSION
         or type(raw["tools"]) is not list
         or any(type(name) is not str or not name for name in raw["tools"])
         or raw["tools"] != sorted(set(raw["tools"]))
+        or (
+            "stand_ins" in raw
+            and (
+                type(raw["stand_ins"]) is not list
+                or not raw["stand_ins"]
+                or raw["stand_ins"] != sorted(set(raw["stand_ins"]))
+                or not set(raw["stand_ins"]) <= set(raw["tools"])
+            )
+        )
         or metadata.get(FORK_OVERLAY_METADATA_KEY) is None
     ):
         # A record outside a controller's fork, or one that doesn't parse, can't
@@ -81,6 +100,13 @@ def fork_simulated_tools(metadata: Mapping[str, Any]) -> frozenset[str]:
     return frozenset() if record is None else frozenset(record["tools"])
 
 
+def fork_stand_in_tools(metadata: Mapping[str, Any]) -> frozenset[str]:
+    """The simulated tools whose stand-in answers their calls in this session."""
+
+    record = _record(metadata)
+    return frozenset() if record is None else frozenset(record.get("stand_ins", ()))
+
+
 def fork_simulation_effect_authority(metadata: Mapping[str, Any]) -> str | None:
     """The effect-authority fingerprint a simulating fork's profile wraps, or ``None``."""
 
@@ -93,4 +119,5 @@ __all__ = [
     "fork_simulated_tools",
     "fork_simulation_effect_authority",
     "fork_simulation_record",
+    "fork_stand_in_tools",
 ]

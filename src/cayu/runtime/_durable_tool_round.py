@@ -69,6 +69,7 @@ from cayu.runtime._fork_simulation import (
     BLOCKED,
     NOT_CARRIED_OUT,
     SIMULATED_BY_FIELD,
+    SimulatedCallAnswerer,
     is_simulated_terminal,
     session_simulated_tools,
     simulated_call,
@@ -348,6 +349,7 @@ class DurableToolRound:
         terminal_payload_limits: Mapping[str, int | None] | None,
         pause_authority: dict[str, str],
         idempotency_options: dict[str, str],
+        answer_simulated_call: SimulatedCallAnswerer,
     ) -> DurableToolRound:
         """Attach the paused-round phase without changing ordinary staging semantics."""
         owner = cls(
@@ -378,6 +380,7 @@ class DurableToolRound:
             terminal_payload_limits=terminal_payload_limits,
             pause_authority=pause_authority,
             idempotency_options=idempotency_options,
+            answer_simulated_call=answer_simulated_call,
         )
         return owner
 

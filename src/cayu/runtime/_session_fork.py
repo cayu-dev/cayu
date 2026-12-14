@@ -65,6 +65,7 @@ from cayu.fork_controllers import (
     VerifiedForkController,
     fork_controller_host_tool_ceiling,
     fork_controller_simulated_tools,
+    fork_controller_stand_in_tools,
     fork_overlay_agent_name,
     fork_overlay_tool_capability_ceiling,
     require_fork_controller_host_tools,
@@ -155,6 +156,7 @@ from cayu.sessions._fork_simulation import (
     fork_simulated_tools,
     fork_simulation_effect_authority,
     fork_simulation_record,
+    fork_stand_in_tools,
 )
 from cayu.sessions._model_failover import ModelFailoverPolicy, ModelTarget
 from cayu.sessions._run_identity import (
@@ -1136,6 +1138,7 @@ class SessionFork:
                     tool_capability_ceiling_from_session_metadata(existing_descendant.metadata),
                     child_registered_agent,
                     simulated=fork_simulated_tools(existing_descendant.metadata),
+                    stand_ins=fork_stand_in_tools(existing_descendant.metadata),
                 )
             if existing_descendant is not None:
                 relationship: SessionForkProfileRelationship | None = None
@@ -1520,6 +1523,14 @@ class SessionFork:
                 source_simulated=source_simulated_tools,
             )
         )
+        # The host's trusted stand-ins among them, fixed with the fork too.
+        stand_in_tools: tuple[str, ...] = (
+            ()
+            if verified_controller is None
+            else fork_controller_stand_in_tools(
+                verified_controller.controller, registered_agent, simulated_tools
+            )
+        )
         source_effect_authority = fork_simulation_effect_authority(source_session.metadata)
         model = request.model or (
             registered_agent.spec.model if request.agent_name is not None else source_session.model
@@ -1602,6 +1613,8 @@ class SessionFork:
                 simulated_tools = tuple(
                     name for name in simulated_tools if name not in narrowed_away
                 )
+                # A tool narrowed away has no stand-in either: none is ever asked.
+                stand_in_tools = tuple(name for name in stand_in_tools if name not in narrowed_away)
                 effective_tool_capability_ceiling = ToolCapabilityCeiling(
                     tool_names=tuple(
                         name
@@ -1740,6 +1753,7 @@ class SessionFork:
                     profile_ceiling=source_tool_capability_ceiling,
                 ),
                 sorted(source_simulated_tools),
+                stand_ins=sorted(fork_stand_in_tools(source_session.metadata)),
             )
             drift = set(
                 changed_execution_profile_components(source_execution_profile, rebuilt_source)
@@ -1764,7 +1778,7 @@ class SessionFork:
                     ExecutionProfileComponentClass.EFFECT_AUTHORITY
                 ).fingerprint
                 candidate_execution_profile = _execution_profile_with_simulated_tools(
-                    candidate_execution_profile, simulated_tools
+                    candidate_execution_profile, simulated_tools, stand_ins=stand_in_tools
                 )
             unavailable_child_components = unavailable_execution_profile_components(
                 candidate_execution_profile
@@ -1869,13 +1883,14 @@ class SessionFork:
                     selected_execution_profile,
                     simulated_tools,
                     effect_authority_fingerprint=simulated_effect_authority,
+                    stand_ins=stand_in_tools,
                 )
         if (
             request.execution_profile_selection is ForkExecutionProfileSelection.INHERIT_PARENT
             and initial_invocation is not None
         ):
             candidate_execution_profile = _execution_profile_with_simulated_tools(
-                current_child_execution_profile(), simulated_tools
+                current_child_execution_profile(), simulated_tools, stand_ins=stand_in_tools
             )
             changed_profile_components = inherited_execution_profile_component_changes(
                 _execution_profile_with_simulated_tools(
@@ -1888,6 +1903,7 @@ class SessionFork:
                     ),
                     simulated_tools,
                     effect_authority_fingerprint=source_effect_authority,
+                    stand_ins=stand_in_tools,
                 ),
                 candidate_execution_profile,
             )
@@ -2243,7 +2259,9 @@ class SessionFork:
             if simulated_effect_authority is None:
                 raise RuntimeError("A simulating fork lost the effect authority its profile wraps.")
             fork_metadata[FORK_SIMULATED_TOOLS_METADATA_KEY] = fork_simulation_record(
-                simulated_tools, effect_authority_fingerprint=simulated_effect_authority
+                simulated_tools,
+                effect_authority_fingerprint=simulated_effect_authority,
+                stand_ins=stand_in_tools,
             )
         fork_owner: str | None = None
         if overlay is not None and verified_controller is not None:

@@ -96,6 +96,7 @@ def _execution_profile_identity(
     tool_capability_ceiling: ToolCapabilityCeiling | None = None,
     runtime_identity: SessionRuntimeIdentity | None = None,
     simulated_tools: frozenset[str] = frozenset(),
+    stand_in_tools: frozenset[str] = frozenset(),
 ) -> ExecutionProfileIdentity:
     tool_completion = copy_tool_completion_policy(tool_completion)
     require_registered_completion_tools(tool_completion, registered_agent)
@@ -191,4 +192,6 @@ def _execution_profile_identity(
         ),
     )
     # A controller's fork that simulates tools has their effects taken away.
-    return _execution_profile_with_simulated_tools(profile, sorted(simulated_tools))
+    return _execution_profile_with_simulated_tools(
+        profile, sorted(simulated_tools), stand_ins=sorted(stand_in_tools)
+    )

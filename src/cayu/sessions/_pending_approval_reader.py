@@ -22,7 +22,7 @@ from cayu.approvals.tools import (
 from cayu.execution_units import ToolRoundIdentity
 from cayu.sessions import _pending_tool_round as pending_rounds
 from cayu.sessions._checkpoint_secret_validation import durable_value_contains_secret
-from cayu.tools.policy import ToolPolicyDecision
+from cayu.tools.policy import ToolPolicyDecision, ToolPolicyResult
 from cayu.vaults.redaction import SecretRedactor
 
 PENDING_TOOL_APPROVAL_CHECKPOINT_KEY = "pending_tool_approval"
@@ -210,6 +210,20 @@ def effective_tool_policy_evidence(
     }:
         return ToolPolicyEvidence.AUTHORITATIVE
     return ToolPolicyEvidence.UNREGISTERED
+
+
+def tool_policy_plan_refused(
+    policy_result: ToolPolicyResult | None, policy_evidence: ToolPolicyEvidence | None
+) -> bool:
+    """Whether a planned decision refused its call: non-authoritative evidence, or DENY.
+
+    No plan at all (``None`` for both) is not a refusal: the call is decided
+    where it runs.
+    """
+
+    if policy_evidence is not None and policy_evidence is not ToolPolicyEvidence.AUTHORITATIVE:
+        return True
+    return policy_result is not None and policy_result.decision is ToolPolicyDecision.DENY
 
 
 def tool_call_plan_refused(pending_tool_call: PendingToolCallApproval) -> bool:

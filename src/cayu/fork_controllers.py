@@ -41,7 +41,7 @@ from cayu.budgets.base import (
 from cayu.budgets.pricing import PriceBook, default_price_book
 from cayu.mcp.tools import McpToolset
 from cayu.sessions._fork_controller_bounds import fork_lineage_admits
-from cayu.sessions._fork_simulation import fork_simulated_tools
+from cayu.sessions._fork_simulation import fork_simulated_tools, fork_stand_in_tools
 from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.fork_overlays import (
     ForkOverlay,
@@ -196,13 +196,20 @@ class ForkController:
     by the runtime without running the tool, its policy or its hooks, never
     waits for a person, and is marked on its events. Which tools a fork
     simulates is fixed when the fork is created.
+    ``stand_in_tools`` names the simulated tools whose author-written
+    ``Tool.stand_in`` the host trusts to answer their simulated calls; it needs
+    ``simulate_host_tools``. A stand-in is the tool author's code, run for a
+    call nobody approved, so the host names each tool whose author it trusts.
+    Enrolling it in an app needs the app's tool timeout, and refuses a name no
+    enrolled agent registers with a ``stand_in``.
     ``max_tool_calls_per_fork`` is optional and unset by default, which is no
     limit: a whole number of at least 1 that bounds the tool calls each
     session of the lineage runs for real over its whole life, across resumes
-    and recovery. A simulated call is not counted, nor is a call blocked before
-    it runs (invalid arguments, denied by policy). A call past it is not run
-    and is answered with a marked result telling the model to finish with what
-    it has. It bounds paid or rate-limited reads, which the dollar caps don't.
+    and recovery. A simulated call is not counted (one a stand-in answers
+    included) and is never refused by it, nor is a call blocked before it runs
+    (invalid arguments, denied by policy). A call past it is not run and is
+    answered with a marked result telling the model to finish with what it
+    has. It bounds paid or rate-limited reads, which the dollar caps don't.
     """
 
     name: str
@@ -220,6 +227,7 @@ class ForkController:
     host_tool_rule: ForkHostToolRule | None = None
     excluded_host_tools: tuple[str, ...] = ()
     simulate_host_tools: bool = False
+    stand_in_tools: tuple[str, ...] = ()
     max_tool_calls_per_fork: int | None = None
 
     def __post_init__(self) -> None:
@@ -238,6 +246,20 @@ class ForkController:
             raise TypeError("allow_model_runs must be a bool.")
         if type(self.simulate_host_tools) is not bool:
             raise TypeError("simulate_host_tools must be a bool.")
+        object.__setattr__(
+            self,
+            "stand_in_tools",
+            _unique_names(
+                self.stand_in_tools,
+                "stand_in_tools",
+                TOOL_EXPOSURE_MAX_REGISTERED_TOOLS,
+                allow_empty=True,
+            ),
+        )
+        if self.stand_in_tools and not self.simulate_host_tools:
+            raise ValueError(
+                "stand_in_tools answers simulated calls, so it needs simulate_host_tools=True."
+            )
         if self.max_tool_calls_per_fork is not None:
             if type(self.max_tool_calls_per_fork) is not int:
                 raise TypeError("max_tool_calls_per_fork must be a whole number or None.")
@@ -455,7 +477,8 @@ class ForkAgentHostTools(BaseModel):
     ``simulated_tools`` are the agent's other registered tools a fork may hold
     as simulated when the controller is enrolled with ``simulate_host_tools``,
     sorted; left out of a serialized answer without simulation. Tools that
-    pause the session are never simulated.
+    pause the session are never simulated. ``stand_in_tools`` are those whose
+    trusted stand-in answers their simulated calls; left out when there are none.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -465,6 +488,7 @@ class ForkAgentHostTools(BaseModel):
     by_rule: tuple[str, ...] = ()
     # Absent without simulation, so the answer of a host that doesn't simulate is unchanged.
     simulated_tools: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
+    stand_in_tools: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
 
 
 class ForkControllerEnrollment(BaseModel):
@@ -493,6 +517,7 @@ class ForkControllerEnrollment(BaseModel):
     excluded_host_tools: tuple[str, ...] = ()
     agent_host_tools: tuple[ForkAgentHostTools, ...] = ()
     simulate_host_tools: bool = Field(default=False, exclude_if=lambda value: not value)
+    stand_in_tools: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     # Absent without a limit, so the answer of a host that sets none is unchanged.
     max_tool_calls_per_fork: int | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -575,6 +600,7 @@ class ForkControllerAccess:
             excluded_host_tools=controller.excluded_host_tools,
             agent_host_tools=tuple(self._agent_host_tools(agent) for agent in controller.agents),
             simulate_host_tools=controller.simulate_host_tools,
+            stand_in_tools=controller.stand_in_tools,
             max_tool_calls_per_fork=controller.max_tool_calls_per_fork,
         )
 
@@ -594,6 +620,11 @@ class ForkControllerAccess:
             ),
             by_rule=by_rule,
             simulated_tools=fork_controller_simulatable_tools(controller, registered_agent),
+            stand_in_tools=fork_controller_stand_in_tools(
+                controller,
+                registered_agent,
+                fork_controller_simulatable_tools(controller, registered_agent),
+            ),
         )
 
     def _agent_availability(self, agent_name: str) -> ForkAgentAvailability:
@@ -890,6 +921,7 @@ class ForkControllerAccess:
             tool_capability_ceiling_from_session_metadata(session.metadata),
             registered_agent,
             simulated=fork_simulated_tools(session.metadata),
+            stand_ins=fork_stand_in_tools(session.metadata),
         )
         request = request.model_copy(
             update={"profile_adoption": self._verified_adoption(request.profile_adoption)}
@@ -1009,6 +1041,7 @@ def require_fork_controller_session_tools(
         tool_capability_ceiling_from_session_metadata(session.metadata),
         registered_agent,
         simulated=fork_simulated_tools(session.metadata),
+        stand_ins=fork_stand_in_tools(session.metadata),
     )
 
 
@@ -1018,6 +1051,7 @@ def require_fork_controller_host_tools(
     registered_agent: RegisteredAgentState,
     *,
     simulated: frozenset[str] = frozenset(),
+    stand_ins: frozenset[str] = frozenset(),
 ) -> None:
     """Fail closed when a fork's durable ceiling names a host tool outside the allowance.
 
@@ -1034,6 +1068,9 @@ def require_fork_controller_host_tools(
         # Even a simulated tool that has since joined the allowance stays simulated
         # in this fork, so turning simulation off revokes the fork itself.
         raise ForkControllerDenied("The host no longer lets this controller simulate tools.")
+    if not stand_ins <= set(controller.stand_in_tools):
+        # A fork's stand-ins are fixed with it; one the host stops trusting revokes it.
+        raise ForkControllerDenied("The host no longer trusts a stand-in this fork uses.")
     allowed = fork_controller_host_tool_allowance(controller, registered_agent) | simulated
     if any(name in registered_agent.tools and name not in allowed for name in ceiling.tool_names):
         raise ForkControllerDenied(_revoked_host_tools_message(ceiling, registered_agent, allowed))
@@ -1062,6 +1099,31 @@ def fork_controller_simulatable_tools(
             if name not in allowed
             and name not in served
             and not tool_pauses_session(registered.tool)
+        )
+    )
+
+
+def fork_controller_stand_in_tools(
+    controller: ForkController,
+    registered_agent: RegisteredAgentState,
+    simulated: Iterable[str],
+) -> tuple[str, ...]:
+    """The simulated tools whose stand-in answers their calls, sorted.
+
+    Those of ``simulated`` the host names in ``stand_in_tools`` and whose tool
+    defines its own ``stand_in``.
+    """
+
+    from cayu.tools.base import Tool
+
+    trusted = set(controller.stand_in_tools)
+    return tuple(
+        sorted(
+            name
+            for name in simulated
+            if name in trusted
+            and name in registered_agent.tools
+            and type(registered_agent.tools[name].tool).stand_in is not Tool.stand_in
         )
     )
 

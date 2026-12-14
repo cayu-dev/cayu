@@ -83,9 +83,15 @@ from cayu.runtime._fork_refusals import (
 )
 from cayu.runtime._fork_simulation import (
     SIMULATED_FIELD,
+    SimulatedCall,
+    SimulationSource,
+    simulated_answer,
     simulated_call,
     simulated_refusal,
-    simulated_tool_result,
+    stand_in_inline_policy,
+    stand_in_result_limit,
+    stand_in_terminal_limit,
+    stand_in_trusted,
 )
 from cayu.runtime._fork_tool_call_limit import (
     is_fork_tool_call_limit_result,
@@ -170,6 +176,7 @@ from cayu.runtime._workspace_observation_keyring import (
     WORKSPACE_OBSERVATION_KEYRING_UNAVAILABLE,
     workspace_observation_keyring_message,
 )
+from cayu.sessions._pending_approval_reader import tool_policy_plan_refused
 from cayu.sessions.records import Session
 from cayu.sessions.store import SessionStore
 from cayu.tools import _argument_publication as tool_argument_publication
@@ -241,6 +248,19 @@ from cayu.workspaces.revisions import (
 _NO_REGISTERED_TOOL = "\x00"
 
 
+def _simulated_time_limit(
+    tool_timeout_seconds: float | None, run_time_left: Callable[[], float | None] | None
+) -> float | None:
+    """A stand-in gets the time the real call would have: the tool limit, within the run's."""
+
+    limits = [
+        limit
+        for limit in (tool_timeout_seconds, None if run_time_left is None else run_time_left())
+        if limit is not None
+    ]
+    return min(limits) if limits else None
+
+
 class ToolInvocation:
     """Execute one call while retaining its authority, evidence and terminal result."""
 
@@ -263,8 +283,11 @@ class ToolInvocation:
         ) = None,
         knowledge_flags: NoticeStore | None = None,
         knowledge_checks: KnowledgeCheckBinding | None = None,
+        trusted_stand_ins: Callable[[str], frozenset[str]] = lambda _controller: frozenset(),
         fork_tool_call_limit: Callable[[Session], Awaitable[int | None]] | None = None,
     ) -> None:
+        # The stand-in tools each enrolled controller trusts now, read at call time.
+        self.trusted_stand_ins = trusted_stand_ins
         # The host's limit on a fork's real tool calls; its marks count only where it applies.
         self.fork_tool_call_limit = fork_tool_call_limit
         # Where knowledge tools read flags unless given their own (``cayu.knowledge.at_use``).
@@ -286,6 +309,51 @@ class ToolInvocation:
         self._fork_lineage_tool_allowed = fork_lineage_tool_allowed
         self._workspace_capture_operations = BoundedInvocationOperationRegistry(
             max_operations=_MAX_RETAINED_WORKSPACE_CAPTURE_OPERATIONS
+        )
+
+    async def answer_simulated_call(
+        self,
+        session: Session,
+        simulated: SimulatedCall,
+        tool_call: runtime_records.ToolCallRequest,
+        registered_tool: runtime_records.RegisteredTool,
+        *,
+        planned: ToolPolicyResult | None,
+        planned_evidence: ToolPolicyEvidence | None,
+        run_time_left: Callable[[], float | None] | None = None,
+    ) -> tuple[ToolResult, SimulationSource]:
+        """The answer of a simulated call production would run, the same on every path.
+
+        Live dispatch, both continuations, pending-round recovery and a staged
+        sibling's recovery all answer through here, so a crash never changes
+        what the model is told: the stand-in the host still trusts, under the
+        call's own time limit and bounded as its live answer is, else the fixed
+        result.
+
+        It answers only a call its round's plan let run (``planned`` and
+        ``planned_evidence``). A call the plan refused (not exposed,
+        unregistered, ambiguous, denied for any reason) belongs to its own
+        rejection path on every path, so a caller that reaches here with one
+        is a bug: it is refused loudly rather than running author code.
+        """
+
+        if tool_policy_plan_refused(planned, planned_evidence):
+            raise RuntimeError(
+                "A simulated call its round's plan refused is never answered as simulated."
+            )
+
+        return await simulated_answer(
+            simulated,
+            registered_tool.tool,
+            tool_call.arguments,
+            stand_in_trusted=stand_in_trusted(session, tool_call.name, self.trusted_stand_ins),
+            time_limit=_simulated_time_limit(self._tool_timeout_seconds, run_time_left),
+            result_limit_bytes=stand_in_result_limit(
+                registered_tool, self.terminals.projection_policy
+            ),
+            terminal_limit_bytes=stand_in_terminal_limit(registered_tool),
+            inline_policy=stand_in_inline_policy(self.terminals.projection_policy),
+            session_key=session.id,
         )
 
     async def fork_call_refused(
@@ -971,7 +1039,15 @@ class ToolInvocation:
                         scope_finalized=True,
                     )
             else:
-                simulated_result, source = simulated_tool_result()
+                simulated_result, source = await self.answer_simulated_call(
+                    session,
+                    simulated,
+                    tool_call,
+                    registered_tool,
+                    planned=policy_result,
+                    planned_evidence=policy_evidence,
+                    run_time_left=run_time_left,
+                )
                 terminal_fields = simulated.fields(source)
                 event_type = (
                     EventType.TOOL_CALL_FAILED

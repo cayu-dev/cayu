@@ -50,7 +50,7 @@ from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
     active_invocation_execution_profile_matches_session_epoch,
 )
-from cayu.sessions._fork_simulation import fork_simulated_tools
+from cayu.sessions._fork_simulation import fork_simulated_tools, fork_stand_in_tools
 from cayu.sessions._model_failover import (
     ModelFailoverCandidate,
     ModelFailoverPlan,
@@ -914,7 +914,9 @@ def prepare_execution_profile_continuation(
         )
         # A simulating fork's tools have their effects taken away, as when it ran.
         candidate = _execution_profile_with_simulated_tools(
-            candidate, sorted(fork_simulated_tools(session.metadata))
+            candidate,
+            sorted(fork_simulated_tools(session.metadata)),
+            stand_ins=sorted(fork_stand_in_tools(session.metadata)),
         )
         if invocation_loop_policies is None and expected.schema_version >= 2:
             candidate = execution_profile_with_component(

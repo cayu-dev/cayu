@@ -1537,6 +1537,25 @@ class Tool(ABC):
     async def run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         """Execute a tool call asynchronously and return a ``ToolResult``."""
 
+    def stand_in(self, arguments: Mapping[str, Any]) -> ToolResult | None:
+        """Answer a call in a fork that simulates this tool, or ``None`` for the fixed answer.
+
+        A fork controller's fork may hold this tool as simulated: the call is
+        recorded and never runs. When the host trusts this tool's stand-in
+        (``ForkController.stand_in_tools``), Cayu calls this with a copy of the
+        call's validated arguments, and the model is given what it returns as
+        the call's result; ``None`` gives Cayu's fixed "recorded and not carried
+        out" result. It must never call ``run`` or the tool's client, must
+        compute only from ``arguments``, quickly, and must not change the
+        tool's state: it runs on its own thread, alongside the same tool
+        object's other calls. Cayu runs it off the event loop under the call's
+        time limit and treats a raise, an overrun, an awaitable or any other
+        return as a failed simulated call. Cayu can't stop it from reaching the
+        network or credentials: the host's trust is the only guard.
+        """
+
+        return None
+
 
 def tool_pauses_session(tool: object) -> bool:
     """Whether a tool pauses its session and is continued without its caller.

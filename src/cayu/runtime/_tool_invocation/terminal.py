@@ -44,6 +44,7 @@ from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _tool_execution as tool_execution
 from cayu.runtime import _tool_results as tool_results
 from cayu.runtime._event_writer import RuntimeEventWriter, prepare_runtime_event
+from cayu.runtime._fork_simulation import is_simulated_terminal
 from cayu.runtime._invocation_lifecycle import InvocationContext
 from cayu.runtime._phase_timing import timed_phase
 from cayu.runtime._tool_effect_state import (
@@ -288,6 +289,12 @@ DeferredTerminalCaptureRecorder = Callable[[Event], Awaitable[Event]]
 TerminalEventEmitter = Callable[[Event], Awaitable[Event]]
 
 
+def terminal_result_payload_bytes(result: ToolResult) -> int:
+    """A result's size as the terminal payload limit measures it (canonical durable JSON)."""
+
+    return _durable_payload_utf8_size(result.model_dump(mode="json"))
+
+
 class ToolTerminalPublisher:
     """Publish live or recovered outcomes through the same terminal boundary."""
 
@@ -404,6 +411,12 @@ class ToolTerminalPublisher:
             events=(event,),
         )
         await self._event_writer.fan_out_persisted([event])
+
+    @property
+    def projection_policy(self) -> ToolResultProjectionPolicy | None:
+        """The app's tool-result projection policy, if any."""
+
+        return self._tool_result_projection_policy
 
     def detached_environment_work(self) -> set[asyncio.Future[Any]]:
         return set(self._detached_projections)
@@ -601,7 +614,7 @@ class ToolTerminalPublisher:
             maximum_bytes += tool_execution.approved_arguments_notice_bytes(redactor)
         observed_bytes = await self.governor.run_cpu(
             _terminal_publication_work_estimate(event),
-            lambda: _durable_payload_utf8_size(result.model_dump(mode="json")),
+            lambda: terminal_result_payload_bytes(result),
         )
         if observed_bytes <= maximum_bytes:
             return event, result, False
@@ -1136,7 +1149,13 @@ class ToolTerminalPublisher:
         int,
     ]:
         policy = self._tool_result_projection_policy
-        if policy is None:
+        if policy is None or is_simulated_terminal(event):
+            # A simulated call's result is never projected, on any path (before
+            # staging, before observational hooks, after modifying hooks): a
+            # stand-in's answer is bounded on its thread so the projection
+            # policy would leave it inline, and the fixed results are small. So
+            # it carries no projection record and writes no artifact, and every
+            # path publishes the same bytes, a recovery that never projects too.
             return _unprojected_result(event=event, result=result, effect=effect, redactor=redactor)
         if event.payload.get("terminal_outcome") == "invalid_tool_output" and event.payload.get(
             "durable_value_error_code"

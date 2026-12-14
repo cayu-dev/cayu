@@ -80,7 +80,6 @@ from cayu.runtime._fork_simulation import (
     simulated_call,
     simulated_in,
     simulated_refusal,
-    simulated_tool_result,
 )
 from cayu.runtime._fork_tool_call_limit import fork_tool_call_limit_applies
 from cayu.runtime._interruption_coordinator import (
@@ -1621,6 +1620,7 @@ class PendingToolRoundRecovery:
             ),
             pause_authority={},
             idempotency_options={},
+            answer_simulated_call=self._tool_invocation.answer_simulated_call,
         )
         await round_owner.admit()
         # Calls whose tool body the replay actually entered.
@@ -1751,6 +1751,8 @@ class PendingToolRoundRecovery:
             simulated is not None
             and registered_tool is not None
             and not is_fork_refusal(session, planned)
+            and pending_approval_reader.effective_tool_policy_evidence(pending_tool_call)
+            is ToolPolicyEvidence.AUTHORITATIVE
         ):
             # Answered as ``execute`` answers it: production's refusal for a call
             # it never runs (a planned DENY, invalid arguments, a denied tool),
@@ -1772,7 +1774,16 @@ class PendingToolRoundRecovery:
                     ),
                 )
             else:
-                simulated_result, source = simulated_tool_result()
+                simulated_result, source = await self._tool_invocation.answer_simulated_call(
+                    session,
+                    simulated,
+                    tool_call,
+                    registered_tool,
+                    planned=planned,
+                    planned_evidence=pending_approval_reader.effective_tool_policy_evidence(
+                        pending_tool_call
+                    ),
+                )
                 fields = simulated.fields(source)
             simulated_terminals[pending_tool_call.tool_call_id] = fields
             return simulated_result, None

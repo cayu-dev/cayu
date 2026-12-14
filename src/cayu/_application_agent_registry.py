@@ -1088,6 +1088,35 @@ class ApplicationAgentRegistry:
                 "host_tools names tools that no enrolled agent registers: "
                 + ", ".join(unknown_host_tools)
             )
+        if controller.stand_in_tools:
+            # A stand-in runs on a thread nothing can stop, so it needs the limit a
+            # real call has; enrollment is the earliest place to say so.
+            if self._tool_timeout_seconds is None:
+                raise ValueError(
+                    "stand_in_tools needs a tool timeout, the limit a stand-in runs under: "
+                    "set tool_execution.tool_timeout_seconds, for example "
+                    "CayuConfig(tool_execution=ToolExecutionConfig(tool_timeout_seconds=30))."
+                )
+            from cayu.tools.base import Tool
+
+            with_stand_ins = {
+                name
+                for base in enrolled_bases
+                for name, registered in base.tools.items()
+                if type(registered.tool).stand_in is not Tool.stand_in
+            }
+            unknown_stand_ins = [
+                name for name in controller.stand_in_tools if name not in with_stand_ins
+            ]
+            if unknown_stand_ins:
+                raise ValueError(
+                    "stand_in_tools names tools that no enrolled agent registers with a "
+                    "stand_in: "
+                    + ", ".join(unknown_stand_ins)
+                    + ". Remove them from the controller's stand_in_tools "
+                    "(CAYU_FORK_CONTROLLER_STAND_IN_TOOLS), or give each tool its stand_in "
+                    "method back."
+                )
         if controller.allow_model_runs and hosted_types.intersection(controller.host_tools):
             # The per-fork cap is a strict budget, and provider-hosted tools have
             # no hard per-response ceiling, so such a fork could never run.

@@ -53,7 +53,11 @@ from cayu.sessions._execution_profile_checkpoint import (
     execution_profile_baseline_from_session_metadata,
     execution_profile_from_session_metadata,
 )
-from cayu.sessions._fork_simulation import fork_simulated_tools, fork_simulation_effect_authority
+from cayu.sessions._fork_simulation import (
+    fork_simulated_tools,
+    fork_simulation_effect_authority,
+    fork_stand_in_tools,
+)
 from cayu.sessions._model_failover import MODEL_FAILOVER_CHECKPOINT_KEY, ModelFailoverSelection
 from cayu.sessions.checkpoints import (
     CHECKPOINT_SCHEMA_VERSION_KEY,
@@ -1291,7 +1295,9 @@ def _validate_simulated_effect_authority(
     if simulated:
         if wrapped is None:
             raise ValueError("Fork child profile conflicts with its simulated tools.")
-        expected = _simulated_effect_authority_component(wrapped, simulated)
+        expected = _simulated_effect_authority_component(
+            wrapped, simulated, fork_stand_in_tools(fork.metadata)
+        )
     elif inherited and wrapped is not None:
         # Kept a simulating source's profile and simulates nothing: it carries
         # the component its source wrapped, which its record names.

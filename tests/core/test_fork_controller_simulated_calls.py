@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -119,6 +119,9 @@ def _app(
     policy: ToolPolicy | None = None,
     session_execution: SessionExecutionConfig | None = None,
     host_tools: tuple[str, ...] = (),
+    stand_ins: tuple[str, ...] = (),
+    max_tool_calls_per_fork: int | None = None,
+    artifact_root: Path | None = None,
     allow_model_runs: bool = True,
     tool_exposure_policy: Any = None,
     **app_options: Any,
@@ -153,9 +156,25 @@ def _app(
                 host_tool_rule=RULE,
                 host_tools=host_tools,
                 simulate_host_tools=simulate,
+                stand_in_tools=stand_ins,
+                max_tool_calls_per_fork=max_tool_calls_per_fork,
                 allow_model_runs=allow_model_runs,
                 fork_budget_limit=fork_budget_limit() if allow_model_runs else None,
             )
+        )
+    if artifact_root is not None:
+        # An environment with an artifact store, where a projection policy could write.
+        from tests.core.test_tool_start_argument_quarantine import _portable_environment_spec
+
+        from cayu.artifacts.local import LocalArtifactStore
+        from cayu.environments.base import Environment
+
+        app.register_environment(
+            Environment(
+                _portable_environment_spec("with-artifacts"),
+                artifact_store=LocalArtifactStore(artifact_root, store_id="fork-artifacts"),
+            ),
+            default=True,
         )
     return app, tools
 
@@ -1076,7 +1095,12 @@ async def _woken_fork(
     crash: bool = False,
     database: Path | None = None,
     order: tuple[str, ...] = ("sleep_until", "wire_funds", "post_journal"),
+    post_journal: HostTool | None = None,
+    arguments: Mapping[str, dict[str, Any]] | None = None,
+    stand_ins: tuple[str, ...] = (),
+    restart_stand_ins: tuple[str, ...] | None = None,
     lose: Callable[[CayuApp], None] | None = None,
+    deny: tuple[str, ...] = ("wire_funds",),
     **app_options: Any,
 ):
     """A fork that holds ``sleep_until`` for real sleeps, then a wake continues its round.
@@ -1084,7 +1108,8 @@ async def _woken_fork(
     The round also holds a simulated call the policy denies and one it would run.
     With ``crash`` the process is lost inside the woken round, after the simulated
     write's start and before its terminal (or where ``lose`` makes it lost);
-    recovery and a second wake follow.
+    recovery and a second wake follow, trusting ``restart_stand_ins``
+    (default: ``stand_ins``).
     """
 
     from datetime import UTC, datetime
@@ -1108,37 +1133,33 @@ async def _woken_fork(
         **_tools(),
         "wire_funds": NeverRun("wire_funds", ToolEffect.EXTERNAL),
         "sleep_until": SleepUntilTool(),
+        **({} if post_journal is None else {"post_journal": post_journal}),
+    }
+    call_arguments = {
+        "sleep_until": {"duration_seconds": 1},
+        "wire_funds": {"usd": 5},
+        "post_journal": {"amount": 6},
+        **(arguments or {}),
     }
 
-    def build(provider: ScriptedProvider):
+    def build(provider: ScriptedProvider, trusted: tuple[str, ...] = stand_ins):
         return _app(
             store,
             provider,
             tools=tools,  # type: ignore[arg-type]
             hooks=hooks,
-            policy=StaticToolPolicy(deny={"wire_funds"}),
+            policy=StaticToolPolicy(deny=set(deny)),
             host_tools=("sleep_until",),
             task_store=tasks,
             clock=clock,
+            stand_ins=trusted,
             **app_options,
         )
 
     provider = ScriptedProvider(
         [
             _completed("closed"),
-            _two_calls(
-                *(
-                    (
-                        name,
-                        {
-                            "sleep_until": {"duration_seconds": 1},
-                            "wire_funds": {"usd": 5},
-                            "post_journal": {"amount": 6},
-                        }[name],
-                    )
-                    for name in order
-                )
-            ),
+            _two_calls(*((name, call_arguments[name]) for name in order)),
             _completed("done"),
         ]
     )
@@ -1167,7 +1188,10 @@ async def _woken_fork(
 
         from cayu.tasks.session_wakes import _cancel_session_wake_attempts
 
-        app, _tools_by_name = build(ScriptedProvider([_completed("done")]))
+        app, _tools_by_name = build(
+            ScriptedProvider([_completed("done")]),
+            stand_ins if restart_stand_ins is None else restart_stand_ins,
+        )
         await rebind_test_invocation(store, "compass-child")
         await app.recover_incomplete_session(
             IncompleteSessionRecoveryRequest(session_id="compass-child")

@@ -592,6 +592,55 @@ From an `external` tool, which is the default when no effect is declared, it
 means the effect's outcome is unknown: Cayu interrupts the session for
 reconciliation instead of continuing. Raise only when that is true.
 
+### Answer a simulated call
+
+A fork controller enrolled with `simulate_host_tools` can give its forks tools
+it may not run; a call to one is recorded and never runs, and gets a fixed
+"recorded and not carried out" result. A tool can give a typical answer
+instead, so the fork's run continues on something like the real result:
+
+```python
+class PostJournal(Tool):
+    def stand_in(self, arguments):
+        return ToolResult(content=f"Posted entry J-{arguments['entry']}.")
+```
+
+A stand-in is never called unless the host names the tool in the controller's
+`stand_in_tools`: it is your code, run for a call nobody approved.
+
+- Never call `run` or the tool's client from it, and reach nothing outside the
+  process: no network, no credentials, no files. Compute the answer from the
+  arguments alone, and quickly.
+- It gets a copy of the call's arguments, already validated against the tool's
+  schema; a call with invalid arguments is refused before it is reached.
+- Return a plain `ToolResult` (not a subclass of it), or `None` for the fixed
+  result. It is synchronous. Keep the answer small: one larger than the tool's
+  terminal limit or the app's inline limits for tool results (bytes, and the
+  artifact policy's token estimate) fails the call. It is never externalized
+  or projected, not even by a custom projection policy. It is published as any
+  tool's result is (an error with blank content gets a fixed text; fields Cayu
+  reserves are dropped), and is measured as published.
+- It runs on a thread of its own, alongside the same tool object's other calls,
+  so it must not change the tool's state.
+- Cayu runs it off the event loop, in the call's context, for at most the call's
+  own time limit (the app's tool timeout, which a host trusting stand-ins must
+  set, within the run's remaining time). A thread can't be stopped: one that
+  overruns keeps its thread until it returns and the call fails. A raise, an
+  awaitable or any other return also fails the call, without its detail. At
+  most as many stand-ins run at once as the machine has CPUs; while overrunning
+  ones hold them all, later calls fail without starting, and one session holds
+  at most half of them. Its answer is checked, measured and copied on its own
+  thread within the same limit, so nothing of it runs on the event loop.
+- Cayu does not enforce the first rule: it can't stop a stand-in from reaching
+  the network or the tool's credentials. The host's choice of tools is the
+  guard.
+- After a crash, recovery may call it again for a call that had no answer yet;
+  a stand-in that sometimes raises can then fail that call. An answer already
+  recorded is never replaced.
+
+The call's events say `simulated_by: author_stand_in`; the model can't tell the
+answer from a real one. See `docs/fork-overlays.md`, "Simulated tools".
+
 ### End each turn through a known tool
 
 If every turn must end in a particular tool, such as a clarification question

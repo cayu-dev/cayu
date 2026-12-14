@@ -123,6 +123,7 @@ class PausedToolRound:
             clock=clock,
             emit_result=invocation.terminals.publish_result,
             emit_terminal=invocation.terminals.emit_staged,
+            answer_simulated_call=invocation.answer_simulated_call,
             defer_terminals=defer_terminals,
             terminal_payload_limits=(
                 await _tool_terminal_payload_limits(
