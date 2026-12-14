@@ -100,8 +100,11 @@ def signal_server(tmp_path):
         asyncio.run(context.close())
 
 
-def _outcomes(app: CayuApp) -> list:
-    return asyncio.run(knowledge_outcomes(app.session_store))
+def _outcomes(client: TestClient, app: CayuApp) -> list:
+    # Read on the server's loop, which keeps using the store in the background. A read
+    # from a loop of its own can wait on the store's lock and never be woken.
+    assert client.portal is not None
+    return client.portal.call(knowledge_outcomes, app.session_store)
 
 
 def _score(client: TestClient, selector: str, assertions: list, key: str) -> dict:
@@ -129,19 +132,19 @@ def test_a_failed_score_counts_once_and_its_replay_records_what_the_first_try_co
         # Saving the capture scores it with its own assertions, which pass.
         selector, _ = _destination(client, "corpus")
         _score(client, selector, _PASSING, "passing")
-        assert _outcomes(app) == []
+        assert _outcomes(client, app) == []
         attempts.clear()
         # The result is saved even though its outcome could not be recorded.
         receipt = _score(client, selector, _FAILING, "failing")
-        assert _outcomes(app) == []
+        assert _outcomes(client, app) == []
         assert _score(client, selector, _FAILING, "failing") == receipt
-        [outcome] = _outcomes(app)
+        [outcome] = _outcomes(client, app)
         assert outcome.kind == EVAL_FAILED_KIND
         assert (outcome.session_id, outcome.refs) == (_SESSION_ID, (GUIDANCE,))
         assert outcome.signal is not None
         assert outcome.signal.eval_result == receipt["plan"]["captured_result_revision"]
         _score(client, selector, _FAILING, "failing-again")
-        assert _outcomes(app) == [outcome]
+        assert _outcomes(client, app) == [outcome]
 
 
 def test_unchanged_work_evaluated_through_every_route_is_one_outcome(signal_server) -> None:
@@ -163,7 +166,7 @@ def test_unchanged_work_evaluated_through_every_route_is_one_outcome(signal_serv
     with TestClient(server) as client:
         candidate = failing(client, "a refund")
         # A preview stores nothing, so it is no evaluation yet.
-        assert _outcomes(app) == []
+        assert _outcomes(client, app) == []
         launched = client.post(
             f"/api/evals/sessions/{_SESSION_ID}/evaluation/launch",
             headers={**_AUTH_HEADERS, "Idempotency-Key": "launch-one"},
@@ -179,7 +182,7 @@ def test_unchanged_work_evaluated_through_every_route_is_one_outcome(signal_serv
             },
         )
         assert launched.status_code == 202, launched.text
-        [outcome] = _outcomes(app)
+        [outcome] = _outcomes(client, app)
         assert outcome.kind == EVAL_FAILED_KIND and outcome.refs == (GUIDANCE,)
         assert outcome.signal is not None
         assert outcome.signal.eval_result == launched.json()["captured"]["record"]["revision"]
@@ -193,7 +196,7 @@ def test_unchanged_work_evaluated_through_every_route_is_one_outcome(signal_serv
         assert saved.status_code == 201, saved.text
         selector, _ = _destination(client, "corpus")
         _score(client, selector, _FAILING, "failing")
-        assert _outcomes(app) == [outcome]
+        assert _outcomes(client, app) == [outcome]
 
 
 @pytest.mark.parametrize(
@@ -207,4 +210,4 @@ def test_a_failed_evaluation_records_nothing_when_off_or_nothing_was_shown(
     with TestClient(server) as client:
         selector, _ = _destination(client, "corpus")
         _score(client, selector, _FAILING, "failing")
-        assert _outcomes(app) == []
+        assert _outcomes(client, app) == []
