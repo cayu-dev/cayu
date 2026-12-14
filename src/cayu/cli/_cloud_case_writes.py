@@ -26,6 +26,11 @@ allowance (`cayu cloud compass model-runs allow`), so it spends the Agent's mone
 - `writes show` reads one job (`GET .../case-review/writes/{job_id}`). Cloud has no route that
   lists an Agent's jobs, so `writes list` reads again each job this computer started or was
   answered.
+- A job whose writers won't run again by themselves says so (`case_proposals.retry_writers`), with
+  Cloud's sentence and, when a retry would reach them, the action that asks for one, which each
+  job printed turns into its `cases retry-writers` command (`retry_command`, `_cloud_case_retry`)
+  and the `cases write` over the job's own window that runs them once marked
+  (`retried_write_command`): a writer runs only at a job whose window holds its session.
 
 All three routes need a developer or admin signed in with `cayu cloud login`; Cloud refuses an
 API key with `person_required`. A job that failed, or finished with no case proposed or waiting
@@ -47,6 +52,12 @@ from typing import Any, cast
 from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
+from cayu.cli._cloud_case_retry import (
+    action_command,
+    cloud_options,
+    option_words,
+    window_write_command,
+)
 from cayu.cli._cloud_case_state import CaseReviewState, SignedIn
 from cayu.cli._cloud_compass_probes import _clouds_message, _usd
 from cayu.cli._cloud_features import _reworded
@@ -622,7 +633,7 @@ def _started(
         )
         answer["job"] = final
         output["stopped_waiting"] = stopped
-    return _with_outcome(output, answer["job"])
+    return _with_outcome(output, answer["job"], words)
 
 
 def writes_command(
@@ -649,6 +660,8 @@ def writes_command(
                         "job_id": job_id,
                         "job": job,
                         "outcome": outcome(_mapping(job)),
+                        "retry_command": words.retry(_mapping(job)),
+                        "retried_write_command": words.retried_write(_mapping(job)),
                         "error": None,
                     }
                 )
@@ -659,6 +672,8 @@ def writes_command(
                         "job_id": job_id,
                         "job": None,
                         "outcome": None,
+                        "retry_command": None,
+                        "retried_write_command": None,
                         "error": {
                             "category": error.category,
                             "code": error.code,
@@ -689,7 +704,7 @@ def writes_command(
         )
         read["job"] = final
         output["stopped_waiting"] = stopped
-    return _with_outcome(output, read["job"])
+    return _with_outcome(output, read["job"], words)
 
 
 def outcome(job: Mapping[str, Any]) -> str:
@@ -714,8 +729,10 @@ def _count(value: object) -> int:
     return value if type(value) is int else 0
 
 
-def _with_outcome(output: dict[str, Any], job: Mapping[str, Any]) -> dict[str, Any]:
+def _with_outcome(output: dict[str, Any], job: Mapping[str, Any], words: _Words) -> dict[str, Any]:
     output["outcome"] = outcome(job)
+    output["retry_command"] = words.retry(job)
+    output["retried_write_command"] = words.retried_write(job)
     if output["outcome"] in {"failed", "no_cases"}:
         output["_exit_status"] = NOTHING_CAME_EXIT
     return output
@@ -903,27 +920,47 @@ class _Words:
         self._scope = scope
 
     def _cases(self, *words: str) -> str:
-        return shlex.join(["cayu", "cloud", *self._scope, "cases", *words])
+        return shlex.join(["cayu", "cloud", *cloud_options(self._scope), "cases", *words])
 
     def write(self, request: Mapping[str, Any], *, confirmed: object) -> str:
-        words = ["write", "--application", self.application]
+        words = ["write", *option_words("--application", self.application)]
         if self.agent is not None:
-            words += ["--agent", self.agent]
+            words += option_words("--agent", self.agent)
         if isinstance(request.get("start"), str):
-            words += ["--since", request["start"]]
+            words += option_words("--since", request["start"])
         if isinstance(request.get("end"), str):
-            words += ["--until", request["end"]]
+            words += option_words("--until", request["end"])
         if isinstance(request.get("after_job_id"), str):
-            words += ["--after-job", request["after_job_id"]]
+            words += option_words("--after-job", request["after_job_id"])
         if confirmed is not None:
-            words += ["--at-most-usd", str(confirmed), "--yes"]
+            words += [*option_words("--at-most-usd", str(confirmed)), "--yes"]
         return self._cases(*words)
 
     def forget(self) -> str:
-        return self._cases("write", "--application", self.application, "--forget")
+        return self._cases("write", *option_words("--application", self.application), "--forget")
 
     def show(self, job_id: str) -> str:
-        return self._cases("writes", "show", "--application", self.application, job_id, "--wait")
+        # A job id that could be read as an option comes last, after `--`.
+        return self._cases(
+            "writes",
+            "show",
+            *option_words("--application", self.application),
+            *(("--wait", "--", job_id) if job_id.startswith("-") else (job_id, "--wait")),
+        )
+
+    def retry(self, job: Mapping[str, Any]) -> str | None:
+        """The `cases retry-writers` command for the job's writers that won't run again by
+        themselves, from the action Cloud names for them; None when it names none."""
+
+        retry = _mapping(_mapping(job.get("case_proposals")).get("retry_writers"))
+        return action_command(retry.get("action"), self._scope)
+
+    def retried_write(self, job: Mapping[str, Any]) -> str | None:
+        """The `cases write` over the job's own window, after it, that runs the writers its
+        retry marks (`window_write_command`); None when its retry names no action."""
+
+        retry = _mapping(_mapping(job.get("case_proposals")).get("retry_writers"))
+        return window_write_command(retry.get("action"), job, self._scope)
 
 
 def _mapping(value: object) -> Mapping[str, Any]:
@@ -1024,7 +1061,13 @@ def _headline(job: Mapping[str, Any]) -> str:
     return _cell(job.get("status"))
 
 
-def render_job(job: Mapping[str, Any]) -> list[str]:
+def render_job(
+    job: Mapping[str, Any], retry_command: object = None, write_command: object = None
+) -> list[str]:
+    """A job's lines; ``retry_command`` is the `cases retry-writers` command its
+    `retry_writers` action makes, offered after Cloud's sentence, and ``write_command`` the
+    `cases write` over the job's own window that runs those writers once marked."""
+
     lines = [f"Case-writing job {_cell(job.get('job_id'))}: {_headline(job)}"]
     fields: list[tuple[str, str]] = []
     if job.get("started_by") is not None:
@@ -1078,6 +1121,9 @@ def render_job(job: Mapping[str, Any]) -> list[str]:
             )
         elif outcome(job) == "no_cases":
             fields.append(("Why", "Compass proposed no case and gave no reason."))
+        retry = proposals.get("retry_writers")
+        if isinstance(retry, dict) and retry.get("message") is not None:
+            fields.append(("Retry writers", _cell(retry.get("message"), limit=1000)))
     error = job.get("error")
     if isinstance(error, dict):
         fields.append(
@@ -1088,6 +1134,19 @@ def render_job(job: Mapping[str, Any]) -> list[str]:
             )
         )
     lines += [f"  {(label + ':').ljust(_LABEL_WIDTH)} {value}" for label, value in fields]
+    if isinstance(retry_command, str):
+        lines += [
+            "",
+            f"To mark those writers to run again, run `{_cell(retry_command, limit=2000)}`; it "
+            "runs nothing and spends nothing. A later Write cases whose window holds their "
+            "sessions runs them"
+            + (
+                f", such as this job's window again: `{_cell(write_command, limit=2000)}`, which "
+                "prints its estimate and asks first."
+                if isinstance(write_command, str)
+                else "; it prints its estimate and asks first."
+            ),
+        ]
     return lines
 
 
@@ -1107,7 +1166,13 @@ def render_writes(output: Mapping[str, Any]) -> str:
         for item in items:
             job = item.get("job")
             if isinstance(job, dict):
-                blocks.append("\n".join(render_job(job)))
+                blocks.append(
+                    "\n".join(
+                        render_job(
+                            job, item.get("retry_command"), item.get("retried_write_command")
+                        )
+                    )
+                )
             else:
                 error = item.get("error") or {}
                 blocks.append(
@@ -1116,7 +1181,9 @@ def render_writes(output: Mapping[str, Any]) -> str:
                 )
         return "\n\n".join(blocks)
     if operation == "cases.writes.show":
-        lines = render_job(result["job"])
+        lines = render_job(
+            result["job"], output.get("retry_command"), output.get("retried_write_command")
+        )
         if output.get("stopped_waiting"):
             lines += ["", "Stopped waiting; the job goes on."]
         return "\n".join(lines)
@@ -1159,7 +1226,7 @@ def render_writes(output: Mapping[str, Any]) -> str:
             f"spending up to about {_cell(cost.get('at_most_usd'))} USD.",
             "",
         ]
-    lines += render_job(job)
+    lines += render_job(job, output.get("retry_command"), output.get("retried_write_command"))
     if output.get("stopped_waiting"):
         lines += ["", "Stopped waiting; the job goes on."]
     if job.get("status") not in FINISHED and not output.get("held"):

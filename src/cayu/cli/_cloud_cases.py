@@ -2,7 +2,8 @@
 
 `status`, `enable` and `disable` (here) turn case review on or off; `write` and `writes`
 (`_cloud_case_writes`) have Compass write cases from the Agent's sessions; `list`, `show`,
-`confirm` and `discard` (`_cloud_case_proposals`) review the cases proposed.
+`confirm` and `discard` (`_cloud_case_proposals`) review the cases proposed. `retry-writers`
+(`_cloud_case_retry`) marks the case writers that don't run again by themselves to run again.
 
 Where the Organization runs its own Arena case service (the `case_review` built-in feature),
 a signed-in developer or admin turns case review on for an Agent: Cayu Cloud enrolls the
@@ -38,6 +39,13 @@ from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_case_proposals import add_review_parsers, render_review, review_command
+from cayu.cli._cloud_case_retry import (
+    add_retry_parser,
+    cloud_options,
+    option_words,
+    render_retry,
+    retry_command,
+)
 from cayu.cli._cloud_case_state import CaseReviewState, SignedIn
 from cayu.cli._cloud_case_writes import (
     add_write_parsers,
@@ -55,8 +63,8 @@ from cayu.cli._cloud_settings import _cell
 #: The `cases` commands that turn case review on or off.
 WRITES = ("enable", "disable")
 #: The `cases` commands that change the Agent's: turning case review on or off, starting
-#: Compass's case writers, and deciding a proposed case.
-CHANGES = (*WRITES, "write", "confirm", "discard")
+#: Compass's case writers or marking them to run again, and deciding a proposed case.
+CHANGES = (*WRITES, "write", "retry-writers", "confirm", "discard")
 #: The `cases` commands that keep requests on this computer, as the person signed in
 #: (`_cloud_case_state`).
 KEEPING = ("write", "writes", "list", "show", "confirm", "discard")
@@ -155,6 +163,7 @@ def add_cases_parser(
     disable.add_argument("--yes", action="store_true", help="Turn it off without asking first.")
     add_output_argument(disable, render_cases)
     add_write_parsers(actions, seconds=seconds, render=render_writes)
+    add_retry_parser(actions, render=render_retry)
     add_review_parsers(actions, render=render_review)
 
 
@@ -174,6 +183,13 @@ def cases_command(
     (`_cloud_case_state`): the CLI's config directory, and ``signed_in`` whose they are."""
 
     action = arguments.cases_command
+    if action == "retry-writers":
+        return retry_command(
+            arguments,
+            client=client,
+            application_id=application_id,
+            recovery_arguments=recovery_arguments,
+        )
     if action in KEEPING:
         if state_directory is None or signed_in is None:
             raise ValueError("`cayu cloud cases` needs a directory for its kept requests.")
@@ -252,8 +268,17 @@ def _command(action: str, application_id: str, recovery_arguments: Sequence[str]
     if "--api-key-file" in scope:
         index = scope.index("--api-key-file")
         del scope[index : index + 2]
+    # A value that begins with a dash is joined to its flag (`option_words`).
     return shlex.join(
-        ["cayu", "cloud", *scope, "cases", action, "--application", application_id, *extra]
+        [
+            "cayu",
+            "cloud",
+            *cloud_options(scope),
+            "cases",
+            action,
+            *option_words("--application", application_id),
+            *extra,
+        ]
     )
 
 

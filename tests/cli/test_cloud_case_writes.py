@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import io
 import json
+import shlex
 import time
 from collections.abc import Callable, Iterator
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, urlencode
 
 import httpx
 import pytest
 
-from cayu.cli import _cloud_api, _cloud_case_writes, main
+from cayu.cli import _cloud_api, _cloud_case_retry, _cloud_case_writes, main
 from cayu.cli import cloud as cloud_cli
 from cayu.cli._cloud_api import CloudApiClient
 from cayu.cli._cloud_auth import CloudAuthCredentials, CloudAuthStore
@@ -1275,7 +1277,14 @@ def test_writes_list_reads_again_the_jobs_this_computer_started(
 
     assert code == 0
     assert output["result"]["items"] == [
-        {"job_id": "job-1", "job": _SUCCEEDED, "outcome": "cases_proposed", "error": None}
+        {
+            "job_id": "job-1",
+            "job": _SUCCEEDED,
+            "outcome": "cases_proposed",
+            "retry_command": None,
+            "retried_write_command": None,
+            "error": None,
+        }
     ]
 
 
@@ -1366,6 +1375,7 @@ def test_a_cloud_without_the_routes_says_it_doesnt_offer_writing_cases(
 
 def test_writing_cases_acts_on_the_agent_and_reading_jobs_doesnt() -> None:
     assert cloud_cli._CHANGING_COMMANDS[("cases", "write")] == "agent"
+    assert cloud_cli._CHANGING_COMMANDS[("cases", "retry-writers")] == "agent"
     assert ("cases", "writes", "list") not in cloud_cli._CHANGING_COMMANDS
     assert ("cases", "writes", "show") not in cloud_cli._CHANGING_COMMANDS
 
@@ -1377,3 +1387,595 @@ def test_a_bad_window_is_a_usage_error(cloud, capsys: pytest.CaptureFixture[str]
 
     assert code == 2
     assert fake.requests == []
+
+
+# --- `cases retry-writers` -----------------------------------------------------------------
+
+_RETRY = f"{_WRITES}/retry-writers"
+_RETRY_WRITERS = ["retry-writers", "--application", "example-agent"]
+
+
+def _action(suffix: str, agent: str) -> dict[str, str]:
+    """An action as Cloud names one: the path under the Agent's Write cases, with the watched
+    agent percent-encoded as a query value."""
+
+    return {
+        "method": "POST",
+        "path": f"{_WRITES}{suffix}?{urlencode({'agent': agent}, quote_via=quote)}",
+    }
+
+
+def _retried(
+    agent: str = "close", retried: tuple[str, ...] = ("probe-a", "probe-b")
+) -> dict[str, Any]:
+    return {
+        "application_id": "example-agent",
+        "agent": agent,
+        "retried": list(retried),
+        "summary": (
+            f"Compass set {len(retried)} case writers of Agent example-agent to be retried. "
+            "Nothing ran and nothing was spent now."
+            if retried
+            else "No case writer of Agent example-agent was waiting to be retried."
+        ),
+        "action": _action("", agent) if retried else None,
+    }
+
+
+def _job_to_retry(action: dict[str, str] | None) -> dict[str, Any]:
+    proposals = dict(_WRITERS_FAILED["case_proposals"])
+    proposals["retry_writers"] = {
+        "writers": 2,
+        "by_themselves": 0,
+        "message": "In this job, 2 case writers ended without a usable result."
+        + ("" if action is not None else " Compass no longer watches their agent."),
+        "action": action,
+    }
+    return {**_WRITERS_FAILED, "case_proposals": proposals}
+
+
+def test_retry_writers_marks_them_and_names_write_cases_for_the_same_agent(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({("POST", _RETRY): httpx.Response(200, json=_retried())})
+
+    code, output = _json([*_RETRY_WRITERS, "--agent", "close"], capsys)
+
+    assert code == 0
+    assert output["ok"] is True
+    assert output["operation"] == "cases.retry-writers"
+    assert output["result"] == _retried()
+    assert output["write_command"] == (
+        "cayu cloud cases write --application example-agent --agent close"
+    )
+    (sent,) = [request for request in fake.requests if request.url.path == _RETRY]
+    assert sent.method == "POST"
+    assert sent.url.params["agent"] == "close"
+    assert sent.content == b""
+    # A fresh key without --idempotency-key, named in the answer.
+    assert sent.headers["Idempotency-Key"] == output["idempotency_key"]
+    assert output["idempotency_key"].startswith("cases-retry-writers-")
+    # Nothing is started: only the retry was posted, with no body.
+    assert [request.url.path for request in fake.requests if request.method == "POST"] == [_RETRY]
+
+    code, out, err = _text([*_RETRY_WRITERS, "--idempotency-key", "retry-1"], capsys)
+
+    assert code == 0, err
+    sent = [request for request in fake.requests if request.url.path == _RETRY][-1]
+    assert sent.headers["Idempotency-Key"] == "retry-1"
+    assert "agent" not in sent.url.params
+    assert out.splitlines()[:3] == [
+        "Case writers of Agent example-agent, agent close",
+        "  Writers marked:  probe-a, probe-b",
+        "  Idempotency key: retry-1",
+    ]
+    assert "Nothing ran and nothing was spent now." in out
+    assert out.splitlines()[-1] == (
+        "Retrying ran nothing and spent nothing. A later Write cases whose window holds a marked "
+        "writer's session runs it: `cayu cloud cases write --application example-agent --agent "
+        "close` asks for the default window, which ends now and reaches back as far as "
+        "Compass's passes read; give --since and --until for older sessions. It prints its "
+        "estimate and asks first."
+    )
+    assert "acting in Organization" in err
+
+    # Nothing to retry: Cloud names no action, so no command is offered.
+    fake.routes[("POST", _RETRY)] = httpx.Response(200, json=_retried(retried=()))
+    code, output = _json(_RETRY_WRITERS, capsys)
+    assert (code, output["write_command"]) == (0, None)
+    code, out, _ = _text(_RETRY_WRITERS, capsys)
+    assert code == 0
+    assert "  Writers marked:  none" in out
+    assert "cayu cloud cases write" not in out
+
+
+_RETRY_REFUSALS = [
+    (
+        409,
+        "case_writer_retry_unsupported",
+        "The Organization's Compass built-in doesn't offer retrying case writers yet; it must be "
+        "upgraded.",
+    ),
+    (409, "compass_not_watching", "The Organization's Compass doesn't watch Agent example-agent."),
+    (
+        404,
+        "agent_not_watched",
+        "The Organization's Compass doesn't watch agent audit of Agent example-agent.",
+    ),
+    (422, "idempotency_key_required", "Send an Idempotency-Key header."),
+    (403, "developer_required", "Only a developer or an admin retries case writers."),
+    (409, "idempotency_key_reused", "That key was used for another request."),
+    # Compass's own refusal passes through; a server error with Cloud's code is a refusal,
+    # not a lost answer.
+    (409, "disabled", "The Organization's Compass is off for Agent example-agent."),
+    (503, "case_writes_unconfigured", "This install doesn't run both Compass and case services."),
+]
+
+
+def test_every_refusal_of_a_retry_prints_clouds_sentence_and_code(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({})
+    for status, code, message in _RETRY_REFUSALS:
+        fake.routes[("POST", _RETRY)] = _refusal(status, code, message)
+
+        exit_code, out, err = _text([*_RETRY_WRITERS, "--idempotency-key", "k-1"], capsys)
+
+        assert exit_code == 2, code
+        assert out == ""
+        assert err.splitlines()[-1].startswith(f"Error: {message} ({code})"), err
+        assert "may have marked" not in err
+        exit_code, output = _json(_RETRY_WRITERS, capsys)
+        assert exit_code == 2
+        assert (output["ok"], output["error"]["code"]) == (False, code)
+        assert output["error"]["category"] != "case_writer_retry_outcome_unknown"
+        assert output["error"]["idempotency_key"].startswith("cases-retry-writers-")
+
+    fake.routes[("POST", _RETRY)] = _refusal(
+        422, "agent_required", "Compass watches several agents.", agents=["close", "audit"]
+    )
+    exit_code, output = _json(_RETRY_WRITERS, capsys)
+    assert exit_code == 2
+    assert output["error"]["message"] == (
+        "Compass watches several agents. (agent_required) Name one: `--agent close`, "
+        "`--agent audit`."
+    )
+
+    fake.routes[("POST", _RETRY)] = _refusal(403, "person_required", "Sign in as a person.")
+    exit_code, output = _json(_RETRY_WRITERS, capsys)
+    assert (exit_code, output["error"]["code"]) == (2, "person_required")
+    assert output["error"]["message"].startswith(
+        "Only a person asks for case writers to be retried"
+    )
+
+    del fake.routes[("POST", _RETRY)]
+    exit_code, output = _json(_RETRY_WRITERS, capsys)
+    assert (exit_code, output["error"]["category"]) == (2, "case_writer_retry_not_offered")
+
+
+def test_a_lost_retry_answer_names_the_same_request_under_its_key(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud(
+        {("POST", _RETRY): _refusal(504, "compass_outcome_unknown", "Compass's answer was lost.")}
+    )
+
+    code, output = _json([*_RETRY_WRITERS, "--agent", "close"], capsys)
+
+    assert code == 2
+    key = output["error"]["idempotency_key"]
+    assert output["error"]["category"] == "case_writer_retry_outcome_unknown"
+    again = (
+        "cayu cloud cases retry-writers --application example-agent --agent close "
+        f"--idempotency-key {key}"
+    )
+    assert f"`{again}`" in output["error"]["message"]
+    fake.routes[("POST", _RETRY)] = httpx.Response(200, json=_retried())
+
+    code = main([*shlex.split(again)[1:], "--json"])
+    output = json.loads(capsys.readouterr().out)
+
+    assert code == 0
+    assert output["idempotency_key"] == key
+    sent = [request for request in fake.requests if request.url.path == _RETRY]
+    assert [request.headers["Idempotency-Key"] for request in sent] == [key, key]
+
+
+def test_a_job_offers_its_retry_command_only_when_cloud_names_the_action(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({})
+    show = ["writes", "show", "--application", "example-agent", "job-1"]
+    offered = _job_to_retry(_action("/retry-writers", "close"))
+    fake.routes[("GET", f"{_WRITES}/job-1")] = httpx.Response(
+        200, json={"application_id": "example-agent", "agent": "close", "job": offered}
+    )
+    command = "cayu cloud cases retry-writers --application example-agent --agent close"
+    # The job's own window again, after it: a request for a window already asked for answers
+    # its first job.
+    write = (
+        "cayu cloud cases write --application example-agent --agent close "
+        f"--since {_START} --until {_END} --after-job job-1"
+    )
+
+    code, out, _ = _text(show, capsys)
+
+    assert code == 1
+    assert "  Retry writers:     In this job, 2 case writers ended without a usable result." in out
+    assert out.splitlines()[-1] == (
+        f"To mark those writers to run again, run `{command}`; it runs nothing and spends "
+        "nothing. A later Write cases whose window holds their sessions runs them, such as this "
+        f"job's window again: `{write}`, which prints its estimate and asks first."
+    )
+    code, output = _json(show, capsys)
+    assert (code, output["retry_command"], output["retried_write_command"]) == (1, command, write)
+    parsed = _parsed(write)
+    assert (parsed.agent, parsed.since, parsed.until, parsed.after_job) == (
+        "close",
+        _START,
+        _END,
+        "job-1",
+    )
+
+    # A job that doesn't give its window: the condition in words, and no window guessed.
+    windowless = {**offered, "window": None}
+    fake.routes[("GET", f"{_WRITES}/job-1")] = httpx.Response(
+        200, json={"application_id": "example-agent", "agent": "close", "job": windowless}
+    )
+    code, out, _ = _text(show, capsys)
+    assert out.splitlines()[-1] == (
+        f"To mark those writers to run again, run `{command}`; it runs nothing and spends "
+        "nothing. A later Write cases whose window holds their sessions runs them; it prints its "
+        "estimate and asks first."
+    )
+    code, output = _json(show, capsys)
+    assert (output["retry_command"], output["retried_write_command"]) == (command, None)
+
+    # No action: Cloud's sentence alone, and no command.
+    fake.routes[("GET", f"{_WRITES}/job-1")] = httpx.Response(
+        200, json={"application_id": "example-agent", "agent": "close", "job": _job_to_retry(None)}
+    )
+    code, out, _ = _text(show, capsys)
+    assert code == 1
+    assert "Compass no longer watches their agent." in out
+    assert "retry-writers" not in out
+    code, output = _json(show, capsys)
+    assert (code, output["retry_command"]) == (1, None)
+    # A job without `retry_writers` (an older Cloud or Compass) says nothing of a retry.
+    fake.routes[("GET", f"{_WRITES}/job-1")] = httpx.Response(
+        200, json={"application_id": "example-agent", "agent": "close", "job": _WRITERS_FAILED}
+    )
+    code, out, _ = _text(show, capsys)
+    assert "Retry writers" not in out
+    assert "retry-writers" not in out
+
+
+def test_an_agent_name_that_needs_encoding_round_trips(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    agent = "night shift/eu & co?"
+    fake = cloud(
+        {
+            ("POST", _RETRY): httpx.Response(200, json=_retried(agent)),
+            ("GET", f"{_WRITES}/job-1"): httpx.Response(
+                200,
+                json={
+                    "application_id": "example-agent",
+                    "agent": agent,
+                    "job": _job_to_retry(_action("/retry-writers", agent)),
+                },
+            ),
+        }
+    )
+
+    code, output = _json([*_RETRY_WRITERS, "--agent", agent], capsys)
+
+    assert code == 0
+    assert fake.requests[-1].url.path == _RETRY
+    assert fake.requests[-1].url.params["agent"] == agent
+    assert output["write_command"] == (
+        f"cayu cloud cases write --application example-agent --agent '{agent}'"
+    )
+    code, output = _json(["writes", "show", "--application", "example-agent", "job-1"], capsys)
+    assert output["retry_command"] == (
+        f"cayu cloud cases retry-writers --application example-agent --agent '{agent}'"
+    )
+    # Sent as printed, the same agent reaches Cloud.
+    assert main([*shlex.split(output["retry_command"])[1:], "--json"]) == 0
+    capsys.readouterr()
+    assert [request for request in fake.requests if request.url.path == _RETRY][-1].url.params[
+        "agent"
+    ] == agent
+    # The Agent too is taken from the action's path, decoded; an action the CLI has no
+    # command for offers none.
+    assert (
+        _cloud_case_retry.action_command(
+            {"method": "POST", "path": "/v1/applications/a%2Fb/case-review/writes?agent=x"},
+            ["--context", "staging.json"],
+        )
+        == "cayu cloud --context staging.json cases write --application a/b --agent x"
+    )
+    for action in (
+        {"method": "GET", "path": f"{_WRITES}/retry-writers"},
+        {"method": "POST", "path": f"{_WRITES}/estimate"},
+        {"method": "POST", "path": f"{_RETRY}?agent=x&agent=y"},
+        {"method": "POST", "path": f"{_RETRY}?agent="},
+        {"method": "POST", "path": f"{_RETRY}?other=x"},
+        None,
+    ):
+        assert _cloud_case_retry.action_command(action) is None, action
+
+
+def _parsed(command: str) -> Any:
+    """``command``, a `cayu cloud` line the CLI suggested, parsed as `cayu cloud` parses one."""
+
+    from cayu.cli._cursor_arguments import attach_cursor_values
+
+    words = shlex.split(command)
+    assert words[:2] == ["cayu", "cloud"], command
+    parser = cloud_cli._build_parser()
+    return parser.parse_args(attach_cursor_values(parser, words[2:]))
+
+
+def test_suggested_retry_commands_keep_values_that_begin_with_a_dash(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    key, agent = "-Jx4abc", "-canary"
+    fake = cloud(
+        {("POST", _RETRY): _refusal(504, "compass_outcome_unknown", "Compass's answer was lost.")}
+    )
+
+    # A lost answer names the same request under the same key, and for the same agent.
+    code, output = _json([*_RETRY_WRITERS, f"--agent={agent}", f"--idempotency-key={key}"], capsys)
+
+    assert code == 2
+    assert output["error"]["idempotency_key"] == key
+    (again,) = [
+        part
+        for part in output["error"]["message"].split("`")
+        if part.startswith("cayu cloud ") and "retry-writers" in part
+    ]
+    parsed = _parsed(again)
+    assert (parsed.cases_command, parsed.application, parsed.agent, parsed.idempotency_key) == (
+        "retry-writers",
+        "example-agent",
+        agent,
+        key,
+    )
+    fake.routes[("POST", _RETRY)] = httpx.Response(200, json=_retried(agent))
+    assert main([*shlex.split(again)[1:], "--json"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    sent = [request for request in fake.requests if request.url.path == _RETRY]
+    assert [request.headers["Idempotency-Key"] for request in sent] == [key, key]
+    assert [request.url.params["agent"] for request in sent] == [agent, agent]
+
+    # The answer's start of Write cases, and a job's retry, each for that agent.
+    parsed = _parsed(output["write_command"])
+    assert (parsed.cases_command, parsed.application, parsed.agent) == (
+        "write",
+        "example-agent",
+        agent,
+    )
+    fake.routes[("GET", f"{_WRITES}/job-1")] = httpx.Response(
+        200,
+        json={
+            "application_id": "example-agent",
+            "agent": agent,
+            "job": _job_to_retry(_action("/retry-writers", agent)),
+        },
+    )
+    code, output = _json(["writes", "show", "--application", "example-agent", "job-1"], capsys)
+    parsed = _parsed(output["retry_command"])
+    assert (parsed.cases_command, parsed.application, parsed.agent) == (
+        "retry-writers",
+        "example-agent",
+        agent,
+    )
+    code, out, _ = _text(["writes", "show", "--application", "example-agent", "job-1"], capsys)
+    assert f"`{output['retry_command']}`" in out
+
+
+def test_suggested_write_cases_commands_keep_values_that_begin_with_a_dash() -> None:
+    words = _cloud_case_writes._Words(
+        "example-agent", "-canary", ["--context", "staging.json", "--organization", "-acme"]
+    )
+
+    parsed = _parsed(
+        words.write(
+            {"start": _START, "end": _END, "after_job_id": "-job-1"}, confirmed=Decimal("6")
+        )
+    )
+    assert (parsed.cases_command, parsed.application, parsed.agent, parsed.after_job) == (
+        "write",
+        "example-agent",
+        "-canary",
+        "-job-1",
+    )
+    assert (parsed.at_most_usd, parsed.yes, parsed.context) == ("6", True, Path("staging.json"))
+    assert parsed.intended_organization == "-acme"
+    parsed = _parsed(words.show("-job-1"))
+    assert (parsed.writes_command, parsed.application, parsed.job_id, parsed.wait) == (
+        "show",
+        "example-agent",
+        "-job-1",
+        True,
+    )
+    parsed = _parsed(words.forget())
+    assert (parsed.cases_command, parsed.forget) == ("write", True)
+
+
+def test_a_retry_refusal_whose_sentence_has_no_next_step_gets_one(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({})
+    start = "cayu cloud cases write --application example-agent --agent close"
+    again = (
+        "cayu cloud cases retry-writers --application example-agent --agent close "
+        "--idempotency-key k-1"
+    )
+    for status, code, said, then in [
+        (
+            404,
+            "agent_not_watched",
+            "Compass doesn't watch agent audit of Agent example-agent; it watches close.",
+            "Name one it watches with --agent; nothing was marked.",
+        ),
+        (
+            422,
+            "idempotency_key_required",
+            "Idempotency-Key is required: 1 to 128 printable ASCII characters.",
+            "Run the command again with such an --idempotency-key, or without one for a fresh key.",
+        ),
+        (
+            409,
+            "disabled",
+            "Compass refused this request because of its current state.",
+            "The Agent's Compass enrollment is disabled, so nothing was marked. Enroll the Agent "
+            "again with the settings it has: `cayu cloud compass show example-agent` prints them "
+            "(its watched agents in `enrollment.agents`, its fork limit in "
+            "`enrollment.budget.max_forks`, and its schedule's `monthly_budget` and "
+            "`mission_budget`, with `lookback_days` and `min_runs` where they were set). `cayu "
+            "cloud compass enroll` takes each as an option and sets the whole enrollment, so an "
+            "option left out takes Cloud's default, and it needs --monthly-budget-usd.",
+        ),
+        (
+            503,
+            "case_writes_unconfigured",
+            "This install doesn't run both Compass and Organizations' own case services.",
+            "Nothing was marked: retrying case writers needs an install that runs both, which "
+            "only its operator can set up.",
+        ),
+        (
+            502,
+            "invalid_compass_record",
+            "Compass answered a retry of case writers without the writers it retried.",
+            "Compass may or may not have marked writers. Send the same request again with "
+            f"`{again}`: if Compass marked them, it is answered as the first was and marks "
+            "nothing twice; if not, it marks them now. A later Write cases whose window holds "
+            f"their sessions, such as `{start}` (the default window, ending now), runs any "
+            "marked, and prints its estimate and asks first.",
+        ),
+    ]:
+        fake.routes[("POST", _RETRY)] = _refusal(status, code, said)
+
+        exit_code, output = _json(
+            [*_RETRY_WRITERS, "--agent", "close", "--idempotency-key", "k-1"], capsys
+        )
+
+        assert exit_code == 2, code
+        assert output["error"]["code"] == code
+        assert output["error"]["message"] == f"{said} ({code}) {then}"
+
+
+def test_a_compass_still_starting_names_the_same_request_and_marks_nothing(
+    cloud, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [0.0]
+    monkeypatch.setattr(_cloud_api, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(_cloud_api, "_sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    starting = httpx.Response(
+        503,
+        json={"detail": {"code": "compass_unavailable", "message": "Compass is starting."}},
+        headers={"Retry-After": "25"},
+    )
+    fake = cloud({("POST", _RETRY): starting})
+    again = (
+        "cayu cloud cases retry-writers --application example-agent --agent close "
+        "--idempotency-key k-1"
+    )
+
+    # The CLI sends it again under the same key until its wait ends, then says so once.
+    code, output = _json([*_RETRY_WRITERS, "--agent", "close", "--idempotency-key", "k-1"], capsys)
+
+    assert code == 2
+    assert output["error"]["code"] == "compass_unavailable"
+    assert output["error"]["category"] != "case_writer_retry_outcome_unknown"
+    assert output["error"]["message"] == (
+        "The Organization's Compass is still starting, so the request didn't reach it and "
+        f"nothing was marked. Send it again in a minute with `{again}`, which keeps its key."
+    )
+    sent = [request for request in fake.requests if request.url.path == _RETRY]
+    assert len(sent) > 1
+    assert {request.headers["Idempotency-Key"] for request in sent} == {"k-1"}
+
+    # A starting answer the CLI doesn't wait out (its wait would end past the bound) says the
+    # same.
+    ticks = iter(range(0, 10_000_000, 1000))
+    monkeypatch.setattr(_cloud_api, "_monotonic", lambda: float(next(ticks)))
+    code, after = _json([*_RETRY_WRITERS, "--agent", "close", "--idempotency-key", "k-1"], capsys)
+    assert code == 2
+    assert after["error"] == output["error"]
+    assert len([request for request in fake.requests if request.url.path == _RETRY]) == (
+        len(sent) + 1
+    )
+
+
+def test_an_agent_cloud_would_refuse_is_refused_before_anything_is_sent(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({("POST", _RETRY): httpx.Response(200, json=_retried())})
+
+    for agent in ("", "a" * 257):
+        code, output = _json([*_RETRY_WRITERS, f"--agent={agent}"], capsys)
+
+        assert code == 2
+        assert output["error"]["category"] == "invalid_input"
+        assert output["error"]["message"].startswith("--agent takes the name of a watched agent")
+    assert [request for request in fake.requests if request.url.path == _RETRY] == []
+    code, _ = _json([*_RETRY_WRITERS, f"--agent={'a' * 256}"], capsys)
+    assert code == 0
+
+
+def test_the_watched_agents_to_choose_from_are_listed_as_typed(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud(
+        {
+            ("POST", _RETRY): _refusal(
+                422, "agent_required", "Compass watches several agents.", agents=["-canary", "a b"]
+            )
+        }
+    )
+
+    code, output = _json(_RETRY_WRITERS, capsys)
+
+    assert code == 2
+    assert output["error"]["message"] == (
+        "Compass watches several agents. (agent_required) Name one: `--agent=-canary`, "
+        "`--agent 'a b'`."
+    )
+
+
+def test_an_action_with_text_the_terminal_filter_changes_offers_no_command() -> None:
+    for path in (
+        f"{_RETRY}?agent=a%1b%5b31mRED",
+        "/v1/applications/a%07b/case-review/writes/retry-writers?agent=x",
+    ):
+        action = {"method": "POST", "path": path}
+        assert _cloud_case_retry.action_command(action) is None, path
+        job = _job_to_retry(action)
+        assert _cloud_case_retry.window_write_command(action, job) is None, path
+    # A job id or window the filter would change, or that isn't a time with its zone, gives
+    # no `cases write` over the job's window.
+    action = _action("/retry-writers", "close")
+    for changes in (
+        {"job_id": "job\x1b1"},
+        {"window": {"start": "3d", "end": _END}},
+        {"window": {"start": "2026-11-28T09:00:00", "end": _END}},
+        {"window": {"start": _START}},
+    ):
+        job = {**_job_to_retry(action), **changes}
+        assert _cloud_case_retry.window_write_command(action, job) is None, changes
+
+
+def test_turning_case_review_on_or_off_again_keeps_values_that_begin_with_a_dash() -> None:
+    from cayu.cli import _cloud_cases
+
+    for action in ("enable", "disable"):
+        command = _cloud_cases._command(
+            action, "example-agent", ["--context", "-ctx.json", "--organization", "-acme"]
+        )
+
+        parsed = _parsed(command)
+        assert (parsed.cases_command, parsed.application) == (action, "example-agent")
+        assert (parsed.context, parsed.intended_organization) == (Path("-ctx.json"), "-acme")

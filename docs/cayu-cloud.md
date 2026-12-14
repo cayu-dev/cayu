@@ -86,7 +86,8 @@ top-level commands are:
 - `cases status|enable|disable` to turn [Arena case review for an Agent](#arena-case-review-for-an-agent)
   on or off;
 - `cases write` and `cases writes list|show` to have Compass
-  [write an Agent's cases](#writing-an-agents-cases-with-compass), and
+  [write an Agent's cases](#writing-an-agents-cases-with-compass), `cases retry-writers` to
+  [run its case writers again](#retrying-case-writers), and
   `cases list|show|confirm|discard` to [review the cases proposed](#reviewing-proposed-cases);
 - `reach list|grant|end|rotate` for [which of the Organization's Agents may reach which](#reach-between-agents);
 - `connectors` and `connections list|show|add|connect|authorize|check|activity|repositories|agents|rotate|remove|bound|bind|unbind` for the
@@ -1734,7 +1735,7 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `compass model-runs allow|off`, `compass probe plan|run`,
 `eval run|baseline`, `eval runs cancel`,
 `api-keys create|revoke`, `team invite|revoke|set-role|remove|set-agent-people`,
-`reach grant|end|rotate`, `cases enable|disable|write|confirm|discard`,
+`reach grant|end|rotate`, `cases enable|disable|write|retry-writers|confirm|discard`,
 `gateway keys create|rotate|restrict|revoke`,
 `gateway models set`, `gateway limits set|alerts`, `organizations limits set`,
 `organizations telemetry enable|disable`,
@@ -3892,6 +3893,76 @@ runs aren't allowed (`model_runs_not_allowed`) or the allowance or forks are use
 (`case_writes_unconfigured`); or Compass didn't answer (`compass_unavailable`, or
 `compass_outcome_unknown` for a start, which the same command finishes). A Cayu Cloud without the
 routes answers that it doesn't offer writing cases yet (`case_writes_not_offered`).
+
+### Retrying case writers
+
+A case writer whose run ended without a usable result (no case of its answer could be used, its
+fork is gone, its run's outcome is unclear, or its run stopped before any model call), or that the
+Agent refused for good, isn't run again by a later `cases write` unless someone asks. Only one the
+Agent refused, or whose run stopped at the fork cap, also runs again by itself, once the Agent
+answers Compass's check differently (a new model-run allowance, other caps or tools). A developer
+or admin marks such writers to run again, then starts Write cases for the same watched agent over
+a window that holds their sessions:
+
+```console
+cayu cloud cases retry-writers --application example-agent
+cayu cloud cases retry-writers --application example-agent --agent support
+cayu cloud cases write --application example-agent --agent support --since 30d
+```
+
+`retry-writers` only marks the writers: it runs nothing, spends nothing and reserves no fork. It
+prints Cloud's sentence, the writers marked (their probe ids, none when no writer was waiting for a
+retry) and a `cases write` command for the same watched agent. A marked writer runs at a later
+Write cases whose window holds its session, with one fresh fork as the enrollment's forks and the
+model-run allowance permit; one outside that window stays marked. The command printed asks for the
+default window, which ends now and reaches back as far as Compass's passes read, so give `--since`
+and `--until` for older sessions. That start prints its estimate and asks first, as any start.
+`--agent` names the watched agent when Compass watches several of the Agent's (`agent_required`
+lists them, each as it is typed); an agent Compass no longer watches is refused
+(`agent_not_watched`), never taken for another, and an empty name or one over 256 characters is
+refused before anything is sent. The request carries an idempotency key, `--idempotency-key` or a
+fresh one, which the output and every error from Cloud or the network name (`idempotency_key`):
+sent again by the same person under the same key, it is answered as the first was and marks
+nothing twice. When the answer may be lost (a timeout or cut connection after sending, a server
+error without Cloud's code, or `compass_outcome_unknown` or `compass_unavailable`), the error
+(`case_writer_retry_outcome_unknown`) gives the command that sends the same request again under
+that key. When Cloud answers that the Organization's Compass is starting, even after the CLI has
+sent the request again for as long as it waits, the request reached no Compass: the error says
+nothing was marked and gives the same command to send in a minute. A command the CLI suggests joins
+a value that begins with a dash to its flag (`--agent=-canary`), so it runs as printed, and
+suggests none for text from Cloud that the terminal filter would change.
+
+`writes show`, `writes list` and `write` print, for a job with writers that won't run again by
+themselves, Cloud's sentence about them ("Retry writers") and, when a retry would reach them, the
+`cases retry-writers` command for the job's own Agent and watched agent, taken from the call Cloud
+names for them (`retry_command` in `--json`), with the `cases write` that runs them once marked:
+over the job's own window again (`--since`, `--until`) and after this job (`--after-job`), since a
+request for a window already asked for answers its first job (`retried_write_command`). A job
+that doesn't give its window gets the condition in words and no command. When Cloud names no
+call, only its sentence is printed, which says why: Compass no longer watches that agent or is
+off for the Agent, the job is of an earlier enrollment or doesn't say which watched agent it is
+of, a retry would be refused now, or Cloud couldn't ask Compass then.
+
+`retry-writers` exits 0 when Cloud answered, whether or not a writer was marked, and 2 on a
+refusal, a lost answer or a usage error. It needs a developer or admin signed in with
+`cayu cloud login`; Cloud refuses an API key with `person_required` and a member with
+`developer_required`. Cloud's other refusals come through with its sentence and code, and nothing
+is marked: the Organization's Compass serves an API too old to retry case writers
+(`case_writer_retry_unsupported`; its message says what it serves, what is needed and that Cloud
+upgrades it, and until then such a writer stays as it is and every job reports it), Compass
+doesn't watch the Agent (`compass_not_watching`), or the key was used for another request
+(`idempotency_key_reused`). Where Cloud's sentence doesn't say what to do next, the CLI adds it:
+name an agent Compass watches (`agent_not_watched`), give a valid key or none
+(`idempotency_key_required`), or ask the install's operator (`case_writes_unconfigured`). When
+Compass's enrollment of the Agent is disabled (`disabled`), the error says to enroll the Agent
+again with the settings it has, which `cayu cloud compass show AGENT` prints (its agents, fork
+limit, budgets and, where set, window and runs per finding), since `compass enroll` sets the whole
+enrollment and an option left out takes Cloud's default. When Cloud couldn't read Compass's answer
+(`invalid_compass_record`), Compass may or may not have marked writers: the error gives the same
+request under the same key, which marks nothing twice, and a `cases write` that runs any marked.
+Retrying needs neither case review on nor a model-run allowance; the start that runs the writers
+does. A Cayu Cloud without the route answers that it doesn't offer retrying case writers yet
+(`case_writer_retry_not_offered`).
 
 ### Reviewing proposed cases
 

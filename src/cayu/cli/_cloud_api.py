@@ -272,6 +272,9 @@ _REPORTED_API_REFUSALS = frozenset(
         (409, "model_runs_used_up"),
         (422, "invalid_case_window"),
         (503, "case_writes_unconfigured"),
+        # `cayu cloud cases retry-writers`: the Organization's Compass serves no retry of case
+        # writers yet; the message names what it serves, what is needed and who upgrades it.
+        (409, "case_writer_retry_unsupported"),
         (504, "operator_check_timeout"),
         # `cayu cloud service status`: an Agent with no service whose next deploy starts with
         # its worker paused (`paused`, `paused_at`).
@@ -658,6 +661,7 @@ class CloudApiError(RuntimeError):
         request: str | None = None,
         retry_after: int | None = None,
         validation_messages: tuple[str, ...] = (),
+        starting: bool = False,
     ) -> None:
         super().__init__(message)
         self.category = category
@@ -683,6 +687,9 @@ class CloudApiError(RuntimeError):
         # For an HTTP 422 validation rejection: each error's message that passes the safe-text
         # filter, such as "Value error, Give ref or revision, not both.". Callers opt in.
         self.validation_messages = validation_messages
+        # Cloud's starting answer (`_STARTING_PRODUCTS`, with its `Retry-After`) was the last one:
+        # the product it names is starting, so that call reached nothing behind Cloud.
+        self.starting = starting
 
 
 # Most specific first: httpx's timeouts are transport errors too.
@@ -877,7 +884,9 @@ class CloudApiClient:
         if not 200 <= response.status_code < 300:
             if told and product is not None:
                 raise _still_starting(response, product, _monotonic() - started) from None
-            raise self._refusal(_rejection(response)) from None
+            rejection = _rejection(response)
+            rejection.starting = product is not None
+            raise self._refusal(rejection) from None
         if response.status_code == 204:
             return {}
         try:
@@ -1269,6 +1278,7 @@ def _still_starting(response: httpx.Response, product: str, waited: float) -> Cl
         code=rejection.code,
         body=rejection.body,
         retry_after=rejection.retry_after,
+        starting=True,
     )
 
 
