@@ -2081,3 +2081,111 @@ io.BytesIO = reject_memory
     with pytest.raises(RuntimeError, match=expected):
         asyncio.run(_workspace(workspace_root).write_tar_stream(archive, archive_bytes=size))
     assert not (workspace_root / "result.bin").exists()
+
+
+def test_runner_workspace_operation_arguments_fit_docker_exec_limits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cayu.runners.docker import (
+        _DOCKER_EXEC_MAX_ARGV_BYTES,
+        _build_docker_exec_argv,
+        _validate_docker_exec_argv,
+    )
+
+    # Pad the program to twice Docker's whole argv budget: every operation
+    # still runs and every command it sends is still admitted, so the
+    # arguments do not grow with the program and its descriptor guard.
+    padding = "#" * (2 * _DOCKER_EXEC_MAX_ARGV_BYTES)
+    program = runner_workspace_module._RUNNER_WORKSPACE_PROGRAM + padding + "\n"
+    monkeypatch.setattr(runner_workspace_module, "_RUNNER_WORKSPACE_PROGRAM", program)
+    root = tmp_path / "workspace"
+    (root / "empty" / "nested").mkdir(parents=True)
+    (root / "a.txt").write_bytes(b"alpha")
+    runner = LocalRunner(root, inherit_env=False)
+    workspace = RunnerWorkspace(runner, workspace_id="runner", python_executable=sys.executable)
+    commands: list[ExecCommand] = []
+    original_exec = runner._exec
+
+    async def recording_exec(command: ExecCommand, **kwargs: Any) -> ExecResult:
+        commands.append(command)
+        return await original_exec(command, **kwargs)
+
+    monkeypatch.setattr(runner, "_exec", recording_exec)
+    archive = _tar_bytes((("b.txt", b"beta"),))
+
+    async def scenario() -> None:
+        await workspace.write_bytes("c.txt", b"gamma")
+        await workspace.delete("c.txt")
+        await workspace.prune_empty_directories("empty", max_directories=2)
+        assert (await workspace.list()).paths == ("a.txt",)
+        await workspace.list_git_entries(limit=10)
+        await workspace.capture_content_manifest(
+            max_paths=10, max_file_bytes=100, max_total_bytes=100
+        )
+        await workspace._capture_revision_manifest(
+            max_paths=10, max_path_bytes=100, max_file_bytes=100, max_total_bytes=100
+        )
+        assert await workspace._observe_transfer_sizes(("a.txt",)) == (5, 5)
+        assert await workspace.read_tar_bytes(["a.txt"])
+        await workspace.write_tar_bytes(archive)
+        streamed = io.BytesIO()
+        await workspace.read_tar_stream(["a.txt", "b.txt"], streamed)
+        with tarfile.open(fileobj=io.BytesIO(streamed.getvalue())) as extracted:
+            assert extracted.getnames() == ["a.txt", "b.txt"]
+        stream_archive = _tar_bytes((("d.txt", b"delta"),))
+        await workspace.write_tar_stream(
+            _BoundedBytesReader(stream_archive),
+            archive_bytes=len(stream_archive),
+        )
+        assert (root / "d.txt").read_bytes() == b"delta"
+
+    asyncio.run(scenario())
+
+    operations = {command.argv[3] for command in commands}
+    assert operations == {
+        "write",
+        "delete",
+        "prune_empty_directories",
+        "list",
+        "git_entries",
+        "content_manifest",
+        "revision_manifest",
+        "measure_files",
+        "read_tar",
+        "write_tar",
+        "read_tar_stream",
+        "write_tar_stream",
+    }
+    for command in commands:
+        for python_supervisor in (True, False):
+            argv = _build_docker_exec_argv(
+                "docker",
+                "c" * 64,
+                command,
+                cwd="/workspace",
+                env_file="/run/cayu/env",
+                has_stdin=True,
+                pid_file="/run/cayu/command.pid",
+                python_supervisor=python_supervisor,
+            )
+            _validate_docker_exec_argv(argv)
+            assert not any(padding in argument for argument in argv)
+
+
+def test_the_program_reader_hands_out_the_program_then_the_stream() -> None:
+    from cayu.workspaces.runner import _ProgramThenStream
+
+    source = io.BytesIO(b"stream-bytes")
+    reader = _ProgramThenStream(b"program", source)
+    assert reader.read(0) == b""
+    assert reader.read(3) == b"pro"
+    assert reader.read(100) == b"gram"
+    assert reader.read(6) == b"stream"
+    assert reader.read() == b"-bytes"
+    assert reader.read(1) == b""
+    reader.close()
+    assert not source.closed
+
+    whole = _ProgramThenStream(b"program", io.BytesIO(b"stream-bytes"))
+    assert io.BufferedReader(whole).read() == b"programstream-bytes"

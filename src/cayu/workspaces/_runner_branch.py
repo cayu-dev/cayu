@@ -16,10 +16,8 @@ from cayu.runners.base import (
     runner_pending_command_settlement_cancellation_safe,
     runner_workspace_mutation_settlement,
 )
-from cayu.workspaces._runner_branch_guest import (
-    RUNNER_WORKSPACE_BRANCH_PROGRAM,
-    runner_workspace_branch_bootstrap,
-)
+from cayu.workspaces._guest_guard import guest_program_bootstrap
+from cayu.workspaces._runner_branch_guest import RUNNER_WORKSPACE_BRANCH_PROGRAM
 from cayu.workspaces.base import (
     Workspace,
     WorkspaceListResult,
@@ -520,7 +518,7 @@ async def _run(
     command = ExecCommand.process(
         source.python_executable,
         "-c",
-        runner_workspace_branch_bootstrap(RUNNER_WORKSPACE_BRANCH_PROGRAM),
+        guest_program_bootstrap(RUNNER_WORKSPACE_BRANCH_PROGRAM),
         operation,
     )
     # The program rides ahead of the request on stdin; see the bootstrap.

@@ -4192,9 +4192,7 @@
     "RunnerWorkspace._observe_transfer_sizes"
   ],
   "cayu.workspaces.runner:_RUNNER_WORKSPACE_PROGRAM": [
-    "RunnerWorkspace._run_json_operation",
-    "RunnerWorkspace.read_tar_stream",
-    "RunnerWorkspace.write_tar_stream"
+    "_runner_workspace_command"
   ],
   "cayu.workspaces.runner:guard_read": [
     "RunnerWorkspace.read_bytes"

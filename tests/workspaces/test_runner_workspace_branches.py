@@ -4267,7 +4267,7 @@ def test_timed_out_creation_is_reconstructed_by_exact_fresh_owner_retry(
 def test_branch_bootstrap_runs_the_program_sent_ahead_of_its_request() -> None:
     import subprocess
 
-    from cayu.workspaces._runner_branch_guest import runner_workspace_branch_bootstrap
+    from cayu.workspaces._guest_guard import guest_program_bootstrap
 
     program = "import json, sys\nprint(json.dumps([__name__, sys.argv, sys.stdin.read()]))\n"
     # Larger than any stdin read-ahead buffer, so buffering cannot swallow it.
@@ -4275,7 +4275,7 @@ def test_branch_bootstrap_runs_the_program_sent_ahead_of_its_request() -> None:
 
     def run(program_text: str, standard_input: str) -> subprocess.CompletedProcess[bytes]:
         return subprocess.run(
-            [sys.executable, "-c", runner_workspace_branch_bootstrap(program_text), "publish"],
+            [sys.executable, "-c", guest_program_bootstrap(program_text), "publish"],
             input=standard_input.encode("utf-8"),
             capture_output=True,
             timeout=60,
@@ -4309,7 +4309,7 @@ def test_branch_operation_arguments_fit_docker_exec_limits(
     from cayu.workspaces import _runner_branch
 
     program = _runner_branch.RUNNER_WORKSPACE_BRANCH_PROGRAM
-    bootstrap = _runner_branch.runner_workspace_branch_bootstrap(program)
+    bootstrap = _runner_branch.guest_program_bootstrap(program)
 
     def admit(command: ExecCommand) -> None:
         for python_supervisor in (True, False):
@@ -4330,9 +4330,7 @@ def test_branch_operation_arguments_fit_docker_exec_limits(
     # budget still yields an admissible command.
     oversized = "#" * (2 * _DOCKER_EXEC_MAX_ARGV_BYTES)
     admit(
-        ExecCommand.process(
-            "python3", "-c", _runner_branch.runner_workspace_branch_bootstrap(oversized), "x"
-        )
+        ExecCommand.process("python3", "-c", _runner_branch.guest_program_bootstrap(oversized), "x")
     )
 
     async def scenario() -> None:

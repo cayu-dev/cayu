@@ -6,7 +6,7 @@ import json
 import posixpath
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, cast
 
 from cayu._validation import (
     MAX_DURABLE_JSON_INTEGER,
@@ -35,6 +35,7 @@ from cayu.workspaces._guest_guard import (
     guard_read_lines,
     guard_replace,
     guard_require_absent,
+    guest_program_bootstrap,
 )
 from cayu.workspaces._tar import tar_archive_size_bound
 from cayu.workspaces.base import (
@@ -1818,15 +1819,11 @@ class RunnerWorkspace(
             "max_archive_bytes": archive_limit,
             "archive_overhead_bytes": archive_overhead_bytes,
         }
+        command, program = _runner_workspace_command(self.python_executable, "read_tar_stream")
         result = await runner.exec_stream(
-            ExecCommand.process(
-                self.python_executable,
-                "-c",
-                _RUNNER_WORKSPACE_PROGRAM,
-                "read_tar_stream",
-            ),
+            command,
             cwd=self.cwd,
-            stdin=io.BytesIO(json.dumps(payload).encode("utf-8")),
+            stdin=io.BytesIO((program + json.dumps(payload)).encode("utf-8")),
             stdout=destination,
             stdout_limit_bytes=raw_size_bound,
             output_limit_bytes=RUNNER_WORKSPACE_SCRIPT_OUTPUT_OVERHEAD_BYTES,
@@ -1936,18 +1933,17 @@ class RunnerWorkspace(
             raise TypeError("RunnerWorkspace archive_bytes must be an integer.")
         if archive_bytes < 0:
             raise ValueError("RunnerWorkspace archive_bytes must be non-negative.")
+        command, program = _runner_workspace_command(
+            self.python_executable,
+            "write_tar_stream",
+            json.dumps(tuple(sorted(self._excluded_directory_keys))),
+            json.dumps(self._excluded_path_regexes),
+            str(archive_bytes),
+        )
         result = await runner.exec_stream(
-            ExecCommand.process(
-                self.python_executable,
-                "-c",
-                _RUNNER_WORKSPACE_PROGRAM,
-                "write_tar_stream",
-                json.dumps(tuple(sorted(self._excluded_directory_keys))),
-                json.dumps(self._excluded_path_regexes),
-                str(archive_bytes),
-            ),
+            command,
             cwd=self.cwd,
-            stdin=source,
+            stdin=cast("BinaryIO", _ProgramThenStream(program.encode("utf-8"), source)),
             output_limit_bytes=RUNNER_WORKSPACE_SCRIPT_OUTPUT_OVERHEAD_BYTES,
         )
         if result.stdout_truncated:
@@ -2021,16 +2017,11 @@ class RunnerWorkspace(
         stdin: str | None = None,
         output_limit_bytes: int,
     ) -> dict[str, Any]:
+        command, program = _runner_workspace_command(self.python_executable, operation, *args)
         exec_result = await self._runner.exec(
-            ExecCommand.process(
-                self.python_executable,
-                "-c",
-                _RUNNER_WORKSPACE_PROGRAM,
-                operation,
-                *args,
-            ),
+            command,
             cwd=self.cwd,
-            stdin=stdin,
+            stdin=program + (stdin or ""),
             output_limit_bytes=output_limit_bytes,
         )
         if exec_result.stdout_truncated:
@@ -2052,6 +2043,49 @@ class RunnerWorkspace(
                 f"{exec_result.stderr.strip() or exec_result.stdout.strip()}"
             )
         return payload
+
+
+def _runner_workspace_command(python_executable: str, *args: str) -> tuple[ExecCommand, str]:
+    """Return one operation's command and the program to send ahead of its stdin.
+
+    The program embeds the descriptor guard and is close to the largest single
+    argument Docker admits, so it travels on stdin behind a fixed-size
+    bootstrap instead; see ``guest_program_bootstrap``.
+    """
+
+    program = _RUNNER_WORKSPACE_PROGRAM
+    command = ExecCommand.process(python_executable, "-c", guest_program_bootstrap(program), *args)
+    return command, program
+
+
+class _ProgramThenStream(io.RawIOBase):
+    """Read ``program``, then ``source``, never more of either than asked.
+
+    The guest bootstrap takes exactly the program's length, and the tar stream
+    carries its own declared length, so neither is read as the other. The
+    caller keeps ownership of ``source``; closing this reader leaves it open.
+    """
+
+    def __init__(self, program: bytes, source: BinaryIO) -> None:
+        super().__init__()
+        self._program = program
+        self._offset = 0
+        self._source = source
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int | None:
+        view = memoryview(buffer).cast("B")
+        if self._offset < len(self._program):
+            chunk = self._program[self._offset : self._offset + len(view)]
+            self._offset += len(chunk)
+        else:
+            chunk = self._source.read(len(view))
+            if chunk is None:
+                return None
+        view[: len(chunk)] = chunk
+        return len(chunk)
 
 
 def _inherits_runner_methods(workspace: RunnerWorkspace, *names: str) -> bool:

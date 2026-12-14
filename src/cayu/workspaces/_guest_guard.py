@@ -1160,6 +1160,28 @@ def _guard_program(mode: str) -> str:
     return program + "\ncombined_main()\n"
 
 
+def guest_program_bootstrap(program: str) -> str:
+    """Return a ``python -c`` bootstrap that runs ``program`` sent ahead of stdin.
+
+    A program that embeds the descriptor guard is close to what a runner may
+    admit as one exec argument, so it travels on stdin before the request. The
+    bootstrap reads exactly its UTF-8 length from the binary buffer that the
+    text-mode ``sys.stdin`` wraps, so the program's own reads of ``sys.stdin``
+    or ``sys.stdin.buffer`` still see the whole request. It runs in
+    ``__main__`` with ``sys.argv`` unchanged; a short read exits 1 before any
+    of the program runs.
+    """
+
+    size = len(program.encode("utf-8"))
+    return (
+        "import sys\n"
+        f"_program = sys.stdin.buffer.read({size})\n"
+        f"if len(_program) != {size}:\n"
+        "    sys.exit('workspace program truncated on stdin')\n"
+        "exec(compile(_program, '<workspace program>', 'exec', dont_inherit=True))\n"
+    )
+
+
 def guard_read_limit(runner: Runner) -> int | None:
     """The most file bytes one guarded read can return through ``runner``.
 
