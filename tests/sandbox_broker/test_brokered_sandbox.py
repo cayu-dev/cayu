@@ -249,6 +249,48 @@ def test_archive_transfers_back_off_longer_than_other_retries(monkeypatch) -> No
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    ("admitted_after", "ready_after", "read_count"),
+    [(0.0, 1.6, 8), (0.0, 15.0, 31), (30.0, 31.6, 38)],
+)
+def test_a_starting_sandbox_is_seen_ready_soon_without_many_reads(
+    admitted_after: float, ready_after: float, read_count: int, monkeypatch
+) -> None:
+    # A warm start is seen within a quarter second of ready, after its create or its
+    # admission from the queue; a cold one costs about 30 reads, and the queue one a second.
+    now = 0.0
+    reads: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        nonlocal now
+        now += delay
+
+    patched = type(asyncio)("asyncio")
+    patched.__dict__.update(vars(asyncio))
+    patched.sleep = sleep
+    patched.get_running_loop = lambda: type("Clock", (), {"time": staticmethod(lambda: now)})
+    monkeypatch.setattr(client_module, "asyncio", patched)
+    base = {"id": "s", "image": "coding-python", "egress": {"mode": "none"}}
+    client = SandboxBrokerClient(
+        SandboxBrokerSettings(api_url=API_URL, application_id=APPLICATION, token=TOKEN)
+    )
+
+    async def get(sandbox_id: str):
+        reads.append(now)
+        status = "ready" if now >= ready_after else "provisioning"
+        queued = None if now >= admitted_after else "2026-12-14T00:10:00Z"
+        return client_module.SandboxRecord.model_validate(
+            {**base, "status": status, "queued_until": queued}
+        )
+
+    monkeypatch.setattr(client, "get", get)
+    record = asyncio.run(client.wait_until_ready("s", timeout_s=930))
+
+    assert record.status == "ready"
+    assert reads[-1] - ready_after <= client_module._STARTING_POLL_SECONDS
+    assert len(reads) == read_count
+
+
 def test_a_lost_transfer_answer_is_retried_with_the_transfer_backoff(monkeypatch) -> None:
     pauses = _sleep_recorder(monkeypatch)
     answers = iter([httpx.ReadTimeout("slow"), httpx.ReadTimeout("slow")])

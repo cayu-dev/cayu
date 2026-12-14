@@ -162,6 +162,13 @@ _MAX_CAPACITY_RESPONSE_BYTES = 64 * 1024
 #: Cloud's bound on an Organization id a hosting Agent names (``on_behalf_of``).
 _MAX_ORGANIZATION_ID = 200
 _MAX_ERROR_TEXT = 300
+#: How often ``wait_until_ready`` asks about a starting sandbox at first. A warm start is
+#: ready a second or two after its create, so a short poll lets the caller see it sooner.
+_STARTING_POLL_SECONDS = 0.25
+#: How long the short poll lasts. A start still going after it is cold (about 15 s), so
+#: the poll falls back to ``_READY_POLL_SECONDS`` and a cold start costs about 30 reads.
+_STARTING_POLL_WINDOW_SECONDS = 5.0
+_READY_POLL_SECONDS = 1.0
 _LABEL_KEY = re.compile(r"[a-z0-9_.-]{1,63}")
 _COMMAND_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 _MAX_LABELS = 10
@@ -1537,16 +1544,22 @@ class SandboxBrokerClient:
         sandbox_id: str,
         *,
         timeout_s: float,
-        poll_interval_s: float = 1.0,
+        poll_interval_s: float = _READY_POLL_SECONDS,
     ) -> SandboxRecord:
         """Poll until ``ready``; raise when the sandbox fails, ends, or the timeout passes.
 
+        The first ``_STARTING_POLL_WINDOW_SECONDS`` out of the queue poll every
+        ``_STARTING_POLL_SECONDS`` (or ``poll_interval_s`` when shorter); a queued sandbox
+        and the rest poll every ``poll_interval_s``.
         Cloud fails a sandbox still provisioning after five minutes, so a
         ``timeout_s`` a little above that always sees a terminal answer.
         """
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
+        # When the sandbox was first seen out of the queue: its start begins there.
+        admitted: float | None = None
+        starting_poll_s = min(poll_interval_s, _STARTING_POLL_SECONDS)
         while True:
             record = await self.get(sandbox_id)
             if record.status == "ready":
@@ -1563,12 +1576,16 @@ class SandboxBrokerClient:
                     f"Sandbox ended before it was ready ({record.destroy_reason or 'unknown'}).",
                     code=record.destroy_reason,
                 )
-            remaining = deadline - loop.time()
+            now = loop.time()
+            remaining = deadline - now
             if remaining <= 0:
                 raise SandboxBrokerUnavailableError(
                     f"Sandbox was not ready within {timeout_s:g} seconds."
                 )
-            await asyncio.sleep(min(poll_interval_s, remaining))
+            if admitted is None and record.queued_until is None:
+                admitted = now
+            starting = admitted is not None and now - admitted < _STARTING_POLL_WINDOW_SECONDS
+            await asyncio.sleep(min(starting_poll_s if starting else poll_interval_s, remaining))
 
     async def renew(self, sandbox_id: str, *, lease_seconds: int) -> SandboxRecord:
         body, _ = await self._json(
