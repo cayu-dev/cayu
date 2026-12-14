@@ -723,6 +723,24 @@ def _validate_ledger_reconciliation_against_reservation_record(
     return reconciliation
 
 
+def _released_before_dispatch_under_another_reason(record: BudgetReservationRecord) -> bool:
+    """Whether a reservation was released, charging nothing, before any dispatch fence.
+
+    Only the runtime's pre-dispatch barrier may release a fenced reservation,
+    and it uses the shared reason; an expired release already replays.
+    Releases under the shared reason or an expiry reason stay on the ledger's
+    replay path, which writes and so also restores a missing settlement row.
+    """
+
+    return (
+        record.status == "released"
+        and record.dispatch_id is None
+        and record.actual_amount is None
+        and record.reason != PRE_PROVIDER_DISPATCH_BUDGET_RELEASE_REASON
+        and not _is_expired_reservation_reason(record.reason)
+    )
+
+
 def _validate_ledger_reservation_against_recovery_context(
     record: BudgetReservationRecord,
     *,
@@ -3585,6 +3603,35 @@ class RunLimitController:
                 deferred_failure = first_error
             return deferred_failure
 
+    async def _prior_pre_dispatch_release(
+        self,
+        record: BudgetReservationRecord,
+    ) -> BudgetReconciliation:
+        """Return the committed settlement of a reservation released before dispatch."""
+
+        raw_settlement = await self._budget_ledger.load_settlement(
+            budget_settlement_id(record.reservation_id)
+        )
+        if raw_settlement is None:
+            raise RuntimeError("Budget ledger released a reservation without its settlement.")
+        settlement = _validate_ledger_settlement_record(raw_settlement)
+        try:
+            return _validate_ledger_reconciliation_against_reservation_record(
+                settlement.reconciliation,
+                record=record,
+                expected_status="released",
+                expected_settlement_kind="released",
+                expected_actual_amount=None,
+                expected_reason=record.reason,
+                expected_billing_identity=record.billing_identity,
+            )
+        except TypeError:
+            raise
+        except Exception:
+            raise RuntimeError(
+                "Budget ledger pre-provider release changed its requested outcome."
+            ) from None
+
     async def release_pre_provider_dispatch_reservations(
         self,
         *,
@@ -3608,35 +3655,53 @@ class RunLimitController:
             raise ValueError("Model-completion recovery lost its reservation authority.")
         dispatch_id = require_clean_nonblank(dispatch_id, "dispatch_id")
         released_at = self._clock()
-        original_records: list[BudgetReservationRecord] = []
-        for reservation_id, context in zip(reservation_ids, recovery_contexts, strict=True):
-            raw_record = await self._budget_ledger.load_reservation(reservation_id)
-            if raw_record is None:
-                raise KeyError(f"Budget reservation not found: {reservation_id}")
-            record = _validate_ledger_reservation_against_recovery_context(
-                raw_record,
-                context=context,
-                dispatch_id=dispatch_id,
-            )
-            if record.status not in {"active", "released"}:
-                raise RuntimeError(
-                    "Budget ledger pre-provider release changed its reservation authority."
-                )
-            original_records.append(record)
 
-        async def release_once() -> tuple[BudgetReconciliation, ...]:
-            raw = await self._budget_ledger.release_pre_provider_dispatch(
-                reservation_ids=reservation_ids,
-                dispatch_id=dispatch_id,
-                reason=PRE_PROVIDER_DISPATCH_BUDGET_RELEASE_REASON,
-                occurred_at=released_at,
-            )
-            if type(raw) is not tuple or len(raw) != len(reservation_ids):
+        async def load_records() -> tuple[BudgetReservationRecord, ...]:
+            records: list[BudgetReservationRecord] = []
+            for reservation_id, context in zip(reservation_ids, recovery_contexts, strict=True):
+                raw_record = await self._budget_ledger.load_reservation(reservation_id)
+                if raw_record is None:
+                    raise KeyError(f"Budget reservation not found: {reservation_id}")
+                record = _validate_ledger_reservation_against_recovery_context(
+                    raw_record,
+                    context=context,
+                    dispatch_id=dispatch_id,
+                )
+                if record.status not in {"active", "released"}:
+                    raise RuntimeError(
+                        "Budget ledger pre-provider release changed its reservation authority."
+                    )
+                records.append(record)
+            return tuple(records)
+
+        original_records = await load_records()
+
+        async def release_once(
+            records: tuple[BudgetReservationRecord, ...],
+        ) -> tuple[BudgetReconciliation, ...]:
+            # A model step that failed before dispatch may already have
+            # released some of these under its own reason (its stage write
+            # raised although it committed). Keep each such release rather
+            # than ask the ledger for a conflicting one.
+            released = {
+                record.reservation_id: await self._prior_pre_dispatch_release(record)
+                for record in records
+                if _released_before_dispatch_under_another_reason(record)
+            }
+            pending = [record for record in records if record.reservation_id not in released]
+            raw: object = ()
+            if pending:
+                raw = await self._budget_ledger.release_pre_provider_dispatch(
+                    reservation_ids=tuple(record.reservation_id for record in pending),
+                    dispatch_id=dispatch_id,
+                    reason=PRE_PROVIDER_DISPATCH_BUDGET_RELEASE_REASON,
+                    occurred_at=released_at,
+                )
+            if type(raw) is not tuple or len(raw) != len(pending):
                 raise RuntimeError(
                     "Budget ledger returned an incomplete pre-provider release batch."
                 )
-            reconciliations: list[BudgetReconciliation] = []
-            for record, item in zip(original_records, raw, strict=True):
+            for record, item in zip(pending, raw, strict=True):
                 try:
                     reconciliation = _validate_ledger_reconciliation_against_reservation_record(
                         item,
@@ -3653,15 +3718,18 @@ class RunLimitController:
                     raise RuntimeError(
                         "Budget ledger pre-provider release changed its requested outcome."
                     ) from None
-                reconciliations.append(reconciliation)
-            return tuple(reconciliations)
+                released[record.reservation_id] = reconciliation
+            return tuple(released[reservation_id] for reservation_id in reservation_ids)
 
         async def release_with_exact_replay() -> tuple[BudgetReconciliation, ...]:
             try:
-                return await release_once()
+                return await release_once(original_records)
             except (Exception, asyncio.CancelledError) as first_error:
                 try:
-                    return await release_once()
+                    # Such a step release may have committed after the first
+                    # load. Reload, through every check of the first load, so
+                    # the one replay sees what the ledger holds now.
+                    return await release_once(await load_records())
                 except (Exception, asyncio.CancelledError) as replay_error:
                     add_exception_note_safely(
                         replay_error,
