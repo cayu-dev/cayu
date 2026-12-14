@@ -26,7 +26,7 @@ from cayu._fork_controller_reads import (
     FORK_CONTROLLER_READ_MAX_BYTES,
     ForkControllerReads,
 )
-from cayu._validation import require_durable_clean_nonblank
+from cayu._validation import MAX_DURABLE_JSON_INTEGER, require_durable_clean_nonblank
 from cayu.approvals.actors import ResolutionActor, ResolutionActorSource
 from cayu.budgets.base import (
     BudgetLimit,
@@ -196,6 +196,13 @@ class ForkController:
     by the runtime without running the tool, its policy or its hooks, never
     waits for a person, and is marked on its events. Which tools a fork
     simulates is fixed when the fork is created.
+    ``max_tool_calls_per_fork`` is optional and unset by default, which is no
+    limit: a whole number of at least 1 that bounds the tool calls each
+    session of the lineage runs for real over its whole life, across resumes
+    and recovery. A simulated call is not counted, nor is a call blocked before
+    it runs (invalid arguments, denied by policy). A call past it is not run
+    and is answered with a marked result telling the model to finish with what
+    it has. It bounds paid or rate-limited reads, which the dollar caps don't.
     """
 
     name: str
@@ -213,6 +220,7 @@ class ForkController:
     host_tool_rule: ForkHostToolRule | None = None
     excluded_host_tools: tuple[str, ...] = ()
     simulate_host_tools: bool = False
+    max_tool_calls_per_fork: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", validate_fork_controller_name(self.name, "name"))
@@ -230,6 +238,14 @@ class ForkController:
             raise TypeError("allow_model_runs must be a bool.")
         if type(self.simulate_host_tools) is not bool:
             raise TypeError("simulate_host_tools must be a bool.")
+        if self.max_tool_calls_per_fork is not None:
+            if type(self.max_tool_calls_per_fork) is not int:
+                raise TypeError("max_tool_calls_per_fork must be a whole number or None.")
+            if not 1 <= self.max_tool_calls_per_fork <= MAX_DURABLE_JSON_INTEGER:
+                raise ValueError(
+                    "max_tool_calls_per_fork must be a whole number of at least 1 (and at most "
+                    f"{MAX_DURABLE_JSON_INTEGER}); leave it unset for no limit."
+                )
         if self.fork_budget_limit is not None:
             object.__setattr__(
                 self, "fork_budget_limit", _validated_fork_budget_limit(self.fork_budget_limit)
@@ -456,6 +472,8 @@ class ForkControllerEnrollment(BaseModel):
 
     It describes only the caller's own enrollment: never other controllers,
     other subjects of the same controller, or agents it is not enrolled for.
+    ``max_tool_calls_per_fork`` is the host's limit on the tool calls each of
+    its forks runs for real, left out of a serialized answer without one.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -475,6 +493,10 @@ class ForkControllerEnrollment(BaseModel):
     excluded_host_tools: tuple[str, ...] = ()
     agent_host_tools: tuple[ForkAgentHostTools, ...] = ()
     simulate_host_tools: bool = Field(default=False, exclude_if=lambda value: not value)
+    # Absent without a limit, so the answer of a host that sets none is unchanged.
+    max_tool_calls_per_fork: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -553,6 +575,7 @@ class ForkControllerAccess:
             excluded_host_tools=controller.excluded_host_tools,
             agent_host_tools=tuple(self._agent_host_tools(agent) for agent in controller.agents),
             simulate_host_tools=controller.simulate_host_tools,
+            max_tool_calls_per_fork=controller.max_tool_calls_per_fork,
         )
 
     def _agent_host_tools(self, agent_name: str) -> ForkAgentHostTools:
@@ -1170,6 +1193,21 @@ def fork_lineage_budget_limits(
         *fork_controller_budget_limits(controller, session_id, instance_id),
         *fork_controller_total_budget_limits(controller),
     )
+
+
+def fork_controller_tool_call_limits(controllers: Iterable[ForkController]) -> dict[str, int]:
+    """Each controller's ``max_tool_calls_per_fork`` by name, for those that set one.
+
+    Read from the current enrollment before each round of a fork is planned,
+    like the caps, so the limit is never part of an execution profile and a
+    host may change it without making existing forks fail profile checks.
+    """
+
+    return {
+        controller.name: controller.max_tool_calls_per_fork
+        for controller in controllers
+        if controller.max_tool_calls_per_fork is not None
+    }
 
 
 def priced_fork_controller(controller: ForkController, pricing: PriceBook) -> ForkController:

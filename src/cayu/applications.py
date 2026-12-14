@@ -1462,6 +1462,7 @@ class CayuApp(
             fork_caps=lambda *key: self._agent_registry.fork_lineage_budget_limits(*key),
             fork_cap_pricing=lambda owner: self._agent_registry.price_fork_controller_caps(owner),
             session_caps=self.knowledge_recheck_caps.limits,
+            fork_tool_call_limits=lambda: self._agent_registry.fork_tool_call_limits,
         )
         self._agent_registry = ApplicationAgentRegistry(
             session_store=self.session_store,
@@ -1611,6 +1612,7 @@ class CayuApp(
             fork_lineage_tool_allowed=self._fork_lineage_tool_allowed,
             knowledge_flags=knowledge_flag_store,
             knowledge_checks=knowledge_check_binding,
+            fork_tool_call_limit=self._run_limit_controller.fork_tool_call_limit,
         )
 
         self._terminal_finalization = TerminalEvidenceFinalization(
@@ -1714,6 +1716,9 @@ class CayuApp(
                 self._session_finalization.close_tool_round_at_finish_cutoff
             ),
             close_interrupted_round=self._pending_tool_round_recovery.close_interrupted_tool_round,
+            fork_tool_call_limit=lambda session: self._run_limit_controller.fork_tool_call_limit(
+                session
+            ),
             publish_session_wake=(
                 (lambda pending: _session_wakes._publish_session_wake(self, pending))
                 if task_store is not None and task_store.supports_task_scheduling is True

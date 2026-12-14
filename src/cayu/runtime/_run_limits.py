@@ -1428,8 +1428,11 @@ class RunLimitController:
         | None = None,
         fork_cap_pricing: Callable[[str], Awaitable[None]] | None = None,
         session_caps: Callable[[Session], tuple[_EffectiveBudgetLimit, ...]] | None = None,
+        fork_tool_call_limits: Callable[[], Mapping[str, int]] | None = None,
     ) -> None:
         self._session_store = session_store
+        # Each enrolled controller's tool-call limit, by name; outside every profile, like the caps.
+        self._fork_tool_call_limits = fork_tool_call_limits
         # Other caps the host builds for one session, such as a knowledge recheck's.
         self._session_caps = session_caps
         # The gate and per-fork cap for a session's lineage owner, id and instance id.
@@ -1512,6 +1515,22 @@ class RunLimitController:
                 "The session's fork lineage cannot be resolved; it cannot run."
             ) from None
         return cast("str | None", owner)
+
+    async def fork_tool_call_limit(self, session: Session) -> int | None:
+        """The host's limit on the tool calls this session may run for real, or ``None``.
+
+        Set for each session of a fork controller's lineage whose controller is
+        enrolled with ``max_tool_calls_per_fork``, and read from the current
+        enrollment before each round is planned, so it is kept out of
+        execution-profile identity like the caps.
+        """
+
+        limits = {} if self._fork_tool_call_limits is None else self._fork_tool_call_limits()
+        if not limits:
+            # No controller sets one, so no session's lineage is even read.
+            return None
+        owner = await self._fork_lineage_owner(session)
+        return None if owner is None else limits.get(owner)
 
     async def _require_total_holds_lineage_spend(
         self, owner: str, limit: _EffectiveBudgetLimit

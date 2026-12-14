@@ -73,6 +73,7 @@ from cayu.runtime._fork_simulation import (
     session_simulated_tools,
     simulated_call,
 )
+from cayu.runtime._fork_tool_call_limit import recovered_limit_refusal
 from cayu.runtime._invocation_lifecycle import (
     InvocationContext,
 )
@@ -1217,6 +1218,7 @@ class DurableToolRound:
         effective_started_ids: set[str],
         reconcile_call: ToolCallRecoveryResolver,
         redactor: SecretRedactor,
+        limit_applies: bool = False,
     ) -> tuple[list[runtime_records.ToolCallOutcome], dict[str, ToolEffectRecord]]:
         """Select missing round results after specialized reconciliation proves them safe.
 
@@ -1266,6 +1268,16 @@ class DurableToolRound:
                         ),
                         result=unexposed_tool_result(),
                     )
+                )
+                continue
+            limit_refusal = (
+                recovered_limit_refusal(pending_tool_call)
+                if limit_applies and pending_tool_call.tool_call_id not in effective_started_ids
+                else None
+            )
+            if limit_refusal is not None:
+                synthesized_outcomes.append(
+                    runtime_records.ToolCallOutcome(call=tool_call, result=limit_refusal[0])
                 )
                 continue
             with phase_scope("effect_state", call_id=pending_tool_call.tool_call_id):
@@ -1322,8 +1334,13 @@ class DurableToolRound:
         interrupted: bool = False,
         confirmed_native_effect_records: Mapping[str, ToolEffectRecord] | None = None,
         simulated_terminals: Mapping[str, Mapping[str, Any]] | None = None,
+        limit_applies: bool = False,
     ) -> AsyncGenerator[Event, None]:
-        """Publish safe staged outcomes and synthesized results without replaying tools."""
+        """Publish safe staged outcomes and synthesized results without replaying tools.
+
+        ``limit_applies`` says the session's fork has a tool-call limit now, so
+        the plan's refusals at it are answered as the live path answers them.
+        """
 
         session = self._session
         environment_name = _environment_name(registered_environment)
@@ -1472,9 +1489,19 @@ class DurableToolRound:
                 if is_unexposed or is_fork_refused or simulated_terminals is None
                 else simulated_terminals.get(outcome.call.id)
             )
+            # Refused at the fork's tool-call limit when planned: blocked, as live.
+            limit_refusal = (
+                recovered_limit_refusal(pending_call)
+                if limit_applies
+                and not is_unexposed
+                and not is_fork_refused
+                and pending_call.tool_call_id not in effective_started_ids
+                else None
+            )
             event_type = (
                 EventType.TOOL_CALL_BLOCKED
                 if is_unexposed
+                or limit_refusal is not None
                 or is_fork_refused
                 or (
                     simulated_fields is not None
@@ -1509,6 +1536,7 @@ class DurableToolRound:
                         ),
                         "recovered": True,
                         **({} if simulated_fields is None else dict(simulated_fields)),
+                        **({} if limit_refusal is None else limit_refusal[1]),
                         **(
                             {}
                             if exposure is None

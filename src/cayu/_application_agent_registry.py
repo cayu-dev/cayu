@@ -36,6 +36,7 @@ from cayu.fork_controllers import (
     ForkCapPricing,
     ForkController,
     ForkControllerDenied,
+    fork_controller_tool_call_limits,
     fork_lineage_budget_limits,
     priced_fork_controller,
 )
@@ -989,6 +990,11 @@ class ApplicationAgentRegistry:
         if owner in self._priced_fork_controllers:
             controllers = {**controllers, owner: self._priced_fork_controllers[owner][1]}
         return fork_lineage_budget_limits(owner, session_id, instance_id, controllers)
+
+    @property
+    def fork_tool_call_limits(self) -> dict[str, int]:
+        """Each enrolled controller's ``max_tool_calls_per_fork``, by name, where one is set."""
+        return fork_controller_tool_call_limits(self._fork_controllers.values())
 
     async def price_fork_controller_caps(self, name: str) -> None:
         """Price the caps of a controller enrolled with ``cap_pricing`` from its hook.

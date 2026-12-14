@@ -82,6 +82,7 @@ from cayu.runtime._fork_simulation import (
     simulated_refusal,
     simulated_tool_result,
 )
+from cayu.runtime._fork_tool_call_limit import fork_tool_call_limit_applies
 from cayu.runtime._interruption_coordinator import (
     _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
 )
@@ -1379,6 +1380,8 @@ class PendingToolRoundRecovery:
         )
         # The marks of each simulated call recovery answers, for its terminal.
         simulated_terminals: dict[str, dict[str, Any]] = {}
+        # Whether the plan's refusals at a fork's tool-call limit are honoured.
+        limit_applies = fork_tool_call_limit_applies(pending_round, session)
         synthesized_outcomes, confirmed_native_effect_records = await owner.recover_outcomes(
             registered_agent=registered_agent,
             pending_round=pending_round,
@@ -1399,6 +1402,7 @@ class PendingToolRoundRecovery:
                 simulated_terminals=simulated_terminals,
             ),
             redactor=self._secret_redactor,
+            limit_applies=limit_applies,
         )
         async for event in self._publish_recovered_tool_outcomes(
             owner=owner,
@@ -1415,6 +1419,7 @@ class PendingToolRoundRecovery:
             invocation_context=invocation_context,
             confirmed_native_effect_records=confirmed_native_effect_records,
             simulated_terminals=simulated_terminals,
+            limit_applies=limit_applies,
         ):
             yield event
 
@@ -2054,6 +2059,7 @@ class PendingToolRoundRecovery:
         interrupted: bool = False,
         confirmed_native_effect_records: Mapping[str, ToolEffectRecord] | None = None,
         simulated_terminals: Mapping[str, Mapping[str, Any]] | None = None,
+        limit_applies: bool = False,
     ) -> AsyncGenerator[Event, None]:
         """Supply recovery collaborators to the durable round publication owner."""
         async with contextlib.aclosing(
@@ -2082,6 +2088,7 @@ class PendingToolRoundRecovery:
                 interrupted=interrupted,
                 confirmed_native_effect_records=confirmed_native_effect_records,
                 simulated_terminals=simulated_terminals,
+                limit_applies=limit_applies,
             )
         ) as events:
             async for event in events:

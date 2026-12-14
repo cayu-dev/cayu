@@ -119,8 +119,16 @@ from cayu.runtime._durable_tool_round import (
 from cayu.runtime._event_writer import RuntimeEventWriter
 from cayu.runtime._fork_refusals import (
     fork_allowance_refusal,
+    is_fork_refusal,
 )
 from cayu.runtime._fork_simulation import simulated_call, simulated_policy_result
+from cayu.runtime._fork_tool_call_limit import (
+    counted_fork_tool_calls,
+    fork_tool_call_limit_result,
+    is_fork_tool_call_limit_result,
+    not_started_denial,
+    without_limit_marks,
+)
 from cayu.runtime._interruption_coordinator import (
     _INTERRUPTION_TYPE_OPERATOR_REQUESTED,
     _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
@@ -143,6 +151,7 @@ from cayu.runtime._session_control import (
 )
 from cayu.runtime._tool_invocation.admission import (
     ToolApprovalRequired,
+    _registered_tool_argument_error,
     _require_matching_policy_round,
     _taint_labels_for_source_tool,
     _tool_dispatch_authority_is_current,
@@ -191,6 +200,7 @@ from cayu.sessions._checkpoint_secret_validation import (
 from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
 )
+from cayu.sessions.fork_overlays import session_metadata_in_fork_lineage
 from cayu.sessions.mcp_manifest_history import (
     _MCP_MANIFEST_BASELINE_MAX_TOOLS,
     McpManifestBaseline,
@@ -318,8 +328,11 @@ class ToolRoundExecutor:
         close_interrupted_round: InterruptedRoundEventStream,
         publish_session_wake: Callable[[PendingUserInput], Awaitable[None]] | None = None,
         subagent_may_sleep: Callable[[Session], Awaitable[bool]] | None = None,
+        fork_tool_call_limit: Callable[[Session], Awaitable[int | None]] | None = None,
     ) -> None:
         self.invocation = invocation
+        # The host's limit on a fork's real tool calls, read when each round is planned.
+        self._fork_tool_call_limit = fork_tool_call_limit
         self._session_store = session_store
         self._event_writer = event_writer
         self._session_control = session_control
@@ -426,6 +439,15 @@ class ToolRoundExecutor:
             else set()
         )
         active_taint_labels: dict[str, frozenset[str]] = {}
+        tool_call_limit = (
+            None
+            if self._fork_tool_call_limit is None
+            else await self._fork_tool_call_limit(session)
+        )
+        in_fork_lineage = session_metadata_in_fork_lineage(session.metadata)
+        # Room left under the fork's limit, read once the round has a call it would run.
+        room: int | None = None
+        simulated_ids: set[str] = set()
         for tool_call in tool_calls:
             active_taint_labels[tool_call.id] = frozenset(taint_labels)
             if tool_call.name not in executable_names or not _tool_dispatch_authority_is_current(
@@ -478,6 +500,43 @@ class ToolRoundExecutor:
             # A simulated call runs nothing, so its policy and no person are
             # asked; a tool the policy always denies is planned as denied.
             simulated = simulated_call(session, registered_agent, tool_call)
+            # In a fork with a tool-call limit, a call takes room only if it
+            # will be dispatched for real: not simulated, its arguments are
+            # valid, and policy lets it run.
+            takes_room = (
+                tool_call_limit is not None
+                and simulated is None
+                and tool_call.name not in registered_agent.runtime_tools
+                and _registered_tool_argument_error(
+                    registered_agent.executable_tool(tool_call.name), tool_call.arguments
+                )
+                is None
+            )
+            if takes_room and tool_call_limit is not None:
+                # The calls this fork will run take what its limit leaves, in
+                # the model's order; the rest are refused here, before policy,
+                # and the refusal is written with the plan, so it never runs.
+                if room is None:
+                    room = max(
+                        0,
+                        tool_call_limit
+                        - await counted_fork_tool_calls(
+                            self._session_store,
+                            session.id,
+                            runtime_tools=tuple(registered_agent.runtime_tools),
+                        ),
+                    )
+                if room == 0:
+                    policy_outcomes.append(
+                        runtime_records.ToolCallPolicyOutcome(
+                            call=tool_call,
+                            result=fork_tool_call_limit_result(tool_call_limit),
+                            evidence=ToolPolicyEvidence.AUTHORITATIVE,
+                        )
+                    )
+                    continue
+            if simulated is not None:
+                simulated_ids.add(tool_call.id)
             policy_result = (
                 simulated_policy_result(simulated)
                 if simulated is not None
@@ -491,6 +550,16 @@ class ToolRoundExecutor:
                     tool_round_id=tool_round_id,
                 )
             )
+            if in_fork_lineage and simulated is None:
+                # The limit's marks are the runtime's alone: a policy in any
+                # fork lineage, limited or not, can't write them.
+                policy_result = without_limit_marks(policy_result)
+            if (
+                takes_room
+                and room is not None
+                and policy_result.decision != ToolPolicyDecision.DENY
+            ):
+                room -= 1
             policy_outcomes.append(
                 runtime_records.ToolCallPolicyOutcome(
                     call=tool_call,
@@ -512,6 +581,20 @@ class ToolRoundExecutor:
                 )
             )
 
+        if tool_call_limit is not None:
+            # Every other planned denial of a real call in a limited fork never
+            # starts, so it is never counted, live or after a crash. A fork
+            # refusal never starts already and keeps its own metadata.
+            policy_outcomes = [
+                outcome
+                if outcome.result is None
+                or outcome.call.id in simulated_ids
+                or outcome.result.decision != ToolPolicyDecision.DENY
+                or is_fork_tool_call_limit_result(outcome.result)
+                or is_fork_refusal(session, outcome.result)
+                else replace(outcome, result=not_started_denial(outcome.result))
+                for outcome in policy_outcomes
+            ]
         if approval_policy_result is None or approval_tool_call is None:
             return runtime_records.ToolRoundPolicyPlan(
                 outcomes=policy_outcomes,

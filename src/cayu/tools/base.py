@@ -645,6 +645,8 @@ class ToolResult(BaseModel):
 
 _TOOL_POLICY_DENIAL_SOURCE = "tool_policy"
 _COMMAND_POLICY_DENIAL_SOURCE = "command_policy"
+# A call refused because a controller's fork used its host-set tool-call limit.
+_FORK_TOOL_CALL_LIMIT_DENIAL_SOURCE = "fork_tool_call_limit"
 _POLICY_DENIAL_TEXT_MAX_BYTES = 4 * 1024
 _POLICY_DENIAL_TRUNCATION_MARKER = "\n[policy denial reason truncated]"
 

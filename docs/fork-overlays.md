@@ -135,6 +135,7 @@ controller's own bearer token, never the Developer dashboard login.
 | `CAYU_FORK_CONTROLLER_HOST_TOOL_RULE` | Optional. `effect_free_without_approval` to [allow tools by a rule](#allowing-tools-by-a-rule). Unset or empty means no rule. |
 | `CAYU_FORK_CONTROLLER_EXCLUDED_HOST_TOOLS` | Optional. Comma-separated tools the rule never admits. Needs `HOST_TOOL_RULE`. A name no agent registers is ignored. |
 | `CAYU_FORK_CONTROLLER_SIMULATE_HOST_TOOLS` | Optional. `true` or `false`; the default is `false`. `true` lets forks hold the agent's other tools as [simulated tools](#simulated-tools). |
+| `CAYU_FORK_CONTROLLER_MAX_TOOL_CALLS_PER_FORK` | Optional. A whole number of at least 1: the [limit on each fork's tool calls](#a-limit-on-each-forks-tool-calls). Unset or empty means no limit. |
 | `CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS` | Optional. `true` or `false`; the default is `false`. `true` needs the three cap variables below. |
 | `CAYU_FORK_CONTROLLER_FORK_BUDGET_USD` | The per-fork cap in US dollars, priced with Cayu's bundled price book plus the live prices of any Cayu Gateway the controller's agents run on, unless `CAYU_FORK_CONTROLLER_PRICE_BOOK` names a book. See [Running forks](#running-forks). |
 | `CAYU_FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS` | The cap's reservation: the most input tokens one model step may use. |
@@ -162,6 +163,7 @@ curl -H "Authorization: Bearer $token" http://127.0.0.1:8000/api/fork-controller
   variable, any of these variables set without a name, an empty list entry, a
   repeated or malformed digest, an unknown mode, `ALLOW_MODEL_RUNS` or
   `SIMULATE_HOST_TOOLS` value,
+  a `MAX_TOOL_CALLS_PER_FORK` that isn't a whole number of at least 1,
   `ALLOW_MODEL_RUNS=true` without all three cap variables, a malformed cap or
   total, `TOTAL_BUDGET_USD` or `PRICE_BOOK` without the cap variables,
   `TOTAL_BUDGET_EPOCH` without `TOTAL_BUDGET_USD` or blank, a price
@@ -567,6 +569,132 @@ the same lineage-wide reading the check uses, on every built-in store,
 `without_reservation_for=<budget_limit_id>` narrows a read to model attempts
 that never reserved against that limit, and `reserved_for=<budget_limit_id>`
 to those that did.
+
+#### A limit on each fork's tool calls
+
+The caps count model spend only. A tool a fork runs for real, such as a paid
+or rate-limited read, costs whatever it costs outside them. A host can bound
+those calls too:
+
+```python
+ForkController(
+    name="compass",
+    subjects=("svc:compass",),
+    agents=("finance-monthend",),
+    host_tool_rule=ForkHostToolRule.EFFECT_FREE_WITHOUT_APPROVAL,
+    allow_model_runs=True,
+    fork_budget_limit=BudgetLimit.usd(2, reservation=step),
+    # Each fork runs at most 20 tool calls for real, over its whole life.
+    max_tool_calls_per_fork=20,
+)
+```
+
+`max_tool_calls_per_fork` is unset by default, which is no limit, and no default
+can be derived: a tool declares no price. The limit is per fork: it bounds one
+probe, not what a controller's forks do together. Each fork, and each fork of a
+fork, starts at zero, and a controller may make as many forks as its caps allow.
+When it is set:
+
+- What counts is each call's `tool.call.started` event: it is written before the
+  tool runs, so a call that ran is always counted, once (a call recovery runs
+  again after a crash writes no second start). A start is counted unless one of
+  these holds:
+  - the call is [simulated](#simulated-tools), names a tool the agent doesn't
+    register, or is a dynamic tool search;
+  - the terminal under its key proves no dispatch happened: the
+    `tool.call.blocked` the tool policy's denial writes beside the start
+    (`denied_by` `tool_policy` and no `blocked_by`), other than one for invalid
+    arguments. That covers a denial from before the fork had a limit, when every
+    denial still started.
+
+  Every other blocked terminal leaves the start counted, because a dispatch may
+  have happened under it: a recovery retry blocked by a before-tool hook,
+  refused when policy is asked again or by the fork's allowance; a refusal
+  recovery publishes for a call that had started; a command a command tool
+  refused after its dispatch. So does a call a before-tool hook blocked the first
+  time it ran: the count can be high by a call that was blocked, never low by
+  one that ran.
+- In a fork with a limit, a call the plan refuses never starts, so it isn't
+  counted, live or after a crash: a call refused at the limit, a call the
+  agent's tool policy denies, a call with invalid arguments, and a call the
+  controller's allowance refuses, including an orphaned call recovery closes as
+  refused.
+- The order is: the lineage, then the allowance, then the limit, live and when a
+  paused round continues. A lineage that may run nothing now (its controller is
+  gone or may no longer run models, or the fork's agent is no longer enrolled)
+  refuses every call, the limit's refusals included. Planning checks the
+  allowance before the limit, so a call the allowance refuses takes no room; a
+  call the plan already refused at the limit keeps that refusal if only the
+  allowance narrows before it is dispatched. Recovery after a crash dispatches
+  no call that hadn't started and asks neither the lineage nor the allowance: it
+  publishes the plan's refusals as planned.
+- A round that pauses (a `sleep_until` wake, an approval) is checked again when it
+  continues, once per continuation attempt and before its first call is
+  dispatched, against the limit and the count as they are then. A refusal
+  already published or staged is kept; one decided in memory and lost to a crash
+  is decided again at the restart, against the limit then. On an approval every
+  call the approval releases takes room in the model's order: each call the plan
+  allowed, each other call its policy gated (one approval releases them all) and
+  the approved call itself, which gets no approval event if it is past the room.
+  A denied approval closes the round, so nothing in it runs or counts.
+
+  | Call when the round continues | Limit unchanged | Lowered | Raised | Removed | Lineage may run nothing |
+  | --- | --- | --- | --- | --- | --- |
+  | Terminal published | Kept | Kept | Kept | Kept | Kept |
+  | Started, no terminal | Kept, counted once; never refused at the limit | Same | Same | Same | Same |
+  | A wake's paused `sleep_until` | Completes and counts | Same | Same | Same | Same |
+  | The approved call, and its round's other gated calls | Run, count | Take room with the allowed calls in the model's order; past it, refused at the limit | Run, count | Run, count | Fork refusal, no hooks, doesn't count |
+  | Planned to run, not started | Runs, counts | Runs while there is room, in the model's order; the rest are refused at the limit and don't count | Runs, counts | Runs, counts | Fork refusal, no hooks, doesn't count |
+  | Refused at the limit when planned | Refusal at the limit, doesn't count | Same | Same, never reopened | Same | Fork refusal, no hooks, doesn't count |
+  | Refused by the allowance, or denied by policy, when planned | Same refusal, doesn't count | Same | Same | Same | Fork refusal for an allowance refusal; a policy denial stays one |
+
+  A refusal at the limit is published as when the round was planned
+  (`denied_by` `fork_tool_call_limit`, after-tool hooks see it). Refusals in one
+  round can quote different limits: one from the plan keeps the limit it was
+  planned under.
+- It counts each session in the controller's [fork lineage](#fork-lineage) on
+  its own, like the per-fork cap, over its whole life: every resume, replay of
+  the fork request and recovery keeps the count, which is read from the
+  session's own events. A fork of a fork, or a subagent under one, starts its
+  own count.
+- It is applied when a round of calls is planned, before any of them starts.
+  The calls the fork will run (valid arguments, allowed by policy) take what the
+  limit leaves in the order the model made them; a round of parallel calls that
+  crosses the limit runs its earliest calls and refuses the rest. A refused call
+  never runs and its tool policy is not asked: it gets a `tool.call.blocked`
+  terminal with `denied_by` `fork_tool_call_limit`, `decision` `deny` and
+  `metadata` `{"fork_tool_call_limit": <the limit>}`, and its result tells the
+  model that the fork's limit is used and to answer with what it has. The fork
+  keeps running, so a probe still ends with an answer; the caps and `max_steps`
+  bound any model steps spent after the limit.
+- A call refused at the limit is a policy denial, not a call the fork had no
+  authority to make: after-tool hooks see it, as they see any denial, and
+  before-tool hooks don't run. Hooks are the host's own code and run in its
+  process, so a hook that acts on a denial in a fork can act outside the fork,
+  as it can for any other call there.
+- A tool the agent must end its turn with (`RequireFinalTool`) is a real tool
+  too: past the limit it is refused like any other, and `RequireFinalTool` then
+  interrupts the fork after its reminders. Leave room for it.
+- The refusal is written with the round's plan, and every path publishes the
+  same terminal: a live round, a round continued after a pause (such as a
+  `sleep_until` wake) and recovery after a crash, which marks it `recovered`,
+  never replays it and never hands it to a person, whatever its tool's effect.
+  A call that started before a crash stays counted whether or not it finished.
+- The plan keeps the refusal in the call's policy metadata. The runtime removes
+  the limit's two keys (`fork_tool_call_limit` and
+  `fork_tool_call_limit_not_started`) from what a tool policy returns in every
+  session of a fork lineage, a host's own fork without a controller included, so
+  a policy's own metadata under those names is dropped there, and honours them
+  only in such a session. A policy can't take this path, and a refusal planned
+  at the limit stays one if the host later raises or removes the limit or
+  unenrolls the controller. A plan written before the Runtime had this rule is
+  read as it was stored.
+- Like the caps, the limit is read from the current enrollment before each
+  round and is not part of any execution profile, so a host can change it, and
+  the agent's own sessions and every fork keep their profiles. A host that
+  restarts with a lower limit holds existing forks to it.
+- The enrollment answer reports `"max_tool_calls_per_fork"` when one is set and
+  leaves it out otherwise; its absence means no limit.
 
 ## Reading sessions and events
 

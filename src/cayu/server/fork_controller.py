@@ -757,6 +757,7 @@ FORK_CONTROLLER_HOST_TOOL_RULE_VARIABLE = "CAYU_FORK_CONTROLLER_HOST_TOOL_RULE"
 FORK_CONTROLLER_EXCLUDED_HOST_TOOLS_VARIABLE = "CAYU_FORK_CONTROLLER_EXCLUDED_HOST_TOOLS"
 FORK_CONTROLLER_ALLOW_MODEL_RUNS_VARIABLE = "CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS"
 FORK_CONTROLLER_SIMULATE_HOST_TOOLS_VARIABLE = "CAYU_FORK_CONTROLLER_SIMULATE_HOST_TOOLS"
+FORK_CONTROLLER_MAX_TOOL_CALLS_PER_FORK_VARIABLE = "CAYU_FORK_CONTROLLER_MAX_TOOL_CALLS_PER_FORK"
 FORK_CONTROLLER_FORK_BUDGET_USD_VARIABLE = "CAYU_FORK_CONTROLLER_FORK_BUDGET_USD"
 FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS_VARIABLE = (
     "CAYU_FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS"
@@ -783,6 +784,7 @@ FORK_CONTROLLER_ENVIRONMENT_VARIABLES = (
     FORK_CONTROLLER_EXCLUDED_HOST_TOOLS_VARIABLE,
     FORK_CONTROLLER_ALLOW_MODEL_RUNS_VARIABLE,
     FORK_CONTROLLER_SIMULATE_HOST_TOOLS_VARIABLE,
+    FORK_CONTROLLER_MAX_TOOL_CALLS_PER_FORK_VARIABLE,
     *_FORK_BUDGET_VARIABLES,
     FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE,
     FORK_CONTROLLER_TOTAL_BUDGET_EPOCH_VARIABLE,
@@ -909,6 +911,20 @@ def _environment_total_budget_epoch(configured: Mapping[str, str]) -> str | None
     return configured[FORK_CONTROLLER_TOTAL_BUDGET_EPOCH_VARIABLE].strip()
 
 
+def _environment_max_tool_calls_per_fork(configured: Mapping[str, str]) -> int | None:
+    """Read the limit on each fork's real tool calls; unset or empty is no limit."""
+
+    raw = configured.get(FORK_CONTROLLER_MAX_TOOL_CALLS_PER_FORK_VARIABLE, "").strip()
+    if not raw:
+        return None
+    if not raw.isascii() or not raw.isdigit() or int(raw) < 1:
+        raise ValueError(
+            f"{FORK_CONTROLLER_MAX_TOOL_CALLS_PER_FORK_VARIABLE} must be a whole number of at "
+            "least 1, or unset for no limit."
+        )
+    return int(raw)
+
+
 def fork_controller_from_environment(
     environ: Mapping[str, str] | None = None,
 ) -> EnvironmentForkController | None:
@@ -923,6 +939,8 @@ def fork_controller_from_environment(
     ``_EXCLUDED_HOST_TOOLS`` (comma-separated names the rule never admits; it
     needs the rule), ``_SIMULATE_HOST_TOOLS`` (``true`` or ``false``, default
     ``false``: forks may hold the agent's other tools as simulated) and
+    ``_MAX_TOOL_CALLS_PER_FORK`` (a whole number of at least 1; unset or empty
+    is no limit) and
     ``_ALLOW_MODEL_RUNS`` (``true`` or ``false``, default ``false``) are optional. ``_ALLOW_MODEL_RUNS=true``
     needs the per-fork cap: ``_FORK_BUDGET_USD`` and the reservation's
     ``_FORK_RESERVATION_INPUT_TOKENS`` and ``_FORK_RESERVATION_OUTPUT_TOKENS``.
@@ -1005,6 +1023,7 @@ def fork_controller_from_environment(
             mode=ForkControllerMode(mode),
             allow_model_runs=allow_model_runs == "true",
             simulate_host_tools=simulate_host_tools == "true",
+            max_tool_calls_per_fork=_environment_max_tool_calls_per_fork(configured),
             fork_budget_limit=fork_budget_limit,
             total_budget_limit=_environment_total_budget_limit(configured, fork_budget_limit),
             total_budget_epoch=_environment_total_budget_epoch(configured),
@@ -1129,6 +1148,7 @@ __all__ = [
     "FORK_CONTROLLER_FORK_RESERVATION_OUTPUT_TOKENS_VARIABLE",
     "FORK_CONTROLLER_HOST_TOOLS_VARIABLE",
     "FORK_CONTROLLER_HOST_TOOL_RULE_VARIABLE",
+    "FORK_CONTROLLER_MAX_TOOL_CALLS_PER_FORK_VARIABLE",
     "FORK_CONTROLLER_MODE_VARIABLE",
     "FORK_CONTROLLER_NAME_VARIABLE",
     "FORK_CONTROLLER_PRICE_BOOK_VARIABLE",

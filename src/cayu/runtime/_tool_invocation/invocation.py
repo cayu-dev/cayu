@@ -87,6 +87,11 @@ from cayu.runtime._fork_simulation import (
     simulated_refusal,
     simulated_tool_result,
 )
+from cayu.runtime._fork_tool_call_limit import (
+    is_fork_tool_call_limit_result,
+    limit_marks_apply,
+    planned_denial_publication,
+)
 from cayu.runtime._invocation_lifecycle import InvocationContext
 from cayu.runtime._phase_timing import timed_phase
 from cayu.runtime._run_limits import (
@@ -232,6 +237,9 @@ from cayu.workspaces.revisions import (
     WorkspaceWriterIsolationEvidence,
 )
 
+# Not a tool name: asking the per-call gate about it asks about the lineage alone.
+_NO_REGISTERED_TOOL = "\x00"
+
 
 class ToolInvocation:
     """Execute one call while retaining its authority, evidence and terminal result."""
@@ -255,7 +263,10 @@ class ToolInvocation:
         ) = None,
         knowledge_flags: NoticeStore | None = None,
         knowledge_checks: KnowledgeCheckBinding | None = None,
+        fork_tool_call_limit: Callable[[Session], Awaitable[int | None]] | None = None,
     ) -> None:
+        # The host's limit on a fork's real tool calls; its marks count only where it applies.
+        self.fork_tool_call_limit = fork_tool_call_limit
         # Where knowledge tools read flags unless given their own (``cayu.knowledge.at_use``).
         self._knowledge_flags = knowledge_flags
         # The application's checks, run on what knowledge tools show (``cayu.knowledge.checks``).
@@ -288,6 +299,20 @@ class ToolInvocation:
         return self._fork_lineage_tool_allowed is not None and not (
             await self._fork_lineage_tool_allowed(session, registered_agent, tool_name)
         )
+
+    async def fork_lineage_refused(
+        self,
+        session: Session,
+        registered_agent: runtime_records.RegisteredAgentState,
+    ) -> bool:
+        """Whether a controller's lineage may run nothing now, whatever the tool.
+
+        Asked as the per-call gate is, for a name the agent doesn't register:
+        that is refused only when the controller is gone, may no longer run
+        models, or no longer enrolls the fork's agent, never by the allowance.
+        """
+
+        return await self.fork_call_refused(session, registered_agent, _NO_REGISTERED_TOOL)
 
     @timed_phase("unattributed")
     async def execute(
@@ -676,9 +701,23 @@ class ToolInvocation:
         # A refusal the round planned is final, even if the allowance came back
         # since: one decision, one publication.
         planned_refusal = is_fork_refusal(session, policy_result)
+        # So is a refusal at the fork's tool-call limit, against a narrower
+        # allowance: planning checks the allowance first, and a call the plan
+        # refused at the limit keeps that refusal here and after recovery. A
+        # lineage that may run nothing now (its controller gone, model runs off,
+        # or the fork's agent dropped) refuses it before the limit does.
+        planned_limit_refusal = (
+            check_policy
+            and is_fork_tool_call_limit_result(policy_result)
+            and limit_marks_apply(policy_result, session)
+        )
         fork_refused = registered_tool is not None and (
             planned_refusal
-            or await self.fork_call_refused(session, registered_agent, tool_call.name)
+            or (
+                await self.fork_lineage_refused(session, registered_agent)
+                if planned_limit_refusal
+                else await self.fork_call_refused(session, registered_agent, tool_call.name)
+            )
         )
         if fork_refused:
             emit_started = False
@@ -688,7 +727,14 @@ class ToolInvocation:
         # A controller's fork may simulate this tool: answered here, before its
         # policy, hooks and body, by the runtime-owned record fixed with the fork.
         simulated = simulated_call(session, registered_agent, tool_call)
-        if emit_started and argument_error is None:
+        # In a fork with a tool-call limit, a real call its plan refused (at the
+        # limit, or denied) never starts, since a start is what the limit counts.
+        # The plan's marks count only in a session the limit applies to now.
+        limit_applies = (
+            simulated is None and check_policy and limit_marks_apply(policy_result, session)
+        )
+        limit_refused = limit_applies and is_fork_tool_call_limit_result(policy_result)
+        if emit_started and argument_error is None and not limit_applies:
             payload: dict[str, Any] = {
                 "tool_call_id": tool_call.id,
                 "idempotency_key": idempotency_key,
@@ -979,7 +1025,7 @@ class ToolInvocation:
             ):
                 yield event
             return
-        if argument_error is not None:
+        if argument_error is not None and not limit_refused:
             # Approval of an older malformed call cannot bypass current input validation.
             check_policy = True
             policy_result = ToolPolicyResult(
@@ -1002,16 +1048,19 @@ class ToolInvocation:
                 resolved_policy_result = tool_execution.validate_tool_policy_result(policy_result)
             if resolved_policy_result.decision == ToolPolicyDecision.DENY:
                 publication_snapshot = await publication.static_scope()
-                public_policy_result = (
-                    resolved_policy_result
-                    if argument_error is not None
-                    else approval_support.public_policy_denial_result(
-                        secret_resolution_scope=policy_output_secret_resolution_scope,
-                        policy_result=resolved_policy_result,
-                        publish_arguments=registered_tool.publish_arguments,
-                        tool_schema=registered_tool.schema,
+                if argument_error is not None and not limit_refused:
+                    # The runtime's own text, never the call's content.
+                    public_policy_result, denied_by = (
+                        resolved_policy_result,
+                        _TOOL_POLICY_DENIAL_SOURCE,
                     )
-                )
+                else:
+                    public_policy_result, denied_by = planned_denial_publication(
+                        resolved_policy_result,
+                        limit_applies=limit_applies,
+                        secret_resolution_scope=policy_output_secret_resolution_scope,
+                        registered_tool=registered_tool,
+                    )
                 reason = tool_execution.policy_denial_reason(public_policy_result)
                 result = tool_execution.blocked_tool_result(public_policy_result, reason=reason)
                 payload = {
@@ -1019,7 +1068,7 @@ class ToolInvocation:
                     "idempotency_key": idempotency_key,
                     **policy_denial_payload_fields(
                         tool_name=tool_call.name,
-                        denied_by=_TOOL_POLICY_DENIAL_SOURCE,
+                        denied_by=denied_by,
                         decision=public_policy_result.decision.value,
                         reason=reason,
                         metadata=public_policy_result.metadata,
