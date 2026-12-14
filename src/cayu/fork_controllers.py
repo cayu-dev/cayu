@@ -55,6 +55,7 @@ from cayu.sessions.supervision_events import (
     SupervisionEventPage,
     SupervisionEventQuery,
 )
+from cayu.tools.base import tool_pauses_session
 from cayu.tools.exposure import (
     TOOL_EXPOSURE_MAX_REGISTERED_TOOLS,
     ToolCapabilityCeiling,
@@ -78,6 +79,51 @@ ForkCapPricing = Callable[[], Awaitable[PriceBook]]
 _FORK_CONTROLLER_MAX_SUBJECTS = 64
 _FORK_CONTROLLER_MAX_AGENTS = 256
 _VERIFIED_FORK_CONTROLLER_TOKEN = object()
+
+
+def _revoked_host_tools_message(
+    ceiling: ToolCapabilityCeiling,
+    registered_agent: RegisteredAgentState,
+    allowed: frozenset[str],
+) -> str:
+    names = [
+        name
+        for name in ceiling.tool_names
+        if name in registered_agent.tools and name not in allowed
+    ]
+    listed = ", ".join(names)
+    return (
+        f"The fork holds {listed}, which this controller may no longer use, so it cannot run. "
+        "Fork again from the source to continue under the current allowance, or ask the host "
+        f"to allow {listed} again."
+    )
+
+
+#: Why a controller's fork may not run: the host enrolled the controller without model runs.
+FORK_CONTROLLER_MODEL_RUNS_OFF = (
+    "The host has not allowed this controller to run its forks: it is enrolled without "
+    "allow_model_runs. Ask the host to enroll it with allow_model_runs and a fork_budget_limit."
+)
+#: Why a controller's fork may not run: the controller that owns it is no longer enrolled.
+FORK_CONTROLLER_NOT_ENROLLED = (
+    "The controller that owns this fork is no longer enrolled on this host, so the fork "
+    "cannot run. Ask the host to enroll the controller again."
+)
+
+
+class ForkHostToolRule(StrEnum):
+    """A rule that allows a controller's forks host tools by what each tool declares.
+
+    ``effect_free_without_approval`` admits each tool of the forked agent that,
+    in the registration the process runs when the fork is made, replayed or
+    resumed, declares the effect ``none``, has a tool policy that lets it run
+    without a person's approval (policy coverage ``allowed``, which the Cloud
+    registry reports as approval ``never``), and is not an MCP tool, whose
+    effect comes from the MCP server's ``readOnlyHint`` rather than from the
+    application's author.
+    """
+
+    EFFECT_FREE_WITHOUT_APPROVAL = "effect_free_without_approval"
 
 
 class ForkControllerMode(StrEnum):
@@ -138,6 +184,11 @@ class ForkController:
     ``total_budget_epoch`` is optional and needs ``total_budget_limit``: each
     epoch keeps the total in its own ledger, so a host that grants a new total
     for a new period sets a new epoch and the new total starts from nothing.
+    ``host_tool_rule`` is optional: with it a fork may also hold the tools the
+    rule admits from its agent's current registration (``ForkHostToolRule``),
+    so the allowance follows every release without a list of names.
+    ``excluded_host_tools`` narrows the rule and needs it; a name no agent
+    registers is ignored, and a name ``host_tools`` also lists is refused.
     """
 
     name: str
@@ -152,6 +203,8 @@ class ForkController:
     fork_budget_limit: BudgetLimit | None = None
     total_budget_limit: BudgetLimit | None = None
     total_budget_epoch: str | None = None
+    host_tool_rule: ForkHostToolRule | None = None
+    excluded_host_tools: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", validate_fork_controller_name(self.name, "name"))
@@ -203,6 +256,38 @@ class ForkController:
                 allow_empty=True,
             ),
         )
+        object.__setattr__(
+            self,
+            "excluded_host_tools",
+            _unique_names(
+                self.excluded_host_tools,
+                "excluded_host_tools",
+                TOOL_EXPOSURE_MAX_REGISTERED_TOOLS,
+                allow_empty=True,
+            ),
+        )
+        if self.host_tool_rule is not None and type(self.host_tool_rule) is not ForkHostToolRule:
+            if type(self.host_tool_rule) is not str:
+                raise TypeError("host_tool_rule must be a ForkHostToolRule.")
+            try:
+                rule = ForkHostToolRule(self.host_tool_rule)
+            except ValueError:
+                raise ValueError(
+                    "host_tool_rule must be 'effect_free_without_approval'; no other rule exists."
+                ) from None
+            object.__setattr__(self, "host_tool_rule", rule)
+        if self.excluded_host_tools and self.host_tool_rule is None:
+            raise ValueError(
+                "excluded_host_tools narrows host_tool_rule, so it needs one; set the rule or "
+                "leave the exclusions out."
+            )
+        both = [name for name in self.host_tools if name in self.excluded_host_tools]
+        if both:
+            raise ValueError(
+                "host_tools and excluded_host_tools both name "
+                + ", ".join(both)
+                + "; a tool is either allowed by name or kept out of the rule."
+            )
         if type(self.mode) is not ForkControllerMode:
             if type(self.mode) is not str:
                 raise TypeError("mode must be a ForkControllerMode.")
@@ -332,6 +417,24 @@ class ForkAgentAvailability(BaseModel):
     ) = None
 
 
+class ForkAgentHostTools(BaseModel):
+    """The host tools a fork of one enrolled agent may hold, as this process registers it now.
+
+    ``host_tools`` are the agent's registered tools a fork may hold: the
+    controller's ``host_tools`` names the agent registers and what its
+    ``host_tool_rule`` admits, sorted. A fork that omits its tool ceiling gets
+    these, within the source session's own ceiling; a ceiling naming any other
+    host tool is refused. ``by_rule`` are those the rule admits, empty without
+    a rule. Provider-hosted tool types are not listed; they ride on the agent.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    agent: str
+    host_tools: tuple[str, ...]
+    by_rule: tuple[str, ...] = ()
+
+
 class ForkControllerEnrollment(BaseModel):
     """What one authenticated controller subject is allowed to do.
 
@@ -352,6 +455,9 @@ class ForkControllerEnrollment(BaseModel):
     total_budget_limit: ForkTotalBudgetLimitView | None = None
     agent_availability: tuple[ForkAgentAvailability, ...] = ()
     rebuildable_environment_kinds: tuple[str, ...] = ()
+    host_tool_rule: ForkHostToolRule | None = None
+    excluded_host_tools: tuple[str, ...] = ()
+    agent_host_tools: tuple[ForkAgentHostTools, ...] = ()
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -426,6 +532,26 @@ class ForkControllerAccess:
             rebuildable_environment_kinds=tuple(
                 sorted(self.__app._environment_registry.rebuilders)
             ),
+            host_tool_rule=controller.host_tool_rule,
+            excluded_host_tools=controller.excluded_host_tools,
+            agent_host_tools=tuple(self._agent_host_tools(agent) for agent in controller.agents),
+        )
+
+    def _agent_host_tools(self, agent_name: str) -> ForkAgentHostTools:
+        controller = self.__verified.controller
+        registered_agent = self.__app._get_registered_agent(agent_name)
+        by_rule = fork_controller_rule_host_tools(controller, registered_agent)
+        allowed = {*controller.host_tools, *by_rule}
+        return ForkAgentHostTools(
+            agent=agent_name,
+            host_tools=tuple(
+                sorted(
+                    name
+                    for name in registered_agent.tools
+                    if name in allowed and name not in controller.served_tool_names
+                )
+            ),
+            by_rule=by_rule,
         )
 
     def _agent_availability(self, agent_name: str) -> ForkAgentAvailability:
@@ -703,13 +829,17 @@ class ForkControllerAccess:
         try:
             registered_agent = self.__app._get_registered_agent(session.agent_name)
         except KeyError:
+            # Same reason the host's own continuations give for this fork.
             raise ForkControllerDenied(
-                "The session is not an agent this controller may fork."
+                self.__app._agent_registry.unregistered_fork_refusal(session)
+                or "The session is not an agent this controller may fork."
             ) from None
         if registered_agent.policy_agent_name not in self.__verified.controller.agents:
             raise ForkControllerDenied("The session is not an agent this controller may fork.")
         require_requested_fork_controller_host_tools(
-            self.__verified.controller, request.tool_capability_ceiling
+            self.__verified.controller,
+            request.tool_capability_ceiling,
+            registered_agents=(registered_agent,),
         )
         # The host-tool allowance is re-checked too: narrowing it revokes host
         # tools that an existing fork's durable ceiling still names.
@@ -764,6 +894,80 @@ def fork_overlay_agent_name(
     return fork_controller_agent_name(host_agent_name, controller.name)
 
 
+def fork_controller_rule_host_tools(
+    controller: ForkController,
+    registered_agent: RegisteredAgentState,
+) -> tuple[str, ...]:
+    """The host tools the controller's ``host_tool_rule`` admits for one agent, sorted.
+
+    Read from the agent's registration as this process holds it now, so the
+    answer follows each release, and an MCP refresh, with nothing stored. A
+    tool qualifies when it declares the effect ``none``, its tool policy lets it
+    run without a person's approval (static coverage ``allowed``, the registry's
+    approval ``never``; conditional, gated, denied and unreadable policies
+    don't qualify), it is not an MCP tool (its effect is the server's hint) and
+    not a tool the controller serves, it does not pause the session
+    (``tool_pauses_session``: a fork must not park itself and be continued by a
+    wake or an answer, outside its controller), and ``excluded_host_tools``
+    doesn't name it.
+    """
+
+    if controller.host_tool_rule is None:
+        return ()
+    from cayu.mcp.tools import McpToolAdapter
+    from cayu.runtime.manifest import _tool_policy_coverage
+    from cayu.tools.base import ToolEffect
+
+    excluded = {*controller.excluded_host_tools, *registered_agent.fork_controller_tool_names}
+    return tuple(
+        sorted(
+            name
+            for name, registered in registered_agent.tools.items()
+            if name not in excluded
+            and registered.effect is ToolEffect.NONE
+            and not isinstance(registered.tool, McpToolAdapter)
+            and not tool_pauses_session(registered.tool)
+            and _tool_policy_coverage(registered_agent.tool_policy, name, registered.schema)
+            == "allowed"
+        )
+    )
+
+
+def fork_controller_host_tool_allowance(
+    controller: ForkController,
+    registered_agent: RegisteredAgentState,
+) -> frozenset[str]:
+    """Every tool name a fork of this agent may hold: named, admitted by the rule, or served."""
+
+    return frozenset(
+        (
+            *controller.host_tools,
+            *fork_controller_rule_host_tools(controller, registered_agent),
+            *controller.served_tool_names,
+        )
+    )
+
+
+def require_fork_controller_session_tools(
+    controller: ForkController,
+    session: Session,
+    registered_agent: RegisteredAgentState,
+) -> None:
+    """Fail closed when one of the controller's forks holds a tool it may not hold now.
+
+    The runtime calls this before each model step and operation of each fork
+    the controller made, whatever continues it (the controller, a wake, a
+    recovery, a host's own resume or dispatch), so a fork whose allowance no
+    longer holds is revoked as the controller's own resume would be.
+    """
+
+    require_fork_controller_host_tools(
+        controller,
+        tool_capability_ceiling_from_session_metadata(session.metadata),
+        registered_agent,
+    )
+
+
 def require_fork_controller_host_tools(
     controller: ForkController,
     ceiling: ToolCapabilityCeiling,
@@ -773,11 +977,13 @@ def require_fork_controller_host_tools(
 
     A host tool is one the child's agent registers and the controller does not
     serve. A name the agent no longer registers cannot run, so it is not one.
+    The allowance is evaluated now, so a tool the rule stops admitting in a
+    later release is revoked exactly like a name removed from ``host_tools``.
     """
 
-    allowed = {*controller.host_tools, *controller.served_tool_names}
+    allowed = fork_controller_host_tool_allowance(controller, registered_agent)
     if any(name in registered_agent.tools and name not in allowed for name in ceiling.tool_names):
-        raise ForkControllerDenied("The fork holds a host tool this controller may not use.")
+        raise ForkControllerDenied(_revoked_host_tools_message(ceiling, registered_agent, allowed))
     require_fork_controller_hosted_tools(controller, registered_agent)
 
 
@@ -789,7 +995,7 @@ def require_fork_controller_model_runs(controller: ForkController) -> None:
     """
 
     if not controller.allow_model_runs:
-        raise ForkControllerDenied("The host has not allowed this controller to run its forks.")
+        raise ForkControllerDenied(FORK_CONTROLLER_MODEL_RUNS_OFF)
 
 
 FORK_CONTROLLER_BUDGET_NAMESPACE_PREFIX = "fork_controller:"
@@ -872,7 +1078,7 @@ def fork_lineage_budget_limits(
         return ()
     controller = controllers.get(owner)
     if controller is None:
-        raise ForkControllerDenied("The host has not allowed this controller to run its forks.")
+        raise ForkControllerDenied(FORK_CONTROLLER_NOT_ENROLLED)
     require_fork_controller_model_runs(controller)
     return (
         *fork_controller_budget_limits(controller, session_id, instance_id),
@@ -961,10 +1167,18 @@ def require_fork_controller_hosted_tools(
 def require_requested_fork_controller_host_tools(
     controller: ForkController,
     *requested: ToolCapabilityCeiling | None,
+    registered_agents: Iterable[RegisteredAgentState],
 ) -> None:
-    """Deny explicit ceilings that name anything but allowed host tools or served tools."""
+    """Deny explicit ceilings that name anything but allowed host tools or served tools.
 
-    allowed = {*controller.host_tools, *controller.served_tool_names}
+    The allowance is the union over ``registered_agents``: before the fork's
+    agent is known, every enrolled agent's; once it is known, that agent's alone.
+    """
+
+    allowed: set[str] = {*controller.host_tools, *controller.served_tool_names}
+    if controller.host_tool_rule is not None:
+        for registered_agent in registered_agents:
+            allowed.update(fork_controller_rule_host_tools(controller, registered_agent))
     if any(
         name not in allowed
         for ceiling in requested
@@ -977,10 +1191,11 @@ def require_requested_fork_controller_host_tools(
 def fork_controller_host_tool_ceiling(
     controller: ForkController,
     ceiling: ToolCapabilityCeiling,
+    registered_agent: RegisteredAgentState,
 ) -> ToolCapabilityCeiling:
-    """Narrow a resolved child ceiling to the controller's allowance plus its served tools."""
+    """Narrow a resolved child ceiling to the agent's allowance plus the controller's tools."""
 
-    allowed = {*controller.host_tools, *controller.served_tool_names}
+    allowed = fork_controller_host_tool_allowance(controller, registered_agent)
     return ToolCapabilityCeiling(
         tool_names=tuple(name for name in ceiling.tool_names if name in allowed)
     )
@@ -1014,6 +1229,7 @@ __all__ = [
     "FORK_CONTROLLER_EVENT_QUERY_FIELDS",
     "FORK_CONTROLLER_READ_DEFAULT_BYTES",
     "FORK_CONTROLLER_READ_MAX_BYTES",
+    "ForkAgentHostTools",
     "ForkBudgetLimitView",
     "ForkCapPricing",
     "ForkController",
@@ -1021,6 +1237,7 @@ __all__ = [
     "ForkControllerDenied",
     "ForkControllerEnrollment",
     "ForkControllerMode",
+    "ForkHostToolRule",
     "ForkTotalBudgetLimitView",
     "VerifiedForkController",
     "fork_controller_access",

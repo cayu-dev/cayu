@@ -1534,3 +1534,15 @@ class Tool(ABC):
     @abstractmethod
     async def run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         """Execute a tool call asynchronously and return a ``ToolResult``."""
+
+
+def tool_pauses_session(tool: object) -> bool:
+    """Whether a tool pauses its session and is continued without its caller.
+
+    Such a tool (``ask_user``, ``sleep_until``) declares ``pauses_session``: its
+    session parks, and a person's answer or a timer's wake continues it later.
+    The runtime pauses a round on exactly these; a fork controller's
+    ``host_tool_rule`` never admits one.
+    """
+
+    return bool(getattr(tool, "pauses_session", False))

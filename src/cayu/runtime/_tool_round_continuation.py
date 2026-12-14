@@ -23,6 +23,7 @@ from cayu.runtime import _tool_results as tool_results
 from cayu.runtime import _tool_round_recovery as tool_round_recovery
 from cayu.runtime._event_writer import RuntimeEventWriter
 from cayu.runtime._invocation_lifecycle import InvocationContext
+from cayu.runtime._never_ran_terminals import terminal_never_ran
 from cayu.runtime._tool_round_staging import (
     ToolTerminalPublisher,
     _staged_terminal_argument_projections,
@@ -181,17 +182,14 @@ class ToolRoundContinuation:
         if coordinator is None:
             raise AssertionError("Continuation terminal staging has no coordinator.")
         prepared_event = self._event_writer.prepare(event)
-        exposure_blocked = (
-            prepared_event.type is EventType.TOOL_CALL_BLOCKED
-            and prepared_event.payload.get("blocked_by") == "tool_exposure"
-        )
+        never_ran = terminal_never_ran(prepared_event)
         staged = await coordinator.stage_terminal(
             tool_call_id=outcome.call.id,
             event=prepared_event,
             snapshot=snapshot,
             hooks_state=(
                 "completed"
-                if exposure_blocked
+                if never_ran
                 else (
                     "observational"
                     if publish_before_hooks

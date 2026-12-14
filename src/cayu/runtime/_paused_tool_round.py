@@ -249,6 +249,39 @@ class PausedToolRound:
             )
         )
 
+    def refuse_for_fork(
+        self,
+        *,
+        tool_call: runtime_records.ToolCallRequest,
+        policy_result: ToolPolicyResult,
+    ) -> AsyncIterator[tuple[Event, runtime_records.ToolCallOutcome | None]]:
+        """Close a call its round planned as a fork refusal, as ``execute`` does: no hook."""
+
+        return self.invocation.execute(
+            session=self.session,
+            registered_agent=self.agent,
+            registered_environment=self.environment,
+            tool_call=tool_call,
+            request_metadata={},
+            budget_limits=(),
+            auxiliary_invocation_policy=None,
+            task_id=self.task_id,
+            execution_profile=self.profile,
+            invocation_context=self.invocation_context,
+            check_policy=False,
+            emit_started=False,
+            policy_result=policy_result,
+            approval_id=(
+                self.pause.approval_id if isinstance(self.pause, ApprovalRoundPause) else None
+            ),
+            input_id=(self.pause.input_id if isinstance(self.pause, UserInputRoundPause) else None),
+            tool_round_identity=self.identity,
+            deferred_terminal_stager=(
+                self.round.stage_terminal if self.round.defers_terminals else None
+            ),
+            publication_snapshot_observer=self.round.record_publication_snapshot,
+        )
+
     async def reject_policy(
         self,
         *,

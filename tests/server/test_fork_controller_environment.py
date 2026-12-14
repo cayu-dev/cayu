@@ -306,6 +306,17 @@ def test_a_price_book_from_the_environment_prices_both_caps(tmp_path) -> None:
         {"CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS": "yes"},
         {"CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS": "True"},
         {"CAYU_FORK_CONTROLLER_HOST_TOOLS": "post_journal,"},
+        {"CAYU_FORK_CONTROLLER_HOST_TOOL_RULE": "effect_free"},
+        {"CAYU_FORK_CONTROLLER_EXCLUDED_HOST_TOOLS": "read_ledger"},
+        {
+            "CAYU_FORK_CONTROLLER_HOST_TOOL_RULE": "effect_free_without_approval",
+            "CAYU_FORK_CONTROLLER_EXCLUDED_HOST_TOOLS": "read_ledger,,post_journal",
+        },
+        {
+            "CAYU_FORK_CONTROLLER_HOST_TOOL_RULE": "effect_free_without_approval",
+            "CAYU_FORK_CONTROLLER_HOST_TOOLS": "post_journal",
+            "CAYU_FORK_CONTROLLER_EXCLUDED_HOST_TOOLS": "post_journal",
+        },
     ],
 )
 def test_malformed_configuration_fails_closed_without_echoing_digests(overrides) -> None:
@@ -369,6 +380,9 @@ def test_mount_cayu_serves_the_environment_controller_with_its_own_bearer(enviro
             "total_budget_limit": None,
             "agent_availability": [{"agent": AGENT, "forkable": True, "reason": None}],
             "rebuildable_environment_kinds": [],
+            "host_tool_rule": None,
+            "excluded_host_tools": [],
+            "agent_host_tools": [{"agent": AGENT, "host_tools": ["post_journal"], "by_rule": []}],
         }
     assert client.get(path, headers=_bearer(OPERATOR)).status_code == 401
     assert client.get(path, headers=_bearer("x" * 48)).status_code == 401
@@ -449,3 +463,55 @@ def test_a_code_enrollment_conflict_fails_closed_and_an_identical_one_is_reused(
     )
     with pytest.raises(ValueError, match="cannot be enrolled"):
         environment_fork_controller_router(subject_clash)
+
+
+def test_the_host_tool_rule_is_enrolled_from_the_environment(environ) -> None:
+    from tests.core.test_fork_controller_host_tool_rule import HostTool
+
+    from cayu.fork_controllers import ForkHostToolRule
+    from cayu.tools.base import ToolEffect
+
+    # Empty means no rule, as an unset variable does.
+    for empty in ("", "  "):
+        configured = fork_controller_from_environment(
+            _environment(CAYU_FORK_CONTROLLER_HOST_TOOL_RULE=empty)
+        )
+        assert configured is not None and configured.controller.host_tool_rule is None
+    environ(
+        _environment(
+            CAYU_FORK_CONTROLLER_HOST_TOOL_RULE="effect_free_without_approval",
+            # Ignored: no agent registers it.
+            CAYU_FORK_CONTROLLER_EXCLUDED_HOST_TOOLS="fetch_url, retired_tool",
+        )
+    )
+    configured = fork_controller_from_environment()
+    assert configured is not None
+    assert configured.controller.host_tool_rule is ForkHostToolRule.EFFECT_FREE_WITHOUT_APPROVAL
+    assert configured.controller.excluded_host_tools == ("fetch_url", "retired_tool")
+    app = CayuApp(enable_logging=False)
+    app.register_agent(
+        AgentSpec(name=AGENT, model="fake-model"),
+        tools=[PostJournal(), HostTool("read_ledger", ToolEffect.NONE)],
+    )
+    host = FastAPI()
+    mount_cayu(host, app, access=AuthenticatedAccess(dependency=_operator), dashboard=False)
+    response = TestClient(host).get("/cayu/api/fork-controller/enrollment", headers=_bearer(TOKEN))
+    assert response.status_code == 200
+    body = response.json()
+    assert body["host_tools"] == []
+    assert body["host_tool_rule"] == "effect_free_without_approval"
+    assert body["excluded_host_tools"] == ["fetch_url", "retired_tool"]
+    assert body["agent_host_tools"] == [
+        {"agent": AGENT, "host_tools": ["read_ledger"], "by_rule": ["read_ledger"]}
+    ]
+
+
+def test_a_rule_that_admits_nothing_starts_the_server(environ) -> None:
+    environ(_environment(CAYU_FORK_CONTROLLER_HOST_TOOL_RULE="effect_free_without_approval"))
+    app = _app()
+    host = FastAPI()
+    mount_cayu(host, app, access=AuthenticatedAccess(dependency=_operator), dashboard=False)
+    response = TestClient(host).get("/cayu/api/fork-controller/enrollment", headers=_bearer(TOKEN))
+    assert response.json()["agent_host_tools"] == [
+        {"agent": AGENT, "host_tools": [], "by_rule": []}
+    ]

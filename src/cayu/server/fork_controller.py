@@ -43,6 +43,7 @@ from cayu.fork_controllers import (
     ForkControllerDenied,
     ForkControllerEnrollment,
     ForkControllerMode,
+    ForkHostToolRule,
     gateway_fork_cap_pricing,
 )
 from cayu.providers.gateway import GatewayPrices, GatewayProvider
@@ -752,6 +753,8 @@ FORK_CONTROLLER_AGENTS_VARIABLE = "CAYU_FORK_CONTROLLER_AGENTS"
 FORK_CONTROLLER_TOKEN_SHA256_VARIABLE = "CAYU_FORK_CONTROLLER_TOKEN_SHA256"
 FORK_CONTROLLER_MODE_VARIABLE = "CAYU_FORK_CONTROLLER_MODE"
 FORK_CONTROLLER_HOST_TOOLS_VARIABLE = "CAYU_FORK_CONTROLLER_HOST_TOOLS"
+FORK_CONTROLLER_HOST_TOOL_RULE_VARIABLE = "CAYU_FORK_CONTROLLER_HOST_TOOL_RULE"
+FORK_CONTROLLER_EXCLUDED_HOST_TOOLS_VARIABLE = "CAYU_FORK_CONTROLLER_EXCLUDED_HOST_TOOLS"
 FORK_CONTROLLER_ALLOW_MODEL_RUNS_VARIABLE = "CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS"
 FORK_CONTROLLER_FORK_BUDGET_USD_VARIABLE = "CAYU_FORK_CONTROLLER_FORK_BUDGET_USD"
 FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS_VARIABLE = (
@@ -775,6 +778,8 @@ FORK_CONTROLLER_ENVIRONMENT_VARIABLES = (
     FORK_CONTROLLER_TOKEN_SHA256_VARIABLE,
     FORK_CONTROLLER_MODE_VARIABLE,
     FORK_CONTROLLER_HOST_TOOLS_VARIABLE,
+    FORK_CONTROLLER_HOST_TOOL_RULE_VARIABLE,
+    FORK_CONTROLLER_EXCLUDED_HOST_TOOLS_VARIABLE,
     FORK_CONTROLLER_ALLOW_MODEL_RUNS_VARIABLE,
     *_FORK_BUDGET_VARIABLES,
     FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE,
@@ -911,7 +916,10 @@ def fork_controller_from_environment(
     ``CAYU_FORK_CONTROLLER_AGENTS`` (comma-separated) and
     ``CAYU_FORK_CONTROLLER_TOKEN_SHA256`` (comma-separated lowercase hex
     SHA-256 digests of the bearer tokens) are required. ``_MODE`` (``observe``),
-    ``_HOST_TOOLS`` (comma-separated, default none) and ``_ALLOW_MODEL_RUNS``
+    ``_HOST_TOOLS`` (comma-separated, default none), ``_HOST_TOOL_RULE``
+    (``effect_free_without_approval``; unset or empty is no rule),
+    ``_EXCLUDED_HOST_TOOLS`` (comma-separated names the rule never admits; it
+    needs the rule) and ``_ALLOW_MODEL_RUNS``
     (``true`` or ``false``, default ``false``) are optional. ``_ALLOW_MODEL_RUNS=true``
     needs the per-fork cap: ``_FORK_BUDGET_USD`` and the reservation's
     ``_FORK_RESERVATION_INPUT_TOKENS`` and ``_FORK_RESERVATION_OUTPUT_TOKENS``.
@@ -957,6 +965,20 @@ def fork_controller_from_environment(
         FORK_CONTROLLER_HOST_TOOLS_VARIABLE,
         allow_empty=True,
     )
+    excluded_host_tools = _environment_names(
+        configured.get(FORK_CONTROLLER_EXCLUDED_HOST_TOOLS_VARIABLE, ""),
+        FORK_CONTROLLER_EXCLUDED_HOST_TOOLS_VARIABLE,
+        allow_empty=True,
+    )
+    host_tool_rule = configured.get(FORK_CONTROLLER_HOST_TOOL_RULE_VARIABLE, "").strip() or None
+    if host_tool_rule is not None and host_tool_rule not in {
+        item.value for item in ForkHostToolRule
+    }:
+        raise ValueError(
+            f"{FORK_CONTROLLER_HOST_TOOL_RULE_VARIABLE} must be "
+            + " or ".join(repr(item.value) for item in ForkHostToolRule)
+            + "."
+        )
     allow_model_runs = configured.get(FORK_CONTROLLER_ALLOW_MODEL_RUNS_VARIABLE, "false")
     if allow_model_runs not in {"true", "false"}:
         raise ValueError(f"{FORK_CONTROLLER_ALLOW_MODEL_RUNS_VARIABLE} must be true or false.")
@@ -972,6 +994,8 @@ def fork_controller_from_environment(
             subjects=(ENVIRONMENT_FORK_CONTROLLER_SUBJECT_PREFIX + name,),
             agents=agents,
             host_tools=host_tools,
+            host_tool_rule=None if host_tool_rule is None else ForkHostToolRule(host_tool_rule),
+            excluded_host_tools=excluded_host_tools,
             mode=ForkControllerMode(mode),
             allow_model_runs=allow_model_runs == "true",
             fork_budget_limit=fork_budget_limit,
@@ -1092,10 +1116,12 @@ __all__ = [
     "FORK_CONTROLLER_AGENTS_VARIABLE",
     "FORK_CONTROLLER_ALLOW_MODEL_RUNS_VARIABLE",
     "FORK_CONTROLLER_ENVIRONMENT_VARIABLES",
+    "FORK_CONTROLLER_EXCLUDED_HOST_TOOLS_VARIABLE",
     "FORK_CONTROLLER_FORK_BUDGET_USD_VARIABLE",
     "FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS_VARIABLE",
     "FORK_CONTROLLER_FORK_RESERVATION_OUTPUT_TOKENS_VARIABLE",
     "FORK_CONTROLLER_HOST_TOOLS_VARIABLE",
+    "FORK_CONTROLLER_HOST_TOOL_RULE_VARIABLE",
     "FORK_CONTROLLER_MODE_VARIABLE",
     "FORK_CONTROLLER_NAME_VARIABLE",
     "FORK_CONTROLLER_PRICE_BOOK_VARIABLE",

@@ -30,6 +30,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, NoReturn
 
+from cayu._fork_controller_errors import ForkControllerDenied
 from cayu.approvals.actors import ResolutionActor, ResolutionActorSource
 from cayu.approvals.user_input import (
     PENDING_USER_INPUT_CHECKPOINT_KEY,
@@ -68,6 +69,7 @@ from cayu.tasks.parked_continuation import (
 )
 from cayu.tasks.records import TaskStatus
 from cayu.tasks.scheduling import TaskScheduleCancelRequest, TaskSchedulePolicy
+from cayu.tools.base import tool_pauses_session
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
@@ -269,7 +271,10 @@ async def deliver_session_wake(
     otherwise moved on returns ``CLOSED`` and changes nothing. A woken round that
     stopped on a tool that started without a result returns
     ``MANUAL_RECOVERY_REQUIRED``; settle that tool with ``recover_user_input``.
-    Raises :class:`SessionWakeNotDue` before the deadline.
+    Raises :class:`SessionWakeNotDue` before the deadline, and
+    ``ForkControllerDenied``, leaving the wake open, for a fork controller's fork
+    whose body agent isn't registered because the controller no longer enrolls
+    the fork's agent.
 
     When a task owns the session, the delivery claims that task's parked handoff
     as its one trigger and continues the session under the task, which then
@@ -317,6 +322,21 @@ async def _deliver(
         # Its task ended while it slept; never continue it without the task.
         await _stop_sleep(app, session_id)
         return SessionWakeOutcome.CLOSED
+    refusal = app._agent_registry.unregistered_fork_refusal(session)
+    if refusal is not None:
+        # A controller's fork that runs as the controller's body agent, whose body
+        # isn't registered because the controller no longer enrolls its agent (or
+        # is gone). Nothing can continue, interrupt or fail it without that body,
+        # so the wake is refused before it is consumed: it stays open, each
+        # attempt records the reason, and once the host enrolls the agent again a
+        # later attempt continues the fork.
+        raise ForkControllerDenied(refusal)
+    # A fork controller's session that its controller may no longer run is not
+    # refused here: refusing would leave it asleep, retried and pending with no
+    # ending. Its wake is delivered (the timer is the only result it gets), each
+    # call left in its round is refused before it starts and runs nothing, and
+    # its next model step is refused, so it fails with the reason, as any fork
+    # the gate stops does.
     try:
         if asleep:
             await close_pending_wake(
@@ -927,7 +947,7 @@ def _foreground_subagent(session: Session) -> bool:
 def _require_servable_pause(app: CayuApp, tool: Tool) -> None:
     """Refuse a pausing tool this application cannot serve, at registration."""
 
-    if not getattr(tool, "pauses_session", False):
+    if not tool_pauses_session(tool):
         return
     kind = getattr(tool, "pause_kind", "user_input")
     if kind == "user_input":

@@ -71,6 +71,11 @@ from cayu.runtime._event_writer import (
     RuntimeEventWriter,
 )
 from cayu.runtime._foreground_subagent_recovery import ForegroundSubagentRecoveryRequired
+from cayu.runtime._fork_refusals import (
+    FORK_ALLOWANCE_REFUSAL,
+    fork_refusal_never_ran,
+    is_fork_refusal,
+)
 from cayu.runtime._interruption_coordinator import (
     _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
 )
@@ -1729,6 +1734,19 @@ class PendingToolRoundRecovery:
             fallback=tool_call.arguments,
         )
         registered_tool = registered_agent.executable_tool(pending_tool_call.tool_name)
+        # A call its round planned as a fork refusal is never started: execute
+        # answers it before any start or dispatch. It counts as never run only
+        # with all of: the refusal in its durable plan; a plan proving it never
+        # held a decision that could run it (no ALLOW, no granted approval); no
+        # start event; and, for an external tool, no effect record (below).
+        planned_policy = approval_support.policy_result_from_pending_tool_call(pending_tool_call)
+        planned_fork_refusal = (
+            pending_tool_call.tool_call_id not in effective_started_ids
+            and pending_approval_reader.effective_tool_policy_evidence(pending_tool_call)
+            is ToolPolicyEvidence.AUTHORITATIVE
+            and is_fork_refusal(session, planned_policy)
+            and fork_refusal_never_ran(planned_policy)
+        )
         effect_record = None
         if registered_tool is not None and registered_tool.effect is ToolEffect.EXTERNAL:
             effect_record = await ToolEffectStateOwner(self._session_store).resolve_call(
@@ -1737,6 +1755,11 @@ class PendingToolRoundRecovery:
                 tool_call_id=pending_tool_call.tool_call_id,
             )
             if effect_record is None:
+                if planned_fork_refusal:
+                    assert planned_policy is not None
+                    return ToolResult(
+                        content=planned_policy.reason or FORK_ALLOWANCE_REFUSAL, is_error=True
+                    ), None
                 if (
                     ambiguous_interrupt_close_intent
                     and pending_tool_call.tool_call_id not in effective_started_ids
@@ -1756,6 +1779,14 @@ class PendingToolRoundRecovery:
                         None,
                     )
                 raise ToolEffectReconciliationRequired()
+        if planned_fork_refusal and effect_record is None:
+            # Nothing ran, so there is nothing for an effect fence or a durable
+            # recovery to inspect: the call is answered with its planned
+            # refusal, published as a hook-free blocked terminal.
+            assert planned_policy is not None
+            return ToolResult(
+                content=planned_policy.reason or FORK_ALLOWANCE_REFUSAL, is_error=True
+            ), None
         result: ToolResult | None = None
         confirmed_effect_record: ToolEffectRecord | None = None
         if registered_tool is not None and registered_tool.durable_tool_recovery is not None:

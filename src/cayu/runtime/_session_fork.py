@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import traceback as traceback_module
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -744,6 +745,19 @@ class _ForkPromptWorkflow:
         return self.succession.raw_fork_event(created)
 
 
+def _fork_request_ceilings(
+    request: ForkSessionRequest,
+) -> tuple[ToolCapabilityCeiling | None, ToolCapabilityCeiling | None]:
+    """The tool ceilings a fork request names: its own and its first invocation's."""
+
+    return (
+        request.tool_capability_ceiling,
+        None
+        if request.initial_invocation is None
+        else request.initial_invocation.tool_capability_ceiling,
+    )
+
+
 def _fork_event_with_runtime_authority(event: Event) -> Event:
     payload_fields = [
         "source_session_id",
@@ -1033,12 +1047,16 @@ class SessionFork:
                 raise ForkControllerDenied("The overlay names a different controller.")
             if request.initial_invocation is not None:
                 require_fork_controller_model_runs(verified_controller.controller)
+            # The fork's agent is not known yet, so a name any enrolled agent's
+            # allowance admits passes here; the agent's own is checked once known.
+            enrolled_agents = []
+            for enrolled_name in verified_controller.controller.agents:
+                with contextlib.suppress(KeyError):
+                    enrolled_agents.append(self._get_registered_agent(enrolled_name))
             require_requested_fork_controller_host_tools(
                 verified_controller.controller,
-                request.tool_capability_ceiling,
-                None
-                if request.initial_invocation is None
-                else request.initial_invocation.tool_capability_ceiling,
+                *_fork_request_ceilings(request),
+                registered_agents=enrolled_agents,
             )
         elif fork_controller is not None:
             raise ValueError("Controller forks require an overlay.")
@@ -1099,6 +1117,11 @@ class SessionFork:
                     not in verified_controller.controller.agents
                 ):
                     raise ForkControllerDenied("The fork is not an agent this controller may fork.")
+                require_requested_fork_controller_host_tools(
+                    verified_controller.controller,
+                    *_fork_request_ceilings(request),
+                    registered_agents=(child_registered_agent,),
+                )
                 require_fork_controller_host_tools(
                     verified_controller.controller,
                     tool_capability_ceiling_from_session_metadata(existing_descendant.metadata),
@@ -1440,6 +1463,13 @@ class SessionFork:
                     "execution_profile_selection='current_child' with profile_adoption."
                 )
         registered_agent = self._get_registered_agent(agent_name)
+        if verified_controller is not None:
+            # The allowance is the fork's own agent's, read from its registration now.
+            require_requested_fork_controller_host_tools(
+                verified_controller.controller,
+                *_fork_request_ceilings(request),
+                registered_agents=(registered_agent,),
+            )
         if (
             registered_agent.tool_discovery_mode is not None
             and not self.session_store.supports_atomic_session_operation_initialization
@@ -1465,6 +1495,7 @@ class SessionFork:
             effective_tool_capability_ceiling = fork_controller_host_tool_ceiling(
                 verified_controller.controller,
                 effective_tool_capability_ceiling,
+                registered_agent,
             )
         model = request.model or (
             registered_agent.spec.model if request.agent_name is not None else source_session.model

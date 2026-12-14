@@ -94,6 +94,11 @@ Everything after `agents` is keyword-only.
   The default is none. Each name must be a tool that at least one enrolled
   agent registers, so a misspelled name fails at enrollment. See
   [Host tool allowance](#host-tool-allowance).
+- `host_tool_rule` is optional: with
+  `ForkHostToolRule.EFFECT_FREE_WITHOUT_APPROVAL` a fork may also hold the
+  tools its agent declares effect-free and lets run without approval, read
+  from the agent's registration each time. `excluded_host_tools` keeps named
+  tools out of the rule. See [Allowing tools by a rule](#allowing-tools-by-a-rule).
 - `mode` is the controller's declared operating mode. Only
   `ForkControllerMode.OBSERVE` (`"observe"`, the default) exists; any other
   value is rejected. See [Operating mode](#operating-mode).
@@ -127,6 +132,8 @@ controller's own bearer token, never the Developer dashboard login.
 | `CAYU_FORK_CONTROLLER_TOKEN_SHA256` | Required. Comma-separated lowercase hex SHA-256 digests of its bearer tokens. Give two during rotation. |
 | `CAYU_FORK_CONTROLLER_MODE` | Optional. Only `observe`. |
 | `CAYU_FORK_CONTROLLER_HOST_TOOLS` | Optional. Comma-separated host-tool allowance; the default is none. |
+| `CAYU_FORK_CONTROLLER_HOST_TOOL_RULE` | Optional. `effect_free_without_approval` to [allow tools by a rule](#allowing-tools-by-a-rule). Unset or empty means no rule. |
+| `CAYU_FORK_CONTROLLER_EXCLUDED_HOST_TOOLS` | Optional. Comma-separated tools the rule never admits. Needs `HOST_TOOL_RULE`. A name no agent registers is ignored. |
 | `CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS` | Optional. `true` or `false`; the default is `false`. `true` needs the three cap variables below. |
 | `CAYU_FORK_CONTROLLER_FORK_BUDGET_USD` | The per-fork cap in US dollars, priced with Cayu's bundled price book plus the live prices of any Cayu Gateway the controller's agents run on, unless `CAYU_FORK_CONTROLLER_PRICE_BOOK` names a book. See [Running forks](#running-forks). |
 | `CAYU_FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS` | The cap's reservation: the most input tokens one model step may use. |
@@ -158,8 +165,11 @@ curl -H "Authorization: Bearer $token" http://127.0.0.1:8000/api/fork-controller
   `TOTAL_BUDGET_EPOCH` without `TOTAL_BUDGET_USD` or blank, a price
   book that can't be read or isn't valid, a
   durable session store without a durable budget ledger when model runs are on, an
-  unregistered specialist, an unknown host tool, or a name or subject already
-  enrolled differently in code. Errors never include digests.
+  unregistered specialist, an unknown host tool, an unknown `HOST_TOOL_RULE`,
+  `EXCLUDED_HOST_TOOLS` without the rule or naming a tool `HOST_TOOLS` also
+  names, or a name or subject already
+  enrolled differently in code. A rule that admits no tool is not an error.
+  Errors never include digests.
 - Mounting the same app twice reuses the one enrollment.
 - Budget reservations, such as each fork's spend, go through the app's budget
   ledger. An app whose session store comes from `open_application_stores`
@@ -216,7 +226,9 @@ controller name, the authenticated subject, `mode`, the enrolled `agents`,
 serves), `allow_model_runs`, `fork_budget_limit` (the cap's
 `max_estimated_cost` and `currency`, without the price book, or `None`) and
 `total_budget_limit` (the controller total in the same form plus its `epoch`,
-which is `None` without one, or `None` without a total). It
+which is `None` without one, or `None` without a total), `host_tool_rule`
+(`None` without a rule), `excluded_host_tools` and `agent_host_tools` (see
+[Allowing tools by a rule](#allowing-tools-by-a-rule)). It
 describes only the caller's own enrollment. Other controllers,
 other subjects of the same controller and agents outside the enrollment never
 appear.
@@ -884,11 +896,175 @@ use. The controller's `tool_capability_ceiling` can only narrow that further.
   If the host has since removed a tool from `host_tools` that the child's
   ceiling still names, the replay or resume is denied and the child's ceiling is not
   rewritten. Restoring the allowance makes the same fork replay again.
+- A request naming a host tool outside the allowance, by name or by the rule,
+  answers the same bare 403 as any other controller denial, with no refusal
+  code, since the check runs before the source is scoped. Read
+  `agent_host_tools` from the enrollment to compare a request with first.
 - `RequireFinalTool` is not enforced in a fork that cannot call any of its
   final tools. When the fork's ceiling leaves all of them out, as with the
   default allowance, a turn completes with the model's answer instead of
   being reminded and interrupted. Allow the final tool in `host_tools` and name it in the fork's
   ceiling to keep the requirement in the fork.
+
+### Allowing tools by a rule
+
+Instead of, or beside, naming tools, a host can give the allowance as a rule
+over what each tool declares, so it follows every release without a list of
+names:
+
+```python
+from cayu.fork_controllers import ForkController, ForkHostToolRule
+
+ForkController(
+    name="compass",
+    subjects=("svc:compass",),
+    agents=("finance-monthend",),
+    host_tool_rule=ForkHostToolRule.EFFECT_FREE_WITHOUT_APPROVAL,
+    excluded_host_tools=("fetch_url",),
+)
+```
+
+`effect_free_without_approval` admits a tool of the forked agent when all of
+these hold in the agent's registration:
+
+- it declares the effect `none` (see `cayu guide tool-effects`). An
+  `idempotent` tool still changes something outside, and only its repeat is
+  collapsed, so it is not admitted, and neither is an `external` one or a tool
+  that declares no effect;
+- the agent's tool policy lets it run without a person's approval: its policy
+  coverage in `cayu inspect` is `allowed`, which Cayu Cloud's agent registry
+  reports as approval `never`. A tool that sometimes or always needs approval,
+  one the policy denies, and one under a policy Cayu can't read statically
+  (`unknown`, such as a custom `ToolPolicy`) are not admitted. A fork that
+  reaches an approval stops there (see
+  [Gates in a controller's fork](#gates-in-a-controllers-fork));
+- it is not an MCP tool. An MCP tool's effect comes from its server's
+  `readOnlyHint`, which the application's author did not write, so the rule
+  leaves every MCP tool out; name one in `host_tools` to allow it;
+- it does not pause the session. A tool that declares `pauses_session`
+  (`ask_user`, `sleep_until`) parks the session, and a person's answer or a
+  timer's wake continues it later with no controller involved, so a fork
+  holding one could run on outside its controller. The rule leaves them out; a
+  fork that omits its ceiling isn't offered them, and a call to one anyway is
+  answered "Tool unavailable for this model request." Name one in
+  `host_tools` to allow it; the checks below still hold its fork;
+- it is not one of the controller's served tools, and `excluded_host_tools`
+  doesn't name it.
+
+Provider-hosted tool types are never admitted by the rule; name them in
+`host_tools` as above.
+
+How the parts combine:
+
+- A fork of an agent may hold the tools `host_tools` names (whatever their
+  effect, as without a rule), the tools the rule admits for that agent, and the
+  controller's served tools. A tool the rule admits for one agent is not
+  allowed in a fork of another agent that registers the same name but doesn't
+  qualify.
+- `excluded_host_tools` only narrows the rule. A name no enrolled agent
+  registers is ignored, so a later release may drop the tool. It needs
+  `host_tool_rule`, and a name both `host_tools` and `excluded_host_tools`
+  list is refused at construction: the configuration contradicts itself.
+- A rule that admits no tool enrolls, and the server starts.
+
+The rule is evaluated from the registration the process runs, each time a
+fork is made, replayed or resumed through the controller entrance and each
+time the enrollment is read, as `host_tools` is checked. Nothing is stored. A
+tool that stops qualifying in a later release, because its effect, its policy
+or its kind changed, is treated like a name removed from `host_tools`: a
+replay or resume of a fork whose durable ceiling holds it is denied, and the
+ceiling is not rewritten. A fork that omits its ceiling gets what the rule
+admits, within the source session's ceiling.
+
+#### Every continuation is checked, not only the controller's
+
+A fork can be continued without its controller: a wake of a `sleep_until` the
+host named, a crash recovery, or the host's own `app.resume` or a dispatch. So
+the host's decisions are read from the current enrollment wherever a session
+of the controller's [fork lineage](#fork-lineage) goes on, with or without a
+rule:
+
+- A wake is delivered as usual: the timer's result is the only thing it
+  gives. Each call left in the woken round is refused before it starts, as
+  below, and the next model step is refused, so the fork ends `failed` with
+  the reason, exactly as when the gate stops any other step. The wake is
+  closed and nothing is left pending or retried. If the woken round was the
+  run's last step (`max_steps`), there is no next step: the run ends
+  `interrupted` on its step limit. The refused calls' `tool.call.blocked`
+  events carry the generic refusal text, not the exact cause; the exact cause
+  is in the refusal the controller's next resume gets.
+- Before each model step, compaction or auxiliary call, and in the budget
+  evaluation after each step, a fork the controller made is refused with
+  `ForkControllerDenied`, as the controller's own resume would be, when its
+  agent is no longer among the controller's `agents`, or when its durable
+  ceiling holds a host tool the allowance no longer admits. A run that
+  reaches it fails (`session.failed` with `error_type` `ForkControllerDenied`
+  and a message naming the tools or the cause and the way forward). Once the
+  host restores what it took away, the controller can resume the failed fork:
+  a call the model had proposed and the fork never ran is closed as refused,
+  with one `tool.call.blocked` and no hook, whatever the tool's effect. It is
+  never turned into an approval or an effect reconciliation nobody may settle,
+  and the fork continues with a fresh step. Forking again from the source
+  works whether or not the host restores anything. Before a restore, a host's
+  `recover_incomplete_sessions` sweep that takes failed sessions closes such a
+  call the same way, as refused with no hook, and leaves the fork
+  `interrupted` rather than `failed`. The `session.failed` event with the
+  reason stays in the fork's events, and once the host restores what it took
+  away the controller's resume continues the fork.
+- Before each call, a round refuses a call that may no longer run, so it never
+  waits for an approval or pauses the session, and it is answered with one
+  `tool.call.blocked` event (`blocked_by` `fork_controller_allowance`, telling
+  the model to finish with what it has) and nothing else: no start, no policy,
+  no hook and no tool, live or in recovery. That holds for every call of every
+  session in the lineage once the controller is no longer enrolled or may no
+  longer run models, and for a host tool outside the allowance in a fork the
+  controller made.
+
+A call already running when the host changes the allowance finishes. With an
+unchanged allowance nothing differs: a fork's ceiling holds only what the
+allowance admitted when it was made.
+
+Dropping an agent from a controller's `agents` revokes the controller's forks
+of that agent this way, with or without a rule: they are refused before each
+step, every call left in a round is answered with the same blocked terminal,
+and they no longer continue on a wake or a host's own resume. To let such a
+fork go on, enroll the agent for the controller again and resume it. `agents`
+can't be empty, and an environment enrollment is read once at startup, so a
+restart that keeps the agent never drops it, even briefly. A fork that holds the
+controller's served tools runs as the controller's body agent, which isn't
+registered once its agent is dropped, so nothing can continue, interrupt or fail
+it. Its continuations are refused with the reason before anything is consumed:
+`deliver_session_wake` leaves the wake open, the host's own `resume` and the
+controller's are refused, and a recovery sweep reports the sleeping fork
+`skipped_unregistered_agent` with the reason and leaves it as it was. A fork in
+any other state, such as one whose outcome was committed but not yet published,
+is recovered as before. Once the agent is enrolled again, the next delivery
+continues the fork. This case is only partly handled: if the
+host never enrolls the agent again, the wake's retry window (24 hours) runs out
+and the fork stays asleep and is never ended. Ending such a fork needs a way to
+fail a session whose agent is not registered, which does not exist yet.
+
+During a rollout, old and new processes run side by side, and each reads its own
+enrollment. A release that keeps the same enrollment never fails a fork. A
+release that adds an agent to a controller can fail one of that agent's brand-new
+forks if an old process, which doesn't list the agent yet, continues it during the
+overlap: an old web process serving a host resume, or a draining worker that
+claims its wake before it learns it is draining. The controller's resume recovers
+the fork once the rollout ends, but calls left in the woken round are lost. The
+same overlap already exists when `host_tools` or the rule widens, and when model
+runs are turned on.
+
+A call is held to a revoked lineage from what its session's own record says.
+A session created under a fork by a release that wrote no lineage marker
+carries none, so its calls are not refused one by one; its next model step is
+still refused, since that check walks its parents.
+
+Sessions created under a fork, such as a subagent or a run the host starts with
+the fork as its parent, keep their own agent's tools while the controller stays
+enrolled with model runs: the allowance bounds the fork's own ceiling, not
+theirs. So a child that is still running, or that its own wake continues, can
+call its agent's tools after the host has narrowed the allowance and the fork
+itself has been refused.
 
 ## Gates in a controller's fork
 
@@ -915,6 +1091,11 @@ The gate is the controller's, not a person's:
 So give a fork a gated tool only to see what the agent would propose. A tool
 whose call should run in the fork must be one the host's policy allows without
 approval.
+
+A wake is the one continuation that needs no decision: a fork holding a
+`sleep_until` the host named in `host_tools` is continued by its wake. The
+rule never admits it, and a woken fork runs only within the current allowance
+(see [Every continuation is checked](#every-continuation-is-checked-not-only-the-controllers)).
 
 ## Operating mode
 

@@ -76,6 +76,11 @@ from cayu.runtime._environment_exposure import (
     require_environment_exposed,
 )
 from cayu.runtime._event_writer import RuntimeEventWriter, prepare_runtime_event
+from cayu.runtime._fork_refusals import (
+    FORK_ALLOWANCE_BLOCKED_BY,
+    FORK_ALLOWANCE_REFUSAL,
+    is_fork_refusal,
+)
 from cayu.runtime._invocation_lifecycle import InvocationContext
 from cayu.runtime._phase_timing import timed_phase
 from cayu.runtime._run_limits import (
@@ -239,6 +244,9 @@ class ToolInvocation:
         secret_redactor: SecretRedactor,
         tool_timeout_seconds: float | None,
         strict_common_budget_admission: bool = False,
+        fork_lineage_tool_allowed: (
+            Callable[[Session, runtime_records.RegisteredAgentState, str], Awaitable[bool]] | None
+        ) = None,
         knowledge_flags: NoticeStore | None = None,
         knowledge_checks: KnowledgeCheckBinding | None = None,
     ) -> None:
@@ -257,8 +265,22 @@ class ToolInvocation:
         self._secret_redactor = secret_redactor
         self._tool_timeout_seconds = tool_timeout_seconds
         self._strict_common_budget_admission = strict_common_budget_admission
+        # Whether a fork controller's lineage may run a host tool now; None allows every call.
+        self._fork_lineage_tool_allowed = fork_lineage_tool_allowed
         self._workspace_capture_operations = BoundedInvocationOperationRegistry(
             max_operations=_MAX_RETAINED_WORKSPACE_CAPTURE_OPERATIONS
+        )
+
+    async def fork_call_refused(
+        self,
+        session: Session,
+        registered_agent: runtime_records.RegisteredAgentState,
+        tool_name: str,
+    ) -> bool:
+        """Whether a controller's fork may not run ``tool_name`` for real under its allowance now."""
+
+        return self._fork_lineage_tool_allowed is not None and not (
+            await self._fork_lineage_tool_allowed(session, registered_agent, tool_name)
         )
 
     @timed_phase("unattributed")
@@ -642,6 +664,18 @@ class ToolInvocation:
             approval_id=approval_id,
             pause_id=input_id,
         )
+        # Decided once, before the start: a host tool a controller's fork may no
+        # longer run gets one blocked terminal and nothing else, with no start,
+        # policy, hook or tool, live and in recovery alike.
+        # A refusal the round planned is final, even if the allowance came back
+        # since: one decision, one publication.
+        planned_refusal = is_fork_refusal(session, policy_result)
+        fork_refused = registered_tool is not None and (
+            planned_refusal
+            or await self.fork_call_refused(session, registered_agent, tool_call.name)
+        )
+        if fork_refused:
+            emit_started = False
         argument_error = _registered_tool_argument_error(
             registered_tool, execution_tool_call.arguments
         )
@@ -735,6 +769,61 @@ class ToolInvocation:
                 publication_snapshot=publication_snapshot,
             ):
                 yield event
+            return
+
+        if fork_refused:
+            # The call never runs, so neither does any hook: published as an
+            # admission refusal is, through the hook-free path.
+            refusal = (
+                policy_result.reason
+                if planned_refusal and policy_result is not None and policy_result.reason
+                else FORK_ALLOWANCE_REFUSAL
+            )
+            result = ToolResult(content=refusal, is_error=True)
+            payload = {
+                "tool_call_id": tool_call.id,
+                "idempotency_key": idempotency_key,
+                "blocked_by": FORK_ALLOWANCE_BLOCKED_BY,
+                "reason": refusal,
+                "result": result.model_dump(mode="json"),
+                **tool_argument_publication.unavailable_argument_projection().payload_fields(),
+                **identity_payload,
+            }
+            if approval_id is not None:
+                payload["approval_id"] = approval_id
+            if input_id is not None:
+                payload["input_id"] = input_id
+            event = _event_with_tool_round_authority(
+                event_with_execution_profile_authority(
+                    Event(
+                        type=EventType.TOOL_CALL_BLOCKED,
+                        session_id=session.id,
+                        agent_name=registered_agent.spec.name,
+                        environment_name=environment_name,
+                        tool_name=tool_call.name,
+                        payload=payload,
+                    ),
+                    execution_profile,
+                ),
+                tool_round_identity,
+                *(field for field in ("approval_id", "input_id") if field in payload),
+            )
+            terminal = await self.terminals.publish_unexecuted(
+                tool_call_id=tool_call.id,
+                event=event,
+                outcome=runtime_records.ToolCallOutcome(
+                    call=replace(tool_call, arguments={}, arguments_state="unavailable"),
+                    result=result,
+                ),
+                snapshot=invocation_secrets.InvocationPublicationSnapshot(
+                    redactor=self._secret_redactor,
+                    unsafe_output=False,
+                ),
+                observer=publication_snapshot_observer,
+                stager=deferred_terminal_stager,
+            )
+            if terminal is not None:
+                yield terminal
             return
 
         if (

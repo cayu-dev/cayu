@@ -1423,6 +1423,7 @@ class RunLimitController:
         clock: Callable[[], datetime],
         budget_binding_receiver: BudgetBindingReceiver | None = None,
         common_root_budget_binding_enabled: bool = False,
+        fork_lineage_tools: Callable[[str, Session], None] | None = None,
         fork_caps: Callable[[str | None, str, str], tuple[_EffectiveBudgetLimit, ...]]
         | None = None,
         fork_cap_pricing: Callable[[str], Awaitable[None]] | None = None,
@@ -1435,6 +1436,8 @@ class RunLimitController:
         self._fork_lineage_budget_limits = fork_caps
         # Prices an owner's caps before ``fork_caps`` reads them on the async path.
         self._fork_cap_pricing = fork_cap_pricing
+        # Refuses a lineage session holding a tool its controller's allowance no longer does.
+        self._fork_lineage_tools = fork_lineage_tools
         # Lineage owners of unmarked sessions, settled through their parents, by
         # session id and instance id, so each incarnation walks its parents once.
         self._fork_lineage_owners: OrderedDict[tuple[str, str], str | None] = OrderedDict()
@@ -1471,6 +1474,30 @@ class RunLimitController:
         caps = () if self._session_caps is None else self._session_caps(session)
         if self._fork_lineage_budget_limits is None:
             return caps
+        owner = await self._fork_lineage_owner(session)
+        if owner is not None and self._fork_cap_pricing is not None:
+            await self._fork_cap_pricing(owner)
+        limits = self._fork_lineage_budget_limits(owner, session.id, session.instance_id)
+        if owner is not None and self._fork_lineage_tools is not None:
+            # The host-tool allowance is read from the current enrollment too,
+            # so a fork that holds a tool it no longer may stops here.
+            self._fork_lineage_tools(owner, session)
+        for limit in limits:
+            if (
+                lineage_owner := fork_controller_total_owner(limit)
+            ) is not None and fork_controller_total_epoch(limit) is None:
+                # An epoch's total counts only what reserved against its own
+                # ledger entry, so spend outside it is another period's, never
+                # this one's: there is nothing for the ledger to miss.
+                await self._require_total_holds_lineage_spend(lineage_owner, limit)
+        return (*limits, *caps)
+
+    async def _fork_lineage_owner(self, session: Session) -> str | None:
+        """The controller that owns the session's fork lineage, or ``None`` outside one.
+
+        A malformed or unsettled lineage fails closed.
+        """
+
         try:
             owner = self._own_row_fork_lineage_owner(session)
             if owner is _UNRESOLVED_FORK_LINEAGE:
@@ -1484,20 +1511,7 @@ class RunLimitController:
             raise ForkControllerDenied(
                 "The session's fork lineage cannot be resolved; it cannot run."
             ) from None
-        if owner is not None and self._fork_cap_pricing is not None:
-            await self._fork_cap_pricing(cast("str", owner))
-        limits = self._fork_lineage_budget_limits(
-            cast("str | None", owner), session.id, session.instance_id
-        )
-        for limit in limits:
-            if (
-                lineage_owner := fork_controller_total_owner(limit)
-            ) is not None and fork_controller_total_epoch(limit) is None:
-                # An epoch's total counts only what reserved against its own
-                # ledger entry, so spend outside it is another period's, never
-                # this one's: there is nothing for the ledger to miss.
-                await self._require_total_holds_lineage_spend(lineage_owner, limit)
-        return (*limits, *caps)
+        return cast("str | None", owner)
 
     async def _require_total_holds_lineage_spend(
         self, owner: str, limit: _EffectiveBudgetLimit

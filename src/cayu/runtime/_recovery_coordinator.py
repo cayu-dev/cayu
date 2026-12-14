@@ -191,6 +191,9 @@ from cayu.runtime._foreground_child_wait import (
     event_with_foreground_child_wait_authority,
 )
 from cayu.runtime._foreground_gate_continuation import ForegroundGatePolicyOwner, GateReplay
+from cayu.runtime._fork_refusals import (
+    is_fork_refusal,
+)
 from cayu.runtime._fork_workspaces import scoped_event_stream
 from cayu.runtime._incomplete_session_recovery import (
     IncompleteSessionRecovery,
@@ -4324,6 +4327,19 @@ class RecoveryCoordinator:
                 # the decision, so a DENY must be blocked here explicitly (mirroring the approval
                 # resume) — otherwise a policy-denied sibling would execute. REQUIRE_APPROVAL
                 # cannot occur: it would have preempted the ask_user pause with an approval pause.
+                if policy_result is not None and is_fork_refusal(session, policy_result):
+                    # A refusal a controller's fork planned is published as
+                    # execute publishes it: one blocked terminal, no hook.
+                    await round_owner.record_continuation_scope(tool_call.id)
+                    async for event, outcome in paused_round.refuse_for_fork(
+                        tool_call=tool_call,
+                        policy_result=policy_result,
+                    ):
+                        yield event
+                        if outcome is not None:
+                            tool_outcomes.append(outcome)
+                    continue
+
                 if (
                     policy_evidence is ToolPolicyEvidence.AUTHORITATIVE
                     and policy_result is not None
@@ -5338,6 +5354,19 @@ class RecoveryCoordinator:
                         requested_decision=request.decision,
                         resolved_by_payload=resolved_by_payload,
                         public_resolution_audit=public_resolution_audit,
+                    ):
+                        yield event
+                        if outcome is not None:
+                            tool_outcomes.append(outcome)
+                    continue
+
+                if policy_result is not None and is_fork_refusal(session, policy_result):
+                    # A refusal a controller's fork planned is published as
+                    # execute publishes it: one blocked terminal, no hook.
+                    await round_owner.record_continuation_scope(tool_call.id)
+                    async for event, outcome in paused_round.refuse_for_fork(
+                        tool_call=tool_call,
+                        policy_result=policy_result,
                     ):
                         yield event
                         if outcome is not None:

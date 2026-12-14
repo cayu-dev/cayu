@@ -60,10 +60,16 @@ from cayu.runtime import _tool_round_recovery as tool_round_recovery
 from cayu.runtime._event_writer import (
     RuntimeEventWriter,
 )
+from cayu.runtime._fork_refusals import (
+    FORK_ALLOWANCE_BLOCKED_BY,
+    fork_refusal_never_ran,
+    is_fork_refusal,
+)
 from cayu.runtime._invocation_lifecycle import (
     InvocationContext,
 )
 from cayu.runtime._message_redaction import redact_runtime_message_for_boundary
+from cayu.runtime._never_ran_terminals import terminal_never_ran
 from cayu.runtime._phase_timing import (
     current_builder,
     finish_owned_timing,
@@ -1417,9 +1423,18 @@ class DurableToolRound:
                 continue
             policy_evidence = pending_approval_reader.effective_tool_policy_evidence(pending_call)
             is_unexposed = policy_evidence is ToolPolicyEvidence.UNEXPOSED
+            planned_policy = approval_support.policy_result_from_pending_tool_call(pending_call)
+            # A call a controller's fork planned as refused, proven never run: its
+            # refusal, published as execute publishes it, with no hook.
+            is_fork_refused = (
+                policy_evidence is ToolPolicyEvidence.AUTHORITATIVE
+                and pending_call.tool_call_id not in effective_started_ids
+                and is_fork_refusal(session, planned_policy)
+                and fork_refusal_never_ran(planned_policy)
+            )
             event_type = (
                 EventType.TOOL_CALL_BLOCKED
-                if is_unexposed
+                if is_unexposed or is_fork_refused
                 else (
                     EventType.TOOL_CALL_FAILED
                     if outcome.result.is_error
@@ -1459,8 +1474,16 @@ class DurableToolRound:
                             }
                         ),
                         **(
+                            {
+                                "blocked_by": FORK_ALLOWANCE_BLOCKED_BY,
+                                "reason": outcome.result.content,
+                            }
+                            if is_fork_refused
+                            else {}
+                        ),
+                        **(
                             tool_argument_publication.unavailable_argument_projection().payload_fields()
-                            if is_unexposed
+                            if is_unexposed or is_fork_refused
                             else {}
                         ),
                         "result": outcome.result.model_dump(),
@@ -1468,7 +1491,9 @@ class DurableToolRound:
                 )
             )
             planned_outcomes.append(outcome)
-            planned_hook_states.append("completed" if is_unexposed else "finalized")
+            planned_hook_states.append(
+                "completed" if terminal_never_ran(planned_terminal_events[-1]) else "finalized"
+            )
         tool_round_publication.collect_tool_round_publication_evidence(
             session_id=session.id,
             pending_round=pending_round,
@@ -1801,22 +1826,14 @@ class DurableToolRound:
             raise AssertionError("Terminal staging requires a publication coordinator.")
         prepared_event = self._event_writer.prepare_candidate(event)
         interrupted_terminal = prepared_event.payload.get("interrupted") is True
-        exposure_blocked = (
-            prepared_event.type is EventType.TOOL_CALL_BLOCKED
-            and prepared_event.payload.get("blocked_by") == "tool_exposure"
-        )
-        pre_execution_authority_rejected = (
-            prepared_event.type is EventType.TOOL_CALL_FAILED
-            and prepared_event.payload.get("blocked_by")
-            in {"mcp_catalogue_authority", "targeted_tool_gateway", "targeted_tool_native"}
-        )
+        never_ran = terminal_never_ran(prepared_event)
         staged_event = await execution.coordinator.stage_terminal(
             tool_call_id=outcome.call.id,
             event=prepared_event,
             snapshot=snapshot,
             hooks_state=(
                 "completed"
-                if exposure_blocked or pre_execution_authority_rejected
+                if never_ran
                 else (
                     "pending"
                     if interrupted_terminal

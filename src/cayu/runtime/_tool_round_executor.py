@@ -117,6 +117,9 @@ from cayu.runtime._durable_tool_round import (
     _interrupted_tool_call_outcome as _interrupted_tool_call_outcome,
 )
 from cayu.runtime._event_writer import RuntimeEventWriter
+from cayu.runtime._fork_refusals import (
+    fork_allowance_refusal,
+)
 from cayu.runtime._interruption_coordinator import (
     _INTERRUPTION_TYPE_OPERATOR_REQUESTED,
     _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
@@ -212,6 +215,7 @@ from cayu.tools._runner import (
 from cayu.tools.base import (
     ToolEffect,
     ToolResult,
+    tool_pauses_session,
 )
 from cayu.tools.exposure import (
     ResolvedToolExposureAuthority,
@@ -441,6 +445,19 @@ class ToolRoundExecutor:
                         call=tool_call,
                         result=None,
                         evidence=ToolPolicyEvidence.UNEXPOSED,
+                    )
+                )
+                continue
+            if await self.invocation.fork_call_refused(session, registered_agent, tool_call.name):
+                # One check point for every kind of call: planned as refused, a
+                # call a controller's fork may no longer run can't pause the
+                # session (sleep_until, ask_user) or wait for an approval, and
+                # execute answers it without running anything.
+                policy_outcomes.append(
+                    runtime_records.ToolCallPolicyOutcome(
+                        call=tool_call,
+                        result=fork_allowance_refusal(),
+                        evidence=ToolPolicyEvidence.AUTHORITATIVE,
                     )
                 )
                 continue
@@ -2834,7 +2851,7 @@ def _first_pausing_tool_call(
 
     for tool_call in tool_calls:
         registered_tool = registered_agent.executable_tool(tool_call.name)
-        if registered_tool is None or not getattr(registered_tool.tool, "pauses_session", False):
+        if registered_tool is None or not tool_pauses_session(registered_tool.tool):
             continue
         if policy_evidence_by_id.get(tool_call.id) is not ToolPolicyEvidence.AUTHORITATIVE:
             continue

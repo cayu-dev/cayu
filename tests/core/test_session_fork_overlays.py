@@ -993,7 +993,7 @@ def test_restart_reproduces_the_overlay_fork_without_duplicates(tmp_path: Path) 
         )
         # A host resume is gated like the controller's own: without the
         # enrollment, nothing may run the fork.
-        with pytest.raises(ForkControllerDenied, match="not allowed this controller"):
+        with pytest.raises(ForkControllerDenied, match="no longer enrolled on this host"):
             await _drain(
                 unenrolled.resume(
                     ResumeRequest(session_id="compass-child", messages=[Message.text("user", "go")])
@@ -2086,6 +2086,7 @@ def test_observe_mode_controller_has_no_trunk_write_path() -> None:
 def test_enrollment_describes_only_the_callers_own_enrollment() -> None:
     from cayu.fork_controllers import (
         ForkAgentAvailability,
+        ForkAgentHostTools,
         ForkControllerEnrollment,
         ForkControllerMode,
     )
@@ -2147,6 +2148,8 @@ def test_enrollment_describes_only_the_callers_own_enrollment() -> None:
         allow_model_runs=True,
         fork_budget_limit=ForkBudgetLimitView(max_estimated_cost=Decimal("100"), currency="USD"),
         agent_availability=(ForkAgentAvailability(agent=HOST_AGENT, forkable=True),),
+        # Per agent, the registered tools a fork may hold: here the named one.
+        agent_host_tools=(ForkAgentHostTools(agent=HOST_AGENT, host_tools=("post_journal",)),),
     )
     with pytest.raises(ValueError):
         sdk.__setattr__("subject", "svc:other")
@@ -2167,6 +2170,10 @@ def test_enrollment_describes_only_the_callers_own_enrollment() -> None:
         "total_budget_limit": None,
         "agent_availability": [{"agent": "payroll", "forkable": True, "reason": None}],
         "rebuildable_environment_kinds": [],
+        # Always present, so a controller can tell this Runtime from an older one.
+        "host_tool_rule": None,
+        "excluded_host_tools": [],
+        "agent_host_tools": [{"agent": "payroll", "host_tools": ["post_journal"], "by_rule": []}],
     }
     assert unknown.status_code == 403
     assert anonymous.status_code == 401

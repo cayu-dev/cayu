@@ -81,7 +81,7 @@ from cayu.sessions.records import SessionStatus, session_user_metadata
 from cayu.sessions.requests import RunRequest
 from cayu.sessions.transcript_input import session_input_messages_sha256
 from cayu.tools import _argument_publication as tool_argument_publication
-from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
+from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec, tool_pauses_session
 from cayu.tools.exposure import (
     AllRegisteredToolsExposurePolicy,
     StaticToolExposurePolicy,
@@ -1312,7 +1312,7 @@ def _require_candidate_boundary(
     if any(
         registered_tool.child_session_recovery is not None
         or registered_tool.durable_tool_recovery is not None
-        or getattr(registered_tool.tool, "pauses_session", False) is not False
+        or tool_pauses_session(registered_tool.tool)
         for registered_tool in registered_agent.tools.values()
     ):
         raise _ReplayUnavailable(RuntimeReplayReason.CANDIDATE_TOOL_LIFECYCLE_UNSUPPORTED)

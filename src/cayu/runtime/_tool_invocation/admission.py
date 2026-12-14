@@ -65,6 +65,10 @@ from cayu.runtime._durable_tool_round import (
     _interrupted_tool_call_outcome as _interrupted_tool_call_outcome,
 )
 from cayu.runtime._event_writer import RuntimeEventWriter
+from cayu.runtime._fork_refusals import (
+    FORK_ORPHANED_CALL_REFUSAL,
+    fork_allowance_refusal,
+)
 from cayu.runtime._interruption_coordinator import (
     _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
 )
@@ -93,6 +97,7 @@ from cayu.sessions._checkpoint_secret_validation import (
     require_secret_free_durable_object as _require_secret_free_durable_object,
 )
 from cayu.sessions.event_queries import EventQuery
+from cayu.sessions.fork_overlays import carries_fork_overlay
 from cayu.sessions.records import Session, SessionStatus
 from cayu.sessions.store import SessionStore
 from cayu.tools.base import (
@@ -1814,6 +1819,37 @@ class ToolInvocationAdmission:
                     )
                 )
 
+        if carries_fork_overlay(session.metadata):
+            # No one may decide a gate in a controller's fork, so a call the
+            # stopped round left without a decision, or that would wait on an
+            # approval, is refused instead: it was never run, and the fork
+            # continues with a clean next step.
+            policy_outcomes = [
+                outcome
+                if outcome.evidence is not ToolPolicyEvidence.AMBIGUOUS
+                and (
+                    outcome.result is None
+                    or outcome.result.decision is not ToolPolicyDecision.REQUIRE_APPROVAL
+                )
+                else runtime_records.ToolCallPolicyOutcome(
+                    call=outcome.call,
+                    result=fork_allowance_refusal(
+                        FORK_ORPHANED_CALL_REFUSAL,
+                        prior_decision=(
+                            "ambiguous"
+                            if outcome.evidence is ToolPolicyEvidence.AMBIGUOUS
+                            else "require_approval"
+                        ),
+                    ),
+                    evidence=ToolPolicyEvidence.AUTHORITATIVE,
+                )
+                for outcome in policy_outcomes
+            ]
+            return runtime_records.ToolRoundPolicyPlan(
+                outcomes=policy_outcomes,
+                pending_approval=None,
+                active_taint_labels=active_taint_labels,
+            )
         # A durable REQUIRE_APPROVAL decision must own the visible gate even
         # when an earlier sibling is ambiguous. Otherwise a "continue safely"
         # acknowledgement for the ambiguous call could also execute the

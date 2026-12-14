@@ -713,7 +713,9 @@ class IncompleteSessionRecovery:
         user_input_evidence: UserInputRecoveryEvidence,
         workspace_observation_recovery: WorkspaceObservationRecovery,
         terminal_finalization: TerminalEvidenceFinalization,
+        unregistered_fork_refusal: Callable[[Session], str | None] | None = None,
     ) -> None:
+        self._unregistered_fork_refusal = unregistered_fork_refusal
         self._clock = clock
         self._deferred_input = deferred_input
         self._effective_retry_policy = effective_retry_policy
@@ -1494,6 +1496,32 @@ class IncompleteSessionRecovery:
         try:
             if session.runtime_name == "external_agent":
                 raise ValueError("External sessions require recover_external_agent_run.")
+            # A fork controller's fork asleep on an open wake, owing no terminal
+            # decision, whose body agent isn't registered (its agent is no longer
+            # enrolled) is left exactly as it is, with the reason, before any
+            # recovery work could be fenced on its open sleep. Every other state
+            # of such a fork goes through recovery as usual.
+            refusal = (
+                None
+                if self._unregistered_fork_refusal is None
+                else self._unregistered_fork_refusal(session)
+            )
+            sleeping = None
+            if refusal is not None and session.status is SessionStatus.INTERRUPTED:
+                sleeping = await self._session_store.load_checkpoint(session.id)
+            if (
+                refusal is not None
+                and PENDING_WAKE_CHECKPOINT_KEY in (sleeping or {})
+                and owed_decision_of_status(sleeping, session.status) is None
+            ):
+                return IncompleteSessionRecoveryResult(
+                    session_id=session.id,
+                    previous_status=session.status,
+                    status=session.status,
+                    actions=(IncompleteSessionRecoveryAction.SKIPPED_UNREGISTERED_AGENT,),
+                    events=(),
+                    message=f"{refusal} Session left untouched.",
+                )
             if before_recovery is not None:
                 await before_recovery(session.id)
             try:

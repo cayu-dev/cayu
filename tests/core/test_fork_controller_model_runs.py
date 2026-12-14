@@ -38,7 +38,10 @@ from cayu.sessions.event_queries import EventQuery
 
 __all__ = ["conformance_postgres_dsn", "session_store_case"]
 
-DENIED = "The host has not allowed this controller to run its forks."
+DENIED = (
+    "The host has not allowed this controller to run its forks: it is enrolled without "
+    "allow_model_runs. Ask the host to enroll it with allow_model_runs and a fork_budget_limit."
+)
 CHILD = "compass-child"
 RUN_CHILD = "compass-run-child"
 

@@ -3586,7 +3586,12 @@ def _recognize_policy_block_controls(
         controls["blocked_by"] = blocked_by
         controls["reason"] = "not_exposed_in_request"
         return
-    if blocked_by in {"before_tool_call_hook", "tool_policy_reauthorization"}:
+    if blocked_by in {
+        "before_tool_call_hook",
+        "tool_policy_reauthorization",
+        # A fork controller's lineage refusing a tool its allowance no longer holds.
+        "fork_controller_allowance",
+    }:
         if decision is not None or requested_decision is not None:
             raise ValueError("Hook-origin tool blocks cannot assert a policy decision.")
         controls["blocked_by"] = blocked_by

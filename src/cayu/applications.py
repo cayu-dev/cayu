@@ -666,6 +666,11 @@ from cayu.sessions.execution import (
     SessionExecutionState,
     execution_owned_by,
 )
+from cayu.sessions.fork_overlays import (
+    carries_fork_overlay,
+    resolve_fork_lineage,
+    session_metadata_in_fork_lineage,
+)
 from cayu.sessions.forks import ForkSourceSnapshot, _fork_active_model_stage
 from cayu.sessions.invocation import (
     SessionInvocationBinding,
@@ -1450,6 +1455,9 @@ class CayuApp(
             clock=self._clock,
             budget_binding_receiver=self.budget_binding_receiver,
             common_root_budget_binding_enabled=self.enable_common_root_budget_binding,
+            fork_lineage_tools=lambda owner, session: (
+                self._agent_registry.require_fork_lineage_tools(owner, session)
+            ),
             fork_caps=lambda *key: self._agent_registry.fork_lineage_budget_limits(*key),
             fork_cap_pricing=lambda owner: self._agent_registry.price_fork_controller_caps(owner),
             session_caps=self.knowledge_recheck_caps.limits,
@@ -1599,6 +1607,7 @@ class CayuApp(
             secret_redactor=self._secret_redactor,
             tool_timeout_seconds=self._tool_timeout_seconds,
             strict_common_budget_admission=self.enable_common_root_budget_binding,
+            fork_lineage_tool_allowed=self._fork_lineage_tool_allowed,
             knowledge_flags=knowledge_flag_store,
             knowledge_checks=knowledge_check_binding,
         )
@@ -1961,6 +1970,7 @@ class CayuApp(
         )
 
         self._incomplete_recovery = IncompleteSessionRecovery(
+            unregistered_fork_refusal=self._agent_registry.unregistered_fork_refusal,
             session_tasks=self._session_tasks,
             resource_access_policy=resource_access_policy,
             clock=self._clock,
@@ -6313,6 +6323,36 @@ class CayuApp(
 
     def get_agent(self, name: str) -> runtime_records.RegisteredAgent:
         return self._agent_registry.get_agent(name)
+
+    async def _fork_lineage_tool_allowed(
+        self,
+        session: Session,
+        registered_agent: runtime_records.RegisteredAgentState,
+        tool_name: str,
+    ) -> bool:
+        """Whether ``session`` may run ``tool_name`` for real under its controller now.
+
+        Decided from the session's own row, with no read: a session outside every
+        fork lineage, as every session of an app that never had a controller
+        is, is allowed after one metadata lookup. In a controller's lineage,
+        nothing runs once the controller is no longer enrolled or may no longer
+        run models; a fork the controller made (it carries the overlay record)
+        is also held to its allowance. A malformed record or marker refuses.
+        """
+
+        if not session_metadata_in_fork_lineage(session.metadata):
+            return True
+        try:
+            lineage = resolve_fork_lineage(session, None)
+        except ValueError:
+            return False
+        owner = lineage.owner() if lineage.settled else None
+        return owner is None or self._agent_registry.fork_lineage_holds_tool(
+            owner,
+            registered_agent,
+            tool_name,
+            own_fork=carries_fork_overlay(session.metadata),
+        )
 
     def resolve_run_model_target(self, request: RunRequest) -> ModelTarget:
         """Resolve initial provider/model routing without preparing runtime state."""
