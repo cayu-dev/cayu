@@ -362,6 +362,57 @@ def test_a_read_only_view_shares_the_slot_and_keeps_its_own_record() -> None:
     assert [sent.slot for sent in broker.sent] == ["github-read"]
 
 
+def test_a_narrowed_view_names_its_permissions_to_the_broker_on_every_call() -> None:
+    broker = FakeBroker(lambda _: Answer(status=201, body={"data": {"viewer": {"login": "x"}}}))
+    gh = _gh(broker)
+    narrowed = gh.with_permissions({"metadata": "read", "checks": "write"})
+
+    asyncio.run(narrowed.post(f"/repos/{REPO}/check-runs", json={"name": "x"}))
+    asyncio.run(narrowed.graphql("query { viewer { login } }", repository=REPO))
+    asyncio.run(gh.get(f"/repos/{REPO}/pulls"))
+
+    named = [dict(sent.headers).get(github.PERMISSIONS_HEADER) for sent in broker.sent]
+    assert named == ["checks:write,metadata:read", "checks:write,metadata:read", None]
+    assert narrowed.permissions == {"checks": "write", "metadata": "read"}
+    assert gh.permissions is None
+    assert "checks:write,metadata:read" in repr(narrowed)
+
+
+def test_a_narrowed_view_of_a_read_only_client_stays_read_only() -> None:
+    broker = FakeBroker(lambda _: Answer(status=201, body={}))
+    view = _gh(broker, read_only=True).with_permissions({"checks": "write"})
+
+    with pytest.raises(github.GitHubWriteRefused):
+        asyncio.run(view.post(f"/repos/{REPO}/check-runs", json={"name": "x"}))
+
+    assert view.read_only and len(view.refused) == 1
+    assert broker.sent == []
+
+
+@pytest.mark.parametrize(
+    "permissions", [{}, {"checks": "none"}, {"Checks": "write"}, {"checks:x": "write"}]
+)
+def test_a_narrowing_names_permissions_and_their_levels(permissions: dict[str, str]) -> None:
+    broker = FakeBroker(lambda _: Answer(status=200, body={}))
+    with pytest.raises(ValueError):
+        _gh(broker).with_permissions(permissions)
+
+
+def test_a_narrowed_view_narrows_only_further() -> None:
+    broker = FakeBroker(lambda _: Answer(status=200, body={}))
+    narrowed = _gh(broker).with_permissions({"checks": "write", "issues": "read"})
+
+    assert narrowed.with_permissions({"checks": "read"}).permissions == {"checks": "read"}
+    assert narrowed.with_permissions({"checks": "write", "metadata": "read"}).permissions == {
+        "checks": "write",
+        "metadata": "read",
+    }
+    with pytest.raises(ValueError, match="issues:write"):
+        narrowed.with_permissions({"issues": "write"})
+    with pytest.raises(ValueError, match="contents:read"):
+        narrowed.with_permissions({"checks": "write", "contents": "read"})
+
+
 def test_is_mutation_ignores_strings_and_comments() -> None:
     assert github.is_mutation("mutation { addComment(input: {}) { clientMutationId } }")
     assert github.is_mutation('query A { a } mutation B { b(x: "q") { c } }')

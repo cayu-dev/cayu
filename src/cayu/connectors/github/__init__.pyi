@@ -20,6 +20,8 @@ from cayu.connectors.github._graphql import is_mutation as is_mutation
 from cayu.connectors.github.client import API_URL as API_URL
 from cayu.connectors.github.client import DEFAULT_MAX_PAGES as DEFAULT_MAX_PAGES
 from cayu.connectors.github.client import DEFAULT_SLOT as DEFAULT_SLOT
+from cayu.connectors.github.client import PERMISSIONS_HEADER as PERMISSIONS_HEADER
+from cayu.connectors.github.client import RAW_MEDIA_TYPE as RAW_MEDIA_TYPE
 from cayu.connectors.github.client import REPOSITORY_HEADER as REPOSITORY_HEADER
 from cayu.connectors.github.client import GitHubClient as GitHubClient
 from cayu.connectors.github.client import GitHubResponse as GitHubResponse
@@ -40,6 +42,7 @@ from cayu.connectors.github.markers import WrittenOnce as WrittenOnce
 from cayu.connectors.github.markers import comment_once as comment_once
 from cayu.connectors.github.markers import file_issue_once as file_issue_once
 from cayu.connectors.github.markers import marker_of as marker_of
+from cayu.connectors.github.markers import markers_of as markers_of
 from cayu.connectors.github.markers import plain_text as plain_text
 from cayu.connectors.github.markers import trusted_markers as trusted_markers
 from cayu.connectors.github.markers import with_marker as with_marker

@@ -235,6 +235,21 @@ def test_a_branch_update_is_found_as_the_tools_merge_commit_on_the_calls_head() 
     assert not fake.writes() and not fake.unanswered
 
 
+def test_the_fakes_own_finished_branch_update_is_found() -> None:
+    fake = _fake()
+    arguments = _merge_arguments(fake)
+
+    fake.finish_update(REPO, 7)
+
+    found = _completed(_reconcile(fake, "github_update_branch", arguments))
+    assert found == {
+        "repository": REPO,
+        "number": 7,
+        "head_sha": arguments["head_sha"],
+        "accepted": True,
+    }
+
+
 def test_a_head_moved_by_anything_else_leaves_the_branch_update_unknown() -> None:
     fake = _fake()
     arguments = _merge_arguments(fake)

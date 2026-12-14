@@ -2,13 +2,15 @@
 
 ``FakeGitHub`` takes the place of Cayu Cloud's broker or ``app_connections``, so a test runs the
 real ``GitHubClient`` (paging, typed errors, rate limits, read-only mode) against GitHub-shaped
-answers. Repositories, pull requests, issues, comments, reviews, check runs, workflow runs and
-releases are plain objects a test sets up and may change; the writes an application makes take
-effect as GitHub's do, and every call is recorded in ``requests``.
+answers. Repositories, pull requests, issues, comments, reviews, check runs, workflow runs,
+commits, branches, tags, files and releases are plain objects a test sets up and may change; the
+writes an application makes take effect as GitHub's do, and every call is recorded in
+``requests``.
 
-It answers the REST routes agents use (pulls, merges, branch updates, compares, commits, check
-runs, workflow runs and their reruns and logs, issues, comments, labels, releases and
-collaborator permissions). Any other route, query filter or body field raises
+It answers the REST routes agents use (a repository, pulls and their files, merges, branch
+updates, compares, commits and their files and pull requests, branches, tags, refs, file
+contents, blobs, check runs, workflow runs and their reruns and logs, issues, their events and
+assignees, comments, labels, releases and collaborator permissions). Any other route, query filter or body field raises
 ``NotImplementedError`` rather than being guessed or ignored, and is kept in ``unanswered``, which
 a test asserts is empty in case the application caught the error; ``route()`` adds a route. It
 has no GraphQL engine: it answers ``read_pull``'s ``PullRequestCompare`` query from the pulls, and
@@ -18,6 +20,7 @@ against GitHub itself, and say so where they are made.
 
 from __future__ import annotations
 
+import base64
 import fnmatch
 import hashlib
 import itertools
@@ -39,8 +42,11 @@ from cayu.connectors.github.client import (
     API_URL,
     DEFAULT_SLOT,
     GRAPHQL_PATH,
+    PERMISSIONS_HEADER,
+    RAW_MEDIA_TYPE,
     REPOSITORY_HEADER,
     GitHubClient,
+    _parsed_permissions,
 )
 
 #: Who the fake's writes are by, unless ``FakeGitHub(login=...)`` names another.
@@ -67,6 +73,14 @@ _REF_FIELD = re.compile(
 _COMPARE_HEAD = re.compile(r"compare\(\s*headRef:\s*\$(\w+)\s*\)")
 _COMPARE_OPERATION = "PullRequestCompare"
 _PULL_REF = re.compile(r"refs/pull/(\d+)/head")
+#: What a merge method may be.
+_MERGE_METHODS = frozenset({"merge", "squash", "rebase"})
+#: Who commits a merge GitHub makes.
+_GITHUB_COMMITTER = ("GitHub", "noreply@github.com")
+#: The GitHub account of ``_GITHUB_COMMITTER``, a commit's ``committer`` on GitHub's REST API.
+_GITHUB_COMMITTER_LOGIN = "web-flow"
+#: The date ``git log`` orders a commit the test gave no date by: before every dated one.
+_UNDATED = datetime.min.replace(tzinfo=UTC)
 
 
 def _iso(when: datetime) -> str:
@@ -125,6 +139,14 @@ class Call:
         return self.headers.get(REPOSITORY_HEADER)
 
     @property
+    def permissions(self) -> Mapping[str, str] | None:
+        """The permissions the call asked its token to be narrowed to
+        (``GitHubClient.with_permissions``); None when it asked for the slot's own."""
+
+        named = self.headers.get(PERMISSIONS_HEADER)
+        return None if named is None else _parsed_permissions(named)
+
+    @property
     def write(self) -> bool:
         """Whether GitHub would change something: any method but GET and HEAD, except a
         GraphQL query."""
@@ -146,6 +168,19 @@ class Comment:
 
 
 @dataclass
+class IssueEvent:
+    """An event in an issue's timeline, such as ``labeled`` (with its ``label``). The fake
+    records ``labeled`` and ``unlabeled`` for the labels its writes change; a test adds any
+    other with ``add_event``."""
+
+    id: int
+    event: str
+    actor: str
+    created_at: datetime
+    label: str | None = None
+
+
+@dataclass
 class Issue:
     """An issue; ``PullRequest`` is one too, as on GitHub, sharing its numbers."""
 
@@ -156,9 +191,24 @@ class Issue:
     state: str = "open"
     state_reason: str | None = None
     labels: list[str] = field(default_factory=list)
+    assignees: list[str] = field(default_factory=list, kw_only=True)
     comments: list[Comment] = field(default_factory=list)
+    events: list[IssueEvent] = field(default_factory=list, kw_only=True)
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime | None = None
+
+
+@dataclass
+class ChangedFile:
+    """A file a commit or pull request changes, as GitHub lists it: ``patch`` is its diff's
+    hunks (None for a binary file or one too large to show), ``sha`` its blob after the change,
+    and ``previous_filename`` the name a ``renamed`` file had."""
+
+    filename: str
+    status: str = "modified"
+    patch: str | None = None
+    sha: str = ""
+    previous_filename: str | None = None
 
 
 @dataclass
@@ -175,14 +225,30 @@ class Review:
 class PullRequest(Issue):
     """``mergeable`` is what GitHub answers once it has computed it; the first
     ``mergeable_unknown_reads`` reads of the pull answer null, as GitHub does after a push.
-    ``merge_method`` is that of the merge that merged it."""
+    ``merge_method`` is that of the merge that merged it.
+
+    ``head_sha`` is the head the test gave (``FakeGitHub.add_pull`` starts it at the head
+    branch's newest commit when the test gave none). As on GitHub, where a pull's head follows its head
+    branch, every route reads an open pull of the repository's own branch at that branch's
+    newest commit whenever the test gave the branch commits (``Repository.branches``), however
+    the branch moved; ``head_sha`` is kept as the head the pull had when a route closed or
+    merged it, or deleted its branch, as GitHub's pull keeps it."""
 
     head_sha: str = ""
     head_ref: str = ""
     base: str = "main"
+    #: The base branch's commit; empty reads it from the base branch.
+    base_sha: str = field(default="", kw_only=True)
+    #: The fork (``owner/name``) the head branch is in; None for a branch of the repository.
+    head_repository: str | None = field(default=None, kw_only=True)
+    #: The fork in ``head_repository`` was deleted: the pull's ``head.repo`` reads as null, as
+    #: GitHub's does.
+    head_repository_deleted: bool = field(default=False, kw_only=True)
     draft: bool = False
     mergeable: bool = True
     mergeable_unknown_reads: int = 0
+    #: How far the head is behind and ahead of its base when the test gave either no place in
+    #: the history; otherwise every route counts it from the history (``_pull_counts``).
     behind_by: int = 0
     ahead_by: int = 1
     #: Branch protection requires the branch to be up to date: only then does a pull that is
@@ -192,9 +258,11 @@ class PullRequest(Issue):
     committed_at: datetime = field(default_factory=lambda: datetime.now(UTC) - timedelta(hours=1))
     merged: bool = False
     merged_by: str | None = None
+    merged_at: datetime | None = field(default=None, kw_only=True)
     merge_commit_sha: str | None = None
     merge_method: str | None = None
     reviews: list[Review] = field(default_factory=list)
+    files: list[ChangedFile] = field(default_factory=list, kw_only=True)
 
 
 @dataclass
@@ -211,7 +279,13 @@ class CheckRun:
     check_suite_id: int = 0
     output_title: str | None = None
     output_summary: str | None = None
+    output_text: str | None = field(default=None, kw_only=True)
+    annotations: list[dict[str, Any]] = field(default_factory=list, kw_only=True)
+    started_at: datetime | None = field(default=None, kw_only=True)
+    completed_at: datetime | None = field(default=None, kw_only=True)
     superseded: bool = False
+    details_url: str | None = field(default=None, kw_only=True)
+    external_id: str | None = field(default=None, kw_only=True)
 
 
 @dataclass
@@ -252,11 +326,57 @@ class Release:
 
 
 @dataclass
+class Commit:
+    """A commit: ``author`` and ``committer`` are git's names; ``author_login`` and
+    ``committer_login`` are the GitHub accounts GitHub matched them to, the REST API's top-level
+    ``author`` and ``committer`` (null for none); ``files`` are what it changes, which its own
+    read lists. ``parents`` are its own: a branch's list of commits gives its first parent
+    instead (``Repository.first_parents``)."""
+
+    sha: str
+    message: str = ""
+    author: str = "octocat"
+    author_email: str = "octocat@users.noreply.github.com"
+    committer: str = "octocat"
+    committer_email: str = "octocat@users.noreply.github.com"
+    author_login: str | None = None
+    committer_login: str | None = None
+    committed_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    parents: list[str] = field(default_factory=list)
+    files: list[ChangedFile] = field(default_factory=list)
+
+
+@dataclass
+class Branch:
+    """A branch: its commits, newest first, as a test sets them (``commits[0]`` is its head; a
+    commit not in ``Repository.commits`` reads with only its sha). ``add_commit`` puts one on
+    top, and a merge puts its commit on top of its base branch. The fake records the list's
+    parent links in ``Repository.first_parents`` whenever it adds a branch or a commit and
+    before it answers a call, so deleting the branch never changes a commit's ancestry."""
+
+    name: str
+    commits: list[str] = field(default_factory=list)
+    protected: bool = False
+
+
+@dataclass(frozen=True)
+class Tag:
+    name: str
+    sha: str
+
+
+@dataclass
 class Repository:
+    """A repository. Besides its own ``branches``, a pull request's head branch, the default
+    branch and any pull request's base read as branches, at the pull's head and at a commit of
+    their own; ``deleted_branches`` are those deleted through the API."""
+
     full_name: str
     id: int
     default_branch: str = "main"
     private: bool = True
+    #: An internal repository, as an enterprise's are: private, with ``visibility: internal``.
+    internal: bool = field(default=False, kw_only=True)
     issues: dict[int, Issue] = field(default_factory=dict)
     check_runs: list[CheckRun] = field(default_factory=list)
     workflow_runs: list[WorkflowRun] = field(default_factory=list)
@@ -264,8 +384,22 @@ class Repository:
     statuses: list[CommitStatus] = field(default_factory=list)
     logs: dict[int, str] = field(default_factory=dict)
     #: Each collaborator's permission (``admin``, ``write``, ``read``); anyone else's is
-    #: ``read`` on a public repository and ``none`` on a private one.
+    #: ``read`` on a public repository and ``none`` on a private one. Only a collaborator can
+    #: be assigned an issue.
     permissions: dict[str, str] = field(default_factory=dict)
+    commits: dict[str, Commit] = field(default_factory=dict)
+    branches: dict[str, Branch] = field(default_factory=dict)
+    deleted_branches: set[str] = field(default_factory=set)
+    #: Each commit a branch's list of commits has named, with the first parent the list gave
+    #: it (the next commit there, the default branch's list winning) over its own; ``None``
+    #: when the list gave none, last on it. Deleting the branch keeps them.
+    first_parents: dict[str, str | None] = field(default_factory=dict)
+    #: Listed in this order: ``add_tag`` puts a new one first.
+    tags: list[Tag] = field(default_factory=list)
+    #: Blobs' bytes by their sha.
+    blobs: dict[str, bytes] = field(default_factory=dict)
+    #: Each file's bytes by its path and the ref it is read at, as ``set_file`` gives them.
+    contents: dict[tuple[str, str], bytes] = field(default_factory=dict)
 
     @property
     def pulls(self) -> list[PullRequest]:
@@ -323,6 +457,8 @@ class FakeGitHub:
         #: connection client, so a log download never leaves the test.
         self.download_transport = self._download_transport()
         self._ids = itertools.count(1001)
+        #: Every id given out, by the fake or a test, so none is given twice.
+        self._taken: set[int] = set()
         self._faults: list[_Fault] = []
         self._graphql: dict[str, GraphQLAnswerer] = {}
         self._routes: list[tuple[str, re.Pattern[str], Callable[[_Served], ConnectionResponse]]]
@@ -338,6 +474,23 @@ class FakeGitHub:
 
         return self.clock() - created_at >= self.listing_lag
 
+    def new_id(self) -> int:
+        """An id no object of the fake has: GitHub's ids are unique across a repository's
+        objects."""
+
+        while (found := next(self._ids)) in self._taken:
+            pass
+        self._taken.add(found)
+        return found
+
+    def _given_id(self, given: int | None) -> int:
+        if given is None:
+            return self.new_id()
+        if given in self._taken:
+            raise ValueError(f"The id {given} is taken.")
+        self._taken.add(given)
+        return given
+
     def writes(self) -> list[Call]:
         """Every call that would change something on GitHub, oldest first."""
 
@@ -346,7 +499,7 @@ class FakeGitHub:
     # ---------------------------------------------------------------- state
 
     def add_repository(self, full_name: str, **settings: Any) -> Repository:
-        repository = Repository(full_name, next(self._ids), **settings)
+        repository = Repository(full_name, self.new_id(), **settings)
         self.repositories[full_name.lower()] = repository
         return repository
 
@@ -361,21 +514,39 @@ class FakeGitHub:
         return self._add(repository, Issue, number, settings)
 
     def add_pull(self, repository: str, number: int | None = None, **settings: Any) -> PullRequest:
-        """A pull request; its head is ``head_sha`` (by default made from the number) on
-        ``head_ref``."""
+        """A pull request on ``head_ref`` (by default ``change-N``).
+
+        Without a ``head_sha``, the pull's ``head_sha`` starts at the newest commit of its head
+        branch when the test gave that branch commits (in ``head_repository`` for a fork's
+        pull), so checks and runs added for ``pull.head_sha`` are the pull's; otherwise it is
+        made from the number. An explicit ``head_sha`` is kept as given, but while the pull is
+        open every route reads a pull of the repository's own branch at that branch's newest
+        commit, not at a differing ``head_sha``."""
 
         pull = self._add(repository, PullRequest, number, settings)
-        pull.head_sha = (
-            pull.head_sha or hashlib.sha1(f"{repository}#{pull.number}".encode()).hexdigest()
-        )
         pull.head_ref = pull.head_ref or f"change-{pull.number}"
+        pull.head_sha = (
+            pull.head_sha
+            or self._branch_tip(pull.head_repository or repository, pull.head_ref)
+            or hashlib.sha1(f"{repository}#{pull.number}".encode()).hexdigest()
+        )
         return pull
+
+    def _branch_tip(self, repository: str, name: str) -> str | None:
+        """The newest commit the test gave branch ``name`` of ``repository``; None for no such
+        repository or branch, one deleted, or one given no commits."""
+
+        found = self.repositories.get(repository.lower())
+        if found is None or name in found.deleted_branches:
+            return None
+        branch = found.branches.get(name)
+        return branch.commits[0] if branch is not None and branch.commits else None
 
     def add_comment(
         self, repository: str, number: int, body: str, *, author: str = "octocat"
     ) -> Comment:
         now = self.clock()
-        comment = Comment(next(self._ids), body, author, now, now)
+        comment = Comment(self.new_id(), body, author, now, now)
         self._issue(repository, number).comments.append(comment)
         return comment
 
@@ -383,16 +554,20 @@ class FakeGitHub:
         pull = self._issue(repository, number)
         if not isinstance(pull, PullRequest):
             raise ValueError(f"{repository}#{number} isn't a pull request.")
-        settings.setdefault("commit_id", pull.head_sha)
+        settings.setdefault("commit_id", _head(self.repository(repository), pull))
         settings.setdefault("submitted_at", self.clock())
-        review = Review(next(self._ids), author, **settings)
+        review = Review(self.new_id(), author, **settings)
         pull.reviews.append(review)
         return review
 
-    def add_workflow_run(self, repository: str, head_sha: str, **settings: Any) -> WorkflowRun:
+    def add_workflow_run(
+        self, repository: str, head_sha: str, *, id: int | None = None, **settings: Any
+    ) -> WorkflowRun:
+        """A workflow run, with ``id`` when given (a ``ValueError`` if another object has it)."""
+
         settings.setdefault("created_at", self.clock())
-        run = WorkflowRun(next(self._ids), head_sha, **settings)
-        run.check_suite_id = run.check_suite_id or next(self._ids)
+        run = WorkflowRun(self._given_id(id), head_sha, **settings)
+        run.check_suite_id = run.check_suite_id or self.new_id()
         self.repository(repository).workflow_runs.append(run)
         return run
 
@@ -403,33 +578,148 @@ class FakeGitHub:
         name: str,
         *,
         run: WorkflowRun | None = None,
+        id: int | None = None,
         **settings: Any,
     ) -> CheckRun:
-        """A check run; one of ``run``'s jobs when given (a rerun of the run reruns it)."""
+        """A check run, with ``id`` when given; one of ``run``'s jobs when given (a rerun of
+        the run reruns it). A finished one completed now unless ``completed_at`` says when."""
 
         if run is not None:
             settings["check_suite_id"] = run.check_suite_id
-        check = CheckRun(next(self._ids), head_sha, name, **settings)
+        check = CheckRun(self._given_id(id), head_sha, name, **settings)
+        if check.status == "completed" and check.completed_at is None:
+            check.completed_at = self.clock()
         self.repository(repository).check_runs.append(check)
         return check
+
+    def add_commit(
+        self,
+        repository: str,
+        sha: str | None = None,
+        *,
+        branch: str | None = None,
+        **settings: Any,
+    ) -> Commit:
+        """A commit (its sha made up when not given); with ``branch``, that branch moves to it,
+        and its old head is its parent unless ``parents`` says otherwise: then the branch's
+        history is the commit's own. A branch the test gave no commits that an open pull heads
+        starts at that pull's head (``_implicit_history``), as the pushed branch was there."""
+
+        found = self.repository(repository)
+        sha = sha or hashlib.sha1(f"{found.full_name}@{self.new_id()}".encode()).hexdigest()
+        on = found.branches.setdefault(branch, Branch(branch)) if branch is not None else None
+        if on is not None and not on.commits:
+            on.commits[:] = _implicit_history(found, on.name)
+        if on is not None and on.commits:
+            settings.setdefault("parents", [on.commits[0]])
+        settings.setdefault("committed_at", self.clock())
+        commit = Commit(sha, **settings)
+        found.commits[sha] = commit
+        if on is not None:
+            # The list is the branch's first-parent history: it keeps the old head below the
+            # commit only when that is the commit's first parent.
+            kept = on.commits if on.commits[:1] == commit.parents[:1] else []
+            on.commits[:] = [sha, *kept]
+            _record_branches(found)
+        return commit
+
+    def add_branch(
+        self, repository: str, name: str, commits: Iterable[str] = (), *, protected: bool = False
+    ) -> Branch:
+        """A branch with ``commits``, newest first: each commit's first parent is the next one
+        listed, its other parents (a merge's) its own; the last keeps its own parents."""
+
+        found = self.repository(repository)
+        branch = Branch(name, list(commits), protected)
+        found.branches[name] = branch
+        _record_branches(found)
+        return branch
+
+    def add_tag(self, repository: str, name: str, sha: str) -> Tag:
+        """A tag at ``sha``, listed first: before every tag added earlier."""
+
+        tag = Tag(name, sha)
+        self.repository(repository).tags.insert(0, tag)
+        return tag
+
+    def add_blob(self, repository: str, content: bytes) -> str:
+        """A blob of ``content``; its sha, git's for those bytes."""
+
+        sha = _blob_sha(content)
+        self.repository(repository).blobs[sha] = content
+        return sha
+
+    def set_file(self, repository: str, path: str, content: bytes, *, ref: str) -> None:
+        """A file's bytes at ``ref``, as a contents read names it (a branch or a commit)."""
+
+        self.repository(repository).contents[(path, ref)] = content
+
+    def add_event(
+        self,
+        repository: str,
+        number: int,
+        event: str,
+        actor: str,
+        *,
+        label: str | None = None,
+        created_at: datetime | None = None,
+    ) -> IssueEvent:
+        """An event in issue or pull request ``number``'s timeline, such as ``labeled``."""
+
+        when = self.clock() if created_at is None else created_at
+        added = IssueEvent(self.new_id(), event, actor, when, label)
+        self._issue(repository, number).events.append(added)
+        return added
 
     def add_status(self, repository: str, sha: str, context: str, **settings: Any) -> CommitStatus:
         """A commit status on ``sha``; a later one of the same ``context`` replaces it in the
         commit's combined status."""
 
         settings.setdefault("created_at", self.clock())
-        status = CommitStatus(next(self._ids), sha, context, **settings)
+        status = CommitStatus(self.new_id(), sha, context, **settings)
         self.repository(repository).statuses.append(status)
         return status
 
     def add_release(self, repository: str, tag_name: str, **settings: Any) -> Release:
         settings.setdefault("published_at", self.clock())
-        release = Release(next(self._ids), tag_name, **settings)
+        release = Release(self.new_id(), tag_name, **settings)
         self.repository(repository).releases.append(release)
         return release
 
     def set_log(self, repository: str, job_id: int, text: str) -> None:
         self.repository(repository).logs[job_id] = text
+
+    def finish_update(self, repository: str, number: int) -> Commit:
+        """Play GitHub's part after an update-branch: the base branch merged into pull
+        ``number``'s head, as GitHub lands it. A merge commit by ``login`` whose first parent is
+        the old head and second the base's head becomes the pull's head, and its head branch's
+        when that is the repository's own. An old head the test gave no place in the history is
+        stored as it reads (``_placeholder``), so it stays in the head's history."""
+
+        found = self.repository(repository)
+        pull = self._issue(repository, number)
+        if not isinstance(pull, PullRequest):
+            raise ValueError(f"#{number} in {repository} is not a pull request.")
+        _record_branches(found)
+        old_head, base_tip = _head(found, pull), _branch_sha(found, pull.base)
+        if not _modelled(found, old_head):
+            found.commits[old_head] = _placeholder(found, old_head)
+        merged = self.add_commit(
+            repository,
+            hashlib.sha1(f"update {old_head} {base_tip}".encode()).hexdigest(),
+            branch=pull.head_ref if pull.head_repository is None else None,
+            message=f"Merge branch '{pull.base}' into {pull.head_ref}",
+            author=self.login,
+            author_email=f"{self.login}@users.noreply.github.com",
+            committer=_GITHUB_COMMITTER[0],
+            committer_email=_GITHUB_COMMITTER[1],
+            author_login=self.login,
+            committer_login=_GITHUB_COMMITTER_LOGIN,
+            parents=[old_head, *([base_tip] if base_tip else [])],
+        )
+        pull.head_sha, pull.behind_by = merged.sha, 0
+        pull.updated_at = self.clock()
+        return merged
 
     def finish_run(self, repository: str, run_id: int, conclusion: str = "success") -> None:
         """Play GitHub's part after a rerun: the run and its unfinished checks complete."""
@@ -440,6 +730,7 @@ class FakeGitHub:
         for check in found.check_runs:
             if check.check_suite_id == run.check_suite_id and check.status != "completed":
                 check.status, check.conclusion = "completed", conclusion
+                check.completed_at = self.clock()
 
     # ------------------------------------------------------------- behaviour
 
@@ -560,6 +851,9 @@ class FakeGitHub:
         }
         call = Call(method.upper(), path, flat, sent, body)
         self.requests.append(call)
+        # A test may have set a branch's list of commits directly since the last call.
+        for repository in self.repositories.values():
+            _record_branches(repository)
         named = _repository_named(path)
         claimed = (call.repository or "").lower()
         if (named is not None and claimed != named.lower()) or (
@@ -742,6 +1036,8 @@ def _issue_body(repository: Repository, issue: Issue) -> dict[str, Any]:
         "state_reason": issue.state_reason,
         "user": _user(issue.author),
         "labels": [{"name": name, "color": "ededed"} for name in issue.labels],
+        "assignee": _user(issue.assignees[0]) if issue.assignees else None,
+        "assignees": [_user(login) for login in issue.assignees],
         "comments": len(issue.comments),
         "html_url": _html(repository, kind, issue.number),
         "created_at": _iso(issue.created_at),
@@ -757,11 +1053,21 @@ def _pull_body(repository: Repository, pull: PullRequest, *, full: bool) -> dict
 
     body = _issue_body(repository, pull)
     del body["pull_request"], body["comments"], body["state_reason"]
-    branch = {"repo": {"full_name": repository.full_name}}
+    fork = pull.head_repository
+    head_repository = (
+        None
+        if pull.head_repository_deleted
+        else {"full_name": fork or repository.full_name, "fork": fork is not None}
+    )
     body.update(
         draft=pull.draft,
-        base={"ref": pull.base, **branch},
-        head={"ref": pull.head_ref, "sha": pull.head_sha, **branch},
+        base={
+            "ref": pull.base,
+            "sha": pull.base_sha or _branch_sha(repository, pull.base) or "",
+            "repo": _repository_body(repository),
+        },
+        head={"ref": pull.head_ref, "sha": _head(repository, pull), "repo": head_repository},
+        merged_at=_iso(pull.merged_at) if pull.merged_at else None,
         merge_commit_sha=pull.merge_commit_sha,
     )
     if full:
@@ -769,7 +1075,7 @@ def _pull_body(repository: Repository, pull: PullRequest, *, full: bool) -> dict
         # has computed it.
         unknown = pull.state != "open" or pull.mergeable_unknown_reads > 0
         pull.mergeable_unknown_reads = max(0, pull.mergeable_unknown_reads - 1)
-        behind = pull.behind_by > 0 and pull.requires_up_to_date
+        behind = _pull_counts(repository, pull)[0] > 0 and pull.requires_up_to_date
         state = "dirty" if not pull.mergeable else "behind" if behind else "clean"
         body.update(
             merged=pull.merged,
@@ -799,10 +1105,103 @@ def _check_body(check: CheckRun) -> dict[str, Any]:
         "head_sha": check.head_sha,
         "status": check.status,
         "conclusion": check.conclusion,
+        "started_at": _iso(check.started_at) if check.started_at else None,
+        "completed_at": _iso(check.completed_at) if check.completed_at else None,
+        "details_url": check.details_url,
+        "external_id": check.external_id,
         "app": {"slug": check.app_slug},
         "check_suite": {"id": check.check_suite_id},
-        "output": {"title": check.output_title, "summary": check.output_summary},
+        "output": {
+            "title": check.output_title,
+            "summary": check.output_summary,
+            "text": check.output_text,
+            "annotations_count": len(check.annotations),
+        },
     }
+
+
+def _repository_body(repository: Repository) -> dict[str, Any]:
+    owner, _, name = repository.full_name.partition("/")
+    return {
+        "id": repository.id,
+        "name": name,
+        "full_name": repository.full_name,
+        "owner": _user(owner),
+        "private": repository.private or repository.internal,
+        "visibility": "internal"
+        if repository.internal
+        else "private"
+        if repository.private
+        else "public",
+        "default_branch": repository.default_branch,
+        "fork": False,
+        "html_url": f"https://github.com/{repository.full_name}",
+    }
+
+
+def _file_body(changed: ChangedFile) -> dict[str, Any]:
+    lines = (changed.patch or "").splitlines()
+    # A patch is hunks without file headers: every ``+`` and ``-`` line is a changed line.
+    added = sum(1 for line in lines if line.startswith("+"))
+    removed = sum(1 for line in lines if line.startswith("-"))
+    body: dict[str, Any] = {
+        "filename": changed.filename,
+        "status": changed.status,
+        "sha": changed.sha,
+        "additions": added,
+        "deletions": removed,
+        "changes": added + removed,
+    }
+    if changed.patch is not None:
+        body["patch"] = changed.patch
+    if changed.previous_filename is not None:
+        body["previous_filename"] = changed.previous_filename
+    return body
+
+
+def _placeholder(repository: Repository, sha: str) -> Commit:
+    """A commit the test didn't add, as every route reads it: only its sha, with no names, and
+    dated by the pull it is the head of (its ``committed_at``)."""
+
+    pull = next((pull for pull in repository.pulls if _head(repository, pull) == sha), None)
+    commit = Commit(sha, author="", author_email="", committer="", committer_email="")
+    return commit if pull is None else replace(commit, committed_at=pull.committed_at)
+
+
+def _commit_body(repository: Repository, sha: str) -> dict[str, Any]:
+    """A commit as the commits API answers it, without its files; one the test didn't add
+    reads as its ``_placeholder``."""
+
+    commit = repository.commits.get(sha) or _placeholder(repository, sha)
+    when = _iso(commit.committed_at)
+    return {
+        "sha": sha,
+        "commit": {
+            "message": commit.message,
+            "author": {"name": commit.author, "email": commit.author_email, "date": when},
+            "committer": {"name": commit.committer, "email": commit.committer_email, "date": when},
+        },
+        "author": None if commit.author_login is None else _user(commit.author_login),
+        "committer": None if commit.committer_login is None else _user(commit.committer_login),
+        "parents": [{"sha": parent} for parent in _parents(repository, sha)],
+        "html_url": f"https://github.com/{repository.full_name}/commit/{sha}",
+    }
+
+
+def _blob_sha(content: bytes) -> str:
+    """Git's sha of a blob of ``content``."""
+
+    return hashlib.sha1(b"blob %d\0" % len(content) + content).hexdigest()
+
+
+def _raw(r: _Served, content: bytes, item: Mapping[str, Any]) -> ConnectionResponse:
+    """A file's or blob's bytes as asked: raw (``RAW_MEDIA_TYPE``), or JSON with ``content`` in
+    base64 and ``item``'s fields."""
+
+    if "raw" in r.call.headers.get("accept", ""):
+        return reply(200, content, {"content-type": RAW_MEDIA_TYPE})
+    encoded = base64.b64encode(content).decode()
+    return reply(200, {**item, "size": len(content), "encoding": "base64", "content": encoded})
 
 
 def _run_body(repository: Repository, run: WorkflowRun) -> dict[str, Any]:
@@ -882,8 +1281,11 @@ def _list_pulls(r: _Served) -> ConnectionResponse:
         for pull in r.repository.pulls
         if state in ("all", pull.state)
         and query.get("base", pull.base) == pull.base
-        # A pull's head is a branch of the repository itself: the fake has no forks.
-        and (head is None or head.lower().partition(":")[0] == owner)
+        and (
+            head is None
+            or head.lower().partition(":")[0]
+            == (pull.head_repository or owner).split("/")[0].lower()
+        )
         and (head is None or head.partition(":")[2] == pull.head_ref)
     ]
     found = _sorted(r, pulls, pulls=True)
@@ -893,6 +1295,37 @@ def _list_pulls(r: _Served) -> ConnectionResponse:
 def _get_pull(r: _Served) -> ConnectionResponse:
     pull = r.item(PullRequest)
     return _not_found() if pull is None else reply(200, _pull_body(r.repository, pull, full=True))
+
+
+def _edit_pull(r: _Served) -> ConnectionResponse:
+    """``PATCH`` a pull: its title, body, state and base, which must be a branch."""
+
+    pull = r.item(PullRequest)
+    if pull is None:
+        return _not_found()
+    change = r.asked("title", "body", "state", "base")
+    if change.get("state", pull.state) not in ("open", "closed") or (
+        pull.merged and change.get("state") == "open"
+    ):
+        return _invalid("PullRequest", "state", "invalid")
+    if "base" in change and _branch_sha(r.repository, change["base"]) is None:
+        return _invalid("PullRequest", "base", "invalid")
+    pull.title = change.get("title", pull.title)
+    pull.body = change.get("body", pull.body)
+    _keep_head(r.repository, pull)
+    pull.state = change.get("state", pull.state)
+    if change.get("base", pull.base) != pull.base:
+        pull.base, pull.base_sha = change["base"], ""
+    pull.updated_at = r.fake.clock()
+    return reply(200, _pull_body(r.repository, pull, full=True))
+
+
+def _pull_files(r: _Served) -> ConnectionResponse:
+    pull = r.item(PullRequest)
+    if pull is None:
+        return _not_found()
+    r.filters()
+    return r.page([_file_body(changed) for changed in pull.files])
 
 
 def _edit_issue(r: _Served) -> ConnectionResponse:
@@ -908,9 +1341,11 @@ def _edit_issue(r: _Served) -> ConnectionResponse:
     issue.title = change.get("title", issue.title)
     issue.body = change.get("body", issue.body)
     reopened = issue.state == "closed" and state == "open"
+    if isinstance(issue, PullRequest):
+        _keep_head(r.repository, issue)
     issue.state = state
     issue.state_reason = change.get("state_reason", "reopened" if reopened else issue.state_reason)
-    issue.labels = list(dict.fromkeys(change.get("labels", issue.labels)))
+    _relabel(r, issue, list(dict.fromkeys(change.get("labels", issue.labels))))
     issue.updated_at = r.fake.clock()
     return reply(200, _issue_body(r.repository, issue))
 
@@ -928,41 +1363,94 @@ def _merge(r: _Served) -> ConnectionResponse:
     pull = r.item(PullRequest)
     if pull is None:
         return _not_found()
-    asked = r.asked("sha", "merge_method")
+    asked = r.asked("sha", "merge_method", "commit_title", "commit_message")
     sha = asked.get("sha")
+    method = asked.get("merge_method", "merge")
+    if method not in _MERGE_METHODS:
+        return _invalid("PullRequest", "merge_method", "invalid")
     if pull.draft:
         return _error(405, "Pull Request is still a draft")
     if pull.state != "open":
         return _error(405, "Pull Request is not mergeable")
     if not pull.mergeable:
         return _error(405, "Pull Request has merge conflicts")
-    if pull.behind_by > 0 and pull.requires_up_to_date:
+    if _pull_counts(r.repository, pull)[0] > 0 and pull.requires_up_to_date:
         return _error(405, "Head branch is out of date. Review and try the merge again.")
-    if sha is not None and sha != pull.head_sha:
+    if sha is not None and sha != _head(r.repository, pull):
         return _error(409, "Head branch was modified. Review and try the merge again.")
+    _keep_head(r.repository, pull)
     pull.merge_commit_sha = hashlib.sha1(f"merge {pull.head_sha}".encode()).hexdigest()
     pull.state, pull.merged, pull.merged_by = "closed", True, r.fake.login
-    pull.merge_method = asked.get("merge_method", "merge")
-    pull.updated_at = r.fake.clock()
+    pull.merge_method = method
+    pull.merged_at = pull.updated_at = r.fake.clock()
+    _land(r, pull, asked)
     merged = {"sha": pull.merge_commit_sha, "merged": True}
     return reply(200, {**merged, "message": "Pull Request successfully merged"})
 
 
+def _land(r: _Served, pull: PullRequest, asked: Mapping[str, Any]) -> None:
+    """The merge's commit, with the title and message asked for, on top of the base branch:
+    its parent is the base's old head, and a merge's second parent is the pull's head, which
+    brings the head's commits into the base's history. Without them, a squash's or rebase's
+    title is ``"<pull title> (#N)"`` and a merge's ``"Merge pull request #N from
+    <owner>/<branch>"`` with the pull's title as its message, as GitHub's defaults; GitHub's
+    settings can make them otherwise. A rebase lands as this one commit, not one per commit of
+    the head. A merge commit is authored by the login that merged, a squash or rebase by the
+    pull's author; GitHub commits each."""
+
+    head_owner = (pull.head_repository or r.repository.full_name).split("/")[0]
+    if pull.merge_method == "merge":
+        title = f"Merge pull request #{pull.number} from {head_owner}/{pull.head_ref}"
+        message = pull.title
+    else:
+        title, message = f"{pull.title} (#{pull.number})", pull.body
+    title = asked.get("commit_title", title)
+    message = asked.get("commit_message", message)
+    old_head = _branch_sha(r.repository, pull.base)
+    parents = [old_head] if old_head is not None else []
+    if pull.base not in r.repository.branches:
+        # A base the test gave no commits starts at the head it read at: that of the pull
+        # heading it, else a made-up one.
+        r.fake.add_branch(
+            r.repository.full_name,
+            pull.base,
+            _implicit_history(r.repository, pull.base) or parents,
+        )
+    author = pull.author
+    if pull.merge_method == "merge":
+        parents.append(pull.head_sha)
+        author = r.fake.login
+    r.fake.add_commit(
+        r.repository.full_name,
+        pull.merge_commit_sha,
+        branch=pull.base,
+        message=f"{title}\n\n{message}" if message else title,
+        author=author,
+        author_email=f"{author}@users.noreply.github.com",
+        committer=_GITHUB_COMMITTER[0],
+        committer_email=_GITHUB_COMMITTER[1],
+        author_login=author,
+        committer_login=_GITHUB_COMMITTER_LOGIN,
+        parents=parents,
+        files=list(pull.files),
+    )
+
+
 def _update_branch(r: _Served) -> ConnectionResponse:
-    """GitHub accepts the update (202) and merges the base in later: the head is unchanged
-    when the next read comes, so a test that wants the new head sets it. As checked against
-    GitHub, a stale ``expected_head_sha`` is refused first (422), then a closed pull or one with
-    conflicts (422), then one that isn't behind (422), each with GitHub's text."""
+    """GitHub accepts the update (202) and merges the base in later: the head is unchanged when
+    the next read comes, until ``finish_update`` plays GitHub's part. As checked against GitHub, a stale ``expected_head_sha`` is refused first
+    (422), then a closed pull or one with conflicts (422), then one that isn't behind (422),
+    each with GitHub's text."""
 
     pull = r.item(PullRequest)
     if pull is None:
         return _not_found()
     expected = r.asked("expected_head_sha").get("expected_head_sha")
-    if expected is not None and expected != pull.head_sha:
+    if expected is not None and expected != _head(r.repository, pull):
         return _error(422, "expected head sha didn\u2019t match current head ref.")
     if pull.state != "open" or not pull.mergeable:
         return _error(422, "merge conflict between base and head")
-    if pull.behind_by == 0:
+    if _pull_counts(r.repository, pull)[0] == 0:
         return _error(422, "There are no new commits on the base branch.")
     url = f"{API_URL}/repos/{r.repository.full_name}/pulls/{pull.number}"
     return reply(202, {"message": "Updating pull request branch.", "url": url})
@@ -987,84 +1475,361 @@ def _list_reviews(r: _Served) -> ConnectionResponse:
     return r.page(reviews)
 
 
-def _head(repository: Repository, ref: str) -> PullRequest | None:
-    """The pull whose head is ``ref``: its sha, or its branch."""
-
-    return next((pull for pull in repository.pulls if ref in (pull.head_sha, pull.head_ref)), None)
-
-
 def _ref_target(repository: Repository, qualified: str) -> str | None:
-    """The commit GraphQL's ``ref(qualifiedName:)`` names: a pull's head branch names its head,
-    the default branch or a pull's base a commit of its own; anything else, ``refs/pull/N/head``
-    included, is ``None``."""
+    """The commit GraphQL's ``ref(qualifiedName:)`` names: a branch's (``_branch_sha``);
+    anything else, ``refs/pull/N/head`` included, is ``None``."""
 
     if not qualified.startswith("refs/heads/"):
         return None
-    branch = qualified.removeprefix("refs/heads/")
-    pull = next((pull for pull in repository.pulls if pull.head_ref == branch), None)
-    if pull is not None:
-        return pull.head_sha
-    if branch == repository.default_branch or any(p.base == branch for p in repository.pulls):
-        return hashlib.sha1(f"{repository.full_name}@{branch}".encode()).hexdigest()
-    return None
+    return _branch_sha(repository, qualified.removeprefix("refs/heads/"))
 
 
-def _ref_compare(repository: Repository, base: str, head: str) -> dict[str, int] | None:
-    """GraphQL's compare of branch ``base`` with ``head`` (a commit, branch or pull request
-    ref), from the pull's ``behind_by`` and ``ahead_by``; ``None`` for a head of no pull on
-    ``base``."""
+def _head(repository: Repository, pull: PullRequest) -> str:
+    """A pull's head as GitHub reads it: an open pull of a branch of its own repository, while
+    the test gives that branch commits, is at the branch's newest commit; otherwise at
+    ``head_sha``."""
 
-    branch = head.removeprefix("refs/heads/")
-    if branch == base:
-        return {"aheadBy": 0, "behindBy": 0}
-    number = _PULL_REF.fullmatch(head)
+    if (
+        pull.state == "open"
+        and pull.head_repository is None
+        and pull.head_ref not in repository.deleted_branches
+    ):
+        branch = repository.branches.get(pull.head_ref)
+        if branch is not None and branch.commits:
+            return branch.commits[0]
+    return pull.head_sha
+
+
+def _implicit_history(repository: Repository, name: str) -> list[str]:
+    """The history a branch the test gave no commits starts with when it is first moved: the
+    head of the open pull of the repository's own that heads it, which its reads already
+    answered, stored as it reads (``_placeholder``) when the test gave it no place in the
+    history; none when no such pull heads it."""
+
     pull = next(
         (
             pull
             for pull in repository.pulls
-            if pull.base == base
-            and (
-                pull.number == int(number[1])
-                if number
-                else branch in (pull.head_sha, pull.head_ref)
-            )
+            if pull.state == "open"
+            and pull.head_repository is None
+            and pull.head_ref == name
+            and name not in repository.deleted_branches
         ),
         None,
     )
     if pull is None:
+        return []
+    if not _modelled(repository, pull.head_sha):
+        repository.commits[pull.head_sha] = _placeholder(repository, pull.head_sha)
+    return [pull.head_sha]
+
+
+def _keep_head(repository: Repository, pull: PullRequest) -> None:
+    """Keep the head a pull has now in ``head_sha``, before it closes or merges or its branch
+    is deleted, so its branch moving on no longer moves it."""
+
+    pull.head_sha = _head(repository, pull)
+
+
+def _branch_sha(repository: Repository, name: str) -> str | None:
+    """The commit a branch is at: its newest commit; a pull's head branch at the pull's head;
+    the default branch or a pull's base, given no commits, at a commit of its own. None for no
+    such branch, or one deleted."""
+
+    if name in repository.deleted_branches:
         return None
-    return {"aheadBy": pull.ahead_by, "behindBy": pull.behind_by}
+    branch = repository.branches.get(name)
+    if branch is not None and branch.commits:
+        return branch.commits[0]
+    pull = next(
+        (
+            pull
+            for pull in repository.pulls
+            if pull.head_ref == name and pull.head_repository is None
+        ),
+        None,
+    )
+    if pull is not None:
+        return _head(repository, pull)
+    if (
+        branch is not None
+        or name == repository.default_branch
+        or any(pull.base == name for pull in repository.pulls)
+    ):
+        return hashlib.sha1(f"{repository.full_name}@{name}".encode()).hexdigest()
+    return None
+
+
+def _record_branches(repository: Repository) -> None:
+    """Record each branch's list of commits, its first-parent history, in
+    ``first_parents``: a commit's first parent is the next commit there. The default branch's
+    list is recorded last, so it wins where two lists disagree."""
+
+    for branch in sorted(
+        repository.branches.values(), key=lambda found: found.name == repository.default_branch
+    ):
+        repository.first_parents.update(itertools.pairwise(branch.commits))
+        for sha in branch.commits[-1:]:
+            repository.first_parents.setdefault(sha, None)
+
+
+def _parents(repository: Repository, sha: str) -> list[str]:
+    """A commit's parents: its own, with the first parent a branch's list gave it
+    (``first_parents``) in place of its own first; none for one the test didn't add."""
+
+    commit = repository.commits.get(sha)
+    own = commit.parents if commit is not None else []
+    first = repository.first_parents.get(sha)
+    if first is not None:
+        own = [first, *own[1:]]
+    return list(dict.fromkeys(own))
+
+
+def _ancestry(repository: Repository, sha: str) -> dict[str, list[str]]:
+    """``sha`` and every commit reachable from it by its parents, each with those of its
+    parents the fake knows (``_advertised``): a parent it knows nothing else of, such as a
+    placeholder, ends the history there, as a commit GitHub doesn't have can't be listed."""
+
+    named = _advertised(repository)
+    graph: dict[str, list[str]] = {}
+    todo = [sha]
+    while todo:
+        current = todo.pop()
+        if current not in graph:
+            graph[current] = [parent for parent in _parents(repository, current) if parent in named]
+            todo.extend(graph[current])
+    return graph
+
+
+def _dated(repository: Repository, sha: str) -> datetime:
+    commit = repository.commits.get(sha)
+    return commit.committed_at if commit is not None else _UNDATED
+
+
+def _log(repository: Repository, graph: Mapping[str, list[str]], sha: str) -> list[str]:
+    """``graph``'s commits from ``sha``, newest first as ``git log`` lists them: none before a
+    commit it is a parent of, and of those that may come next the newest by commit date, the
+    last parent of the latest commit when dates tie."""
+
+    waiting: dict[str, int] = {}
+    for parents in graph.values():
+        for parent in parents:
+            waiting[parent] = waiting.get(parent, 0) + 1
+    ready, order = [sha], []
+    while ready:
+        at = max(range(len(ready)), key=lambda index: (_dated(repository, ready[index]), index))
+        current = ready.pop(at)
+        order.append(current)
+        for parent in graph[current]:
+            waiting[parent] -= 1
+            if not waiting[parent]:
+                ready.append(parent)
+    return order
+
+
+def _modelled(repository: Repository, sha: str) -> bool:
+    """Whether the test gave ``sha``'s place in the history: a stored commit, one on a
+    branch's list of commits now or before (``_listed``), or a stored commit's parent."""
+
+    return (
+        sha in repository.commits
+        or sha in _listed(repository)
+        or (
+            any(sha in commit.parents for commit in repository.commits.values())
+            and _known_commit(repository, sha)
+        )
+    )
+
+
+def _listed(repository: Repository) -> set[str]:
+    """Every commit on a branch's list of commits, or on one a deleted branch had."""
+
+    return {
+        *(sha for branch in repository.branches.values() for sha in branch.commits),
+        *repository.first_parents,
+    }
+
+
+def _advertised(repository: Repository) -> set[str]:
+    """Every commit the fake names: stored ones, listed ones (``_listed``), each branch's head
+    (``_branch_sha``, the made-up heads included), a pull's head, base and merge, a tag's, and
+    those a check, workflow run or status is on."""
+
+    names = {
+        repository.default_branch,
+        *repository.branches,
+        *(pull.base for pull in repository.pulls),
+        *(pull.head_ref for pull in repository.pulls if pull.head_repository is None),
+    }
+    return {
+        *repository.commits,
+        *_listed(repository),
+        *(_branch_sha(repository, name) or "" for name in names),
+        *(sha for pull in repository.pulls for sha in (_head(repository, pull), pull.base_sha)),
+        *(pull.merge_commit_sha or "" for pull in repository.pulls),
+        *(tag.sha for tag in repository.tags),
+        *(check.head_sha for check in repository.check_runs),
+        *(run.head_sha for run in repository.workflow_runs),
+        *(status.sha for status in repository.statuses),
+    } - {""}
+
+
+def _known_commit(repository: Repository, sha: str) -> bool:
+    """Whether the fake knows a commit ``sha``: one it names (``_advertised``)."""
+
+    return bool(sha) and sha in _advertised(repository)
+
+
+def _resolve(repository: Repository, ref: str) -> str | None:
+    """The commit ``ref`` names, the same on every route: a known commit's sha is that commit,
+    even one the test gave no place in the history; else a branch's head or a tag's commit."""
+
+    if _known_commit(repository, ref):
+        return ref
+    sha = _branch_sha(repository, ref)
+    if sha is None:
+        sha = next((tag.sha for tag in repository.tags if tag.name == ref), None)
+    return sha
+
+
+def _divergence(
+    repository: Repository, base: str, head: str
+) -> tuple[dict[str, list[str]], dict[str, list[str]]] | None:
+    """The ancestries of the commits ``base`` and ``head`` name, when the test gave both their
+    place in the history; else ``None``, and the counts are the pull's (``_counts``)."""
+
+    older, newer = _resolve(repository, base), _resolve(repository, head)
+    if older is None or newer is None:
+        return None
+    if not (_modelled(repository, older) and _modelled(repository, newer)):
+        return None
+    return _ancestry(repository, older), _ancestry(repository, newer)
+
+
+def _merge_base(
+    repository: Repository, base: Mapping[str, list[str]], head: Mapping[str, list[str]]
+) -> str | None:
+    """The best common ancestor, as ``git merge-base`` picks it: of the common ancestors that
+    no other common ancestor descends from, the newest by commit date (then the greatest sha,
+    so a criss-cross merge picks the same one whichever side is the base)."""
+
+    common = base.keys() & head.keys()
+    covered: set[str] = set()
+    for sha in common:
+        todo = list(head[sha])
+        while todo:
+            parent = todo.pop()
+            if parent not in covered:
+                covered.add(parent)
+                todo.extend(head[parent])
+    best = common - covered
+    return max(best, key=lambda sha: (_dated(repository, sha), sha)) if best else None
+
+
+def _counts(repository: Repository, base: str, head: str) -> tuple[int, int] | None:
+    """How far ``head`` is behind and ahead of ``base``, the one count every route reports: from
+    the histories when the test gave both their place in it (``None`` when they have no common
+    ancestor); else the stored ``behind_by`` and ``ahead_by`` of the pull on ``base`` whose
+    head is ``head`` (its sha or branch), ``None`` for none. A ref against itself is
+    identical."""
+
+    if base == head:
+        return 0, 0
+    histories = _divergence(repository, base, head)
+    if histories is not None:
+        older, newer = histories
+        if _merge_base(repository, older, newer) is None:
+            return None
+        return len(older.keys() - newer.keys()), len(newer.keys() - older.keys())
+    pull = next(
+        (
+            pull
+            for pull in repository.pulls
+            if pull.base == base and head in (_head(repository, pull), pull.head_ref)
+        ),
+        None,
+    )
+    return None if pull is None else (pull.behind_by, pull.ahead_by)
+
+
+def _pull_counts(repository: Repository, pull: PullRequest) -> tuple[int, int]:
+    """How far a pull's head is behind and ahead of its base branch, as its compare, its
+    ``mergeable_state``, its merge and its update read it (``_counts``); its stored counts when
+    the histories have no common ancestor."""
+
+    return _counts(repository, pull.base, _head(repository, pull)) or (
+        pull.behind_by,
+        pull.ahead_by,
+    )
+
+
+def _ref_compare(repository: Repository, base: str, head: str) -> dict[str, int] | None:
+    """GraphQL's compare of branch ``base`` with ``head`` (a commit, branch or pull request
+    ref), counted as the REST compare (``_counts``). ``None`` for a pull request ref of no pull,
+    a head of no pull on ``base`` outside the history, or histories with no common ancestor."""
+
+    number = _PULL_REF.fullmatch(head)
+    if number:
+        pull = next((pull for pull in repository.pulls if pull.number == int(number[1])), None)
+        if pull is None:
+            return None
+        head = _head(repository, pull)
+    counts = _counts(repository, base, head.removeprefix("refs/heads/"))
+    return None if counts is None else {"aheadBy": counts[1], "behindBy": counts[0]}
 
 
 def _compare(r: _Served) -> ConnectionResponse:
-    """A pull's head against its base, from the pull's ``behind_by`` and ``ahead_by``; a ref
-    against itself is identical."""
+    """``base...head`` as GitHub compares them, counted by ``_counts``: from the best common
+    ancestor, the commits only the head reaches (oldest first, paged as GitHub pages them) and
+    how many only the base reaches; 404 for histories with no common ancestor. A ref the test
+    gave no place in the history, such as a pull's head of no branch, reads the pull's
+    ``behind_by`` and ``ahead_by``, without commits."""
 
     base, head = r.groups
-    pull = _head(r.repository, head)
-    if base == head:
-        behind = ahead = 0
-    elif pull is None or pull.base != base:
-        return _not_found()
-    else:
-        behind, ahead = pull.behind_by, pull.ahead_by
+    r.filters()
+    counts = _counts(r.repository, base, head)
+    histories = _divergence(r.repository, base, head)
+    if histories is None:
+        if counts is None:
+            return _not_found()
+        return reply(200, _compared(*counts))
+    older, newer = histories
+    merge_base = _merge_base(r.repository, older, newer)
+    if counts is None or merge_base is None:
+        return _error(404, f"No common ancestor between {base} and {head}.")
+    tip = _resolve(r.repository, head) or head
+    commits = [sha for sha in reversed(_log(r.repository, newer, tip)) if sha not in older]
+    about = {
+        **_compared(*counts),
+        "base_commit": _commit_body(r.repository, _resolve(r.repository, base) or base),
+        "merge_base_commit": _commit_body(r.repository, merge_base),
+    }
+    return r.page([_commit_body(r.repository, sha) for sha in commits], "commits", about)
+
+
+def _compared(behind: int, ahead: int) -> dict[str, Any]:
     status = {(False, False): "identical", (False, True): "ahead", (True, False): "behind"}
-    counts = {"behind_by": behind, "ahead_by": ahead, "total_commits": ahead}
-    return reply(200, {"status": status.get((behind > 0, ahead > 0), "diverged"), **counts})
+    return {
+        "status": status.get((behind > 0, ahead > 0), "diverged"),
+        "behind_by": behind,
+        "ahead_by": ahead,
+        "total_commits": ahead,
+    }
 
 
 def _get_commit(r: _Served) -> ConnectionResponse:
-    pull = _head(r.repository, r.groups[0])
-    if pull is None:
+    """A git commit the fake knows, by its sha, as ``_commit_body`` reads it."""
+
+    sha = r.groups[0]
+    if not _known_commit(r.repository, sha):
         return _not_found()
-    when = {"date": _iso(pull.committed_at)}
-    return reply(200, {"sha": pull.head_sha, "author": when, "committer": when})
+    listed = _commit_body(r.repository, sha)
+    return reply(200, {**listed["commit"], "sha": sha, "parents": listed["parents"]})
 
 
 def _list_checks(r: _Served) -> ConnectionResponse:
     query = r.filters("check_name", "status", "filter")
-    pull = _head(r.repository, r.groups[0])
-    sha = pull.head_sha if pull is not None else r.groups[0]
+    sha = _resolve(r.repository, r.groups[0]) or r.groups[0]
     every = query.get("filter", "latest") == "all"
     checks = [
         _check_body(check)
@@ -1083,8 +1848,7 @@ def _combined_status(r: _Served) -> ConnectionResponse:
     ``pending`` when one is pending or there are none, else ``success``."""
 
     r.filters()
-    pull = _head(r.repository, r.groups[0])
-    sha = pull.head_sha if pull is not None else r.groups[0]
+    sha = _resolve(r.repository, r.groups[0]) or r.groups[0]
     latest: dict[str, CommitStatus] = {}
     for status in sorted(r.repository.statuses, key=lambda status: (status.created_at, status.id)):
         if status.sha == sha:
@@ -1153,7 +1917,14 @@ def _rerun(r: _Served) -> ConnectionResponse:
             continue
         if failed_only and check.conclusion in _PASSED:
             continue
-        again = replace(check, id=next(r.fake._ids), status="queued", conclusion=None)
+        again = replace(
+            check,
+            id=r.fake.new_id(),
+            status="queued",
+            conclusion=None,
+            started_at=None,
+            completed_at=None,
+        )
         check.superseded = True
         r.repository.check_runs.append(again)
     return reply(201, {})
@@ -1187,17 +1958,96 @@ def _list_issues(r: _Served) -> ConnectionResponse:
 
 
 def _create_issue(r: _Served) -> ConnectionResponse:
-    asked = r.asked("title", "body", "labels")
+    """File an issue. An assignee who can't be assigned fails the whole call with 422, as
+    GitHub's does for a writer with push access (its docs' "silently dropped" is about a
+    writer without it); only ``POST .../assignees`` leaves such a one out."""
+
+    asked = r.asked("title", "body", "labels", "assignees")
     if not asked.get("title"):
         return _invalid("Issue", "title")
+    assignees = asked.get("assignees", [])
+    if any(not _assignable(r, [login]) for login in assignees):
+        return _invalid("Issue", "assignees", "invalid")
     issue = r.fake.add_issue(
         r.repository.full_name,
         title=asked["title"],
         body=asked.get("body") or "",
-        labels=list(asked.get("labels", [])),
+        assignees=_assignable(r, assignees),
         author=r.fake.login,
     )
+    _relabel(r, issue, list(dict.fromkeys(asked.get("labels", []))))
     return reply(201, _issue_body(r.repository, issue))
+
+
+def _assignees(r: _Served) -> ConnectionResponse:
+    """Assign people to an issue (``POST``) or unassign them (``DELETE``). As GitHub documents,
+    one who can't be assigned (here: anyone but a collaborator) is left out silently."""
+
+    issue = r.item()
+    if issue is None:
+        return _not_found()
+    asked = r.asked("assignees").get("assignees")
+    if not isinstance(asked, list) or not all(isinstance(login, str) for login in asked):
+        return _invalid("Issue", "assignees")
+    if r.call.method == "DELETE":
+        removed = {login.casefold() for login in asked}
+        issue.assignees = [login for login in issue.assignees if login.casefold() not in removed]
+    else:
+        issue.assignees = list(dict.fromkeys(issue.assignees + _assignable(r, asked)))
+    issue.updated_at = r.fake.clock()
+    return reply(201 if r.call.method == "POST" else 200, _issue_body(r.repository, issue))
+
+
+def _assignable(r: _Served, logins: Iterable[str]) -> list[str]:
+    """The logins that can be assigned an issue: the repository's collaborators, matched
+    ignoring case and spelled as the collaborator's login, as GitHub answers them."""
+
+    held = r.repository.permissions
+    found = (_collaborator(r.repository, login) for login in logins)
+    return list(dict.fromkeys(login for login in found if login and held[login] != "none"))
+
+
+def _collaborator(repository: Repository, login: str) -> str | None:
+    """The collaborator whose login is ``login``, ignoring case as GitHub does; None for
+    anyone else."""
+
+    wanted = login.casefold()
+    return next((known for known in repository.permissions if known.casefold() == wanted), None)
+
+
+def _relabel(r: _Served, issue: Issue, labels: list[str]) -> None:
+    """Set an issue's labels, recording a ``labeled`` or ``unlabeled`` event for each change,
+    by the fake's login."""
+
+    for name in labels:
+        if name not in issue.labels:
+            r.fake.add_event(
+                r.repository.full_name, issue.number, "labeled", r.fake.login, label=name
+            )
+    for name in issue.labels:
+        if name not in labels:
+            r.fake.add_event(
+                r.repository.full_name, issue.number, "unlabeled", r.fake.login, label=name
+            )
+    issue.labels = labels
+
+
+def _events(r: _Served) -> ConnectionResponse:
+    issue = r.item()
+    if issue is None:
+        return _not_found()
+    r.filters()
+    events = [
+        {
+            "id": event.id,
+            "event": event.event,
+            "actor": _user(event.actor),
+            "created_at": _iso(event.created_at),
+            **({"label": {"name": event.label}} if event.label is not None else {}),
+        }
+        for event in issue.events
+    ]
+    return r.page(events)
 
 
 def _get_issue(r: _Served) -> ConnectionResponse:
@@ -1284,14 +2134,14 @@ def _labels(r: _Served) -> ConnectionResponse:
     if r.call.method == "DELETE":
         if r.groups[1] not in issue.labels:
             return _error(404, "Label does not exist")
-        issue.labels.remove(r.groups[1])
+        _relabel(r, issue, [name for name in issue.labels if name != r.groups[1]])
     else:
         given = r.call.json()
         asked = given if isinstance(given, list) else r.asked("labels").get("labels")
         if not isinstance(asked, list) or not all(isinstance(name, str) for name in asked):
             return _invalid("Label", "labels")
         kept = [] if r.call.method == "PUT" else issue.labels
-        issue.labels = list(dict.fromkeys(kept + asked))
+        _relabel(r, issue, list(dict.fromkeys(kept + asked)))
     issue.updated_at = r.fake.clock()
     return reply(200, [{"name": name, "color": "ededed"} for name in issue.labels])
 
@@ -1320,7 +2170,9 @@ def _permission(r: _Served) -> ConnectionResponse:
     if not _is_user(r, login):
         return _error(404, f"{login} is not a user")
     default = "none" if r.repository.private else "read"
-    permission = r.repository.permissions.get(login, default)
+    collaborator = _collaborator(r.repository, login)
+    login = collaborator or login
+    permission = r.repository.permissions[collaborator] if collaborator else default
     role = "" if permission == "none" else permission
     return reply(200, {"permission": permission, "role_name": role, "user": _user(login)})
 
@@ -1334,7 +2186,179 @@ def _is_user(r: _Served, login: str) -> bool:
     authors |= {comment.author for item in found.issues.values() for comment in item.comments}
     authors |= {review.author for pull in found.pulls for review in pull.reviews}
     known = r.fake.users | {r.fake.login} | set(found.permissions) | authors
-    return login in known
+    return login.casefold() in {user.casefold() for user in known}
+
+
+def _get_repository(r: _Served) -> ConnectionResponse:
+    return reply(200, _repository_body(r.repository))
+
+
+def _list_commits(r: _Served) -> ConnectionResponse:
+    """A ref's commits, newest first (``sha``: a branch or commit, by default the default
+    branch); 404 for a ref the repository doesn't have, as checked against GitHub."""
+
+    ref = r.filters("sha").get("sha", r.repository.default_branch)
+    tip = _resolve(r.repository, ref)
+    if tip is None:
+        return _not_found()
+    history = _log(r.repository, _ancestry(r.repository, tip), tip)
+    return r.page([_commit_body(r.repository, sha) for sha in history])
+
+
+def _get_full_commit(r: _Served) -> ConnectionResponse:
+    """A commit with its files, paged as GitHub pages them (``files`` on every page), by its
+    sha or a branch's name; 422 for one the repository doesn't have, as checked against
+    GitHub."""
+
+    r.filters()
+    ref = r.groups[0]
+    sha = _resolve(r.repository, ref)
+    if sha is None:
+        return _error(422, f"No commit found for SHA: {ref}")
+    commit = r.repository.commits.get(sha)
+    files = [] if commit is None else [_file_body(changed) for changed in commit.files]
+    return r.page(files, "files", _commit_body(r.repository, sha))
+
+
+def _commit_pulls(r: _Served) -> ConnectionResponse:
+    """The pull requests a commit is the head or the merge of."""
+
+    r.filters()
+    sha = r.groups[0]
+    pulls = [
+        _pull_body(r.repository, pull, full=False)
+        for pull in r.repository.pulls
+        if sha in (_head(r.repository, pull), pull.merge_commit_sha)
+    ]
+    return r.page(pulls)
+
+
+def _list_tags(r: _Served) -> ConnectionResponse:
+    r.filters()
+    return r.page([{"name": tag.name, "commit": {"sha": tag.sha}} for tag in r.repository.tags])
+
+
+def _get_branch(r: _Served) -> ConnectionResponse:
+    name = r.groups[0]
+    sha = _branch_sha(r.repository, name)
+    if sha is None:
+        return _error(404, "Branch not found")
+    branch = r.repository.branches.get(name)
+    protected = branch is not None and branch.protected
+    return reply(
+        200, {"name": name, "commit": _commit_body(r.repository, sha), "protected": protected}
+    )
+
+
+def _get_ref(r: _Served) -> ConnectionResponse:
+    sha = _branch_sha(r.repository, r.groups[0])
+    if sha is None:
+        return _not_found()
+    ref = f"refs/heads/{r.groups[0]}"
+    return reply(200, {"ref": ref, "object": {"sha": sha, "type": "commit"}})
+
+
+def _delete_ref(r: _Served) -> ConnectionResponse:
+    """Delete a branch: 204, or 422 ``Reference does not exist`` for none, as GitHub
+    documents."""
+
+    name = r.groups[0]
+    if _branch_sha(r.repository, name) is None:
+        return _error(422, "Reference does not exist")
+    for pull in r.repository.pulls:
+        if pull.head_ref == name:
+            _keep_head(r.repository, pull)
+    r.repository.branches.pop(name, None)
+    r.repository.deleted_branches.add(name)
+    return reply(204)
+
+
+def _get_blob(r: _Served) -> ConnectionResponse:
+    r.filters()
+    content = r.repository.blobs.get(r.groups[0])
+    if content is None:
+        return _not_found()
+    return _raw(r, content, {"sha": r.groups[0]})
+
+
+def _get_contents(r: _Served) -> ConnectionResponse:
+    """A file at ``ref`` (by default the default branch), as ``set_file`` gave it."""
+
+    path = r.groups[0]
+    ref = r.filters("ref").get("ref", r.repository.default_branch)
+    content = r.repository.contents.get((path, ref))
+    if content is None:
+        return _not_found()
+    item = {
+        "type": "file",
+        "name": path.rsplit("/", 1)[-1],
+        "path": path,
+        "sha": _blob_sha(content),
+    }
+    return _raw(r, content, item)
+
+
+def _create_check_run(r: _Served) -> ConnectionResponse:
+    """A check run by the fake's App, in its check suite on the commit, replacing its earlier
+    one of the same name in the latest listing. A conclusion completes it, now unless
+    ``completed_at`` says when. As GitHub documents, only a GitHub App creates check runs: a
+    login without ``[bot]`` is refused 403 (that text is unverified against GitHub)."""
+
+    asked = r.asked(
+        "name",
+        "head_sha",
+        "status",
+        "conclusion",
+        "output",
+        "details_url",
+        "external_id",
+        "started_at",
+        "completed_at",
+    )
+    if not r.fake.login.endswith("[bot]"):
+        return _error(403, "You must authenticate via a GitHub App.")
+    for required in ("name", "head_sha"):
+        if not asked.get(required):
+            return _invalid("CheckRun", required)
+    output = asked.get("output") or {}
+    unknown = set(output) - {"title", "summary", "text", "annotations"}
+    if unknown:
+        names = ", ".join(sorted(unknown))
+        raise r.fake.unanswerable(
+            r.call, f"FakeGitHub doesn't model output {names} of a check run."
+        )
+    conclusion = asked.get("conclusion")
+    status = "completed" if conclusion is not None else asked.get("status", "queued")
+    app = r.fake.login.removesuffix("[bot]")
+    sha = asked["head_sha"]
+    same = [
+        check for check in r.repository.check_runs if (check.head_sha, check.app_slug) == (sha, app)
+    ]
+    suite = same[0].check_suite_id if same else r.fake.new_id()
+    for earlier in same:
+        if earlier.name == asked["name"]:
+            earlier.superseded = True
+    started = _when(asked["started_at"]) if asked.get("started_at") else r.fake.clock()
+    completed = _when(asked["completed_at"]) if asked.get("completed_at") else r.fake.clock()
+    check = CheckRun(
+        r.fake.new_id(),
+        sha,
+        asked["name"],
+        status=status,
+        conclusion=conclusion,
+        app_slug=app,
+        check_suite_id=suite,
+        output_title=output.get("title"),
+        output_summary=output.get("summary"),
+        output_text=output.get("text"),
+        annotations=list(output.get("annotations") or []),
+        started_at=started,
+        completed_at=completed if status == "completed" else None,
+        details_url=asked.get("details_url"),
+        external_id=asked.get("external_id"),
+    )
+    r.repository.check_runs.append(check)
+    return reply(201, _check_body(check))
 
 
 #: The REST routes the fake answers under ``/repos/{owner}/{name}``: a method, the rest of the
@@ -1342,15 +2366,28 @@ def _is_user(r: _Served, login: str) -> bool:
 _ROUTES: tuple[tuple[str, re.Pattern[str], Callable[[_Served], ConnectionResponse]], ...] = tuple(
     (method, re.compile(pattern), handler)
     for method, pattern, handler in (
+        ("GET", r"", _get_repository),
         ("GET", r"pulls", _list_pulls),
         ("GET", r"pulls/(\d+)", _get_pull),
+        ("PATCH", r"pulls/(\d+)", _edit_pull),
+        ("GET", r"pulls/(\d+)/files", _pull_files),
         ("PUT", r"pulls/(\d+)/merge", _merge),
         ("PUT", r"pulls/(\d+)/update-branch", _update_branch),
         ("GET", r"pulls/(\d+)/reviews", _list_reviews),
         ("GET", r"compare/(.+)\.\.\.(.+)", _compare),
         ("GET", r"git/commits/([^/]+)", _get_commit),
+        ("GET", r"git/blobs/([^/]+)", _get_blob),
+        ("GET", r"git/ref/heads/(.+)", _get_ref),
+        ("DELETE", r"git/refs/heads/(.+)", _delete_ref),
+        ("GET", r"branches/(.+)", _get_branch),
+        ("GET", r"tags", _list_tags),
+        ("GET", r"contents/(.+)", _get_contents),
+        ("GET", r"commits", _list_commits),
         ("GET", r"commits/(.+)/check-runs", _list_checks),
         ("GET", r"commits/(.+)/status", _combined_status),
+        ("GET", r"commits/([^/]+)/pulls", _commit_pulls),
+        ("GET", r"commits/(.+)", _get_full_commit),
+        ("POST", r"check-runs", _create_check_run),
         ("GET", r"actions/runs", _list_runs),
         ("GET", r"actions/runs/(\d+)", _get_run),
         ("POST", r"actions/runs/(\d+)/rerun", _rerun),
@@ -1360,6 +2397,9 @@ _ROUTES: tuple[tuple[str, re.Pattern[str], Callable[[_Served], ConnectionRespons
         ("POST", r"issues", _create_issue),
         ("GET", r"issues/(\d+)", _get_issue),
         ("PATCH", r"issues/(\d+)", _edit_issue),
+        ("GET", r"issues/(\d+)/events", _events),
+        ("POST", r"issues/(\d+)/assignees", _assignees),
+        ("DELETE", r"issues/(\d+)/assignees", _assignees),
         ("GET", r"issues/(\d+)/comments", _list_comments),
         ("POST", r"issues/(\d+)/comments", _create_comment),
         ("GET", r"issues/comments", _list_repository_comments),

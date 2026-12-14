@@ -70,6 +70,8 @@ query PullRequestFacts(
   $states: [PullRequestState!]
 ) {
   repository(owner: $owner, name: $name) {
+    isPrivate
+    defaultBranchRef { name }
     pullRequests(
       first: $first, after: $cursor, states: $states, orderBy: {field: UPDATED_AT, direction: DESC}
     ) {
@@ -82,6 +84,7 @@ fragment Actor on Actor { __typename login }
 fragment PullRequestFacts on PullRequest {
   number title url state isDraft createdAt updatedAt mergedAt mergeable mergeStateStatus
   baseRefName headRefName headRefOid
+  headRepository { nameWithOwner }
   author { ...Actor }
   mergedBy { ...Actor }
   labels(first: 100) { nodes { name } }
@@ -278,9 +281,12 @@ class PullRequestFacts:
 
     Logins are as GitHub's REST API writes them: a GitHub App's ends in ``[bot]``, a deleted
     account is ``ghost``. ``mergeable`` is None while GitHub hasn't worked it out, even after
-    reading it again; a ``dirty`` ``mergeable_state`` is False. ``behind_by``, ``ahead_by`` and
-    ``comments`` are None where they weren't read; ``gaps`` says what was read in part and why.
-    ``reviews`` and ``comments`` are oldest first.
+    reading it again; a ``dirty`` ``mergeable_state`` is False. ``behind_by``, ``ahead_by``,
+    ``comments`` and ``body`` (the description) are None where they weren't read; ``gaps`` says
+    what was read in part and why. ``reviews`` and ``comments`` are oldest first.
+    ``head_repository`` is the ``owner/name`` the head branch is in, another than
+    ``repository`` for a fork's pull request and empty once that fork was deleted;
+    ``default_branch`` and ``private`` are the repository's (an internal one is private).
     """
 
     repository: str
@@ -310,6 +316,10 @@ class PullRequestFacts:
     reviews: tuple[PullReview, ...]
     comments: tuple[PullComment, ...] | None
     gaps: tuple[FactGap, ...] = ()
+    body: str | None = None
+    head_repository: str = ""
+    default_branch: str = ""
+    private: bool | None = None
 
     @property
     def latest_reviews(self) -> tuple[PullReview, ...]:
@@ -365,6 +375,7 @@ async def read_pull(
         pull = await gh.get(f"{root}/pulls/{number}")
     head_sha = pull["head"]["sha"]
     base = pull["base"]["ref"]
+    base_repository = pull["base"].get("repo") or {}
     commit = f"{root}/commits/{head_sha}"
     compared, committed, check_runs, runs, statuses, reviews, conversation = await _all(
         _fact("behind_by", _compare(gh, repository, base, head_sha)),
@@ -398,6 +409,7 @@ async def read_pull(
     ):
         if isinstance(page, Page) and not page.complete:
             gaps.append(FactGap(fact, f"GitHub has more {what} than were read."))
+    gaps = _merged(gaps)
     suites = {run.get("check_suite_id"): run for run in _items(runs) if run.get("check_suite_id")}
     by_id = {run.get("id"): run for run in _items(runs)}
     ci, reviewer = _split(
@@ -447,6 +459,10 @@ async def read_pull(
         if conversation is None or isinstance(conversation, FactGap)
         else tuple(_rest_comment(item) for item in _items(conversation)),
         gaps=tuple(gaps),
+        body=pull.get("body") or "",
+        head_repository=(pull["head"].get("repo") or {}).get("full_name") or "",
+        default_branch=base_repository.get("default_branch") or "",
+        private=_flag(base_repository.get("private")),
     )
 
 
@@ -469,8 +485,8 @@ async def list_pulls(
     credential can't read (``FORBIDDEN``) leaves that pull request's checks incomplete, with a
     ``FactGap``; one whose workflow run it can't read (no ``actions: read``) leaves only a
     ``workflow_runs`` gap. Any other error fails the listing. Not read here: ``behind_by``,
-    ``ahead_by``, ``comments``, review bodies, check summaries, workflow names and run attempts
-    (``read_pull`` reads them).
+    ``ahead_by``, ``comments``, ``body``, review bodies, check summaries, workflow names and run
+    attempts (``read_pull`` reads them).
     """
 
     if max_pages < 1:
@@ -496,10 +512,18 @@ async def list_pulls(
             repository=repository,
             accept=forbidden_under("statusCheckRollup"),
         )
-        listing = answer.data["repository"]["pullRequests"]
+        found = answer.data["repository"]
+        listing = found["pullRequests"]
         forbidden = _forbidden_by_node(answer.accepted)
+        about = {
+            "default_branch": (found.get("defaultBranchRef") or {}).get("name") or "",
+            "private": _flag(found.get("isPrivate")),
+        }
         page = [
-            _graphql_pull(repository, node, reviewer_app, forbidden.get(index, (0, 0)))
+            replace(
+                _graphql_pull(repository, node, reviewer_app, forbidden.get(index, (0, 0))),
+                **about,
+            )
             for index, node in enumerate(listing.get("nodes") or ())
             if node
         ]
@@ -530,6 +554,16 @@ def _split(
     ci = [check for check in checks if reviewer_app is None or check.app != reviewer_app]
     reviewer = [check for check in checks if reviewer_app is not None and check.app == reviewer_app]
     return ci, reviewer
+
+
+def _merged(gaps: list[FactGap]) -> list[FactGap]:
+    """One gap per fact, in the order the facts first appear, its reasons joined: check runs
+    and commit statuses are both ``checks``, and one credential can be refused both."""
+
+    reasons: dict[str, list[str]] = {}
+    for gap in gaps:
+        reasons.setdefault(gap.fact, []).append(gap.reason)
+    return [FactGap(fact, "; ".join(said)) for fact, said in reasons.items()]
 
 
 async def _fact(name: str, read: Awaitable[_Value], *, missing: bool = True) -> _Value | FactGap:
@@ -702,6 +736,10 @@ def _graphql_login(actor: Any) -> str:
 
 def _submitted(review: PullReview) -> float:
     return review.submitted_at.timestamp() if review.submitted_at else float("inf")
+
+
+def _flag(value: object) -> bool | None:
+    return value if isinstance(value, bool) else None
 
 
 def _count(value: object) -> int | None:
@@ -885,6 +923,7 @@ def _graphql_pull(
         ),
         comments=None,
         gaps=tuple(gaps),
+        head_repository=(node.get("headRepository") or {}).get("nameWithOwner") or "",
     )
 
 

@@ -58,9 +58,16 @@ API_URL = "https://api.github.com"
 #: it and drops the header, so GitHub never sees it. ``app_connections`` and
 #: ``token_connections`` drop it; Cayu Cloud's GitHub connector does too.
 REPOSITORY_HEADER = "x-cayu-github-repository"
+#: The permissions a call asks its token to be narrowed to (``GitHubClient.with_permissions``),
+#: as ``name:level`` pairs joined by commas. An App slot mints that call's token with only
+#: these, refusing any beyond its own; a token slot drops the header, as a token can't be
+#: narrowed. Cayu Cloud's broker doesn't narrow by it yet: a call there carries the binding's
+#: scopes.
+PERMISSIONS_HEADER = "x-cayu-github-permissions"
 API_VERSION = "2022-11-28"
 JSON_MEDIA_TYPE = "application/vnd.github+json"
-#: What ``text()`` asks for: a file's raw content; a log's redirect is the same either way.
+#: A file's or blob's raw bytes, as ``request(..., accept=RAW_MEDIA_TYPE)`` answers them in
+#: its ``body``; ``text()`` asks for it and decodes them. A log's redirect is the same either way.
 RAW_MEDIA_TYPE = "application/vnd.github.raw+json"
 GRAPHQL_PATH = "/graphql"
 RATE_LIMIT_PATH = "/rate_limit"
@@ -84,6 +91,10 @@ LOG_HOSTS = re.compile(
 )
 
 _READS = frozenset({"GET", "HEAD"})
+#: A GitHub App permission's levels, lowest first: each grants the ones before it.
+_LEVELS = ("read", "write", "admin")
+#: What every installation token carries, whatever the slot's permissions name.
+_ALWAYS_HELD = {"metadata": "read"}
 _REPOSITORY = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
 #: What stays as given in a path: separators, sub-delimiters and existing escapes.
 _PATH_SAFE = "/%:@!$&'()*+,;=-._~"
@@ -218,9 +229,12 @@ class GitHubClient:
         #: Cayu Cloud's broker lists it), shared with a ``read_only_view``; one read at a time.
         self._known: dict[str, Any] = {}
         self._learning = _LoopBound(asyncio.Lock)
+        #: ``PERMISSIONS_HEADER``'s value for a ``with_permissions`` view.
+        self._permissions: str | None = None
 
     def __repr__(self) -> str:
-        return f"GitHubClient(slot={self._slot!r}, read_only={self._read_only})"
+        narrowed = "" if self._permissions is None else f", permissions={self._permissions!r}"
+        return f"GitHubClient(slot={self._slot!r}, read_only={self._read_only}{narrowed})"
 
     @property
     def slot(self) -> str:
@@ -265,6 +279,41 @@ class GitHubClient:
         view._read_only = True
         view._refused = []
         return view
+
+    def with_permissions(self, permissions: Mapping[str, str]) -> GitHubClient:
+        """The same slot and settings, each call asking for a token with only ``permissions``
+        (``{"checks": "write", "metadata": "read"}``), so a permission the installation lacks
+        fails only the calls that ask for it. It shares this client's cap on calls in flight,
+        its login and its write-once state; a read-only client's view stays read-only.
+
+        An App slot (``app_connections``) mints such a call's token with exactly these, plus
+        the ``metadata: read`` every installation token carries, and refuses one asking beyond
+        its own permissions (``scope_not_allowed``) before sending it. A token slot sends the call with its token as it is. Cayu Cloud's broker doesn't
+        narrow yet: the call carries the binding's scopes.
+
+        A view of a narrowed view narrows further: one asking for a permission, or a level,
+        beyond this view's raises ``ValueError`` naming it."""
+
+        checked = _checked_permissions(permissions)
+        current = self.permissions
+        if current is not None:
+            wider = _not_granted(current, checked)
+            if wider is not None:
+                raise ValueError(
+                    f"A narrowed view only narrows further: {wider}:{checked[wider]} is beyond "
+                    f"{_permissions_text(current)}."
+                )
+        view = copy.copy(self)
+        view._permissions = _permissions_text(checked)
+        return view
+
+    @property
+    def permissions(self) -> Mapping[str, str] | None:
+        """The permissions this view's calls ask for; None: the slot's own. Only a local App
+        slot (``app_connections``) enforces them: a token slot and Cayu Cloud's broker don't
+        yet."""
+
+        return None if self._permissions is None else _parsed_permissions(self._permissions)
 
     async def request(
         self,
@@ -603,6 +652,8 @@ class GitHubClient:
         limit is waited out once, and a failure retried only when ``retry_failures``."""
 
         sent = {**headers, "x-github-api-version": API_VERSION}
+        if self._permissions is not None:
+            sent[PERMISSIONS_HEADER] = self._permissions
         repository = headers.get(REPOSITORY_HEADER)
         waited = False
         failures = 0
@@ -925,6 +976,55 @@ def _repository_in(path: str) -> str | None:
     if not path.startswith("/repos/"):
         return None
     return _checked_repository("/".join(path.split("/")[2:4]))
+
+
+def _checked_permissions(permissions: Mapping[str, str]) -> dict[str, str]:
+    """GitHub App permissions a token carries; never empty, which would mean all of the
+    installation's."""
+
+    if not permissions:
+        raise ValueError("Name the App permissions the tokens carry.")
+    checked = {}
+    for name, level in permissions.items():
+        if not name.replace("_", "").isalpha() or not name.islower() or level not in _LEVELS:
+            raise ValueError(f"An App permission is a name and read, write or admin: {name!r}.")
+        checked[name] = level
+    return checked
+
+
+def _permissions_text(permissions: Mapping[str, str]) -> str:
+    return ",".join(f"{name}:{level}" for name, level in sorted(permissions.items()))
+
+
+def _parsed_permissions(text: str) -> dict[str, str]:
+    """``PERMISSIONS_HEADER``'s permissions; ``ValueError`` when it doesn't name them."""
+
+    pairs = [pair.strip().partition(":") for pair in text.split(",")]
+    if any(not separator for _, separator, _ in pairs):
+        raise ValueError(f"{PERMISSIONS_HEADER} names permissions as name:level pairs.")
+    return _checked_permissions({name: level for name, _, level in pairs})
+
+
+def _grants(held: Mapping[str, str], asked: Mapping[str, str]) -> bool:
+    """Whether ``held`` permissions grant each of ``asked``, a higher level granting a lower."""
+
+    return _not_granted(held, asked) is None
+
+
+def _not_granted(held: Mapping[str, str], asked: Mapping[str, str]) -> str | None:
+    """The first of ``asked`` that ``held`` doesn't grant, a higher level granting a lower and
+    ``metadata: read`` always held, as GitHub gives it to every installation token; None when
+    ``held`` grants them all."""
+
+    held = {**_ALWAYS_HELD, **held}
+    return next(
+        (
+            name
+            for name, level in sorted(asked.items())
+            if name not in held or _LEVELS.index(held[name]) < _LEVELS.index(level)
+        ),
+        None,
+    )
 
 
 def _checked_repository(repository: str) -> str:

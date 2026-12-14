@@ -877,6 +877,7 @@
           "comment_once",
           "file_issue_once",
           "marker_of",
+          "markers_of",
           "plain_text",
           "trusted_markers",
           "with_marker"
@@ -911,6 +912,8 @@
         "MAX_BODY_BYTES",
         "MERGEABLE_WAIT_SECONDS",
         "PASSING_CONCLUSIONS",
+        "PERMISSIONS_HEADER",
+        "RAW_MEDIA_TYPE",
         "REPOSITORY_HEADER"
       ]
     },
@@ -5734,16 +5737,21 @@
     "cayu.connectors.github.testing": {
       "defined_in": {
         "cayu.connectors.github.testing": [
+          "Branch",
           "Call",
+          "ChangedFile",
           "CheckRun",
           "Comment",
+          "Commit",
           "CommitStatus",
           "FakeGitHub",
           "Issue",
+          "IssueEvent",
           "PullRequest",
           "Release",
           "Repository",
           "Review",
+          "Tag",
           "WorkflowRun",
           "reply"
         ]

@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, TypedDict
 
 from cayu.connectors.github._errors import (
     GitHubError,
@@ -44,6 +44,9 @@ _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/=+-]{0,199}")
 _MAX_DATA_CHARACTERS = 4_000
 #: The trailing marker of a body; a reader skips any version but its own.
 _TRAILING = re.compile(r"<!-- cayu-marker (v[0-9]+) (\S+)(?: (\{[^\n]*\}))? -->\Z")
+#: Any marker in a body: its data never holds ``-->`` (``-`` and ``>`` are escaped in it), so
+#: the first ``} -->`` ends it.
+_ANY = re.compile(r"<!-- cayu-marker (v[0-9]+) (\S+?)(?: (\{[^\n]*?\}))? -->")
 #: A JSON string as ``json.dumps`` writes it.
 _JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 #: What a string in a marker's data never holds as itself: with these escaped, nothing in the
@@ -116,7 +119,11 @@ class WrittenOnce:
     marker by the same login, from writers that raced: comments' ids, issues' numbers. They
     are reported, never deleted: that would be a second write, which a read-only or narrowly
     bound caller can't make. ``labelled`` is false when the issue lacks one of the ``labels``
-    asked for: GitHub drops labels the writer can't set, and people remove them."""
+    asked for, and ``assigned`` when it lacks one of the ``assignees``: GitHub drops labels the
+    writer can't set and people who can't be assigned, and people remove them.
+    ``assignment_error`` is the error that stopped a new issue's assignment, which leaves it
+    filed but not ``assigned``: the issue and its ``number`` stand, to be kept for ``known=``,
+    and assigning it is left to the caller to retry."""
 
     outcome: WriteOutcome
     id: int | None
@@ -124,6 +131,8 @@ class WrittenOnce:
     number: int | None = None
     duplicates: tuple[int, ...] = ()
     labelled: bool = True
+    assigned: bool = True
+    assignment_error: GitHubError | None = None
 
 
 #: Reads an application's earlier marker format from a body, while it moves to this one.
@@ -156,11 +165,32 @@ def marker_of(body: str) -> Marker | None:
     whitespace, such as the ``\\r\\n`` of a body edited on GitHub, is ignored."""
 
     found = _TRAILING.search(body.rstrip())
-    if found is None or found.group(1) != _VERSION:
+    return None if found is None else _marker(found)
+
+
+def markers_of(body: str) -> tuple[Marker, ...]:
+    """Every marker of this format in a body, in order, the trailing one included: for a body
+    that marks many things, such as one section per commit, each with its own ``Marker.text``.
+    A marker of another version, or one whose data isn't a JSON object, is skipped.
+
+    An earlier marker is as trustworthy as the text around it: read only a trusted author's
+    bodies (``trusted_markers`` tells which), and pass anything quoted into one through
+    ``plain_text``, which removes comment delimiters, so no one else's marker gets in."""
+
+    found = []
+    for matched in _ANY.finditer(body):
+        marker = _marker(matched)
+        if marker is not None:
+            found.append(marker)
+    return tuple(found)
+
+
+def _marker(matched: re.Match[str]) -> Marker | None:
+    if matched.group(1) != _VERSION:
         return None
     try:
-        data = json.loads(found.group(3)) if found.group(3) else {}
-        return Marker(found.group(2), data) if isinstance(data, dict) else None
+        data = json.loads(matched.group(3)) if matched.group(3) else {}
+        return Marker(matched.group(2), data) if isinstance(data, dict) else None
     except ValueError:
         return None
 
@@ -290,19 +320,26 @@ async def file_issue_once(
     *,
     login: str,
     labels: Iterable[str] = (),
+    assignees: Iterable[str] = (),
     known: int | None = None,
     max_pages: int = DEFAULT_MAX_PAGES,
     legacy: LegacyReader | None = None,
 ) -> WrittenOnce:
-    """File an issue once: ``body`` ending with ``marker``, labelled ``labels``.
+    """File an issue once: ``body`` ending with ``marker``, labelled ``labels`` and assigned to
+    ``assignees``.
 
     The issue is looked for first: the issues ``login`` opened, open or closed, through the
     issues listing filtered by creator (not the search API), with ``known`` (the number an
     earlier call answered, which the caller kept) and the one this client last filed read
     directly, as the listing may not show them yet; one deleted or moved is skipped. Of all
     those with ``marker.key``, the earliest is the one (``FOUND``), the others reported in
-    ``duplicates``; else the issue is filed (``CREATED``). Labels only tag a new issue: the lookup doesn't depend on them,
-    and ``labelled`` says whether the issue has them all. A listing that stopped at
+    ``duplicates``; else the issue is filed (``CREATED``). Labels and assignees only go on a
+    new issue: the lookup doesn't depend on them, and ``labelled`` and ``assigned`` say whether
+    the issue has them all. Assignees are added once it is filed, as GitHub fails a filing
+    naming one who can't be assigned (422) but leaves such a one out of an addition. An
+    assignment that fails never loses the filed issue: the issue is read again when the
+    assignment may have landed, and the answer is ``CREATED`` with its ``number``, ``assigned``
+    as read, and the failure in ``assignment_error`` when it isn't. A listing that stopped at
     ``max_pages`` without finding it raises ``GitHubLookupIncomplete``. A filing whose answer
     was lost is looked for again for about 20 seconds, never resent.
 
@@ -313,6 +350,7 @@ async def file_issue_once(
 
     trusted = await _trusted_login(gh, login)
     labels = tuple(labels)
+    assignees = tuple(assignees)
     path = f"/repos/{repository}/issues"
     target: _Target = (repository.lower(), None, marker.key)
     # GitHub filters by creator, a bot's login included; the author is checked again here.
@@ -329,9 +367,13 @@ async def file_issue_once(
         place = f"/{repository}/issues/{issue.get('number')}".lower()
         return _is_issue(issue) and str(issue.get("html_url") or "").lower().endswith(place)
 
-    def kept_all(issue: Mapping[str, Any]) -> bool:
-        kept = {label.get("name") for label in issue.get("labels") or [] if isinstance(label, dict)}
-        return kept.issuperset(labels)
+    def kept_all(issue: Mapping[str, Any]) -> _Kept:
+        return {
+            "labelled": _named(issue.get("labels"), "name").issuperset(labels),
+            "assigned": _named(issue.get("assignees"), "login").issuperset(
+                login.casefold() for login in assignees
+            ),
+        }
 
     async with _one_writer(gh, target):
         recalled = await _recalled(
@@ -349,7 +391,7 @@ async def file_issue_once(
         if found:
             first, duplicates = found[0], _ids(found[1:], "number")
             _remember(gh, target, first["number"])
-            return _written(WriteOutcome.FOUND, first, duplicates, labelled=kept_all(first))
+            return _written(WriteOutcome.FOUND, first, duplicates, **kept_all(first))
         _check_complete(complete, path, marker)
         issue: dict[str, object] = {"title": title, "body": with_marker(body, marker)}
         if labels:
@@ -358,7 +400,30 @@ async def file_issue_once(
         if written is None:
             return WrittenOnce(WriteOutcome.REFUSED, None, None)
         _remember(gh, target, written["number"])
-    return _written(WriteOutcome.CREATED, written, (), labelled=kept_all(written))
+        if not assignees:
+            return _written(WriteOutcome.CREATED, written, (), **kept_all(written))
+        filed = f"{path}/{written['number']}"
+        try:
+            written = await gh.post(f"{filed}/assignees", json={"assignees": list(assignees)})
+        except GitHubError as error:
+            written = await _reread(gh, filed, error) or written
+            kept = kept_all(written)
+            failed = None if kept["assigned"] else error
+            return _written(WriteOutcome.CREATED, written, (), **kept, assignment_error=failed)
+    return _written(WriteOutcome.CREATED, written, (), **kept_all(written))
+
+
+async def _reread(gh: GitHubClient, path: str, error: GitHubError) -> Mapping[str, Any] | None:
+    """The issue at ``path`` read again after ``error`` stopped a write to it that may have
+    landed (``ambiguous``); None when it can't have, or the read fails too."""
+
+    if not error.ambiguous:
+        return None
+    try:
+        issue = await gh.get(path)
+    except GitHubError:
+        return None
+    return issue if isinstance(issue, dict) else None
 
 
 @asynccontextmanager
@@ -494,12 +559,21 @@ def _check_complete(complete: bool, path: str, marker: Marker) -> None:
         )
 
 
+class _Kept(TypedDict):
+    """Whether a filed issue kept every label and assignee asked for."""
+
+    labelled: bool
+    assigned: bool
+
+
 def _written(
     outcome: WriteOutcome,
     item: Mapping[str, Any],
     duplicates: tuple[int, ...],
     *,
     labelled: bool = True,
+    assigned: bool = True,
+    assignment_error: GitHubError | None = None,
 ) -> WrittenOnce:
     number = item.get("number")
     return WrittenOnce(
@@ -509,7 +583,17 @@ def _written(
         number=number if isinstance(number, int) else None,
         duplicates=duplicates,
         labelled=labelled,
+        assigned=assigned,
+        assignment_error=assignment_error,
     )
+
+
+def _named(items: object, key: str) -> set[str]:
+    """The ``key`` of each object in a listing of labels or users; logins ignoring case."""
+
+    found: list[Any] = items if isinstance(items, list) else []
+    names = {item.get(key) for item in found if isinstance(item, dict)}
+    return {name.casefold() if key == "login" else name for name in names if isinstance(name, str)}
 
 
 def _ids(items: Iterable[Mapping[str, Any]], name: str) -> tuple[int, ...]:

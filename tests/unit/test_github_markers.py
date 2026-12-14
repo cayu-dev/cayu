@@ -100,6 +100,21 @@ def _filed(fake: FakeGitHub) -> list[Any]:
 # The format.
 
 
+def test_every_marker_of_a_body_is_read_in_order() -> None:
+    first = github.Marker("shepherd/commit/a1", {"note": "a --> b <!-- c"})
+    second = github.Marker("shepherd/commit/a2")
+    trailing = github.Marker("shepherd/unreleased", {"n": {"deep": [1]}})
+    body = github.with_marker(
+        f"### a1\n\n{first.text}\n\n### a2 {second.text} and more {first.text}\n"
+        "<!-- cayu-marker v2 later {} -->\n<!-- cayu-marker v1 broken [1] -->",
+        trailing,
+    )
+
+    assert github.markers_of(body) == (first, second, first, trailing)
+    assert github.marker_of(body) == trailing
+    assert github.markers_of("no markers") == ()
+
+
 def test_a_marker_is_a_hidden_comment_with_its_key_and_data() -> None:
     assert github.Marker("courier/digest/1").text == "<!-- cayu-marker v1 courier/digest/1 -->"
     marker = github.Marker("keeper/rerun", {"sha": "abc", "runs": [901, -2], "e": 1e-05})
@@ -550,6 +565,78 @@ def test_an_issue_filed_without_its_labels_is_found_and_says_so(fakes: Fakes) ->
     marked = github.with_marker("x", github.Marker("other"))
     fake.add_issue(REPO, body=marked, author=BOT, labels=[LABEL])
     assert _file(fake, "other").labelled is True
+
+
+def test_an_issue_is_filed_then_assigned_and_says_whom_github_left_out(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    fake.repository(REPO).permissions["octocat"] = "write"
+
+    filed = _file(fake, assignees=("octocat",))
+    assert (filed.outcome, filed.assigned) == (github.WriteOutcome.CREATED, True)
+    assert _filed(fake)[0].assignees == ["octocat"]
+    created, assigned = fake.writes()
+    assert "assignees" not in created.json()
+    assert (assigned.path, assigned.json()) == (
+        f"/repos/{REPO}/issues/{filed.number}/assignees",
+        {"assignees": ["octocat"]},
+    )
+    assert _file(fake, assignees=("OctoCat",)).assigned is True
+
+    # GitHub refuses a filing naming one who can't be assigned, and leaves such a one out of
+    # an assignment, as the fake does a non-collaborator.
+    dropped = _file(fake, "bot/finding/f2", assignees=("octocat", SOMEONE))
+    assert (dropped.outcome, dropped.assigned) == (github.WriteOutcome.CREATED, False)
+    assert _filed(fake)[1].assignees == ["octocat"]
+    again = _file(fake, "bot/finding/f2", assignees=("octocat", SOMEONE))
+    assert (again.outcome, again.assigned) == (github.WriteOutcome.FOUND, False)
+
+
+def test_a_failed_assignment_keeps_the_filed_issue_and_a_retry_files_no_duplicate(
+    fakes: Fakes,
+) -> None:
+    fake = fakes(BOT)
+    fake.repository(REPO).permissions["ana"] = "write"
+    fake.fail("POST", f"{ISSUES}/*/assignees", status=502)
+    # The assignment never landed: the re-read issue has no assignees.
+    filed = _file(fake, assignees=("ana",))
+    assert (filed.outcome, filed.assigned) == (github.WriteOutcome.CREATED, False)
+    assert isinstance(filed.assignment_error, github.GitHubUnavailable)
+    assert filed.number == _filed(fake)[0].number
+    assert _filed(fake)[0].assignees == []
+
+    # A fresh client, while the listing lags, finds the issue through ``known``.
+    fake.route("GET", r"issues$", lambda call, groups: reply(200, []))
+    again = _file(fake, assignees=("ana",), known=filed.number)
+    assert (again.outcome, again.number, again.assigned, again.assignment_error) == (
+        github.WriteOutcome.FOUND,
+        filed.number,
+        False,
+        None,
+    )
+    assert len(_filed(fake)) == 1
+
+
+def test_an_assignment_whose_answer_was_lost_is_read_back(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    fake.repository(REPO).permissions["ana"] = "write"
+
+    def assign_then_fail(call: Call, groups: Any) -> ConnectionResponse:
+        fake.repository(REPO).issues[int(groups[0])].assignees.append("ana")
+        return reply(502, {"message": "Bad gateway"})
+
+    fake.route("POST", r"issues/(\d+)/assignees$", assign_then_fail)
+    filed = _file(fake, assignees=("ana",))
+    assert (filed.outcome, filed.assigned, filed.assignment_error) == (
+        github.WriteOutcome.CREATED,
+        True,
+        None,
+    )
+
+
+def test_an_issue_filed_with_no_assignees_sends_none(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    assert _file(fake).assigned is True
+    assert "assignees" not in fake.writes()[0].json()
 
 
 def test_the_earliest_issue_is_found_whatever_its_labels(fakes: Fakes) -> None:

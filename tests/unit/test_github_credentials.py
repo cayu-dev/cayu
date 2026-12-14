@@ -124,7 +124,10 @@ def test_an_installation_token_is_minted_for_the_repository_and_reused() -> None
     assert _get(app) == {"token": "ghs_1"}
 
     [mint] = fake.made("POST", "/app/installations/42/access_tokens")
-    assert json.loads(mint.content) == {"repositories": ["widgets"], "permissions": PERMISSIONS}
+    assert json.loads(mint.content) == {
+        "repositories": ["widgets"],
+        "permissions": {**PERMISSIONS, "metadata": "read"},
+    }
     assert len(fake.made("GET", f"/repos/{REPO}/installation")) == 1
     calls = fake.made("GET", f"/repos/{REPO}/pulls")
     assert all("x-cayu-github-repository" not in call.headers for call in calls)
@@ -525,3 +528,142 @@ def test_a_failed_mint_before_a_write_says_it_wasnt_sent() -> None:
     with pytest.raises(github.GitHubUnavailable, match="didn't send POST") as raised:
         asyncio.run(github.GitHubClient(app).post(path, json={"body": "x"}))
     assert raised.value.ambiguous is False
+
+
+def test_a_narrowed_call_gets_a_token_of_its_own_with_only_its_permissions() -> None:
+    fake = FakeGitHub()
+    app = _app(fake)
+    gh = github.GitHubClient(app)
+    narrowed = gh.with_permissions({"issues": "write"})
+
+    asyncio.run(gh.get(f"/repos/{REPO}/pulls"))
+    asyncio.run(narrowed.get(f"/repos/{REPO}/pulls"))
+    asyncio.run(narrowed.get(f"/repos/{REPO}/pulls"))
+
+    mints = fake.made("POST", "/app/installations/42/access_tokens")
+    assert [json.loads(mint.content)["permissions"] for mint in mints] == [
+        {**PERMISSIONS, "metadata": "read"},
+        {"issues": "write", "metadata": "read"},
+    ]
+    calls = fake.made("GET", f"/repos/{REPO}/pulls")
+    assert [call.headers["authorization"] for call in calls] == [
+        "Bearer ghs_1",
+        "Bearer ghs_2",
+        "Bearer ghs_2",
+    ]
+    assert all(github.PERMISSIONS_HEADER not in call.headers for call in calls)
+    assert len(fake.made("GET", f"/repos/{REPO}/installation")) == 1
+
+
+def test_a_lower_level_of_a_held_permission_is_granted() -> None:
+    fake = FakeGitHub()
+    narrowed = github.GitHubClient(_app(fake)).with_permissions({"pull_requests": "read"})
+
+    asyncio.run(narrowed.get(f"/repos/{REPO}/pulls"))
+
+    [mint] = fake.made("POST", "/app/installations/42/access_tokens")
+    assert json.loads(mint.content)["permissions"] == {"pull_requests": "read", "metadata": "read"}
+
+
+def test_metadata_read_is_granted_though_the_slot_omits_it() -> None:
+    fake = FakeGitHub()
+    asked = {"issues": "write", "metadata": "read"}
+    narrowed = github.GitHubClient(_app(fake)).with_permissions(asked)
+
+    asyncio.run(narrowed.get(f"/repos/{REPO}/pulls"))
+
+    [mint] = fake.made("POST", "/app/installations/42/access_tokens")
+    assert json.loads(mint.content)["permissions"] == asked
+
+
+def test_asking_for_metadata_read_or_not_shares_one_token() -> None:
+    fake = FakeGitHub()
+    gh = github.GitHubClient(_app(fake))
+
+    asyncio.run(gh.with_permissions({"issues": "write"}).get(f"/repos/{REPO}/pulls"))
+    asyncio.run(
+        gh.with_permissions({"issues": "write", "metadata": "read"}).get(f"/repos/{REPO}/pulls")
+    )
+
+    [mint] = fake.made("POST", "/app/installations/42/access_tokens")
+    assert json.loads(mint.content)["permissions"] == {"issues": "write", "metadata": "read"}
+    calls = fake.made("GET", f"/repos/{REPO}/pulls")
+    assert [call.headers["authorization"] for call in calls] == ["Bearer ghs_1", "Bearer ghs_1"]
+
+
+@pytest.mark.parametrize(
+    "asked",
+    [
+        {"checks": "write"},
+        {"issues": "admin"},
+        {"issues": "write", "contents": "read"},
+        {"metadata": "write"},
+    ],
+)
+def test_a_call_asking_beyond_the_slots_permissions_is_refused_unsent(
+    asked: dict[str, str],
+) -> None:
+    fake = FakeGitHub()
+    narrowed = github.GitHubClient(_app(fake)).with_permissions(asked)
+
+    with pytest.raises(github.GitHubConnectionRefused) as refused:
+        asyncio.run(narrowed.post(f"/repos/{REPO}/issues", json={"title": "x"}))
+
+    assert refused.value.code == "scope_not_allowed"
+    assert not refused.value.ambiguous
+    assert fake.requests == []
+
+
+def test_an_unreadable_permissions_header_is_refused_unsent() -> None:
+    fake = FakeGitHub()
+
+    with pytest.raises(ConnectionCallError) as refused:
+        asyncio.run(
+            _app(fake).request(
+                "github",
+                "GET",
+                f"/repos/{REPO}/pulls",
+                headers={"x-cayu-github-repository": REPO, github.PERMISSIONS_HEADER: "issues"},
+            )
+        )
+
+    assert refused.value.code == "headers_invalid"
+    assert fake.requests == []
+
+
+def test_a_401_drops_only_the_narrowed_token_it_answered() -> None:
+    fake = FakeGitHub()
+    gh = github.GitHubClient(_app(fake))
+    asyncio.run(gh.get(f"/repos/{REPO}/pulls"))
+    narrowed = gh.with_permissions({"issues": "write"})
+
+    fake.refuse_tokens = 2
+    asyncio.run(narrowed.get(f"/repos/{REPO}/pulls"))
+    fake.refuse_tokens = 0
+    asyncio.run(gh.get(f"/repos/{REPO}/pulls"))
+
+    calls = fake.made("GET", f"/repos/{REPO}/pulls")
+    assert [call.headers["authorization"] for call in calls] == [
+        "Bearer ghs_1",
+        "Bearer ghs_2",
+        "Bearer ghs_3",
+        "Bearer ghs_1",
+    ]
+
+
+def test_a_token_slot_drops_the_permissions_header() -> None:
+    seen: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=[])
+
+    connections = github.token_connections("ghp_x", transport=httpx.MockTransport(handle))
+    narrowed = github.GitHubClient(connections).with_permissions({"checks": "write"})
+
+    asyncio.run(narrowed.get(f"/repos/{REPO}/pulls"))
+
+    [call] = seen
+    assert github.PERMISSIONS_HEADER not in call.headers
+    assert github.REPOSITORY_HEADER not in call.headers
+    assert call.headers["authorization"] == "Bearer ghp_x"

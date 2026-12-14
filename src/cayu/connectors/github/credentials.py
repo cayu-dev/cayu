@@ -29,15 +29,20 @@ from cayu.connections import (
 )
 from cayu.connectors.github._errors import GitHubAppNotInstalled, error_text, github_words
 from cayu.connectors.github.client import (
+    _ALWAYS_HELD,
     API_URL,
     API_VERSION,
     DEFAULT_SLOT,
     GRAPHQL_PATH,
     JSON_MEDIA_TYPE,
+    PERMISSIONS_HEADER,
     RATE_LIMIT_PATH,
     REPOSITORY_HEADER,
+    _checked_permissions,
     _checked_repository,
+    _grants,
     _LoopBound,
+    _parsed_permissions,
     _rate_limit,
 )
 
@@ -54,8 +59,9 @@ _JWT_LIFETIME_SECONDS = 540
 if TYPE_CHECKING:
     import httpx
 
-_LEVELS = frozenset({"read", "write", "admin"})
 _now = time.time
+#: The headers only the slot's host reads, never sent to GitHub.
+_HOST_HEADERS = frozenset({REPOSITORY_HEADER, PERMISSIONS_HEADER})
 
 
 def token_connections(
@@ -148,8 +154,9 @@ def connections_from_environment(
 
 
 class _TokenConnections(LocalConnections):
-    """A token's slot, dropping the repository header: GitHub never sees it. ``login`` is the
-    token's login, when its caller named it."""
+    """A token's slot, dropping the repository and permissions headers: GitHub never sees
+    them, and a token can't be narrowed. ``login`` is the token's login, when its caller named
+    it."""
 
     def __init__(
         self,
@@ -174,7 +181,7 @@ class _TokenConnections(LocalConnections):
         sent = {
             name: value
             for name, value in (headers or {}).items()
-            if name.lower() != REPOSITORY_HEADER
+            if name.lower() not in _HOST_HEADERS
         }
         return await super().request(slot, method, path, query=query, headers=sent, body=body)
 
@@ -185,6 +192,14 @@ class _Token:
     expires_at: float
 
 
+#: The permissions a token carries, as a key.
+_Permissions = tuple[tuple[str, str], ...]
+
+
+def _with_metadata(permissions: Mapping[str, str]) -> _Permissions:
+    return tuple(sorted({**_ALWAYS_HELD, **permissions}.items()))
+
+
 @dataclass
 class _Repository:
     #: The running event loop's lock, so a client outlives one loop.
@@ -192,7 +207,8 @@ class _Repository:
         default_factory=lambda: _LoopBound(asyncio.Lock), repr=False
     )
     installation: int | None = None
-    token: _Token | None = field(default=None, repr=False)
+    #: A token for each set of permissions calls asked for.
+    tokens: dict[_Permissions, _Token] = field(default_factory=dict, repr=False)
 
     def lock(self) -> asyncio.Lock:
         return self.locks.get()
@@ -209,7 +225,10 @@ class GitHubAppConnections:
     this client drops before sending. The installation and token are kept per repository, for
     at most ``MAX_CACHED_REPOSITORIES``; a token is minted once however many calls miss it at
     once, replaced ``TOKEN_REFRESH_SECONDS`` before it expires, and dropped and minted again
-    once when GitHub answers 401. It calls only a repository's own API
+    once when GitHub answers 401. A call naming fewer permissions in ``PERMISSIONS_HEADER``
+    (``GitHubClient.with_permissions``) gets a token of its own with only those; one naming a
+    permission beyond ``permissions`` is refused (``scope_not_allowed``) before it is sent. It
+    calls only a repository's own API
     (``/repos/{owner}/{name}/...``), ``/graphql`` and ``/rate_limit``, as Cayu Cloud's GitHub
     connector does; each names the repository whose token it uses. ``GitHubClient`` names none
     for ``/rate_limit`` yet, so it can't read that path through this slot.
@@ -276,6 +295,7 @@ class GitHubAppConnections:
                 code="path_not_allowed",
             )
         named = sent.pop(REPOSITORY_HEADER, None)
+        permissions = self._call_permissions(sent.pop(PERMISSIONS_HEADER, None))
         if named is None and path == RATE_LIMIT_PATH:
             raise ConnectionCallError(
                 f"A GitHub App slot answers {RATE_LIMIT_PATH} only for a repository named in "
@@ -283,22 +303,41 @@ class GitHubAppConnections:
                 code="path_not_allowed",
             )
         repository = self._repository(named, path)
-        token = await self._call_token(repository)
+        token = await self._call_token(repository, permissions)
         response = await self._send(method, path, query, sent, body, token)
         if response.status == 401:
             self._drop(repository, token)
             response = await self._send(
-                method, path, query, sent, body, await self._call_token(repository)
+                method, path, query, sent, body, await self._call_token(repository, permissions)
             )
         return response
 
-    async def _call_token(self, repository: str) -> str:
+    def _call_permissions(self, named: str | None) -> _Permissions:
+        """The permissions a call's token carries: the slot's, or the fewer it names, each with
+        ``metadata: read``, which GitHub gives every installation token, so asking for it or not
+        shares one token."""
+
+        if named is None:
+            return _with_metadata(self._permissions)
+        try:
+            asked = _parsed_permissions(named)
+        except ValueError as error:
+            raise ConnectionCallError(str(error), code="headers_invalid") from None
+        if not _grants(self._permissions, asked):
+            held = ", ".join(f"{name}:{level}" for name, level in sorted(self._permissions.items()))
+            raise ConnectionCallError(
+                f"The call asks for permissions beyond this slot's ({held}): {named}.",
+                code="scope_not_allowed",
+            )
+        return _with_metadata(asked)
+
+    async def _call_token(self, repository: str, permissions: _Permissions) -> str:
         """The call's token. Minting it happens before the call is sent (or after GitHub
         refused it unexecuted, 401): a failure that would read as one GitHub may have carried
         out is ``credential_unavailable``, which says it wasn't."""
 
         try:
-            return await self._token(repository)
+            return await self._token(repository, permissions)
         except ConnectionCallError as error:
             if not error.ambiguous:
                 raise
@@ -363,26 +402,29 @@ class GitHubAppConnections:
             body=body,
         )
 
-    async def _token(self, repository: str) -> str:
+    async def _token(self, repository: str, permissions: _Permissions) -> str:
         entry = self._entry(repository.lower())
         async with entry.lock():
-            if entry.token is not None and entry.token.expires_at - _now() > TOKEN_REFRESH_SECONDS:
-                return entry.token.value
+            held = entry.tokens.get(permissions)
+            if held is not None and held.expires_at - _now() > TOKEN_REFRESH_SECONDS:
+                return held.value
             cached = entry.installation
             installation = cached if cached is not None else await self._installation(repository)
             entry.installation = installation
             try:
-                entry.token = await self._mint(installation, repository)
+                token = await self._mint(installation, repository, permissions)
             except GitHubAppNotInstalled:
                 # The installation was removed, and perhaps the App installed again: look it
                 # up once more, unless it was just looked up.
                 entry.installation = None
+                entry.tokens.clear()
                 if cached is None:
                     raise
                 installation = await self._installation(repository)
                 entry.installation = installation
-                entry.token = await self._mint(installation, repository)
-            return entry.token.value
+                token = await self._mint(installation, repository, permissions)
+            entry.tokens[permissions] = token
+            return token.value
 
     def _entry(self, key: str) -> _Repository:
         entry = self._entries.get(key)
@@ -402,9 +444,12 @@ class GitHubAppConnections:
         call already replaced it."""
 
         entry = self._entries.get(repository.lower())
-        if entry is not None and entry.token is not None and entry.token.value == token:
-            entry.token = None
-            entry.installation = None
+        if entry is None:
+            return
+        for permissions, held in list(entry.tokens.items()):
+            if held.value == token:
+                del entry.tokens[permissions]
+                entry.installation = None
 
     async def _installation(self, repository: str) -> int:
         path = f"/repos/{repository}/installation"
@@ -416,12 +461,12 @@ class GitHubAppConnections:
             raise _app_failure(response, f"the App's installation on {repository}")
         return installation
 
-    async def _mint(self, installation: int, repository: str) -> _Token:
+    async def _mint(self, installation: int, repository: str, permissions: _Permissions) -> _Token:
         path = f"/app/installations/{installation}/access_tokens"
         response = await self._as_app(
             "POST",
             path,
-            {"repositories": [repository.split("/")[1]], "permissions": self._permissions},
+            {"repositories": [repository.split("/")[1]], "permissions": dict(permissions)},
         )
         if response.status == 404:
             raise _not_installed(response, self._app_id, repository, "POST", path)
@@ -474,20 +519,6 @@ def _private_key(text: str) -> rsa.RSAPrivateKey:
     if not isinstance(key, rsa.RSAPrivateKey):
         raise ValueError("The GitHub App private key isn't an RSA key.")
     return key
-
-
-def _checked_permissions(permissions: Mapping[str, str]) -> dict[str, str]:
-    """The App permissions an installation token carries; never empty, which would mean all
-    of the installation's."""
-
-    if not permissions:
-        raise ValueError("Name the App permissions the slot's tokens carry.")
-    checked = {}
-    for name, level in permissions.items():
-        if not name.replace("_", "").isalpha() or not name.islower() or level not in _LEVELS:
-            raise ValueError(f"An App permission is a name and read, write or admin: {name!r}.")
-        checked[name] = level
-    return checked
 
 
 def _json_field(response: ConnectionResponse, name: str) -> object:

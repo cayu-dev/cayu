@@ -376,17 +376,18 @@ client writes as: an App's `<slug>[bot]`, or a token's owner (`GET /user`). An i
 token, such as GitHub Actions' `GITHUB_TOKEN`, is no user's: name its login,
 `token_connections(token, login="github-actions[bot]")`.
 
-- **Calls.** `request(method, path)` answers GitHub's response; `get`, `post`, `put`, `patch`
-  and `delete` its JSON; `text(path)` a raw file or a job's log. Paths start with `/` and are
-  percent-encoded where needed (a branch keeps its `/`; a `%` is literal unless it starts an
-  escape such as `%2F`). A `/`, `?` or `#` inside one segment, as in a label named
-  `area/runtime` (`/repos/o/r/labels/area%2Fruntime`) or a file named `C#.md`, goes out
-  encoded; a dot or empty segment, also once decoded, a backslash or NUL, raw or encoded, and
-  a raw `?` or `#` are refused as `path_invalid` before anything is sent. Cayu Cloud's GitHub
-  connector accepts the same paths. A call under `/repos/{owner}/{name}/`, or `graphql(...,
-  repository=)`, names its repository in the `x-cayu-github-repository` header. The slot's
-  host uses it to pick the credential and drops it, so GitHub never sees it:
-  `token_connections`, `app_connections` and Cayu Cloud's GitHub connector all do.
+- **Calls.** `request(method, path)` answers GitHub's response; `get`, `post`, `put`, `patch` and
+  `delete` its JSON; `text(path)` a raw file or a job's log, decoded. A file's or blob's bytes as
+  they are come in the `body` of `request("GET", path, accept=RAW_MEDIA_TYPE)`. Paths start with
+  `/` and are percent-encoded where needed (a branch keeps its `/`; a `%` is literal unless it
+  starts an escape such as `%2F`). A `/`, `?` or `#` inside one segment, as in a label named
+  `area/runtime` (`/repos/o/r/labels/area%2Fruntime`) or a file named `C#.md`, goes out encoded; a
+  dot or empty segment, also once decoded, a backslash or NUL, raw or encoded, and a raw `?` or
+  `#` are refused as `path_invalid` before anything is sent. Cayu Cloud's GitHub connector accepts
+  the same paths. A call under `/repos/{owner}/{name}/`, or `graphql(..., repository=)`, names its
+  repository in the `x-cayu-github-repository` header. The slot's host uses it to pick the
+  credential and drops it, so GitHub never sees it: `token_connections`, `app_connections` and
+  Cayu Cloud's GitHub connector all do.
 - **Pages.** `list(path)` follows GitHub's next-page links, 100 items a page, and answers
   `Page(items, complete)`: `complete` is false when `max_pages` (default 50) or
   `keep_going(page_items)` stopped it early. `paginate(path)` yields the items one by one.
@@ -421,6 +422,17 @@ token, such as GitHub Actions' `GITHUB_TOKEN`, is no user's: name its login,
   by path. A null `repository` raises `GitHubNotFound`, unless `accept` took its
   `NOT_FOUND`. GitHub Enterprise Server's GraphQL API (`/api/graphql`) isn't reachable through
   a slot rooted at `/api/v3` yet.
+- **Narrower permissions.** `gh.with_permissions({"checks": "write", "metadata": "read"})` is a
+  view of the client whose calls each ask for a token with only those permissions, named in
+  the `x-cayu-github-permissions` header (`PERMISSIONS_HEADER`), so a permission the
+  installation lacks fails only the calls that ask for it, such as one check run, rather than
+  every call of the slot. An App slot mints such a call's token with exactly those (and keeps
+  it apart from the slot's own) and refuses one asking beyond its `permissions` as
+  `scope_not_allowed`, unsent (`metadata: read` counts as held, as GitHub gives it to every
+  installation token); a token slot drops the header and sends its token as it is, as a
+  token can't be narrowed. The view shares the client's cap on calls, its login and its
+  write-once state, and a read-only client's view stays read-only. A view of a narrowed view
+  only narrows further: asking beyond it raises `ValueError`.
 - **Read-only mode.** `GitHubClient(..., read_only=True)` or `read_only_view()` refuses every
   method but `GET` and `HEAD`, and any GraphQL document with a `mutation`, before it leaves,
   and lists each in `refused` for a dry run's report. For a hard guarantee, bind a second slot
@@ -449,6 +461,9 @@ installed on; a GitHub App binding needs at least one. Each call carries an inst
 minted for its one repository with exactly the binding's scopes, so the binding, not
 `connections_from_environment(permissions=...)`, decides what the slot may do; a call to a
 repository the binding doesn't name is refused (`path_not_allowed`) before it is sent.
+Cayu Cloud's broker doesn't narrow by `x-cayu-github-permissions` yet: a call from
+`with_permissions` carries the binding's scopes there, so an installation missing one of them
+fails every call; bind such a call's permission on a slot of its own until it does.
 `await gh.login()` reads the slot's account from the broker's listing, the App's
 `<slug>[bot]`; a Cayu Cloud that lists no account for the slot raises `ValueError`, and an
 unbound slot `GitHubConnectionRefused` (`connection_unbound`). A client reads its slot once:
@@ -466,14 +481,16 @@ redirect comes back as GitHub sent it: `request("GET", path, redirect="return")`
 `read_pull(gh, repository, number)` answers one pull request as a `PullRequestFacts` record,
 through REST `GET`s and one GraphQL query, so a read-only client reads it: state (`open`,
 `closed`, `merged`), draft, labels, author, base, head branch and commit and when it was
-committed, its people and times, `behind_by` and `ahead_by` (GraphQL's compare of the base with
-`refs/pull/N/head`, which carries no files and works for a fork; left out with a gap if that
-ref has moved off the record's head), `mergeable` and GitHub's
-`mergeable_state`, `checks`, `reviews` (every one, oldest first) and `comments`
-(`comments=False` skips them). `latest_reviews` is each reviewer's standing review as GitHub
-decides it: their latest approval, request for changes or dismissal; a later comment-only
-review leaves it standing. `list_pulls(gh, repository, states=..., updated_since=...)` answers
-many through GraphQL, 20 a page, as the same record without `behind_by`, `ahead_by`, comments,
+committed, its description (`body`), the repository its head is in (`head_repository`, a fork's
+`owner/name`, empty once the fork is deleted), the repository's `default_branch` and whether it is
+`private` (an internal one is), its people and times, `behind_by` and `ahead_by` (GraphQL's
+compare of the base with `refs/pull/N/head`, which carries no files and works for a fork; left out
+with a gap if that ref has moved off the record's head), `mergeable` and GitHub's
+`mergeable_state`, `checks`, `reviews` (every one, oldest first) and `comments` (`comments=False`
+skips them). `latest_reviews` is each reviewer's standing review as GitHub decides it: their
+latest approval, request for changes or dismissal; a later comment-only review leaves it standing.
+`list_pulls(gh, repository, states=..., updated_since=...)` answers many through GraphQL, 20 a
+page, as the same record without `behind_by`, `ahead_by`, comments, descriptions (`body` is None),
 review bodies, check summaries, workflow names or run attempts; `PullRequestList.complete` is
 false when `max_pages` (10) stopped it.
 
@@ -527,14 +544,17 @@ written = await github.comment_once(gh, repo, 42, text, marker, login=await gh.l
   never the marker.
 - **Trust.** Only writes whose author is `login` are read, and only their trailing marker:
   `marker_of(body)` reads it, and `trusted_markers(comments, login=...)` reads a pull request's
-  `PullComment`s. Marker text anyone else wrote, or quoted earlier in a trusted body, counts
+  `PullComment`s. A body that marks many things, such as one section per commit, puts each
+  `Marker.text` where it belongs, and `markers_of(body)` reads them all in order, the trailing one
+  included; read it only from a trusted author's body, with anything quoted into that body passed
+  through `plain_text`. Marker text anyone else wrote, or quoted earlier in a trusted body, counts
   for nothing. Take `login` from `await gh.login()`, never by hand: an App's is `<slug>[bot]`,
-  which no user can be named, while a user can be named the bare slug, so an App slot, local or
-  a Cayu Cloud `github-app` binding, refuses any login but the App's own `[bot]`. With a token,
+  which no user can be named, while a user can be named the bare slug, so an App slot, local or a
+  Cayu Cloud `github-app` binding, refuses any login but the App's own `[bot]`. With a token,
   `login` is a person's, and their own hand-written comments are trusted too. Trust is the
-  author's: a maintainer who edits the App's comment can change or remove its marker, and
-  what they leave is read as written. `legacy=` reads an application's earlier format while
-  it moves to this one.
+  author's: a maintainer who edits the App's comment can change or remove its marker, and what
+  they leave is read as written. `legacy=` reads an application's earlier format while it moves to
+  this one.
 - **Lookups.** Comments come from the thread's listing, and issues from the repository's
   issues listing filtered to those `login` created, open and closed, the author checked again
   on each. As the listing may not show a new write yet, a call also reads directly the write
@@ -542,8 +562,13 @@ written = await github.comment_once(gh, repo, 42, text, marker, login=await gh.l
   answered) and the one this client last made for the marker; each counts when it is still
   there (not deleted or moved to another repository), `login`'s, with the key. Of all the
   matches, the earliest is taken, whatever its labels, and the rest are `duplicates`. `labels` only tag a new
-  issue; `labelled` says whether the issue found or filed has them all (GitHub drops labels
-  the writer can't set). `since=` reads only comments updated since then, so use it only when
+  issue, and `assignees=` assign it once filed; `labelled` and `assigned` say whether the
+  issue found or filed has them all (GitHub drops labels the writer can't set, and leaves out
+  of an assignment people who can't be assigned, where it would refuse the filing with
+  422). An assignment that fails never loses the issue just filed: the call answers `created`
+  with its `number`, re-reading the issue when the assignment may have landed, and when it
+  isn't `assigned`, `assignment_error` holds the failure, for the caller to keep the `number`
+  for `known=` and retry the assignment. `since=` reads only comments updated since then, so use it only when
   the marked comment can't be older, as for a key naming its own day. A listing that reaches
   `max_pages` (50) without finding the marker raises `GitHubLookupIncomplete` and writes
   nothing. A found comment is left, or with `update=True` edited in place when its body
@@ -576,8 +601,8 @@ read-only mode, without GitHub or the network:
 ```python
 from cayu.connectors.github import GitHubClient
 from cayu.connectors.github.testing import (
-    Call, CheckRun, Comment, CommitStatus, FakeGitHub, Issue, PullRequest, Release, Repository,
-    Review, WorkflowRun, reply,
+    Branch, Call, ChangedFile, CheckRun, Comment, Commit, CommitStatus, FakeGitHub, Issue,
+    IssueEvent, PullRequest, Release, Repository, Review, Tag, WorkflowRun, reply,
 )
 
 fake = FakeGitHub(login="my-agent[bot]")
@@ -591,18 +616,48 @@ assert not fake.unanswered
 ```
 
 - **Data.** `add_repository`, `add_pull`, `add_issue`, `add_comment`, `add_review`,
-  `add_workflow_run`, `add_check_run`, `add_status`, `add_release` and `set_log` answer plain
-  objects (`Repository`, `PullRequest`, `Issue`, ...) a test may change, such as a pull's `head_sha`
-  after a push. Pulls and issues share their numbers; owner and name match ignoring case. A pull
-  answers `mergeable: null` on its first `mergeable_unknown_reads` reads, and
-  `mergeable_state: "behind"` only with `requires_up_to_date=True`, as under branch protection.
-  Logins ending in `[bot]` are bots.
-- **Routes.** Pulls (list, read, merge, update-branch, reviews), compare, a commit, a commit's
-  check runs and combined status, workflow runs (listed or read one by one) and their reruns, a job's log (a 302 to a download the fake serves
-  through `download_transport`, which `GitHubClient` takes from it), issues (list, create, read,
-  edit), comments (list an issue's with `since`, or a repository's sorted newest or oldest
-  first, create, read, edit), labels, releases and a
-  collaborator's permission. Listings page with GitHub's next-page links, `page_size` items a
+  `add_workflow_run`, `add_check_run`, `add_status`, `add_release`, `add_commit`, `add_branch`,
+  `add_tag`, `add_blob`, `add_event`, `set_file` and `set_log` answer plain objects
+  (`Repository`, `PullRequest`, `Issue`, `Commit`, `Branch`, ...) a test may change, such as a
+  pull's `head_sha` after a push or a branch's `commits`. Pulls and issues share their numbers;
+  owner and name match ignoring case. `add_workflow_run` and `add_check_run` take an `id`
+  (no object's id is given twice; `new_id()` makes one). A pull answers `mergeable: null` on its
+  first `mergeable_unknown_reads` reads, and `mergeable_state: "behind"` only with
+  `requires_up_to_date=True`, as under branch protection, when its compare with its base
+  branch counts it behind. Its payload carries `base.sha` (its
+  `base_sha`, else the base branch's head), the repository's `default_branch`, `private` and
+  `visibility` (`internal=True` reads as a private `internal` one), and the head's repository:
+  `head_repository` names a fork, null with `head_repository_deleted=True` as once a fork is
+  deleted. Its `files` are its `ChangedFile`s. Logins ending in `[bot]` are bots.
+- **History.** Each commit has its parents (a merge has two), and history is walked from a
+  commit by them, newest first by commit date, as `git log` lists it. A `Branch`'s list of
+  commits, newest first, is its first-parent history: on one, a commit's first parent is the
+  next commit on the list (the default branch's list read first), followed by its own
+  `parents` after the first (a merge's); off every list, or last on its list, a `Commit`'s
+  parents are its own. A parent the fake knows nothing else of (not stored, on a branch, or a
+  pull's, tag's, check's or status's commit), such as a placeholder, ends the history there. `add_commit(repository, branch=...)` moves the branch to a new commit
+  with the old head as its parent, or, given other `parents`, to the commit's own history. A pull's head branch, the
+  default branch and a pull's base read as branches too, at a made-up commit when the test gave
+  none, which reads like any other. A compare `base...head` of two commits the test placed in
+  the history (stored, on a branch's list, or a stored commit's parent) is GitHub's three-dot
+  compare: `merge_base_commit` is the best common ancestor (the newest by date when there are
+  several), `ahead_by` counts the commits only the head reaches, listed oldest first,
+  `behind_by` those only the base reaches, and histories with no common ancestor are 404. Any
+  other compare, such as one with a pull's head of no branch, reads the
+  pull's `behind_by` and `ahead_by`. Every route counts a pull this one way: its compare, its
+  `mergeable_state`, its merge and update-branch, and `read_pull`. A known commit's sha reads
+  as that commit on every route, even after its branch moves elsewhere; only a branch's or
+  tag's name reads as the commit it is at. Tags list newest added first. A file is read at the ref `set_file` gave, raw
+  with `RAW_MEDIA_TYPE` or as base64 JSON, as a blob is (`add_blob` answers git's sha).
+- **Routes.** The repository itself, pulls (list, read, edit, files, merge, update-branch,
+  reviews), compare, commits (a branch's, one with its files, its git object, its pull
+  requests, its check runs and combined status), branches, a branch's ref and its deletion,
+  tags, file contents, blobs, check runs (created by the fake's App), workflow runs (listed or
+  read one by one) and their reruns, a job's log (a 302 to a download the fake serves through
+  `download_transport`, which `GitHubClient` takes from it), issues (list, create, read, edit,
+  events, assign and unassign), comments (list an issue's with `since`, or a repository's
+  sorted newest or oldest first, create, read, edit), labels, releases and a collaborator's
+  permission. Listings page with GitHub's next-page links, `page_size` items a
   page at most. `listing_lag` leaves a new issue or comment out of listings until it is that
   old by `clock`, as GitHub's listings show one seconds late; a direct read finds it at once.
 - **Nothing guessed.** A route, query filter, write body field or GraphQL operation the fake
@@ -610,31 +665,41 @@ assert not fake.unanswered
   an application may catch the error. `route(method, pattern, handler)` adds a repository route,
   answered with `reply(status, body)` from the `Call`.
 - **Writes take effect** as GitHub's do, by `login`: a comment or issue appears with its id,
-  `html_url` and time; labels change; an issue closes; a merge closes the pull; an
-  update-branch is accepted with 202, head unchanged; a rerun bumps `run_attempt` and queues new
+  `html_url` and time; labels change, each change a `labeled` or `unlabeled` event; only a
+  collaborator is assigned, matched ignoring case: assigning anyone else leaves them out
+  silently, and filing an issue naming them is refused 422, as on GitHub; an issue closes; a
+  merge closes the pull and lands a `Commit` with its `commit_title` and `commit_message`
+  (else `"<title> (#N)"` for a squash, GitHub's default) on top of its base `Branch`, the
+  base's old head its parent, and for a merge commit the pull's head its second; the commits GitHub makes carry the accounts that made them, the REST API's top-level `author` and `committer` (`author_login` and `committer_login` on a `Commit`, which a test may set too); a deleted branch is in `deleted_branches`, and its commits keep their parents, as the fake records each branch's list of commits in `Repository.first_parents`; a check run is the fake's App's, in its check suite on the
+  commit, with its `details_url` and `external_id`, completed when it has a conclusion, and replaces its earlier one of the same name in the
+  latest listing (a login without `[bot]` is refused 403, as only an App creates check runs); an
+  update-branch is accepted with 202, head unchanged until `finish_update` merges the base in
+  as GitHub later does: a merge commit by `login`, the old head its first parent and the base's
+  head its second, becomes the pull's head and its branch's; a rerun bumps `run_attempt` and queues new
   check runs for the jobs it reruns (those it replaced are listed only with `filter=all`), which
   `finish_run` completes. Refusals answer GitHub's status, text and order, as checked against
-  GitHub, with its `documentation_url` and `status` in the body: a merge of a draft, a closed
-  pull or one with conflicts (405), and one behind under `requires_up_to_date` (405; its text
-  is unverified), then at a stale `sha` (409); an update-branch at a stale
-  `expected_head_sha`, then of a closed or conflicting pull, then of one that isn't behind (422);
-  a rerun of a run still going, or of failed jobs when none failed (403). A collaborator's
-  permission is set on the repository; anyone else's is `read` on a public repository and
-  `none` on a private one, and a login that isn't a user (in `users`, a collaborator or an
-  author) is 404. A closed pull's `mergeable` reads null.
+  GitHub, with its `documentation_url` and `status` in the body: a merge of a draft, a closed pull
+  or one with conflicts (405), and one behind under `requires_up_to_date` (405; its text is
+  unverified), then at a stale `sha` (409); an update-branch at a stale `expected_head_sha`, then
+  of a closed or conflicting pull, then of one that isn't behind (422); a rerun of a run still
+  going, or of failed jobs when none failed (403). A collaborator's permission is set on the
+  repository; anyone else's is `read` on a public repository and `none` on a private one, and a
+  login that isn't a user (in `users`, a collaborator or an author) is 404. A closed pull's
+  `mergeable` reads null.
 - **Failures.** `fail(method, path_glob, status=, body=, headers=, times=)`,
   `rate_limit(..., retry_after=, secondary=)` (reset in wall-clock time, as GitHub's) and
   `refuse(code, ...)` (the slot's host: `upstream_failed` for no answer, or a refusal such as
   `scope_not_allowed`) answer the next matching calls; the first fault set up that matches
   answers.
 - **Recording.** `requests` holds every `Call`, with its query, headers (the repository header
-  included) and body; `writes()` the ones that would change GitHub. A call whose repository
+  included) and body, and `permissions`, what `with_permissions` narrowed it to; `writes()` the
+  ones that would change GitHub. A call whose repository
   header doesn't name its repository is refused, as Cayu Cloud's connector refuses it.
 - **GraphQL.** There is no GraphQL engine: `on_graphql(name, answer)` answers the operation
   named `name` (the document's first definition, so not one that starts with a `fragment`) with
   `answer(variables, repository)`, the whole answer with its `data` and `errors`. The fake
-  answers `read_pull`'s `PullRequestCompare` query itself, from the pulls' `behind_by` and
-  `ahead_by`, resolving a branch but not a pull request's `refs/pull/N/head`, as GitHub's
+  answers `read_pull`'s `PullRequestCompare` query itself, counted as the REST compare,
+  resolving a branch but not a pull request's `refs/pull/N/head`, as GitHub's
   GraphQL doesn't; `read_pull` reads the rest from the fake's routes, and `list_pulls` reads its
   `PullRequestFacts` query's answer.
 

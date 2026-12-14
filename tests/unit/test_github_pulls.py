@@ -14,6 +14,7 @@ from tests.connector_broker_support import Answer, FakeBroker, Refusal, Sent
 from cayu.connectors import github
 from cayu.connectors.github import pulls as pulls_module
 from cayu.connectors.github.pulls import CheckState, PullCheck, PullChecks
+from cayu.connectors.github.testing import FakeGitHub
 
 REPO = "acme/widgets"
 SHA = "a" * 40
@@ -268,6 +269,39 @@ def test_a_read_only_client_reads_a_whole_pull() -> None:
     assert facts.number == 7 and gh.refused == ()
 
 
+def test_read_pull_answers_the_description_fork_and_repository_with_no_extra_read() -> None:
+    fake = FakeGitHub()
+    fake.add_repository(REPO, default_branch="trunk", private=False)
+    fake.add_pull(REPO, 7, body="Adds widgets.", base="trunk", head_repository="ana/widgets")
+    fake.add_pull(REPO, 8)
+
+    gh = fake.client()
+    forked = asyncio.run(github.read_pull(gh, REPO, 7))
+    own = asyncio.run(github.read_pull(gh, REPO, 8, comments=False))
+
+    assert (forked.body, forked.head_repository) == ("Adds widgets.", "ana/widgets")
+    assert (forked.default_branch, forked.private) == ("trunk", False)
+    assert (own.body, own.head_repository) == ("", REPO)
+    assert [call.path for call in fake.requests].count(f"{ROOT}/pulls/7") == 1
+    assert not fake.unanswered
+
+
+def test_read_pull_answers_a_deleted_fork_and_an_internal_repository() -> None:
+    fake = FakeGitHub()
+    fake.add_repository(REPO, private=False, internal=True)
+    fake.add_pull(REPO, 7, head_repository="ana/widgets", head_repository_deleted=True)
+
+    pull = asyncio.run(github.read_pull(fake.client(), REPO, 7, comments=False))
+
+    assert (pull.head_repository, pull.private) == ("", True)
+    assert not fake.unanswered
+
+
+def test_a_payload_without_them_leaves_the_repository_facts_unknown() -> None:
+    pull = _read(_rest(_routes()))
+    assert (pull.head_repository, pull.default_branch, pull.private) == ("", "", None)
+
+
 def test_unknown_mergeability_is_read_again_once_after_the_wait(waits: list[float]) -> None:
     answers = iter([_pull(mergeable=None, mergeable_state="unknown"), _pull()])
     broker = _rest(_routes(**{f"{ROOT}/pulls/7": lambda _: Answer(body=next(answers))}))
@@ -337,6 +371,23 @@ def test_a_fact_this_credential_cant_read_is_a_gap_and_the_rest_stands() -> None
     assert not facts.checks.complete
     assert facts.checks.state is CheckState.UNKNOWN
     assert facts.head_committed_at == _when(11, 8)
+
+
+def test_checks_refused_on_both_routes_leave_one_checks_gap() -> None:
+    denied = Answer(status=403, body={"message": FORBIDDEN_CHECK})
+    routes = _routes(
+        **{
+            f"{ROOT}/actions/runs": denied,
+            f"{ROOT}/commits/{SHA}/status": denied,
+            f"{ROOT}/commits/{SHA}/check-runs": denied,
+        }
+    )
+    facts = _read(_rest(routes))
+
+    assert [gap.fact for gap in facts.gaps] == ["checks", "workflow_runs"]
+    checks = facts.gaps[0].reason
+    assert "/check-runs:" in checks and "/status:" in checks
+    assert facts.checks.state is CheckState.UNKNOWN
 
 
 def test_a_failure_stands_when_some_checks_were_not_read() -> None:
@@ -644,6 +695,19 @@ def test_list_pulls_reads_open_pulls_with_bot_logins_as_rest_writes_them() -> No
     assert "summary" not in query["query"] and "workflow {" not in query["query"]
     assert "states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED]" in query["query"]
     assert query["variables"]["owner"] == "acme" and query["variables"]["name"] == "widgets"
+
+
+def test_list_pulls_reads_forks_and_the_repository_but_no_description() -> None:
+    page = _page([_node(7, headRepository={"nameWithOwner": "ana/widgets"}), _node(8)])
+    page["repository"].update(isPrivate=True, defaultBranchRef={"name": "trunk"})
+    forked, own = _list(_graphql([{"data": page}])).pulls
+
+    assert (forked.head_repository, forked.default_branch, forked.private) == (
+        "ana/widgets",
+        "trunk",
+        True,
+    )
+    assert (own.head_repository, own.body) == ("", None)
 
 
 def test_one_forbidden_check_run_leaves_only_that_pulls_checks_unknown() -> None:

@@ -5,6 +5,7 @@ repository header and GraphQL answers."""
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -14,7 +15,7 @@ import pytest
 
 from cayu.connections import ConnectionCallError, ConnectionResponse
 from cayu.connectors import github
-from cayu.connectors.github import REPOSITORY_HEADER
+from cayu.connectors.github import REPOSITORY_HEADER, testing
 from cayu.connectors.github import client as client_module
 from cayu.connectors.github import pulls as github_pulls
 from cayu.connectors.github.testing import Call, FakeGitHub, reply
@@ -243,21 +244,32 @@ def test_a_merge_at_a_stale_head_is_refused_and_one_at_the_head_merges() -> None
     assert again.value.status == 405
 
 
-def test_a_branch_update_checks_the_expected_head_and_leaves_it() -> None:
+def test_a_branch_update_checks_the_expected_head_and_github_merges_the_base_in_later() -> None:
     fake = _fake()
     pull = fake.add_pull(REPO, 7, behind_by=3)
+    before = pull.head_sha
     gh = fake.client()
     path = f"/repos/{REPO}/pulls/7/update-branch"
 
     with pytest.raises(github.GitHubConflict) as stale:
         run(gh.put(path, json={"expected_head_sha": "0" * 40}))
-    accepted = run(gh.request("PUT", path, json={"expected_head_sha": pull.head_sha}))
-    behind = run(gh.get(f"/repos/{REPO}/compare/main...{pull.head_sha}"))
+    accepted = run(gh.request("PUT", path, json={"expected_head_sha": before}))
+    unchanged = run(gh.get(f"/repos/{REPO}/pulls/7"))["head"]["sha"]
+    still_behind = run(gh.get(f"/repos/{REPO}/compare/main...{before}"))["behind_by"]
+    fake.finish_update(REPO, 7)
+    head = run(gh.get(f"/repos/{REPO}/pulls/7"))["head"]["sha"]
+    merged = run(gh.get(f"/repos/{REPO}/git/commits/{head}"))
+    compared = run(gh.get(f"/repos/{REPO}/compare/main...{head}"))
 
     assert stale.value.status == 422
     assert accepted.status == 202
-    assert run(gh.get(f"/repos/{REPO}/pulls/7"))["head"]["sha"] == pull.head_sha
-    assert behind["behind_by"] == 3
+    assert (unchanged, still_behind) == (before, 3)
+    assert head == pull.head_sha != before
+    base_tip = run(gh.get(f"/repos/{REPO}/branches/main"))["commit"]["sha"]
+    assert [parent["sha"] for parent in merged["parents"]] == [before, base_tip]
+    assert merged["author"]["name"] == BOT
+    assert (compared["behind_by"], compared["status"]) == (0, "ahead")
+    assert run(gh.get(f"/repos/{REPO}/branches/change-7"))["commit"]["sha"] == head
 
 
 @pytest.mark.parametrize(
@@ -850,3 +862,841 @@ def test_the_pull_request_listing_reads_its_answer_from_on_graphql() -> None:
         (7, "acme-agent[bot]", ("ready",))
     ]
     assert not fake.unanswered
+
+
+# A repository's own data: commits, branches, tags, files, check runs it is sent.
+
+
+def test_a_repository_reads_with_its_default_branch_and_visibility() -> None:
+    fake = _fake()
+    fake.add_repository("acme/public", default_branch="trunk", private=False)
+    fake.add_repository("acme/inner", private=False, internal=True)
+
+    gh = fake.client()
+    widgets, public = run(gh.get(f"/repos/{REPO}")), run(gh.get("/repos/acme/public"))
+    inner = run(gh.get("/repos/acme/inner"))
+
+    assert (widgets["default_branch"], widgets["private"], widgets["visibility"]) == (
+        "main",
+        True,
+        "private",
+    )
+    assert (public["full_name"], public["default_branch"], public["private"]) == (
+        "acme/public",
+        "trunk",
+        False,
+    )
+    assert (public["visibility"], inner["private"], inner["visibility"]) == (
+        "public",
+        True,
+        "internal",
+    )
+
+
+def test_a_pull_names_its_base_commit_repository_and_fork() -> None:
+    fake = _fake()
+    fake.add_branch(REPO, "main", ["c2" * 20, "c1" * 20])
+    fake.add_pull(REPO, 7, head_ref="fix", head_repository="ana/widgets")
+    fake.add_pull(REPO, 8, base="release", base_sha="b" * 40)
+    fake.add_pull(REPO, 9, head_repository="gone/widgets", head_repository_deleted=True)
+    gh = fake.client()
+
+    forked, own = run(gh.get(f"/repos/{REPO}/pulls/7")), run(gh.get(f"/repos/{REPO}/pulls/8"))
+    assert run(gh.get(f"/repos/{REPO}/pulls/9"))["head"]["repo"] is None
+
+    assert forked["base"]["sha"] == "c2" * 20 and own["base"]["sha"] == "b" * 40
+    assert forked["base"]["repo"]["default_branch"] == "main"
+    assert forked["base"]["repo"]["private"] is True
+    assert forked["head"]["repo"] == {"full_name": "ana/widgets", "fork": True}
+    assert own["head"]["repo"] == {"full_name": REPO, "fork": False}
+    by_fork = run(gh.list(f"/repos/{REPO}/pulls", query={"head": "ana:fix"}))
+    by_own = run(gh.list(f"/repos/{REPO}/pulls", query={"head": "acme:fix"}))
+    assert [pull["number"] for pull in by_fork.items] == [7] and by_own.items == ()
+
+
+def test_a_pulls_files_are_listed_and_its_base_title_and_state_changed() -> None:
+    fake = _fake(page_size=1)
+    pull = fake.add_pull(REPO, 7)
+    pull.files = [
+        testing.ChangedFile("a.py", patch="@@ -1 +1,2 @@\n-x\n+y\n+z"),
+        testing.ChangedFile("b.py", "renamed", previous_filename="old.py"),
+    ]
+    gh = fake.client()
+
+    files = run(gh.list(f"/repos/{REPO}/pulls/7/files")).items
+    run(gh.patch(f"/repos/{REPO}/pulls/7", json={"base": "main", "title": "Better"}))
+
+    assert [(item["filename"], item["additions"], item["deletions"]) for item in files] == [
+        ("a.py", 2, 1),
+        ("b.py", 0, 0),
+    ]
+    assert files[1]["previous_filename"] == "old.py" and "patch" not in files[1]
+    assert (pull.base, pull.title) == ("main", "Better")
+    with pytest.raises(github.GitHubConflict):
+        run(gh.patch(f"/repos/{REPO}/pulls/7", json={"base": "nowhere"}))
+    assert not fake.unanswered
+
+
+def test_a_patch_counts_every_changed_line_whatever_its_content() -> None:
+    fake = _fake()
+    pull = fake.add_pull(REPO, 7)
+    pull.files = [testing.ChangedFile("a.sql", patch="@@ -1,2 +1,2 @@\n--- old\n+++counter;\n x")]
+    files = run(fake.client().list(f"/repos/{REPO}/pulls/7/files")).items
+    assert [(item["additions"], item["deletions"], item["changes"]) for item in files] == [
+        (1, 1, 2)
+    ]
+
+
+def test_retargeting_a_pull_reads_its_base_from_the_new_branch() -> None:
+    fake = _fake()
+    fake.add_pull(REPO, 7, base_sha="a" * 40)
+    fake.add_branch(REPO, "release", ["b" * 40])
+    gh = fake.client()
+
+    retargeted = run(gh.patch(f"/repos/{REPO}/pulls/7", json={"base": "release"}))
+    assert retargeted["base"]["ref"] == "release" and retargeted["base"]["sha"] == "b" * 40
+
+
+def test_a_full_sha_reads_as_a_commit_from_a_pull_branch_or_check() -> None:
+    fake = _fake()
+    pull = fake.add_pull(REPO, 7, base_sha="a" * 40)
+    fake.add_branch(REPO, "release", ["b" * 40])
+    fake.add_check_run(REPO, "c" * 40, "tests")
+    gh = fake.client()
+
+    for ref, sha in [
+        (pull.head_sha, pull.head_sha),
+        ("a" * 40, "a" * 40),
+        ("b" * 40, "b" * 40),
+        ("release", "b" * 40),
+        ("c" * 40, "c" * 40),
+    ]:
+        assert run(gh.get(f"/repos/{REPO}/commits/{ref}"))["sha"] == sha
+
+
+def test_commits_are_listed_newest_first_and_read_with_their_files() -> None:
+    fake = _fake(page_size=2)
+    first = fake.add_commit(REPO, "c1" * 20, branch="main", message="Start")
+    second = fake.add_commit(
+        REPO,
+        "c2" * 20,
+        branch="main",
+        message="Fix it",
+        author="Ana",
+        files=[testing.ChangedFile(name, "added", "+x") for name in ("a.py", "b.py", "c.py")],
+    )
+    gh = fake.client()
+
+    listed = run(gh.list(f"/repos/{REPO}/commits", query={"sha": "main"}))
+    read = run(gh.get(f"/repos/{REPO}/commits/{second.sha}"))
+    files = run(gh.list(f"/repos/{REPO}/commits/{second.sha}", item_key="files"))
+    git = run(gh.get(f"/repos/{REPO}/git/commits/{second.sha}"))
+
+    assert [item["sha"] for item in listed.items] == [second.sha, first.sha]
+    assert second.parents == [first.sha]
+    assert read["commit"]["message"] == "Fix it" and read["commit"]["author"]["name"] == "Ana"
+    assert read["parents"] == [{"sha": first.sha}]
+    assert [item["filename"] for item in files.items] == ["a.py", "b.py", "c.py"]
+    assert (git["message"], git["parents"]) == ("Fix it", [{"sha": first.sha}])
+    with pytest.raises(github.GitHubNotFound):
+        run(gh.get(f"/repos/{REPO}/commits", query={"sha": "nowhere"}))
+    with pytest.raises(github.GitHubConflict) as missing:
+        run(gh.get(f"/repos/{REPO}/commits/{'f' * 40}"))
+    assert missing.value.status == 422
+
+
+def test_a_compare_of_histories_lists_the_new_commits_oldest_first() -> None:
+    fake = _fake()
+    base = fake.add_commit(REPO, "c1" * 20, branch="main")
+    fake.add_tag(REPO, "v1.0.0", base.sha)
+    later = [fake.add_commit(REPO, branch="main", message=f"Change {n}").sha for n in (1, 2)]
+    pull = fake.add_pull(REPO, 7)
+    gh = fake.client()
+
+    compared = run(gh.get(f"/repos/{REPO}/compare/{base.sha}...main"))
+    fake.add_branch(
+        REPO, pull.head_ref, ["d1" * 20, *fake.repository(REPO).branches["main"].commits]
+    )
+    own = run(gh.list(f"/repos/{REPO}/compare/{base.sha}...{pull.head_ref}", item_key="commits"))
+    behind = run(gh.get(f"/repos/{REPO}/compare/main...{base.sha}"))
+
+    assert [item["sha"] for item in compared["commits"]] == later
+    assert (compared["status"], compared["ahead_by"], compared["behind_by"]) == ("ahead", 2, 0)
+    assert [item["sha"] for item in own.items] == [*later, "d1" * 20]
+    assert (behind["status"], behind["behind_by"]) == ("behind", 2)
+    with pytest.raises(github.GitHubNotFound):
+        run(gh.get(f"/repos/{REPO}/compare/{'f' * 40}...main"))
+
+
+def test_a_compare_with_a_pull_head_of_no_branch_reads_the_pulls_counts() -> None:
+    fake = _fake()
+    fake.add_branch(REPO, "main", ["a1" * 20, "a2" * 20])
+    pull = fake.add_pull(REPO, 7, head_ref="feat", ahead_by=3, behind_by=1)
+    gh = fake.client()
+
+    for head in (pull.head_sha, "feat"):
+        compared = run(gh.get(f"/repos/{REPO}/compare/main...{head}"))
+        assert (compared["status"], compared["ahead_by"], compared["behind_by"]) == (
+            "diverged",
+            3,
+            1,
+        )
+
+
+def test_a_commits_pull_requests_are_those_it_heads_or_merged() -> None:
+    fake = _fake()
+    fake.add_pull(REPO, 7)
+    merged = fake.add_pull(REPO, 8)
+    gh = fake.client()
+    run(gh.put(f"/repos/{REPO}/pulls/8/merge", json={"merge_method": "squash"}))
+
+    found = run(gh.get(f"/repos/{REPO}/commits/{merged.merge_commit_sha}/pulls"))
+    assert [pull["number"] for pull in found] == [8]
+    assert run(gh.get(f"/repos/{REPO}/commits/{'f' * 40}/pulls")) == []
+
+
+def test_branches_and_refs_read_and_a_deleted_branch_is_gone() -> None:
+    fake = _fake()
+    fake.add_branch(REPO, "main", ["c1" * 20], protected=True)
+    pull = fake.add_pull(REPO, 7, head_ref="feature/x")
+    gh = fake.client()
+
+    main = run(gh.get(f"/repos/{REPO}/branches/main"))
+    head = run(gh.get(f"/repos/{REPO}/branches/feature/x"))
+    ref = run(gh.get(f"/repos/{REPO}/git/ref/heads/feature/x"))
+    run(gh.delete(f"/repos/{REPO}/git/refs/heads/feature/x"))
+
+    assert (main["commit"]["sha"], main["protected"]) == ("c1" * 20, True)
+    assert (head["commit"]["sha"], head["protected"]) == (pull.head_sha, False)
+    assert ref == {
+        "ref": "refs/heads/feature/x",
+        "object": {"sha": pull.head_sha, "type": "commit"},
+    }
+    assert fake.repository(REPO).deleted_branches == {"feature/x"}
+    with pytest.raises(github.GitHubNotFound) as gone:
+        run(gh.get(f"/repos/{REPO}/branches/feature/x"))
+    assert "Branch not found" in gone.value.message
+    with pytest.raises(github.GitHubConflict):
+        run(gh.delete(f"/repos/{REPO}/git/refs/heads/feature/x"))
+
+
+def test_tags_are_listed_newest_added_first() -> None:
+    fake = _fake()
+    fake.add_tag(REPO, "v1.0.0", "c1" * 20)
+    fake.add_tag(REPO, "v1.1.0", "c2" * 20)
+
+    tags = run(fake.client().get(f"/repos/{REPO}/tags"))
+
+    assert tags == [
+        {"name": "v1.1.0", "commit": {"sha": "c2" * 20}},
+        {"name": "v1.0.0", "commit": {"sha": "c1" * 20}},
+    ]
+
+
+def test_files_and_blobs_read_as_raw_bytes_or_base64() -> None:
+    fake = _fake()
+    blob = fake.add_blob(REPO, b"\x89PNG\x00")
+    fake.set_file(REPO, "docs/a.md", b"# A\n", ref="main")
+    fake.set_file(REPO, "docs/a.md", b"# Old\n", ref="c1" * 20)
+    gh = fake.client()
+    raw = github.RAW_MEDIA_TYPE
+
+    at_main = run(gh.request("GET", f"/repos/{REPO}/contents/docs/a.md", accept=raw))
+    old = run(
+        gh.request("GET", f"/repos/{REPO}/contents/docs/a.md", query={"ref": "c1" * 20}, accept=raw)
+    )
+    listed = run(gh.get(f"/repos/{REPO}/contents/docs/a.md"))
+    blob_bytes = run(gh.request("GET", f"/repos/{REPO}/git/blobs/{blob}", accept=raw))
+    blob_json = run(gh.get(f"/repos/{REPO}/git/blobs/{blob}"))
+
+    assert (at_main.body, old.body, blob_bytes.body) == (b"# A\n", b"# Old\n", b"\x89PNG\x00")
+    assert base64.b64decode(listed["content"]) == b"# A\n" and listed["path"] == "docs/a.md"
+    assert (base64.b64decode(blob_json["content"]), blob_json["sha"]) == (b"\x89PNG\x00", blob)
+    assert run(gh.text(f"/repos/{REPO}/contents/docs/a.md")) == "# A\n"
+    with pytest.raises(github.GitHubNotFound):
+        run(gh.get(f"/repos/{REPO}/contents/missing.md"))
+    with pytest.raises(github.GitHubNotFound):
+        run(gh.get(f"/repos/{REPO}/git/blobs/{'f' * 40}"))
+
+
+def test_a_blobs_sha_is_gits() -> None:
+    fake = _fake()
+    # `git hash-object` of an empty file.
+    assert fake.add_blob(REPO, b"") == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
+
+def test_an_app_creates_a_check_run_that_replaces_its_earlier_one() -> None:
+    fake = _fake(clock=lambda: datetime(2026, 12, 1, 9, tzinfo=UTC))
+    gh = fake.client()
+    sha = "a" * 40
+    ci = fake.add_check_run(REPO, sha, "tests")
+    output = {"title": "1 finding", "summary": "s", "annotations": [{"path": "a.py"}]}
+
+    first = run(gh.post(f"/repos/{REPO}/check-runs", json={"name": "public", "head_sha": sha}))
+    second = run(
+        gh.post(
+            f"/repos/{REPO}/check-runs",
+            json={"name": "public", "head_sha": sha, "conclusion": "failure", "output": output},
+        )
+    )
+    listed = run(gh.list(f"/repos/{REPO}/commits/{sha}/check-runs", item_key="check_runs"))
+
+    assert (first["status"], first["completed_at"]) == ("queued", None)
+    assert (second["status"], second["completed_at"]) == ("completed", "2026-12-01T09:00:00Z")
+    assert second["app"] == {"slug": "acme-keeper"}
+    assert second["check_suite"] == first["check_suite"] != {"id": ci.check_suite_id}
+    assert [(item["name"], item["conclusion"]) for item in listed.items] == [
+        ("tests", "success"),
+        ("public", "failure"),
+    ]
+    [made] = [check for check in fake.repository(REPO).check_runs if check.id == second["id"]]
+    assert made.annotations == [{"path": "a.py"}] and made.output_title == "1 finding"
+    assert listed.items[0]["completed_at"] == "2026-12-01T09:00:00Z"
+
+
+def test_a_check_runs_details_url_and_external_id_are_kept() -> None:
+    fake = _fake()
+    pull = fake.add_pull(REPO, 7)
+    url, added_url = "https://ci.example.com/jobs/42", "https://ci.example.com/jobs/43"
+    fake.add_check_run(REPO, pull.head_sha, "lint", details_url=added_url, external_id="43")
+    gh = fake.client()
+    asked = {"name": "deploy", "head_sha": pull.head_sha, "details_url": url, "external_id": "42"}
+
+    made = run(gh.post(f"/repos/{REPO}/check-runs", json=asked))
+    listed = run(
+        gh.list(f"/repos/{REPO}/commits/{pull.head_sha}/check-runs", item_key="check_runs")
+    )
+
+    assert (made["details_url"], made["external_id"]) == (url, "42")
+    assert [(item["name"], item["details_url"], item["external_id"]) for item in listed.items] == [
+        ("lint", added_url, "43"),
+        ("deploy", url, "42"),
+    ]
+    checks = run(github.read_pull(gh, REPO, 7)).checks.ci
+    assert sorted((check.name, check.url) for check in checks) == [
+        ("deploy", url),
+        ("lint", added_url),
+    ]
+    assert not fake.unanswered
+
+
+def test_only_an_app_creates_check_runs() -> None:
+    fake = FakeGitHub(login="octocat")
+    fake.add_repository(REPO)
+    with pytest.raises(github.GitHubPermissionDenied):
+        run(fake.client().post(f"/repos/{REPO}/check-runs", json={"name": "x", "head_sha": "a"}))
+
+
+def test_runs_and_checks_take_an_id_and_no_id_is_given_twice() -> None:
+    fake = _fake()
+    run_ = fake.add_workflow_run(REPO, "a" * 40, id=5002)
+    check = fake.add_check_run(REPO, "a" * 40, "tests", run=run_, id=5003)
+    others = [fake.add_check_run(REPO, "a" * 40, f"job {n}").id for n in range(4)]
+
+    assert (run_.id, check.id) == (5002, 5003)
+    assert not {5002, 5003} & set(others)
+    with pytest.raises(ValueError, match="taken"):
+        fake.add_check_run(REPO, "a" * 40, "again", id=5003)
+    with pytest.raises(ValueError, match="taken"):
+        fake.add_workflow_run(REPO, "a" * 40, id=others[0])
+
+
+def test_a_merge_lands_its_commit_with_the_title_and_message_asked_for() -> None:
+    fake = _fake()
+    fake.add_commit(REPO, "c1" * 20, branch="main")
+    pull = fake.add_pull(REPO, 7, title="Fix the cache", author="ana")
+    pull.files = [testing.ChangedFile("a.py", patch="+x")]
+    other = fake.add_pull(REPO, 8, title="Tidy")
+    gh = fake.client()
+
+    body = {"merge_method": "squash", "commit_title": "Keep the cache", "commit_message": "Why."}
+    run(gh.put(f"/repos/{REPO}/pulls/7/merge", json=body))
+    run(gh.put(f"/repos/{REPO}/pulls/8/merge", json={"merge_method": "squash"}))
+    commits = fake.repository(REPO).commits
+
+    landed = commits[pull.merge_commit_sha or ""]
+    assert (landed.message, landed.author, landed.parents) == (
+        "Keep the cache\n\nWhy.",
+        "ana",
+        ["c1" * 20],
+    )
+    assert [changed.filename for changed in landed.files] == ["a.py"]
+    assert commits[other.merge_commit_sha or ""].message == "Tidy (#8)"
+    assert fake.repository(REPO).branches["main"].commits[:2] == [
+        other.merge_commit_sha,
+        pull.merge_commit_sha,
+    ]
+    facts = run(github.read_pull(gh, REPO, 7))
+    assert facts.state is github.PullState.MERGED
+    fake.add_pull(REPO, 9)
+    with pytest.raises(github.GitHubConflict):
+        run(gh.put(f"/repos/{REPO}/pulls/9/merge", json={"merge_method": "octopus"}))
+
+
+def _compared(gh: github.GitHubClient, base: str, head: str) -> tuple[str, int, int, str]:
+    found = run(gh.get(f"/repos/{REPO}/compare/{base}...{head}"))
+    return found["status"], found["ahead_by"], found["behind_by"], found["merge_base_commit"]["sha"]
+
+
+def test_a_merge_of_diverged_branches_keeps_each_commits_own_ancestry() -> None:
+    fake = _fake()
+    a, b, c = ("a" * 40, "b" * 40, "c" * 40)
+    fake.add_branch(REPO, "main", [b, a])
+    fake.add_branch(REPO, "topic", [c, a])
+    pull = fake.add_pull(REPO, 7, head_ref="topic", head_sha=c)
+    gh = fake.client()
+
+    assert run(github.read_pull(gh, REPO, 7)).behind_by == 1
+    run(gh.put(f"/repos/{REPO}/pulls/7/merge", json={"merge_method": "merge"}))
+    merge = pull.merge_commit_sha or ""
+
+    assert fake.repository(REPO).commits[merge].parents == [b, c]
+    listed = run(gh.list(f"/repos/{REPO}/commits"))
+    assert [item["sha"] for item in listed.items] == [merge, c, b, a]
+    for head in ("topic", c):
+        assert _compared(gh, "main", head) == ("behind", 0, 2, c)
+    behind = run(gh.get(f"/repos/{REPO}/compare/{c}...main"))
+    assert [item["sha"] for item in behind["commits"]] == [b, merge]
+    assert _compared(gh, a, "main") == ("ahead", 3, 0, a)
+    assert _compared(gh, b, c) == ("diverged", 1, 1, a)
+    assert run(github.read_pull(gh, REPO, 7)).ahead_by == 0
+
+
+def test_deleting_a_merged_branch_keeps_its_commits_in_the_bases_history() -> None:
+    fake = _fake()
+    a, b, c, d = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+    fake.add_branch(REPO, "main", [b, a])
+    fake.add_branch(REPO, "topic", [d, c, a])
+    fake.add_pull(REPO, 7, head_ref="topic", head_sha=d)
+    gh = fake.client()
+    run(gh.put(f"/repos/{REPO}/pulls/7/merge", json={}))
+
+    def history() -> tuple[list[str], tuple[str, int, int, str], tuple[str, int, int, str]]:
+        listed = run(gh.list(f"/repos/{REPO}/commits")).items
+        return [item["sha"] for item in listed], _compared(gh, a, "main"), _compared(gh, b, d)
+
+    merged = history()
+    run(gh.delete(f"/repos/{REPO}/git/refs/heads/topic"))
+
+    assert c in merged[0]
+    assert history() == merged
+
+    # A one-commit branch's commit stays a merge's second parent after the branch goes.
+    e = "e" * 40
+    fake.add_branch(REPO, "single", [e])
+    fake.add_commit(REPO, "f" * 40, branch="main", parents=[merged[0][0], e])
+    run(gh.delete(f"/repos/{REPO}/git/refs/heads/single"))
+    assert e in [item["sha"] for item in run(gh.list(f"/repos/{REPO}/commits")).items]
+
+
+def test_generated_commits_read_with_the_github_accounts_that_made_them() -> None:
+    fake = _fake()
+    fake.add_commit(REPO, "a" * 40, branch="main", author_login="ana")
+    fake.add_pull(REPO, 7, behind_by=1, author="ana")
+    fake.add_pull(REPO, 8, author="bo")
+    fake.add_pull(REPO, 9, author="bo")
+    gh = fake.client()
+
+    before = run(gh.get(f"/repos/{REPO}/pulls/7"))["head"]["sha"]
+    updated = fake.finish_update(REPO, 7).sha
+    squashed = run(gh.put(f"/repos/{REPO}/pulls/8/merge", json={"merge_method": "squash"}))["sha"]
+    merged = run(gh.put(f"/repos/{REPO}/pulls/9/merge", json={"merge_method": "merge"}))["sha"]
+    compared = run(gh.get(f"/repos/{REPO}/compare/{before}...{updated}"))["commits"]
+
+    def accounts(read: dict[str, Any]) -> tuple[Any, Any]:
+        return read["author"], read["committer"]
+
+    github_bot = {"login": "web-flow", "type": "User"}
+    assert accounts(compared[-1]) == ({"login": BOT, "type": "Bot"}, github_bot)
+    assert accounts(run(gh.get(f"/repos/{REPO}/commits/{squashed}"))) == (
+        {"login": "bo", "type": "User"},
+        github_bot,
+    )
+    assert accounts(run(gh.get(f"/repos/{REPO}/branches/main"))["commit"]) == (
+        {"login": BOT, "type": "Bot"},
+        github_bot,
+    )
+    assert run(gh.get(f"/repos/{REPO}/branches/main"))["commit"]["sha"] == merged
+    assert accounts(run(gh.get(f"/repos/{REPO}/commits/{'a' * 40}"))) == (
+        {"login": "ana", "type": "User"},
+        None,
+    )
+
+
+def test_branch_protection_and_the_update_read_the_pulls_history() -> None:
+    fake = _fake()
+    a, b, c = ("a" * 40, "b" * 40, "c" * 40)
+    fake.add_branch(REPO, "main", [b, a])
+    fake.add_branch(REPO, "topic", [c, a])
+    pull = fake.add_pull(REPO, 7, head_ref="topic", head_sha=c, requires_up_to_date=True)
+    gh = fake.client()
+    path = f"/repos/{REPO}/pulls/7"
+
+    behind = run(gh.get(path))
+    with pytest.raises(github.GitHubError) as refused:
+        run(gh.put(f"{path}/merge", json={"sha": c}))
+    updated = run(gh.request("PUT", f"{path}/update-branch", json={"expected_head_sha": c}))
+    fake.finish_update(REPO, 7)
+    after = run(gh.get(path))
+    facts = run(github.read_pull(gh, REPO, 7))
+    compared = _compared(gh, "main", "topic")
+    merged = run(gh.put(f"{path}/merge", json={"sha": pull.head_sha}))
+
+    assert behind["mergeable_state"] == "behind"
+    assert refused.value.status == 405
+    assert updated.status == 202
+    assert after["mergeable_state"] == "clean"
+    assert after["head"]["sha"] == pull.head_sha != c
+    assert (facts.behind_by, facts.ahead_by) == (0, 2)
+    assert compared == ("ahead", 2, 0, b)
+    assert merged["merged"] is True
+
+
+def test_a_pinned_sha_reads_as_itself_after_its_branch_is_recreated() -> None:
+    fake = _fake()
+    old, new = ("1" * 40, "2" * 40)
+    pull = fake.add_pull(REPO, 8, head_ref="topic", head_sha=old, state="closed")
+    fake.add_branch(REPO, "topic", [new])
+    fake.add_commit(REPO, new, message="Start again")
+    gh = fake.client()
+
+    full = run(gh.get(f"/repos/{REPO}/commits/{old}"))
+    git = run(gh.get(f"/repos/{REPO}/git/commits/{old}"))
+
+    assert full["sha"] == git["sha"] == old
+    assert (full["files"], full["parents"], git["parents"]) == ([], [], [])
+    assert full["commit"]["message"] == git["message"] == ""
+    assert full["commit"]["committer"] == git["committer"]
+    assert git["committer"]["date"] == pull.committed_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert run(gh.get(f"/repos/{REPO}/commits/topic"))["sha"] == new
+
+
+def _routes_agree(gh: github.GitHubClient, number: int) -> tuple[int, int]:
+    """A pull's ahead and behind as its compare, its own read and ``read_pull`` report them,
+    once they agree, with the commit routes agreeing on its head."""
+
+    pull = run(gh.get(f"/repos/{REPO}/pulls/{number}"))
+    head, base = pull["head"]["sha"], pull["base"]["ref"]
+    compared = run(gh.get(f"/repos/{REPO}/compare/{base}...{head}"))
+    facts = run(github.read_pull(gh, REPO, number))
+    full = run(gh.get(f"/repos/{REPO}/commits/{head}"))
+    git = run(gh.get(f"/repos/{REPO}/git/commits/{head}"))
+    counts = compared["behind_by"], compared["ahead_by"]
+    assert (facts.behind_by, facts.ahead_by) == counts
+    assert facts.head_sha == full["sha"] == git["sha"] == head
+    assert full["parents"] == [{"sha": parent["sha"]} for parent in git["parents"]]
+    assert (full["commit"]["author"], full["commit"]["committer"]) == (
+        git["author"],
+        git["committer"],
+    )
+    if pull["state"] == "open":
+        assert pull["mergeable_state"] == ("behind" if counts[0] else "clean")
+        branch = run(gh.get(f"/repos/{REPO}/branches/{pull['head']['ref']}"))
+        assert branch["commit"]["sha"] == head
+        on_branch = run(gh.get(f"/repos/{REPO}/compare/{base}...{pull['head']['ref']}"))
+        assert (on_branch["behind_by"], on_branch["ahead_by"]) == counts
+    return counts
+
+
+def test_every_route_reports_the_same_history() -> None:
+    fake = _fake()
+    a, b, c, d = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+    fake.add_branch(REPO, "main", [b, a])
+    fake.add_branch(REPO, "diverged", [c, a])
+    fake.add_branch(REPO, "behind", [a])
+    fake.add_branch(REPO, "merged", [d, b, a])
+    up_to_date = {"requires_up_to_date": True}
+    fake.add_pull(REPO, 1, head_ref="diverged", head_sha=c, **up_to_date)
+    fake.add_pull(REPO, 2, head_ref="behind", head_sha=a, ahead_by=0, **up_to_date)
+    fake.add_pull(REPO, 3, head_ref="merged", head_sha=d, **up_to_date)
+    # A closed pull whose branch was recreated at a commit outside its head's history.
+    fake.add_pull(REPO, 4, head_ref="old", head_sha="e" * 40, state="closed", ahead_by=2)
+    fake.add_branch(REPO, "old", [fake.add_commit(REPO, "f" * 40, parents=[b]).sha])
+    gh = fake.client()
+
+    assert _routes_agree(gh, 1) == (1, 1)
+    assert _routes_agree(gh, 2) == (1, 0)
+    run(gh.put(f"/repos/{REPO}/pulls/3/merge", json={"merge_method": "merge"}))
+    # The merge commit is only the base's, and moves the other pulls further behind.
+    assert _routes_agree(gh, 3) == (1, 0)
+    assert _routes_agree(gh, 1) == (3, 1)
+    # Outside the history the pull's own counts stand; its branch is another commit's history.
+    assert _routes_agree(gh, 4) == (0, 2)
+    assert _compared(gh, "main", "old")[1:3] == (1, 2)
+
+
+def test_an_open_pulls_head_follows_its_branch_however_it_moves() -> None:
+    fake = _fake()
+    a, b, c, d = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+    fake.add_branch(REPO, "main", [a])
+    fake.add_branch(REPO, "topic", [b, a])
+    pull = fake.add_pull(REPO, 7, head_ref="topic", head_sha=b)
+    gh = fake.client()
+    path = f"/repos/{REPO}/pulls/7"
+
+    pushed = fake.add_commit(REPO, c, branch="topic").sha
+    assert run(gh.get(path))["head"]["sha"] == pushed
+    assert run(github.read_pull(gh, REPO, 7)).head_sha == pushed
+    assert fake.add_review(REPO, 7, "hubot").commit_id == pushed
+    assert _routes_agree(gh, 7) == (0, 2)
+    assert [item["number"] for item in run(gh.list(f"/repos/{REPO}/commits/{c}/pulls")).items] == [
+        7
+    ]
+    with pytest.raises(github.GitHubConflict) as stale:
+        run(gh.put(f"{path}/merge", json={"sha": b}))
+    assert stale.value.status == 409
+    assert pull.head_sha == b
+
+    # A direct edit of the branch's commits moves the head too.
+    fake.repository(REPO).branches["topic"].commits.insert(0, d)
+    assert run(github.read_pull(gh, REPO, 7)).head_sha == d
+    assert _routes_agree(gh, 7) == (0, 3)
+
+    merged = run(gh.put(f"{path}/merge", json={"sha": d}))
+    assert merged["merged"]
+    # A merged pull keeps the head it was merged at when its branch moves on.
+    fake.add_commit(REPO, "e" * 40, branch="topic")
+    assert run(gh.get(path))["head"]["sha"] == pull.head_sha == d
+
+
+def test_a_pull_added_on_a_branch_without_a_head_starts_at_the_branchs_tip() -> None:
+    fake = _fake()
+    a, b = ("a" * 40, "b" * 40)
+    fake.add_branch(REPO, "main", [a])
+    fake.add_branch(REPO, "topic", [b, a])
+    pull = fake.add_pull(REPO, 7, head_ref="topic")
+    fake.add_check_run(REPO, pull.head_sha, "tests", conclusion="failure")
+
+    facts = run(github.read_pull(fake.client(read_only=True), REPO, 7))
+
+    assert pull.head_sha == facts.head_sha == b
+    assert facts.checks.state == "failed"
+    assert facts.checks.failed_names == ("tests",)
+    # A branch with no commits given, or none at all, keeps the head made from the number.
+    fake.add_branch(REPO, "empty")
+    assert fake.add_pull(REPO, 8, head_ref="empty").head_sha not in (a, b, "")
+    assert fake.add_pull(REPO, 9).head_sha not in (a, b, "")
+
+
+def test_a_pull_given_a_head_off_its_branch_keeps_it_but_reads_at_the_branch() -> None:
+    fake = _fake()
+    a, b, c = ("a" * 40, "b" * 40, "c" * 40)
+    fake.add_branch(REPO, "topic", [b, a])
+    pull = fake.add_pull(REPO, 7, head_ref="topic", head_sha=c)
+
+    assert pull.head_sha == c
+    assert run(github.read_pull(fake.client(read_only=True), REPO, 7)).head_sha == b
+
+
+def test_a_pull_request_is_still_constructed_with_its_head_sha() -> None:
+    pull = testing.PullRequest(1, head_sha="abc")
+    pull.head_sha = "def"
+
+    assert pull.head_sha == "def"
+    assert testing.PullRequest(1, "title").head_sha == ""
+
+
+def test_the_first_push_to_a_pulls_implicit_branch_keeps_its_old_head_below() -> None:
+    fake = _fake()
+    fake.add_repository(REPO)
+    pull = fake.add_pull(REPO, 7, head_ref="topic")
+    old = pull.head_sha
+    gh = fake.client()
+    assert run(gh.get(f"/repos/{REPO}/branches/topic"))["commit"]["sha"] == old
+
+    new = fake.add_commit(REPO, branch="topic")
+
+    assert new.parents == [old]
+    assert run(gh.get(f"/repos/{REPO}/pulls/7"))["head"]["sha"] == new.sha
+    compared = run(gh.get(f"/repos/{REPO}/compare/{old}...{new.sha}"))
+    assert (compared["ahead_by"], compared["behind_by"]) == (1, 0)
+    assert [commit["sha"] for commit in compared["commits"]] == [new.sha]
+    assert run(gh.get(f"/repos/{REPO}/commits/{old}"))["sha"] == old
+
+
+def test_a_merge_into_a_pulls_branch_moves_that_pulls_head() -> None:
+    fake = _fake()
+    a, b, c = ("a" * 40, "b" * 40, "c" * 40)
+    fake.add_branch(REPO, "main", [a])
+    fake.add_branch(REPO, "topic", [b, a])
+    fake.add_branch(REPO, "sub", [c, b, a])
+    fake.add_pull(REPO, 7, head_ref="topic", head_sha=b)
+    fake.add_pull(REPO, 8, head_ref="sub", head_sha=c, base="topic")
+    gh = fake.client()
+
+    landed = run(gh.put(f"/repos/{REPO}/pulls/8/merge", json={"merge_method": "squash"}))["sha"]
+
+    assert run(gh.get(f"/repos/{REPO}/pulls/7"))["head"]["sha"] == landed
+    with pytest.raises(github.GitHubConflict) as stale:
+        run(gh.put(f"/repos/{REPO}/pulls/7/merge", json={"sha": b}))
+    assert stale.value.status == 409
+    assert run(gh.put(f"/repos/{REPO}/pulls/7/merge", json={"sha": landed}))["merged"]
+
+
+def test_a_pull_keeps_its_last_head_when_its_branch_is_deleted_or_it_closes() -> None:
+    fake = _fake()
+    a, b, c = ("a" * 40, "b" * 40, "c" * 40)
+    fake.add_branch(REPO, "main", [a])
+    fake.add_branch(REPO, "topic", [b, a])
+    fake.add_branch(REPO, "other", [b, a])
+    fake.add_pull(REPO, 7, head_ref="topic", head_sha=b)
+    fake.add_pull(REPO, 8, head_ref="other", head_sha=b)
+    gh = fake.client()
+
+    fake.add_commit(REPO, c, branch="topic")
+    run(gh.delete(f"/repos/{REPO}/git/refs/heads/topic"))
+    run(gh.patch(f"/repos/{REPO}/pulls/8", json={"state": "closed"}))
+    fake.add_commit(REPO, "d" * 40, branch="other")
+
+    deleted = run(gh.get(f"/repos/{REPO}/pulls/7"))
+    assert (deleted["state"], deleted["head"]["sha"]) == ("open", c)
+    assert run(gh.get(f"/repos/{REPO}/pulls/8"))["head"]["sha"] == b
+    assert run(gh.put(f"/repos/{REPO}/pulls/7/merge", json={"sha": c}))["merged"]
+
+
+def test_a_criss_cross_merge_picks_the_newest_best_common_ancestor_either_way() -> None:
+    fake = _fake()
+    start = datetime(2026, 12, 1, tzinfo=UTC)
+    root = fake.add_commit(REPO, "a" * 40, branch="x", committed_at=start).sha
+    older = fake.add_commit(REPO, "b" * 40, branch="x", committed_at=start + timedelta(1)).sha
+    newer = fake.add_commit(
+        REPO, "c" * 40, branch="y", parents=[root], committed_at=start + timedelta(2)
+    ).sha
+    fake.add_commit(
+        REPO, "d" * 40, branch="x", parents=[older, newer], committed_at=start + timedelta(3)
+    )
+    fake.add_commit(
+        REPO, "e" * 40, branch="y", parents=[newer, older], committed_at=start + timedelta(4)
+    )
+    gh = fake.client()
+
+    assert _compared(gh, "x", "y") == ("diverged", 1, 1, newer)
+    assert _compared(gh, "y", "x") == ("diverged", 1, 1, newer)
+
+
+def test_squash_rebase_and_merge_each_land_on_the_bases_old_head() -> None:
+    fake = _fake()
+    root = "a" * 40
+    fake.add_branch(REPO, "main", [root])
+    # Each pull's compare after its merge: a squash or rebase leaves the head's own commit off
+    # the base, so the head stays ahead; a merge commit brings it in.
+    expected = {
+        "squash": ("diverged", 1, 1),
+        "rebase": ("diverged", 1, 2),
+        "merge": ("behind", 0, 3),
+    }
+    for number, method in enumerate(expected, start=1):
+        fake.add_branch(REPO, method, [str(number) * 40, root])
+        fake.add_pull(REPO, number, head_ref=method, head_sha=str(number) * 40)
+    gh = fake.client()
+
+    for number, (method, (status, ahead, behind)) in enumerate(expected.items(), start=1):
+        old_head = run(gh.get(f"/repos/{REPO}/branches/main"))["commit"]["sha"]
+        body = {"merge_method": method}
+        merged = run(gh.put(f"/repos/{REPO}/pulls/{number}/merge", json=body))["sha"]
+
+        parents = [old_head, str(number) * 40] if method == "merge" else [old_head]
+        assert fake.repository(REPO).commits[merged].parents == parents
+        assert run(gh.get(f"/repos/{REPO}/branches/main"))["commit"]["sha"] == merged
+        merge_base = str(number) * 40 if method == "merge" else root
+        assert _compared(gh, "main", method) == (status, ahead, behind, merge_base)
+    assert _compared(gh, root, "main")[:3] == ("ahead", 4, 0)
+
+
+def test_a_branch_list_gives_the_parent_a_commit_names_no_placed_one_for() -> None:
+    fake = _fake()
+    repository = fake.repository(REPO)
+    old, new = "a" * 40, "b" * 40
+    for sha in (old, new):
+        repository.commits[sha] = testing.Commit(sha, parents=["0" * 40])
+    fake.add_branch(REPO, "main", [new, old])
+    gh = fake.client()
+
+    assert run(gh.get(f"/repos/{REPO}/commits/{new}"))["parents"] == [{"sha": old}]
+    assert _compared(gh, old, "main") == ("ahead", 1, 0, old)
+
+
+def test_unrelated_histories_have_no_compare() -> None:
+    fake = _fake()
+    fake.add_branch(REPO, "main", ["a" * 40])
+    fake.add_branch(REPO, "orphan", ["b" * 40])
+
+    with pytest.raises(github.GitHubNotFound, match="No common ancestor"):
+        run(fake.client().get(f"/repos/{REPO}/compare/main...orphan"))
+
+
+def test_a_bare_pulls_made_up_commits_read_as_commits() -> None:
+    fake = _fake()
+    pull = fake.add_pull(REPO, 7)
+    gh = fake.client()
+
+    base = run(gh.get(f"/repos/{REPO}/pulls/7"))["base"]["sha"]
+    branch = run(gh.get(f"/repos/{REPO}/branches/main"))["commit"]["sha"]
+
+    assert base == branch
+    for ref, sha in ((base, base), ("main", base), (pull.head_sha, pull.head_sha)):
+        assert run(gh.get(f"/repos/{REPO}/commits/{ref}"))["sha"] == sha
+        assert run(gh.get(f"/repos/{REPO}/git/commits/{sha}"))["sha"] == sha
+    listed = run(gh.list(f"/repos/{REPO}/commits", query={"sha": "main"}))
+    assert [item["sha"] for item in listed.items] == [base]
+    run(gh.put(f"/repos/{REPO}/pulls/7/merge", json={"merge_method": "squash"}))
+    landed = fake.repository(REPO).commits[pull.merge_commit_sha or ""]
+    assert landed.parents == [base]
+    assert run(gh.get(f"/repos/{REPO}/commits/{base}"))["sha"] == base
+    assert not fake.unanswered
+
+
+def test_an_issue_is_filed_assigned_and_its_label_changes_are_events() -> None:
+    fake = _fake()
+    fake.repository(REPO).permissions["ana"] = "write"
+    gh = fake.client()
+
+    with pytest.raises(github.GitHubConflict, match="assignees"):
+        run(gh.post(f"/repos/{REPO}/issues", json={"title": "x", "assignees": ["ana", "mallory"]}))
+    issue = run(
+        gh.post(
+            f"/repos/{REPO}/issues",
+            json={"title": "x", "labels": ["bug"], "assignees": ["ANA"]},
+        )
+    )
+    number = issue["number"]
+    run(gh.post(f"/repos/{REPO}/issues/{number}/labels", json={"labels": ["P1"]}))
+    run(gh.delete(f"/repos/{REPO}/issues/{number}/labels/bug"))
+    fake.add_event(REPO, number, "labeled", "ben", label="later")
+    events = run(gh.get(f"/repos/{REPO}/issues/{number}/events"))
+
+    assert [user["login"] for user in issue["assignees"]] == ["ana"]
+    assert [
+        (event["event"], event["actor"]["login"], event["label"]["name"]) for event in events
+    ] == [
+        ("labeled", BOT, "bug"),
+        ("labeled", BOT, "P1"),
+        ("unlabeled", BOT, "bug"),
+        ("labeled", "ben", "later"),
+    ]
+
+
+def test_people_are_assigned_and_unassigned() -> None:
+    fake = _fake()
+    fake.repository(REPO).permissions.update(ana="write", ben="admin")
+    issue = fake.add_issue(REPO, 3)
+    gh = fake.client()
+
+    run(gh.post(f"/repos/{REPO}/issues/3/assignees", json={"assignees": ["Ana", "mallory"]}))
+    run(gh.post(f"/repos/{REPO}/issues/3/assignees", json={"assignees": ["BEN", "ana"]}))
+    assert issue.assignees == ["ana", "ben"]
+    answered = run(gh.delete(f"/repos/{REPO}/issues/3/assignees", json={"assignees": ["ANA"]}))
+    assert issue.assignees == ["ben"] and answered["assignee"]["login"] == "ben"
+    permission = run(gh.get(f"/repos/{REPO}/collaborators/Ben/permission"))
+    assert (permission["permission"], permission["user"]["login"]) == ("admin", "ben")
+
+
+def test_a_call_names_the_permissions_it_was_narrowed_to() -> None:
+    fake = _fake()
+    fake.add_pull(REPO, 7)
+    gh = fake.client()
+
+    run(gh.with_permissions({"checks": "write"}).get(f"/repos/{REPO}/pulls/7"))
+    run(gh.get(f"/repos/{REPO}/pulls/7"))
+
+    assert [call.permissions for call in fake.requests] == [{"checks": "write"}, None]
