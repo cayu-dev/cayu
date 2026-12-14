@@ -25,8 +25,7 @@ coding agent ([Teaching a coding agent the CLI](#teaching-a-coding-agent-the-cli
 top-level commands are:
 
 - `login`, `logout`, and `whoami` for interactive identity, and `organizations` to
-  [list and choose your Organizations](#organizations) and, as a Cayu platform administrator,
-  `organizations create|rename` to [create and rename them](#creating-organizations);
+  [list and choose your Organizations](#organizations);
 - `organizations limits show|set` for the Organization's
   [limits, what its Agents use against them, and its ceilings](#limits-and-ceilings);
 - `organizations telemetry show|enable|disable` for whether its Agents
@@ -36,18 +35,17 @@ top-level commands are:
 - `team members|roles|invitations|invite|revoke|set-role|remove` for
   [the Organization's members and invitations](#members-and-invitations), and
   `team people|agent-people|set-agent-people` for [who works with each Agent](#an-agents-people);
-- `access-requests submit` to [ask for access to Cayu Cloud](#access-requests);
 - `applications list|show|archive|archive-status` for Agent discovery and archive;
 - `context use|show|clear` and `doctor` for connection selection and diagnosis, and `hosts` for
   [the hosts to allow behind a proxy or a sandbox allowlist](#hosts-to-allow);
-- `platform` for [which Cayu Cloud revision runs and when it rolled out](#cloud-rollouts);
 - `init` and `deploy` for local project setup and publication, and for
   [deploying from a repository](#deploying-from-a-repository);
 - `deployment list|logs|status|timeline|wait|source|promote|discard|retry|cancel|resume|destroy`
   and `rollback` for immutable releases, including [candidate releases](#candidate-releases),
   [downloading a release's source](#downloading-a-releases-source) and
   [cancelling, resuming and destroying a release](#cancelling-resuming-and-destroying-a-release);
-- `runtimes list|status` for retained runtime artifacts;
+- `runtimes list|status|hold|release-hold|retire` for
+  [retained runtime artifacts](#retained-runtime-artifacts);
 - `service check|credentials|database|destroy|health|logs|pause|quarantine|redeploy|restart|resume|sleep|status|wake`
   for Agent infrastructure, [publishing its Release again](#redeploying-an-agents-service),
   [its own post-deploy check](#operator-check), [its health](#an-agents-health) and
@@ -59,7 +57,9 @@ top-level commands are:
 - `database snapshot|snapshots|delete-snapshot|dump|restore|query|statements` to
   [snapshot, dump, restore and query an Agent's database](#snapshots-dumps-and-queries-of-an-agents-database);
 - `sandboxes list|show|archives|logs` to [read an Agent's brokered sandboxes](#reading-an-agents-sandboxes);
-- `activity status` to [read how Cloud reads an Agent's activity](#clouds-activity-reader);
+- `activity status` to [read how Cloud reads an Agent's activity](#clouds-activity-reader), and
+  `activity reader show|setup|restart` for an Organization admin to
+  [set up or restart that reader](#setting-up-and-restarting-the-activity-reader);
 - `activity runs` to [list an Agent's runs with their model cost and total it by
   day](#an-agents-runs-and-their-cost);
 - `sessions chains|chain-check` to [read the event-chain hashes Cloud keeps for an Agent's
@@ -93,17 +93,13 @@ top-level commands are:
   Organization's [connections](#connections) and [people's own](#peoples-own-connections);
 - `models list` for an Agent's [model slots](#model-slots);
 - `agent routes` and `agent call` to list and
-  [call an Agent's own routes as you](#calling-an-agents-own-routes-as-you);
-- `admin arena-enrollments` to list [Arena case enrollments](#arena-case-enrollments) with each
-  Agent's corpus schema, and `admin runtime-record show|forget-migration` to read
-  [an Agent's runtime record](#an-agents-runtime-record) and forget a migration note in it, and
-  `admin platform-admin|access-requests|organizations|applications|agent-lease|archive|connections|gateway`
-  to [administer the install and repair any Organization's Agents](#platform-administration), all
-  as a signed-in Cayu platform administrator;
-- `admin runtimes|cleanup|activity-reader` for
-  [repairs on one Organization's Agent](#platform-administration), which Cloud allows that
-  Organization's developers and admins (`activity-reader`: its admins); and
+  [call an Agent's own routes as you](#calling-an-agents-own-routes-as-you); and
 - `evidence list|show|verify` for local content-free command records.
+
+What spans the install rather than one Organization (creating and renaming Organizations,
+moving an Agent to another one, its runtime record, Arena's enrollments, the install's
+revision) is its operator's, with the install's own tool (`cayu-install`); see
+[The install's operator](#the-installs-operator).
 
 `deployment timeline` shows the release pipeline milestones and whether a failed
 release can be retried or an active release can be cancelled. `deployment logs`
@@ -790,8 +786,8 @@ containers, such as `S3ArtifactStore`. `cayu check --deploy` reports such a stor
 
 `cayu cloud applications export` copies an Agent's PostgreSQL database and its `/data` files
 into one archive in the Cayu Cloud install's own storage; `import` restores an export into
-another Agent (or the same one). Use them to redeploy an Agent under a new slug or in another
-Organization and keep its records, to copy production data into a staging or test Agent, to
+another Agent of the same Organization (or the same one). Use them to redeploy an Agent under a
+new slug and keep its records, to copy production data into a staging or test Agent, to
 hand an Agent's data over, or to restore an Agent's data into a fresh Agent. They need an
 organization administrator signed in with `cayu cloud login`; an Organization API key is
 refused with error `code` `admin_required`.
@@ -833,13 +829,8 @@ wait that runs out exits `2` with category `agent_data_transfer_still_running` a
 - Only one export or import of an Agent runs at a time (`agent_data_transfer_in_progress`).
   `/data` may be at most 5 GiB compressed.
 
-A Cayu platform administrator works on any Organization's Agents by adding
-`--organization ORG_ID`, and may import any Organization's export into them:
-
-```bash
-cayu cloud applications export my-agent --organization org_source
-cayu cloud applications import my-agent --organization org_target --from EXPORT_ID
-```
+Both work on the Organization's own Agents and exports, in the Organization the command acts
+in. Moving an Agent's records to another Organization is the install operator's.
 
 ### What a deploy uploads
 
@@ -1532,32 +1523,19 @@ login is saved back as it was but for its rotated refresh token. ORG_ID's access
 refresh token) is kept beside the login until it is about to expire, so the next commands there
 need no exchange; `logout` deletes it. An empty or malformed `CAYU_CLOUD_ORGANIZATION` is
 refused (`invalid_input`) rather than ignored. Commands about the login itself (`login`,
-`logout`, `organizations`, `context`) and `access-requests`, which acts in no one Organization,
-ignore the variable and refuse the flag; `organizations limits`, `organizations telemetry` and
+`logout`, `organizations`, `context`) ignore the variable and refuse the flag; `organizations limits`, `organizations telemetry` and
 `organizations tool-guards`
 act in an Organization like any other command and take them. An Organization
 API key can't act in another Organization: naming another one is refused with
 `organization_mismatch`. The variable applies to `cayu cloud` only; `cayu inbox`, `cayu session`
 and `cayu task` act where the login or context does.
 
-### Access requests
+### Getting access
 
-Someone who isn't in an Organization yet asks for access with `access-requests submit`:
+Someone who isn't in an Organization yet asks the install's operator
+([The install's operator](#the-installs-operator)), who creates an Organization with its first
+admin; that Organization's admins then invite people with `team invite`.
 
-```console
-cayu cloud access-requests submit --name "Ada Lovelace" --email ada@example.com \
-  --company "Example Co" --message "We want to run our support Agents."
-```
-
-It needs no sign-in and sends no credential: the request goes to the Cayu Cloud the CLI is set
-up for (`CAYU_CLOUD_API_URL` or the selected context, else `https://cloud.cayu.ai`), which
-answers `{"status": "received"}` (`POST /v1/access-requests`). A Cayu platform administrator
-approves or rejects it, and the invite goes to the email given. An email without an `@` between
-other characters, an empty name or company, or a value longer than Cloud accepts is refused with
-`invalid_input` before anything is sent.
-
-It acts in no Organization, so `--organization` is refused and `CAYU_CLOUD_ORGANIZATION` is
-ignored.
 ### Members and invitations
 
 `cayu cloud team` manages who is in the Organization the command acts in, so `--organization
@@ -1612,23 +1590,6 @@ right now, so try again. `set-agent-people` changes an Agent, so it is refused o
 Organization the Agent deploys to, like the commands in
 [Where an Agent deploys](#where-an-agent-deploys). An Agent reads the same directory from its
 own code with `cayu.cloud_people` ([The Organization's People](#the-organizations-people)).
-
-### Creating Organizations
-
-A Cayu platform administrator creates Organizations and renames them directly:
-
-```console
-cayu cloud organizations create --name "Example Co"
-cayu cloud organizations rename org_01... --name "Example Company"
-```
-
-`create` answers the new Organization's `id` and `name`. `rename` changes the name people see
-when they sign in.
-`rename` names the Organization it changes as `ORG_ID`, and acts the
-same whichever Organization the login acts in, since the administrator needn't be a member of
-it. Like `organizations` and `organizations use`, both refuse `--organization` and ignore
-`CAYU_CLOUD_ORGANIZATION`. Anyone else is refused with `platform_admin_required`.
-The Organization's own admins add its people with `team invite`.
 
 ### Limits and ceilings
 
@@ -1808,17 +1769,6 @@ and leave the record as it was. The follow-up commands a command prints (`deploy
 that can't be read (`agent_record_invalid`) names its file; delete it and the next deploy records
 it again. An Organization name with control characters is never printed; its id names it
 instead. Records are kept per machine and per user, so CI and a teammate's laptop keep their own.
-
-## Cloud rollouts
-
-`cayu cloud platform` says what Cayu Cloud itself runs, so "did Cloud change under me?" has an
-answer from the terminal. For each component (the API, scheduler, deployment, evaluation and
-studio workers, the sandbox broker and the Gateway) it prints the source `revision` it serves,
-`serving_since` (when that revision rolled out), and its recent `rollouts` and `restarts`,
-newest first with their times and pods. A restart is a start on the same revision: a pod
-rescheduled or replaced, which still ends what that pod held (a sandbox broker restart is how
-brokered sandboxes get handed over). Cloud keeps 90 days of starts. `cayu cloud doctor` includes
-each component's revision and `serving_since`, or `null` from a Cloud that doesn't report them.
 
 ## Candidate releases
 
@@ -2621,16 +2571,12 @@ s_two  NULL
 
 Every command takes `--json` for the JSON envelope the other `cayu cloud` commands print, and
 passes Cloud's refusals through with their `code` and message. A Cayu Cloud that doesn't serve
-one of these yet fails with `database_commands_unsupported`. A Cayu platform administrator works
-on any Organization's Agent with `--organization ORG_ID` and its exact slug; `restore --stop`
-is refused there, so stop that Agent in its own Organization first.
-`query` and `statements` take no `--organization`: Cloud serves them only in the Agent's own
-Organization.
+one of these yet fails with `database_commands_unsupported`. They work on the Organization's own
+Agents, in the Organization the command acts in.
 
 `snapshot`, `delete-snapshot`, `dump`, `restore` and a write are checked like other changes: when
 this machine records that the Agent deploys to another Cayu Cloud or Organization, they are
 refused with `agent_organization_mismatch` ([Where an Agent deploys](#where-an-agent-deploys)).
-A platform administrator's `--organization` target is not checked.
 
 ## Reading an Agent's /data files
 
@@ -3166,6 +3112,28 @@ with category `activity_status_unsupported`. The command reads
 `GET /v1/applications/{id}/activity/reader`; `cayu.cli._cloud_activity.read_activity_reader_status`
 reads it with any signed-in `CloudApiClient`.
 
+### Setting up and restarting the activity reader
+
+Cloud sets the reader up itself. An admin of the Agent's Organization reads its configuration,
+runs that setup now, or restarts it after the Agent's store was restored:
+
+```bash
+cayu cloud activity reader show --application my-agent
+cayu cloud activity reader setup --application my-agent
+cayu cloud activity reader restart --application my-agent
+```
+
+`show` prints its configuration and revision (`GET /v1/applications/{id}/activity-reader`),
+`setup` runs Cloud's setup now, and `restart` reads the Agent's store again from its beginning,
+at the revision it just read (`PUT` on the same route): `activity_reader_changed` means it
+changed since, so run it again, and an Agent without a reader yet is refused with
+`activity_reader_not_set_up` before anything changes. `result.rollout_required` says when the
+Agent's next publish binds the reader's credential. Cloud refuses anyone but a signed-in admin
+of the Organization, an Organization API key included, with `organization_admin_required`.
+`setup` and `restart` change the Agent, so they say which Organization they act in and are
+refused outside the one it deploys to, like the commands in
+[Where an Agent deploys](#where-an-agent-deploys).
+
 ### An Agent's runs and their cost
 
 `cayu cloud activity runs --application NAME` lists the runs Cloud has read from an Agent,
@@ -3650,9 +3618,6 @@ settlement, or with `--evidence` its retained evidence.
 requests for one summary; when the Agent has more, `complete` is false, the totals leave some
 out, and the text says so (`usage agent` with `--since` and `--until` lists them). An install
 older than the summary answers `gateway_usage_summary_unavailable`.
-
-A platform administrator reads every Organization's month at once with `cayu cloud admin
-gateway usage` ([Platform administration](#platform-administration)).
 
 `usage month` is the Organization's usage and cost for one UTC calendar month (`YYYY-MM`, the
 current month by default), counted by the time the Gateway received each request. It has one row
@@ -4142,8 +4107,7 @@ role; read the connection again in a few minutes."; `connections show` reads it 
 of such a connection fails with Cloud's refusal, `checked_by_gateway`.
 
 Cloud also checks each bound, `ready` connection it can check in the background, once each
-interval (a day unless the install sets another). `cayu cloud admin connections checks` (platform
-administrators) shows whether those checks keep up; see [Platform administration](#platform-administration).
+interval (a day unless the install sets another).
 
 A GitHub App comes as `github-app`: its plain `app_id` (or client id, `Iv...`) and its
 unencrypted `private_key` from a file, the `.pem` GitHub generated. Cloud reads the App with
@@ -4320,7 +4284,6 @@ Cloud's `GET /v1/connections-status` whether connections are on: when they are o
 command fails with `connections_disabled` and says "Connections are turned off in this Cayu
 Cloud installation." A Cayu Cloud without that route is older; the command then fails with
 `connections_unavailable` and says connections are turned off there or it predates them.
-`cayu cloud platform` shows which revision the install runs.
 
 ### People's own connections
 
@@ -4624,210 +4587,38 @@ differ, the output adds a `warnings` entry saying so and naming the `service res
 that applies the current setting. A Cloud from before `recorded_system` leaves it out and
 reports the recorded value as `system`, and no warning is given.
 
-## Arena case enrollments
+## Retained runtime artifacts
 
-Arena's case service, which serves an install's Evals > Cases, keeps its enrollments in its own
-ledger. A Cayu platform administrator lists every one of them, across Organizations, with the
-eval corpus schema each enrolled Agent declares:
-
-```console
-cayu cloud admin arena-enrollments
-cayu cloud admin arena-enrollments --below-schema 6
-cayu cloud admin arena-enrollments --json
-```
-
-Each row is one enrolled Arena agent: its Organization, the Cloud Agent it is bound to
-(`unbound` when none), the Git commit it was enrolled from when Arena recorded one, its
-enrollment (`#sequence` and fingerprint), the lowest corpus schema it declares, and where that
-schema came from:
-
-- `recorded`: Arena recorded it when the Agent enrolled;
-- `current_release`: the enrollment predates that, so Cloud read the corpora the bound Agent's
-  current Release declares under `[tool.cayu.improvement]` and each file's `schema_version`;
-- `unknown`: neither, with the reason in brackets, such as `not_bound` or
-  `source_not_uploaded` (a Release built from a connected repository).
-
-`--below-schema N` keeps the rows whose shown schema is below `N`, with their source, and says
-how many rows show no schema (unknown, or no corpus declared) and so aren't listed. Cayu 0.16.3
-and later read only corpus schema 6, so `--below-schema 6` lists the Agents an Arena on a newer
-Cayu would refuse with `declaration_invalid` at their next enrollment, until they re-export their
-corpora. With `--json`, `result.items` holds Cloud's rows (`agent_id`, `organization_id`,
-`application_id`, `bound`, `enrollment`, `arena_error` and `corpus_schema` with `source`,
-`version`, `corpora`, `release` and `reason`); with `--below-schema`, `result` also has
-`below_schema` and `without_schema`, the count left out.
-
-Cloud reads them with the install's Arena inventory token, which can do nothing else in Arena.
-Without it the command exits `2` with `arena_inventory_not_configured`, and the message names
-the setting; `arena_inventory_unconfigured` means the Arena service has no token of its own, and
-`arena_inventory_refused` that the two differ. Cloud refuses anyone but a platform administrator
-(`platform_admin_required`), and a Cloud that doesn't list them yet gives
-`arena_enrollments_unsupported`.
-
-## An Agent's runtime record
-
-Cayu Cloud keeps a runtime record for each deployed Agent. Among other things it notes which
-Release last ran the Agent's own `[database] migrate` (`app_database_migration`) and which
-release image last ran `cayu storage migrate` on its database (`migrated_image_digest`), so a
-later publication doesn't run them again and a rollback never runs an older migration against
-newer tables. When the Agent's database is restored from a backup, those notes describe tables
-that are gone. A Cayu platform administrator reads the record and forgets a note, so the Agent's
-next deploy runs that migration again, without AWS, Kubernetes or database access:
+Cloud retains the immutable runtime artifacts an Agent's Releases ran on, and retires them once
+nothing needs them. `runtimes list|status` show them, for anyone who may see the Agent, and an
+Organization's developers and admins change one's lifecycle:
 
 ```console
-cayu cloud admin runtime-record show my-agent --organization org_123
-cayu cloud admin runtime-record show my-agent --organization org_123 --json
-cayu cloud admin runtime-record forget-migration my-agent --organization org_123 --revision 17
-cayu cloud admin runtime-record forget-migration my-agent --organization org_123 --revision 17 \
-  --note migrated_image_digest
+cayu cloud runtimes list --application my-agent
+cayu cloud runtimes status rta_123 --application my-agent
+cayu cloud runtimes hold rta_123 --application my-agent --reason "Keep for review."
+cayu cloud runtimes release-hold rta_123 --application my-agent
+cayu cloud runtimes retire rta_123 --application my-agent
 ```
 
-`show` prints the record's `revision`, where Cloud keeps it (`location`), the Release it runs and
-its migration notes, then the `forget-migration` command for that revision, with the same
-`--context` and `--api-key-file` (`result.commands.forget_migration`); `--json` prints the whole
-record in `result.record`. The record names secrets by reference and holds no secret
-values. `--organization` names the Organization that owns the Agent and is required.
+`hold` keeps the artifact from being retired and records `--reason` with it, `release-hold`
+lets it be retired again, and `retire` retires it now
+(`POST /v1/applications/{id}/runtime-artifacts/{artifact}/hold|release-hold|retire`); each prints
+the artifact as Cloud answers it. They change the Agent, so they say which Organization they act
+in and are refused outside the one it deploys to
+([Where an Agent deploys](#where-an-agent-deploys)). To destroy one of the Agent's Releases and
+wait until it is gone, use `cayu cloud deployment destroy DEPLOYMENT_ID --application my-agent
+--wait` ([Cancelling, resuming and destroying a release](#cancelling-resuming-and-destroying-a-release)).
 
-`forget-migration` drops each `--note` (`app_database_migration` by default; repeat it for both)
-and prints the record's new revision and the notes it held (`result.forgotten`); a note the
-record doesn't hold changes nothing. Cloud changes the record only while it is still at
-`--revision`, no publication or other service change of the Agent runs and no migration of it may
-still be running, and only for an active Agent. Otherwise the command exits `2` with the code
-Cloud gave, having changed nothing: `runtime_record_changed` (read the record again and decide
-again), `service_busy`, `database_migration_running` or `application_archived`. An Agent never
-published has no record (`runtime_record_not_found`). Deploy the Agent afterwards to run the
-migration. Cloud refuses anyone but a platform administrator (`platform_admin_required`), and a
-Cloud without these commands gives `runtime_records_unsupported`.
+## The install's operator
 
-## Platform administration
-
-A signed-in Cayu platform administrator manages the install and repairs any Organization's
-Agents from `cayu cloud admin`. Each command prints one JSON document (`connections checks`
-prints a table unless given `--json`). Cloud refuses the commands
-below to anyone else, an Organization admin or an Organization API key included (the
-Organization-scoped repairs further down are the exception): the command exits `2` with
-category `platform_admin_required`, saying to sign in with `cayu cloud login` and run it without
-a key file. A Cloud that doesn't serve a command gives `admin_command_unsupported`.
-
-```console
-cayu cloud admin platform-admin list
-cayu cloud admin platform-admin grant user_123
-cayu cloud admin platform-admin revoke user_123
-cayu cloud admin access-requests list [--status pending] [--limit 50 --cursor CURSOR]
-cayu cloud admin access-requests get req_123
-cayu cloud admin organizations list [--query "Example"]
-cayu cloud admin organizations agents org_123
-cayu cloud admin access-requests approve req_123 --organization org_123 --role member
-cayu cloud admin access-requests approve req_123 --new-organization "Example Co"
-cayu cloud admin access-requests reject req_123
-cayu cloud admin applications move my-agent --to-organization org_456
-cayu cloud admin agent-lease show my-agent --organization org_123
-cayu cloud admin agent-lease confirm-exit my-agent --organization org_123 --ref REF \
-  --reason "The Job finished." [--outside-runtime]
-cayu cloud admin archive blocked [--limit 100]
-cayu cloud admin archive show my-agent --organization org_123
-cayu cloud admin archive confirm-exit my-agent --organization org_123 --kind agent_task \
-  --subject TASK --reason "The task's container is gone."
-cayu cloud admin connections move-model-credentials
-cayu cloud admin connections checks [--json]
-cayu cloud admin gateway usage 2026-10 [--organization org_123]
-cayu cloud admin gateway policy show org_123
-cayu cloud admin gateway policy set-models org_123 --model claude-haiku --reason "Asked for it."
-cayu cloud admin gateway policy add-models org_123 --model claude-sonnet --reason "Asked for it."
-cayu cloud admin gateway policy follow-catalog org_123 --reason "Back to the catalog."
-```
-
-- `platform-admin list` names each platform administrator with who granted the access and
-  when; `configured` marks one the install's configuration names, which only a change to it
-  revokes. Cloud refuses to revoke your own access.
-- `access-requests list` lists requests for access to the install, newest first, optionally
-  with one `--status` (`pending`, `provisioning`, `invited`, `accepted`, `rejected` or
-  `failed`): every one, or with `--limit` (1 to 100) a page at a time, passing
-  `result.next_cursor` as `--cursor` for the next page. `access-requests get` shows one.
-  `organizations list` lists the install's Organizations with each one's `agent_count`
-  (`--query` keeps those whose name matches; it doesn't page), and `organizations agents`
-  lists one Organization's Agents, archived ones included, so you can choose where to admit a
-  request.
-- `access-requests approve` admits the person to an existing Organization (`--organization`,
-  with `--role admin` or `member`) or to a new one (`--new-organization`); `reject` declines.
-- `applications move` moves an Agent to another Organization, keeping its slug, URL, data,
-  settings, secrets and schedules, and restarts it there. Cloud refuses while anything still
-  runs that the move would cut off, with a code that says what and a message that says what to
-  do, and nothing moves: `release_in_progress`, `service_operation_in_progress`,
-  `sandboxes_live`, `evaluations_unfinished`, `compass_enrolled`, `compound_grants_active`,
-  `console_project_linked`, `agent_busy`, `move_in_progress`, `previous_move_unfinished`,
-  `agent_name_taken`, `agent_archived`, `organization_unknown` or
-  `agent_named_in_install_configuration`. When the records moved but the runtime step didn't
-  finish, `result.status` is `runtime_pending` and `result.commands.finish_move` is the same
-  move, which finishes it; moving an Agent again to the Organization it is in changes nothing.
-- `agent-lease show` lists the lifecycle leases an Agent's publications and service changes
-  hold and the platform work started under them; `agent-lease confirm-exit` records, with your
-  reason, that work Cloud can no longer see has ended. `archive blocked` lists blocked archives
-  in every Organization, `archive show` one Agent's, and `archive confirm-exit` records that the
-  task (`agent_task`) or runtime lease (`runtime_lease`) blocking it has ended. Cloud records
-  nothing and says why when the platform still describes the work
-  (`archive_exit_still_described`), reports it stopped, which needs no confirmation
-  (`archive_exit_already_stopped`), can't answer for it (`archive_exit_outside_cluster`; for
-  lease work, check the platform yourself and pass `--outside-runtime`) or can't be asked now
-  (`archive_exit_unverifiable`, try again later); when the subject doesn't block the archive
-  (`archive_exit_not_blocking`); or when the lease work isn't recorded as possibly running
-  (`lease_work_not_open`) or the operation that started it still runs (`lease_work_still_held`).
-- `connections move-model-credentials` moves the credentials an earlier Cloud kept for model
-  connections with the app's into the model credential store, and prints how many; run again,
-  it moves nothing.
-- `connections checks` shows Cloud's background connection checks across every Organization:
-  how often each bound, `ready` connection is checked (`interval_seconds`), then, for each
-  connector Cloud checks, how many of its connections are due a check now (`due`, those being
-  checked included), how many of those were never checked (`never_checked`), and since when
-  the longest-waiting one checked before has been due (`oldest_due_at`, empty where none is or
-  only never-checked ones are). A `due` that stays high, or an `oldest_due_at` well past one
-  interval, means the checks are falling behind. It prints a table, or the JSON envelope with
-  `--json`. A Cloud from before these checks answers `connection_checks_unavailable`, and one
-  with connections turned off `connections_disabled`.
-- `gateway usage` is the whole install's Gateway usage for one UTC month (`YYYY-MM`, the current
-  month by default): the report `gateway usage month` gives an Organization, for every
-  Organization on the install, or only the one `--organization` names. It is measured usage at
-  admitted prices (`reconciliation: not_verified`), not a reconciled bill. A Cloud from before
-  this report answers `admin_command_unsupported`.
-- `gateway policy show` reads an Organization's Gateway models: its policy, whether it follows
-  the install's catalog (`follows_catalog`), the models it admits now (`admitted_models`) and
-  the catalog. `set-models` narrows it to exactly the models given, `add-models` adds to its
-  list (nothing to do while it follows the catalog) and `follow-catalog` lets it follow the
-  catalog again; each records `--reason` with the change and you as its actor. A refusal keeps
-  Cloud's code and message: `not_enrolled` (the Gateway hasn't enrolled the Organization),
-  `refused` (the policy doesn't allow the change) and `conflict` (it changed meanwhile: read it
-  and try again) change nothing; after `outcome_unknown` the change may have applied, so read it
-  before running the same change again. A Cloud without these routes answers `admin_command_unsupported`.
-
-The commands that name another Organization's Agent take its exact slug and `--organization`,
-the Organization that owns it.
-
-Three repairs act in one Organization instead, through its own routes, so they take
-`--application` (the Agent's name, slug or id) and act where the command acts (`--organization`,
-else the login's Organization). Cloud lets that Organization's developers and admins run
-`runtimes` and `cleanup`, and its admins `activity-reader`:
-
-```console
-cayu cloud admin runtimes hold rta_123 --application my-agent --reason "Keep for review."
-cayu cloud admin runtimes release-hold rta_123 --application my-agent
-cayu cloud admin runtimes retire rta_123 --application my-agent
-cayu cloud admin cleanup --application my-agent --deployment dep_123 \
-  [--poll-seconds 5 --wait-seconds 900]
-cayu cloud admin activity-reader show --application my-agent
-cayu cloud admin activity-reader setup --application my-agent
-cayu cloud admin activity-reader restart --application my-agent
-```
-
-- `runtimes` holds a retained runtime artifact so it is never retired, releases the hold, or
-  retires it now (`cayu cloud runtimes list|status` show them).
-- `cleanup` destroys one of the Agent's Releases and reads it until Cloud reports it
-  `destroyed`; it exits `2` with `release_cleanup_failed` when the Release ends another way and
-  `wait_timeout` when `--wait-seconds` runs out, and refuses an unordered wait before it destroys
-  anything.
-- `activity-reader` is the reader Cloud follows the Agent's Runtime activity with, which Cloud
-  sets up itself. `show` prints its configuration and revision, `setup` runs Cloud's setup now,
-  and `restart` reads the Agent's store again from its beginning, as after a restore, at the
-  revision it just read: `activity_reader_changed` means it changed since, so run it again.
-  `result.rollout_required` says when the Agent's next publish binds the reader's credential.
+`cayu cloud` acts in the Organizations you belong to. What spans the install is its operator's,
+who runs the install's own tool (`cayu-install`) with the install's cluster and cloud access:
+approving access requests, creating and renaming Organizations, moving an Agent to another
+Organization or importing another Organization's export, reading and correcting an Agent's
+runtime record, listing Arena's case enrollments, Gateway usage across Organizations, confirming
+that work blocking a lease or an archive has ended, and which revision of Cayu Cloud the install
+runs. Cayu Cloud no longer serves these to the CLI.
 
 ## Agent settings
 

@@ -1,13 +1,9 @@
-"""`cayu cloud team` and `cayu cloud organizations create|rename`: who is in an Organization,
-and who works with each of its Agents.
+"""`cayu cloud team`: who is in an Organization, and who works with each of its Agents.
 
 `team` acts in the Organization the command acts in (the login's, or `--organization`): its
 members and their roles, its pending invitations, and each Agent's people, chosen from the
 Organization's people. Reading the members and roles needs a signed-in member; invitations and
 changes to members need a signed-in Organization admin, since Cloud refuses an API key there.
-
-`organizations create|rename` are a Cayu platform administrator's: `rename` names the
-Organization it changes by its id, so it acts the same whichever Organization the login acts in.
 
 Every command prints one JSON document.
 """
@@ -18,12 +14,9 @@ import argparse
 from typing import Any
 from urllib.parse import quote
 
-from cayu.cli._cloud_agent_homes import ORGANIZATION_ID
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._output import terminal_safe
 
-#: The `organizations` commands a platform administrator runs, which name their Organization.
-ORGANIZATION_CHANGES = ("create", "rename")
 #: The `team` commands that change the Organization's members or invitations.
 TEAM_CHANGES = ("invite", "revoke", "set-role", "remove")
 #: The `team` commands that need an Organization admin; `members` and `roles` need a member.
@@ -33,58 +26,6 @@ _AGENT_PEOPLE = frozenset({"people", "agent-people", "set-agent-people"})
 _MEMBERS = "/v1/organization/members"
 _INVITATIONS = "/v1/organization/invitations"
 _MAX_MEMBERS_PAGE = 100
-
-
-def add_organization_changes_parsers(
-    actions: argparse._SubParsersAction[argparse.ArgumentParser],
-) -> None:
-    """Add `create` and `rename` beside `organizations use`."""
-
-    create = actions.add_parser(
-        "create",
-        help="Create an Organization (Cayu platform administrators).",
-        description=(
-            "Create a new Cayu Cloud Organization named --name. Needs a signed-in Cayu "
-            "platform administrator."
-        ),
-    )
-    create.add_argument("--name", required=True, help="The Organization's name.")
-    rename = actions.add_parser(
-        "rename",
-        help="Rename an Organization (Cayu platform administrators).",
-        description=(
-            "Give ORG_ID the name people see when they sign in. Needs a signed-in Cayu "
-            "platform administrator, who needn't be a member of ORG_ID."
-        ),
-    )
-    rename.add_argument("organization_id", metavar="ORG_ID", type=_organization_id)
-    rename.add_argument("--name", required=True, help="The Organization's new name.")
-
-
-def organization_changes_command(
-    arguments: argparse.Namespace, *, client: CloudApiClient
-) -> dict[str, Any]:
-    """Run `organizations create|rename` and return its JSON answer."""
-
-    action = arguments.organization_command
-    try:
-        if action == "create":
-            result = client.request(
-                "POST", "/v1/admin/organizations", payload={"name": arguments.name}
-            )
-        else:
-            path = f"/v1/admin/organizations/{quote(arguments.organization_id, safe='')}"
-            result = client.request("PATCH", path, payload={"name": arguments.name})
-    except CloudApiError as exc:
-        if exc.status_code == 403 and exc.code is None:
-            raise CloudApiError(
-                "platform_admin_required",
-                f"`cayu cloud organizations {action}` needs a signed-in Cayu platform "
-                "administrator (`cayu cloud login`).",
-                status_code=403,
-            ) from None
-        raise _with_reason(exc) from None
-    return {"operation": f"organizations.{action}", "result": result}
 
 
 def add_team_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -298,12 +239,6 @@ def _team_request(
         return client.request("GET", path)
     user_ids = [] if arguments.no_one else list(dict.fromkeys(arguments.user_ids))
     return client.request("PUT", path, payload={"user_ids": user_ids})
-
-
-def _organization_id(value: str) -> str:
-    if ORGANIZATION_ID.fullmatch(value) is None:
-        raise argparse.ArgumentTypeError("must be an Organization id such as org_01...")
-    return value
 
 
 def _page_size(value: str) -> int:

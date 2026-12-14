@@ -9,9 +9,8 @@ target doesn't set yet (``missing_secrets``).
 
 Both run in Cloud's deployment worker; the CLI polls until they finish. ``--no-wait`` returns
 once Cloud has queued one; ``exports``/``imports`` list an Agent's, and ``export-status``/
-``import-status`` read one. An Organization admin works on its own Agents; a Cayu platform
-administrator names any Organization's Agent with ``--organization`` and may import any
-Organization's export, which is how an Agent's records follow it to another Organization.
+``import-status`` read one. An Organization admin works on its own Organization's Agents and
+exports.
 
 Each command prints the JSON envelope the other ``cayu cloud`` commands print. A failed
 export or import exits 2 with Cloud's ``code`` and message; a wait that runs out exits 2 with
@@ -83,13 +82,6 @@ def add_data_transfer_parsers(
 
     def agent(parser: argparse.ArgumentParser) -> None:
         parser.add_argument("application", type=application, help="The exact Agent slug.")
-        parser.add_argument(
-            "--organization",
-            help=(
-                "The Agent's Organization, for a Cayu platform administrator working on "
-                "another Organization's Agent. Without it, the selected Organization's."
-            ),
-        )
 
     def waits(parser: argparse.ArgumentParser) -> None:
         parser.add_argument("--no-wait", action="store_true", help="Return once queued.")
@@ -103,9 +95,9 @@ def add_data_transfer_parsers(
             "Archive the Agent's PostgreSQL database (dumped as its own database role) and its "
             "/data files into one archive in the install's storage, with the names (never the "
             "values) of its secrets, and wait until it is stored. Needs an organization "
-            "administrator, or a platform administrator with --organization. An export of a "
-            "running Agent may catch files newer or older than its database; destroy its "
-            "service first (pausing leaves its web process writing) for an exact copy."
+            "administrator. An export of a running Agent may catch files newer or older than "
+            "its database; destroy its service first (pausing leaves its web process writing) "
+            "for an exact copy."
         ),
     )
     agent(export)
@@ -131,8 +123,7 @@ def add_data_transfer_parsers(
             "records or files is refused and left alone unless --overwrite is given. The "
             "result's missing_secrets names the export's secrets the Agent doesn't set yet; "
             "set them, then deploy or roll back to start it. Needs an organization "
-            "administrator (its own Organization's export), or a platform administrator with "
-            "--organization (any Organization's export)."
+            "administrator, and an export of its own Organization's."
         ),
     )
     agent(restore)
@@ -172,7 +163,7 @@ def data_transfer_command(
 
     action = str(arguments.application_command)
     kind: Kind = "import" if action.startswith("import") else "export"
-    base = _agent_path(arguments)
+    base = agent_path(str(arguments.application))
     collection = f"{base}/data-{kind}s"
     operation = f"applications.{action}"
     if action in {"exports", "imports"}:
@@ -198,7 +189,6 @@ def data_transfer_command(
         f"{kind}-status",
         str(arguments.application),
         str(transfer["id"]),
-        *(("--organization", arguments.organization) if arguments.organization else ()),
     ]
     path = f"{collection}/{quote(str(transfer['id']), safe='')}"
     transfer = wait_for_transfer(
@@ -254,21 +244,10 @@ def wait_for_transfer(
     return transfer
 
 
-def _agent_path(arguments: argparse.Namespace) -> str:
-    return agent_path(str(arguments.application), arguments.organization)
+def agent_path(application: str) -> str:
+    """The Agent's routes."""
 
-
-def agent_path(application: str, organization: str | None) -> str:
-    """The Agent's routes: an Organization admin's, or a platform administrator's with
-    ``organization``."""
-
-    agent = quote(application, safe="")
-    if organization is not None and not str(organization).strip():
-        # An empty variable in a script must never fall back to the selected Organization.
-        raise CloudApiError("invalid_input", "--organization must name an Organization.")
-    if organization:
-        return f"/v1/admin/organizations/{quote(organization, safe='')}/applications/{agent}"
-    return f"/v1/applications/{agent}"
+    return f"/v1/applications/{quote(application, safe='')}"
 
 
 def _transfer(value: object) -> dict[str, Any]:

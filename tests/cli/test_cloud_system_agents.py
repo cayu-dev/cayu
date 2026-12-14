@@ -29,15 +29,6 @@ def _run(monkeypatch, capsys, cloud: _Cloud, *argv: str) -> tuple[int, str]:
     return code, capsys.readouterr().out
 
 
-def test_the_admin_group_has_no_system_agents_command(capsys) -> None:
-    code = main(["cloud", "admin", "system-agents", "--json"])
-
-    assert code == 2
-    error = json.loads(capsys.readouterr().out)["error"]
-    assert error["category"] == "invalid_input"
-    assert "invalid choice: 'system-agents'" in error["message"]
-
-
 def _status(monkeypatch, capsys, service: dict[str, Any]) -> dict[str, Any]:
     cloud = _Cloud(
         {

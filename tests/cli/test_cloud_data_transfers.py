@@ -99,21 +99,16 @@ def test_import_names_the_export_and_reports_the_secrets_still_needed() -> None:
     )
 
 
-def test_a_platform_admin_names_the_organization_and_no_wait_returns_once_queued() -> None:
+def test_no_wait_returns_once_queued() -> None:
     client = TransferClient()
 
-    result = run(
-        parse(
-            "import", "support-copy", "--from", EXPORT_ID, "--organization", "org_beta", "--no-wait"
-        ),
-        client,
-    )
+    result = run(parse("import", "support-copy", "--from", EXPORT_ID, "--no-wait"), client)
 
     assert result["result"]["status"] == "queued"
     assert client.requests == [
         (
             "POST",
-            "/v1/admin/organizations/org_beta/applications/support-copy/data-imports",
+            "/v1/applications/support-copy/data-imports",
             {"payload": {"export_id": EXPORT_ID, "overwrite": False}},
         )
     ]
@@ -123,9 +118,7 @@ def test_listing_and_reading_one_transfer() -> None:
     client = TransferClient(pending=0)
 
     listed = run(parse("exports", "my-agent"), client)
-    shown = run(
-        parse("import-status", "support-copy", IMPORT_ID, "--organization", "org_a"), client
-    )
+    shown = run(parse("import-status", "support-copy", IMPORT_ID), client)
 
     assert listed == {
         "operation": "applications.exports",
@@ -136,10 +129,7 @@ def test_listing_and_reading_one_transfer() -> None:
     assert shown["result"]["id"] == IMPORT_ID
     assert [request[:2] for request in client.requests] == [
         ("GET", "/v1/applications/my-agent/data-exports"),
-        (
-            "GET",
-            f"/v1/admin/organizations/org_a/applications/support-copy/data-imports/{IMPORT_ID}",
-        ),
+        ("GET", f"/v1/applications/support-copy/data-imports/{IMPORT_ID}"),
     ]
 
 
@@ -194,19 +184,18 @@ def test_brief_outages_while_waiting_are_retried() -> None:
     assert result["result"]["status"] == "succeeded"
 
 
-def test_an_empty_organization_is_refused_rather_than_meaning_the_selected_one() -> None:
-    client = TransferClient()
+def test_no_command_names_another_organizations_agent() -> None:
+    with pytest.raises(cloud_cli.CloudCommandError) as raised:
+        parse("export", "support-copy", "--organization", "org_beta")
 
-    with pytest.raises(CloudApiError) as refused:
-        run(
-            parse(
-                "import", "support-copy", "--from", EXPORT_ID, "--organization", "", "--overwrite"
-            ),
-            client,
-        )
+    assert str(raised.value) == "unrecognized arguments: --organization org_beta"
 
-    assert refused.value.category == "invalid_input"
-    assert client.requests == []
+
+def test_an_import_is_checked_against_where_the_agent_deploys() -> None:
+    arguments = parse("import", "support-copy", "--from", EXPORT_ID, "--organization", "org_2")
+
+    assert arguments._cloud_change == "agent_slug"
+    assert arguments.intended_organization == "org_2"
 
 
 def test_an_export_needs_an_exact_slug_and_an_import_its_export() -> None:

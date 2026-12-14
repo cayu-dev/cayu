@@ -18,7 +18,6 @@ from cayu.cli._cloud_api import CloudApiError, _rejection
 
 AGENT = "my-agent"
 BASE = f"/v1/applications/{AGENT}"
-ADMIN_BASE = f"/v1/admin/organizations/org_other/applications/{AGENT}"
 EXPORT_ID = "exp_0123456789abcdef01234567"
 SAFETY_ID = "exp_fedcba9876543210fedcba98"
 IMPORT_ID = "imp_0123456789abcdef01234567"
@@ -242,7 +241,7 @@ def test_dump_of_a_named_snapshot_with_its_files_writes_the_whole_archive(
     tmp_path: Path,
 ) -> None:
     cloud = FakeCloud()
-    cloud.on("GET", f"{ADMIN_BASE}/data-exports/{EXPORT_ID}/download", cloud.download)
+    cloud.on("GET", f"{BASE}/data-exports/{EXPORT_ID}/download", cloud.download)
     output = tmp_path / "agent.tar"
 
     result = run(
@@ -250,8 +249,6 @@ def test_dump_of_a_named_snapshot_with_its_files_writes_the_whole_archive(
         "dump",
         "--application",
         AGENT,
-        "--organization",
-        "org_other",
         "--snapshot",
         EXPORT_ID,
         "--include-files",
@@ -263,7 +260,7 @@ def test_dump_of_a_named_snapshot_with_its_files_writes_the_whole_archive(
     assert output.read_bytes() == ARCHIVE
     assert result["result"]["content"] == "archive"
     assert result["result"]["snapshot_taken"] is False
-    assert cloud.routes() == [("GET", f"{ADMIN_BASE}/data-exports/{EXPORT_ID}/download")]
+    assert cloud.routes() == [("GET", f"{BASE}/data-exports/{EXPORT_ID}/download")]
 
 
 @pytest.mark.parametrize("include_files", [False, True])
@@ -411,28 +408,6 @@ def test_a_failed_restore_after_stop_leaves_the_agent_stopped(
     assert ("PUT", f"{BASE}/service") not in cloud.routes()
     assert "service redeploy --application my-agent" in capsys.readouterr().err
     assert failure(raised.value, capsys)["code"] == "database_restore_failed"
-
-
-def test_restore_stop_is_refused_for_another_organizations_agent(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    cloud = FakeCloud()
-
-    with pytest.raises(CloudApiError) as raised:
-        run(
-            cloud,
-            "restore",
-            "--application",
-            AGENT,
-            "--organization",
-            "org_other",
-            "--snapshot",
-            EXPORT_ID,
-            "--stop",
-        )
-
-    assert failure(raised.value, capsys)["category"] == "invalid_input"
-    assert cloud.requests == []
 
 
 def test_query_prints_the_rows_as_a_table() -> None:
@@ -591,16 +566,6 @@ def test_statements_lists_the_record() -> None:
     assert "SELECT id FROM cayu_sessions" in text
 
 
-@pytest.mark.parametrize("argv", [["query", "SELECT 1"], ["statements"]])
-def test_query_and_statements_take_no_other_organization(
-    argv: list[str],
-) -> None:
-    with pytest.raises(cloud_cli.CloudCommandError) as raised:
-        parse(*argv, "--application", AGENT, "--organization", "org_other")
-
-    assert str(raised.value) == "unrecognized arguments: --organization org_other"
-
-
 @pytest.mark.parametrize(
     "argv",
     [
@@ -609,12 +574,15 @@ def test_query_and_statements_take_no_other_organization(
         ["delete-snapshot", EXPORT_ID],
         ["dump", "-o", "agent.pgdump"],
         ["restore", "--snapshot", EXPORT_ID],
+        ["query", "SELECT 1"],
+        ["statements"],
     ],
 )
-def test_the_other_commands_still_name_another_organizations_agent(argv: list[str]) -> None:
-    arguments = parse(*argv, "--application", AGENT, "--organization", "org_other")
+def test_no_command_names_another_organizations_agent(argv: list[str]) -> None:
+    with pytest.raises(cloud_cli.CloudCommandError) as raised:
+        parse(*argv, "--application", AGENT, "--organization", "org_other")
 
-    assert arguments.organization == "org_other"
+    assert str(raised.value) == "unrecognized arguments: --organization org_other"
 
 
 def test_a_refused_restore_after_stop_names_how_to_start_the_agent(

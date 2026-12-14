@@ -26,6 +26,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 from urllib.parse import quote
 
+from cayu.cli._cloud_activity_reader import add_reader_parser, reader_command
 from cayu.cli._cloud_activity_runs import add_runs_parser, runs_command
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_reference import APPLICATION_HELP
@@ -44,14 +45,19 @@ _TIMEOUTS_LIMIT = 100
 _SHOWN_TIMEOUTS = 3
 
 
-def add_activity_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+def add_activity_parser(
+    commands: argparse._SubParsersAction[argparse.ArgumentParser], *, organization_help: str
+) -> None:
+    """``organization_help`` describes `activity reader show`'s own `--organization`."""
+
     activity = commands.add_parser(
         "activity",
         help="Read how Cayu Cloud reads an Agent's activity.",
         description=(
             "Read how Cayu Cloud reads an Agent's runs and human touches through the "
             "cayu.cloud-agent contract,"
-            " and list those runs with their model cost (runs)."
+            " list those runs with their model cost (runs), and show, set up or restart the "
+            "reader itself (reader, Organization admins)."
         ),
     )
     actions = activity.add_subparsers(dest="activity_command", required=True)
@@ -67,6 +73,7 @@ def add_activity_parser(commands: argparse._SubParsersAction[argparse.ArgumentPa
     status.add_argument("--application", required=True, help=APPLICATION_HELP)
     add_output_argument(status, render_status, failure=render_failure)
     add_runs_parser(actions)
+    add_reader_parser(actions, organization_help=organization_help)
 
 
 def activity_command(
@@ -74,6 +81,8 @@ def activity_command(
 ) -> dict[str, Any]:
     if arguments.activity_command == "runs":
         return runs_command(arguments, client=client, application_id=application_id)
+    if arguments.activity_command == "reader":
+        return reader_command(arguments, client=client, application_id=application_id)
     return {
         "operation": "activity.status",
         "result": {

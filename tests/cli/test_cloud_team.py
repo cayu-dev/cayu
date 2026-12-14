@@ -1,5 +1,4 @@
-"""`cayu cloud team` and `cayu cloud organizations create|rename` over Cloud's Organization
-membership routes."""
+"""`cayu cloud team` over Cloud's Organization membership routes."""
 
 from __future__ import annotations
 
@@ -53,19 +52,27 @@ def test_help_lists_every_team_and_organization_command(
     with pytest.raises(SystemExit):
         main(["cloud", "organizations", "--help"])
     organizations_help = capsys.readouterr().out
-    for command in ("use", "create", "rename"):
-        assert command in organizations_help
-    assert "add-member" not in organizations_help
+    assert "use" in organizations_help
+    for command in ("add-member", "create", "rename"):
+        assert command not in organizations_help
 
 
-def test_organizations_has_no_add_member_command(capsys: pytest.CaptureFixture[str]) -> None:
-    code, output = _run(
-        ["organizations", "add-member", "org_new", "--email", "x@example.com"], capsys
-    )
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["add-member", "org_new", "--email", "x@example.com"],
+        ["create", "--name", "Acme"],
+        ["rename", "org_new", "--name", "Acme Labs"],
+    ],
+)
+def test_organizations_has_no_command_to_change_another_organization(
+    capsys: pytest.CaptureFixture[str], arguments: list[str]
+) -> None:
+    code, output = _run(["organizations", *arguments], capsys)
 
     assert code == 2
     assert output["error"]["category"] == "invalid_input"
-    assert "invalid choice: 'add-member'" in output["error"]["message"]
+    assert f"invalid choice: '{arguments[0]}'" in output["error"]["message"]
 
 
 def test_team_reads_need_no_organization_check(cloud, capsys: pytest.CaptureFixture[str]) -> None:
@@ -309,96 +316,6 @@ def test_team_refusals_say_who_may_run_them_and_why(
 
     code, output = _run(["team", "remove", "user_ada"], capsys)
     assert "must keep at least one administrator" in output["error"]["message"]
-
-
-def test_organizations_create_and_rename_name_their_organization(
-    cloud, capsys: pytest.CaptureFixture[str]
-) -> None:
-    fake = cloud(
-        {
-            ("POST", "/v1/admin/organizations"): httpx.Response(
-                201, json={"id": "org_new", "name": "Acme"}
-            ),
-            ("PATCH", "/v1/admin/organizations/org_new"): httpx.Response(
-                200, json={"id": "org_new", "name": "Acme Labs"}
-            ),
-        }
-    )
-
-    for arguments, operation, request in (
-        (
-            ["create", "--name", "Acme"],
-            "organizations.create",
-            ("POST", "/v1/admin/organizations", {"name": "Acme"}),
-        ),
-        (
-            ["rename", "org_new", "--name", "Acme Labs"],
-            "organizations.rename",
-            ("PATCH", "/v1/admin/organizations/org_new", {"name": "Acme Labs"}),
-        ),
-    ):
-        code, output = _run(["organizations", *arguments], capsys)
-        assert (code, output["operation"]) == (0, operation), output
-        # They act on the Organization they name, whichever one the login acts in.
-        assert "organization" not in output
-        assert _sent(fake) == request
-    assert all(request.url.path != "/v1/me" for request in fake.requests)
-
-
-def test_organization_changes_refuse_organization_and_ignore_its_variable(
-    cloud, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    fake = cloud(
-        {
-            ("PATCH", "/v1/admin/organizations/org_new"): httpx.Response(
-                200, json={"id": "org_new", "name": "Acme Labs"}
-            ),
-        }
-    )
-
-    code, output = _run(
-        ["--organization", "org_other", "organizations", "rename", "org_new", "--name", "X"],
-        capsys,
-    )
-    assert code != 0
-    assert output["error"]["category"] == "invalid_input"
-    assert "names the one it changes as ORG_ID" in output["error"]["message"]
-    assert fake.requests == []
-
-    monkeypatch.setenv("CAYU_CLOUD_ORGANIZATION", "org_other")
-    code, output = _run(["organizations", "rename", "org_new", "--name", "Acme Labs"], capsys)
-    assert code == 0, output
-    assert _sent(fake) == ("PATCH", "/v1/admin/organizations/org_new", {"name": "Acme Labs"})
-
-
-def test_organization_changes_refuse_a_malformed_organization_id(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    code, output = _run(["organizations", "rename", "org/../x", "--name", "X"], capsys)
-    assert code == 2
-    assert "Organization id" in output["error"]["message"]
-
-
-def test_organization_changes_say_they_need_a_platform_administrator(
-    cloud, capsys: pytest.CaptureFixture[str]
-) -> None:
-    cloud(
-        {
-            ("POST", "/v1/admin/organizations"): httpx.Response(
-                403, json={"detail": "Cayu Cloud platform administrator access is required."}
-            ),
-            ("PATCH", "/v1/admin/organizations/org_none"): httpx.Response(
-                404, json={"detail": "Organization not found."}
-            ),
-        }
-    )
-
-    code, output = _run(["organizations", "create", "--name", "Acme"], capsys)
-    assert code != 0
-    assert output["error"]["category"] == "platform_admin_required"
-
-    code, output = _run(["organizations", "rename", "org_none", "--name", "X"], capsys)
-    assert "Cayu Cloud said: Organization not found." in output["error"]["message"]
 
 
 def test_an_empty_application_is_refused_as_json(cloud, capsys: pytest.CaptureFixture[str]) -> None:

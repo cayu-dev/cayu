@@ -319,6 +319,7 @@ def test_the_organization_variable_alone_never_moves_an_agent(
         ["data-move", "resume", "invoices", "--application", _AGENT, "--json"],
         ["service", "restart", "--application", _AGENT],
         ["applications", "archive", _AGENT, "--expected-revision", "3"],
+        ["applications", "import", _AGENT, "--from", "exp_one", "--overwrite", "--no-wait"],
         # By the name it was deployed with, too.
         ["service", "pause", "--application", "Support Agent"],
         # The database commands that change the Agent or take its data out.
@@ -776,7 +777,7 @@ def test_follow_ups_name_an_organization_the_variable_chose() -> None:
     assert cloud_cli._cloud_recovery_arguments(arguments) == ("--organization", "org_demo")
 
 
-def test_a_database_read_or_a_platform_administrators_target_is_not_checked(
+def test_a_database_read_is_not_checked(
     config: Path,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -788,26 +789,10 @@ def test_a_database_read_or_a_platform_administrators_target_is_not_checked(
         Organization(api_url=_PRODUCTION, id="org_acme", name="Acme"),
         name="Support Agent",
     )
-    cloud = _use(monkeypatch, _Cloud("org_demo"))
+    _use(monkeypatch, _Cloud("org_demo"))
 
     code, _output, err = _cloud(
         capsys, tmp_path, "database", "snapshots", "--application", _AGENT, "--json"
     )
     assert code == 2  # the fake Cloud's answer isn't a list; the guard let it through
     assert "acting in" not in err
-    code, _output, err = _cloud(
-        capsys,
-        tmp_path,
-        "database",
-        "delete-snapshot",
-        "exp_one",
-        "--application",
-        _AGENT,
-        "--organization",
-        "org_acme",
-        "--json",
-    )
-    assert code == 0
-    assert cloud.changes() == [
-        ("DELETE", f"/v1/admin/organizations/org_acme/applications/{_AGENT}/data-exports/exp_one")
-    ]

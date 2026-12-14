@@ -22,11 +22,9 @@ again once the restore succeeded.
 ``--yes-write`` runs it read-write and commits it. Cloud records every statement and who ran
 it, which ``statements`` lists. No database credential reaches this machine.
 
-An Organization admin works on its own Agents; a Cayu platform administrator names any
-Organization's Agent with ``--organization``, except for ``query`` and ``statements``, which
-Cloud serves only in the Agent's own Organization. Cloud's refusals come through with their code
-and message, a query's with its ``statement_id`` and ``sqlstate``; a Cloud without these routes
-is reported as ``database_commands_unsupported``.
+An Organization admin works on its own Organization's Agents. Cloud's refusals come through
+with their code and message, a query's with its ``statement_id`` and ``sqlstate``; a Cloud
+without these routes is reported as ``database_commands_unsupported``.
 """
 
 from __future__ import annotations
@@ -74,10 +72,6 @@ _DATABASE_MEMBER = "database.pgdump"
 _STATEMENT_ID = re.compile(r"dbs_[0-9a-f]{24}")
 _SQLSTATE = re.compile(r"[0-9A-Z]{5}")
 _STATEMENT_SHOWN = 80
-_ORGANIZATION_HELP = (
-    "The Agent's Organization, for a Cayu platform administrator working on another "
-    "Organization's Agent (the exact Agent slug then). Without it, the selected Organization's."
-)
 
 
 class DatabaseRefusalError(CloudApiError):
@@ -108,21 +102,13 @@ def add_database_parser(
         description=(
             "Snapshot, dump, restore and query the Agent's PostgreSQL database (the Runtime's "
             "tables and its own) through Cayu Cloud, with no database credential on this "
-            "machine. Needs an organization administrator, or a platform administrator with "
-            "--organization (not for query and statements)."
+            "machine. Needs an organization administrator."
         ),
     )
     actions = database.add_subparsers(dest="database_command", required=True)
 
-    def agent(
-        parser: argparse.ArgumentParser, render: Callable[..., str], *, organization: bool
-    ) -> None:
+    def agent(parser: argparse.ArgumentParser, render: Callable[..., str]) -> None:
         parser.add_argument("--application", required=True, help=APPLICATION_HELP)
-        if organization:
-            parser.add_argument("--organization", help=_ORGANIZATION_HELP)
-        else:
-            # Cloud serves these only in the Agent's own Organization.
-            parser.set_defaults(organization=None)
         add_output_argument(parser, render, failure=render_failure)
         parser.set_defaults(_cloud_preflight=_check_agent_home)
 
@@ -138,7 +124,7 @@ def add_database_parser(
             "is consistent within its database; files written meanwhile may be newer or older."
         ),
     )
-    agent(snapshot, render_snapshot, organization=True)
+    agent(snapshot, render_snapshot)
     snapshot.add_argument("--no-wait", action="store_true", help="Return once queued.")
     waits(snapshot)
     snapshots = actions.add_parser(
@@ -147,7 +133,7 @@ def add_database_parser(
             "List the Agent's snapshots, newest first, including the ones a restore took first."
         ),
     )
-    agent(snapshots, render_snapshots, organization=True)
+    agent(snapshots, render_snapshots)
     snapshots.add_argument(
         "--limit", type=_positive, help="At most this many (Cloud's default and bound)."
     )
@@ -156,7 +142,7 @@ def add_database_parser(
         description="Delete a finished snapshot that no restore is using, archive and record.",
     )
     delete.add_argument("snapshot_id", metavar="SNAPSHOT_ID")
-    agent(delete, render_deleted, organization=True)
+    agent(delete, render_deleted)
     dump = actions.add_parser(
         "dump",
         description=(
@@ -165,7 +151,7 @@ def add_database_parser(
             "--include-files writes the whole archive (manifest, database and /data files)."
         ),
     )
-    agent(dump, render_dump, organization=True)
+    agent(dump, render_dump)
     dump.add_argument("--output", "-o", type=Path, required=True, help="The file to write.")
     dump.add_argument("--snapshot", metavar="SNAPSHOT_ID", help="Dump this snapshot.")
     dump.add_argument(
@@ -182,7 +168,7 @@ def add_database_parser(
             "destroy` does), restores, and publishes its selected Release again."
         ),
     )
-    agent(restore, render_restore, organization=True)
+    agent(restore, render_restore)
     restore.add_argument("--snapshot", required=True, metavar="SNAPSHOT_ID")
     restore.add_argument(
         "--stop",
@@ -199,7 +185,7 @@ def add_database_parser(
         ),
     )
     query.add_argument("sql", metavar="SQL", help="One statement.")
-    agent(query, render_query, organization=False)
+    agent(query, render_query)
     query.add_argument(
         "--max-bytes",
         type=_positive,
@@ -219,7 +205,7 @@ def add_database_parser(
         "statements",
         description="List the statements run on the Agent's database, newest first.",
     )
-    agent(statements, render_statements, organization=False)
+    agent(statements, render_statements)
     statements.add_argument(
         "--limit", type=_positive, help="At most this many (Cloud's default and bound)."
     )
@@ -247,7 +233,7 @@ def database_command(
         arguments=arguments,
         client=client,
         application_id=application_id,
-        base=agent_path(application_id, arguments.organization),
+        base=agent_path(application_id),
         validate_wait=validate_wait,
         transient=transient,
         recovery_arguments=tuple(recovery_arguments),
@@ -317,14 +303,11 @@ class _Run:
     def hint(self, exc: CloudApiError) -> str | None:
         if exc.code != "target_not_stopped":
             return None
-        if self.arguments.organization:
-            return "Stop it in its Organization (`cayu cloud service destroy`) and restore again."
         if self.arguments.stop:
             return "Its service is still stopping; run the command again in a minute."
         return "Pass --stop to stop it, restore, and start it again."
 
     def status_command(self, kind: Kind, transfer_id: str) -> list[str]:
-        organization = self.arguments.organization
         return [
             "cayu",
             "cloud",
@@ -333,7 +316,6 @@ class _Run:
             f"{kind}-status",
             self.application_id,
             transfer_id,
-            *(("--organization", organization) if organization else ()),
         ]
 
     def wait(self, kind: Kind, path: str, transfer: dict[str, Any]) -> dict[str, Any]:
@@ -383,12 +365,6 @@ class _Run:
         self, stop_service: Callable[[], object], start_service: Callable[[], dict[str, Any]]
     ) -> dict[str, Any]:
         arguments = self.arguments
-        if arguments.stop and arguments.organization:
-            raise CloudApiError(
-                "invalid_input",
-                "--stop works on your own Organization's Agents; stop another Organization's "
-                "Agent in that Organization first.",
-            )
         self.validate_wait(arguments.poll_seconds, arguments.wait_seconds)
         imports = f"{self.base}/data-imports"
         payload: dict[str, object] = {"export_id": arguments.snapshot, "overwrite": True}
@@ -684,14 +660,13 @@ def render_failure(error: Mapping[str, Any]) -> str:
 
 def _check_agent_home(arguments: argparse.Namespace) -> None:
     """A command that changes the Agent, or takes its data out, is checked against where this
-    machine knows the Agent deploys, as `service destroy` is; a platform administrator naming
-    another Organization's Agent acts on that one and is not."""
+    machine knows the Agent deploys, as `service destroy` is."""
 
     action = arguments.database_command
     changes = action in {"snapshot", "delete-snapshot", "dump", "restore"} or (
         action == "query" and arguments.write
     )
-    arguments._cloud_change = "agent" if changes and not arguments.organization else None
+    arguments._cloud_change = "agent" if changes else None
 
 
 def render_snapshot(output: Mapping[str, Any]) -> str:

@@ -156,7 +156,7 @@ CONNECTIONS_DISABLED = "connections_disabled"
 CONNECTIONS_DISABLED_MESSAGE = "Connections are turned off in this Cayu Cloud installation."
 CONNECTIONS_UNAVAILABLE = (
     "This Cayu Cloud doesn't serve connections: they're turned off in this installation, or "
-    "it predates them. `cayu cloud platform` shows which revision it runs."
+    "it predates them."
 )
 REPOSITORY_LISTING_UNAVAILABLE = (
     "This Cayu Cloud can't list a connection's repositories: it predates that. Name them with "
@@ -164,11 +164,11 @@ REPOSITORY_LISTING_UNAVAILABLE = (
 )
 OWN_UNAVAILABLE = (
     "This Cayu Cloud doesn't serve people's own connections: it predates them, or connections "
-    "are turned off there. `cayu cloud platform` shows which revision it runs."
+    "are turned off there."
 )
 APPROVALS_UNAVAILABLE = (
     "This Cayu Cloud doesn't serve binding approvals: it predates them, and binds every "
-    "connection at once. `cayu cloud platform` shows which revision it runs."
+    "connection at once."
 )
 BINDING_RULE_UNAVAILABLE = (
     "This Cayu Cloud doesn't take who may bind a connection: it predates binding approvals, and "
