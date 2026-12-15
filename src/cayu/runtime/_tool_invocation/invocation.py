@@ -2656,14 +2656,6 @@ class ToolInvocation:
                     post_tool_cancellation or projection_cancellation,
                     restore_cancellation_requests=post_tool_cancellation_requests_consumed,
                 )
-            current_task = asyncio.current_task()
-            tool_swallowed_cancellation = current_task is not None and current_task.cancelling() > 0
-            if tool_swallowed_cancellation and await _await_post_tool_operation(
-                self._session_control.is_interrupting(session.id),
-                cancellation=post_tool_cancellation,
-                restore_cancellation_requests=post_tool_cancellation_requests_consumed,
-            ):
-                raise SessionInterruptedByRequest(session.id)
             if policy_denial is not None:
                 public_policy_denial_reason = output_redactor.redact_text(policy_denial.reason)
                 terminal_events: list[tuple[Event, runtime_records.ToolCallOutcome | None]] = []
@@ -2827,7 +2819,7 @@ class ToolInvocation:
                     for terminal_event in terminal_events:
                         yield terminal_event
                     terminal_events.clear()
-            except ToolEffectReconciliationRequired:
+            except ToolEffectReconciliationRequired as unresolved:
                 # These diagnostic events were already persisted after sealing
                 # the invocation's secret scope. Uncertainty replaces the tool
                 # terminal, not delivery of its preceding runner/proxy evidence.
@@ -2840,6 +2832,12 @@ class ToolInvocation:
                     ):
                         for diagnostic_event in diagnostics:
                             yield diagnostic_event, None
+                # Staging has recorded the unknown effect. Let interruption
+                # publish completed siblings, but never mask a cleanup failure.
+                if type(unresolved) is ToolEffectReconciliationRequired and (
+                    await self._session_control.is_interrupting(session.id)
+                ):
+                    raise SessionInterruptedByRequest(session.id) from unresolved
                 raise
             if not terminal_recorded:
                 for diagnostic_event in (*dispatch.events, *runner_events):

@@ -714,7 +714,7 @@ def test_limited_round_preserves_repeated_cancellation_at_publication(
     asyncio.run(scenario())
 
 
-def _interruptible_runtime(store, *, completed_first, effect=ToolEffect.NONE):
+def _interruptible_runtime(store, *, completed_first, effect=ToolEffect.NONE, fail_cleanup=False):
     class InterruptibleTool(_SideEffectTool):
         spec = _SideEffectTool.spec.model_copy(update={"effect": effect})
 
@@ -727,7 +727,12 @@ def _interruptible_runtime(store, *, completed_first, effect=ToolEffect.NONE):
                 return await super().run(ctx, args)
             self.calls.append(args["value"])
             self.blocked.set()
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if fail_cleanup:
+                    raise RuntimeError("External effect could not be confirmed.") from None
+                raise
             raise AssertionError("Interrupted tool unexpectedly resumed.")
 
     provider = _TwoCallProvider([_tool_call_response()])
@@ -897,13 +902,16 @@ def test_interrupted_round_preserves_repeated_cancellation_at_publication(
     asyncio.run(scenario())
 
 
-def test_interrupted_external_effect_keeps_round_pending_without_publication(store_factory):
+@pytest.mark.parametrize("fail_cleanup", [False, True], ids=["cancelled", "cleanup-error"])
+def test_interrupted_external_effect_keeps_round_pending_without_publication(
+    store_factory, fail_cleanup
+):
     async def scenario():
         async with store_factory(_LostAcknowledgementStore) as store:
             store.fail_before_tool_publication = False
             session_id = "interrupted-external-effect"
             app, provider, tool = _interruptible_runtime(
-                store, completed_first=True, effect=ToolEffect.EXTERNAL
+                store, completed_first=True, effect=ToolEffect.EXTERNAL, fail_cleanup=fail_cleanup
             )
             running = asyncio.create_task(_collect_run(app, session_id=session_id))
             try:
@@ -934,6 +942,8 @@ def test_interrupted_external_effect_keeps_round_pending_without_publication(sto
             completed = [event for event in events if event.type is EventType.TOOL_CALL_COMPLETED]
             assert len(completed) == 1
             assert completed[0].payload["result"]["content"] == "executed first"
+            metrics = app.tool_terminal_publication_status()
+            assert metrics.active_round_reservations == metrics.staged_count == 0
             assert not any(event.type is EventType.TOOL_CALL_FAILED for event in events)
             assert not any(
                 message.role.value == "tool" for message in await store.load_transcript(session_id)

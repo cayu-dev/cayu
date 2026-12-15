@@ -1381,7 +1381,8 @@ def test_interrupt_session_stops_in_flight_tool_call():
     )
 
 
-def test_interrupt_session_suppresses_late_tool_events_while_finalizing(monkeypatch):
+@pytest.mark.parametrize("returns_result", [False, True], ids=["cancelled", "completed"])
+def test_interrupt_session_settles_delayed_tool_while_finalizing(monkeypatch, returns_result):
     monkeypatch.setattr(session_control_module, "ACTIVE_INTERRUPTED_EVENT_WAIT_ATTEMPTS", 2)
     monkeypatch.setattr(session_control_module, "ACTIVE_INTERRUPTED_EVENT_WAIT_INTERVAL_S", 0)
 
@@ -1404,6 +1405,8 @@ def test_interrupt_session_suppresses_late_tool_events_while_finalizing(monkeypa
                 await asyncio.sleep(60)
             except asyncio.CancelledError:
                 await self.release_after_cancel.wait()
+                if not returns_result:
+                    raise
             return ToolResult(content="late result")
 
     tool = DelayedInterruptionTool()
@@ -1486,8 +1489,27 @@ def test_interrupt_session_suppresses_late_tool_events_while_finalizing(monkeypa
     event_types_after_release = [event.type for event in events_after_release]
     assert event_types_after_release.count(EventType.SESSION_INTERRUPTED) == 1
     assert event_types_after_release.count(EventType.TURN_COMPLETED) == 1
-    assert EventType.TOOL_CALL_COMPLETED not in event_types_after_release
     assert EventType.TOOL_CALL_FAILED not in event_types_after_release
+    validate_context_messages(transcript)
+    checkpoint = asyncio.run(store.load_checkpoint("sess_delayed_tool_interrupt"))
+    assert checkpoint is not None
+    if returns_result:
+        # The timeout ended the operator's wait, not the run's ownership of the result.
+        completed = [e for e in events_after_release if e.type is EventType.TOOL_CALL_COMPLETED]
+        assert len(completed) == 1
+        assert completed[0].payload["result"]["content"] == "late result"
+        assert EventType.TOOL_EFFECT_OUTCOME_UNKNOWN not in event_types_after_release
+        assert event_types_after_release[-3:] == [
+            EventType.TURN_COMPLETED,
+            EventType.INTERACTION_INTERRUPTED,
+            EventType.SESSION_INTERRUPTED,
+        ]
+        assert [message.role for message in transcript] == ["user", "assistant", "tool"]
+        assert transcript[-1].content[0].content == "late result"
+        assert checkpoint.get("pending_tool_round") is None
+        return
+
+    assert EventType.TOOL_CALL_COMPLETED not in event_types_after_release
     assert event_types_after_release.count(EventType.TOOL_EFFECT_OUTCOME_UNKNOWN) == 1
     # The interruption owner settles the interaction's recovery pause before
     # publishing the invocation summary and final session event.
@@ -1496,10 +1518,8 @@ def test_interrupt_session_suppresses_late_tool_events_while_finalizing(monkeypa
         EventType.TURN_COMPLETED,
         EventType.SESSION_INTERRUPTED,
     ]
-    validate_context_messages(transcript)
     assert [message.role for message in transcript] == ["user"]
-    checkpoint = asyncio.run(store.load_checkpoint("sess_delayed_tool_interrupt"))
-    assert checkpoint is not None and checkpoint.get("pending_tool_round") is not None
+    assert checkpoint.get("pending_tool_round") is not None
 
 
 def test_repeated_interrupt_waits_for_active_interruption_terminal_event():
