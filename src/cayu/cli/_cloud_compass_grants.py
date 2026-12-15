@@ -17,8 +17,6 @@ from urllib.parse import quote
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 
 STATUSES = ("proposed", "approved", "rejected", "live", "revoke_recommended", "revoked")
-# The longest a proposed grant may last: 366 days.
-_MAX_GRANT_SECONDS = 366 * 24 * 60 * 60
 # Each decision, what it records, and whether it needs a reason.
 _DECISIONS = (
     ("approve", "Approve a proposed grant; the answer carries its grant_request.", False),
@@ -55,6 +53,9 @@ def add_grants_parser(
     application: Callable[[str], str],
 ) -> None:
     """Add `grants` to `cayu cloud compass`."""
+
+    # A grant Compass proposes is given on the Agent, so its longest is the runtime's own.
+    from cayu.approvals.authorization_grants import TOOL_AUTHORIZATION_GRANT_MAX_LIFETIME_SECONDS
 
     grants = actions.add_parser(
         "grants",
@@ -112,9 +113,12 @@ def add_grants_parser(
     expiry = propose.add_mutually_exclusive_group()
     expiry.add_argument(
         "--expires-in-seconds",
-        type=_whole_number(1, _MAX_GRANT_SECONDS),
+        type=_whole_number(1, TOOL_AUTHORIZATION_GRANT_MAX_LIFETIME_SECONDS),
         metavar="SECONDS",
-        help="How long the grant lasts once given (default 30 days).",
+        help=(
+            "How long the grant lasts once given, at most the Cayu runtime's longest grant; "
+            "left out, Compass decides."
+        ),
     )
     expiry.add_argument(
         "--no-expiry", action="store_true", help="Propose a grant that doesn't expire."
@@ -124,7 +128,7 @@ def add_grants_parser(
         metavar="SHARE",
         help=(
             "The share of sampled reviews people correct at which Compass recommends "
-            'revoking, above 0 and at most 1 (default "0.05").'
+            "revoking, above 0 and at most 1; left out, Compass decides."
         ),
     )
     propose.add_argument("--idempotency-key")

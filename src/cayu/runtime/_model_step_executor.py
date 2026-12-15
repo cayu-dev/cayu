@@ -2839,7 +2839,8 @@ class ModelStepRun:
             # tools have no hard per-response ceiling. Refusing inside the model
             # step fails the session cleanly before any provider request.
             raise HostedToolCapabilityError(
-                "A fork controller's per-fork cap cannot admit provider-hosted tools, which "
+                "A fork controller's cap, its per-fork cap or its total, "
+                "cannot admit provider-hosted tools, which "
                 "have no hard per-response ceiling. Use an agent without hosted tools."
             )
         contextual_limits = (

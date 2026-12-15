@@ -162,6 +162,17 @@ def test_enroll_refuses_the_retired_model_run_options_before_sending_anything(
     assert fake.requests == []
 
 
+def test_enroll_help_states_no_default_of_clouds(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as raised:
+        main(["cloud", "compass", "enroll", "--help"])
+
+    assert raised.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    for stated in ("default 12", "default 5", "default 14", "default 20", "default 100", "1-16"):
+        assert stated not in help_text
+    assert help_text.count("left out, Cayu Cloud decides") == 5
+
+
 def test_enroll_help_leaves_out_the_retired_options_and_says_who_runs_the_model(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -2021,6 +2032,37 @@ def test_grants_propose_sends_only_the_given_options_and_prints_the_key(
     ]
 
 
+def test_grants_propose_bounds_the_expiry_by_the_runtimes_longest_grant(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from cayu.approvals.authorization_grants import TOOL_AUTHORIZATION_GRANT_MAX_LIFETIME_SECONDS
+
+    longest = TOOL_AUTHORIZATION_GRANT_MAX_LIFETIME_SECONDS
+    fake = cloud(
+        {("POST", f"{_AGENT}/findings/fnd_1/propose-grant"): [httpx.Response(200, json={})]}
+    )
+    propose = ["grants", "propose", "acme-agent", "fnd_1", "--expires-in-seconds"]
+
+    over_code, over = _run([*propose, str(longest + 1)], capsys)
+    code, _output = _run([*propose, str(longest)], capsys)
+
+    assert over_code == 2 and over["error"]["category"] == "invalid_input"
+    assert code == 0
+    assert fake.bodies() == [{"expires_in_seconds": longest}]
+
+
+def test_grants_propose_help_states_no_default_of_compass(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as raised:
+        main(["cloud", "compass", "grants", "propose", "--help"])
+
+    assert raised.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "30 days" not in help_text and "0.05" not in help_text
+    assert help_text.count("left out, Compass decides") == 2
+
+
 def test_grants_decisions_send_the_note(cloud, capsys: pytest.CaptureFixture[str]) -> None:
     fake = cloud(
         {
@@ -2367,11 +2409,11 @@ def test_model_runs_allow_refuses_a_fork_cap_above_the_total_before_sending(
     "options",
     [
         ["--fork-budget-usd", "0", "--total-budget-usd", "2"],
-        ["--fork-budget-usd", "1.1234567", "--total-budget-usd", "2"],
         ["--fork-budget-usd", "1e2", "--total-budget-usd", "200"],
         ["--fork-budget-usd", "1", "--total-budget-usd", "-2"],
-        ["--fork-budget-usd", "1", "--total-budget-usd", "2", "--expires-in-hours", "721"],
         ["--fork-budget-usd", "1", "--total-budget-usd", "2", "--expires-in-hours", "0"],
+        ["--expires-in-hours", "-3"],
+        ["--expires-in-hours", "a week"],
         ["--reservation-input-tokens", "0"],
         ["--reservation-output-tokens", "-5"],
         ["--reservation-input-tokens", "many"],
@@ -2387,6 +2429,80 @@ def test_model_runs_allow_refuses_caps_and_expiries_cloud_doesnt_take(
     assert code == 2
     assert output["error"]["category"] == "invalid_input"
     assert fake.requests == []
+
+
+def test_model_runs_allow_sends_any_positive_expiry_and_cap_for_cloud_to_judge(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    allowed = {"model_runs": _ALLOWANCE, "fork_controller": {}, "service": None}
+    fake = cloud({("PUT", _MODEL_RUNS): [httpx.Response(200, json=allowed)]})
+    options = ["--total-budget-usd", "123456789.1234567", "--expires-in-hours", "100000"]
+
+    code, _output = _run(["model-runs", "allow", "acme-agent", *options], capsys)
+
+    assert code == 0
+    assert fake.bodies() == [{"total_budget_usd": "123456789.1234567", "expires_in_hours": 100000}]
+
+
+def _invalid(field: str, message: str) -> httpx.Response:
+    detail = [{"loc": ["body", field], "type": "less_than_equal", "msg": message}]
+    return httpx.Response(422, json={"detail": detail})
+
+
+def test_a_value_clouds_validation_refuses_is_shown_in_clouds_words(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    said = "Input should be less than or equal to 99"
+    fake = cloud(
+        {
+            ("PUT", _MODEL_RUNS): [_invalid("expires_in_hours", said)],
+            ("POST", f"{_AGENT}/probes"): [_invalid("trials", said)],
+            ("PUT", _AGENT): [_invalid("max_forks", said)],
+        }
+    )
+    variant = ["--kind", "variant", "--cursor", "3", "--trials", "500"]
+
+    allow_code, allow = _run(
+        ["model-runs", "allow", "acme-agent", "--expires-in-hours", "744"], capsys
+    )
+    run_code, run = _run(
+        ["probe", "run", "acme-agent", "ses_1", *variant, "--idempotency-key", "probe-9"], capsys
+    )
+    enroll_code, enroll = _run(
+        ["enroll", "acme-agent", "--agent", "finder", "--max-forks", "500"], capsys
+    )
+
+    assert (allow_code, run_code, enroll_code) == (2, 2, 2)
+    assert allow["error"]["message"] == f"Cayu Cloud refused the request (expires_in_hours): {said}"
+    assert run["error"]["message"] == f"Cayu Cloud refused the request (trials): {said}"
+    assert run["error"]["idempotency_key"] == "probe-9"
+    assert enroll["error"]["message"] == f"Cayu Cloud refused the request (max_forks): {said}"
+    assert len(fake.requests) == 3
+
+
+def test_model_runs_help_states_no_limit_or_default_of_clouds(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as raised:
+        main(["cloud", "compass", "model-runs", "allow", "--help"])
+
+    assert raised.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "720" not in help_text and "168" not in help_text and "a week" not in help_text
+    assert "left out, Cayu Cloud decides how long it lasts" in help_text
+
+
+def test_model_runs_off_sends_a_long_note_for_cloud_to_judge(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    note = "n" * 5_000
+    ended = {"model_runs": None, "ended": None, "service": None}
+    fake = cloud({("DELETE", f"{_MODEL_RUNS}?note={note}"): [httpx.Response(200, json=ended)]})
+
+    code, _output = _run(["model-runs", "off", "acme-agent", "--note", note], capsys)
+
+    assert code == 0
+    assert len(fake.requests) == 1
 
 
 def test_model_runs_show_and_off_call_the_allowance_route(
@@ -2574,10 +2690,6 @@ def test_probe_run_of_an_investigation_sends_only_what_was_given(
             ["--kind", "variant", "--instructions", "x"],
             "A variant reruns one step: give --cursor, the step's checkpoint.",
         ),
-        (
-            ["--kind", "investigation", "--question", "q", *["--fact", "f"] * 21],
-            "Give --fact at most 20 times.",
-        ),
     ],
 )
 def test_probe_run_refuses_a_request_compass_cant_run_before_sending(
@@ -2590,6 +2702,89 @@ def test_probe_run_refuses_a_request_compass_cant_run_before_sending(
     assert code == 2
     assert output["error"] == {"category": "invalid_input", "message": message}
     assert fake.requests == []
+
+
+def test_probe_commands_send_large_counts_for_compass_to_judge(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    planned = {"agent": "finder", "job": {"job_id": "job_1", "kind": "probe_plan"}}
+    started = {"agent": "finder", "job": {"job_id": "job_2", "kind": "probe"}}
+    fake = cloud(
+        {
+            ("POST", f"{_AGENT}/probes/plan"): [httpx.Response(202, json=planned)],
+            ("POST", f"{_AGENT}/probes"): [httpx.Response(202, json=started)],
+        }
+    )
+    window = ["--start", "2026-12-01T00:00:00Z", "--end", "2026-12-08T00:00:00Z"]
+    facts = [option for index in range(30) for option in ("--fact", f"fact {index}")]
+    tools = [option for index in range(30) for option in ("--host-tool", f"tool_{index}")]
+    variant = ["--kind", "variant", "--cursor", str(2**70), "--trials", "500"]
+
+    plan_code, _plan = _run(["probe", "plan", "acme-agent", *window, "--limit", "900"], capsys)
+    run_code, _run_output = _run(
+        ["probe", "run", "acme-agent", "ses_1", *variant, *facts, *tools], capsys
+    )
+
+    assert (plan_code, run_code) == (0, 0)
+    plan_body, run_body = fake.bodies()
+    assert plan_body["limit"] == 900
+    assert run_body["cursor"] == 2**70
+    assert run_body["trials"] == 500
+    assert len(run_body["facts"]) == 30 and len(run_body["host_tools"]) == 30
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        [
+            "plan",
+            "acme-agent",
+            "--start",
+            "2026-12-01T00:00:00Z",
+            "--end",
+            "2026-12-08T00:00:00Z",
+            "--limit",
+            "0",
+        ],
+        [
+            "plan",
+            "acme-agent",
+            "--start",
+            "2026-12-01T00:00:00Z",
+            "--end",
+            "2026-12-08T00:00:00Z",
+            "--limit",
+            "ten",
+        ],
+        ["run", "acme-agent", "ses_1", "--kind", "variant", "--cursor", "3", "--trials", "0"],
+        ["run", "acme-agent", "ses_1", "--kind", "variant", "--cursor", "3", "--trials", "x"],
+        ["run", "acme-agent", "ses_1", "--kind", "variant", "--cursor", "-1"],
+    ],
+)
+def test_probe_commands_refuse_a_count_that_isnt_a_positive_whole_number(
+    cloud, capsys: pytest.CaptureFixture[str], options: list[str]
+) -> None:
+    fake = cloud({})
+
+    code, output = _run(["probe", *options], capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == "invalid_input"
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize("command", [["plan"], ["run"]])
+def test_probe_help_states_no_limit_or_default_of_compass(
+    capsys: pytest.CaptureFixture[str], command: list[str]
+) -> None:
+    with pytest.raises(SystemExit) as raised:
+        main(["cloud", "compass", "probe", *command, "--help"])
+
+    assert raised.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "at most 20" not in help_text and "1 to 50" not in help_text
+    assert "(default 3," not in help_text and "(default 10)" not in help_text
+    assert "Compass decides how many" in help_text
 
 
 def test_probe_run_takes_one_outcome_rule(cloud, capsys: pytest.CaptureFixture[str]) -> None:

@@ -1011,3 +1011,44 @@ def test_a_capped_fork_of_a_fork_that_ran_uncapped_runs_under_its_own_cap(sessio
     resumed, provider = _with_ledger(session_store_case, scenario)
     assert resumed[-1].type is EventType.SESSION_COMPLETED
     assert len(provider.requests) == 3
+
+
+@pytest.mark.parametrize("caps", ["per-fork cap", "total only"])
+def test_a_hosted_tool_agent_under_either_cap_is_refused_for_that_cap(session_store_case, caps):
+    from tests.core.test_session_fork_overlays import HostedSearchProvider, durable_budget_ledger
+
+    from cayu import AgentSpec
+    from cayu.providers.hosted import OpenAIWebSearch
+
+    async def scenario(store):
+        toolset, _server = _controller_toolset()
+        provider = HostedSearchProvider([_completed("closed"), _completed("never")])
+        app, _journal = _host_app(
+            store, provider, enroll=False, budget_ledger=durable_budget_ledger(store)
+        )
+        limit = fork_budget_limit("20")
+        if caps == "total only":
+            _enroll_caps(app, toolset, total_budget_limit=limit)
+        else:
+            _enroll_caps(app, toolset, fork_budget_limit=limit)
+        app.register_agent(
+            AgentSpec(name="researcher", model="fake-model"), hosted_tools=[OpenAIWebSearch()]
+        )
+        await _run_trunk(app)
+        await _drain(app.fork_controller_access(SUBJECT).fork(_fork_request(CHILD)))
+        events = await _drain(
+            app.run(
+                RunRequest(
+                    agent_name="researcher",
+                    session_id="researcher-under-the-fork",
+                    parent_session_id=CHILD,
+                    messages=[Message.text("user", "Search.")],
+                )
+            )
+        )
+        return events, provider
+
+    events, provider = _in_store(session_store_case, scenario)
+    assert events[-1].type is EventType.SESSION_FAILED
+    assert "its per-fork cap or its total" in str(events[-1].payload)
+    assert len(provider.requests) == 1  # only the host's trunk

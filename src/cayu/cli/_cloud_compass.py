@@ -110,6 +110,8 @@ class CompassWriteError(CloudApiError):
             body=error.body,
             transport_error=error.transport_error,
             request=error.request,
+            retry_after=error.retry_after,
+            validation_messages=error.validation_messages,
         )
         self.idempotency_key = idempotency_key
         self.details: dict[str, object] = {"idempotency_key": idempotency_key}
@@ -159,7 +161,7 @@ def add_compass_parser(
         required=True,
         metavar="NAME",
         help=(
-            "A Cayu agent inside the Agent that Compass watches; repeat for each (1-16). Each "
+            "A Cayu agent inside the Agent that Compass watches; repeat for each. Each "
             "must be one the Agent registers: an Agent whose fork controller names another "
             "doesn't start. Name every agent to keep: one left out is no longer watched."
         ),
@@ -171,23 +173,32 @@ def add_compass_parser(
     )
     enroll.add_argument("--fork-budget-usd", help=argparse.SUPPRESS)
     enroll.set_defaults(_cloud_preflight=refuse_retired_enroll_options)
-    enroll.add_argument("--max-forks", type=int, help="Forks Compass may open (default 12).")
     enroll.add_argument(
-        "--min-runs", type=int, help="Runs a step needs before a finding rests on it (default 5)."
+        "--max-forks",
+        type=int,
+        help="Forks Compass may open; left out, Cayu Cloud decides.",
     )
     enroll.add_argument(
-        "--lookback-days", type=int, help="The window each pass reads (default 14)."
+        "--min-runs",
+        type=int,
+        help="Runs a step needs before a finding rests on it; left out, Cayu Cloud decides.",
+    )
+    enroll.add_argument(
+        "--lookback-days",
+        type=int,
+        help="The window each pass reads, in days; left out, Cayu Cloud decides.",
     )
     enroll.add_argument(
         "--mission-budget-usd",
         help=(
-            "What one mission Compass makes ready may spend (default 20, or the Organization's "
-            "ceiling when lower). Above the ceiling an admin sets (`cayu cloud organizations "
-            "limits show`), Cloud refuses the enrollment."
+            "What one mission Compass makes ready may spend; left out, Cayu Cloud decides, "
+            "within the Organization's ceiling. Above the ceiling an admin sets (`cayu cloud "
+            "organizations limits show`), Cloud refuses the enrollment."
         ),
     )
     enroll.add_argument(
-        "--monthly-budget-usd", help="What a month's missions may spend together (default 100)."
+        "--monthly-budget-usd",
+        help="What a month's missions may spend together; left out, Cayu Cloud decides.",
     )
     enroll.add_argument(
         "--release", help="The Release whose objectives judge findings (default: the selected one)."
@@ -379,7 +390,26 @@ def compass_command(
             recovery_arguments=recovery_arguments,
         )
     except CloudApiError as exc:
-        raise _paused_here(exc, recovery_arguments) or exc from None
+        raise _paused_here(exc, recovery_arguments) or _invalid_here(exc) or exc from None
+
+
+def _invalid_here(exc: CloudApiError) -> CloudApiError | None:
+    """Cloud's validation refusal (an HTTP 422 with no code) in its own words: the CLI sends a
+    value as the person gave it, so Cloud's messages are what name the bound it broke. None for
+    any other error."""
+
+    if exc.status_code != 422 or exc.code is not None or not exc.validation_messages:
+        return None
+    # Each message is already bounded and filtered as the client kept it.
+    reason = "; ".join(exc.validation_messages)
+    fields = ", ".join(dict.fromkeys(path.removeprefix("body.") for path, _ in exc.rejected_fields))
+    named = f" ({fields})" if fields else ""
+    message = f"Cayu Cloud refused the request{named}: {reason}"
+    if isinstance(exc, CompassWriteError):
+        reworded = CompassWriteError(_reworded(exc, message), idempotency_key=exc.idempotency_key)
+        reworded.details = exc.details
+        return reworded
+    return _reworded(exc, message)
 
 
 def _paused_here(exc: CloudApiError, recovery_arguments: Sequence[str]) -> CloudApiError | None:

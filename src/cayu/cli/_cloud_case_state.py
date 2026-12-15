@@ -38,14 +38,14 @@ from pathlib import Path
 from typing import Any
 
 from cayu._filesystem_lock import cooperative_path_lock
-from cayu.cli._cloud_compass_probes import _MAX_EXPIRY_HOURS
 from cayu.cli._cloud_private_state import write_private_json
 
 #: How many case-writing jobs are kept for `cases writes list`, newest first.
 KEPT_JOBS = 20
-#: A kept request whose expiry is unknown expires this long after it was kept: the longest a
-#: model-run allowance lasts (`cayu cloud compass model-runs allow --expires-in-hours`), so no job it started can still be spending under the figure confirmed for it.
-LONGEST_ALLOWANCE = timedelta(hours=_MAX_EXPIRY_HOURS)
+#: A kept request whose expiry is unknown is dropped from this computer's own file this long
+#: after it was kept. It bounds that file only, never a request sent to Cayu Cloud, and
+#: `--forget` drops one sooner.
+LONGEST_ALLOWANCE = timedelta(hours=720)
 _DIRECTORY = "case-review"
 _LOCKS = "cayu-cloud-case-review-locks-v1"
 

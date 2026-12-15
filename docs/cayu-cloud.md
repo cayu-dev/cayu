@@ -5038,9 +5038,10 @@ member is refused with `code` `developer_required`. They mirror Cloud's operator
   `finding_sessions_unavailable`.
 - **Enrolling.** `--agent` names a Cayu agent inside the Agent that Compass
   watches; the Agent must register it, or it won't start with Compass's fork
-  controller. Repeat it to watch several (1 to 16). Each `enroll` sets the whole
-  enrollment: options left out take Cloud's defaults (12 forks, 5 runs per
-  finding, a 14-day window, $20 per mission and $100 a month), and an agent
+  controller. Repeat it to watch several. Each `enroll` sets the whole
+  enrollment: options left out (`--max-forks`, `--min-runs`, `--lookback-days`,
+  `--mission-budget-usd` and `--monthly-budget-usd`) are not sent, and Cloud
+  decides them; `compass show` prints what it chose. An agent
   left out is no longer watched. `--release` picks the Release whose objectives judge
   findings (the selected one by default), and `--api-path /cayu/api` is for an
   Agent that mounts Cayu with `mount_cayu` instead of running `cayu serve`.
@@ -5056,8 +5057,8 @@ member is refused with `code` `developer_required`. They mirror Cloud's operator
   ceiling for an enrollment's mission budget
   ([Limits and ceilings](#limits-and-ceilings)). `--mission-budget-usd` above
   it is refused with `over_organization_ceiling`, whose message names the
-  ceiling and who can raise it; left out, the mission budget is the default or
-  the ceiling, whichever is smaller.
+  ceiling and who can raise it; left out, Cloud decides the mission budget
+  within the ceiling.
 - **Several agents and older Cloud releases.** `enroll` always sends the agents
   as `agents`. A Cloud release from before several agents refuses that field, so
   with one `--agent` the command sends it again as `agent` under the same
@@ -5148,8 +5149,13 @@ member is refused with `code` `developer_required`. They mirror Cloud's operator
   one Agent as its own action: `model-runs allow AGENT --fork-budget-usd AMOUNT
   --total-budget-usd AMOUNT` sets the most one fork may spend and the most all
   of Compass's forks may spend together (US dollars, the fork's at most the
-  total, at most 6 decimal places), and `--expires-in-hours N` how long it lasts
-  (1 to 720, a week by default). Allowing again replaces the allowance that is
+  total), and `--expires-in-hours N` how long it lasts, a whole number of hours
+  above 0 that is sent only when given: left out, Cloud decides how long the
+  allowance lasts. The CLI checks that each value is positive and that the fork
+  budget is not above the total; Cloud checks its own limits, and when its
+  validation refuses a value the CLI shows Cloud's own words and the fields it
+  names.
+  Allowing again replaces the allowance that is
   on. It ends on its own at its expiry or once its probes have spent the total,
   and `model-runs off AGENT [--note TEXT]` ends it now; with none on, nothing
   changes. Allowing and turning off each restart the Agent's live service once,
@@ -5179,8 +5185,7 @@ member is refused with `code` `developer_required`. They mirror Cloud's operator
   allowed on the Agent; it takes the options of Compass's own `compass probe
   run`: `--cursor` (the step's checkpoint, needed for a variant), `--question`
   (needed for an investigation), `--instructions`, `--model`, `--fact` and
-  `--host-tool` (each repeatable, at most 20), `--trials` (1 to 20 in each arm,
-  3 by default), one of `--fixed-if`, `--fixed-unless`, `--kept-if` and
+  `--host-tool` (each repeatable), `--trials` (a variant's trials in each arm), one of `--fixed-if`, `--fixed-unless`, `--kept-if` and
   `--kept-unless` (the last two make it a guard), `--role failure|guard`,
   `--finish`, `--answer-format` and `--attach-to FINDING`, which attaches the
   probe to that finding once it has run. Both take `--agent NAME` for an
