@@ -22,6 +22,7 @@ from cayu.environments.base import Environment, EnvironmentSpec, WorkspaceInstru
 from cayu.environments.bindings import (
     BoundWorkspace,
     SyncBinding,
+    SyncBindingSourceConflictError,
     SyncTargetWorkspacePlan,
     WorkspaceBinding,
     WorkspaceSnapshot,
@@ -47,6 +48,10 @@ from cayu.events import Event, EventType
 from cayu.messages import Message
 from cayu.providers.base import ModelProvider, ModelRequest, ModelStreamEvent
 from cayu.runtime import _runtime_records as runtime_records
+from cayu.runtime._binding_cleanup import (
+    BindingFinalizeFailure,
+    record_binding_finalize_failures,
+)
 from cayu.runtime._environment_lifecycle import (
     ENVIRONMENT_FACTORY_ALLOCATION_INTENTS_CHECKPOINT_KEY,
     ENVIRONMENT_FACTORY_ALLOCATION_OWNER_CHECKPOINT_KEY,
@@ -61,6 +66,7 @@ from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import CheckpointTransform, Session, SessionIdentity, SessionStatus
 from cayu.sessions.recovery import IncompleteSessionRecoveryAction, IncompleteSessionRecoveryRequest
 from cayu.sessions.requests import ResumeRequest, RunRequest
+from cayu.vaults import StaticVault
 from cayu.workspaces.base import Workspace
 from cayu.workspaces.local import LocalWorkspace
 
@@ -3869,3 +3875,72 @@ def test_deferred_run_fence_release_logs_shutdown_apart_from_failure(
     records = [record for record in caplog.records if message in record.getMessage()]
     assert [record.levelname for record in records] == [level]
     assert "session_id=fenced-session run_epoch=3" in records[0].getMessage()
+
+
+@pytest.mark.parametrize("scope", ["static", "vault", "factory"])
+@pytest.mark.parametrize("structured", [False, True])
+def test_finalize_failure_diagnostics_require_static_secret_scope(scope, structured) -> None:
+    secret = "private-finalization-value"
+    custom_error = type(secret, (RuntimeError,), {})(f"copy-back failed for {secret}")
+    cleanup_error = RuntimeError(f"cleanup failed for {secret}")
+    error = custom_error
+    if structured:
+        error = ExceptionGroup(f"finalization failed for {secret}", [custom_error, cleanup_error])
+        record_binding_finalize_failures(
+            error,
+            (
+                BindingFinalizeFailure(phase="workspace_finalize", error=custom_error),
+                BindingFinalizeFailure(phase="managed_resource_cleanup", error=cleanup_error),
+            ),
+            workspace_output_committed=True,
+        )
+    spec = EnvironmentSpec(name="finalization-diagnostics")
+    registered = runtime_records.RegisteredEnvironment(
+        spec=spec,
+        environment=Environment(
+            spec,
+            vault=StaticVault({"token": secret}) if scope == "vault" else None,
+        ),
+        factory_backed=scope == "factory",
+    )
+    payload = environment_lifecycle_module._binding_finalize_error_payload(
+        error,
+        outcome="completed",
+        redactor=environment_lifecycle_module.SecretRedactor(),
+        registered_environment=registered,
+    )
+
+    assert payload["outcome"] == "completed"
+    assert [failure["phase"] for failure in payload["failures"]] == (
+        ["workspace_finalize", "managed_resource_cleanup"] if structured else ["workspace_finalize"]
+    )
+    assert payload.get("workspace_output_committed", False) is structured
+    if scope == "static":
+        assert payload["error"] == str(error)
+        assert payload["failures"][0]["error"] == str(custom_error)
+        assert payload["failures"][0]["error_type"] == secret
+    else:
+        assert secret not in repr(payload)
+        assert payload["failures"][0]["error_type"] == "Exception"
+        assert payload["error_type"] == ("ExceptionGroup" if structured else "Exception")
+    if structured:
+        assert payload["failures"][1]["error_type"] == "RuntimeError"
+
+
+def test_dynamic_finalize_failure_preserves_source_conflict_type_without_path() -> None:
+    spec = EnvironmentSpec(name="dynamic")
+    registered = runtime_records.RegisteredEnvironment(
+        spec=spec,
+        environment=Environment(spec),
+        factory_backed=True,
+    )
+    payload = environment_lifecycle_module._binding_finalize_error_payload(
+        SyncBindingSourceConflictError("private-path.log"),
+        outcome="completed",
+        redactor=environment_lifecycle_module.SecretRedactor(),
+        registered_environment=registered,
+    )
+
+    for diagnostic in (payload, payload["failures"][0]):
+        assert diagnostic["error_type"] == "SyncBindingSourceConflictError"
+        assert diagnostic["error"] == "binding finalize failed"

@@ -8,6 +8,7 @@ status decisions belong to the session engine behind :class:`CayuApp`.
 from __future__ import annotations
 
 import asyncio
+import builtins
 import hashlib
 import inspect
 import json
@@ -7359,6 +7360,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                     exc,
                     outcome=terminal_outcome,
                     redactor=self._secret_redactor,
+                    registered_environment=registered_environment,
                 )
                 final_revision_payload = (
                     None
@@ -9085,12 +9087,31 @@ def _binding_finalize_error_payload(
     *,
     outcome: str,
     redactor: Any,
+    registered_environment: runtime_records.RegisteredEnvironment | None,
 ) -> dict[str, Any]:
     details = binding_finalize_error_details(error, redactor=redactor)
     failures = binding_finalize_failure_payload(error, redactor=redactor)
     if failures is None:
         failures = [{"phase": "workspace_finalize", **details}]
     payload: dict[str, Any] = {**details, "outcome": outcome, "failures": failures}
+    if (
+        invocation_secrets.registered_environment_secret_resolution_scope(registered_environment)
+        != "static"
+    ):
+        # Tool-local secret registries may already be sealed or unavailable in
+        # recovery. Like final revisions, binding diagnostics can contain
+        # workspace-derived secrets that the application redactor cannot know.
+        for diagnostic in (payload, *failures):
+            diagnostic["error"] = "binding finalize failed"
+            error_class = getattr(builtins, diagnostic["error_type"], None)
+            if not (
+                isinstance(error_class, type) and issubclass(error_class, BaseException)
+            ) and diagnostic["error_type"] not in {
+                "CancelledError",
+                "SyncBindingSourceConflictError",
+            }:
+                # Extension-defined type names can also contain resolved values.
+                diagnostic["error_type"] = "Exception"
     if binding_finalize_workspace_output_committed(error):
         # The binding's output phase finished; only a later phase failed.
         payload["workspace_output_committed"] = True
