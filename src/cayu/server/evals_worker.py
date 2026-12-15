@@ -732,11 +732,7 @@ class EvalRunCoordinator:
                 await self._release_after_interruption(lease.claim)
                 return
 
-            current = await self._refresh_claim(lease.claim)
-            if current is None:
-                return
-            if current.status is EvalRunStatus.CANCELLING:
-                await self._finish_cancel(lease.claim)
+            if not await self._refresh_owned_claim(lease.claim, monitor):
                 return
             if self._stop_requested.is_set():
                 await self._release_after_interruption(lease.claim)
@@ -1120,11 +1116,7 @@ class EvalRunCoordinator:
                 await self._handle_monitor_outcome(lease.claim, outcome)
                 return
 
-            current = await self._refresh_claim(lease.claim)
-            if current is None:
-                return
-            if current.status is EvalRunStatus.CANCELLING:
-                await self._finish_cancel(lease.claim)
+            if not await self._refresh_owned_claim(lease.claim, monitor):
                 return
 
             publication = asyncio.create_task(
@@ -1287,11 +1279,41 @@ class EvalRunCoordinator:
                 maximum_observation_interval,
             )
 
+    async def _refresh_owned_claim(
+        self,
+        claim: EvalRunClaim,
+        monitor: asyncio.Task[_ClaimMonitorOutcome],
+    ) -> bool:
+        refresh = asyncio.create_task(
+            self._refresh_claim(claim), name=f"cayu-eval-refresh-{claim.run_id}"
+        )
+        try:
+            done, _ = await asyncio.wait(
+                {refresh, monitor},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            await self._cancel_task(refresh)
+
+        # A heartbeat isn't a terminal transition: the monitor wins a tie.
+        if monitor in done:
+            await self._handle_monitor_outcome(claim, monitor.result())
+            return False
+        current = refresh.result()
+        if current is None:
+            return False
+        if current.status is EvalRunStatus.CANCELLING:
+            await self._finish_cancel(claim)
+            return False
+        return True
+
     async def _refresh_claim(self, claim: EvalRunClaim):
         try:
-            return await self._config.store.heartbeat_run(
-                claim,
-                extend_seconds=self._config.lease_seconds,
+            return await self._past_contention(
+                lambda: self._config.store.heartbeat_run(
+                    claim,
+                    extend_seconds=self._config.lease_seconds,
+                )
             )
         except Exception:
             return None

@@ -22,7 +22,12 @@ from tests.server.test_server_evals import _AUTH_HEADERS, _authenticate
 import cayu.cli.worker as worker_cli
 from cayu.cloud_reporting import CloudSchedule, EvalRunScheduleSource, read_cloud_schedule
 from cayu.evals.execution_profiles import EvalExecutionProfilePolicyV1
-from cayu.evals.store import EvalRunInvocation, EvalRunRequest, EvalRunStatus
+from cayu.evals.store import (
+    EvalRunInvocation,
+    EvalRunRequest,
+    EvalRunStatus,
+    EvalStoreTransientContention,
+)
 from cayu.project_control_plane import (
     ProjectControlPlaneAccess,
     ProjectEvalTarget,
@@ -143,6 +148,46 @@ def test_running_until_idle_takes_only_the_claimed_targets_runs(tmp_path: Path) 
             assert await _status(store, served_run) is EvalRunStatus.QUEUED
         finally:
             await store.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("expected_calls", [0, 1], ids=["before-dispatch", "before-publication"])
+def test_claim_loss_stops_a_contended_refresh(sqlite_resources, expected_calls: int) -> None:
+    async def run() -> None:
+        provider = _provider(trials=1)
+        refresh = None
+
+        class Store(SQLiteEvalStore):
+            async def heartbeat_run(self, claim, **options):
+                nonlocal refresh
+                if len(provider.requests) < expected_calls:
+                    return await super().heartbeat_run(claim, **options)
+                refresh = asyncio.current_task()
+                raise EvalStoreTransientContention("heartbeat deferred")
+
+            async def load_run_observation(self, run_id):
+                # Replace the owner only once the full heartbeat is retrying.
+                if refresh is not None:
+                    await self.release_run(lease.claim)
+                    await self.claim_run()
+                return await super().load_run_observation(run_id)
+
+        async with sqlite_resources as resources:
+            store = resources.own(Store(resources.path()))
+            declared = _declared("worker-agent", provider)
+            runtime = _runtime(store, declared)
+            run_id = await _admit(runtime, store, declared, "contended-run")
+            lease = await store.claim_run()
+            assert lease is not None
+            coordinator = EvalRunCoordinator(runtime)
+            await asyncio.wait_for(coordinator._run_lease(lease), timeout=5)
+
+            assert refresh is not None and refresh.cancelled()
+            assert len(provider.requests) == expected_calls
+            record = await store.load_run(run_id)
+            assert record is not None and record.ownership is not None
+            assert record.ownership.epoch == lease.claim.epoch + 1
 
     asyncio.run(run())
 
