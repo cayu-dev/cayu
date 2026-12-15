@@ -1419,6 +1419,16 @@ The option defaults to false and participates in execution-profile identity when
 enabled. It does not retry unknown/incomplete/filtered completions, tool-call
 violations, cancellation, stream-close failures or invalid durable text as empty
 output. Exhaustion fails compaction without substituting a placeholder summary.
+`ModelCompactor` and `PromptCacheCompactor` reject summaries ended early by the
+provider (`length`, `content_filter`, or `incomplete` status) as non-retryable
+`compaction_output_truncated`, keeping completed usage under
+`compaction_outcome="truncated_summary"` without mutating the checkpoint.
+When a compaction attempt fails with a `ModelProviderError` after completing,
+terminal `context.compaction.failed`, `session.failed`, and task failure
+records retain its sanitized provider failure classification
+(`provider_error_code`, `provider_error_type`, `provider_retryable`, and
+`retry_disposition`) while the completed attempt keeps its `model.completed`
+record without emitting a duplicate `model.error`.
 Provider-backed compactors register each completion in provider-call order as
 soon as it is observed. Wrapping compactors preserve the internal attempt ID so
 later outcome annotations or returned payloads update that original position

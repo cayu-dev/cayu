@@ -73,8 +73,8 @@ from cayu.tools.targeted_projection import (
 from cayu.vaults.redaction import SecretRedactor
 
 _MODEL_FINALIZATION_MATERIAL_KIND = "cayu:model-finalization:v2"
-_MODEL_COMPACTOR_MATERIAL_VERSION = 3
-_PROMPT_CACHE_COMPACTOR_MATERIAL_VERSION = 3
+_MODEL_COMPACTOR_MATERIAL_VERSION = 4
+_PROMPT_CACHE_COMPACTOR_MATERIAL_VERSION = 4
 _EGRESS_AUTHORITY_SCHEMA_KEYS = frozenset(
     {
         "allowed_destinations",

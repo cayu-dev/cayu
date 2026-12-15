@@ -208,11 +208,20 @@ def test_tool_call_completion_is_not_retried_as_empty():
 
 
 @pytest.mark.parametrize(
-    "finish,status",
-    [("content_filter", "completed"), ("length", "incomplete"), ("unknown", "completed")],
+    ("finish", "status"),
+    [("content_filter", "completed"), ("length", "incomplete")],
 )
-def test_other_terminal_outcomes_are_not_empty_summary_retries(finish, status):
+def test_truncated_and_filtered_outcomes_are_not_empty_summary_retries(finish, status):
     provider = SummaryProvider(["", "Must not be reached"], finish=finish, status=status)
+    with pytest.raises(ModelProviderError) as raised:
+        asyncio.run(compact(provider))
+    assert raised.value.error_code == "compaction_output_truncated"
+    assert raised.value.retryable is False
+    assert len(provider.requests) == 1
+
+
+def test_unknown_terminal_outcome_is_not_an_empty_summary_retry():
+    provider = SummaryProvider(["", "Must not be reached"], finish="unknown", status="completed")
     with pytest.raises(ValueError, match="cannot be blank"):
         asyncio.run(compact(provider))
     assert len(provider.requests) == 1

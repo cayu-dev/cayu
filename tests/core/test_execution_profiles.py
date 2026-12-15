@@ -316,7 +316,7 @@ def test_builtin_retrying_compactors_leave_the_retry_policy_out(
     )
 
     assert material is not None
-    assert material["version"] == 3
+    assert material["version"] == 4
     assert "retry_policy" not in material
 
 

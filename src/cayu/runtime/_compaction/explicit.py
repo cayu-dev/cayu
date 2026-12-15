@@ -68,6 +68,7 @@ from cayu.context.base import (
     _compaction_completion_publisher_scope,
     _compaction_model_attempt_identity_scope,
     _compaction_model_completed_payload,
+    _compaction_provider_failure_payload,
     _CompactionAccountingUsageError,
     _context_secret_redactor_scope,
     _defer_billing_identity_cancellation_scope,
@@ -3347,6 +3348,8 @@ class SessionCompaction:
                     failed_payload = application_compaction_telemetry_event(
                         failed_telemetry
                     ).payload
+                else:
+                    failed_payload.update(_compaction_provider_failure_payload(exc))
                 safe_error_type = (
                     _application_compaction_event_text(type(exc).__name__) or "BaseException"
                 )
@@ -3545,19 +3548,22 @@ class SessionCompaction:
                     compactor=compactor_name,
                 )
                 failed_payload.update(model_step_identity.payload())
-                if failure_telemetry:
-                    failed_telemetry = next(
-                        (
-                            telemetry
-                            for telemetry in reversed(failure_telemetry)
-                            if telemetry.event_type == EventType.CONTEXT_COMPACTION_FAILED
-                        ),
-                        None,
+                failed_telemetry = next(
+                    (
+                        telemetry
+                        for telemetry in reversed(failure_telemetry or ())
+                        if telemetry.event_type == EventType.CONTEXT_COMPACTION_FAILED
+                    ),
+                    None,
+                )
+                if failed_telemetry is not None:
+                    failed_payload = application_compaction_telemetry_event(
+                        failed_telemetry
+                    ).payload
+                else:
+                    failed_payload.update(
+                        _compaction_provider_failure_payload(authoritative_failure)
                     )
-                    if failed_telemetry is not None:
-                        failed_payload = application_compaction_telemetry_event(
-                            failed_telemetry
-                        ).payload
                 safe_error_type = (
                     _application_compaction_event_text(type(authoritative_failure).__name__)
                     or "BaseException"

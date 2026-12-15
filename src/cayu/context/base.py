@@ -82,7 +82,9 @@ from cayu.messages import (
     copy_message_part,
 )
 from cayu.providers.base import (
+    ModelCompletion,
     ModelContextOverflowError,
+    ModelFinishReason,
     ModelProvider,
     ModelProviderError,
     ModelRequest,
@@ -5186,13 +5188,14 @@ async def _run_compaction_model(
                             0.0, asyncio.get_running_loop().time() - retry_window_started_at
                         ),
                     )
-                # Only a provider rejection without a completion is classified;
-                # completed attempts keep their completion outcome.
+                # Classify every provider failure (except stream deadlines) so terminal
+                # compaction and session failure records retain provider_error_code even
+                # when the call completed first; completed attempts still keep their
+                # model.completed outcome instead of emitting a duplicate model.error.
                 provider_failure_classification = (
                     None
                     if decision is None
                     or provider_error is None
-                    or attempt_payloads
                     or isinstance(provider_error, ModelStreamDeadlineError)
                     else _compaction_provider_failure_classification(provider_error, decision)
                 )
@@ -5226,6 +5229,12 @@ async def _run_compaction_model(
                             and failure.error_code == "compaction_empty_summary"
                         ):
                             failed_payload["compaction_outcome"] = "empty_summary"
+                            failed_payload["error_type"] = failure_type
+                        elif (
+                            isinstance(failure, ModelProviderError)
+                            and failure.error_code == _COMPACTION_OUTPUT_TRUNCATED_ERROR_CODE
+                        ):
+                            failed_payload["compaction_outcome"] = "truncated_summary"
                             failed_payload["error_type"] = failure_type
                         else:
                             failed_payload["compaction_outcome"] = "provider_error_after_completion"
@@ -5431,6 +5440,57 @@ def _is_pre_output_http_refusal(event: ModelStreamEvent) -> bool:
     )
 
 
+_COMPACTION_OUTPUT_TRUNCATED_ERROR_CODE = "compaction_output_truncated"
+_TRUNCATED_COMPACTION_FINISH_REASONS = frozenset(
+    {ModelFinishReason.LENGTH, ModelFinishReason.CONTENT_FILTER}
+)
+
+
+def _is_truncated_compaction_completion(
+    completion: ModelCompletion | None,
+    completed_payload: dict[str, Any],
+) -> bool:
+    if completion is not None and (
+        completion.finish_reason in _TRUNCATED_COMPACTION_FINISH_REASONS
+        or completion.status == "incomplete"
+    ):
+        return True
+    return completed_payload.get("status") == "incomplete"
+
+
+def _compaction_output_tokens(completed_payload: dict[str, Any]) -> int | None:
+    for key in ("usage", "usage_metrics"):
+        usage = completed_payload.get(key)
+        if isinstance(usage, dict):
+            for token_key in ("output_tokens", "completion_tokens"):
+                tokens = usage.get(token_key)
+                if type(tokens) is int and tokens >= 0:
+                    return tokens
+    return None
+
+
+def _truncated_compaction_summary_message(
+    completion: ModelCompletion | None,
+    completed_payload: dict[str, Any],
+) -> str:
+    reason: str | None = None
+    if completion is not None:
+        if completion.raw_finish_reason:
+            reason = completion.raw_finish_reason
+        elif completion.finish_reason in _TRUNCATED_COMPACTION_FINISH_REASONS:
+            reason = completion.finish_reason.value
+    if reason is None:
+        details = completed_payload.get("incomplete_details")
+        if isinstance(details, dict) and isinstance(details.get("reason"), str):
+            candidate = details["reason"].strip()
+            if candidate:
+                reason = candidate
+    label = reason or "incomplete"
+    output_tokens = _compaction_output_tokens(completed_payload)
+    used = "" if output_tokens is None else f" after {output_tokens:,} output tokens"
+    return f"Compaction model ended the summary before it finished ({label}){used}."
+
+
 async def _stream_compaction_model(
     *,
     provider: ModelProvider,
@@ -5453,7 +5513,7 @@ async def _stream_compaction_model(
     first_event = True
     text_parts: list[str] = []
     completed_payload: dict[str, Any] | None = None
-    terminal_finish_reason: str | None = None
+    terminal_completion: ModelCompletion | None = None
     tool_call_seen = False
     tool_call_failure: _CompactionToolCallError | None = None
     completed_dispatch_failure: _ProviderDispatchFailed | None = None
@@ -5520,16 +5580,30 @@ async def _stream_compaction_model(
                 # Terminal usage is authoritative even if optional normalized
                 # completion metadata is malformed. Validate it only after the
                 # accounting observer has retained the completed attempt.
-                if retry_empty_summaries:
-                    completion = copy_model_completion(raw_event.completion)
-                    if completion is not None:
-                        terminal_finish_reason = completion.finish_reason.value
+                terminal_completion = copy_model_completion(raw_event.completion)
             else:
                 raise RuntimeError(f"Compaction provider emitted unsupported event: {event.type}")
         # Validate only after the completed stream has closed cleanly. An unknown
         # outcome, refusal/incomplete completion, tool call, cancellation or close
         # failure must retain its original classification. The existing dispatch
         # loop owns admission, attempt caps and accounting for a replacement call.
+        if (
+            completed_payload is not None
+            and not tool_call_seen
+            and _is_truncated_compaction_completion(terminal_completion, completed_payload)
+        ):
+            raise ModelProviderError(
+                _truncated_compaction_summary_message(
+                    terminal_completion,
+                    completed_payload,
+                ),
+                provider=provider_name,
+                error_code=_COMPACTION_OUTPUT_TRUNCATED_ERROR_CODE,
+                retryable=False,
+            )
+        terminal_finish_reason = (
+            None if terminal_completion is None else terminal_completion.finish_reason.value
+        )
         if (
             retry_empty_summaries
             and completed_payload is not None
