@@ -250,7 +250,7 @@ from cayu.context.structured_output import (
     structured_output_tool_required_validation,
     validate_structured_output_text,
 )
-from cayu.context.thinking import ThinkingConfig
+from cayu.context.thinking import ThinkingConfig, thinking_config_payload
 from cayu.deadlines import (
     ExecutionDeadlineExceeded,
     current_execution_deadline,
@@ -4866,6 +4866,23 @@ class SessionEngine(BeforeStopPolicies):
                     candidate_profile=continuing_execution_profile_snapshot.profile,
                     boundary="continuation",
                 )
+
+        effective_thinking = (
+            request.thinking if request.thinking is not None else registered_agent.spec.thinking
+        )
+
+        def preflight_hosted_tools(
+            candidate_provider: runtime_records.RegisteredProvider, model: str
+        ) -> None:
+            options = copy_json_value(
+                registered_agent.spec.provider_options, "agent provider_options"
+            )
+            if effective_thinking is not None:
+                options["thinking"] = thinking_config_payload(effective_thinking)
+            candidate_provider.provider.preflight_hosted_tools(
+                model=model, hosted_tools=registered_agent.hosted_tools, options=options
+            )
+
         # Provider-owned capability validation runs only after the current process's
         # execution profile has been frozen and any ordinary-resume drift has
         # been rejected. It remains before the durable status transition.
@@ -4889,14 +4906,13 @@ class SessionEngine(BeforeStopPolicies):
                         provider=candidate_provider.provider,
                         model=target.model,
                         thinking=(
-                            request.thinking
-                            if request.thinking is not None
-                            else registered_agent.spec.thinking
-                            if registered_agent.spec.thinking is not None
+                            effective_thinking
+                            if effective_thinking is not None
                             else registered_agent.spec.provider_options.get("thinking")
                         ),
                         redactor=self._secret_redactor,
                     )
+                    preflight_hosted_tools(candidate_provider, target.model)
         except (
             NativeStructuredOutputSchemaInvalid,
             NativeStructuredOutputUnsupported,
@@ -4985,6 +5001,8 @@ class SessionEngine(BeforeStopPolicies):
                         messages=hook_messages,
                         tools=hook_tools,
                     )
+                    if model_failover is None:
+                        preflight_hosted_tools(registered_provider, requested_target.model)
                 finally:
                     hook_messages.clear()
                     hook_tools.clear()

@@ -36,7 +36,7 @@ from cayu.approvals import (
 )
 from cayu.approvals.tools import PendingToolCallApproval
 from cayu.artifacts import FileAttachment, FileAttachmentKind
-from cayu.context import StructuredOutputSpec
+from cayu.context import StructuredOutputSpec, ThinkingConfig
 from cayu.evals import ScriptedModelProvider
 from cayu.execution_profiles import (
     ExecutionProfileAdoptionIntent,
@@ -66,6 +66,7 @@ from cayu.providers import (
     VertexProvider,
 )
 from cayu.providers.base import _preflight_provider_portable_messages
+from cayu.providers.hosted import HostedToolCapabilityError, OpenAIWebSearch
 from cayu.runtime import ExecutionProfileMismatchError, ExecutionProfilePolicy
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.sessions import (
@@ -73,6 +74,7 @@ from cayu.sessions import (
     ForkExecutionProfileSelection,
     ForkSessionRequest,
     InMemorySessionStore,
+    ModelFailoverPolicy,
     ModelTarget,
     SessionIdentity,
 )
@@ -1882,6 +1884,86 @@ def test_model_switch_preflights_generated_structured_output_instruction() -> No
         )
         == before_events
     )
+
+
+@pytest.mark.parametrize(
+    "agent_thinking,request_thinking,failover,error",
+    [
+        pytest.param(
+            ThinkingConfig(effort="low"),
+            ThinkingConfig(effort="minimal"),
+            None,
+            "minimal",
+            id="request",
+        ),
+        pytest.param(ThinkingConfig(effort="minimal"), None, None, "minimal", id="agent"),
+        pytest.param(
+            None,
+            None,
+            ModelFailoverPolicy(
+                fallbacks=(ModelTarget(provider_name="backup", model="backup-model"),)
+            ),
+            "backup",
+            id="fallback",
+        ),
+    ],
+)
+def test_model_switch_preflights_hosted_search_for_effective_plan(
+    agent_thinking: ThinkingConfig | None,
+    request_thinking: ThinkingConfig | None,
+    failover: ModelFailoverPolicy | None,
+    error: str,
+) -> None:
+    async def scenario() -> None:
+        store = InMemorySessionStore()
+        primary = _RecordingOpenAIProvider()
+        backup = _NamedProvider("backup", [])
+        async with CayuApp(
+            session_store=store,
+            execution_profile_policy=_AuthorizeForkProfilePolicy(),
+            enable_logging=False,
+        ) as app:
+            app.register_provider(primary, default=True)
+            app.register_provider(backup)
+            app.register_agent(
+                AgentSpec(name="assistant", model="gpt-5.6", thinking=agent_thinking),
+                hosted_tools=[OpenAIWebSearch()],
+            )
+            session_id = "hosted-search-plan"
+            initial = await _collect(
+                app.run(
+                    RunRequest(
+                        agent_name="assistant",
+                        session_id=session_id,
+                        messages=[Message.text("user", "first")],
+                        thinking=ThinkingConfig(effort="low"),
+                    )
+                )
+            )
+            assert initial[-1].type is EventType.SESSION_COMPLETED
+            before = await store.load(session_id)
+            transcript = await store.load_transcript(session_id)
+            events = await store.load_events(session_id)
+            with pytest.raises(HostedToolCapabilityError, match=error):
+                await _collect(
+                    app.resume(
+                        ResumeRequest(
+                            session_id=session_id,
+                            target=ModelTarget(provider_name="openai", model="chat-latest"),
+                            messages=[Message.text("user", "second")],
+                            thinking=request_thinking,
+                            failover=failover,
+                            profile_adoption=_fork_profile_adoption("hosted-search-plan"),
+                        )
+                    )
+                )
+            assert await store.load(session_id) == before
+            assert await store.load_transcript(session_id) == transcript
+            assert await store.load_events(session_id) == events
+            assert len(primary.requests) == 1
+            assert backup.requests == []
+
+    asyncio.run(scenario())
 
 
 def test_builtin_preflight_rejects_invalid_tool_history_before_adoption() -> None:
