@@ -25,6 +25,7 @@ from cayu._exception_groups import (
 )
 from cayu._exception_groups import set_exception_cause as _set_exception_cause
 from cayu._task_wait import (
+    ShieldedTaskOutcome,
     await_shielded_task_outcome,
     cancel_and_join,
     capture_awaitable_outcome,
@@ -174,6 +175,12 @@ _KEPT_CLAIM_LAST_LOOK_S = 2.0
 # until one of them is settled or given back.
 _KEPT_CLAIMS_PER_WORKER = 16
 _PROCESS_CONTROL_SIGNALS = (GeneratorExit, KeyboardInterrupt, SystemExit)
+# One cancellation-fence call makes at most this many fence writes, this far apart.
+_CANCELLATION_FENCE_WRITES = 3
+_CANCELLATION_FENCE_RETRY_SECONDS = 0.05
+# A drain makes at most this many fence calls before it joins its operation, and
+# one more after the join when none of them observed a fence.
+_CANCELLATION_FENCE_CALLS_BEFORE_JOIN = 3
 
 
 class _KeptDispatchClaims:
@@ -2555,10 +2562,25 @@ class TaskStoreDispatcher(Dispatcher):
         *,
         lease_authority: _DispatchLeaseAuthority,
     ) -> Task | None:
-        """Persist a reclaim-blocking marker before draining an opaque dispatch."""
+        """Persist a reclaim-blocking marker before draining an opaque dispatch.
 
+        Cancellation propagates from every await. At most
+        ``_CANCELLATION_FENCE_WRITES`` fence writes are made; when none is observed
+        the last store failure is raised (or a ``RuntimeError`` when the store
+        returned an unfenced claim). The claim is then still held at its generation
+        and lease, fenced only if a write committed unacknowledged, and nothing here
+        settles it. Once its lease lapses, reclaim returns a claim whose execution
+        never started to pending. A started claim it only fences (cancellation
+        requested, generation advanced by one, worker kept, claimable by no one):
+        that claim stays unsettled until a drain that still holds it settles it or
+        its cancellation is reconciled.
+        """
+
+        unfenced: BaseException | None = None
         async with lease_authority.lock:
-            while True:
+            for attempt in range(_CANCELLATION_FENCE_WRITES):
+                if attempt:
+                    await asyncio.sleep(_CANCELLATION_FENCE_RETRY_SECONDS)
                 current = await self._tasks.load_task(task.id)
                 if current is None:
                     raise TaskClaimLost("Dispatch cancellation fence target no longer exists.")
@@ -2588,16 +2610,20 @@ class TaskStoreDispatcher(Dispatcher):
                 except (GeneratorExit, KeyboardInterrupt, SystemExit):
                     raise
                 except BaseException as request_failure:
-                    if _dispatch_failure_contains_process_control(request_failure):
+                    if isinstance(
+                        request_failure, asyncio.CancelledError
+                    ) or _dispatch_failure_contains_process_control(request_failure):
                         raise
+                    unfenced = request_failure
                     try:
                         current = await self._tasks.load_task(task.id)
                     except (GeneratorExit, KeyboardInterrupt, SystemExit):
                         raise
                     except BaseException as reconciliation_failure:
-                        if _dispatch_failure_contains_process_control(reconciliation_failure):
+                        if isinstance(
+                            reconciliation_failure, asyncio.CancelledError
+                        ) or _dispatch_failure_contains_process_control(reconciliation_failure):
                             raise
-                        await asyncio.sleep(0.05)
                         continue
                     if current is None:
                         raise request_failure
@@ -2619,7 +2645,6 @@ class TaskStoreDispatcher(Dispatcher):
                         return current
                     if isinstance(request_failure, TaskClaimLost):
                         raise
-                    await asyncio.sleep(0.05)
                     continue
                 if requested.status in {
                     TaskStatus.COMPLETED,
@@ -2627,7 +2652,10 @@ class TaskStoreDispatcher(Dispatcher):
                     TaskStatus.CANCELLED,
                 } or _task_cancellation_requested(requested):
                     return requested
-                await asyncio.sleep(0.05)
+                unfenced = None
+        if unfenced is not None:
+            raise unfenced
+        raise RuntimeError("Dispatch cancellation fence was not persisted.")
 
     async def _drain_dispatch_operation_under_cancellation_fence(
         self,
@@ -2642,12 +2670,18 @@ class TaskStoreDispatcher(Dispatcher):
 
         requested: Task | None = None
         fence_failure: BaseException | None = None
+        operation_outcome: ShieldedTaskOutcome[Any] | None = None
         # Bound retries and retained tracebacks even when the store never recovers.
         # Exhaustion still joins the operation; failure is not quiescence evidence.
-        for attempt in range(3):
+        # When every call before the join failed, one more follows it: a store that
+        # recovered while the operation ran, or reclaim's fence of the lapsed claim,
+        # then lets this drain settle the claim it still holds.
+        for attempt in range(_CANCELLATION_FENCE_CALLS_BEFORE_JOIN + 1):
+            if attempt == _CANCELLATION_FENCE_CALLS_BEFORE_JOIN:
+                operation_outcome = await await_shielded_task_outcome(operation_task)
             try:
                 if attempt:
-                    await asyncio.sleep(0.05 * (2 ** (attempt - 1)))
+                    await asyncio.sleep(_CANCELLATION_FENCE_RETRY_SECONDS * (2 ** (attempt - 1)))
                 requested = await self._request_dispatch_cancellation_fence(
                     task,
                     worker_id,
@@ -2676,7 +2710,8 @@ class TaskStoreDispatcher(Dispatcher):
                 ) or _dispatch_failure_contains_process_control(exc):
                     break
 
-        operation_outcome = await await_shielded_task_outcome(operation_task)
+        if operation_outcome is None:
+            operation_outcome = await await_shielded_task_outcome(operation_task)
         operation_failure = operation_outcome.error
         if isinstance(operation_failure, asyncio.CancelledError):
             operation_failure = unexpected_child_cancellation_error(
