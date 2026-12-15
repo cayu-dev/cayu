@@ -102,6 +102,11 @@ from cayu.providers._openai_search_trace import (
     SearchStreamTrace,
 )
 from cayu.providers._output_caps import bundled_model_catalog
+from cayu.providers._policy_refusals import (
+    POLICY_REFUSAL_CODES,
+    apply_policy_refusal,
+    retain_policy_refusal,
+)
 from cayu.providers._rejection_diagnostics import (
     project_rejection_error,
     project_rejection_response,
@@ -1192,18 +1197,21 @@ class _OpenAIBackgroundOperationAdapter(ProviderOperationAdapter):
         if isinstance(exc, ProviderOperationMalformedError):
             return ProviderOperationMalformedError(str(safe))
         return retain_rejection_diagnostic(
-            retain_limit_refusal(
-                OpenAIAPIError(
-                    str(safe),
-                    status_code=safe.status_code,
-                    error_type=safe.error_type,
-                    error_code=safe.error_code,
-                    request_id=safe.request_id,
-                    retryable=safe.retryable,
-                    retry_after_s=safe.retry_after_s,
-                    response_body=None,
+            retain_policy_refusal(
+                retain_limit_refusal(
+                    OpenAIAPIError(
+                        str(safe),
+                        status_code=safe.status_code,
+                        error_type=safe.error_type,
+                        error_code=safe.error_code,
+                        request_id=safe.request_id,
+                        retryable=safe.retryable,
+                        retry_after_s=safe.retry_after_s,
+                        response_body=None,
+                    ),
+                    safe.limit_refusal,
                 ),
-                safe.limit_refusal,
+                safe.provider_refusal,
             ),
             safe.rejection_diagnostic,
         )
@@ -1825,18 +1833,21 @@ class OpenAIProvider(ModelProvider, TextEmbeddingProvider):
                 )
             else:
                 failure = retain_rejection_diagnostic(
-                    retain_limit_refusal(
-                        OpenAIAPIError(
-                            str(safe),
-                            status_code=safe.status_code,
-                            error_type=safe.error_type,
-                            error_code=safe.error_code,
-                            request_id=safe.request_id,
-                            retryable=safe.retryable,
-                            retry_after_s=safe.retry_after_s,
-                            response_body=None,
+                    retain_policy_refusal(
+                        retain_limit_refusal(
+                            OpenAIAPIError(
+                                str(safe),
+                                status_code=safe.status_code,
+                                error_type=safe.error_type,
+                                error_code=safe.error_code,
+                                request_id=safe.request_id,
+                                retryable=safe.retryable,
+                                retry_after_s=safe.retry_after_s,
+                                response_body=None,
+                            ),
+                            safe.limit_refusal,
                         ),
-                        safe.limit_refusal,
+                        safe.provider_refusal,
                     ),
                     safe.rejection_diagnostic,
                 )
@@ -5851,6 +5862,7 @@ def _openai_error_value_exception(
 
     failure.rejection_diagnostic = project_rejection_error(error_mapping)
     apply_server_refusal(failure, error_mapping)
+    apply_policy_refusal(failure, error_mapping)
     attach_provider_error_text(failure, error_mapping.get("message"))
     return failure
 
@@ -5892,6 +5904,8 @@ _OPENAI_ERROR_CODE_CLASSIFICATION = {
     "rate_limit_exceeded": (429, True),
     "server_error": (500, True),
     "server_is_overloaded": (500, True),
+    # A request declined under a usage or safety policy (``provider_refusal``).
+    **dict.fromkeys(POLICY_REFUSAL_CODES, (400, False)),
 }
 _OPENAI_RETRYABLE_SERVER_STATUS_CODES = frozenset({500, 502, 503, 504})
 
@@ -5970,7 +5984,8 @@ def _openai_retry_metadata(
         return transport_status_code, False
     # Overload is a recognized stream identity, not evidence of an HTTP status.
     # Keep the canonical server class only for conflict checking above.
-    if error_code == "server_is_overloaded":
+    # A policy refusal on a stream likewise reports no status of its own.
+    if error_code == "server_is_overloaded" or error_code in POLICY_REFUSAL_CODES:
         return transport_status_code, retryable
     return canonical_status, retryable
 
@@ -7763,6 +7778,7 @@ def _openai_api_error_from_response(
 
     failure.rejection_diagnostic = project_rejection_response(response)
     apply_server_refusal(failure, error, should_retry_header(response))
+    apply_policy_refusal(failure, error)
     return failure
 
 

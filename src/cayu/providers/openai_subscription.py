@@ -53,6 +53,7 @@ from cayu.providers._http import (
     validate_base_url,
 )
 from cayu.providers._openai_protocol import protocol_exception_fields
+from cayu.providers._policy_refusals import refusal_fields
 from cayu.providers._thinking import preflight_thinking_effort, validate_thinking_effort
 from cayu.providers.base import (
     InputTokenCountResult,
@@ -1245,6 +1246,13 @@ def _safe_subscription_error_event(
         ):
             if value is not None:
                 typed_fields[key] = value
+        # A policy refusal's fields are a fixed vocabulary, safe before credentials resolve.
+        typed_fields.update(
+            refusal_fields(
+                getattr(exc, "provider_refusal", None),
+                credential_values=credential_values,
+            )
+        )
         payload.update(typed_fields)
     else:
         status_code = getattr(exc, "status_code", None)

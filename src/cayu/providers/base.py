@@ -48,6 +48,7 @@ from cayu.messages import (
     _without_structured_output_parts,
 )
 from cayu.providers._limit_refusals import limit_fields
+from cayu.providers._policy_refusals import refusal_fields
 from cayu.providers._rejection_diagnostics import rejection_fields
 from cayu.providers._thinking import copy_preflight_thinking
 from cayu.providers.cache import CachePolicy, RequestCacheProjection
@@ -396,6 +397,10 @@ class ModelProviderError(RuntimeError):
     for a limit that refused the request (its scope, when it resets, its name and
     who can change it); it is empty when the provider named none, and it never
     decides a retry.
+    `provider_refusal` holds the checked ``provider_refusal`` (``"policy"``) and
+    ``provider_refusal_code`` fields when the provider declined the request on
+    policy or safety grounds; such a failure is final on its model, and an explicit
+    ordinary-model failover may move past it.
     """
 
     def __init__(
@@ -412,6 +417,7 @@ class ModelProviderError(RuntimeError):
         response_body: str | None = None,
         rejection_diagnostic: dict[str, str] | None = None,
         limit_refusal: dict[str, str] | None = None,
+        provider_refusal: dict[str, str] | None = None,
     ) -> None:
         super().__init__(require_nonblank(message, "message"))
         self.provider = require_clean_nonblank(provider, "provider")
@@ -439,6 +445,10 @@ class ModelProviderError(RuntimeError):
         self.response_body = response_body
         self.rejection_diagnostic = rejection_fields(rejection_diagnostic)
         self.limit_refusal = limit_fields(limit_refusal)
+        self.provider_refusal = refusal_fields(provider_refusal)
+        if self.provider_refusal:
+            # A policy refusal is final on the model that gave it.
+            self.retryable = False
 
     def error_payload_fields(self) -> dict[str, Any]:
         """JSON-safe structured fields for model stream error payloads.
@@ -450,6 +460,7 @@ class ModelProviderError(RuntimeError):
         payload: dict[str, Any] = {"provider": self.provider}
         payload.update(rejection_fields(self.rejection_diagnostic))
         payload.update(limit_fields(self.limit_refusal))
+        payload.update(refusal_fields(self.provider_refusal))
         if self.status_code is not None:
             payload["status_code"] = self.status_code
         if self.error_type is not None:

@@ -14,6 +14,7 @@ import cayu.runtime as runtime
 from cayu.execution_profiles import (
     ExecutionProfileIdentity,
 )
+from cayu.providers._policy_refusals import refusal_fields
 from cayu.providers.base import ModelProviderError
 from cayu.runtime._model_failover import (
     FailoverDisposition,
@@ -142,6 +143,7 @@ class ModelFailoverStageAdmission:
             # The original exception remains owned by the model failure path.
             # Durable preparation needs only a detached eligibility snapshot;
             # a provider may still retain and mutate its original exception.
+            refused = refusal_fields(getattr(self.failure, "provider_refusal", None))
             object.__setattr__(
                 self,
                 "failure",
@@ -149,7 +151,8 @@ class ModelFailoverStageAdmission:
                     "Eligible provider service rejection",
                     provider=self.failure.provider,
                     status_code=self.failure.status_code,
-                    retryable=True,
+                    retryable=not refused,
+                    provider_refusal=refused,
                 ),
             )
             object.__setattr__(
@@ -180,7 +183,11 @@ class ModelFailoverStageAdmission:
             assert isinstance(self.failure, ModelProviderError)
             assert self.retry is not None and self.observation is not None
             payload["eligibility"] = {
-                "failure_kind": "typed_provider_service_failure",
+                "failure_kind": (
+                    "provider_policy_refusal"
+                    if self.failure.provider_refusal
+                    else "typed_provider_service_failure"
+                ),
                 "provider_name": self.observation.provider_name,
                 "status_code": self.failure.status_code,
                 "retryable": self.failure.retryable,

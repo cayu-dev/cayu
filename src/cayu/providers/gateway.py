@@ -39,6 +39,7 @@ from cayu.providers._http import (
     validate_url,
 )
 from cayu.providers._limit_refusals import server_retry_verdict, should_retry_header
+from cayu.providers._policy_refusals import apply_refusal, policy_refusal
 from cayu.providers.base import (
     ModelContextOverflowError,
     ModelProviderError,
@@ -99,11 +100,6 @@ def _gateway_idempotency_key(step_key: str, payload: Mapping[str, Any]) -> str:
     return _IDEMPOTENCY_KEY_PREFIX + digest
 
 
-# The fields of a Gateway error event in a stream; the Chat Completions parser does nothing
-# with such an event but raise its error.
-_BARE_STREAM_ERROR_FIELDS = frozenset({"schema_version", "error", "request_id"})
-
-
 def _finishes(event: Any) -> bool:
     """Whether a stream event carries a finish reason, the stream's terminal evidence."""
     choices = event.get("choices") if isinstance(event, Mapping) else None
@@ -128,6 +124,54 @@ def _apply_gateway_verdict(failure: ModelProviderError, error: Any, should_retry
         failure.retryable = verdict
 
 
+# Gateway codes for a request its model supplier refused before running it, so nothing
+# ran: the supplier's code, when it is a policy refusal's, says why.
+_SUPPLIER_REFUSAL_CODES = frozenset({"upstream_unavailable", "unsupported_request"})
+# Where the error object can name the supplier's own code beside the Gateway's.
+_SUPPLIER_CODE_FIELDS = ("upstream_code", "supplier_code", "provider_code")
+# The Gateway's message is its code's fixed text, then the supplier's reason as
+# ``Upstream error: <code>`` or ``Upstream error: <code>: <words>``.
+_SUPPLIER_REASON = " Upstream error: "
+_MAX_REFUSAL_MESSAGE_CHARS = 512
+
+
+def _gateway_policy_refusal(error: Any) -> dict[str, str]:
+    """The supplier's policy refusal a Gateway refusal names, else none.
+
+    Only a refusal that ran nothing counts. The supplier's code is read from its own
+    field, or from the message's ``Upstream error: <code>`` reason; it must be one of the
+    fixed policy-refusal codes, and the supplier's words after it are never read.
+    """
+    if (
+        not isinstance(error, Mapping)
+        or type(error.get("code")) is not str
+        or error["code"] not in _SUPPLIER_REFUSAL_CODES
+    ):
+        return {}
+    named = {value for field in _SUPPLIER_CODE_FIELDS if type(value := error.get(field)) is str}
+    if named:
+        return policy_refusal(named.pop()) if len(named) == 1 else {}
+    message = error.get("message")
+    if (
+        error.get("code") != "upstream_unavailable"
+        or type(message) is not str
+        or len(message) > _MAX_REFUSAL_MESSAGE_CHARS
+    ):
+        return {}
+    _, marker, reason = message.partition(_SUPPLIER_REASON)
+    return policy_refusal(reason.split(":", 1)[0]) if marker else {}
+
+
+def _apply_gateway_refusal(failure: ModelProviderError, error: Any) -> None:
+    """Classify a Gateway error's policy refusal from the Gateway's own code only.
+
+    A supplier code on any other Gateway error (an unknown outcome among them) is not a
+    refusal: the request may have run.
+    """
+    failure.provider_refusal = {}
+    apply_refusal(failure, _gateway_policy_refusal(error))
+
+
 class GatewayTransport(ChatCompletionsTransport, Protocol):
     async def read_json(
         self, *, url: str, headers: Mapping[str, str], timeout_s: float
@@ -142,11 +186,9 @@ class HttpxGatewayTransport(HttpxChatCompletionsTransport):
     ) -> ChatCompletionsAPIError:
         failure = super()._api_error_from_response(response, message, retry_after_s)
         decoded = response_json_object(response)
-        _apply_gateway_verdict(
-            failure,
-            decoded.get("error") if decoded is not None else None,
-            should_retry_header(response),
-        )
+        error = decoded.get("error") if decoded is not None else None
+        _apply_gateway_verdict(failure, error, should_retry_header(response))
+        _apply_gateway_refusal(failure, error)
         return failure
 
     async def stream_chat_completions(
@@ -174,20 +216,15 @@ class HttpxGatewayTransport(HttpxChatCompletionsTransport):
         finished = False
         async with aclosing_provider_stream(events):
             async for event in events:
-                if (
-                    finished
-                    or not isinstance(event, Mapping)
-                    or event.get("error") is None
-                    or not _BARE_STREAM_ERROR_FIELDS.issuperset(event)
-                ):
-                    # Everything but a bare error envelope before the finish goes to the
+                if finished or not isinstance(event, Mapping) or event.get("error") is None:
+                    # Everything but an error event before the finish goes to the
                     # parser, whose stream checks reject an error after the finish.
                     finished = finished or _finishes(event)
                     yield event
                     continue
-                # A bare error event before the finish, which the Chat Completions parser
-                # would only raise; built as it builds it, with the Gateway's verdict in
-                # place of the generic one.
+                # An error event before the finish, bare or inside a chunk, which the Chat
+                # Completions parser would only raise; built as it builds it, with the
+                # Gateway's verdict and refusal rule in place of the generic ones.
                 error = event["error"]
                 failure = _stream_error_chunk_exception(
                     error,
@@ -199,6 +236,7 @@ class HttpxGatewayTransport(HttpxChatCompletionsTransport):
                     failure, ModelContextOverflowError
                 ):
                     _apply_gateway_verdict(failure, error, "")
+                    _apply_gateway_refusal(failure, error)
                 # Keep the raw envelope out of traceback frame locals.
                 error = None
                 event = {}

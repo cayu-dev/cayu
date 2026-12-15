@@ -1584,6 +1584,8 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
         "provider_limit_reset_at",
         "provider_limit_name",
         "provider_limit_changed_by",
+        "provider_refusal",
+        "provider_refusal_code",
         "provider_api_classification_reason",
         "provider_api_classification_origin",
         "provider_protocol_reason",

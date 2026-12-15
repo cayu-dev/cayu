@@ -227,6 +227,56 @@ or an `x-should-retry: false` header makes the failure final, so the step fails 
 one attempt instead of retrying a refusal that will repeat until the limit resets.
 `retry_after_s` still carries the response's `Retry-After`.
 
+## Policy refusals
+
+A provider may decline a request on usage-policy or safety grounds: the request is
+well formed and the credential is fine, but the provider won't answer what it asks.
+OpenAI says so with an error code, for example a Responses stream's
+`response.failed` with `{"type": "invalid_request", "code": "cyber_policy"}`. The
+bundled adapters give `model.error` (and `model.retry`, `RunOutcome.failure`) a
+provider-neutral classification of it:
+
+```json
+{
+  "provider_refusal": "policy",
+  "provider_refusal_code": "cyber_policy"
+}
+```
+
+| Field | Value |
+| --- | --- |
+| `provider_refusal` | `policy`, the only value today: the provider declined the request's content |
+| `provider_refusal_code` | the provider's code, one of `content_filter`, `content_policy_violation`, `cyber_policy`, `invalid_prompt` and `moderation_blocked` |
+
+Both are absent for every other failure. They come from a fixed vocabulary: a code
+outside it is not a refusal here, and no provider message or request ID is read or
+kept, so the fields are kept even before the request's credentials are known.
+
+- **OpenAI** (Responses over HTTP, SSE and WebSocket, and the subscription adapter)
+  and **Chat Completions** read the error object's `code` or `type`, or the
+  `provider_code` an OpenAI-compatible router passes on (`error.provider_code` or
+  `error.metadata.provider_code`). Two different refusal codes in one error name
+  none. OpenAI's `provider_api_classification_reason` for these codes is
+  `recognized_identity`; a stream's refusal keeps no invented HTTP status.
+- **Cayu Gateway** (`cayu_gateway`) classifies a refusal only from a Gateway error
+  that says the supplier ran nothing: `upstream_unavailable` or
+  `unsupported_request`. The supplier's code is read from `error.upstream_code`,
+  `error.supplier_code` or `error.provider_code` (they must agree), else, for
+  `upstream_unavailable`, from the message's `Upstream error: <code>` reason, of
+  which only the code is read. The Gateway's own code stays `provider_error_code`. A
+  supplier code on any other Gateway error, `outcome_unknown` among them, is no
+  refusal: the request may have run.
+- **Anthropic** (directly and on Vertex) and **Bedrock** have no error code for
+  this. Their refusals arrive as a completed response whose stop reason
+  (`refusal`, `guardrail_intervened`) Cayu reports as `finish_reason`
+  `content_filter` on `model.completed`, not as a `model.error`, so these fields
+  never appear for them.
+
+A refusal is final on the model that gave it: the adapter sets `retryable` to false,
+so the step is not sent there again (`retry_disposition` `explicit_nonretryable`).
+It is the one non-retryable failure a configured ordinary-model failover moves past;
+see "Explicit ordinary-model failover" in the runtime contracts.
+
 ## Runner, isolated-tool and Docker setup failures
 
 The same rule applies outside model providers: show the failure's own text after

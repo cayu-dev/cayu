@@ -11,6 +11,7 @@ from cayu.budgets.usage import (
 )
 from cayu.events import Event, EventType
 from cayu.failure_evidence import FailureClassification
+from cayu.providers._policy_refusals import refusal_fields
 from cayu.runtime._event_projection import PRIVATE_EVENT_AUTHORITY
 from cayu.sessions._terminal_evidence import (
     _INTERRUPTION_TYPE_LIMIT_REACHED,
@@ -216,6 +217,7 @@ def _failure(payload: dict[str, Any], model_error: dict[str, Any] | None) -> dic
         "provider_error_code": _bounded(error.get("provider_error_code")),
         "retryable": retryable if type(retryable) is bool else None,
         "retry_disposition": _bounded(error.get("retry_disposition")),
+        **refusal_fields(error),
     }
 
 

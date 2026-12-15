@@ -149,6 +149,10 @@ class RunFailure(BaseModel):
       and ``retry_disposition`` come from the ``model.error`` that ended the
       session's last model attempt. They are ``None`` when that attempt did
       not fail, as when a tool or setup step failed the run.
+    - ``provider_refusal`` is ``"policy"`` when that ``model.error`` says the
+      provider declined the request on policy or safety grounds, and
+      ``provider_refusal_code`` is the provider's code for it (``cyber_policy``).
+      Both are ``None`` for any other failure.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -161,6 +165,8 @@ class RunFailure(BaseModel):
     provider_error_code: str | None = Field(default=None, max_length=256)
     retryable: bool | None = None
     retry_disposition: str | None = Field(default=None, max_length=256)
+    provider_refusal: Literal["policy"] | None = None
+    provider_refusal_code: str | None = Field(default=None, max_length=256)
 
 
 @dataclass(frozen=True)

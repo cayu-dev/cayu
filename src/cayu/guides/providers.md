@@ -243,6 +243,15 @@ the error also names the limit that refused the request, its scope, reset time, 
 and who can change it are kept as `provider_limit_*` fields (the "Limit refusals"
 section of `docs/provider-error-diagnostics.md`).
 
+A provider can also decline a request on policy or safety grounds, as OpenAI does with
+an error code such as `cyber_policy`. The OpenAI, Chat Completions and Gateway
+adapters mark such a `model.error` with `provider_refusal` `policy` and the provider's
+code in `provider_refusal_code`, also on `RunOutcome.failure`, so an application can
+tell it from a malformed request, a bad credential or a busy service without knowing
+each provider's codes. The step is not retried on that model; with a
+`RunRequest.failover` it moves to the next configured target (the "Policy refusals"
+section of `docs/provider-error-diagnostics.md`).
+
 The default budget never shortens a policy's own backoff. If you don't set
 `max_retry_elapsed_s` and the policy's delays (each plus `jitter_s`, at most
 `max_delay_s`) can add up to more than 300 seconds across its attempts, the

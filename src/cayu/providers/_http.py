@@ -43,6 +43,7 @@ from cayu.providers._credential_boundary import (
 )
 from cayu.providers._limit_refusals import limit_fields
 from cayu.providers._openai_search_trace import ResponseStructureDiagnostic, ResponseStructureTrace
+from cayu.providers._policy_refusals import refusal_fields
 from cayu.providers._rejection_diagnostics import (
     project_rejection_response,
     rejection_fields,
@@ -1417,6 +1418,8 @@ def credential_safe_error_event(
                 payload["retryable"] = exc.retryable
             if type(exc.retry_after_s) in {int, float}:
                 payload["retry_after_s"] = exc.retry_after_s
+            # A refusal's fields are a fixed vocabulary, not provider text.
+            payload.update(refusal_fields(getattr(exc, "provider_refusal", None)))
         if isinstance(exc, ProviderStreamCleanupError):
             payload["stream_cleanup_failed"] = True
         payload.update(api_error_diagnostic_fields(exc))
@@ -1497,6 +1500,7 @@ def credential_safe_post_completion_failure(
             retry_after_s=safe.retry_after_s,
             response_body=None,
             limit_refusal=safe.limit_refusal,
+            provider_refusal=safe.provider_refusal,
         ),
         safe.rejection_diagnostic,
     )
@@ -1584,6 +1588,12 @@ def credential_safe_provider_exception(
             limit_fields(source.limit_refusal, credential_values=tuple(credential_values))
             if source is not None and credentials_known
             else None
+        ),
+        # A refusal's fields come from a fixed vocabulary, so they are kept even before
+        # the credentials are known, unless a known credential overlaps them.
+        provider_refusal=refusal_fields(
+            getattr(source, "provider_refusal", None),
+            credential_values=tuple(credential_values),
         ),
         retryable=source.retryable if source is not None else None,
         retry_after_s=source.retry_after_s if source is not None else None,

@@ -63,6 +63,7 @@ from cayu.providers._http import (
     validate_url,
 )
 from cayu.providers._limit_refusals import apply_server_refusal, should_retry_header
+from cayu.providers._policy_refusals import apply_policy_refusal
 from cayu.providers._rejection_diagnostics import (
     project_rejection_error,
     project_rejection_response,
@@ -1462,6 +1463,7 @@ def _stream_error_chunk_exception(
 
     failure.rejection_diagnostic = project_rejection_error(error) if type(error) is dict else {}
     apply_server_refusal(failure, error_mapping)
+    apply_policy_refusal(failure, error_mapping)
     attach_provider_error_text(failure, error_mapping.get("message"))
     return failure
 
@@ -2449,6 +2451,7 @@ def _chat_api_error_from_response(
 
     failure.rejection_diagnostic = project_rejection_response(response)
     apply_server_refusal(failure, error, should_retry_header(response))
+    apply_policy_refusal(failure, error)
     return failure
 
 

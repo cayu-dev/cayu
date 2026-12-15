@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
+from cayu.providers._policy_refusals import is_policy_refusal
 from cayu.providers.base import (
     ModelContextOverflowError,
     ModelProviderError,
@@ -154,6 +155,17 @@ def decide_model_failover(
         return suppress(FailoverSuppression.PROVIDER_IDENTITY_MISMATCH)
     if type(failure.provider) is not str or not failure.provider.strip():
         return suppress(FailoverSuppression.NONRETRYABLE_OR_UNKNOWN)
+    if is_policy_refusal(failure):
+        # The provider declined this request on policy grounds. Sending it to the same
+        # model again would be declined again, so it is final there, but another
+        # configured target may answer it.
+        if retry.suppression is not None:
+            return suppress(FailoverSuppression.RETRY_SUPPRESSED)
+        if retry.retry is not False:
+            return suppress(FailoverSuppression.RETRY_NOT_EXHAUSTED)
+        if attempts_used == max_total_attempts or candidate_index + 1 == candidate_count:
+            return FailoverDecision(FailoverDisposition.EXHAUSTED)
+        return FailoverDecision(FailoverDisposition.SELECT_NEXT)
     if failure.retryable is not True:
         return suppress(FailoverSuppression.NONRETRYABLE_OR_UNKNOWN)
     if (

@@ -9775,6 +9775,7 @@ so an application can branch on the failure without walking `outcome.events`:
 | `error_type` | `session.failed` `error_type`, for example `ModelProviderError` |
 | `exception_types`, `classification` | `session.failed` `failure_evidence` |
 | `provider_name`, `status_code`, `provider_error_code`, `retryable`, `retry_disposition` | the `model.error` that ended the session's last model attempt |
+| `provider_refusal`, `provider_refusal_code` | the same `model.error`, when it classifies a provider's policy refusal (`"policy"` and the provider's code, such as `cyber_policy`) |
 
 Every field is optional and holds only what the events recorded. The provider
 fields are `None` when the last model attempt did not fail, for example when a
@@ -12513,7 +12514,9 @@ sets `retryable` to false. A server's yes never makes an error retryable. The li
 such an error names is kept as the untrusted `provider_limit_scope`,
 `provider_limit_reset_at`, `provider_limit_name` and `provider_limit_changed_by`
 fields (see [provider-error diagnostics](provider-error-diagnostics.md#limit-refusals)),
-which never decide a retry. `max_attempts` and `max_unknown_attempts` accept up to 50.
+which never decide a retry. A provider's policy refusal (`provider_refusal` `policy`) is
+final on its model: the bundled adapters set `retryable` to false for it. `max_attempts`
+and `max_unknown_attempts` accept up to 50.
 `max_retry_elapsed_s` (300 seconds by default, up to 86,400 seconds) is a time budget
 for rate-limit and overload failures: HTTP 429, 503 and 529, or the
 `rate_limit` reason. It counts from the start of the model step's first
@@ -20958,7 +20961,11 @@ single-target execution retains its existing behavior.
 The selected provider's `RetryPolicy` runs before moving to the next candidate,
 subject to the shared attempt ceiling. Only a runtime-observed typed
 `ModelProviderError` with `retryable=True` and status 429, 500, 502, 503, 504, or
-529 can select a fallback. No accepted non-error provider frame may have occurred
+529 can select a fallback. A provider's policy refusal (`provider_refusal` `policy`, see
+[provider-error diagnostics](provider-error-diagnostics.md#policy-refusals)) can too,
+whatever its status: it is final on its model, so it selects the next target after its
+one attempt without local retries, and on the last target or at the attempt ceiling it
+exhausts the chain. No accepted non-error provider frame may have occurred
 anywhere in that logical step, including earlier local retries. Partial text,
 thinking, tool calls, usage, hosted activity, completion, or owned background work
 therefore suppress fallback. Transport ambiguity, unknown errors, context

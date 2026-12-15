@@ -15,6 +15,7 @@ from cayu.execution_profiles import (
     ExecutionProfileIdentity,
 )
 from cayu.execution_units import ModelAttemptIdentity, copy_model_attempt_identity
+from cayu.providers._policy_refusals import refusal_fields
 from cayu.providers.base import ModelProviderError
 from cayu.runtime._execution_profile_admission import ModelFailoverProfileResolution
 from cayu.runtime._invocation_lifecycle import (
@@ -223,6 +224,7 @@ class ModelFailoverTransition:
         # Keep the original exception at the execution owner. Provider-retained
         # mutable exceptions must not rewrite an already accepted eligibility
         # decision while another target constructs its request.
+        refused = refusal_fields(getattr(self.failure, "provider_refusal", None))
         object.__setattr__(
             self,
             "failure",
@@ -230,7 +232,8 @@ class ModelFailoverTransition:
                 "Eligible provider service rejection",
                 provider=self.failure.provider,
                 status_code=self.failure.status_code,
-                retryable=True,
+                retryable=not refused,
+                provider_refusal=refused,
             ),
         )
         object.__setattr__(
