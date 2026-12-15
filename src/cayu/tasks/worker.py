@@ -943,8 +943,6 @@ async def run_task_worker(
             poller = subscribe_to_poller((query,), demand_policy, clock=monotonic)
         else:
             poller = DurableWorkerPollerGroup().subscribe(demand_policy, clock=monotonic)
-        if metrics is not None:
-            poller.set_metrics(metrics)
         reclaim_cadence = DurableWorkerCadence(every_s=reclaim_every_s)
         reclaim_backlog = False
         fenced_cadence = DurableWorkerCadence(every_s=reclaim_every_s)
@@ -1504,6 +1502,8 @@ async def run_task_worker(
         subscribe_to_admissions = getattr(task_store, "_task_admission_wakeup", None)
         admission_wakeup = None
         try:
+            if metrics is not None:
+                poller.set_metrics(metrics)
             admission_wakeup = (
                 None
                 if not callable(subscribe_to_admissions)
