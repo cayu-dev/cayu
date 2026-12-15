@@ -1003,11 +1003,6 @@ class SessionEngine(BeforeStopPolicies):
                 candidate,
                 source_profile.component(ExecutionProfileComponentClass.DURABLE_SYSTEM_PROJECTION),
             )
-            if source_profile.schema_version >= 2:
-                candidate = execution_profile_with_component(
-                    candidate,
-                    source_profile.component(ExecutionProfileComponentClass.INVOCATION_POLICIES),
-                )
             return candidate
 
         policy = request.failover
