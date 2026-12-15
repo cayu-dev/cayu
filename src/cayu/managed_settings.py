@@ -1057,7 +1057,7 @@ class HttpManagedSettingsChannel(ManagedSettingsChannel):
         try:
             response = await self._async_client().post(
                 self._url("reports"),
-                content=json.dumps(report, separators=(",", ":")).encode(),
+                content=json.dumps(report, separators=(",", ":"), ensure_ascii=False).encode(),
                 headers={**self._headers(), "Content-Type": "application/json"},
                 follow_redirects=False,
             )
