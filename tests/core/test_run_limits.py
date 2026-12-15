@@ -1043,6 +1043,56 @@ def test_run_limit_gate_reuses_incremental_usage_without_finalizing_session():
     assert session.status == SessionStatus.RUNNING
 
 
+@pytest.mark.parametrize("budget_source", ["policy", "request"])
+def test_run_limit_gate_uses_selected_pricing_target_without_changing_session(budget_source):
+    async def scenario():
+        store = InMemorySessionStore()
+        session = await _running_session(store, "sess_gate_selected_target")
+        limit = BudgetLimit(
+            scope="app" if budget_source == "policy" else "session",
+            max_estimated_cost=Decimal("1"),
+            pricing=PriceBook(
+                prices=(
+                    ModelPrice.fixed(
+                        provider_name="backup-billing",
+                        model="large",
+                        input_per_million=Decimal("1"),
+                        output_per_million=Decimal("0"),
+                    ),
+                )
+            ),
+        )
+        policy = BudgetPolicy(limits=(limit,)) if budget_source == "policy" else None
+        gate = RunLimitGate(
+            _controller(store),
+            session=session,
+            agent_name="assistant",
+            environment_name=None,
+            limits=RunLimits(),
+            budget_limits=(limit,) if budget_source == "request" else (),
+            run_started_at=time.monotonic(),
+            run_baseline=None,
+            budget_baseline_events=[],
+            budget_notify_events=[],
+        )
+
+        async def rejected(**kwargs):
+            if budget_source == "policy":
+                return (await gate.evaluate_budget(policy, **kwargs)).check is not None
+            return (await gate.evaluate_limits(**kwargs)).decision is not None
+
+        assert await rejected()
+        gate.set_pricing_target(pricing_provider_name="backup-billing", model="large")
+        assert not await rejected()
+        assert await rejected(pricing_provider_name="fake", model="fake-model")
+        assert not await rejected()
+        gate.set_pricing_target(pricing_provider_name="unpriced", model="other")
+        assert await rejected()
+        assert session.provider_name == "fake" and session.model == "fake-model"
+
+    asyncio.run(scenario())
+
+
 def test_controller_fails_closed_for_unpriced_policy_without_finalizing_session():
     store = InMemorySessionStore()
     policy = BudgetPolicy(

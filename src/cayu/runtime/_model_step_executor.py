@@ -2804,6 +2804,14 @@ class ModelStepRun:
     def _refresh_request_configuration(self) -> None:
         """Recompute target-dependent projections without replacing root authority."""
 
+        if self._model_execution_selection is not None:
+            self._limit_gate.set_pricing_target(
+                pricing_provider_name=(
+                    self._request_provider.billing_provider_name
+                    or self._request_registered_provider.name
+                ),
+                model=self._request_model,
+            )
         self._targeted_tool_projection_kind = resolve_targeted_tool_projection(
             self._registered_agent.targeted_tool_mode,
             provider=self._request_provider,

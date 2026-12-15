@@ -5874,6 +5874,7 @@ class RunLimitGate:
         self._run_budget_authorities = run_budget_authorities
         self._budget_notify_events = budget_notify_events
         self._pricing_provider_name = pricing_provider_name
+        self._pricing_model: str | None = None
         self._execution_profile_fingerprint = execution_profile_fingerprint
         self._usage_tracker = controller.usage_tracker(session.id)
         # A run that finishes with a structured answer stops ordinary tool calls
@@ -5884,6 +5885,16 @@ class RunLimitGate:
             if reserve_finish_time and limits.on_limit == "finish"
             else 0
         )
+
+    def set_pricing_target(self, *, pricing_provider_name: str, model: str) -> None:
+        """Keep shared loop and tool checks on the selected model target."""
+
+        pricing_provider_name = require_clean_nonblank(
+            pricing_provider_name, "pricing_provider_name"
+        )
+        model = require_clean_nonblank(model, "model")
+        self._pricing_provider_name = pricing_provider_name
+        self._pricing_model = model
 
     def _elapsed_seconds(self) -> float:
         return self._controller.elapsed_seconds(
@@ -5996,7 +6007,7 @@ class RunLimitGate:
             usage_tracker=self._usage_tracker,
             billing_identity_state=billing_identity_state,
             pricing_provider_name=pricing_provider_name or self._pricing_provider_name,
-            model=model,
+            model=model or self._pricing_model,
             additional_usage_events=additional_usage_events,
             execution_identity=execution_identity,
             execution_profile_fingerprint=self._execution_profile_fingerprint,
@@ -6020,7 +6031,7 @@ class RunLimitGate:
             usage_tracker=self._usage_tracker,
             billing_identity_state=billing_identity_state,
             pricing_provider_name=pricing_provider_name or self._pricing_provider_name,
-            model=model,
+            model=model or self._pricing_model,
             additional_usage_events=additional_usage_events,
             execution_identity=execution_identity,
             execution_profile_fingerprint=self._execution_profile_fingerprint,
