@@ -47,6 +47,7 @@ from pydantic import (
     model_validator,
 )
 
+from cayu._validation import MAX_DURABLE_JSON_INTEGER, MIN_DURABLE_JSON_INTEGER
 from cayu.context.thinking import ThinkingEffort
 
 MANAGED_SETTINGS_SCHEMA_CONTRACT = "cayu.managed-settings-schema/v1"
@@ -297,7 +298,9 @@ class ManagedSetting(BaseModel):
                 raise ValueError("expected an integer")
             return self._within_bounds(value)
         if self.type == "number":
-            if not isinstance(value, int | float) or type(value) is bool or not isfinite(value):
+            if not isinstance(value, int | float) or type(value) is bool:
+                raise ValueError("expected a finite number")
+            if isinstance(value, float) and not isfinite(value):
                 raise ValueError("expected a finite number")
             return self._within_bounds(value)
         if self.format is not None:
@@ -319,6 +322,9 @@ class ManagedSetting(BaseModel):
         return value
 
     def _within_bounds(self, value: int | float) -> int | float:
+        # Adopted values must fit in the durable session.started payload.
+        if not MIN_DURABLE_JSON_INTEGER <= value <= MAX_DURABLE_JSON_INTEGER:
+            raise ValueError("outside the signed 64-bit range")
         if self.minimum is not None and value < self.minimum:
             raise ValueError(f"less than the minimum {self.minimum}")
         if self.maximum is not None and value > self.maximum:
