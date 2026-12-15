@@ -1,6 +1,6 @@
 {
-  "catalog_version": "2026-12-13",
-  "generated_at": "2026-12-13",
+  "catalog_version": "2026-12-15",
+  "generated_at": "2026-12-15",
   "models": [
     {
       "aliases": [],
@@ -448,7 +448,7 @@
       "model": "gpt-5.6-sol",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-11-30",
+        "as_of": "2026-12-15",
         "source": "official",
         "url": "https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure"
       },
@@ -512,7 +512,7 @@
       "model": "global.anthropic.claude-opus-5",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-11-30",
+        "as_of": "2026-12-15",
         "source": "official",
         "url": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-opus-5.html"
       },
@@ -580,7 +580,7 @@
       "model": "gemini-3.1-flash-lite",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-11-30",
+        "as_of": "2026-12-15",
         "source": "official",
         "url": "https://aistudio.google.com/docs/models/gemini-3.1-flash-lite.md"
       },
@@ -616,7 +616,7 @@
       "model": "gemini-3.1-pro-preview",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-11-30",
+        "as_of": "2026-12-15",
         "source": "official",
         "url": "https://aistudio.google.com/docs/models/gemini-3.1-pro-preview.md"
       },
@@ -650,7 +650,7 @@
       "model": "gemini-3.5-flash-lite",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-11-30",
+        "as_of": "2026-12-15",
         "source": "official",
         "url": "https://aistudio.google.com/docs/models/gemini-3.5-flash-lite.md"
       },
@@ -684,7 +684,7 @@
       "model": "gemini-3.8-flash",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-11-30",
+        "as_of": "2026-12-15",
         "source": "official",
         "url": "https://aistudio.google.com/docs/models/gemini-3.8-flash.md"
       },
@@ -718,7 +718,7 @@
       "model": "gemini-4-argon",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-11-30",
+        "as_of": "2026-12-15",
         "source": "official",
         "url": "https://aistudio.google.com/docs/models/gemini-4-argon.md"
       },
@@ -752,7 +752,7 @@
       "model": "gemini-4-neon",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-11-30",
+        "as_of": "2026-12-15",
         "source": "official",
         "url": "https://aistudio.google.com/docs/models/gemini-4-neon.md"
       },

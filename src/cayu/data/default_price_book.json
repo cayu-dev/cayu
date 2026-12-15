@@ -1,7 +1,7 @@
 {
   "contextual_pricing_requirements": [],
-  "generated_at": "2026-12-13",
-  "price_book_version": "2026-12-13",
+  "generated_at": "2026-12-15",
+  "price_book_version": "2026-12-15",
   "prices": [
     {
       "aliases": [],
@@ -660,7 +660,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-30",
+            "as_of": "2026-12-15",
             "source": "official",
             "url": "https://prices.azure.com/api/retail/prices"
           }
@@ -818,7 +818,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-30",
+            "as_of": "2026-12-15",
             "source": "official",
             "url": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json"
           }
@@ -942,7 +942,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-30",
+            "as_of": "2026-12-15",
             "source": "official",
             "url": "https://aistudio.google.com/docs/pricing.md"
           }
@@ -984,7 +984,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-30",
+            "as_of": "2026-12-15",
             "source": "official",
             "url": "https://aistudio.google.com/docs/pricing.md"
           }
@@ -1051,7 +1051,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-30",
+            "as_of": "2026-12-15",
             "source": "official",
             "url": "https://aistudio.google.com/docs/pricing.md"
           }
@@ -1090,7 +1090,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-30",
+            "as_of": "2026-12-15",
             "source": "official",
             "url": "https://aistudio.google.com/docs/pricing.md"
           }
@@ -1185,7 +1185,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-30",
+            "as_of": "2026-12-15",
             "source": "official",
             "url": "https://aistudio.google.com/docs/pricing.md"
           }
@@ -1224,7 +1224,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-30",
+            "as_of": "2026-12-15",
             "source": "official",
             "url": "https://aistudio.google.com/docs/pricing.md"
           }
