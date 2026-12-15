@@ -458,6 +458,50 @@ async def cancel_and_join(
     return failure
 
 
+async def join_tasks(
+    tasks: Iterable[asyncio.Future[Any]],
+    *,
+    leaving: BaseException | None = None,
+) -> None:
+    """Wait for ``tasks`` to finish without cancelling them, and keep caller cancellation.
+
+    Unlike consuming cancellation with ``await_shielded_task_outcome`` and
+    reissuing it with ``restore_task_cancellation_requests``, each delivered
+    request is retained without uncancelling and calling ``Task.cancel()`` again.
+    ``Task.cancelling()`` keeps its exact count, and the caller's own cleanup
+    (for example a ``finally`` block closing stores) is not cancelled a second
+    time after this call raises. Child task exceptions are retrieved and
+    discarded so background cleanup failures do not trigger unhandled-exception
+    warnings.
+
+    ``leaving`` is an exit the caller is already propagating. A non-``Exception``
+    exit (such as an already-propagating cancellation or process-control signal)
+    stays the one that propagates, so a cancellation delivered during the wait
+    is not raised here. An ``Exception`` exit is chained explicitly as the
+    raised cancellation's ``__cause__`` so callers inspecting failure chains
+    retain it.
+    """
+
+    watched = tuple(tasks)
+    pending = {task for task in watched if not task.done()}
+    cancellation: asyncio.CancelledError | None = None
+    while pending:
+        try:
+            _done, pending = await asyncio.wait(pending)
+        except asyncio.CancelledError as delivered:
+            if cancellation is None:
+                cancellation = delivered
+            pending = {task for task in pending if not task.done()}
+    for task in watched:
+        if not task.cancelled():
+            task.exception()
+    if cancellation is not None:
+        if leaving is None:
+            raise cancellation
+        if isinstance(leaving, Exception):
+            raise cancellation from leaving
+
+
 async def wait_until_idle(
     running: Callable[[], set[asyncio.Future[Any]]], *, timeout_s: float
 ) -> bool:

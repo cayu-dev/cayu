@@ -13,6 +13,7 @@ import tests.core.test_run_limits as run_limit_tests
 from cayu._task_wait import (
     cancel_and_join,
     consume_pending_task_cancellation,
+    join_tasks,
     restore_task_cancellation_requests,
 )
 from cayu.events import Event
@@ -465,5 +466,97 @@ def test_dispatcher_lets_a_process_control_exit_of_a_claim_through(
         [outcome] = await asyncio.gather(processing, return_exceptions=True)
         assert isinstance(outcome, BaseExceptionGroup), repr(outcome)
         assert isinstance(outcome.exceptions[0], GeneratorExit)
+
+    asyncio.run(scenario())
+
+
+def test_join_tasks_keeps_cancellation_without_interrupting_caller_cleanup() -> None:
+    """Cancelling a caller inside join_tasks waits for children and raises once,
+    without scheduling a second cancellation into the caller's finally block."""
+
+    async def scenario() -> None:
+        release = asyncio.Event()
+        child_finished = False
+        cleanup_ran = False
+        cleanup_cancelled = False
+
+        async def child_work() -> None:
+            nonlocal child_finished
+            await release.wait()
+            child_finished = True
+
+        child = asyncio.create_task(child_work())
+
+        async def caller_work() -> None:
+            nonlocal cleanup_ran, cleanup_cancelled
+            try:
+                await join_tasks((child,))
+            finally:
+                try:
+                    await asyncio.sleep(0)
+                    cleanup_ran = True
+                except asyncio.CancelledError:
+                    cleanup_cancelled = True
+                    raise
+
+        caller = asyncio.create_task(caller_work())
+        await asyncio.sleep(0)
+        caller.cancel("shutdown")
+        await asyncio.sleep(0)
+        assert not child.done()
+        assert not caller.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError, match="shutdown"):
+            await caller
+        assert child_finished
+        assert cleanup_ran
+        assert not cleanup_cancelled
+        assert caller.cancelling() == 1
+
+    asyncio.run(scenario())
+
+
+def test_join_tasks_chains_outgoing_exception_and_keeps_outgoing_cancellation() -> None:
+    """When join_tasks is cancelled in a finally block, an outgoing Exception is chained
+    as __cause__ while an already-propagating CancelledError stays the exit."""
+
+    async def scenario() -> None:
+        release = asyncio.Event()
+        child = asyncio.create_task(release.wait())
+        outgoing = RuntimeError("pending settlement owner")
+
+        async def leaving_with_exception() -> None:
+            try:
+                raise outgoing
+            finally:
+                await join_tasks((child,), leaving=outgoing)
+
+        caller = asyncio.create_task(leaving_with_exception())
+        await asyncio.sleep(0)
+        caller.cancel("shutdown during finally")
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError, match="shutdown during finally") as raised:
+            await caller
+        assert raised.value.__cause__ is outgoing
+
+        release2 = asyncio.Event()
+        child2 = asyncio.create_task(release2.wait())
+        first_cancel = asyncio.CancelledError("original cancellation")
+
+        async def leaving_with_cancellation() -> None:
+            try:
+                raise first_cancel
+            finally:
+                await join_tasks((child2,), leaving=first_cancel)
+
+        caller2 = asyncio.create_task(leaving_with_cancellation())
+        await asyncio.sleep(0)
+        caller2.cancel("second cancellation during finally")
+        await asyncio.sleep(0)
+        release2.set()
+        with pytest.raises(asyncio.CancelledError, match="original cancellation") as raised2:
+            await caller2
+        assert raised2.value is first_cancel
 
     asyncio.run(scenario())

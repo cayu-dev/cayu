@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 from cayu._exception_groups import iter_exception_tree
 from cayu.runtime._run_exit import RunExitKind, classify_run_exit
+from cayu.tasks._cancellation import _cancellation_drain_holds
 from cayu.tasks._execution_settlement import (
     TaskExecutionSettlement,
     pending_task_execution_settlements,
@@ -262,8 +263,10 @@ async def release_drained_claim(
 
     The claim's execution was proven not admitted, or has already stopped, so
     every exit of the release settles the claim: it is released (``True``),
-    already another owner's (``False``), or cancelled by an operator meanwhile,
-    which is settled as cancelled here (``False``). A transient store failure
+    already another owner's (``False``), or cancelled by an operator meanwhile
+    (even if the lease already lapsed before ``release_task`` ran, because
+    expired-claim reclamation skips cancellation-requested rows), which is
+    settled as cancelled here (``False``). A transient store failure
     is retried, because the release is idempotent for ``claim_generation``; if
     it still fails it is raised, together with ``failure`` when the release
     follows one. Caller cancellation is raised, chained to ``failure``.
@@ -277,6 +280,31 @@ async def release_drained_claim(
             await settle_cancellation()
             return False
         except TaskClaimLost:
+            # An expired claim with cancellation requested fails the lease
+            # check before the store checks cancellation; reclaim skips such
+            # rows, so reconcile a matching cancellation for this claim.
+            try:
+                current = await task_store.load_task(task_id)
+            except asyncio.CancelledError as cancellation:
+                raise cancellation from failure
+            except Exception as error:
+                release_error = error
+                continue
+            if (
+                current is not None
+                and current.status is TaskStatus.CLAIMED
+                and _cancellation_drain_holds(
+                    current,
+                    worker_id=worker_id,
+                    claim_generation=claim_generation,
+                )
+                and (
+                    _task_cancellation_requested(current)
+                    or _task_retry_cancellation_requested(current)
+                )
+            ):
+                await settle_cancellation()
+                return False
             logger.warning("task %s lost its claim before its drained release", task_id)
             return False
         except asyncio.CancelledError as cancellation:

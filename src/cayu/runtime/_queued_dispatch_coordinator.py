@@ -618,7 +618,8 @@ class QueuedDispatchCoordinator:
                 envelope=envelope,
             ):
                 return _QueuedDispatchSettlement(
-                    _QueuedDispatchSettlementState.TERMINAL_EVIDENCE_PENDING
+                    _QueuedDispatchSettlementState.TERMINAL_EVIDENCE_PENDING,
+                    awaiting_release=True,
                 )
             terminal_status_by_type = {
                 str(EventType.SESSION_COMPLETED): DispatchStatus.COMPLETED,

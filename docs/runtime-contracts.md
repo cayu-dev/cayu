@@ -5910,8 +5910,28 @@ profile requirement. Each envelope also preassigns a deterministic terminal
 event identity bound to the exact request/source-profile/governed-profile/task
 and session-instance tuple. Redelivery first
 reconciles that event, but does not complete the queue task while the prior
-invocation still owns terminal hooks or trailing cleanup; it requeues until
-that ownership is released or recovered. Loss of a task-terminalization
+invocation still owns terminal hooks or trailing cleanup, such as a retained
+environment waiting for its sandbox to end. The worker that ran the dispatch
+returns the task to the queue. A `TaskStoreDispatcher.run_worker(...)` loop that
+then claims it, and finds the run's terminal event durable with only that
+release outstanding, keeps the claim, under which no run starts: it renews the
+lease and reads the settlement again with backoff (at most every two seconds),
+asking for the stalled-session recovery each time, until the ownership is
+released or recovered, and then settles the task. The wait runs beside the
+loop: the claiming `process_next(...)` call returns a `submitted` handle with
+`awaiting_cleanup` in its metadata, the worker goes on claiming later tasks, of
+the same type too, and the waiting task is not one of its active handlers. A
+loop keeping 16 such claims claims nothing more until one of them is settled or
+returned. A kept claim returns to the queue when its worker stops or is
+cancelled, when the application closes, and when this worker cannot attempt the
+session's recovery (its agent is not registered here, or the attempt failed),
+so that another worker can. When its lease is lost, expiry returns it to
+`pending` rather than fencing it, and a cancellation requested meanwhile
+settles the task as cancelled. A run that has not published its terminal event
+is not waited for this way: each claim returns the task to the queue, as does
+a direct `process_next(...)` call in every case, with `requeued` in the
+handle's metadata; a direct caller decides when to ask again.
+Loss of a task-terminalization
 acknowledgement or a worker restart can then replay the durable outcome without
 invoking the provider or tools again. Terminal evidence is retained from the
 session publication until the queue task's terminal write is positively

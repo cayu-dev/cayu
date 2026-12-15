@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import sys
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -27,6 +28,7 @@ from cayu._task_wait import (
     await_shielded_task_outcome,
     cancel_and_join,
     capture_awaitable_outcome,
+    join_tasks,
     restore_task_cancellation_requests,
     unexpected_child_cancellation_error,
 )
@@ -163,7 +165,64 @@ _RUN_WORKER_METRICS: ContextVar[DurableWorkerMetrics | None] = ContextVar(
     "cayu_dispatch_worker_metrics",
     default=None,
 )
+# How soon, and at most how often, a claim kept for an ended run's cleanup
+# reads again whether the run has released its ownership.
+_KEPT_CLAIM_FIRST_LOOK_S = 0.05
+_KEPT_CLAIM_LAST_LOOK_S = 2.0
+# Each kept claim renews its lease and reads its session about as often as a
+# running dispatch does. A worker loop that keeps this many takes no more work
+# until one of them is settled or given back.
+_KEPT_CLAIMS_PER_WORKER = 16
 _PROCESS_CONTROL_SIGNALS = (GeneratorExit, KeyboardInterrupt, SystemExit)
+
+
+class _KeptDispatchClaims:
+    """Claims one ``run_worker`` loop keeps while their runs' cleanup finishes.
+
+    Each kept claim waits in a task of its own, so the loop goes on to later
+    work and the waiting task is not one of its running handlers. ``leaving``
+    completes when the loop ends; every wait then returns its claim to the
+    queue, and ``aclose`` waits for them.
+    """
+
+    def __init__(self, dispatcher: object, stop: asyncio.Event) -> None:
+        self.dispatcher = dispatcher
+        self.stop = stop
+        self.leaving: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        # A kept claim made a terminal write; the loop brings its receipt sweep forward.
+        self.receipt_sweep_due = False
+        self._waits: set[asyncio.Task[None]] = set()
+
+    @property
+    def has_room(self) -> bool:
+        return not self.leaving.done() and len(self._waits) < _KEPT_CLAIMS_PER_WORKER
+
+    def keep(self, wait: Coroutine[Any, Any, None]) -> None:
+        kept = asyncio.create_task(wait, name="cayu-dispatch-kept-claim")
+        self._waits.add(kept)
+        kept.add_done_callback(self._waits.discard)
+
+    async def aclose(self, *, leaving: BaseException | None = None) -> None:
+        """Tell every wait to give its claim back, and wait until each has.
+
+        A cancellation of the caller does not cut the wait short: every claim
+        is still given back, and the cancellation is raised afterwards without
+        scheduling a second delivery into the caller's own cleanup. Any
+        outgoing failure in ``leaving`` is preserved via ``join_tasks``.
+        """
+
+        if not self.leaving.done():
+            self.leaving.set_result(None)
+        if not self._waits:
+            return
+        await join_tasks(tuple(self._waits), leaving=leaving)
+
+
+# The kept claims of the run_worker loop running this step, if any.
+_RUN_WORKER_KEPT_CLAIMS: ContextVar[_KeptDispatchClaims | None] = ContextVar(
+    "cayu_dispatch_worker_kept_claims",
+    default=None,
+)
 
 
 @dataclass(frozen=True)
@@ -503,10 +562,21 @@ class _QueuedDispatchSettlement:
 
     state: _QueuedDispatchSettlementState
     terminal_status: DispatchStatus | None = None
+    # Pending only because the run, whose terminal event is durable, still owns
+    # terminal hooks or trailing cleanup. False while the run has no terminal
+    # event yet.
+    awaiting_release: bool = False
 
     def __post_init__(self) -> None:
         if type(self.state) is not _QueuedDispatchSettlementState:
             raise TypeError("Queued dispatch settlement state has an invalid type.")
+        if type(self.awaiting_release) is not bool:
+            raise TypeError("Queued dispatch settlement awaiting_release must be a bool.")
+        if (
+            self.awaiting_release
+            and self.state is not _QueuedDispatchSettlementState.TERMINAL_EVIDENCE_PENDING
+        ):
+            raise ValueError("Only pending queued dispatch settlement can await a release.")
         if self.state is _QueuedDispatchSettlementState.TERMINAL_EVIDENCE_DURABLE:
             if type(self.terminal_status) is not DispatchStatus:
                 raise ValueError(
@@ -535,10 +605,15 @@ class _StalledSessionRecovery:
 
     recovered: bool = False
     permanent_rejection: BaseException | None = None
+    # This worker could not attempt the recovery (its runtime lacks the
+    # session's agent, or the attempt failed); another worker may be able to.
+    unavailable_here: bool = False
 
     def __post_init__(self) -> None:
         if type(self.recovered) is not bool:
             raise TypeError("recovered must be a bool.")
+        if type(self.unavailable_here) is not bool:
+            raise TypeError("unavailable_here must be a bool.")
         if self.permanent_rejection is not None and not (
             is_workspace_observation_recovery_rejected(self.permanent_rejection)
         ):
@@ -1418,6 +1493,37 @@ class TaskStoreDispatcher(Dispatcher):
             status = settlement.terminal_status or DispatchStatus.SUBMITTED
             if loop.time() >= claim_deadline_monotonic:
                 return await self._reclaimed_dispatch_handle(task, envelope)
+            # The run ended, but its terminal hooks or trailing cleanup have
+            # not. This dispatcher's run_worker loop keeps the claim, under
+            # which no run started, until they have; any other caller returns
+            # the task to the queue below.
+            kept_claims = _RUN_WORKER_KEPT_CLAIMS.get() if settlement.awaiting_release else None
+            if (
+                kept_claims is not None
+                and kept_claims.dispatcher is self
+                and kept_claims.has_room
+                and durable_runtime.lifecycle_state == "open"
+                and not kept_claims.stop.is_set()
+            ):
+                kept_claims.keep(
+                    self._wait_with_kept_claim(
+                        durable_runtime,
+                        task,
+                        worker_id,
+                        envelope=envelope,
+                        lease_authority=lease_authority,
+                        settlement=settlement,
+                        kept_claims=kept_claims,
+                        claim_deadline_monotonic=claim_deadline_monotonic,
+                    )
+                )
+                return self._handle(
+                    request,
+                    DispatchStatus.SUBMITTED,
+                    queue_task_id=task.id,
+                    envelope=envelope,
+                    awaiting_cleanup=True,
+                )
             heartbeat_stop, heartbeat = self._start_heartbeat(
                 task.id,
                 worker_id,
@@ -1810,6 +1916,189 @@ class TaskStoreDispatcher(Dispatcher):
         finally:
             await self._stop_heartbeat(heartbeat_stop, heartbeat, leaving=leaving)
 
+    async def _wait_with_kept_claim(
+        self,
+        runtime: _ProfiledDispatchRuntime,
+        task: Task,
+        worker_id: str,
+        *,
+        envelope: _QueuedDispatchEnvelope,
+        lease_authority: _DispatchLeaseAuthority,
+        settlement: _QueuedDispatchSettlement,
+        kept_claims: _KeptDispatchClaims,
+        claim_deadline_monotonic: float,
+    ) -> None:
+        """Hold one claim beside its worker loop until the ended run's cleanup has.
+
+        Renews the claim's lease, settles the task once the run's ownership is
+        released, and returns it to the queue when the loop leaves. No run
+        starts under the claim, so losing it, or a cancellation, writes no
+        cancellation onto the task. A worker step of its own, so the runtime's
+        shutdown waits for the release or settlement before stores close.
+        """
+
+        async def wait() -> None:
+            receipt_generation = self._terminal_receipt_reconciliation_generation
+            heartbeat_stop, heartbeat = self._start_heartbeat(
+                task.id,
+                worker_id,
+                runtime,
+                claim_deadline_monotonic=claim_deadline_monotonic,
+                lease_authority=lease_authority,
+            )
+            try:
+                # A lost claim is another owner's now.
+                with contextlib.suppress(TaskClaimLost):
+                    await self._await_with_task_lease(
+                        self._settle_kept_claim(
+                            runtime,
+                            task,
+                            worker_id,
+                            envelope=envelope,
+                            lease_authority=lease_authority,
+                            settlement=settlement,
+                            kept_claims=kept_claims,
+                            claim_watch=heartbeat,
+                        ),
+                        heartbeat,
+                        task=task,
+                        worker_id=worker_id,
+                        dispatcher=self,
+                        lease_authority=lease_authority,
+                        execution_not_admitted=True,
+                    )
+            finally:
+                if self._terminal_receipt_reconciliation_generation != receipt_generation:
+                    kept_claims.receipt_sweep_due = True
+                await self._stop_heartbeat(heartbeat_stop, heartbeat)
+
+        try:
+            await runtime._run_worker_step(wait)
+        except ApplicationAdmissionsSealed:
+            return
+        except Exception as exc:
+            logger.error(
+                "dispatch task %s failed while its claim was kept for its run's cleanup: "
+                "error_type=%s error=%s",
+                task.id,
+                type(exc).__name__,
+                _safe_runtime_text(runtime, str(exc)),
+            )
+
+    async def _settle_kept_claim(
+        self,
+        runtime: _ProfiledDispatchRuntime,
+        task: Task,
+        worker_id: str,
+        *,
+        envelope: _QueuedDispatchEnvelope,
+        lease_authority: _DispatchLeaseAuthority,
+        settlement: _QueuedDispatchSettlement,
+        kept_claims: _KeptDispatchClaims,
+        claim_watch: asyncio.Future[Any],
+    ) -> DispatchHandle:
+        """Wait under a kept claim for the ended run's release, then settle the task.
+
+        The settlement is read again with backoff while it still only awaits
+        the run's release, the claim's heartbeat (``claim_watch``) lives, the
+        worker loop goes on and the application is open. Each look also asks
+        for the stalled-session recovery, which releases the ownership of a
+        run whose worker was lost. When the wait ends otherwise (a lost claim
+        or a cancellation, a stopping worker or application, a recovery this
+        worker cannot attempt, a rejected authority), the task goes back to
+        the queue for a fresh claim to classify. A settlement that could not
+        be read counts as unchanged.
+        """
+
+        def keep_waiting() -> bool:
+            return (
+                not claim_watch.done()
+                and not kept_claims.leaving.done()
+                and not kept_claims.stop.is_set()
+                and runtime.lifecycle_state == "open"
+            )
+
+        permanent_rejection: BaseException | None = None
+        look_again_s = _KEPT_CLAIM_FIRST_LOOK_S
+        while settlement.awaiting_release and keep_waiting():
+            await asyncio.wait(
+                {claim_watch, kept_claims.leaving},
+                timeout=look_again_s,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not keep_waiting():
+                break
+            look_again_s = min(look_again_s * 2, _KEPT_CLAIM_LAST_LOOK_S)
+            try:
+                observed = await runtime._queued_dispatch_settlement_state(envelope)
+            except _QueuedDispatchAuthorityRejected:
+                # A fresh claim settles the task with this rejection.
+                break
+            except Exception as exc:
+                # The claim is still held and renewed, and a read that failed
+                # says nothing about the run's ownership.
+                logger.warning(
+                    "dispatch task %s could not read its settlement while waiting for its "
+                    "run's cleanup: error_type=%s error=%s",
+                    task.id,
+                    type(exc).__name__,
+                    _safe_runtime_text(runtime, str(exc)),
+                )
+                continue
+            if type(observed) is not _QueuedDispatchSettlement:
+                raise TypeError("Queued dispatch settlement returned an invalid record.")
+            settlement = observed
+            if not settlement.awaiting_release or not keep_waiting():
+                break
+            recovery = await self._recover_stalled_session(runtime, envelope.request)
+            if recovery.permanent_rejection is not None:
+                permanent_rejection = recovery.permanent_rejection
+                break
+            if recovery.unavailable_here:
+                break
+        if permanent_rejection is not None:
+            rejected = await self._reject_claimed_dispatch(
+                runtime,
+                task=task,
+                worker_id=worker_id,
+                lease_authority=lease_authority,
+                error=permanent_rejection,
+                envelope=envelope,
+            )
+            if rejected is None:
+                raise AssertionError("Authenticated dispatch rejection lost its envelope.")
+            return rejected
+        if settlement.state is _QueuedDispatchSettlementState.TERMINAL_EVIDENCE_DURABLE:
+            status = settlement.terminal_status or DispatchStatus.SUBMITTED
+            return await self._terminalize(
+                runtime,
+                task,
+                worker_id,
+                envelope.request,
+                status,
+                {"status": status.value, **_queued_dispatch_evidence(envelope)},
+                envelope=envelope,
+                lease_authority=lease_authority,
+                settlement=settlement,
+            )
+        # No run started under this claim, and no recovery should run after the
+        # wait ends (the heartbeat may already have stopped): go straight to
+        # drained release, settling any matching operator cancellation.
+        released = await self._release_drained_dispatch_claim(
+            task=task,
+            worker_id=worker_id,
+            lease_authority=lease_authority,
+            failure=None,
+        )
+        return self._handle(
+            envelope.request,
+            DispatchStatus.SUBMITTED,
+            queue_task_id=task.id,
+            envelope=envelope,
+            reclaimed=not released,
+            requeued=released,
+        )
+
     async def _reject_claimed_dispatch(
         self,
         runtime: _DurableDispatchRuntime,
@@ -2139,9 +2428,15 @@ class TaskStoreDispatcher(Dispatcher):
                 type(exc).__name__,
                 _safe_runtime_text(runtime, str(exc)),
             )
-            return _StalledSessionRecovery(permanent_rejection=permanent_rejection)
+            return _StalledSessionRecovery(
+                permanent_rejection=permanent_rejection,
+                unavailable_here=permanent_rejection is None,
+            )
         return _StalledSessionRecovery(
-            recovered=bool(_STALLED_RECOVERED_ACTIONS & set(result.actions))
+            recovered=bool(_STALLED_RECOVERED_ACTIONS & set(result.actions)),
+            unavailable_here=(
+                IncompleteSessionRecoveryAction.SKIPPED_UNREGISTERED_AGENT in result.actions
+            ),
         )
 
     async def _heartbeat(
@@ -2883,6 +3178,13 @@ class TaskStoreDispatcher(Dispatcher):
 
         async def run_step(_now: float, _handled: int) -> DurableWorkerStep:
             meaningful_activity = False
+            if kept_claims.receipt_sweep_due:
+                kept_claims.receipt_sweep_due = False
+                if (
+                    reconcile_terminal_receipts
+                    and self._startup_terminal_receipt_reconciliation_pending
+                ):
+                    reconciliation_cadence.expedite()
             if reconcile_terminal_receipts:
                 reconciliation_ran, reconciled = await reconciliation_cadence.run_if_due(
                     reconcile,
@@ -2903,10 +3205,16 @@ class TaskStoreDispatcher(Dispatcher):
                 meaningful_activity = meaningful_activity or bool(reclaimed)
             if stop.is_set():
                 return DurableWorkerStep(stop=True, activity=meaningful_activity)
+            if not kept_claims.has_room:
+                # Keeping as many claims as it may, this loop claims nothing
+                # more until one of them is settled or given back.
+                poller.defer_step()
+                return DurableWorkerStep(idle=True, activity=meaningful_activity)
             reconciliation_generation_before_process = (
                 self._terminal_receipt_reconciliation_generation
             )
             suppression_token = _RUN_WORKER_RECONCILIATION_DISPATCHER.set(self)
+            kept_claims_token = _RUN_WORKER_KEPT_CLAIMS.set(kept_claims)
             poller_token = (
                 _RUN_WORKER_DEMAND_POLLER.set((self, poller)) if uses_base_claim_boundary else None
             )
@@ -2940,13 +3248,20 @@ class TaskStoreDispatcher(Dispatcher):
                     poller.metrics.handler_finished()
                 if poller_token is not None:
                     _RUN_WORKER_DEMAND_POLLER.reset(poller_token)
+                _RUN_WORKER_KEPT_CLAIMS.reset(kept_claims_token)
                 _RUN_WORKER_RECONCILIATION_DISPATCHER.reset(suppression_token)
             meaningful_activity = meaningful_activity or poller.last_claimed
+            # A terminal write made in this step, or by a kept claim since the
+            # last one, may have left a receipt for the sweep.
+            receipt_handoff = kept_claims.receipt_sweep_due or (
+                self._terminal_receipt_reconciliation_generation
+                != reconciliation_generation_before_process
+            )
+            kept_claims.receipt_sweep_due = False
             if (
                 reconcile_terminal_receipts
                 and self._startup_terminal_receipt_reconciliation_pending
-                and self._terminal_receipt_reconciliation_generation
-                != reconciliation_generation_before_process
+                and receipt_handoff
             ):
                 reconciliation_cadence.expedite()
             # Back off when idle, after a busy-session requeue, or after a lost-lease reclaim —
@@ -2992,6 +3307,7 @@ class TaskStoreDispatcher(Dispatcher):
         if durable_runtime.lifecycle_state != "open":
             return
         admission_wakeup = None
+        kept_claims = _KeptDispatchClaims(self, stop)
         # A CayuApp also records the lag on the sessions it slowed.
         session_lag = app_session_event_loop_lag_recorder(durable_runtime)
         lag_monitor = worker_event_loop_lag_monitor(
@@ -3002,6 +3318,7 @@ class TaskStoreDispatcher(Dispatcher):
             ),
             session_lag=session_lag,
         )
+        completed = False
         try:
             lag_monitor.start()
             admission_wakeup = await self._tasks._task_admission_wakeup(claim_queries)
@@ -3025,14 +3342,23 @@ class TaskStoreDispatcher(Dispatcher):
                 poller=poller,
                 metrics=metrics if metrics is not None else poller.metrics,
             )
+            completed = True
         finally:
-            lag_monitor.stop()
-            if admission_wakeup is not None:
-                admission_wakeup.close()
-            poller.close()
-            # Last: waiting for lag writes in flight can be cancelled.
-            if session_lag is not None:
-                await session_lag.aclose()
+            leaving = None if completed else sys.exc_info()[1]
+            try:
+                # First, so another worker of the cohort takes the polling turn.
+                if admission_wakeup is not None:
+                    admission_wakeup.close()
+                poller.close()
+            finally:
+                try:
+                    # Claims kept for an ended run's cleanup go back to the queue.
+                    await kept_claims.aclose(leaving=leaving)
+                finally:
+                    lag_monitor.stop()
+                    # Last: waiting for lag writes in flight can be cancelled.
+                    if session_lag is not None:
+                        await session_lag.aclose()
 
     async def _acknowledge_terminal_task(
         self,
@@ -3298,11 +3624,15 @@ class TaskStoreDispatcher(Dispatcher):
         reclaimed: bool = False,
         recovered_session: bool = False,
         idempotent_submission: bool = False,
+        awaiting_cleanup: bool = False,
     ) -> DispatchHandle:
         metadata: dict[str, Any] = {
             "queue_task_id": queue_task_id,
             **_queued_dispatch_evidence(envelope),
         }
+        if awaiting_cleanup:
+            # The worker loop keeps the claim until the ended run's cleanup has.
+            metadata["awaiting_cleanup"] = True
         if requeued:
             metadata["requeued"] = True
         if reclaimed:
