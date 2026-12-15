@@ -8119,6 +8119,7 @@ class SessionEngine(BeforeStopPolicies):
                 model_step_run.rebind_queued_interaction(rebound)
                 tool_round_runner.rebind_queued_interaction(rebound)
                 invocation_context = rebound
+                self._foreground_gate_policy_owner.retain_invocation(invocation_context)
                 if run_ledger is not None:
                     run_ledger.rebind(rebound)
 
