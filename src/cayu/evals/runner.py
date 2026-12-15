@@ -242,6 +242,16 @@ class _TrialClaims(Protocol):
 
 
 @dataclass(frozen=True)
+class _ClaimedTrialSchedule:
+    """Process-local dispatch limits and the slots already retained by the store."""
+
+    claims: _TrialClaims
+    local_concurrency: int
+    completed_slots: frozenset[tuple[str, int]]
+    open_trials: Callable[[], Awaitable[None]] | None
+
+
+@dataclass(frozen=True)
 class _SuiteExecution:
     # The detached suite the trials ran, not the caller's mutable one.
     suite: EvalSuite
@@ -1119,7 +1129,7 @@ async def _run_claimed_suite_trials_with_public_projection(
     app: CayuApp,
     suite: EvalSuite,
     *,
-    trial_claims: _TrialClaims,
+    trial_schedule: _ClaimedTrialSchedule,
     max_concurrency: int,
     case_timeout_seconds: float | None,
     trials: int,
@@ -1132,7 +1142,7 @@ async def _run_claimed_suite_trials_with_public_projection(
     eval_reviewer: ApproveAsProposedReviewer | None = None,
     include_provider_error_text: bool = False,
 ) -> None:
-    """Run the trials of a corpus suite that ``trial_claims`` hands this process.
+    """Run the corpus trials claimed by this process.
 
     Every trial runs exactly as in ``_run_eval_suite_with_public_projection``;
     the claims retain each result, and the run's owner aggregates them later.
@@ -1152,7 +1162,7 @@ async def _run_claimed_suite_trials_with_public_projection(
         run_id=run_id,
         trial_request_transform=trial_request_transform,
         execution_capacity=execution_capacity,
-        trial_claims=trial_claims,
+        trial_schedule=trial_schedule,
         eval_reviewer=eval_reviewer,
         include_provider_error_text=include_provider_error_text,
     )
@@ -1250,7 +1260,7 @@ async def _execute_eval_suite(
     workflow_target: WorkflowEvalTarget | None = None,
     workflow_execution_profile_fingerprint: str | None = None,
     workflow_instance_tracker: _WorkflowInstanceTracker | None = None,
-    trial_claims: _TrialClaims | None = None,
+    trial_schedule: _ClaimedTrialSchedule | None = None,
     price_book: PriceBook | None = None,
     eval_reviewer: ApproveAsProposedReviewer | None = None,
     include_provider_error_text: bool = False,
@@ -1348,20 +1358,27 @@ async def _execute_eval_suite(
     elif workflow_execution_profile_fingerprint is not None:
         raise ValueError("workflow_execution_profile_fingerprint requires a workflow eval target.")
     if workflow_target is None:
+        completed_slots = (
+            trial_schedule.completed_slots if trial_schedule is not None else frozenset()
+        )
+        if completed_slots:
+            case_ids = {case.id for case in suite.cases}
+            for key in completed_slots:
+                _validate_completed_slot(key, case_ids, trials)
         _require_scripted_provider_concurrency(
             app,
             suite.cases,
             trials=trials,
             max_concurrency=max_concurrency,
             completed_trials=completed_trials,
+            completed_slots=completed_slots,
         )
+        restored = completed_trials.keys() | completed_slots
         require_workspace_fixtures_ready(
             app,
             suite.cases,
             pending_trials={
-                case.id: sum(
-                    (case.id, number) not in completed_trials for number in range(1, trials + 1)
-                )
+                case.id: sum((case.id, number) not in restored for number in range(1, trials + 1))
                 for case in suite.cases
             },
             # A shared capacity of one serializes this run's trials as well.
@@ -1416,7 +1433,7 @@ async def _execute_eval_suite(
             workflow_target=workflow_target,
             workflow_instance_tracker=workflow_instance_tracker,
             workflow_execution_profile_fingerprint=(workflow_execution_profile_fingerprint),
-            trial_claims=trial_claims,
+            trial_schedule=trial_schedule,
             eval_reviewer=eval_reviewer,
             include_provider_error_text=include_provider_error_text,
         )
@@ -1528,7 +1545,7 @@ async def _run_suite_cases(
     workflow_target: WorkflowEvalTarget | None,
     workflow_instance_tracker: _WorkflowInstanceTracker | None,
     workflow_execution_profile_fingerprint: str | None,
-    trial_claims: _TrialClaims | None = None,
+    trial_schedule: _ClaimedTrialSchedule | None = None,
     eval_reviewer: ApproveAsProposedReviewer | None = None,
     include_provider_error_text: bool = False,
 ) -> tuple[
@@ -1567,6 +1584,9 @@ async def _run_suite_cases(
         trials=trials,
         max_concurrency=max_concurrency,
         completed_trials=completed_trials,
+        completed_slots=trial_schedule.completed_slots
+        if trial_schedule is not None
+        else frozenset(),
         workflow_target=workflow_target,
     )
     return await _schedule_suite_trials(
@@ -1581,8 +1601,21 @@ async def _run_suite_cases(
         completed_trials=completed_trials,
         trial_completed=trial_completed,
         execute_trial=execute_trial,
-        trial_claims=trial_claims,
+        trial_schedule=trial_schedule,
     )
+
+
+def _validate_completed_slot(key: tuple[str, int], case_ids: set[str], trials: int) -> None:
+    if type(key) is not tuple or len(key) != 2:
+        raise ValueError("Completed trial keys must be (case_id, trial_number) pairs.")
+    case_id, trial_number = key
+    if (
+        type(case_id) is not str
+        or case_id not in case_ids
+        or type(trial_number) is not int
+        or not 1 <= trial_number <= trials
+    ):
+        raise ValueError("Completed trial slot does not belong to the eval suite.")
 
 
 def _validated_completed_trials(
@@ -1593,16 +1626,8 @@ def _validated_completed_trials(
     case_ids = {case.id for case in cases}
     restored = {}
     for key, execution in completed_trials.items():
-        if type(key) is not tuple or len(key) != 2:
-            raise ValueError("Completed trial keys must be (case_id, trial_number) pairs.")
-        case_id, trial_number = key
-        if (
-            type(case_id) is not str
-            or case_id not in case_ids
-            or type(trial_number) is not int
-            or not 1 <= trial_number <= trials
-        ):
-            raise ValueError("Completed trial slot does not belong to the eval suite.")
+        _validate_completed_slot(key, case_ids, trials)
+        _, trial_number = key
         result, public_data = execution
         if type(result) is not EvalTrialResult or type(public_data) is not _EvalTrialPublicData:
             raise TypeError("Completed trials require exact result and public-data values.")
@@ -1697,9 +1722,11 @@ def _require_scripted_provider_concurrency(
     max_concurrency: int,
     completed_trials: Mapping[tuple[str, int], tuple[EvalTrialResult, _EvalTrialPublicData]]
     | None = None,
+    completed_slots: frozenset[tuple[str, int]] = frozenset(),
     workflow_target: WorkflowEvalTarget | None = None,
 ) -> dict[str, tuple[ScriptedModelProvider, ...]]:
-    restored = _validated_completed_trials(cases, trials, completed_trials or {})
+    validated = _validated_completed_trials(cases, trials, completed_trials or {})
+    restored = validated.keys() | completed_slots
     participating: dict[str, tuple[ScriptedModelProvider, ...]] = {}
     seen: set[int] = set()
     for case in cases:
@@ -1753,13 +1780,13 @@ async def _schedule_suite_trials(
     group_serial_trials: bool = False,
     scripted_providers_by_case: Mapping[str, tuple[ScriptedModelProvider, ...]] | None = None,
     require_owned_scripted_providers: bool = False,
-    trial_claims: _TrialClaims | None = None,
+    trial_schedule: _ClaimedTrialSchedule | None = None,
 ) -> tuple[list[EvalCaseResult], dict[str, tuple[_EvalTrialPublicData, ...]] | None]:
     """Own capacity through reconciliation/publication and preserve ordered recovered slots.
 
-    With ``trial_claims``, up to ``max_concurrency`` trials run at once, each one
-    claimed first, and nothing is aggregated here: the run's owner aggregates
-    every worker's retained trials in trial order.
+    With ``trial_schedule``, only the claim loops are limited to this worker's
+    share. Trial ownership still follows the whole run's ``max_concurrency``.
+    The run's owner aggregates every worker's retained trials in trial order.
     """
     # Schedule concrete trials, not whole cases, so one repeated case can consume
     # the configured concurrency. Positional slots preserve authored case order
@@ -1768,17 +1795,19 @@ async def _schedule_suite_trials(
         [None] * trials for _ in suite.cases
     ]
     case_by_id = {case.id: index for index, case in enumerate(suite.cases)}
-    for key, execution in _validated_completed_trials(
-        suite.cases, trials, completed_trials
-    ).items():
+    restored = _validated_completed_trials(suite.cases, trials, completed_trials)
+    for key, execution in restored.items():
         case_id, trial_number = key
         slots[case_by_id[case_id]][trial_number - 1] = execution
     # Reservations must follow restored, validated slots, including shared
     # workflow declarations. Completed-only recovery acquires no providers.
+    completed_slots = (
+        trial_schedule.completed_slots if trial_schedule is not None else restored.keys()
+    )
     scripted_providers_by_case = {
         case.id: (scripted_providers_by_case or {}).get(case.id, ())
-        for index, case in enumerate(suite.cases)
-        if any(slot is None for slot in slots[index])
+        for case in suite.cases
+        if any((case.id, number) not in completed_slots for number in range(1, trials + 1))
     }
     semaphore = asyncio.Semaphore(max_concurrency)
     admission = current_launch_admission()
@@ -1823,7 +1852,11 @@ async def _schedule_suite_trials(
                     await trial_completed(case.id, result, public_data)
                 slots[index][trial_number - 1] = execution
 
-    if trial_claims is not None:
+    if trial_schedule is not None:
+        pending = len(suite.cases) * trials - len(completed_slots)
+        if not pending:
+            return [], None
+        claims = trial_schedule.claims
 
         async def run_claimed_trials() -> None:
             while True:
@@ -1833,11 +1866,11 @@ async def _schedule_suite_trials(
                 # Claim only with capacity in hand, so a busy process leaves the
                 # trial to another worker instead of holding it while it waits.
                 async with capacity_slot:
-                    claimed = await trial_claims.claim()
+                    claimed = await claims.claim()
                     if claimed is not None:
                         await _run_claimed_trial(claimed)
                         continue
-                if not await trial_claims.wait():
+                if not await claims.wait():
                     return
 
         async def _run_claimed_trial(claimed: _ClaimedTrial) -> None:
@@ -1845,6 +1878,8 @@ async def _schedule_suite_trials(
                 index = case_by_id.get(claimed.case_id)
                 if index is None or not 1 <= claimed.trial_number <= trials:
                     raise RuntimeError("A claimed eval trial is not a trial of this suite.")
+                if (claimed.case_id, claimed.trial_number) in completed_slots:
+                    raise RuntimeError("A claimed eval trial already has a checkpoint.")
                 case = suite.cases[index]
                 if admission is not None:
                     await admission.admit(case.id, claimed.trial_number)
@@ -1855,8 +1890,12 @@ async def _schedule_suite_trials(
         with _scripted_eval_invocation(
             provider for providers in scripted_providers_by_case.values() for provider in providers
         ):
+            # Only the owner opens slots, after validation and reservation so
+            # no helper can dispatch a trial of a rejected suite.
+            if trial_schedule.open_trials is not None:
+                await trial_schedule.open_trials()
             async with asyncio.TaskGroup() as group:
-                for _ in range(max_concurrency):
+                for _ in range(min(trial_schedule.local_concurrency, pending)):
                     group.create_task(run_claimed_trials())
         return [], None
 

@@ -93,6 +93,7 @@ from cayu.evals.runner import (
     EvalSuite,
     TrialExecution,
     _ClaimedTrial,
+    _ClaimedTrialSchedule,
     _run_claimed_suite_trials_with_public_projection,
     _run_eval_suite_with_public_projection,
     _TrialClaims,
@@ -1864,6 +1865,9 @@ async def _run_compiled_corpus_trials(
     *,
     trial_claims: _TrialClaims,
     max_concurrency: int,
+    local_concurrency: int | None = None,
+    completed_slots: frozenset[tuple[str, int]] = frozenset(),
+    open_trials: Callable[[], Awaitable[None]] | None = None,
     manifest_project_root: Path | None = None,
     expected_app_manifest_fingerprint: str | None = None,
     expected_execution_profile: ExecutionProfileIdentity | None = None,
@@ -1888,6 +1892,11 @@ async def _run_compiled_corpus_trials(
         native_run_id=native_run_id,
     )
 
+    if local_concurrency is None:
+        local_concurrency = max_concurrency
+    if type(local_concurrency) is not int or not 1 <= local_concurrency <= max_concurrency:
+        raise ValueError("local_concurrency must be between 1 and the run's max_concurrency.")
+
     async def unchanged_target() -> None:
         await asyncio.to_thread(
             _require_unchanged_target,
@@ -1899,7 +1908,12 @@ async def _run_compiled_corpus_trials(
     await _run_claimed_suite_trials_with_public_projection(
         plan.target.app,
         compiled.suite,
-        trial_claims=_TargetCheckedClaims(trial_claims, unchanged_target),
+        trial_schedule=_ClaimedTrialSchedule(
+            claims=_TargetCheckedClaims(trial_claims, unchanged_target),
+            local_concurrency=local_concurrency,
+            completed_slots=completed_slots,
+            open_trials=open_trials,
+        ),
         max_concurrency=max_concurrency,
         case_timeout_seconds=compiled.timeout_seconds,
         trials=compiled.trials,

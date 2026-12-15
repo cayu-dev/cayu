@@ -15,7 +15,7 @@ import pytest
 pytest.importorskip("fastapi")
 
 from tests.evals.eval_store_conformance import _trial_checkpoint
-from tests.evals.test_corpus_execution import _source, _target
+from tests.evals.test_corpus_execution import _provider, _source, _target
 
 from cayu import AgentSpec
 from cayu.evals.corpus import (
@@ -902,5 +902,111 @@ def test_a_helper_that_fails_waits_before_it_looks_for_trials_again(
             await owner.stop()
             await owner_store.close()
             await helper_store.close()
+
+    asyncio.run(run())
+
+
+def test_single_slot_workers_cannot_consume_a_positional_failover_script(sqlite_resources):
+    from tests.core.test_model_failover_recovery import _RecoveryProvider
+
+    from cayu.providers.retry_policy import RetryPolicy
+    from cayu.sessions import ModelFailoverPolicy, ModelTarget
+
+    def worker(store):
+        primary = _RecoveryProvider("primary")  # Always returns a retryable 503.
+        fallback = _provider(trials=len(_CASE_INPUTS) * _TRIALS)
+        declared = _declared(primary)
+        target = declared.target
+        target.app.register_provider(fallback)
+        request = target.request_base.model_copy(
+            update={
+                "retry_policy": RetryPolicy(max_attempts=1),
+                "failover": ModelFailoverPolicy(
+                    fallbacks=(ModelTarget(provider_name=fallback.name, model="backup"),),
+                    max_total_attempts=2,
+                ),
+            }
+        )
+        declared = replace(declared, target=target.model_copy(update={"request_base": request}))
+        runtime = _runtime(store, declared, worker_processes=_MAX_CONCURRENCY)
+        return runtime, declared, primary, fallback
+
+    async def run():
+        class OwnerStore(SQLiteEvalStore):
+            async def claim_run_trial(self, *args, **kwargs):
+                lease = await super().claim_run_trial(*args, **kwargs)
+                if lease is not None and not other_primary.requests:
+                    # Keep one trial for the owner while the helper takes the rest.
+                    await helper._help_with_trials()
+                return lease
+
+        async with sqlite_resources as resources:
+            store = resources.own(OwnerStore(resources.path()))
+            peer = resources.own(SQLiteEvalStore(resources.path()))
+            runtime, declared, primary, fallback = worker(store)
+            other, _, other_primary, other_fallback = worker(peer)
+            await _admit(runtime, store, declared, "failover-run")
+            helper = EvalRunCoordinator(other)
+            # The owner's first claim must outlast the helper's trials.
+            await EvalRunCoordinator(replace(runtime, lease_seconds=60)).run_until_idle()
+            record = await store.load_run("failover-run")
+            assert record is not None and record.status is EvalRunStatus.COMPLETED
+            assert primary.requests and other_primary.requests
+            assert (
+                len(primary.requests) + len(other_primary.requests) == len(_CASE_INPUTS) * _TRIALS
+            )
+            assert not fallback.requests and not other_fallback.requests
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("pending_worker", [None, "owner", "helper"])
+def test_distributed_recovery_reserves_scripts_only_for_pending_trials(
+    sqlite_resources, pending_worker
+):
+    from cayu.evals.execution import _run_compiled_corpus_suite, compile_corpus_suite
+    from cayu.evals.store import EvalRunTrialCheckpoint
+
+    async def run():
+        class OwnerStore(SQLiteEvalStore):
+            async def open_run_trials(self, claim, slots):
+                await super().open_run_trials(claim, slots)
+                if pending_worker == "helper":
+                    await helper._help_with_trials()
+
+        async with sqlite_resources as resources:
+            store = resources.own(OwnerStore(resources.path()))
+            peer = resources.own(SQLiteEvalStore(resources.path()))
+            provider = _provider(trials=1, output=_CASE_INPUTS["refund-approval"])
+            other = _provider(trials=1, output=_CASE_INPUTS["refund-approval"])
+            helper = EvalRunCoordinator(_runtime(peer, _declared(other), worker_processes=2))
+            declared = _declared(provider)
+            runtime = _runtime(store, declared, worker_processes=2)
+            corpus = await _admit(runtime, store, declared, "restored-run")
+            lease = await store.claim_run(target_key=_TARGET_KEY)
+            assert lease is not None
+
+            async def retain(case_id, result, public_data):
+                if pending_worker and case_id == "refund-approval" and result.trial_number == 1:
+                    return
+                await store.save_trial_checkpoint(
+                    lease.claim,
+                    EvalRunTrialCheckpoint(case_id=case_id, result=result, public_data=public_data),
+                    redact_json=declared.target.app.redact_json,
+                )
+
+            target = _declared(_EchoProvider("first", _Trials(open_at=1))).target
+            await _run_compiled_corpus_suite(
+                target,
+                compile_corpus_suite(corpus, target, corpus.suites[0].id),
+                max_concurrency=_MAX_CONCURRENCY,
+                trial_completed=retain,
+            )
+            await store.release_run(lease.claim)
+            await EvalRunCoordinator(runtime).run_until_idle()
+            result = await store.load_result("restored-run")
+            assert result is not None and result.run.status == "passed"
+            assert len(provider.requests) == int(pending_worker == "owner")
+            assert len(other.requests) == int(pending_worker == "helper")
 
     asyncio.run(run())

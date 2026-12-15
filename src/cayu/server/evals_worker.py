@@ -429,6 +429,20 @@ class EvalRunCoordinator:
                 # The owner checked the same run and runs the trial itself.
                 self._leave_run_to_owner(lease.run, prepared)
                 return False
+            # Only the owner can load private checkpoints. Helpers need just
+            # the terminal slot identities to exclude them from reservations.
+            completed_slots: frozenset[tuple[str, int]] = frozenset()
+            if self._config.store.suite_views:
+                snapshot = await self._config.store.load_run_view_snapshot(lease.run.id)
+                if (
+                    snapshot is None
+                    or snapshot.run.ownership is None
+                    or snapshot.run.ownership.epoch != lease.claim.run_epoch
+                ):
+                    return False
+                completed_slots = frozenset(
+                    (item.case_id, item.trial_number) for item in snapshot.terminal_trials
+                )
             claims = StoreTrialClaims(
                 store=self._config.store,
                 target_key=lease.run.spec.target_key,
@@ -440,7 +454,9 @@ class EvalRunCoordinator:
                 claiming=self._claiming,
                 first=first,
             )
-            await self._run_trials(lease.run, registration, prepared, claims)
+            await self._run_trials(
+                lease.run, registration, prepared, claims, completed_slots=completed_slots
+            )
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -512,12 +528,18 @@ class EvalRunCoordinator:
         registration: EvalTargetRegistration,
         prepared: _PreparedEvalRun,
         claims: StoreTrialClaims,
+        *,
+        completed_slots: frozenset[tuple[str, int]],
+        open_trials: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         await _run_compiled_corpus_trials(
             prepared.target,
             prepared.compiled,
             trial_claims=claims,
-            max_concurrency=self._trial_share(run),
+            max_concurrency=run.spec.max_concurrency,
+            local_concurrency=self._trial_share(run),
+            completed_slots=completed_slots,
+            open_trials=open_trials,
             manifest_project_root=registration.manifest_project_root,
             expected_app_manifest_fingerprint=registration.catalog_entry.app_manifest_fingerprint,
             expected_execution_profile=prepared.execution_profile,
@@ -554,12 +576,20 @@ class EvalRunCoordinator:
         """Run this run's trials with every worker that helps, then aggregate them."""
 
         compiled = prepared.compiled
-        slots = tuple(
-            EvalRunTrialSlot(case_id=case.id, trial_number=trial_number)
-            for case in compiled.suite.cases
-            for trial_number in range(1, compiled.trials + 1)
+        restored = await self._past_contention(
+            lambda: self._config.store.load_trial_checkpoints(lease.claim)
         )
-        await self._past_contention(lambda: self._config.store.open_run_trials(lease.claim, slots))
+
+        async def open_trials() -> None:
+            slots = tuple(
+                EvalRunTrialSlot(case_id=case.id, trial_number=trial_number)
+                for case in compiled.suite.cases
+                for trial_number in range(1, compiled.trials + 1)
+            )
+            await self._past_contention(
+                lambda: self._config.store.open_run_trials(lease.claim, slots)
+            )
+
         await self._run_trials(
             lease.run,
             registration,
@@ -576,6 +606,8 @@ class EvalRunCoordinator:
                 claiming=lambda: True,
                 owner=lease.claim,
             ),
+            completed_slots=frozenset((item.case_id, item.trial_number) for item in restored),
+            open_trials=open_trials,
         )
         # Every trial is retained now; aggregate them in trial order as a run
         # resumed from its checkpoints does.
