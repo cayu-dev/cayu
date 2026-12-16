@@ -16,6 +16,59 @@ from cayu.tools.base import ToolResult
 from cayu.tools.isolated import ProcessIsolatedToolContext
 
 
+def _descriptor_scan_limit() -> int:
+    try:
+        import resource
+
+        soft_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (ImportError, OSError, ValueError):
+        soft_limit = -1
+    else:
+        if soft_limit != resource.RLIM_INFINITY and soft_limit > 0:
+            return soft_limit
+    if hasattr(os, "sysconf"):
+        try:
+            open_max = os.sysconf("SC_OPEN_MAX")
+        except (OSError, ValueError):
+            open_max = -1
+        if open_max > 0:
+            return open_max
+    return 256
+
+
+def _list_open_file_descriptors() -> list[int]:
+    for fd_dir in ("/proc/self/fd", "/dev/fd"):
+        try:
+            entries = os.listdir(fd_dir)
+        except OSError:
+            continue
+        opened: list[int] = []
+        for entry in entries:
+            try:
+                descriptor = int(entry)
+            except ValueError:
+                continue
+            if descriptor < 0:
+                continue
+            try:
+                os.fstat(descriptor)
+            except OSError:
+                continue
+            opened.append(descriptor)
+        if opened:
+            opened.sort()
+            return opened
+
+    opened = []
+    for descriptor in range(_descriptor_scan_limit()):
+        try:
+            os.fstat(descriptor)
+        except OSError:
+            continue
+        opened.append(descriptor)
+    return opened
+
+
 class _DeterministicIsolatedToolHandler:
     def __init__(self, config: dict[str, Any]) -> None:
         self._config = dict(config)
@@ -65,16 +118,9 @@ class _DeterministicIsolatedToolHandler:
                 structured={"environment": dict(sorted(os.environ.items()))},
             )
         if mode == "file_descriptors":
-            opened: list[int] = []
-            for descriptor in range(256):
-                try:
-                    os.fstat(descriptor)
-                except OSError:
-                    continue
-                opened.append(descriptor)
             return ToolResult(
                 content="file descriptors captured",
-                structured={"file_descriptors": opened},
+                structured={"file_descriptors": _list_open_file_descriptors()},
             )
         # The descriptor probe must not acquire native-library handles merely
         # by importing fixtures for unrelated blocking modes.

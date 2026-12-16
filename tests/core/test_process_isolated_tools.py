@@ -70,6 +70,7 @@ from cayu.tasks.memory import InMemoryTaskStore
 from cayu.tasks.queries import TaskQuery
 from cayu.tasks.records import Task, TaskStatus
 from cayu.tasks.worker import run_task_worker
+from cayu.testing.isolated_tools import _list_open_file_descriptors
 from cayu.tools.base import (
     Tool,
     ToolContext,
@@ -1889,6 +1890,84 @@ def test_real_process_success_uses_only_projected_context_and_declared_environme
     opened = descriptor_result.structured["file_descriptors"]
     assert opened[:3] == [0, 1, 2]
     assert len(opened) == 4
+
+
+@pytest.mark.process
+def test_real_process_file_descriptor_probe_reports_passed_descriptor_above_256(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fcntl
+    import resource
+
+    soft_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft_limit != resource.RLIM_INFINITY and soft_limit <= 300:
+        pytest.skip("RLIMIT_NOFILE soft limit is too low to allocate a descriptor above 256")
+
+    passed_descriptors: list[int] = []
+
+    @classmethod
+    def create_high_writer_pipe(
+        cls: type[isolated_process._FileDescriptorOwner],
+    ) -> tuple[int, isolated_process._FileDescriptorOwner]:
+        read_descriptor, write_descriptor = os.pipe()
+        try:
+            high_write_descriptor = fcntl.fcntl(write_descriptor, fcntl.F_DUPFD_CLOEXEC, 300)
+        except BaseException:
+            with suppress(OSError):
+                os.close(read_descriptor)
+            with suppress(OSError):
+                os.close(write_descriptor)
+            raise
+        os.close(write_descriptor)
+        passed_descriptors.append(high_write_descriptor)
+        try:
+            return read_descriptor, cls.adopt(high_write_descriptor, mode="wb")
+        except BaseException:
+            with suppress(OSError):
+                os.close(read_descriptor)
+            raise
+
+    monkeypatch.setattr(
+        isolated_process._FileDescriptorOwner,
+        "create_pipe_with_owned_writer",
+        create_high_writer_pipe,
+    )
+
+    descriptor_result = asyncio.run(_execute(_tool(mode="file_descriptors")))
+    assert len(passed_descriptors) == 1
+    assert passed_descriptors[0] > 256
+    assert descriptor_result.structured["file_descriptors"] == [0, 1, 2, passed_descriptors[0]]
+
+
+def test_file_descriptor_probe_fallback_scans_up_to_soft_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fcntl
+    import resource
+
+    soft_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft_limit != resource.RLIM_INFINITY and soft_limit <= 300:
+        pytest.skip("RLIMIT_NOFILE soft limit is too low to allocate a descriptor above 256")
+
+    def missing_fd_dir(_path: str) -> list[str]:
+        raise FileNotFoundError("no descriptor directory")
+
+    monkeypatch.setattr(os, "listdir", missing_fd_dir)
+    read_fd, write_fd = os.pipe()
+    high_fd: int | None = None
+    try:
+        high_fd = fcntl.fcntl(write_fd, fcntl.F_DUPFD_CLOEXEC, 300)
+        opened = _list_open_file_descriptors()
+        assert high_fd > 256
+        assert high_fd in opened
+    finally:
+        if high_fd is not None:
+            with suppress(OSError):
+                os.close(high_fd)
+        with suppress(OSError):
+            os.close(read_fd)
+        with suppress(OSError):
+            os.close(write_fd)
 
 
 @pytest.mark.process

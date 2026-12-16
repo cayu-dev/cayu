@@ -11,6 +11,7 @@ at each event the outcome publishes must finish the same publication.
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 from collections.abc import Iterator
 
@@ -29,6 +30,7 @@ from cayu.messages import Message, TextPart
 from cayu.sessions.records import SessionStatus
 from cayu.sessions.store import SessionStore
 from cayu.storage.sqlite import SQLiteSessionStore
+from cayu.testing.isolated_tools import _list_open_file_descriptors
 
 _SQLiteSessionStore = _instrumented_store_type(SQLiteSessionStore)
 
@@ -99,23 +101,58 @@ def harness_with_outcomes(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     yield
 
 
+async def _close_stores(stores: list[SQLiteSessionStore]) -> None:
+    first_error: BaseException | None = None
+    while stores:
+        store = stores.pop()
+        try:
+            await SQLiteSessionStore.close(store)
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
+
+
 @pytest.fixture(params=["memory", "sqlite"])
-def backend(request: pytest.FixtureRequest, tmp_path, monkeypatch) -> str:
-    if request.param == "sqlite":
-        names = itertools.count()
+def backend(request: pytest.FixtureRequest, tmp_path, monkeypatch) -> Iterator[str]:
+    if request.param != "sqlite":
+        yield request.param
+        return
 
-        def session_store(injector: Injector, clock: ManualClock) -> SQLiteSessionStore:
-            # Each point runs on a store of its own; the previous point's is done.
-            for stale in tmp_path.glob("sessions-*"):
-                stale.unlink()
-            store = _SQLiteSessionStore(
-                tmp_path / f"sessions-{next(names)}.sqlite", ownership_clock=clock
-            )
-            store.fault_injector = injector
-            return store
+    names = itertools.count()
+    opened: list[SQLiteSessionStore] = []
 
-        monkeypatch.setattr(explore, "session_store", session_store)
-    return request.param
+    def close_opened() -> None:
+        if opened:
+            asyncio.run(_close_stores(opened))
+        for stale in tmp_path.glob("sessions-*"):
+            stale.unlink(missing_ok=True)
+
+    def session_store(injector: Injector, clock: ManualClock) -> SQLiteSessionStore:
+        store = _SQLiteSessionStore(
+            tmp_path / f"sessions-{next(names)}.sqlite", ownership_clock=clock
+        )
+        store.fault_injector = injector
+        opened.append(store)
+        return store
+
+    run_isolated = explore._run_isolated
+
+    def run_isolated_and_close(
+        scenario: explore.Scenario, fault: FaultKind | None, point: str | None
+    ) -> explore.CaseResult:
+        try:
+            return run_isolated(scenario, fault, point)
+        finally:
+            close_opened()
+
+    monkeypatch.setattr(explore, "session_store", session_store)
+    monkeypatch.setattr(explore, "_run_isolated", run_isolated_and_close)
+    try:
+        yield request.param
+    finally:
+        close_opened()
 
 
 def _points_after_terminal_transition(scenario: explore.Scenario) -> list[str]:
@@ -158,3 +195,14 @@ def test_closing_at_an_outcome_event_finishes_its_publication(
     violations = _violations(SCENARIOS[scenario], FaultKind.STREAM_CLOSE, list(events))
 
     assert not violations, "\n".join(violations)
+
+
+def test_backend_closes_stores_and_releases_file_descriptors(backend: str, tmp_path) -> None:
+    before = len(_list_open_file_descriptors())
+    points = _points_after_terminal_transition(SCENARIOS["failure"])
+
+    violations = _violations(SCENARIOS["failure"], FaultKind.CRASH, points)
+
+    assert not violations, "\n".join(violations)
+    assert len(_list_open_file_descriptors()) <= before
+    assert list(tmp_path.glob("sessions-*")) == []
