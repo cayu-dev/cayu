@@ -299,7 +299,7 @@ def test_list_prints_the_newest_releases_first(
 ) -> None:
     fake = cloud(
         {
-            ("GET", "/v1/applications/my-agent/deployments?limit=3"): _page(
+            ("GET", "/v1/applications/my-agent/deployments"): _page(
                 _BUILDING, _LIVE, _OLD, next_cursor="c1"
             )
         }
@@ -319,7 +319,7 @@ def test_list_prints_the_newest_releases_first(
     assert [line.split()[0] for line in lines[1:4]] == ["dep_next", "dep_live", "dep_old"]
     assert "2026-10-28 21:03Z" in lines[2] and "cayu 0.16.1" in lines[2]
     assert "pass a larger --limit" in lines[-1]
-    assert "GET /v1/applications/my-agent/deployments?limit=3" in fake.requests
+    assert "GET /v1/applications/my-agent/deployments" in fake.requests
 
 
 # Cloud refused to publish the selected release; it stays promoted and selected.
@@ -340,7 +340,7 @@ _REFUSED = {**_LIVE, "publication_error": _REFUSAL}
 def test_list_marks_a_release_cloud_refused_to_publish_with_its_reason_and_hint(
     cloud: Callable[..., _Cloud], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    cloud({("GET", "/v1/applications/my-agent/deployments?limit=20"): _page(_REFUSED, _OLD)})
+    cloud({("GET", "/v1/applications/my-agent/deployments"): _page(_REFUSED, _OLD)})
 
     assert main(["cloud", "deployment", "list", "--application", "my-agent"]) == 0
     lines = capsys.readouterr().out.splitlines()
@@ -357,7 +357,7 @@ def test_list_marks_a_release_cloud_refused_to_publish_with_its_reason_and_hint(
 def test_list_json_keeps_the_publication_error(
     cloud: Callable[..., _Cloud], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    cloud({("GET", "/v1/applications/my-agent/deployments?limit=20"): _page(_REFUSED)})
+    cloud({("GET", "/v1/applications/my-agent/deployments"): _page(_REFUSED)})
 
     assert main(["cloud", "deployment", "list", "--application", "my-agent", "--json"]) == 0
     (item,) = json.loads(capsys.readouterr().out)["result"]["items"]
@@ -384,14 +384,16 @@ def test_list_follows_pages_up_to_the_limit(
     cloud: Callable[..., _Cloud], capsys: pytest.CaptureFixture[str]
 ) -> None:
     first = [_release(f"dep_a{index}", "failed") for index in range(100)]
-    second = [_release(f"dep_b{index}", "failed") for index in range(20)]
-    cloud(
+    second = [_release(f"dep_b{index}", "failed") for index in range(100)]
+    fake = cloud(
         {
-            ("GET", "/v1/applications/my-agent/deployments?limit=100"): _page(
-                *first, next_cursor="next"
+            ("GET", "/v1/applications/my-agent/deployments"): _page(*first, next_cursor="next"),
+            # Cloud's own page holds more than --limit leaves, so it is read again, cut.
+            ("GET", "/v1/applications/my-agent/deployments?cursor=next"): _page(
+                *second, next_cursor="after"
             ),
             ("GET", "/v1/applications/my-agent/deployments?limit=20&cursor=next"): _page(
-                *second, next_cursor="more"
+                *second[:20], next_cursor="more"
             ),
         }
     )
@@ -407,6 +409,24 @@ def test_list_follows_pages_up_to_the_limit(
     assert len(result["items"]) == 120
     assert result["items"][-1]["id"] == "dep_b19"
     assert result["next_cursor"] == "more"
+    assert len(fake.requests) == 4
+
+
+def test_list_stops_when_pages_repeat_a_cursor(
+    cloud: Callable[..., _Cloud], capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud(
+        {
+            ("GET", "/v1/applications/my-agent/deployments"): _page(_OLD, next_cursor="c1"),
+            ("GET", "/v1/applications/my-agent/deployments?cursor=c1"): _page(
+                _LIVE, next_cursor="c1"
+            ),
+        }
+    )
+
+    assert main(["cloud", "deployment", "list", "--application", "my-agent", "--json"]) == 2
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert error["category"] == "api_response_invalid" and "repeat a cursor" in error["message"]
 
 
 def test_list_rejects_a_limit_out_of_range(capsys: pytest.CaptureFixture[str]) -> None:
@@ -517,3 +537,20 @@ def test_a_name_that_is_not_a_release_id_still_needs_the_agent(
 def test_promote_still_requires_the_agent(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["cloud", "deployment", "promote", "dep_live"]) == 2
     assert "--application" in json.loads(capsys.readouterr().out)["error"]["message"]
+
+
+def test_list_refuses_a_repeated_cursor_on_the_page_that_reaches_the_limit(
+    cloud: Callable[..., _Cloud], capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud(
+        {
+            ("GET", "/v1/applications/my-agent/deployments"): _page(_OLD, next_cursor="c1"),
+            ("GET", "/v1/applications/my-agent/deployments?cursor=c1"): _page(
+                _LIVE, next_cursor="c1"
+            ),
+        }
+    )
+
+    arguments = ["--application", "my-agent", "--limit", "2", "--json"]
+    assert main(["cloud", "deployment", "list", *arguments]) == 2
+    assert "repeat a cursor" in json.loads(capsys.readouterr().out)["error"]["message"]

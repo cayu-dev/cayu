@@ -167,7 +167,7 @@ def test_list_marks_a_sandbox_still_holding_a_place_for_an_older_release(
 ) -> None:
     fake = cloud(
         {
-            ("GET", f"{_SANDBOXES}?limit=50&activity=true"): _listing(
+            ("GET", f"{_SANDBOXES}?activity=true"): _listing(
                 _sandbox("sbx_new"), _LEFTOVER, _ENDED, _UNTRACED, _QUEUED
             ),
             ("GET", f"{_SANDBOXES}/capacity"): _CAPACITY,
@@ -206,7 +206,7 @@ def test_list_prints_a_table_with_the_capacity_and_the_leftover(
 ) -> None:
     cloud(
         {
-            ("GET", f"{_SANDBOXES}?limit=50&activity=true"): _listing(
+            ("GET", f"{_SANDBOXES}?activity=true"): _listing(
                 _sandbox("sbx_new"), _LEFTOVER, _ENDED, _QUEUED
             ),
             ("GET", f"{_SANDBOXES}/capacity"): _CAPACITY,
@@ -251,10 +251,14 @@ def test_list_pages_up_to_the_limit_and_filters_by_status(
 ) -> None:
     fake = cloud(
         {
-            ("GET", f"{_SANDBOXES}?limit=100&activity=true&status=ready"): _listing(
+            ("GET", f"{_SANDBOXES}?activity=true&status=ready"): _listing(
                 *[_sandbox(f"sbx_{index}") for index in range(100)], next_cursor="c1"
             ),
-            ("GET", f"{_SANDBOXES}?limit=20&activity=true&status=ready&cursor=c1"): _listing(
+            # Cloud's own page holds more than --limit leaves, so it is read again, cut.
+            ("GET", f"{_SANDBOXES}?activity=true&status=ready&cursor=c1"): _listing(
+                *[_sandbox(f"sbx_{index}") for index in range(100, 200)], next_cursor="c3"
+            ),
+            ("GET", f"{_SANDBOXES}?activity=true&status=ready&limit=20&cursor=c1"): _listing(
                 *[_sandbox(f"sbx_{index}") for index in range(100, 120)], next_cursor="c2"
             ),
             ("GET", f"{_SANDBOXES}/capacity"): httpx.Response(404, json={}),
@@ -266,9 +270,63 @@ def test_list_pages_up_to_the_limit_and_filters_by_status(
     assert code == 0
     result = json.loads(out)["result"]
     assert len(result["items"]) == 120 and result["next_cursor"] == "c2"
+    assert result["items"][-1]["id"] == "sbx_119"
     # A Cloud that doesn't report capacity still lists.
     assert result["capacity"] is None
-    assert len([request for request in fake.requests if "cursor" in str(request.url)]) == 1
+    assert len([request for request in fake.requests if "cursor" in str(request.url)]) == 2
+
+
+def test_list_takes_a_large_limit_and_reads_to_the_end(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud(
+        {
+            ("GET", f"{_SANDBOXES}?activity=true"): _listing(_sandbox("sbx_0"), next_cursor="c1"),
+            ("GET", f"{_SANDBOXES}?activity=true&cursor=c1"): _listing(_sandbox("sbx_1")),
+            ("GET", f"{_SANDBOXES}/capacity"): httpx.Response(404, json={}),
+        }
+    )
+
+    code, out = _run(["list", "--limit", "100000", "--json"], capsys)
+
+    assert code == 0
+    result = json.loads(out)["result"]
+    assert [item["id"] for item in result["items"]] == ["sbx_0", "sbx_1"]
+    assert result["next_cursor"] is None
+    assert all("limit" not in str(request.url) for request in fake.requests)
+
+
+def test_list_refuses_pages_that_repeat_a_cursor(cloud, capsys: pytest.CaptureFixture[str]) -> None:
+    cloud(
+        {
+            ("GET", f"{_SANDBOXES}?activity=true"): _listing(_sandbox("sbx_0"), next_cursor="c1"),
+            ("GET", f"{_SANDBOXES}?activity=true&cursor=c1"): _listing(
+                _sandbox("sbx_1"), next_cursor="c1"
+            ),
+            ("GET", f"{_SANDBOXES}/capacity"): httpx.Response(404, json={}),
+        }
+    )
+
+    code, out = _run(["list", "--json"], capsys)
+
+    assert code != 0
+    assert "repeat a cursor" in out
+
+    # Also on the page that reaches --limit.
+    code, out = _run(["list", "--limit", "2", "--json"], capsys)
+
+    assert code != 0
+    assert "repeat a cursor" in out
+
+
+@pytest.mark.parametrize("limit", ["0", "-1", "ten"])
+def test_list_refuses_a_limit_that_is_not_a_positive_number(
+    limit: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = main(["cloud", "sandboxes", "list", "--application", "a", "--limit", limit])
+
+    assert code != 0
+    assert "--limit" in capsys.readouterr().out
 
 
 def test_show_prints_the_sandbox_its_provenance_and_events(
@@ -349,7 +407,7 @@ def test_list_asks_cloud_for_one_sessions_sandboxes_and_what_they_did(
     )
     fake = cloud(
         {
-            ("GET", f"{_SANDBOXES}?limit=50&activity=true&{asked}"): _listing(
+            ("GET", f"{_SANDBOXES}?activity=true&{asked}"): _listing(
                 _sandbox("sbx_new", activity=busy), filters=applied
             ),
             ("GET", f"{_SANDBOXES}/activity?{asked}"): httpx.Response(
@@ -397,7 +455,7 @@ def test_list_refuses_filters_a_cloud_would_ignore(
     # A Cloud before the filters lists every sandbox and says nothing of them.
     cloud(
         {
-            ("GET", f"{_SANDBOXES}?limit=50&activity=true&task=task_1"): _listing(
+            ("GET", f"{_SANDBOXES}?activity=true&task=task_1"): _listing(
                 _sandbox("sbx_new"), _LEFTOVER
             ),
         }
@@ -416,7 +474,7 @@ def test_list_without_filters_still_works_on_an_older_cloud(
 ) -> None:
     fake = cloud(
         {
-            ("GET", f"{_SANDBOXES}?limit=50&activity=true"): _listing(_sandbox("sbx_new")),
+            ("GET", f"{_SANDBOXES}?activity=true"): _listing(_sandbox("sbx_new")),
             ("GET", f"{_SANDBOXES}/capacity"): _CAPACITY,
         }
     )
@@ -436,7 +494,7 @@ def test_list_reports_no_totals_from_a_cloud_without_them(
 ) -> None:
     cloud(
         {
-            ("GET", f"{_SANDBOXES}?limit=50&activity=true"): _listing(
+            ("GET", f"{_SANDBOXES}?activity=true"): _listing(
                 _sandbox("sbx_new", activity=_activity()), filters=_NO_FILTERS
             ),
             ("GET", f"{_SANDBOXES}/activity"): httpx.Response(
@@ -472,15 +530,25 @@ def test_list_checks_its_filters(
     assert message in capsys.readouterr().out
 
 
-def test_list_takes_at_most_ten_labels(cloud, capsys: pytest.CaptureFixture[str]) -> None:
-    fake = cloud({})
-    labels = [item for index in range(11) for item in ("--label", f"k{index}=v")]
+def test_list_sends_every_label_and_shows_clouds_refusal(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    labels = [item for index in range(11) for item in ("--label", f"k{index}={'v' * 300}")]
+    asked = "&".join(f"label=k{index}%3D{'v' * 300}" for index in range(11))
+    refusal = {"code": "sandbox_invalid", "message": "Too many labels (fake bound).", "detail": {}}
+    fake = cloud(
+        {
+            ("GET", f"{_SANDBOXES}?activity=true&{asked}"): httpx.Response(
+                422, json={"error": refusal}
+            ),
+        }
+    )
 
     code, out = _run(["list", *labels, "--json"], capsys)
 
     assert code != 0
-    assert "at most 10 times" in json.loads(out)["error"]["message"]
-    assert not [request for request in fake.requests if "/sandboxes" in str(request.url)]
+    assert "Too many labels (fake bound)." in json.loads(out)["error"]["message"]
+    assert [request for request in fake.requests if "label=k10" in str(request.url)]
 
 
 def test_list_refuses_two_values_for_one_label(cloud, capsys: pytest.CaptureFixture[str]) -> None:
@@ -559,7 +627,7 @@ def _archives(*items: dict[str, Any], next_cursor: str | None = None, reuse=_REU
 
 def test_archives_lists_what_the_agent_keeps(cloud, capsys: pytest.CaptureFixture[str]) -> None:
     storing = _archive("a" * 32, status="storing", stored_at=None, bytes=2048)
-    fake = cloud({("GET", f"{_ARCHIVES}?limit=50"): _archives(storing, _archive("b" * 32))})
+    fake = cloud({("GET", f"{_ARCHIVES}"): _archives(storing, _archive("b" * 32))})
 
     code, out = _run(["archives", "--json"], capsys)
 
@@ -623,8 +691,11 @@ def test_archives_pages_from_a_cursor_up_to_the_limit(
 ) -> None:
     fake = cloud(
         {
-            ("GET", f"{_ARCHIVES}?limit=100&cursor=c0"): _archives(
+            ("GET", f"{_ARCHIVES}?cursor=c0"): _archives(
                 *[_archive(f"{index:032x}") for index in range(100)], next_cursor="c1"
+            ),
+            ("GET", f"{_ARCHIVES}?cursor=c1"): _archives(
+                *[_archive(f"{index:032x}") for index in range(100, 200)], next_cursor="c3"
             ),
             ("GET", f"{_ARCHIVES}?limit=20&cursor=c1"): _archives(
                 *[_archive(f"{index:032x}") for index in range(100, 120)], next_cursor="c2"
@@ -637,14 +708,14 @@ def test_archives_pages_from_a_cursor_up_to_the_limit(
     assert code == 0
     result = json.loads(out)["result"]
     assert len(result["items"]) == 120 and result["next_cursor"] == "c2"
-    assert len(fake.requests) == 3
+    assert len(fake.requests) == 4
 
     code, out = _run(["archives", "--limit", "120", "--cursor", "c0"], capsys)
     assert out.splitlines()[-1] == "More: pass --cursor c2 for the next page."
 
 
 def test_archives_says_when_none_are_kept(cloud, capsys: pytest.CaptureFixture[str]) -> None:
-    cloud({("GET", f"{_ARCHIVES}?limit=50"): _archives(reuse=None)})
+    cloud({("GET", f"{_ARCHIVES}"): _archives(reuse=None)})
 
     code, out = _run(["archives"], capsys)
 
@@ -668,7 +739,7 @@ def test_archives_says_what_a_refusal_means(
 ) -> None:
     cloud(
         {
-            ("GET", f"{_ARCHIVES}?limit=50"): httpx.Response(
+            ("GET", f"{_ARCHIVES}"): httpx.Response(
                 status, json={"error": {"code": "x", "message": "x", "detail": {}}}
             ),
         }
@@ -692,8 +763,8 @@ def test_archives_refuses_pages_that_repeat_a_cursor(
 ) -> None:
     fake = cloud(
         {
-            ("GET", f"{_ARCHIVES}?limit=50"): _archives(next_cursor="c1"),
-            ("GET", f"{_ARCHIVES}?limit=50&cursor=c1"): _archives(next_cursor="c1"),
+            ("GET", f"{_ARCHIVES}"): _archives(next_cursor="c1"),
+            ("GET", f"{_ARCHIVES}?cursor=c1"): _archives(next_cursor="c1"),
         }
     )
 
@@ -706,7 +777,7 @@ def test_archives_refuses_pages_that_repeat_a_cursor(
 
 def test_archives_prints_a_long_cursor_whole(cloud, capsys: pytest.CaptureFixture[str]) -> None:
     cursor = "c" * 300
-    cloud({("GET", f"{_ARCHIVES}?limit=1"): _archives(_archive("a" * 32), next_cursor=cursor)})
+    cloud({("GET", f"{_ARCHIVES}"): _archives(_archive("a" * 32), next_cursor=cursor)})
 
     code, out = _run(["archives", "--limit", "1"], capsys)
 

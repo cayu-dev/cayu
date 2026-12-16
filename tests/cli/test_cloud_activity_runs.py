@@ -13,7 +13,7 @@ import pytest
 
 from cayu.cli import _cloud_api, main
 from cayu.cli import cloud as cloud_cli
-from cayu.cli._cloud_activity_runs import ROUTE_PAGE_LIMIT, totals
+from cayu.cli._cloud_activity_runs import totals
 from cayu.cli._cloud_api import CloudApiClient
 
 _RUNS = "/v1/applications/my-agent/activity/runs"
@@ -55,6 +55,8 @@ class _Cloud:
         self.pages = pages
         self.availability = "ready"
         self.queries: list[dict[str, list[str]]] = []
+        # Answers each query itself, when a test sets it.
+        self.answer: Callable[[dict[str, list[str]]], httpx.Response] | None = None
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/applications":
@@ -64,15 +66,22 @@ class _Cloud:
         self.queries.append(query)
         if isinstance(self.pages, httpx.Response):
             return self.pages
+        if self.answer is not None:
+            return self.answer(query)
         index = int(query["cursor"][0].removeprefix("page-")) if "cursor" in query else 0
         last = index == len(self.pages) - 1
+        items = self.pages[index]
+        following = None if last else f"page-{index + 1}"
+        if "limit" in query and int(query["limit"][0]) < len(items):
+            # A page cut short goes on from inside it, which this fake only names.
+            items, following = items[: int(query["limit"][0])], f"inside-{index}"
         return httpx.Response(
             200,
             json={
                 "availability": self.availability,
                 "last_synced_at": "2026-12-04T00:00:00+00:00",
-                "items": self.pages[index],
-                "next_cursor": None if last else f"page-{index + 1}",
+                "items": items,
+                "next_cursor": following,
             },
         )
 
@@ -138,7 +147,8 @@ def test_runs_follow_every_cursor_and_total_by_day_and_overall(cloud, capsys) ->
     assert result["next_cursor"] is None
     assert result["availability"] == "ready"
     assert [query.get("cursor") for query in fake.queries] == [None, ["page-1"]]
-    assert {query["limit"][0] for query in fake.queries} == {str(ROUTE_PAGE_LIMIT)}
+    # Each page is the size Cloud gives when none is asked for.
+    assert all("limit" not in query for query in fake.queries)
     assert result["totals"] == {
         "runs": 4,
         "runs_cost_incomplete": 1,
@@ -225,7 +235,7 @@ def test_limit_stops_with_a_cursor_and_says_so_far(cloud, capsys) -> None:
     result = json.loads(out)["result"]
     assert [item["run_id"] for item in result["items"]] == ["run-4", "run-3"]
     assert result["complete"] is False and result["next_cursor"] == "page-1"
-    assert fake.queries[0]["limit"] == ["2"] and len(fake.queries) == 1
+    assert "limit" not in fake.queries[0] and len(fake.queries) == 1
 
     code, out, _ = _cli(["--limit", "2"], capsys)
     assert "Total so far: 2 runs" in out
@@ -385,3 +395,90 @@ def test_a_cursor_that_doesnt_move_on_stops_the_reading(cloud, capsys) -> None:
 
     assert code == 2
     assert json.loads(out)["error"]["category"] == "api_response_invalid"
+
+
+def test_a_limit_inside_a_page_reads_it_again_cut_to_what_is_left(cloud, capsys) -> None:
+    fake = cloud(_MIXED)
+
+    code, out, _ = _cli(["--limit", "3", "--json"], capsys)
+
+    assert code == 0, out
+    result = json.loads(out)["result"]
+    assert [item["run_id"] for item in result["items"]] == ["run-4", "run-3", "run-2"]
+    assert result["complete"] is False and result["next_cursor"] == "inside-1"
+    assert [query.get("limit") for query in fake.queries] == [None, None, ["1"]]
+    assert fake.queries[-1]["cursor"] == ["page-1"]
+
+
+def test_a_large_limit_is_taken_and_reads_to_the_end(cloud, capsys) -> None:
+    fake = cloud(_MIXED)
+
+    code, out, _ = _cli(["--limit", "1000000", "--json"], capsys)
+
+    assert code == 0, out
+    result = json.loads(out)["result"]
+    assert len(result["items"]) == 4 and result["complete"] is True
+    assert all("limit" not in query for query in fake.queries)
+
+
+@pytest.mark.parametrize("limit", ["0", "-3", "many"])
+def test_a_limit_that_is_not_a_positive_number_is_refused(limit: str, cloud, capsys) -> None:
+    fake = cloud(_MIXED)
+
+    code, _, _ = _cli(["--limit", limit], capsys)
+
+    assert code == 2 and not fake.queries
+
+
+def test_pages_that_come_back_to_an_earlier_cursor_stop_the_reading(cloud, capsys) -> None:
+    fake = cloud(
+        httpx.Response(200, json={"items": [], "next_cursor": "page-1", "availability": "ready"})
+    )
+
+    code, out, _ = _cli(["--json"], capsys)
+
+    assert code == 2
+    assert "repeat a cursor" in json.loads(out)["error"]["message"]
+    assert [query.get("cursor") for query in fake.queries] == [None, ["page-1"]]
+
+
+def test_a_list_that_changes_between_reads_never_goes_past_the_limit(cloud, capsys) -> None:
+    """A newer run arrives between a page and its cut read; the count left is checked again."""
+
+    before = [
+        _run(name, f"2026-12-01T0{hour}:00:00+00:00", [])
+        for name, hour in (("a", 3), ("b", 2), ("c", 1))
+    ]
+    newer = _run("new", "2026-12-01T13:00:00+00:00", [])
+    answers = {
+        (None, None): ([*before], "x"),
+        (None, "2"): ([newer, before[0]], "x"),
+        ("x", None): (before[1:], "y"),
+        ("x", "1"): (before[1:2], "z"),
+    }
+
+    def answer(query: dict[str, list[str]]) -> httpx.Response:
+        asked = (query.get("cursor", [None])[0], query.get("limit", [None])[0])
+        items, following = answers[asked]
+        body = {"items": items, "next_cursor": following, "availability": "ready"}
+        return httpx.Response(200, json=body)
+
+    fake = cloud([])
+    fake.answer = answer
+
+    code, out, _ = _cli(["--until", "2026-12-01T12:00:00Z", "--limit", "2", "--json"], capsys)
+
+    assert code == 0, out
+    result = json.loads(out)["result"]
+    assert [item["run_id"] for item in result["items"]] == ["a", "b"]
+    assert result["next_cursor"] == "z"
+
+
+def test_a_validation_refusal_is_shown_in_clouds_words(cloud, capsys) -> None:
+    detail = [{"loc": ["query", "show"], "msg": "Input should be fake", "type": "enum"}]
+    cloud(httpx.Response(422, json={"detail": detail}))
+
+    code, out, _ = _cli(["--json"], capsys)
+
+    assert code == 2
+    assert "Input should be fake" in json.loads(out)["error"]["message"]

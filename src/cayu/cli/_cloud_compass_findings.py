@@ -44,10 +44,6 @@ _FILTERS = ("agent", "rule", "dimension", "min_score", "tool")
 # Cloud's paged listing of the Organization's findings, narrowed to one Agent by `agent`. It
 # reads `status` and `kind` but none of `_FILTERS`, and pages in Compass's rank order.
 _PAGED_FINDINGS = "/v1/compass/findings"
-# Findings one request of the paged listing reads, as many as Cloud answers in one.
-_FINDINGS_PAGE = 200
-# Findings per bulk-dismiss request, as many as Cloud takes in one.
-DISMISS_BATCH = 100
 # Findings the confirmation lists one by one before it only counts the rest.
 _PREVIEW_ROWS = 10
 _MESSAGE_LIMIT = 500
@@ -199,9 +195,16 @@ def page_findings(
     cursor: str | None = arguments.cursor
     # Every cursor a page started from: a page that answers one of them again would loop.
     seen: set[str] = set() if cursor is None else {cursor}
+    # Pages are the size Cloud gives when none is asked for. A page with more findings than
+    # the limit leaves is read again, cut to what is left, so the cursor goes on from there:
+    # a size Cloud has just answered with more findings than that.
+    size: int | None = None
     while True:
-        size = _FINDINGS_PAGE if limit is None else min(_FINDINGS_PAGE, limit - len(items))
-        query = {**base, "limit": str(size), **({} if cursor is None else {"cursor": cursor})}
+        query = {
+            **base,
+            **({} if size is None else {"limit": str(size)}),
+            **({} if cursor is None else {"cursor": cursor}),
+        }
         answer = client.request("GET", _PAGED_FINDINGS, query=query)
         total = answer.get("total")
         if "total" not in answer and not items:
@@ -221,6 +224,9 @@ def page_findings(
             or not (following is None or isinstance(following, str))
         ):
             raise CloudApiError("api_response_invalid", "Compass's page of findings is invalid.")
+        if limit is not None and size is None and len(records) > limit - len(items):
+            size = limit - len(items)
+            continue
         items.extend(item for item in records if isinstance(item, dict))
         cursor = following or None
         if cursor is not None and cursor in seen:
@@ -283,10 +289,6 @@ def _rank(finding: Mapping[str, Any]) -> tuple[int, int, str]:
     )
 
 
-#: Sessions one request reads when listing a finding's sessions.
-_SESSION_PAGE = 500
-
-
 def with_sample(finding: Mapping[str, Any]) -> dict[str, Any]:
     """The finding, saying whether its cited ``sessions`` are all of them or a sample."""
 
@@ -310,17 +312,34 @@ def finding_sessions(
     sessions: list[dict[str, Any]] = []
     cursor: str | None = None
     answer: dict[str, Any] = {}
+    # Pages are the size Cloud gives when none is asked for. A page with more sessions than
+    # the limit leaves is read again, cut to what is left, so the listing stops where it says:
+    # a size Cloud has just answered with more sessions than that.
+    size: int | None = None
+    # A cursor seen before means the list doesn't advance; a valid list is read to its end.
+    seen: set[str] = set()
     try:
         while limit is None or len(sessions) < limit:
-            size = _SESSION_PAGE if limit is None else min(_SESSION_PAGE, limit - len(sessions))
-            query = {"limit": str(size), **({} if cursor is None else {"cursor": cursor})}
-            answer = client.request("GET", f"{finding_path}/sessions", query=query)
-            sessions.extend(_records(answer.get("sessions"), key="session_id"))
+            query = {
+                **({} if size is None else {"limit": str(size)}),
+                **({} if cursor is None else {"cursor": cursor}),
+            }
+            answer = client.request("GET", f"{finding_path}/sessions", query=query or None)
+            page = _records(answer.get("sessions"), key="session_id")
+            if limit is not None and size is None and len(page) > limit - len(sessions):
+                size = limit - len(sessions)
+                continue
+            sessions.extend(page)
             cursor = (
                 answer.get("next_cursor") if isinstance(answer.get("next_cursor"), str) else None
             )
             if cursor is None:
                 break
+            if cursor in seen:
+                raise CloudApiError(
+                    "api_response_invalid", "Compass's pages of sessions repeat a cursor."
+                )
+            seen.add(cursor)
     except CloudApiError as exc:
         # Only a bare 404 (an older Cloud's missing route): Cloud's own codes say more.
         if exc.status_code == 404 and exc.code is None and not sessions:
@@ -437,6 +456,7 @@ class BulkDismissError(CloudApiError):
             rejected_fields=error.rejected_fields,
             transport_error=error.transport_error,
             request=error.request,
+            validation_messages=error.validation_messages,
         )
         self.dismissed = dismissed
 
@@ -450,20 +470,29 @@ def _send_bulk(
     key: str,
     result: dict[str, Any],
 ) -> None:
-    """Every batch under the same key: Cloud derives one key per finding from it."""
+    """Every finding under the same key, from which Cloud derives one key per finding, so the
+    parts a request is split into, and a rerun of the command, dismiss each finding once.
 
-    for start in range(0, len(finding_ids), DISMISS_BATCH):
-        batch = list(finding_ids[start : start + DISMISS_BATCH])
+    The findings go in one request. When Cloud refuses that many in one, the request is split
+    in half until Cloud takes a part, and the rest go in parts of that size."""
+
+    size = len(finding_ids)
+    start = 0
+    while start < len(finding_ids):
+        part = list(finding_ids[start : start + size])
         try:
             answer = client.request(
                 "POST",
                 f"{path}/findings/dismiss",
-                payload={"finding_ids": batch, "note": note},
+                payload={"finding_ids": part, "note": note},
                 idempotency_key=key,
             )
         except CloudApiError as exc:
             if exc.status_code == 405 and exc.code is None and start == 0:
                 raise _BulkUnsupported from None
+            if len(part) > 1 and _too_many(exc):
+                size = (len(part) + 1) // 2
+                continue
             raise BulkDismissError(exc, dismissed=len(result["dismissed"])) from None
         except CloudAuthError as exc:
             raise BulkDismissError(_auth_failure(exc), dismissed=len(result["dismissed"])) from None
@@ -471,6 +500,17 @@ def _send_bulk(
         result["missing"].extend(_ids(answer.get("missing")))
         result["skipped"].extend(_outcomes(answer.get("skipped"), ("status",)))
         result["refused"].extend(_outcomes(answer.get("refused"), ("code", "message")))
+        start += len(part)
+
+
+def _too_many(exc: CloudApiError) -> bool:
+    """Cloud's validation refusal of the list of findings itself (not of one finding in it)."""
+
+    return (
+        exc.status_code == 422
+        and exc.code is None
+        and any(path == "body.finding_ids" for path, _ in exc.rejected_fields)
+    )
 
 
 def _send_each(

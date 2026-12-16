@@ -35,8 +35,6 @@ from cayu.cli._cloud_settings import _cell, _table
 SCHEMA_VERSION = 1
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 1000
-# Cloud's page size bound for an Agent's Releases.
-_PAGE_LIMIT = 100
 # Releases `applications show` reads for a candidate or in-flight one.
 _RECENT = 20
 # Cloud bounds a publication error's message at 512 bytes and its hint at 1024, so these
@@ -139,13 +137,24 @@ def list_releases(client: CloudApiClient, application_id: str, *, limit: int) ->
 
     items: list[dict[str, Any]] = []
     cursor: str | None = None
+    # Pages are the size Cloud gives when none is asked for. A page with more Releases than
+    # the limit leaves is read again, cut to what is left, so the cursor goes on from there:
+    # a size Cloud has just answered with more Releases than that.
+    size: int | None = None
+    # A cursor seen before means the list doesn't advance; a valid list is read to its end.
+    seen: set[str] = set()
     while True:
-        page, cursor = _page(
-            client, application_id, limit=min(_PAGE_LIMIT, limit - len(items)), cursor=cursor
-        )
+        page, following = _page(client, application_id, limit=size, cursor=cursor)
+        if size is None and len(page) > limit - len(items):
+            size = limit - len(items)
+            continue
         items.extend(page)
+        cursor = following
+        if cursor is not None and cursor in seen:
+            raise CloudApiError("api_response_invalid", "Cloud's Releases repeat a cursor.")
         if cursor is None or len(items) >= limit:
             break
+        seen.add(cursor)
     return {
         "schema_version": SCHEMA_VERSION,
         "application_id": application_id,
@@ -239,12 +248,14 @@ def _pending_kind(release: Mapping[str, Any]) -> str | None:
 
 
 def _page(
-    client: CloudApiClient, application_id: str, *, limit: int, cursor: str | None
+    client: CloudApiClient, application_id: str, *, limit: int | None, cursor: str | None
 ) -> tuple[list[dict[str, Any]], str | None]:
-    query = {"limit": str(limit)}
+    query = {} if limit is None else {"limit": str(limit)}
     if cursor is not None:
         query["cursor"] = cursor
-    answer = client.request("GET", f"/v1/applications/{application_id}/deployments", query=query)
+    answer = client.request(
+        "GET", f"/v1/applications/{application_id}/deployments", query=query or None
+    )
     items = answer.get("items")
     if not isinstance(items, list):
         raise CloudApiError("api_response_invalid", "The Release list is invalid.")

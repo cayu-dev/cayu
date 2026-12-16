@@ -260,9 +260,6 @@
   "cayu.cli._cloud_auth:prepare_private_json": [
     "CloudAuthStore.prepare_refresh"
   ],
-  "cayu.cli._cloud_compass_findings:DISMISS_BATCH": [
-    "_send_bulk"
-  ],
   "cayu.cli._cloud_data:MAX_CAT_BYTES": [
     "_cat",
     "add_data_parser"

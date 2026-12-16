@@ -9,7 +9,8 @@ see the Agent.
 With a sandbox, the command prints its lines over its whole life, oldest first; without one,
 the Agent's newest lines. `--since`, `--until` and `--event` choose lines, `--limit` says how
 many, and `--cursor` goes on after an earlier page. While a page stops short at Cloud's read
-budget with more to read, the command follows its cursor, for up to two minutes. `--follow`
+budget with more to read, the command follows its cursor, for up to two minutes: up to
+`--limit` lines, or without it until a page has lines. `--follow`
 prints the page, then polls Cloud every two seconds for the lines after the last one printed,
 until the read ends (a destroyed sandbox's lines end 15 minutes after it) or Ctrl-C. `--json`
 prints the JSON envelope the other `cayu cloud` commands print; with `--follow`, one per page
@@ -32,8 +33,6 @@ from cayu.cli._cloud_settings import _cell
 from cayu.cli._output import note_output_kind
 
 SCHEMA_VERSION = 1
-DEFAULT_LIMIT = 100
-MAX_LIMIT = 1000
 POLL_SECONDS = 2.0
 SEARCH_SECONDS = 120.0
 # The event names Cloud's query takes (`sandbox_logs.EVENT`).
@@ -91,8 +90,7 @@ def add_sandbox_logs_arguments(
     parser.add_argument(
         "--limit",
         type=limit,
-        default=DEFAULT_LIMIT,
-        help=f"Lines per page (default {DEFAULT_LIMIT}, at most {MAX_LIMIT}).",
+        help="Lines per page; Cayu Cloud decides when it is left out.",
     )
     parser.add_argument(
         "--follow",
@@ -116,7 +114,9 @@ def sandbox_logs(
         following["until"] = arguments.until.isoformat()
     if arguments.event is not None:
         following["event"] = arguments.event
-    query = {**following, "limit": str(arguments.limit)}
+    query = dict(following)
+    if arguments.limit is not None:
+        query["limit"] = str(arguments.limit)
     if arguments.since is not None:
         query["since"] = arguments.since.isoformat()
     if arguments.cursor is not None:
@@ -156,13 +156,14 @@ def sandbox_logs(
     lines = list(page["lines"])
     started = _searched(page)
     deadline = time.monotonic() + SEARCH_SECONDS
-    # A page Cloud's read budget cut short goes on from its cursor, up to the limit. Ctrl-C
+    # A page Cloud's read budget cut short goes on from its cursor, up to --limit or, without
+    # it, until there are lines: each page is then the size Cloud gives. Ctrl-C
     # keeps what was read, with the cursor after it.
     try:
         while (
             page["more"]
             and page["next_cursor"] is not None
-            and len(lines) < arguments.limit
+            and (not lines if arguments.limit is None else len(lines) < arguments.limit)
             and time.monotonic() < deadline
         ):
             got = _page(
@@ -171,7 +172,11 @@ def sandbox_logs(
                 {
                     **following,
                     "cursor": page["next_cursor"],
-                    "limit": str(arguments.limit - len(lines)),
+                    **(
+                        {}
+                        if arguments.limit is None
+                        else {"limit": str(arguments.limit - len(lines))}
+                    ),
                 },
             )
             seen = {str(line.get("id")) for line in lines}
@@ -222,7 +227,8 @@ def _follow(
             printed = {str(line.get("id")) for line in page["lines"]}
             if not page["more"]:
                 time.sleep(POLL_SECONDS)
-            page = _page(client, path, {**following, "cursor": checkpoint, "limit": query["limit"]})
+            ask = {"limit": query["limit"]} if "limit" in query else {}
+            page = _page(client, path, {**following, "cursor": checkpoint, **ask})
     except KeyboardInterrupt:
         pass
     return envelope({"next_cursor": checkpoint, "more": False}, [])
@@ -262,9 +268,9 @@ def _logs_error(error: CloudApiError) -> CloudApiError:
             "broker's log yet (that needs a newer Cayu Cloud)."
         ),
         422: (
-            "Cayu Cloud refused the log query: check the sandbox id, --since, --until, --event "
-            "and --cursor (a cursor goes with the same --until and --event), and that the span "
-            "is at most 7 days."
+            # Cloud's own words name the bound a value broke.
+            f"{str(error).rstrip('.')}. Check the sandbox id, --since, --until, --event, "
+            "--limit and --cursor (a cursor goes with the same --until and --event)."
         ),
         503: (
             "Cayu Cloud couldn't read the sandbox broker's log: this install doesn't keep it "

@@ -130,7 +130,7 @@ def test_one_sandboxs_lines_print_with_their_event_and_fields(
         f"2026-11-08T17:02:11.408Z warning sandbox_preflight_failed {_SANDBOX} attempt=1 "
         'retrying=true proxy_reason=null message="proxy said no\\u001b[2J at [url]"',
     ]
-    assert fake.reads == [(_ONE, {"limit": "100"})]
+    assert fake.reads == [(_ONE, {})]
 
 
 def test_without_a_sandbox_it_reads_the_agents_lines_with_the_query_asked(
@@ -175,7 +175,10 @@ def test_a_page_cut_short_goes_on_from_its_cursor_without_the_start(
         _page(_line("1", "sandbox_ready"), _line("2", "sandbox_destroyed"), next_cursor=None),
     )
 
-    assert _logs(_SANDBOX, "--since", "1h", "--event", "sandbox_ready", "--json") == 0
+    assert (
+        _logs(_SANDBOX, "--since", "1h", "--event", "sandbox_ready", "--limit", "100", "--json")
+        == 0
+    )
 
     envelope = json.loads(capsys.readouterr().out)
     assert envelope["operation"] == "sandboxes.logs"
@@ -297,7 +300,7 @@ def test_follow_until_ctrl_c_says_where_to_go_on(
     ("status", "code", "message"),
     [
         (503, "sandbox_logs_unavailable", "doesn't keep it where Cloud can read it"),
-        (422, "log_query_invalid", "the span is at most 7 days"),
+        (422, "log_query_invalid", "HTTP 422: no. Check the sandbox id"),
         (404, "not_found", "no such sandbox for this Agent"),
     ],
 )
@@ -351,9 +354,9 @@ def test_follow_goes_on_after_the_agents_newest_lines_without_the_start(
     assert _logs("--follow", "--event", "sandbox_destroyed") == 0
 
     assert [(path, query) for path, query in fake.reads] == [
-        (_AGENT, {"event": "sandbox_destroyed", "limit": "100"}),
-        (_AGENT, {"event": "sandbox_destroyed", "cursor": "c1", "limit": "100"}),
-        (_AGENT, {"event": "sandbox_destroyed", "cursor": "c2", "limit": "100"}),
+        (_AGENT, {"event": "sandbox_destroyed"}),
+        (_AGENT, {"event": "sandbox_destroyed", "cursor": "c1"}),
+        (_AGENT, {"event": "sandbox_destroyed", "cursor": "c2"}),
     ]
     assert sleeps == [2.0, 2.0]
     assert capsys.readouterr().out.splitlines()[-1] == "Go on with --cursor c2."
@@ -396,7 +399,7 @@ def test_ctrl_c_while_reading_on_keeps_what_was_read_and_the_span_searched(
         KeyboardInterrupt(),
     )
 
-    assert _logs(_SANDBOX, "--json") == 0
+    assert _logs(_SANDBOX, "--limit", "10", "--json") == 0
 
     result = json.loads(capsys.readouterr().out)["result"]
     assert [line["id"] for line in result["lines"]] == ["1", "2"]
@@ -432,3 +435,32 @@ def test_a_login_that_cant_see_the_agent_is_told_so(
         "can't read the Agent's sandboxes"
         in json.loads(capsys.readouterr().out)["error"]["message"]
     )
+
+
+def test_a_large_limit_is_sent_and_clouds_refusal_is_shown_in_its_words(
+    cloud: Callable[..., _Cloud], capsys: pytest.CaptureFixture[str]
+) -> None:
+    refusal = {"code": "sandbox_invalid", "message": "limit is past a fake bound.", "detail": {}}
+    fake = cloud(httpx.Response(422, json={"error": refusal}))
+
+    assert _logs(_SANDBOX, "--limit", "1000000", "--json") != 0
+
+    assert fake.reads == [(_ONE, {"limit": "1000000"})]
+    assert "limit is past a fake bound" in json.loads(capsys.readouterr().out)["error"]["message"]
+
+
+@pytest.mark.parametrize("limit", ["0", "-5", "lots"])
+def test_a_limit_that_is_not_a_positive_number_is_refused(
+    limit: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _logs(_SANDBOX, "--limit", limit) == 2
+    assert "--limit" in capsys.readouterr().out
+
+
+def test_help_states_no_line_count_of_clouds(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["cloud", "sandboxes", "logs", "--help"])
+
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "Lines per page; Cayu Cloud decides when it is left out." in help_text
+    assert "1000" not in help_text and "default 100" not in help_text

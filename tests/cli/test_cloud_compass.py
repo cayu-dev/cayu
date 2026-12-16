@@ -1151,7 +1151,7 @@ def test_findings_list_filters_itself_on_a_cloud_that_answers_every_finding(
                 httpx.Response(200, json=every)
             ],
             # A Cloud from before paging ignores `limit` there and answers no total.
-            ("GET", f"{_PAGES}/findings?agent=acme-agent&limit=3"): [
+            ("GET", f"{_PAGES}/findings?agent=acme-agent"): [
                 httpx.Response(200, json={"findings": _FINDINGS})
             ],
             ("GET", f"{_AGENT}/findings?limit=3"): [httpx.Response(200, json=every)],
@@ -1213,10 +1213,9 @@ def test_findings_summary_counts_by_rule_and_tool(
     assert (code, output["error"]["category"]) == (2, "invalid_input")
 
 
-def test_bulk_dismiss_sends_a_rules_proposed_findings_in_batches_under_one_key(
-    cloud, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_bulk_dismiss_sends_a_rules_proposed_findings_in_one_request_under_its_key(
+    cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr("cayu.cli._cloud_compass_findings.DISMISS_BATCH", 2)
     rule = [_finding(f"r-{index}") for index in range(3)]
     rule += [_finding("r-done", status="dismissed"), _finding("r-kept", status="accepted")]
     fake = cloud(
@@ -1229,15 +1228,6 @@ def test_bulk_dismiss_sends_a_rules_proposed_findings_in_batches_under_one_key(
                     200,
                     json={
                         "dismissed": [{"finding_id": "r-0"}, {"finding_id": "r-1"}],
-                        "skipped": [],
-                        "missing": [],
-                        "refused": [],
-                    },
-                ),
-                httpx.Response(
-                    200,
-                    json={
-                        "dismissed": [],
                         "skipped": [{"finding_id": "r-2", "status": "dismissed"}],
                         "missing": [],
                         "refused": [],
@@ -1271,10 +1261,9 @@ def test_bulk_dismiss_sends_a_rules_proposed_findings_in_batches_under_one_key(
     assert result["matched"] == 5
     assert sorted(item["finding_id"] for item in result["skipped"]) == ["r-2", "r-done", "r-kept"]
     posts = [request for request in fake.requests if request.method == "POST"]
-    assert [request.headers["Idempotency-Key"] for request in posts] == ["bulk-1", "bulk-1"]
+    assert [request.headers["Idempotency-Key"] for request in posts] == ["bulk-1"]
     assert fake.bodies()[1:] == [
-        {"finding_ids": ["r-0", "r-1"], "note": "The rule counts paging as repeats."},
-        {"finding_ids": ["r-2"], "note": "The rule counts paging as repeats."},
+        {"finding_ids": ["r-0", "r-1", "r-2"], "note": "The rule counts paging as repeats."},
     ]
 
 
@@ -1431,16 +1420,59 @@ def test_bulk_dismiss_asks_first_and_dismisses_nothing_without_a_yes(
     assert (code, output["result"]["dismissed"]) == (0, ["r-0"])
 
 
-def test_bulk_dismiss_that_fails_partway_says_how_many_it_dismissed(
-    cloud, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+# Cloud's validation refusal of the list of findings itself.
+_TOO_MANY = httpx.Response(
+    422,
+    json={
+        "detail": [{"loc": ["body", "finding_ids"], "msg": "Too many (fake)", "type": "too_long"}]
+    },
+)
+
+
+def test_bulk_dismiss_splits_the_findings_when_cloud_refuses_that_many_at_once(
+    cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr("cayu.cli._cloud_compass_findings.DISMISS_BATCH", 1)
+    rule = [_finding(f"r-{index}") for index in range(3)]
+    fake = cloud(
+        {
+            ("GET", f"{_AGENT}/findings?rule=repeated_tool"): [
+                httpx.Response(200, json={"items": rule, "total": 3})
+            ],
+            ("POST", f"{_AGENT}/findings/dismiss"): [
+                _TOO_MANY,
+                httpx.Response(
+                    200, json={"dismissed": [{"finding_id": "r-0"}, {"finding_id": "r-1"}]}
+                ),
+                httpx.Response(200, json={"dismissed": [{"finding_id": "r-2"}]}),
+            ],
+        }
+    )
+    arguments = ["--rule", "repeated_tool", "--note", "Noise.", "--yes", "--idempotency-key", "k"]
+
+    code, output = _run(["findings", "dismiss", "acme-agent", *arguments, "--json"], capsys)
+
+    assert code == 0
+    assert output["result"]["dismissed"] == ["r-0", "r-1", "r-2"]
+    posts = [request for request in fake.requests if request.method == "POST"]
+    assert [json.loads(request.content)["finding_ids"] for request in posts] == [
+        ["r-0", "r-1", "r-2"],
+        ["r-0", "r-1"],
+        ["r-2"],
+    ]
+    # One key for every part: Cloud derives each finding's own key from it.
+    assert {request.headers["Idempotency-Key"] for request in posts} == {"k"}
+
+
+def test_bulk_dismiss_that_fails_partway_says_how_many_it_dismissed(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
     cloud(
         {
             ("GET", f"{_AGENT}/findings?rule=repeated_tool"): [
                 httpx.Response(200, json={"items": [_finding("r-0"), _finding("r-1")], "total": 2})
             ],
             ("POST", f"{_AGENT}/findings/dismiss"): [
+                _TOO_MANY,
                 httpx.Response(200, json={"dismissed": [{"finding_id": "r-0"}]}),
                 httpx.Response(503, json={"detail": "busy"}),
             ],
@@ -1474,12 +1506,30 @@ def test_bulk_dismiss_that_fails_partway_says_how_many_it_dismissed(
     ]
 
 
-def test_bulk_dismiss_keeps_its_count_and_key_when_the_login_fails_to_refresh_partway(
+def test_bulk_dismiss_stops_when_cloud_refuses_a_single_finding(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud(
+        {
+            ("GET", f"{_AGENT}/findings?rule=repeated_tool"): [
+                httpx.Response(200, json={"items": [_finding("r-0")], "total": 1})
+            ],
+            ("POST", f"{_AGENT}/findings/dismiss"): [_TOO_MANY],
+        }
+    )
+    arguments = ["--rule", "repeated_tool", "--note", "Noise.", "--yes", "--json"]
+
+    code, output = _run(["findings", "dismiss", "acme-agent", *arguments], capsys)
+
+    assert code == 2 and "Too many (fake)" in output["error"]["message"]
+    assert len([request for request in fake.requests if request.method == "POST"]) == 1
+
+
+def test_bulk_dismiss_keeps_its_key_when_the_login_fails_to_refresh(
     cloud, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from cayu.cli._cloud_auth import CloudAuthError
 
-    monkeypatch.setattr("cayu.cli._cloud_compass_findings.DISMISS_BATCH", 1)
     cloud(
         {
             ("GET", f"{_AGENT}/findings?rule=repeated_tool"): [
@@ -1494,7 +1544,7 @@ def test_bulk_dismiss_keeps_its_count_and_key_when_the_login_fails_to_refresh_pa
 
     def token() -> str:
         calls[0] += 1
-        if calls[0] > 2:
+        if calls[0] > 1:
             raise CloudAuthError("login_required", "Run `cayu cloud login` again.")
         return "login-token"
 
@@ -1528,9 +1578,9 @@ def test_bulk_dismiss_keeps_its_count_and_key_when_the_login_fails_to_refresh_pa
     assert (error["category"], error["idempotency_key"], error["dismissed"]) == (
         "login_required",
         "bulk-4",
-        1,
+        0,
     )
-    assert error["message"].startswith("Run `cayu cloud login` again. Dismissed 1 findings")
+    assert error["message"] == "Run `cayu cloud login` again."
 
 
 @pytest.mark.parametrize(
@@ -1561,20 +1611,20 @@ def test_a_findings_sessions_are_listed_in_full_and_show_says_its_a_sample(
         return [{"session_id": name, "last_seen_at": "2026-10-27T16:56:00Z"} for name in names]
 
     sessions = f"{_AGENT}/findings/fnd_1/sessions"
-    cloud(
+    fake = cloud(
         {
             ("GET", f"{_AGENT}/findings/fnd_1"): [
                 httpx.Response(
                     200, json={"finding_id": "fnd_1", "sessions": ["s1", "s2"], "session_count": 3}
                 )
             ],
-            ("GET", f"{sessions}?limit=500"): [
+            ("GET", sessions): [
                 httpx.Response(
                     200,
                     json={"sessions": rows("s3", "s2"), "next_cursor": "c2", "total": 3},
                 )
             ],
-            ("GET", f"{sessions}?limit=500&cursor=c2"): [
+            ("GET", f"{sessions}?cursor=c2"): [
                 httpx.Response(200, json={"sessions": rows("s1"), "next_cursor": None, "total": 3})
             ],
             ("GET", f"{sessions}?limit=1"): [
@@ -1597,6 +1647,8 @@ def test_a_findings_sessions_are_listed_in_full_and_show_says_its_a_sample(
     assert code == 0
     assert [row["session_id"] for row in latest["result"]["sessions"]] == ["s3"]
     assert latest["result"]["complete"] is False
+    # Cloud's own page held more than --limit, so it was read again, cut to one.
+    assert [request.url.query.decode() for request in fake.requests[-2:]] == ["", "limit=1"]
 
 
 def test_an_older_cloud_says_it_cant_list_a_findings_sessions(
@@ -1604,7 +1656,7 @@ def test_an_older_cloud_says_it_cant_list_a_findings_sessions(
 ) -> None:
     cloud(
         {
-            ("GET", f"{_AGENT}/findings/fnd_1/sessions?limit=500"): [
+            ("GET", f"{_AGENT}/findings/fnd_1/sessions"): [
                 httpx.Response(404, json={"detail": "Not Found"})
             ]
         }
@@ -1615,12 +1667,32 @@ def test_an_older_cloud_says_it_cant_list_a_findings_sessions(
     assert output["error"]["category"] == "finding_sessions_unavailable"
 
 
+def test_a_findings_sessions_that_repeat_a_cursor_stop_the_listing(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sessions = f"{_AGENT}/findings/fnd_1/sessions"
+    row = {"session_id": "s1", "last_seen_at": "2026-10-27T16:56:00Z"}
+    cloud(
+        {
+            ("GET", sessions): [httpx.Response(200, json={"sessions": [row], "next_cursor": "c1"})],
+            ("GET", f"{sessions}?cursor=c1"): [
+                httpx.Response(200, json={"sessions": [row], "next_cursor": "c1"})
+            ],
+        }
+    )
+
+    code, output = _run(["findings", "sessions", "acme-agent", "fnd_1"], capsys)
+
+    assert (code, output["error"]["category"]) == (2, "api_response_invalid")
+    assert "repeat a cursor" in output["error"]["message"]
+
+
 def test_clouds_own_404_codes_for_a_findings_sessions_are_kept(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
     cloud(
         {
-            ("GET", f"{_AGENT}/findings/fnd_1/sessions?limit=500"): [
+            ("GET", f"{_AGENT}/findings/fnd_1/sessions"): [
                 httpx.Response(404, json={"detail": {"code": "not_enrolled", "message": "x"}})
             ]
         }
@@ -1644,8 +1716,8 @@ def test_findings_list_pages_by_status_and_kind_and_prints_the_next_cursor(
     first, second = _FINDINGS[:2], _FINDINGS[2:3]
     fake = cloud(
         {
-            ("GET", f"{paged}&limit=2"): [_page(first, next_cursor="c-2", total=3)],
-            ("GET", f"{paged}&limit=2&cursor=c-2"): [_page(second, next_cursor=None, total=3)],
+            ("GET", paged): [_page(first, next_cursor="c-2", total=3)],
+            ("GET", f"{paged}&cursor=c-2"): [_page(second, next_cursor=None, total=3)],
         }
     )
     options = ["--status", "proposed", "--kind", "agent_change", "--limit", "2"]
@@ -1678,13 +1750,12 @@ def test_findings_list_reads_a_large_limit_or_a_cursor_a_page_at_a_time(
     paged = f"{_PAGES}/findings?agent=acme-agent"
     cloud(
         {
-            ("GET", f"{paged}&limit=200"): [_page(many[:200], next_cursor="c-200", total=260)],
+            ("GET", paged): [_page(many[:200], next_cursor="c-200", total=260)],
+            # Cloud's own page holds more than --limit leaves, so it is read again, cut.
             ("GET", f"{paged}&limit=50&cursor=c-200"): [
                 _page(many[200:250], next_cursor="c-250", total=260)
             ],
-            ("GET", f"{paged}&limit=200&cursor=c-200"): [
-                _page(many[200:], next_cursor=None, total=260)
-            ],
+            ("GET", f"{paged}&cursor=c-200"): [_page(many[200:], next_cursor=None, total=260)],
         }
     )
 
@@ -1747,7 +1818,7 @@ def test_findings_list_with_a_cursor_on_a_cloud_that_cant_page_says_so(
 ) -> None:
     cloud(
         {
-            ("GET", f"{_PAGES}/findings?agent=acme-agent&limit=200&cursor=c-1"): [
+            ("GET", f"{_PAGES}/findings?agent=acme-agent&cursor=c-1"): [
                 httpx.Response(200, json={"findings": _FINDINGS})
             ]
         }
@@ -1765,7 +1836,7 @@ def test_a_cursor_cloud_refuses_is_reported_with_its_code(
     refusal = {"detail": {"code": "invalid_cursor", "message": "Compass could not accept it."}}
     cloud(
         {
-            ("GET", f"{_PAGES}/passes?agent=acme-agent&limit=20&cursor=bad"): [
+            ("GET", f"{_PAGES}/passes?agent=acme-agent&cursor=bad"): [
                 httpx.Response(422, json=refusal)
             ]
         }
@@ -1801,13 +1872,13 @@ def test_passes_list_pages_through_every_pass(cloud, capsys: pytest.CaptureFixtu
     mission = {**_passes(1)[0], "mission": {"mission_id": "msn_1", "status": "started"}}
     fake = cloud(
         {
-            ("GET", f"{paged}&limit=20"): [
+            ("GET", paged): [
                 httpx.Response(200, json={"passes": [mission, *_passes(19)], "next_cursor": "p-20"})
             ],
-            ("GET", f"{paged}&limit=100&cursor=p-20"): [
+            ("GET", f"{paged}&cursor=p-20"): [
                 httpx.Response(200, json={"passes": _passes(100), "next_cursor": "p-120"})
             ],
-            ("GET", f"{paged}&limit=100&cursor=p-120"): [
+            ("GET", f"{paged}&cursor=p-120"): [
                 httpx.Response(200, json={"passes": _passes(5), "next_cursor": None})
             ],
         }
@@ -1839,14 +1910,12 @@ def test_passes_list_prints_the_total_cloud_counts(
     paged = f"{_PAGES}/passes?agent=acme-agent"
     cloud(
         {
-            ("GET", f"{paged}&limit=2"): [
-                httpx.Response(200, json={"passes": _passes(2), "next_cursor": "p-2", "total": 3})
+            ("GET", paged): [
+                httpx.Response(200, json={"passes": _passes(2), "next_cursor": "p-2", "total": 3}),
+                httpx.Response(200, json={"passes": _passes(1), "next_cursor": None, "total": -1}),
             ],
-            ("GET", f"{paged}&limit=100&cursor=p-2"): [
+            ("GET", f"{paged}&cursor=p-2"): [
                 httpx.Response(200, json={"passes": _passes(1), "next_cursor": None, "total": 3})
-            ],
-            ("GET", f"{paged}&limit=20"): [
-                httpx.Response(200, json={"passes": _passes(1), "next_cursor": None, "total": -1})
             ],
         }
     )
@@ -1871,12 +1940,43 @@ def test_passes_list_prints_the_total_cloud_counts(
     assert (code, output["error"]["category"]) == (2, "api_response_invalid")
 
 
+def test_passes_list_reads_a_page_again_cut_to_a_limit_inside_it(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paged = f"{_PAGES}/passes?agent=acme-agent"
+    fake = cloud(
+        {
+            ("GET", paged): [
+                httpx.Response(200, json={"passes": _passes(30), "next_cursor": "p-30"})
+            ],
+            ("GET", f"{paged}&limit=7"): [
+                httpx.Response(200, json={"passes": _passes(7), "next_cursor": "p-7"})
+            ],
+            ("GET", f"{paged}&cursor=p-30"): [
+                httpx.Response(200, json={"passes": _passes(5), "next_cursor": None})
+            ],
+        }
+    )
+
+    code, output = _run(["passes", "list", "acme-agent", "--limit", "7", "--json"], capsys)
+
+    assert code == 0
+    assert (len(output["result"]["items"]), output["result"]["next_cursor"]) == (7, "p-7")
+    assert len(fake.requests) == 2
+
+    # A limit larger than any page is taken, and the listing ends where Cloud's does.
+    code, output = _run(["passes", "list", "acme-agent", "--limit", "100000", "--json"], capsys)
+    assert code == 0
+    assert (len(output["result"]["items"]), output["result"]["next_cursor"]) == (35, None)
+    assert "limit=" not in str(fake.requests[-1].url)
+
+
 def test_passes_list_takes_a_limit_or_all_but_not_both(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
     cloud(
         {
-            ("GET", f"{_PAGES}/passes?agent=acme-agent&limit=3"): [
+            ("GET", f"{_PAGES}/passes?agent=acme-agent"): [
                 httpx.Response(200, json={"passes": _passes(3), "next_cursor": None})
             ]
         }
@@ -1895,7 +1995,7 @@ def test_passes_list_on_a_cloud_that_cant_page_them_says_so(
 ) -> None:
     cloud(
         {
-            ("GET", f"{_PAGES}/passes?agent=acme-agent&limit=20"): [
+            ("GET", f"{_PAGES}/passes?agent=acme-agent"): [
                 httpx.Response(200, json={"passes": _passes(2)})
             ]
         }
@@ -1915,15 +2015,13 @@ def test_a_page_that_repeats_a_cursor_is_refused_even_at_the_limit(
     findings = f"{_PAGES}/findings?agent=acme-agent"
     cloud(
         {
-            ("GET", f"{paged}&limit=100"): [
+            ("GET", paged): [
                 httpx.Response(200, json={"passes": _passes(100), "next_cursor": "p-100"})
             ],
-            ("GET", f"{paged}&limit=100&cursor=p-100"): [
+            ("GET", f"{paged}&cursor=p-100"): [
                 httpx.Response(200, json={"passes": _passes(100), "next_cursor": "p-100"})
             ],
-            ("GET", f"{findings}&limit=200&cursor=c-1"): [
-                _page(_FINDINGS, next_cursor="c-1", total=7)
-            ],
+            ("GET", f"{findings}&cursor=c-1"): [_page(_FINDINGS, next_cursor="c-1", total=7)],
         }
     )
 

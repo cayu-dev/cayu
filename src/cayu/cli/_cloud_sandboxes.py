@@ -47,10 +47,9 @@ from cayu.cli._cloud_service_logs import log_time
 from cayu.cli._cloud_settings import _cell, _table
 
 SCHEMA_VERSION = 1
+# How many `list` and `archives` print without --limit: the CLI's own count of rows, not a
+# page size. Pages are the size Cloud gives.
 DEFAULT_LIMIT = 50
-MAX_LIMIT = 1000
-# Cloud's page size bound for an Agent's sandboxes.
-_PAGE_LIMIT = 100
 STATUSES = ("provisioning", "ready", "destroying", "destroyed", "failed")
 # The statuses whose sandbox may still hold a place under the limits; a provisioning one only
 # once it is out of the queue.
@@ -58,11 +57,8 @@ _HOLDING = frozenset({"provisioning", "ready", "destroying"})
 _SANDBOX_ID_LIMIT = 128
 # Shown in place of the activity when the Cloud is too old to filter and sum it.
 _ACTIVITY_UNREPORTED = "Activity: not reported; that needs a newer Cayu Cloud."
-# Cloud's bounds on a filter (`SandboxFilter`): a provenance id, and a label as a create sets it.
-_ID_LIMIT = 256
-_LABEL_KEY = re.compile(r"[a-z0-9_.-]{1,63}")
-_LABEL_VALUE_LIMIT = 200
-_LABEL_FILTER_LIMIT = 10
+# A label key's characters, as a create sets it; Cloud judges any length.
+_LABEL_KEY = re.compile(r"[a-z0-9_.-]+")
 _PROVENANCE = ("release_id", "session_id", "task_id")
 _CURSOR_LIMIT = 1024
 _ARCHIVE_FIELDS = (
@@ -99,8 +95,8 @@ def _limit(value: str) -> int:
         number = int(value)
     except ValueError:
         raise argparse.ArgumentTypeError(f"{value!r} is not a whole number") from None
-    if not 1 <= number <= MAX_LIMIT:
-        raise argparse.ArgumentTypeError(f"must be between 1 and {MAX_LIMIT}")
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
     return number
 
 
@@ -111,8 +107,8 @@ def _sandbox_id(value: str) -> str:
 
 
 def _filter_id(value: str) -> str:
-    if not value or len(value) > _ID_LIMIT or not value.isprintable():
-        raise argparse.ArgumentTypeError(f"must be 1 to {_ID_LIMIT} printable characters")
+    if not value or not value.isprintable():
+        raise argparse.ArgumentTypeError("must be printable characters")
     return value
 
 
@@ -125,11 +121,9 @@ def _cursor(value: str) -> str:
 def _label(value: str) -> tuple[str, str]:
     key, separator, label = value.partition("=")
     if not separator or not _LABEL_KEY.fullmatch(key):
-        raise argparse.ArgumentTypeError("must be KEY=VALUE with a key of 1 to 63 of [a-z0-9_.-]")
-    if len(label) > _LABEL_VALUE_LIMIT or not label.isprintable():
-        raise argparse.ArgumentTypeError(
-            f"its value must be printable and at most {_LABEL_VALUE_LIMIT} long"
-        )
+        raise argparse.ArgumentTypeError("must be KEY=VALUE with a key of [a-z0-9_.-]")
+    if not label.isprintable():
+        raise argparse.ArgumentTypeError("its value must be printable")
     return key, label
 
 
@@ -156,7 +150,7 @@ def add_sandboxes_parser(commands: argparse._SubParsersAction[argparse.ArgumentP
         "--limit",
         type=_limit,
         default=DEFAULT_LIMIT,
-        help=f"How many to list, newest first (default {DEFAULT_LIMIT}, at most {MAX_LIMIT}).",
+        help=f"How many to list, newest first (default {DEFAULT_LIMIT}).",
     )
     listing.add_argument(
         "--session",
@@ -195,7 +189,7 @@ def add_sandboxes_parser(commands: argparse._SubParsersAction[argparse.ArgumentP
         "--limit",
         type=_limit,
         default=DEFAULT_LIMIT,
-        help=f"How many to list, newest first (default {DEFAULT_LIMIT}, at most {MAX_LIMIT}).",
+        help=f"How many to list, newest first (default {DEFAULT_LIMIT}).",
     )
     archives.add_argument(
         "--cursor",
@@ -253,12 +247,15 @@ def sandboxes_command(
         matching["status"] = arguments.status
     items: list[Mapping[str, Any]] = []
     cursor: str | None = None
+    # A page with more sandboxes than --limit leaves is read again, cut to what is left, so
+    # the cursor goes on from there: a size Cloud has just answered with more than that.
+    size: int | None = None
+    # A cursor seen before means the list doesn't advance; a valid list is read to its end.
+    seen: set[str] = set()
     while True:
-        query: dict[str, str | Sequence[str]] = {
-            "limit": str(min(_PAGE_LIMIT, arguments.limit - len(items))),
-            "activity": "true",
-            **matching,
-        }
+        query: dict[str, str | Sequence[str]] = {"activity": "true", **matching}
+        if size is not None:
+            query["limit"] = str(size)
         if cursor is not None:
             query["cursor"] = cursor
         page = _read(client, f"{base}/sandboxes", query=query)
@@ -275,11 +272,17 @@ def sandboxes_command(
         found = page.get("items")
         if not isinstance(found, list):
             raise CloudApiError("api_response_invalid", "The sandbox list is invalid.")
+        if size is None and len(found) > arguments.limit - len(items):
+            size = arguments.limit - len(items)
+            continue
         items.extend(item for item in found if isinstance(item, Mapping))
         next_cursor = page.get("next_cursor")
         cursor = next_cursor if isinstance(next_cursor, str) and next_cursor else None
+        if cursor is not None and cursor in seen:
+            raise CloudApiError("api_response_invalid", "The pages of sandboxes repeat a cursor.")
         if cursor is None or len(items) >= arguments.limit:
             break
+        seen.add(cursor)
     return {
         "operation": "sandboxes.list",
         "result": {
@@ -309,12 +312,15 @@ def _archives(
     # Every cursor a page started from: a page that answers one of them again would loop.
     seen: set[str] = set() if cursor is None else {cursor}
     reuse: Any = None
+    # A page with more archives than --limit leaves is read again, cut to what is left, so
+    # the cursor goes on from there: a size Cloud has just answered with more than that.
+    size: int | None = None
     while True:
-        query = {"limit": str(min(_PAGE_LIMIT, arguments.limit - len(items)))}
+        query = {} if size is None else {"limit": str(size)}
         if cursor is not None:
             query["cursor"] = cursor
         try:
-            page = client.request("GET", f"{base}/sandboxes/copy-archives", query=query)
+            page = client.request("GET", f"{base}/sandboxes/copy-archives", query=query or None)
         except CloudApiError as exc:
             # A Cloud before the route reads "copy-archives" as a sandbox id it doesn't have;
             # the Agent itself was just found.
@@ -331,6 +337,9 @@ def _archives(
         found = page.get("items")
         if not isinstance(found, list):
             raise CloudApiError("api_response_invalid", "The copy-in archive list is invalid.")
+        if size is None and len(found) > arguments.limit - len(items):
+            size = arguments.limit - len(items)
+            continue
         items.extend(item for item in found if isinstance(item, Mapping))
         reuse = page.get("reuse")
         next_cursor = page.get("next_cursor")
@@ -373,10 +382,6 @@ def _filters(arguments: argparse.Namespace) -> dict[str, str | list[str]]:
     if arguments.task is not None:
         query["task"] = arguments.task
     if arguments.label:
-        if len(arguments.label) > _LABEL_FILTER_LIMIT:
-            raise CloudApiError(
-                "invalid_input", f"--label may be given at most {_LABEL_FILTER_LIMIT} times."
-            )
         values: dict[str, str] = {}
         for key, value in arguments.label:
             if values.setdefault(key, value) != value:

@@ -28,6 +28,7 @@ from typing import Any
 from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
+from cayu.cli._cloud_compass import _invalid_here
 from cayu.cli._cloud_reference import APPLICATION_HELP
 from cayu.cli._cloud_releases import add_output_argument, render_failure
 from cayu.cli._cloud_service_logs import log_time
@@ -35,8 +36,6 @@ from cayu.cli._cloud_settings import _cell, _table
 from cayu.cli._output import terminal_safe
 
 SCHEMA_VERSION = 1
-#: The most runs Cloud's route answers in one page (its `limit` query bound; more is a 422).
-ROUTE_PAGE_LIMIT = 100
 #: What Cloud's `show` query narrows the list to; `person` is a run a person stepped in on.
 SHOW = ("all", "waiting", "failed", "person")
 _MISSING = "This Cayu Cloud doesn't list an Agent's runs yet."
@@ -145,25 +144,45 @@ def list_runs(
     items: list[dict[str, Any]] = []
     answer: Mapping[str, Any] = {}
     pages = 0
+    # Pages are the size Cloud gives when none is asked for. A page with more runs than
+    # --limit leaves is read again, cut after the last one wanted, so the cursor goes on
+    # from there: a size Cloud has just answered with more runs than that. The count left
+    # is checked on every answer, since the list can change between reads.
+    size: int | None = None
+    # A cursor seen before means the list doesn't advance; a valid list is read to its end.
+    seen: set[str] = set() if cursor is None else {cursor}
     while True:
-        size = ROUTE_PAGE_LIMIT if limit is None else min(ROUTE_PAGE_LIMIT, limit - len(items))
         sent = cursor
-        answer = _page(client, path, {**query, "limit": str(size)}, cursor)
+        answer = _page(
+            client, path, query if size is None else {**query, "limit": str(size)}, cursor
+        )
         pages += 1
         page, cursor = answer["items"], answer["next_cursor"]
         older = False
-        for item in page:
+        kept: list[tuple[int, dict[str, Any]]] = []
+        for index, item in enumerate(page):
             started = _started(item)
             if since is not None and started < since:
                 older = True
                 break
             if until is None or started < until:
-                items.append(item)
+                kept.append((index, item))
+        if limit is not None and len(kept) > limit - len(items):
+            cut = kept[limit - len(items) - 1][0] + 1
+            if size is not None and cut >= size:
+                raise CloudApiError("api_response_invalid", "Cloud ignored the run page limit.")
+            size = cut
+            cursor = sent
+            continue
+        # The size cut one page; the next is the size Cloud gives again.
+        size = None
+        items.extend(item for _, item in kept)
         if older or cursor is None:
             cursor = None
             break
-        if cursor == sent:
-            raise CloudApiError("api_response_invalid", "Cloud's pages of runs don't move on.")
+        if cursor in seen:
+            raise CloudApiError("api_response_invalid", "Cloud's pages of runs repeat a cursor.")
+        seen.add(cursor)
         if limit is not None and len(items) >= limit:
             break
     return {
@@ -197,7 +216,7 @@ def _page(
             raise CloudApiError(
                 "activity_runs_unsupported", _MISSING, status_code=exc.status_code
             ) from None
-        raise
+        raise _invalid_here(exc) or exc from None
     items, cursor = answer.get("items"), answer.get("next_cursor")
     if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
         raise CloudApiError("api_response_invalid", "Cloud's list of runs is invalid.")

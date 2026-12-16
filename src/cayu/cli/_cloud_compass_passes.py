@@ -20,8 +20,6 @@ from cayu.cli._cloud_settings import _cell, _table
 
 #: Passes `list` shows without `--limit`: as many as `compass show` gives.
 DEFAULT_LIMIT = 20
-#: Passes one request reads, as many as Cloud answers in one.
-_PAGE = 100
 _PAGED_PASSES = "/v1/compass/passes"
 
 
@@ -61,11 +59,14 @@ def list_passes(
     cursor: str | None = arguments.cursor
     # Every cursor a page started from: a page that answers one of them again would loop.
     seen: set[str] = set() if cursor is None else {cursor}
+    # Pages are the size Cloud gives when none is asked for. A page with more passes than
+    # --limit leaves is read again, cut to what is left, so the cursor goes on from there:
+    # a size Cloud has just answered with more passes than that.
+    size: int | None = None
     while True:
-        size = _PAGE if limit is None else min(_PAGE, limit - len(items))
         query = {
             "agent": application,
-            "limit": str(size),
+            **({} if size is None else {"limit": str(size)}),
             **({} if cursor is None else {"cursor": cursor}),
         }
         answer = client.request("GET", _PAGED_PASSES, query=query)
@@ -86,6 +87,9 @@ def list_passes(
             or not (counted is None or (type(counted) is int and counted >= 0))
         ):
             raise CloudApiError("api_response_invalid", "Compass's page of passes is invalid.")
+        if limit is not None and size is None and len(records) > limit - len(items):
+            size = limit - len(items)
+            continue
         items.extend(item for item in records if isinstance(item, dict))
         total = counted
         cursor = following or None

@@ -3170,7 +3170,7 @@ A run's cost is incomplete when one of its model calls had no price. Its priced 
 counts, and every total names how many such runs it holds and reads "at least", so a partial
 sum is never shown as the whole. Amounts are decimals, summed per currency.
 
-The command reads every page Cloud offers, up to the 100 runs a page Cloud's route allows, and
+The command reads every page Cloud offers, each the size Cloud gives, and
 stops early only at `--limit N` runs, printing the `--cursor` to go on from (the totals then
 say "so far"). `--show waiting|failed|person` and `--session ID` are Cloud's own filters, one
 at a time. Cloud lists the Agent's top-level runs, leaving out forks and eval trials; with
@@ -4834,6 +4834,9 @@ task.
 `--session`, `--task`, `--label KEY=VALUE` (repeat it; all must match) and
 `--since` (`15m`, `2h`, `2d` or an ISO 8601 time) list only the sandboxes
 created for that session or task, with those labels, or since then. Cloud
+judges each filter, and its refusal is shown in its own words.
+`--limit N` (50 by default) may be any positive number: the command follows
+Cloud's pages, each the size Cloud gives, and says so when more remain. Cloud
 filters and pages them, so finding one session's sandbox doesn't read the
 Agent's whole history. Both commands also say what each sandbox did: how many
 commands it ran, how many failed (a non-zero exit, a timeout or a command
@@ -4870,10 +4873,12 @@ and fields, such as `host=pypi.org reason=connect_failed status=502`. With a
 sandbox id it reads that sandbox's lines over its life, oldest first, until 15
 minutes after it was destroyed; without one, the Agent's newest lines from the
 last 7 days. `--since`, `--until` (`15m`, `2h`, `2d` or an ISO 8601 time, at
-most 7 days apart) and `--event` choose lines, `--limit` (default 100, at most
-1000) says how many, and `--cursor` goes on from an earlier page's
+most 7 days apart) and `--event` choose lines, `--limit` says how many
+(Cloud decides when it is left out), and `--cursor` goes on from an earlier page's
 `next_cursor` with the same `--until` and `--event`. When Cloud's read stops a
-page short, the command reads on, for up to two minutes. `--follow` keeps
+page short, the command reads on, for up to two minutes: up to `--limit` lines,
+or without it until a page has lines. A value Cloud refuses is shown in its
+own words. `--follow` keeps
 printing new lines every two seconds until the read ends or Ctrl-C, then says
 where to go on. Cloud keeps the lines credential-safe: it redacts URLs,
 addresses and internal names, and never shows the broker's own task, worker
@@ -5144,7 +5149,8 @@ member is refused with `code` `developer_required`. They mirror Cloud's operator
   `confirmation_required` unless `--yes` is given. Accepted and already
   dismissed findings are left as they are, so repeating it dismisses nothing
   more, and it reports how many it dismissed and how many it skipped. It
-  sends the findings in batches of 100 under one idempotency key, from which
+  sends the findings in one request, or in smaller parts when Cloud refuses
+  that many at once, all under one idempotency key, from which
   Cloud derives one key per finding; a Cloud release without the bulk route
   gets them one at a time, and the command says so. If it stops partway, the
   error says how many it dismissed; repeating it with the same
