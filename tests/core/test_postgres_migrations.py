@@ -1022,128 +1022,6 @@ def _request(agent_name: str) -> RunRequest:
     return RunRequest(agent_name=agent_name, messages=[Message.text("user", "hi")])
 
 
-_TABLES = (
-    "cayu_participant_session_bindings",
-    "cayu_schema_migration_receipts",
-    "cayu_knowledge_embeddings",
-    "cayu_knowledge_index_readiness_current",
-    "cayu_knowledge_index_readiness_events",
-    "cayu_budget_settlements",
-    "cayu_budget_reservations",
-    "cayu_task_retry_reconciliation_rejections",
-    "cayu_task_retry_settlements",
-    "cayu_task_terminalization_receipts",
-    "cayu_task_interrupted_handoff_receipts",
-    "cayu_completion_decision_application_receipts",
-    "cayu_completion_decisions",
-    "cayu_completion_verification_claims",
-    "cayu_completion_verifier_profiles",
-    "cayu_completion_proposals",
-    "cayu_work_attempt_execution_claims",
-    "cayu_work_attempt_lifecycle_receipts",
-    "cayu_work_attempt_preparation_holds",
-    "cayu_work_attempt_admissions",
-    "cayu_work_attempts",
-    "cayu_task_session_execution_authority",
-    "cayu_work_contracts",
-    "cayu_recall_item_exposures",
-    "cayu_context_exposures",
-    "cayu_recall_receipts",
-    "cayu_knowledge_maintenance_governance_routes",
-    "cayu_knowledge_maintenance_proposals",
-    "cayu_knowledge_maintenance_decisions",
-    "cayu_knowledge_relation_publication_receipts",
-    "cayu_knowledge_relations",
-    "cayu_knowledge_change_acknowledgements",
-    "cayu_knowledge_change_consumers",
-    "cayu_knowledge_change_labels",
-    "cayu_knowledge_change_audiences",
-    "cayu_knowledge_changes",
-    "cayu_knowledge_evidence",
-    "cayu_knowledge_publication_receipts",
-    "cayu_knowledge_labels",
-    "cayu_knowledge_aspects",
-    "cayu_knowledge_impact_targets",
-    "cayu_knowledge_chunks",
-    "cayu_knowledge_revisions",
-    "cayu_knowledge_entries",
-    "cayu_event_watcher_dead_letters",
-    "cayu_event_watcher_state",
-    "cayu_budget_reservation_identities",
-    "cayu_session_usage",
-    "cayu_usage_hourly",
-    "cayu_usage_hourly_pending",
-    "cayu_tool_usage",
-    "cayu_tool_usage_pending",
-    "cayu_usage_price_identities",
-    "cayu_task_counts",
-    "cayu_task_count_changes",
-    "cayu_task_prerequisites",
-    "cayu_usage_events",
-    "cayu_session_summary_dependencies",
-    "cayu_session_summaries",
-    "cayu_knowledge_lookup_totals",
-    "cayu_knowledge_lookup_removals",
-    "cayu_knowledge_lookups",
-    "cayu_knowledge_entry_order",
-    "cayu_trace_events",
-    "cayu_child_session_lifecycle_candidates",
-    "cayu_events",
-    "cayu_session_labels",
-    "cayu_targeted_tool_grant_uses",
-    "cayu_targeted_tool_grants",
-    "cayu_public_authority_aliases",
-    "cayu_artifact_index",
-    "cayu_artifact_index_stores",
-    "cayu_public_authority_alias_key_first_uses",
-    "cayu_public_authority_alias_keys",
-    "cayu_public_authority_alias_config",
-    "cayu_transcript_search_configuration",
-    "cayu_transcript_messages",
-    "cayu_session_message_queue",
-    "cayu_persisted_event_side_effects",
-    "cayu_mcp_manifest_baselines",
-    "cayu_checkpoints",
-    "cayu_session_operations",
-    "cayu_local_execution_attempts",
-    "cayu_tasks",
-    "cayu_sessions",
-    "cayu_eval_case_outcomes",
-    "cayu_eval_result_comparisons",
-    "cayu_eval_result_summaries",
-    "cayu_eval_suite_catalog",
-    "cayu_eval_trial_checkpoint_summaries",
-    "cayu_eval_baseline_mutations",
-    "cayu_eval_baselines",
-    "cayu_eval_result_records",
-    "cayu_eval_results",
-    "cayu_eval_run_trial_checkpoints",
-    "cayu_eval_runs",
-    "cayu_eval_cases",
-    "cayu_eval_suites",
-    "cayu_eval_corpora",
-    "cayu_storage_retention_entries",
-    "cayu_storage_retention_runs",
-    "cayu_tool_authorization_grant_uses",
-    "cayu_tool_authorization_grants",
-    "cayu_agent_snapshot_records",
-    "cayu_agent_snapshot_materialization_progress",
-    "cayu_agent_snapshot_nodes",
-    "cayu_agent_snapshot_roots",
-    "cayu_agent_snapshot_root_nodes",
-    "cayu_agent_snapshot_bindings",
-    "cayu_agent_snapshot_pins",
-    "cayu_agent_snapshot_protections",
-    "cayu_agent_snapshot_lifecycle_operations",
-    "cayu_agent_snapshot_gc_plans",
-    "cayu_agent_snapshot_gc_receipts",
-    "cayu_task_steps",
-    "cayu_task_progress",
-    "cayu_eval_run_trial_slots",
-    "cayu_schema_migrations",
-)
-
-
 def _identity() -> SessionIdentity:
     return SessionIdentity(provider_name="fake", model="fake-model")
 
@@ -1153,13 +1031,74 @@ def _expected_revisions() -> list[tuple[int, str, int]]:
 
 
 async def _drop_all(dsn: str) -> None:
+    """Drop every Cayu table in the database, whichever revision created it.
+
+    The catalog decides, not a list of names kept here: a table the list missed
+    would outlive the reset without the foreign keys that dropping its parent
+    with CASCADE removed, and CREATE would keep that weaker table. A test would
+    then start from another schema after an earlier test than it does alone.
+    """
     import psycopg
+    from psycopg import sql
 
     async with await psycopg.AsyncConnection.connect(dsn) as conn:
         async with conn.cursor() as cur:
-            for table in _TABLES:
-                await cur.execute(f"DROP TABLE IF EXISTS {table} CASCADE")
+            await cur.execute(
+                "SELECT tablename FROM pg_tables "
+                "WHERE schemaname = current_schema() AND tablename LIKE 'cayu\\_%' ESCAPE '\\'"
+            )
+            for (table,) in await cur.fetchall():
+                await cur.execute(
+                    sql.SQL("DROP TABLE IF EXISTS {} CASCADE").format(sql.Identifier(table))
+                )
         await conn.commit()
+
+
+def test_reset_leaves_no_table_behind(postgres_dsn: str) -> None:
+    async def runner() -> None:
+        import psycopg
+
+        await _drop_all(postgres_dsn)
+        creator = PostgresSessionStore(postgres_dsn, schema_mode=SchemaMode.CREATE)
+        try:
+            await creator.ensure_schema()
+        finally:
+            await creator.close()
+        await _drop_all(postgres_dsn)
+
+        async with (
+            await psycopg.AsyncConnection.connect(postgres_dsn) as conn,
+            conn.cursor() as cur,
+        ):
+            await cur.execute(
+                "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() "
+                "ORDER BY tablename"
+            )
+            # Any table at all: one outside the reset's name pattern has to fail here.
+            assert [name for (name,) in await cur.fetchall()] == []
+
+    asyncio.run(runner())
+
+
+# The tables that revisions after 42 hang on cayu_knowledge_revisions by foreign key.
+_LATER_KNOWLEDGE_REVISION_TABLES = (
+    "cayu_knowledge_relation_publication_receipts",
+    "cayu_knowledge_relations",
+    "cayu_knowledge_revision_validity",
+    "cayu_knowledge_confirmations",
+    "cayu_knowledge_check_renewals",
+)
+
+
+async def _drop_later_knowledge_revision_tables(cur) -> None:
+    """Finish a rewind below revision 42 of a schema created at the latest revision.
+
+    Revision 42 rebuilds cayu_knowledge_revisions with a plain DROP TABLE. No
+    database that old holds the tables later revisions reference it from, so a
+    hand-made rewind has to remove them, or PostgreSQL refuses the drop.
+    """
+    for table in _LATER_KNOWLEDGE_REVISION_TABLES:
+        await cur.execute(f"DROP TABLE {table}")
 
 
 async def _recorded_revisions(dsn: str) -> list[tuple[int, str, int]]:
@@ -2495,8 +2434,7 @@ def test_latest_migrates_queue_and_event_side_effect_handoff(
         async with await psycopg.AsyncConnection.connect(postgres_dsn) as conn:
             async with conn.cursor() as cur:
                 await cur.execute("DELETE FROM cayu_schema_migrations WHERE revision >= 19")
-                await cur.execute("DROP TABLE cayu_knowledge_relation_publication_receipts")
-                await cur.execute("DROP TABLE cayu_knowledge_relations")
+                await _drop_later_knowledge_revision_tables(cur)
                 await cur.execute("DROP TABLE cayu_mcp_manifest_baselines")
                 await cur.execute("DROP TABLE cayu_persisted_event_side_effects")
                 await cur.execute("DROP TABLE cayu_session_message_queue")
@@ -2887,8 +2825,7 @@ def test_revision_fourteen_requires_cascade_index_migration(postgres_dsn: str) -
         async with await psycopg.AsyncConnection.connect(postgres_dsn) as conn:
             async with conn.cursor() as cur:
                 await cur.execute("DELETE FROM cayu_schema_migrations WHERE revision >= 15")
-                await cur.execute("DROP TABLE cayu_knowledge_relation_publication_receipts")
-                await cur.execute("DROP TABLE cayu_knowledge_relations")
+                await _drop_later_knowledge_revision_tables(cur)
                 await cur.execute("DROP INDEX idx_cayu_checkpoints_pending_interruption_cascade")
                 # Rebuild the index from its historical revision-17 definition.
                 await cur.execute("DROP INDEX idx_cayu_events_pending_action_lookup")
@@ -2943,8 +2880,7 @@ def test_revision_fifteen_requires_session_sequence_index_migration(
         async with await psycopg.AsyncConnection.connect(postgres_dsn) as conn:
             async with conn.cursor() as cur:
                 await cur.execute("DELETE FROM cayu_schema_migrations WHERE revision >= 16")
-                await cur.execute("DROP TABLE cayu_knowledge_relation_publication_receipts")
-                await cur.execute("DROP TABLE cayu_knowledge_relations")
+                await _drop_later_knowledge_revision_tables(cur)
                 await cur.execute("DROP INDEX idx_cayu_events_session_sequence")
                 # Rebuild this later index from its actual historical revision.
                 await cur.execute("DROP INDEX idx_cayu_events_pending_action_lookup")
@@ -3042,8 +2978,7 @@ def test_revision_seventeen_requires_session_operation_migration(postgres_dsn: s
         async with await psycopg.AsyncConnection.connect(postgres_dsn) as conn:
             async with conn.cursor() as cur:
                 await cur.execute("DELETE FROM cayu_schema_migrations WHERE revision >= 18")
-                await cur.execute("DROP TABLE cayu_knowledge_relation_publication_receipts")
-                await cur.execute("DROP TABLE cayu_knowledge_relations")
+                await _drop_later_knowledge_revision_tables(cur)
                 await cur.execute("DROP TABLE cayu_session_operations")
             await conn.commit()
 

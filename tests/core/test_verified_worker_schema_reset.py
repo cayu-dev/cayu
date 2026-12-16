@@ -24,7 +24,6 @@ from cayu.storage.tasks_postgres import PostgresTaskStore
         ("postgres_contention_support", "POSTGRES_CONTENTION_TABLES"),
         ("test_postgres_session_store", "_TABLES"),
         ("test_postgres_task_store", "_TABLES"),
-        ("test_postgres_migrations", "_TABLES"),
         ("test_postgres_knowledge_store", "_TABLES"),
     ],
 )

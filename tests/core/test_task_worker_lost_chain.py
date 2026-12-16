@@ -170,7 +170,9 @@ def test_expired_parent_task_keeps_live_child_fenced_through_late_completion(
         task_run = None
         try:
             await original.create_task(TaskCreate(task_id="live-child-job", type="scan"))
-            task = await stores.task_store.claim_task("original", lease_seconds=1)
+            # A run that starts after its lease expired is refused, so the lease
+            # stays long until the child is running, however slow the stores open.
+            task = await stores.task_store.claim_task("original", lease_seconds=60)
             await stores.task_store.mark_claimed_task_execution_started(
                 task.id,
                 "original",
@@ -197,6 +199,14 @@ def test_expired_parent_task_keeps_live_child_fenced_through_late_completion(
             assert (
                 await stores.session_store.inspect_session_execution(child.id)
             ).state == "executing"
+            # Shorten the remaining lease through the native API now, so expiry
+            # follows the child's start rather than racing the run's setup.
+            await stores.task_store.heartbeat(
+                task.id,
+                "original",
+                claim_generation=task.claim_generation,
+                extend_seconds=1,
+            )
             async with asyncio.timeout(10):
                 while (
                     await stores.task_store.load_expired_interrupted_task_handoff_candidate(task.id)

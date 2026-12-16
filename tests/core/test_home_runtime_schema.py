@@ -53,7 +53,6 @@ def test_bound_registry_survives_sqlite_idempotent_migration(tmp_path):
         ("postgres_contention_support", "POSTGRES_CONTENTION_TABLES"),
         ("test_postgres_session_store", "_TABLES"),
         ("test_postgres_task_store", "_TABLES"),
-        ("test_postgres_migrations", "_TABLES"),
         ("test_postgres_knowledge_store", "_TABLES"),
     ],
 )

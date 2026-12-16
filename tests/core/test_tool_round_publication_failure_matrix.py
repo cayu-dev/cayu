@@ -909,7 +909,7 @@ def test_interrupted_external_effect_keeps_round_pending_without_publication(
     async def scenario():
         async with store_factory(_LostAcknowledgementStore) as store:
             store.fail_before_tool_publication = False
-            session_id = "interrupted-external-effect"
+            session_id = f"interrupted-external-effect-{fail_cleanup}"
             app, provider, tool = _interruptible_runtime(
                 store, completed_first=True, effect=ToolEffect.EXTERNAL, fail_cleanup=fail_cleanup
             )
