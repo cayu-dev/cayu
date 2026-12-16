@@ -17782,6 +17782,29 @@ again.
 - A state object holds at most 10,000 owners and 64 deletion fences of at most
   64 generations each, and its schema version is 3.
 
+A listing by `session_id` places artifacts with index entries: empty objects at
+`<prefix>/<artifact_id>/session-index-<owner>-<digest>`, where `<owner>` is the
+SHA-256 of the artifact's `session_id` (`none` without one) and `<digest>` is
+the SHA-256 of the ETag of the metadata object read. Because that ETag is unique
+to one publication, an entry proves the owner only while the listing shows the
+same ETag on `metadata.json`; the metadata stays authoritative. Such a listing
+fetches the metadata of the requested session's artifacts and of every artifact
+no entry proves, filters it as before, and writes the missing entry. It skips
+only artifacts an entry proves belong to another owner. Publication, deletion,
+pins and claims neither write nor remove entries, so a crash at any point, a
+deleted or republished artifact, or a writer that keeps no entries leaves an
+artifact without a proving entry, and it is fetched. A listing removes entries
+whose metadata is gone or has another ETag. Index upkeep is best effort: when
+a write or removal fails the listing makes no more of that kind and stays
+complete, a client without single-object calls makes none, and a listing whose
+response carries no ETags fetches every artifact. A store written before entries
+existed needs no migration: its first listing by session fetches every
+artifact once, as every listing did before, and writes one entry for each.
+A listing writes and removes entries only after it has read its last page, so
+it never changes the keys it is paging through; until then it holds one key
+per entry to write or remove, and a listing that stops early leaves that work
+to the next one.
+
 Exact-resource pins remain specific to `LocalArtifactStore`:
 `LocalArtifactResourceOwner` does not qualify S3 stores.
 
@@ -21274,7 +21297,11 @@ registered artifact store, and the store's `claim_session_closure` lists the
 session once more under its lock. A store should find a session's artifacts
 through an index by session: one that reads every artifact's metadata to answer
 makes each delete cost a scan of the whole store. `LocalArtifactStore` and
-`S3ArtifactStore` read every artifact's metadata for this call.
+`S3ArtifactStore` still enumerate the whole store for this call.
+`LocalArtifactStore` reads every artifact's metadata. `S3ArtifactStore` lists
+every key under its prefix but fetches metadata only for the requested
+session's artifacts and for artifacts its index entries don't yet place, as
+described for its storage layout.
 Within one closure, a listing of a session in one store instance, taken under
 one artifact access scope, is reused by that closure's later inspections and
 admission and stands in for the listing before the claim. The single-session

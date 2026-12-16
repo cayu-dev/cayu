@@ -6,6 +6,7 @@ import json
 import mimetypes
 import re
 from collections.abc import AsyncGenerator, Mapping, Sequence
+from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass
 from hashlib import sha256
@@ -94,6 +95,9 @@ class S3ArtifactStore(ArtifactStore):
     each metadata document before filtering, sorting, and applying ``limit``.
     This keeps totals exact but targets modest artifact volumes. High-volume
     deployments should maintain a separate query index.
+    A listing by ``session_id`` still lists every key, but fetches metadata
+    only for that session's artifacts and for artifacts no index entry places
+    yet, and leaves an entry beside each artifact it fetched for that.
 
     Durable pins live in one conditional-write state object per artifact under
     ``_pins/``. Pin, release, and deletion change it only by compare-and-swap,
@@ -754,6 +758,10 @@ class S3ArtifactStore(ArtifactStore):
         environment_name = _optional_identifier(environment_name, "environment_name")
         validated_limit = _validate_limit(limit, "limit")
         client = await self._get_client()
+        if session_id is not None:
+            return await self._list_session(
+                client, validated_scope, session_id, agent_name, environment_name, validated_limit
+            )
         try:
             inventory = BoundedArtifactListing(validated_limit)
             async for artifact_id in self._iter_metadata_ids(client):
@@ -782,26 +790,39 @@ class S3ArtifactStore(ArtifactStore):
             ) from exc
         return inventory.result()
 
+    async def _list_session(
+        self, client, scope, session_id, agent_name, environment_name, limit
+    ) -> ArtifactListResult:
+        from cayu.artifacts._s3_session_index import iter_session_artifacts
+
+        filters = ArtifactScanFilter(scope, session_id, agent_name, environment_name)
+        inventory = BoundedArtifactListing(limit)
+        try:
+            async for artifact in iter_session_artifacts(self, client, (session_id,)):
+                if filters.matches(artifact):
+                    inventory.add(artifact)
+        except ArtifactStoreUnavailableError:
+            raise
+        except Exception as exc:
+            raise ArtifactStoreUnavailableError(
+                "S3 artifact store could not list artifacts."
+            ) from exc
+        return inventory.result()
+
     @runtime_artifact_operation("list")
     async def count_session_artifacts(self, session_ids: Sequence[str]) -> dict[str, int]:
+        from cayu.artifacts._s3_session_index import iter_session_artifacts
+
         counts = dict.fromkeys(artifact_count_session_ids(session_ids), 0)
         if not counts:
             return {}
         client = await self._get_client()
         try:
             # One inventory pass counts every session of the page.
-            async for artifact_id in self._iter_metadata_ids(client):
-                try:
-                    artifact = await self._read_metadata(client, artifact_id)
-                except FileNotFoundError:
-                    await self._require_no_surviving_content(client, artifact_id)
-                    continue
+            async for artifact in iter_session_artifacts(self, client, tuple(counts)):
                 if artifact.scope != ArtifactScope.SESSION or artifact.session_id not in counts:
                     continue
-                from cayu.artifacts.access import visible
-
-                if visible(artifact):
-                    counts[artifact.session_id] += 1
+                counts[artifact.session_id] += 1
         except ArtifactStoreUnavailableError:
             raise
         except Exception as exc:
@@ -1091,8 +1112,22 @@ class S3ArtifactStore(ArtifactStore):
     ) -> tuple[ArtifactMetadata, str]:
         """Read the committed metadata and the generation that holds its content."""
 
+        metadata, generation, _ = await self._read_publication_with_etag(
+            client, artifact_id, reporter=reporter
+        )
+        return metadata, generation
+
+    async def _read_publication_with_etag(
+        self,
+        client: Any,
+        artifact_id: str,
+        *,
+        reporter: _ArtifactWritePhaseReporter | None = None,
+    ) -> tuple[ArtifactMetadata, str, str | None]:
+        """Read the committed metadata, its generation and the ETag of the object read."""
+
         try:
-            _, payload = await _run_s3_sync_call(
+            response, payload = await _run_s3_sync_call(
                 reporter,
                 _get_object_content,
                 client,
@@ -1110,7 +1145,8 @@ class S3ArtifactStore(ArtifactStore):
         from cayu.artifacts.access import require_artifact
 
         require_artifact(metadata)
-        return metadata, generation
+        etag = response.get("ETag") if isinstance(response, Mapping) else None
+        return metadata, generation, etag if type(etag) is str and etag else None
 
     async def _read_object_bytes(
         self,
@@ -1171,6 +1207,27 @@ class S3ArtifactStore(ArtifactStore):
             )
 
     async def _iter_metadata_ids(self, client: Any) -> AsyncGenerator[str, None]:
+        async with aclosing(self._list_artifact_pages(client)) as pages:
+            async for page in pages:
+                for artifact_id, filename, _ in page:
+                    if filename == "metadata.json":
+                        yield artifact_id
+                    elif filename == "content" or _GENERATION_CONTENT_PATTERN.fullmatch(filename):
+                        # Inspect content keys too, without collecting an unbounded
+                        # set of IDs or counting the two objects twice. A partial
+                        # DeleteObjects failure can leave content without metadata.
+                        await self._check_content_without_metadata(client, artifact_id)
+
+    async def _list_artifact_pages(
+        self, client: Any
+    ) -> AsyncGenerator[list[tuple[str, str, Mapping[str, Any]]], None]:
+        """Yield each validated ``ListObjectsV2`` page under the prefix.
+
+        A page holds ``(artifact_id, filename, item)`` for every listed key of an
+        artifact. The next page is requested only after the caller has handled
+        this one.
+        """
+
         prefix = f"{self.prefix}/" if self.prefix else ""
         continuation: str | None = None
         while True:
@@ -1191,6 +1248,7 @@ class S3ArtifactStore(ArtifactStore):
                 raise ArtifactStoreUnavailableError(
                     "S3 artifact store received an invalid list page."
                 )
+            page: list[tuple[str, str, Mapping[str, Any]]] = []
             for entry in entries:
                 if not isinstance(entry, Mapping):
                     continue
@@ -1199,31 +1257,9 @@ class S3ArtifactStore(ArtifactStore):
                     continue
                 relative = key[len(prefix) :]
                 artifact_id, separator, filename = relative.partition("/")
-                if (
-                    separator
-                    and (
-                        filename in {"metadata.json", "content"}
-                        or _GENERATION_CONTENT_PATTERN.fullmatch(filename)
-                    )
-                    and _ARTIFACT_ID_PATTERN.fullmatch(artifact_id)
-                ):
-                    if filename == "metadata.json":
-                        yield artifact_id
-                    else:
-                        # Inspect content keys too, without collecting an unbounded
-                        # set of IDs or counting the two objects twice. A partial
-                        # DeleteObjects failure can leave content without metadata.
-                        try:
-                            await _run_s3_sync_call(
-                                None,
-                                client.head_object,
-                                Bucket=self.bucket,
-                                Key=self._artifact_key(artifact_id, "metadata.json"),
-                            )
-                        except Exception as error:
-                            if _aws_error_code(error) not in _NOT_FOUND_CODES:
-                                raise
-                            await self._require_no_surviving_content(client, artifact_id)
+                if separator and _ARTIFACT_ID_PATTERN.fullmatch(artifact_id):
+                    page.append((artifact_id, filename, entry))
+            yield page
             if not response["IsTruncated"]:
                 return
             continuation_value = response.get("NextContinuationToken")
@@ -1236,6 +1272,21 @@ class S3ArtifactStore(ArtifactStore):
                     "S3 artifact store list response omitted continuation token."
                 )
             continuation = continuation_value
+
+    async def _check_content_without_metadata(self, client: Any, artifact_id: str) -> None:
+        """Fail when listed content has no committed metadata and survives."""
+
+        try:
+            await _run_s3_sync_call(
+                None,
+                client.head_object,
+                Bucket=self.bucket,
+                Key=self._artifact_key(artifact_id, "metadata.json"),
+            )
+        except Exception as error:
+            if _aws_error_code(error) not in _NOT_FOUND_CODES:
+                raise
+            await self._require_no_surviving_content(client, artifact_id)
 
     def _artifact_key(self, artifact_id: str, filename: str) -> str:
         suffix = f"{artifact_id}/{filename}"
