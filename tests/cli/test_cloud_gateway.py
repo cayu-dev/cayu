@@ -1768,19 +1768,19 @@ def _usage(request_id: str, at: str) -> dict[str, Any]:
     }
 
 
-def test_usage_agent_reads_every_page_and_totals_a_window(
+def test_usage_agent_reads_every_page_and_totals_them(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
     path = "/v1/gateway/agents/my-agent/usage"
     cursor = "a" * 64
-    fake = cloud(
+    cloud(
         {
             ("GET", _APPS): httpx.Response(200, json=_AGENTS),
             ("GET", f"{path}?limit=100"): httpx.Response(
-                200, json=_usage_page([_usage("r1", "2026-11-01T00:00:00Z")], cursor)
+                200, json=_usage_page([_usage("r2", "2026-11-20T00:00:00Z")], cursor)
             ),
             ("GET", f"{path}?limit=100&cursor={cursor}"): httpx.Response(
-                200, json=_usage_page([_usage("r2", "2026-11-20T00:00:00Z")], None)
+                200, json=_usage_page([_usage("r1", "2026-11-01T00:00:00Z")], None)
             ),
         }
     )
@@ -1788,35 +1788,129 @@ def test_usage_agent_reads_every_page_and_totals_a_window(
     code, output = _run(["usage", "agent", "--application", "my-agent", "--all", "--json"], capsys)
     assert code == 0
     result = output["result"]
-    assert [item["request_id"] for item in result["items"]] == ["r1", "r2"]
+    assert [item["request_id"] for item in result["items"]] == ["r2", "r1"]
     assert result["by_model"] == [
         {"key": "claude-haiku", "requests": 2, "customer_cost_nano_usd": 6}
     ]
     assert result["complete"] is True
     assert result["pages"] == 2
 
-    code, output = _run(
-        [
-            "usage",
-            "agent",
-            "--application",
-            "my-agent",
-            "--since",
-            "2026-11-10T00:00:00Z",
-            "--json",
-        ],
-        capsys,
-    )
-    assert code == 0
+
+_USAGE_PATH = "/v1/gateway/agents/my-agent/usage"
+# The Agent's requests, newest first, as Cloud lists them.
+_HISTORY = [
+    ("r8", "2026-11-25T00:00:00Z"),
+    ("r7", "2026-11-20T00:00:00Z"),
+    ("r6", "2026-11-15T00:00:00Z"),
+    ("r5", "2026-11-10T00:00:00Z"),
+    ("r4", "2026-11-05T00:00:00Z"),
+    ("r3", "2026-11-01T00:00:00Z"),
+    ("r2", "2026-10-28T00:00:00Z"),
+    ("r1", "2026-10-20T00:00:00Z"),
+    ("r0", "2026-10-12T00:00:00Z"),
+]
+
+
+class _UsageRoutes(dict[tuple[str, str], Any]):
+    """Answers the Agent's usage pages, two requests a page, as a Cloud that keeps the window
+    (`honours`), one that lists every page whatever the query says (`ignores`), or one older than
+    the window, which refuses `since` and `until` (`refuses`)."""
+
+    def __init__(self, window: str) -> None:
+        super().__init__({("GET", _APPS): httpx.Response(200, json=_AGENTS)})
+        self.window = window
+        self.queries: list[dict[str, str]] = []
+
+    def __missing__(self, key: tuple[str, str]) -> Any:
+        method, raw = key
+        if method != "GET" or not raw.startswith(_USAGE_PATH + "?"):
+            raise KeyError(key)
+        return self.page
+
+    def page(self, request: httpx.Request) -> httpx.Response:
+        from datetime import datetime
+
+        query = dict(request.url.params)
+        self.queries.append(query)
+        if self.window == "refuses" and {"since", "until"} & set(query):
+            return _refusal(400, "unsupported_request", "The request is not supported.")
+        history = _HISTORY
+        if self.window == "honours":
+            since = datetime.fromisoformat(query.get("since", "0001-01-01T00:00:00+00:00"))
+            until = datetime.fromisoformat(query.get("until", "9999-01-01T00:00:00+00:00"))
+            history = [
+                (name, at) for name, at in history if since <= datetime.fromisoformat(at) < until
+            ]
+        start = int(query.get("cursor", "0"))
+        listed = history[start : start + 2]
+        cursor = str(start + 2) if start + 2 < len(history) else None
+        return httpx.Response(
+            200, json=_usage_page([_usage(name, at) for name, at in listed], cursor)
+        )
+
+
+_WINDOW = ["--since", "2026-11-03T00:00:00Z", "--until", "2026-11-18T00:00:00Z"]
+
+
+@pytest.mark.parametrize(
+    ("window", "pages", "evaluations_windowed"),
+    [
+        # Cloud seeks to the window: r6 and r5 are its first page, and r4 the last.
+        ("honours", 2, True),
+        # Every page from the newest, up to [r2, r1], the first all before the window; the
+        # oldest, [r0, ...], isn't read.
+        ("ignores", 4, False),
+        ("refuses", 4, False),
+    ],
+)
+def test_usage_agent_lets_cloud_keep_the_window(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    window: str,
+    pages: int,
+    evaluations_windowed: bool,
+) -> None:
+    routes = _UsageRoutes(window)
+    cloud(routes)
+
+    code, output = _run(["usage", "agent", "--application", "my-agent", *_WINDOW, "--json"], capsys)
+
+    assert code == 0, output
     result = output["result"]
-    assert [item["request_id"] for item in result["items"]] == ["r2"]
-    assert result["customer_cost_nano_usd"] == 3
-    assert result["by_level"] == [{"key": "agent", "requests": 1, "customer_cost_nano_usd": 3}]
-    assert result["by_evaluation"] == [
-        {"key": "eval-1", "requests": 2, "customer_cost_nano_usd": 10}
+    assert [item["request_id"] for item in result["items"]] == ["r6", "r5", "r4"]
+    assert (result["requests"], result["customer_cost_nano_usd"]) == (3, 9)
+    assert result["by_model"] == [
+        {"key": "claude-haiku", "requests": 3, "customer_cost_nano_usd": 9}
     ]
-    assert result["evaluations_windowed"] is False
-    assert len(fake.requests) == 6
+    assert result["by_level"] == [{"key": "agent", "requests": 3, "customer_cost_nano_usd": 9}]
+    # An evaluation's requests are summed over every page read.
+    assert result["by_evaluation"] == [
+        {"key": "eval-1", "requests": pages, "customer_cost_nano_usd": 5 * pages}
+    ]
+    assert (result["complete"], result["next_cursor"], result["pages"]) == (True, None, pages)
+    assert result["evaluations_windowed"] is evaluations_windowed
+    sent = {"since": "2026-11-03T00:00:00+00:00", "until": "2026-11-18T00:00:00+00:00"}
+    first = routes.queries[0]
+    assert {name: first.get(name) for name in sent} == sent
+    if window == "refuses":
+        # The first page again without the window, then the rest of the pages read.
+        assert len(routes.queries) == pages + 1
+        assert all("since" not in query for query in routes.queries[1:])
+    else:
+        assert len(routes.queries) == pages
+
+    assert main(["cloud", "gateway", "usage", "agent", "--application", "my-agent", *_WINDOW]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "Total: 3 settled requests, $0.000000009" in lines
+    assert not any(line.startswith("Stopped") or line.startswith("More") for line in lines)
+
+
+@pytest.mark.parametrize("window", ["honours", "ignores", "refuses"])
+def test_usage_agent_keeps_requests_until_a_time(
+    cloud, capsys: pytest.CaptureFixture[str], window: str
+) -> None:
+    routes = _UsageRoutes(window)
+    cloud(routes)
 
     code, output = _run(
         [
@@ -1825,13 +1919,84 @@ def test_usage_agent_reads_every_page_and_totals_a_window(
             "--application",
             "my-agent",
             "--until",
-            "2026-11-10T00:00:00Z",
+            "2026-11-01T00:00:00Z",
             "--json",
         ],
         capsys,
     )
-    assert code == 0
-    assert [item["request_id"] for item in output["result"]["items"]] == ["r1"]
+
+    assert code == 0, output
+    result = output["result"]
+    assert [item["request_id"] for item in result["items"]] == ["r2", "r1", "r0"]
+    assert result["complete"] is True
+    assert routes.queries[0]["until"] == "2026-11-01T00:00:00+00:00"
+    assert "since" not in routes.queries[0]
+
+
+def test_usage_agent_refuses_a_window_that_ends_before_it_starts(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    routes = _UsageRoutes("honours")
+    cloud(routes)
+
+    code, output = _run(
+        [
+            "usage",
+            "agent",
+            "--application",
+            "my-agent",
+            "--since",
+            "2026-11-18T00:00:00Z",
+            "--until",
+            "2026-11-03T00:00:00Z",
+            "--json",
+        ],
+        capsys,
+    )
+
+    assert code != 0
+    assert output["error"]["category"] == "invalid_input"
+    assert "--since must be earlier than --until" in output["error"]["message"]
+    assert routes.queries == []
+
+
+class _RefusingRoutes(_UsageRoutes):
+    """A Cloud that refuses every usage query, such as a cursor from an earlier order."""
+
+    def page(self, request: httpx.Request) -> httpx.Response:
+        self.queries.append(dict(request.url.params))
+        return _refusal(400, "unsupported_request", "This cursor is too old.")
+
+
+def test_usage_agent_keeps_clouds_refusal_of_another_query(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    routes = _RefusingRoutes("honours")
+    cloud(routes)
+
+    code, output = _run(
+        [
+            "usage",
+            "agent",
+            "--application",
+            "my-agent",
+            "--cursor",
+            "old",
+            "--since",
+            "2026-11-03T00:00:00Z",
+            "--json",
+        ],
+        capsys,
+    )
+
+    assert code != 0
+    assert output["error"]["code"] == "unsupported_request"
+    assert "too old" in output["error"]["message"]
+    # Once with the window, then once without it, as for a Cloud older than the window.
+    assert [sorted(query) for query in routes.queries] == [
+        ["cursor", "limit", "since"],
+        ["cursor", "limit"],
+    ]
 
 
 def test_usage_agent_prints_one_page_as_text(cloud, capsys: pytest.CaptureFixture[str]) -> None:
@@ -1947,26 +2112,30 @@ def test_usage_month_reports_cloud_without_monthly_usage(
     assert "not configured" in output["error"]["message"]
 
 
+class _EmptyPageRoutes(_UsageRoutes):
+    """A Cloud whose page is empty with more after it, as a page can be."""
+
+    def page(self, request: httpx.Request) -> httpx.Response:
+        self.queries.append(dict(request.url.params))
+        return httpx.Response(200, json=_usage_page([], "c" * 64))
+
+
 def test_usage_totals_say_they_are_partial_when_pages_remain(
     cloud, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from cayu.cli import _cloud_gateway
 
     monkeypatch.setattr(_cloud_gateway, "MAX_USAGE_PAGES", 1)
-    path = "/v1/gateway/agents/my-agent/usage"
-    cloud(
-        {
-            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
-            # An empty page can still have more after it.
-            ("GET", f"{path}?limit=100"): httpx.Response(200, json=_usage_page([], "c" * 64)),
-        }
-    )
+    cloud(_EmptyPageRoutes("honours"))
 
     arguments = ["cloud", "gateway", "usage", "agent", "--application", "my-agent"]
     assert main([*arguments, "--since", "2026-11-01T00:00:00Z"]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert "Total so far: 0 settled requests, $0.00" in lines
-    assert any("the window may hold more" in line for line in lines)
+    assert (
+        "Stopped at the limit of 1 pages one command reads, with more remaining: the window "
+        "may hold more; go on with --cursor below."
+    ) in lines
     assert lines[-1] == f"More: --cursor {'c' * 64}"
 
     code, output = _run([*arguments[2:], "--all", "--json"], capsys)

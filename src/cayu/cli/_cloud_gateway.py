@@ -442,6 +442,9 @@ def _add_usage_parser(areas: argparse._SubParsersAction[argparse.ArgumentParser]
             "List the Agent's settled requests with their cost, and totals by model, model "
             "level and model slot. One page by default; --all reads every page (up to "
             f"{MAX_USAGE_PAGES}), and --since/--until keep the requests made in that time. "
+            "Cloud keeps the pages to that window (an older Cloud lists every page, newest "
+            "first, and the command keeps the window itself, stopping at a page older than "
+            "--since). "
             "An evaluation's requests count apart, as evaluation spend."
         ),
     )
@@ -1647,33 +1650,58 @@ def _agent_usage(
     assert agent is not None
     path = f"{_AGENTS}/{quote(agent, safe='')}/usage"
     query = _page_query(arguments)
-    if not (arguments.all or arguments.since or arguments.until):
+    since, until = arguments.since, arguments.until
+    windowed = since is not None or until is not None
+    if not (arguments.all or windowed):
         return client.request("GET", path, query=query)
+    if since is not None and until is not None and not since < until:
+        raise _error("invalid_input", "--since must be earlier than --until.")
     query.setdefault("limit", str(_MAX_PAGE))
+    # Cloud keeps a page to the window and seeks to it by index. A Cloud older than that
+    # refuses the parameters; it is read without them, and the filter below keeps the window.
+    window = {
+        name: at.isoformat() for name, at in (("since", since), ("until", until)) if at is not None
+    }
     items: list[dict[str, Any]] = []
     totals: dict[str, dict[str, list[int]]] = {
         name: {} for name in ("by_model", "by_level", "by_slot", "by_evaluation")
     }
     page: dict[str, Any] = {}
     pages = 0
+    remaining: str | None = None
     while pages < MAX_USAGE_PAGES:
-        page = client.request("GET", path, query=query)
+        try:
+            page = client.request("GET", path, query={**query, **window})
+        except CloudApiError as exc:
+            if not (window and pages == 0 and _unsupported(exc)):
+                raise
+            window = {}
+            continue
         pages += 1
-        items += page.get("items", [])
+        listed = page.get("items", [])
+        items += listed
         for name, summed in totals.items():
             for total in page.get(name, []):
                 counted = summed.setdefault(total["key"], [0, 0])
                 counted[0] += total["requests"]
                 counted[1] += total["customer_cost_nano_usd"]
-        cursor = page.get("next_cursor")
-        if cursor is None:
+        remaining = page.get("next_cursor")
+        if remaining is None or page.get("complete") is True:
+            remaining = None
             break
-        query = {**query, "cursor": cursor}
-    windowed = arguments.since is not None or arguments.until is not None
+        # Pages list requests newest first, so after a page whose requests all came before
+        # `since` every later page is older still.
+        if since is not None and listed and all(_before(item, since) for item in listed):
+            remaining = None
+            break
+        query = {**query, "cursor": remaining}
+    evaluations_windowed = False
     if windowed:
-        items = [item for item in items if _within(item, arguments.since, arguments.until)]
-        # Evaluations' requests carry no times on these pages, so their totals stay over
-        # every page read (`evaluations_windowed` says so).
+        kept = [item for item in items if _within(item, since, until)]
+        # Cloud windows an evaluation's requests with the Agent's when it keeps the window;
+        # otherwise their totals cover every page read (`evaluations_windowed` says which).
+        evaluations_windowed = bool(window) and len(kept) == len(items)
+        items = kept
         totals = {
             "by_model": _summed(items, lambda item: item.get("model_id")),
             "by_level": _summed(items, lambda item: item.get("model_level")),
@@ -1684,8 +1712,8 @@ def _agent_usage(
         "organization_id": page.get("organization_id"),
         "agent_id": page.get("agent_id"),
         "items": items,
-        "complete": page.get("next_cursor") is None,
-        "next_cursor": page.get("next_cursor"),
+        "complete": remaining is None,
+        "next_cursor": remaining,
         "pages": pages,
         "requests": len(items),
         "customer_cost_nano_usd": sum(item["customer_cost_nano_usd"] for item in items),
@@ -1700,8 +1728,21 @@ def _agent_usage(
     if windowed:
         result["since"] = None if arguments.since is None else arguments.since.isoformat()
         result["until"] = None if arguments.until is None else arguments.until.isoformat()
-        result["evaluations_windowed"] = False
+        result["evaluations_windowed"] = evaluations_windowed
     return result
+
+
+def _unsupported(exc: CloudApiError) -> bool:
+    """Cloud's refusal of a query it doesn't take, such as a window from an older Cloud."""
+
+    return exc.status_code == 400 and exc.code == "unsupported_request"
+
+
+def _before(item: Mapping[str, Any], since: datetime) -> bool:
+    try:
+        return datetime.fromisoformat(item["requested_at"]) < since
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def _within(item: Mapping[str, Any], since: datetime | None, until: datetime | None) -> bool:
@@ -1944,7 +1985,8 @@ def render_usage(outcome: Mapping[str, Any]) -> str:
     )
     cost = sum(item.get("customer_cost_nano_usd", 0) for item in items)
     cursor = result.get("next_cursor")
-    # A page can be empty and still have more after it, so totals are final only at the end.
+    # A page can be empty and still have more after it, so totals are final only at the end:
+    # the last page, or for --since a page older than the window.
     label = "Total" if cursor is None else "Total so far"
     lines.append("")
     lines.append(f"{label}: {len(items)} settled requests, {nano_to_dollars(cost)}")
@@ -1960,8 +2002,8 @@ def render_usage(outcome: Mapping[str, Any]) -> str:
     if cursor is not None and "pages" in result:
         window = " the window may hold more;" if "since" in result else ""
         lines.append(
-            f"Stopped after {result['pages']} pages with more remaining:{window} go on with "
-            "--cursor below."
+            f"Stopped at the limit of {result['pages']} pages one command reads, with more "
+            f"remaining:{window} go on with --cursor below."
         )
     return "\n".join([*lines, *_next_page(result)])
 

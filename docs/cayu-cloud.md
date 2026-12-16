@@ -3607,11 +3607,19 @@ cayu cloud gateway usage agent-month --application my-agent 2026-10
 
 `usage agent` lists the Agent's settled requests with their cost, and totals by model, model
 level and model slot, a page at a time (`--limit`, `--cursor`). `--all` reads every page (up to
-100) and totals them; `--since` and `--until` read every page and keep the requests made in that
-time. A page can be empty and still have more after it, so while a cursor remains the totals are
-only so far: `complete` is false, the text says "Total so far", and `--cursor` goes on. An
-evaluation's requests, made with its own key, count apart as `by_evaluation`; Cloud gives them
-no times, so in a time window they still cover every page read (`evaluations_windowed: false`). `usage request` shows one request (`X-Cayu-Request-Id`) and its
+100) and totals them; `--since` and `--until` keep the requests made in that time, at or after
+`--since` and before `--until`, and imply `--all`.
+Cloud takes the window as the route's `since` and `until` query parameters and seeks to it, so
+a window long ago reads only its own pages; the command stops when Cloud says the listing is
+`complete`. A Cloud older than that refuses the parameters, and the command then reads its
+pages without them, newest first, keeps the window itself, and stops at the first page whose
+requests all came before `--since`: the same totals of the Agent's requests, read more slowly.
+A page can be empty and still have more after it, so a command that stops at the page limit
+with a cursor remaining has totals only so far: `complete` is false, the text says "Total so
+far" and why it stopped, and `--cursor` goes on. An evaluation's requests, made with its own
+key, count apart as `by_evaluation`. When Cloud keeps the window they are windowed too
+(`evaluations_windowed: true`); an older Cloud gives them no times, so they cover every page read
+(`evaluations_windowed: false`). `usage request` shows one request (`X-Cayu-Request-Id`) and its
 settlement, or with `--evidence` its retained evidence.
 
 `usage agent-month` is one Agent's settled requests and cost for one UTC calendar month
