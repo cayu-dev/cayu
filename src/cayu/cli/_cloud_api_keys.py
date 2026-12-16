@@ -5,7 +5,7 @@ without a person signing in. Only a signed-in Organization admin manages them; C
 API key, whatever its scopes. `create` generates the key here, writes it to a new file only its
 owner can read, and sends Cloud only the key's SHA-256 digest, so the key never leaves this
 machine and is never printed. Cloud gives the key the scopes its purpose names (Cayu Cloud's
-`docs/runbooks/api-keys.md`), or those `--scope` names.
+`docs/runbooks/api-keys.md`), or those `--scope` names; `--expires-at` optionally sets when it stops working.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import hashlib
 import os
 import secrets
 import sys
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -28,6 +29,24 @@ SCOPES = ("read", "report", "deploy", "operate", "developer")
 _PATH = "/v1/organization/api-keys"
 #: How every Organization API key begins; a login's token never does.
 API_KEY_PREFIX = "cayu_"
+
+
+#: What an Organization API key's expiry looks like, as Cloud takes it.
+_EXPIRY_FORMAT = (
+    "must be an ISO 8601 date, such as 2027-01-31 (through that day UTC), or a date-time with "
+    "its offset, such as 2027-01-31T18:00:00Z"
+)
+_EXPIRY_RANGE = "must end before 9999-12-31 UTC"
+#: Cloud's refusal of any expiry, from a release that reads expiries but doesn't set them yet.
+_EXPIRY_HELD = (
+    "This Cayu Cloud doesn't allow key expiries yet, so it created no key. Create the key "
+    "without --expires-at, or once the installation runs a newer release."
+)
+#: An older Cloud's refusal of the unknown `expires_at` field.
+_EXPIRY_UNSUPPORTED = (
+    "This Cayu Cloud doesn't know key expiries, so it refused --expires-at and created no key. "
+    "Create the key without --expires-at, or once the installation runs a newer release."
+)
 
 
 class ApiKeyFileError(ValueError):
@@ -72,6 +91,15 @@ def add_api_keys_parser(commands: argparse._SubParsersAction[argparse.ArgumentPa
         type=Path,
         required=True,
         help="Where to write the key; it must not exist yet, unless --retry.",
+    )
+    create.add_argument(
+        "--expires-at",
+        type=_expiry,
+        help=(
+            "When the key stops working: a date, such as 2027-01-31 (through that day UTC), or a "
+            "date-time with its offset, such as 2027-01-31T18:00:00Z. Without it, the key works "
+            "until it is revoked."
+        ),
     )
     create.add_argument(
         "--retry",
@@ -122,6 +150,8 @@ def _create(arguments: argparse.Namespace, *, client: CloudApiClient) -> dict[st
         payload["scopes"] = sorted(set(arguments.scope))
     else:
         payload["purpose"] = arguments.purpose
+    if arguments.expires_at is not None:
+        payload["expires_at"] = arguments.expires_at
     kept = (
         f"The key file {key_file} is kept, because Cloud may have created the key. Run the same "
         "command with --retry to finish, or `cayu cloud api-keys list` to check."
@@ -134,6 +164,14 @@ def _create(arguments: argparse.Namespace, *, client: CloudApiClient) -> dict[st
             # Cloud answered that it refused the key, so it keeps none: a new file goes.
             if not arguments.retry:
                 key_file.unlink(missing_ok=True)
+            if exc.code == "api_key_expiry_held":
+                raise CloudApiError(
+                    exc.category, _EXPIRY_HELD, status_code=status, code=exc.code
+                ) from exc
+            if status == 422 and ("body.expires_at", "extra_forbidden") in exc.rejected_fields:
+                raise CloudApiError(
+                    "api_key_expiry_unsupported", _EXPIRY_UNSUPPORTED, status_code=status
+                ) from exc
             raise
         # The answer was lost, unreadable or a server error, which may follow a kept key.
         raise CloudApiError(
@@ -148,6 +186,32 @@ def _create(arguments: argparse.Namespace, *, client: CloudApiClient) -> dict[st
         print(kept, file=sys.stderr)
         raise
     return {**key, "key_file": str(key_file)}
+
+
+def _expiry(value: str) -> str:
+    """`--expires-at` as Cloud reads it: a date, meaning through that UTC day, or a date-time
+    with its offset, sent in the extended form checked here. Cloud also requires it to be in
+    the future."""
+
+    try:
+        day = date.fromisoformat(value)
+    except ValueError:
+        pass
+    else:
+        if day == date.max:
+            raise argparse.ArgumentTypeError(_EXPIRY_RANGE)
+        return day.isoformat()
+    try:
+        instant = datetime.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(_EXPIRY_FORMAT) from None
+    if instant.tzinfo is None:
+        raise argparse.ArgumentTypeError(_EXPIRY_FORMAT)
+    try:
+        instant.astimezone(UTC)
+    except OverflowError:
+        raise argparse.ArgumentTypeError(_EXPIRY_RANGE) from None
+    return instant.isoformat()
 
 
 def _read_key_file(path: Path) -> str:

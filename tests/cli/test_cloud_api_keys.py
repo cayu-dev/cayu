@@ -263,6 +263,162 @@ def test_create_needs_a_purpose_or_scopes_not_both(
     assert not key_file.exists()
 
 
+@pytest.mark.parametrize(
+    ("expires_at", "sent"),
+    [
+        ("2027-01-31", "2027-01-31"),
+        ("2027-01-31T18:00:00Z", "2027-01-31T18:00:00+00:00"),
+        ("20270131", "2027-01-31"),
+        ("2027-W05-1", "2027-02-01"),
+        ("2027-01-31T18:00:00,5+06:00", "2027-01-31T18:00:00.500000+06:00"),
+    ],
+)
+def test_create_sends_an_expiry(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path, expires_at: str, sent: str
+) -> None:
+    fake = cloud({("POST", _KEYS): httpx.Response(201, json=_key())})
+
+    code, _ = _run(
+        [
+            "create",
+            "--name",
+            "ci",
+            "--purpose",
+            "ci",
+            "--key-file",
+            str(tmp_path / "ci-key"),
+            "--expires-at",
+            expires_at,
+        ],
+        capsys,
+    )
+
+    assert code == 0
+    assert json.loads(fake.requests[0].content)["expires_at"] == sent
+
+
+@pytest.mark.parametrize(
+    "expires_at", ["next week", "2027-01-31T18:00:00", "2027-13-01", "9999-12-31"]
+)
+def test_create_refuses_a_malformed_expiry_before_asking_cloud(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path, expires_at: str
+) -> None:
+    fake = cloud({})
+    key_file = tmp_path / "ci-key"
+
+    code, output = _run(
+        [
+            "create",
+            "--name",
+            "ci",
+            "--purpose",
+            "ci",
+            "--key-file",
+            str(key_file),
+            "--expires-at",
+            expires_at,
+        ],
+        capsys,
+    )
+
+    assert code == 2
+    assert output["error"]["category"] == "invalid_input"
+    assert "--expires-at" in output["error"]["message"]
+    assert fake.requests == []
+    assert not key_file.exists()
+
+
+@pytest.mark.parametrize(
+    ("code_name", "message", "shown"),
+    [
+        (
+            "api_key_expiry_held",
+            "Cloud sets an API key's expiry from its next release.",
+            "doesn't allow key expiries yet",
+        ),
+        (
+            "api_key_invalid",
+            "An API key's expiry must be in the future.",
+            "An API key's expiry must be in the future.",
+        ),
+    ],
+)
+def test_cloud_refusing_an_expiry_is_reported_cleanly(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    code_name: str,
+    message: str,
+    shown: str,
+) -> None:
+    cloud(
+        {
+            ("POST", _KEYS): httpx.Response(
+                422, json={"detail": {"code": code_name, "message": message}}
+            )
+        }
+    )
+    key_file = tmp_path / "ci-key"
+
+    code = main(
+        [
+            "cloud",
+            "api-keys",
+            "create",
+            "--name",
+            "ci",
+            "--purpose",
+            "ci",
+            "--key-file",
+            str(key_file),
+            "--expires-at",
+            "2027-01-31",
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert code == 2
+    output = json.loads(captured.out)
+    assert output["error"]["code"] == code_name
+    assert shown in output["error"]["message"]
+    assert "Traceback" not in captured.out + captured.err
+    assert not key_file.exists()
+
+
+def test_a_cloud_without_expiries_refuses_one_cleanly(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    # A Cloud from before key expiries forbids the field it doesn't know.
+    unknown = {
+        "type": "extra_forbidden",
+        "loc": ["body", "expires_at"],
+        "msg": "Extra inputs are not permitted",
+        "input": "2027-01-31",
+    }
+    cloud({("POST", _KEYS): httpx.Response(422, json={"detail": [unknown]})})
+    key_file = tmp_path / "ci-key"
+
+    code, output = _run(
+        [
+            "create",
+            "--name",
+            "ci",
+            "--purpose",
+            "ci",
+            "--key-file",
+            str(key_file),
+            "--expires-at",
+            "2027-01-31",
+        ],
+        capsys,
+    )
+
+    assert code != 0
+    assert output["error"]["category"] == "api_key_expiry_unsupported"
+    assert "doesn't know key expiries" in output["error"]["message"]
+    assert not key_file.exists()
+
+
 def test_list_and_revoke(cloud, capsys: pytest.CaptureFixture[str]) -> None:
     fake = cloud(
         {

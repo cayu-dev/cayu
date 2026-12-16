@@ -311,6 +311,10 @@ _REPORTED_API_REFUSALS = frozenset(
         # Organization, or its people can't be read right now.
         (422, "person_unknown"),
         (503, "organization_people_unavailable"),
+        # `cayu cloud api-keys create`: a key Cloud refused (its message says why), or an
+        # --expires-at the installation doesn't set yet.
+        (422, "api_key_expiry_held"),
+        (422, "api_key_invalid"),
         # `cayu cloud connections`: why Cloud refused a connection or a binding.
         (404, "agent_not_found"),
         (404, "connection_not_found"),

@@ -3440,9 +3440,17 @@ answer is lost, unreadable or a server error, Cloud may have kept the key, so th
 run the same command with `--retry`, which sends the key in `--key-file` again and gets the key
 Cloud kept (or keeps it now), or check with `cayu cloud api-keys list`.
 
+`--expires-at` sets when the key stops working: a date, such as `2027-01-31`, means through that
+day UTC, and a date-time needs its offset, such as `2027-01-31T18:00:00Z`. It must be in the
+future; without it, the key works until it is revoked. The CLI refuses a malformed one before
+asking Cloud. A Cayu Cloud installation that doesn't set expiries yet refuses any with
+`api_key_expiry_held`, and an older one that doesn't know them with
+`api_key_expiry_unsupported`; either creates no key.
+
 To rotate a key, create its replacement, move its holder to the new key file, then revoke the
 old key. A revoked key stops working at once and stays listed as inactive. The results report
-each key's `id`, `name`, `scopes`, `active` and `created_at`, never the key.
+each key's `id`, `name`, `scopes`, `active` and `created_at`, and, from a Cayu Cloud that
+records them, `issued_by`, `expires_at` and `last_used_on`; never the key.
 
 ## Gateway keys, models, limits and usage
 
