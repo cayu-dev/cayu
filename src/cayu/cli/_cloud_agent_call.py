@@ -25,8 +25,9 @@ import re
 import sys
 import time
 from collections.abc import Mapping
+from contextlib import ExitStack
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, BinaryIO
 from urllib.parse import quote, unquote, urlsplit
 
 import httpx
@@ -103,6 +104,8 @@ def add_agent_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
             "opens a two-minute sign-in for you on that one Agent, which the call carries; it is "
             "kept beside your login and reused by later calls until it ends, and ended on "
             "`cayu cloud logout`. Prints the Agent's answer; exits 1 when it isn't a success. "
+            "--json sends a JSON body; --file and --form send a form instead, such as to an "
+            "upload route, each file read from disk as it is sent. "
             "With --batch, reads one request per line from standard input and prints one JSON "
             "answer per line. Needs a person's sign-in (`cayu cloud login`), not an API key, "
             'and an Agent on Cloud sign-in (`[sign_in] mode = "cloud"` in its cayu-cloud.toml).'
@@ -126,6 +129,31 @@ def add_agent_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
         help="A JSON request body, or @FILE to read it from a file.",
     )
     call.add_argument(
+        "--file",
+        dest="files",
+        action="append",
+        type=_file_part,
+        default=[],
+        metavar="FIELD=PATH",
+        help=(
+            "Send the file at PATH as the form part FIELD, read from disk as it is sent, with "
+            "its file name and a content type guessed from that name "
+            "(application/octet-stream when it says nothing). Repeat it for several. "
+            "Sends a multipart/form-data body; not with --json."
+        ),
+    )
+    call.add_argument(
+        "--form",
+        action="append",
+        type=_form_field,
+        default=[],
+        metavar="NAME=VALUE",
+        help=(
+            "A plain form field beside the --file parts. Repeat it for several. Not with --json; "
+            "without --file the form is sent URL-encoded, as a browser sends one."
+        ),
+    )
+    call.add_argument(
         "--timeout-seconds",
         # Its own dest: `cayu cloud --timeout-seconds` bounds the Cloud API requests.
         dest="call_timeout_seconds",
@@ -147,7 +175,7 @@ def add_agent_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
         action="store_true",
         help="Print the JSON envelope (status, content type and answer) instead of the answer.",
     )
-    call.set_defaults(_cloud_render=render_call)
+    call.set_defaults(_cloud_render=render_call, _cloud_preflight=_preflight_call)
     from cayu.cli._cloud_agent_routes import add_routes_parser
 
     add_routes_parser(actions)
@@ -186,6 +214,80 @@ def _path(value: str) -> str:
     return value
 
 
+def _file_part(value: str) -> tuple[str, Path]:
+    """``FIELD=PATH``: a regular file this user can read, checked before anything is sent."""
+
+    field, separator, raw = value.partition("=")
+    if not separator or not field or not raw:
+        raise argparse.ArgumentTypeError("must be FIELD=PATH, such as file=./report.pdf")
+    path = Path(raw)
+    try:
+        if not path.is_file():
+            raise argparse.ArgumentTypeError(f"{raw} isn't a regular file")
+        with path.open("rb"):
+            pass
+    except OSError as exc:
+        raise argparse.ArgumentTypeError(f"{raw} can't be read ({exc.strerror})") from None
+    return field, path
+
+
+def _form_field(value: str) -> tuple[str, str]:
+    name, separator, field = value.partition("=")
+    if not separator or not name:
+        raise argparse.ArgumentTypeError("must be NAME=VALUE, such as title=March")
+    return name, field
+
+
+def _preflight_call(arguments: argparse.Namespace) -> None:
+    """Refuse a form beside a JSON body, in a batch, or on a method that sends no body,
+    before anything is sent to Cloud or the Agent."""
+
+    if not (arguments.files or arguments.form):
+        return
+    if arguments.body is not None:
+        raise ValueError(
+            "--json sends a JSON body, and --file and --form send a form: give one or the other."
+        )
+    if arguments.batch:
+        raise ValueError("--batch reads each request from standard input; give no other.")
+    if arguments.method in _BODYLESS:
+        raise ValueError(f"{arguments.method} sends no body; leave out --file and --form.")
+
+
+class _Form:
+    """A form body: the plain fields, then each file part, read from disk as it is sent.
+
+    Each send opens the files again, so a request sent once more after the router refused the
+    sign-in carries them whole. httpx streams each file in chunks with its length known up
+    front, and guesses a part's content type from its file name (``mimetypes``).
+    """
+
+    def __init__(self, fields: list[tuple[str, str]], files: list[tuple[str, Path]]) -> None:
+        self.fields = fields
+        self.files = files
+
+    def __repr__(self) -> str:
+        # Names only, never what is sent.
+        return f"_Form(fields={[name for name, _ in self.fields]!r}, files={self.files!r})"
+
+    def request(
+        self, opened: ExitStack
+    ) -> tuple[dict[str, list[str]], list[tuple[str, tuple[str, BinaryIO]]]]:
+        """The ``data`` and ``files`` of an httpx request, with the files open in ``opened``."""
+
+        data: dict[str, list[str]] = {}
+        for name, value in self.fields:
+            data.setdefault(name, []).append(value)
+        files: list[tuple[str, tuple[str, BinaryIO]]] = []
+        for field, path in self.files:
+            try:
+                handle = opened.enter_context(path.open("rb"))
+            except OSError as exc:
+                raise ValueError(f"--file couldn't read {path} ({exc.strerror}).") from None
+            files.append((field, (path.name, handle)))
+        return data, files
+
+
 def _timeout(value: str) -> float:
     try:
         seconds = float(value)
@@ -211,7 +313,11 @@ def agent_command(
         return _batch(arguments, client=client, application_id=application_id)
     if arguments.method is None or arguments.path is None:
         raise ValueError("Give METHOD and PATH, or --batch to read requests from standard input.")
-    body = _body(arguments.method, arguments.body)
+    body = (
+        _Form(arguments.form, arguments.files)
+        if arguments.files or arguments.form
+        else _body(arguments.method, arguments.body)
+    )
     sign_in = _KeptSignIn(client, application_id)
     try:
         with _agent_http(arguments) as http:
@@ -421,19 +527,28 @@ def _call(
     *,
     method: str,
     path: str,
-    body: bytes | None,
+    body: bytes | _Form | None,
     refusable: bool = False,
 ) -> dict[str, Any]:
     """The Agent's answer; with ``refusable``, raises ``_SignInRefused`` when the router refused
     the session instead of sending the request on."""
 
     headers = {"Accept": "application/json, text/plain;q=0.9, */*;q=0.1", "Cookie": session.cookie}
-    if body is not None:
+    if isinstance(body, bytes):
         headers["Content-Type"] = "application/json"
     request_name = f"{method} {path.split('?', 1)[0]}"
     try:
-        with http.stream(method, session.url + path, headers=headers, content=body) as response:
-            content = _read_bounded(response)
+        with ExitStack() as opened:
+            # A form sets its own Content-Type, with the multipart boundary.
+            if isinstance(body, _Form):
+                data, files = body.request(opened)
+                stream = http.stream(
+                    method, session.url + path, headers=headers, data=data, files=files
+                )
+            else:
+                stream = http.stream(method, session.url + path, headers=headers, content=body)
+            with stream as response:
+                content = _read_bounded(response)
     except httpx.RequestError as exc:
         raise CloudApiError(
             "agent_unreachable",
@@ -575,7 +690,7 @@ class _KeptSignIn:
         return f"_KeptSignIn({self._session!r})"
 
     def send(
-        self, http: httpx.Client, *, method: str, path: str, body: bytes | None
+        self, http: httpx.Client, *, method: str, path: str, body: bytes | _Form | None
     ) -> tuple[dict[str, Any], str]:
         """The Agent's answer to one request, and the role it was sent with."""
 

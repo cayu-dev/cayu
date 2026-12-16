@@ -177,6 +177,38 @@ def test_a_sign_in_the_router_refuses_is_forgotten_and_the_call_sent_again(
     assert _kept(tmp_path)["sign_ins"]["org-a/my-agent"]["session"] == _SECOND
 
 
+def test_a_form_the_router_refused_is_sent_again_whole(agent, tmp_path: Path) -> None:
+    def router(request: httpx.Request) -> httpx.Response:
+        if _FIRST in request.headers["cookie"]:
+            return httpx.Response(401, headers={"X-Cayu-Sign-In": "required"})
+        return httpx.Response(201, json={"run": 7})
+
+    fake = agent(router)
+    upload = tmp_path / "upload.txt"
+    upload.write_bytes(b"example upload")
+
+    code = main(
+        [
+            "cloud",
+            "agent",
+            "call",
+            "--application",
+            "my-agent",
+            "POST",
+            "/app/runs",
+            "--file",
+            f"file={upload}",
+        ]
+    )
+
+    assert code == 0
+    refused, sent = _at(fake, "/app/runs")
+    # Each send opens the file again, so the second carries it from its start.
+    for request in (refused, sent):
+        assert request.content.count(b"\r\n\r\nexample upload\r\n") == 1
+        assert int(request.headers["content-length"]) == len(request.content)
+
+
 def test_a_person_taken_off_the_agent_gets_cloud_s_refusal_and_nothing_stays_kept(
     agent, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:

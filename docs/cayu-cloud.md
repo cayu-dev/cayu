@@ -2961,6 +2961,21 @@ prints the status, content type and answer as JSON instead. `--json` takes a JSO
 the Agent's address with any query; another host, a `.` or `..` segment and the router's own
 `/.cayu/` paths are refused.
 
+`--file FIELD=PATH` sends a file to a route that takes an upload, as the form part `FIELD`,
+and `--form NAME=VALUE` a plain field beside it; repeat either for several. The body is then
+`multipart/form-data`, each part with its file name and a content type guessed from that name
+by Python's `mimetypes` (`application/octet-stream` when the name says nothing). The file is
+read from disk as it is sent, never whole into memory. Without `--file`, `--form` fields go
+URL-encoded, as a browser sends a form with no file. A form and `--json` can't be given
+together, nor with `--batch` or `GET` and `HEAD`. `PATH` must be a regular file you can read,
+checked before anything is sent. The command sets no size limit of its own: a limit in front
+of the Agent or in the Agent's route answers as it would to a browser, such as `413`, and the
+command prints that answer and exits 1:
+
+```console
+cayu cloud agent call --application my-agent POST /app/documents --file file=./march.pdf --form title=March
+```
+
 It needs a person's sign-in (`cayu cloud login`): an Organization API key acts for the
 Organization, not as a person, and Cloud refuses it (`person_required`). The Agent must
 use Cloud sign-in (`[sign_in] mode = "cloud"`, [sign-in and home page](#sign-in-and-home-page));
