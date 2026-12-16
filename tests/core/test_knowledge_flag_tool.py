@@ -199,9 +199,15 @@ def _recall_policy() -> AutomaticRecallContextPolicy:
     )
 
 
-def _app(knowledge, notices, script: Script, tool: FlagKnowledgeTool, *, recall=False, clock=None):
+def _app(
+    knowledge, notices, script: Script, tool: FlagKnowledgeTool, *, recall=False, clock=None, **app
+):
     app = CayuApp(
-        enable_logging=False, notice_store=notices, request_footprint=_FOOTPRINT, clock=clock
+        enable_logging=False,
+        notice_store=notices,
+        request_footprint=_FOOTPRINT,
+        clock=clock,
+        **app,
     )
     app.register_provider(ScriptedModelProvider(response_factory=script), default=True)
     app.register_environment(
@@ -447,6 +453,41 @@ async def test_the_correction_replaces_the_entry_only_under_the_applications_rul
         ) is (None)
         detail = await knowledge_flag_detail(notices, _loader(knowledge), WINDOW.entry_id)
         assert detail is not None and detail["flags"][0]["state"] == "resolved"
+    finally:
+        await app.aclose()
+
+
+@pytest.mark.parametrize("change", ["archive", "correct"])
+async def test_an_agents_archive_or_correction_resolves_the_question_through_the_app(
+    change, monkeypatch
+) -> None:
+    from cayu.knowledge.checks import RECHECK_CANNOT_TELL_REASON
+    from cayu.knowledge.flags import knowledge_flag_key
+
+    knowledge, notices, script = InMemoryKnowledgeStore(), InMemoryNoticeStore(), Script()
+    entry = KnowledgeEntry(id=WINDOW.entry_id, namespace=NAMESPACE, text=_OLD)
+    await knowledge.create_entry(entry, access_scope=SCOPE)
+    await raise_knowledge_flag(notices, WINDOW, RECHECK_CANNOT_TELL_REASON, "Asked")
+    policy = Policy(KnowledgeActivationDisposition.ACTIVATE)
+    grant = {"correct_directly": True, "governance": _AUTOMATIC, "activation_policy": policy}
+    tool = FlagKnowledgeTool(**({"allow_archive": True} if change == "archive" else grant))
+    checks = KnowledgeChecks(ask_on_cannot_tell=True)
+    app = _app(knowledge, notices, script, tool, knowledge_checks=checks)
+    resolved, resolve = [], app.resolve_notice
+
+    async def through_app(key):
+        resolved.append(key)
+        return await resolve(key)
+
+    monkeypatch.setattr(app, "resolve_notice", through_app)
+    try:
+        call = _flag(archive=True) if change == "archive" else _flag(corrected_text=_NEW)
+        _, changed = await _session(app, script, "told", [_SEARCH, call])
+        assert (changed.structured or {}).get("archived") is True or (
+            (changed.structured or {}).get("correction") == "applied"
+        )
+        asked = knowledge_flag_key(WINDOW, RECHECK_CANNOT_TELL_REASON)
+        assert asked in resolved and (await notices.get_notice(asked)).status == "resolved"
     finally:
         await app.aclose()
 

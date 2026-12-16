@@ -765,3 +765,75 @@ def test_an_edit_that_keeps_the_text_waits_for_an_open_flag():
             json={"text": "Ships in red.", "kind": "policy", "expected_revision": 1},
         )
         assert rewritten.status_code == 200, rewritten.text
+
+
+@pytest.mark.parametrize("path", ["revise", "retire", "retire reviewed", "approve", "inbox", "off"])
+def test_a_change_resolves_the_question_on_the_revision_it_leaves_through_the_app(
+    path, monkeypatch
+):
+    from cayu.knowledge.checks import (
+        RECHECK_CANNOT_TELL_REASON,
+        KnowledgeChecks,
+        KnowledgeCorrection,
+        scoped_knowledge_reader,
+    )
+    from cayu.knowledge.corrections import knowledge_correction_id, propose_knowledge_correction
+    from cayu.knowledge.flags import knowledge_flag_key
+    from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
+
+    notices = InMemoryNoticeStore()
+    store = InMemoryKnowledgeStore(access_scope=_SCOPE)
+    app = CayuApp(
+        knowledge_store=store,
+        knowledge_access_scope=_SCOPE,
+        notice_store=notices,
+        knowledge_checks=KnowledgeChecks(ask_on_cannot_tell=path != "off"),
+        enable_logging=False,
+    )
+    resolved, resolve = [], app.resolve_notice
+
+    async def through_app(key):
+        resolved.append(key)
+        return await resolve(key)
+
+    monkeypatch.setattr(app, "resolve_notice", through_app)
+    with TestClient(create_server(app, config=ServerConfig.local_development())) as client:
+        entry = _add(client, "Refunds use compute_refund.", "Refunds")
+        ref = KnowledgeRevisionRef(entry_id=entry, revision=1)
+        _flag(notices, entry, 1, RECHECK_CANNOT_TELL_REASON, "Asked")
+        _flag(notices, entry, 1, "function_renamed", "Names a renamed function")
+        asyncio.run(
+            propose_knowledge_correction(
+                scoped_knowledge_reader(store, _SCOPE),
+                asyncio.run(store.get_entry(entry, access_scope=_SCOPE)),
+                KnowledgeCorrection(text="Refunds use calculate_refund."),
+                reason="function_renamed",
+                check_id="function-names",
+                evidence=KnowledgeContradictionEvidence(source="code-index", summary="Renamed."),
+                at=datetime.now(UTC),
+            )
+        )
+        proposal = knowledge_correction_id(ref, "function_renamed")
+        if path in ("revise", "off"):
+            edit = {"text": "Refunds use calculate_refund.", "expected_revision": 1}
+            done = client.post(f"/api/knowledge/{entry}/revise", json=edit)
+        elif path.startswith("retire"):
+            body = {"reason": "Gone."} if path == "retire reviewed" else {"expected_revision": 1}
+            done = client.post(f"/api/knowledge/{entry}/retire", json=body)
+        elif path == "approve":
+            done = client.post(
+                f"/api/knowledge/{proposal}/approve", headers={"Idempotency-Key": "k"}
+            )
+        else:
+            (item,) = client.get("/api/inbox", params={"kind": "knowledge"}).json()["items"]
+            done = client.post(f"/api/inbox/{item['id']}/settle", json={"decision": "keep"})
+        assert done.status_code == 200, done.text
+
+        def status(reason):
+            return asyncio.run(notices.get_notice(knowledge_flag_key(ref, reason))).status
+
+        asked = knowledge_flag_key(ref, RECHECK_CANNOT_TELL_REASON)
+        # Off: nothing is read or resolved here; the flag maintenance pass settles it.
+        assert resolved == ([] if path == "off" else [asked])
+        assert status(RECHECK_CANNOT_TELL_REASON) == ("open" if path == "off" else "resolved")
+        assert status("function_renamed") == "open"

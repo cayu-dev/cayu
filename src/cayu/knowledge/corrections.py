@@ -438,8 +438,14 @@ async def _apply(
     title: str | None,
     author: KnowledgeCorrectionAuthor,
 ) -> bool:
+    from cayu.knowledge._cannot_tell_flags import cannot_tell_settlement
     from cayu.knowledge._flag_settlement import KnowledgeSettlementRefused, revise_knowledge_entry
+    from cayu.knowledge.checks import current_knowledge_checks
 
+    # Where the checks bound here ask people (at use, and the knowledge tools): the
+    # question about the revision this replaces is resolved there. Unbound (a scheduled
+    # pass), that pass settles it.
+    bound = current_knowledge_checks()
     record = _applied_record(
         entry,
         correction,
@@ -461,6 +467,9 @@ async def _apply(
             by=f"{KNOWLEDGE_CORRECTION_AUTHOR_PREFIX}{check_id}",
             basis=_dated_basis(correction, at),
             correction=record,
+            settle=None
+            if bound is None
+            else cannot_tell_settlement(bound.notices, bound.writer, bound.checks),
         )
     except KnowledgeSettlementRefused as refused:
         _LOG.info(

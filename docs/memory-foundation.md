@@ -1703,11 +1703,14 @@ this review to wait for their answer (several may go in one call), then read the
 again: " and a review, nothing of the flag's text. That holds on every use whose bound
 checks have the notice store holding the flag (the use whose recheck raised it while
 the use waited, one racing it, later ones), in the knowledge tools and automatic recall,
-checking or showing flags or not (with neither, that store is read for it, once). A
-revision no check judged in a use (held, timed out, no free slot, can't tell) has its
-flags read again once the checks are done, one more bounded read, so a question another
-use asked meanwhile withholds it too; one this use judged still correct is shown on that
-judgement, and so is one whose question is asked after the use read its flags. Without
+checking or showing flags or not. Before offering a wait, the use checks that the entry
+is still active at that revision. Without an entry reader it checks the open flags again
+in the notice store. An unresolved notice alone can still offer a wait on an old revision.
+If the last read fails, the text stays withheld without a wait. A revision no check judged
+in a use (held, timed out, no free slot, can't tell) has its flags read again once the
+checks finish. That bounded read also catches a question another use asked meanwhile.
+A revision this use judged still correct is shown on that judgement, and so is one whose
+question is asked after the use read its flags. Without
 bound checks or their notice store, nothing is withheld, and a use that cannot read
 that store shows the revision as the rest of the use decides. A person's answer ends it
 at once; after the window the revision shows as `unchecked` says. So one question holds
@@ -1733,9 +1736,31 @@ replaced it. Workers find that on their reclaim cadence (`reclaim_every_s`, 60 s
 by default), and an app that acknowledges or resolves the flag itself starts the wake
 at once in its own process (one background sweep at a time; other notices start none).
 Either way it is the wake the deadline would deliver, with the same result, and reads
-one notice per question asked, again just before it wakes. Editing or retiring the entry doesn't settle the old
-revision's question by itself; the session wakes once the flag maintenance pass resolves
-it. The window is judged by the app's clock, the one wakes are due by: the registry
+one notice per question asked, again just before it wakes.
+Editing the entry, retiring it, or keeping a correction of it resolves the old revision's
+question as soon as the change is stored (one notice read, a write only when there is a
+question; acknowledged ones too, as the flag maintenance pass does). The server's edit,
+retire and keep routes resolve it through the app, and so do a check's or the model's
+correction and the model's archive where the app's checks are bound. The app starts an
+early wake for a session already asleep. The revision is checked when the wait is offered.
+If the change lands after the offer and the session starts waiting after the app's sweep,
+the next worker reconciliation finds the settled question. A local `cayu knowledge edit`
+also relies on that reconciliation. The flag maintenance pass still settles questions
+left by a scheduled correction, a maintenance decision, deletion, pruning or a failed
+resolve. A failed resolve never fails the change.
+
+A recheck may finish after the entry changed. Before asking, both a check at use and
+the flag maintenance pass read the current revision. They check again after writing
+the question. If the edit or retirement missed the write, the publisher resolves the
+question through the same writer. The entry and the notice can live in separate stores,
+so a reader of raw notices can see the write before that second check. If the publisher
+stops between them, the maintenance pass can still settle the old question.
+If the publisher is cancelled during the write or the follow-up check, it gives the
+remaining check and settlement one flag lookup window
+(`DEFAULT_KNOWLEDGE_FLAG_LOOKUP_SECONDS`). A failure or timeout there leaves any
+unresolved question for maintenance and the cancellation still reaches the caller.
+
+The window is judged by the app's clock, the one wakes are due by: the registry
 takes it when the app does, and an app refuses a registry with another clock. The tool
 has `sleep_until`'s requirements
 ([task scheduling](task-scheduling.md#let-an-agent-sleep-and-continue-later)), and evals
@@ -1749,6 +1774,9 @@ whatever the setting, so a pass resolves the flag only once the revision is edit
 retired or deleted. Nothing else settles it: not a pass covering the entry, not a later
 still-correct verdict, not turning the option off, and not removing, exempting or
 narrowing the recheck. A later wrong verdict raises its own flag as before.
+Besides the pass, with `ask_on_cannot_tell` on, editing or retiring the entry resolves it
+at once (see `ask_wait` above). With it off the server's routes leave an old open flag to
+the pass, while `cayu knowledge edit` on a local store, which can't tell, still resolves it.
 
 Only the current revision is ever checked. An older revision the model asks
 `read_knowledge` for counts as can't tell when a check would judge it (worked out on that

@@ -9,6 +9,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import StringConstraints, ValidationError
 
+from cayu.knowledge._cannot_tell_flags import cannot_tell_settlement
 from cayu.knowledge._flag_views import knowledge_check_standing
 from cayu.knowledge._list_text import fit_texts
 from cayu.knowledge._retrieval_results import _truncate_text_to_bytes as truncate_text_to_bytes
@@ -28,6 +29,7 @@ from cayu.knowledge.records import (
     KnowledgeConfirmation,
     KnowledgeEntry,
     KnowledgeRevisionConflict,
+    KnowledgeRevisionRef,
     KnowledgeStatus,
     current_knowledge_validity,
     knowledge_confirmer_json,
@@ -64,7 +66,7 @@ from cayu.sessions.event_queries import EventQueryResultTooLarge
 from cayu.sessions.inspection import SessionInspectionIdentity
 from cayu.sessions.knowledge_usage import retained_knowledge_usage
 from cayu.storage._knowledge_rejection import KnowledgeReviewMaterialTooLarge
-from cayu.storage.knowledge_review import DEFAULT_KNOWLEDGE_CLUSTER_ENTRIES
+from cayu.storage.knowledge_review import DEFAULT_KNOWLEDGE_CLUSTER_ENTRIES, KnowledgeCorrectionKept
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
@@ -753,6 +755,8 @@ def register_kept_knowledge(
         With a ``reason`` or an ``Idempotency-Key`` the retirement records its reviewer and
         reason on the archived revision, and a retry under the same key replays it.
         """
+        # Once archived, the question a recheck that couldn't tell asked about the
+        # retired revision is resolved through the app (``cannot_tell_settlement``).
 
         from cayu.server.routes import _knowledge_reviewer_attribution
 
@@ -791,6 +795,7 @@ def register_kept_knowledge(
                     reason=app.redact_json(body.reason),
                     annotations=annotations,
                 )
+                await settle_question(app, entry.id, revision)
                 return {
                     "entry_id": entry_id,
                     "revision": archived.entry.revision,
@@ -811,6 +816,7 @@ def register_kept_knowledge(
                 expected_namespace=owner.namespace,
                 expected_labels=owner.labels,
             )
+            await settle_question(app, entry.id, entry.revision)
             return {"entry_id": entry_id, "revision": retired.revision, "status": "archived"}
         except NotImplementedError:
             raise HTTPException(501, "This store does not support knowledge retirement.") from None
@@ -833,6 +839,23 @@ def register_kept_knowledge(
             raise HTTPException(
                 409, "Knowledge retirement conflicts with its current revision or scope."
             ) from None
+
+
+async def settle_question(app: CayuApp, entry_id: str, revision: int) -> None:
+    """Resolve the question a recheck that couldn't tell asked about ``revision``, which
+    its entry has just left, through the app (``cannot_tell_settlement``)."""
+
+    settle = cannot_tell_settlement(app.notice_store, app, app.knowledge_checks)
+    if settle is not None:
+        await settle(KnowledgeRevisionRef(entry_id=entry_id, revision=revision))
+
+
+async def settle_kept_correction(app: CayuApp, kept: object) -> None:
+    """After a person's keep: when it applied a proposed correction, ``settle_question``
+    for the revision the correction replaced, the one before the revision it became."""
+
+    if isinstance(kept, KnowledgeCorrectionKept):
+        await settle_question(app, kept.entry.id, kept.entry.revision - 1)
 
 
 def serialize_knowledge_validity(

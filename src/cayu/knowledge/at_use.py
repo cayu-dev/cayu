@@ -61,7 +61,7 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any
 
-from cayu.knowledge._cannot_tell_flags import RECHECK_CANNOT_TELL_REASON
+from cayu.knowledge._cannot_tell_flags import RECHECK_CANNOT_TELL_REASON, reviewable
 from cayu.knowledge._flag_views import PERSON_CONFIRMED_REASON
 from cayu.knowledge._review_wait import (
     KNOWLEDGE_REVIEW_PREFIX,
@@ -596,8 +596,12 @@ async def knowledge_use_notes(
         wrong=MappingProxyType(wrong),
     )
     asked = [verdicts.existing or {}, verdicts.asked]
-    return _awaiting(
-        notes, binding, [*asked, await _asked_since(binding, verdicts, asked, timeout_seconds)]
+    return await _awaiting(
+        notes,
+        binding,
+        [*asked, await _asked_since(binding, verdicts, asked, timeout_seconds)],
+        knowledge,
+        timeout_seconds,
     )
 
 
@@ -652,20 +656,44 @@ async def _asked_without_checks(
         reader = _ReaderScope(reader_scope, knowledge, timeout_seconds)
         shown = await _for_reader(_shown(found), reader, binding.checks.agent_reasons())
         notes = KnowledgeUseNotes(flags=MappingProxyType(shown))
-    return _awaiting(notes, binding, [asked or {}])
+    return await _awaiting(notes, binding, [asked or {}], knowledge, timeout_seconds)
 
 
-def _awaiting(
+async def _awaiting(
     notes: KnowledgeUseNotes,
     binding: KnowledgeCheckBinding,
     flags: list[Mapping[KnowledgeRevisionRef, Iterable[KnowledgeFlag]]],
+    knowledge: Any,
+    timeout_seconds: float,
 ) -> KnowledgeUseNotes:
-    """``notes`` with the revisions a person is asked about withheld, whatever
-    ``unchecked`` says, by the flags already read: nothing more is read."""
-
+    """A flag read before the checks ran may refer to a revision since replaced."""
     if binding.checks.ask_wait is None:
         return notes
     awaiting = awaiting_review(binding.checks, flags)
+    if not awaiting:
+        return notes
+    if knowledge is None:
+        # With checks switched off the caller may supply only the notice store.
+        # Its earlier list may have been settled while we prepared the display.
+        assert binding.notices is not None
+        latest = await _open_flags(binding.notices, list(awaiting), timeout_seconds)
+        if latest is None:
+            return replace(notes, withheld=notes.withheld | frozenset(awaiting))
+        awaiting = awaiting_review(binding.checks, [latest])
+    else:
+        limit = asyncio.Semaphore(binding.checks.max_concurrency)
+
+        async def verify(ref: KnowledgeRevisionRef) -> bool:
+            async with limit:
+                return reviewable(await knowledge.get_entry(ref.entry_id), ref)
+
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                valid = await asyncio.gather(*(verify(ref) for ref in awaiting))
+        except Exception as error:
+            _LOG.warning("Could not verify current knowledge for review: %s", type(error).__name__)
+            return replace(notes, withheld=notes.withheld | frozenset(awaiting))
+        awaiting = {ref: awaiting[ref] for ref, ok in zip(awaiting, valid, strict=True) if ok}
     if not awaiting:
         return notes
     held = frozenset(awaiting)

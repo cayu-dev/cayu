@@ -16,6 +16,8 @@ Agent's API, and settle them through the agent or on a local store:
 A flag on a revision that was edited or archived reads as settled at once; its notice stays
 until whoever raised it resolves it, since each check owns its reason codes. Confirm and edit
 follow the server's rules on a local store too (``cayu.knowledge._flag_settlement``).
+An edit there resolves the question a recheck that couldn't tell asked about the revision
+it leaves (``recheck_cannot_tell``) in the notice store.
 """
 
 from __future__ import annotations
@@ -747,6 +749,7 @@ def _settle_locally(args: argparse.Namespace, body: dict[str, Any]) -> dict[str,
 
     from cayu.cli.session import _redact_sensitive, _safe_error
     from cayu.cli.store_targets import resolve_session_store_target
+    from cayu.knowledge._cannot_tell_flags import cannot_tell_settlement
     from cayu.knowledge._flag_settlement import (
         KnowledgeSettlementRefused,
         confirm_knowledge_entry,
@@ -787,6 +790,9 @@ def _settle_locally(args: argparse.Namespace, body: dict[str, Any]) -> dict[str,
                 access_scope=scope,
                 redact=_redact_sensitive,
                 notices=notices,
+                # No app here: the store is the writer, and a waiting session wakes when
+                # a worker next reconciles its wakes.
+                settle=cannot_tell_settlement(notices),
             )
         finally:
             await notices.close()

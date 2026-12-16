@@ -16,6 +16,10 @@ keeps owning its reason codes. Every route reads through the knowledge review wo
 scope and the inbox access rule, as the kept-knowledge routes do. Confirm and revise share
 their rules with `cayu knowledge confirm|edit` on a local store
 (``cayu.knowledge._flag_settlement``); a flag whose reason a registered check owns names it.
+
+The one exception is the question a recheck that couldn't tell asked
+(``recheck_cannot_tell``): an edit, a retirement or a kept correction resolves it on the
+revision it leaves, through the app, so a session waiting on that question wakes at once.
 """
 
 from __future__ import annotations
@@ -35,6 +39,7 @@ from pydantic import (
 )
 
 from cayu._validation import require_durable_clean_nonblank, require_durable_nonblank
+from cayu.knowledge._cannot_tell_flags import cannot_tell_settlement
 from cayu.knowledge._flag_settlement import (
     KnowledgeSettlementRefusal,
     KnowledgeSettlementRefused,
@@ -364,6 +369,7 @@ def register_knowledge_flags(
                 access_scope=owner.access_scope,
                 redact=app.redact_json,
                 notices=app.notice_store,
+                settle=cannot_tell_settlement(app.notice_store, app, app.knowledge_checks),
             )
         except KnowledgeSettlementRefused as exc:
             raise HTTPException(_REFUSAL_STATUS[exc.kind], str(exc)) from None

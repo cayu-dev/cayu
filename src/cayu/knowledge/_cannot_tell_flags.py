@@ -10,18 +10,27 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Iterable
-from typing import Any
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
-from cayu.knowledge.flag_maintenance import KnowledgeFlagFinding
+from cayu._task_wait import (
+    _consume_detached_task_outcome,
+    await_shielded_task_outcome,
+    restore_task_cancellation_requests,
+)
 from cayu.knowledge.flags import (
     KnowledgeFlag,
     NoticeWriter,
     knowledge_flag_key,
     raise_knowledge_flag,
+    resolve_knowledge_flag,
 )
-from cayu.knowledge.records import KnowledgeRevisionRef
+from cayu.knowledge.records import KnowledgeEntry, KnowledgeRevisionRef, KnowledgeStatus
 from cayu.notices import Notice, NoticeStore
+
+if TYPE_CHECKING:
+    from cayu.knowledge.flag_maintenance import KnowledgeFlagFinding
 
 _LOG = logging.getLogger(__name__)
 
@@ -52,6 +61,8 @@ def asks(checks: Any, check: Any, verdict: Any) -> bool:
 
 
 def cannot_tell_finding(ref: KnowledgeRevisionRef, verdict: Any) -> KnowledgeFlagFinding:
+    from cayu.knowledge.flag_maintenance import KnowledgeFlagFinding
+
     evidence = verdict.evidence
     return KnowledgeFlagFinding(
         ref=ref,
@@ -80,12 +91,102 @@ def _askable(current: Notice | None) -> bool:
     return current is None or (current.status == "resolved" and current.acknowledged_at is None)
 
 
+def reviewable(entry: object, ref: KnowledgeRevisionRef) -> bool:
+    return (
+        isinstance(entry, KnowledgeEntry)
+        and entry.id == ref.entry_id
+        and entry.revision == ref.revision
+        and entry.status is KnowledgeStatus.ACTIVE
+    )
+
+
+async def publish_question(
+    writer: NoticeWriter,
+    finding: KnowledgeFlagFinding,
+    read: Callable[[str], Awaitable[Any]],
+    review: Callable[[str], Awaitable[Any]] | None = None,
+) -> KnowledgeFlag | None:
+    """The knowledge reader and notice writer may be in different stores or processes.
+
+    Skip a verdict already out of date. If the edit's settlement ran before the write
+    committed, the read after it sees the change and settles the question here. A later
+    edit sees the committed question itself. A writer may commit even when cancelled.
+    """
+    ref = finding.ref
+    if not reviewable(await read(ref.entry_id), ref):
+        return None
+
+    async def verify() -> bool:
+        entry = await read(ref.entry_id)
+        if entry is None and review is not None:
+            # A normal reader may lose sight of an entry as soon as it is archived.
+            entry = await review(ref.entry_id)
+        current = reviewable(entry, ref)
+        # An inaccessible entry isn't proof it changed. Don't settle another reader's
+        # question on that evidence. The maintenance pass can also check for deletion.
+        if not current and isinstance(entry, KnowledgeEntry) and entry.id == ref.entry_id:
+            await resolve_knowledge_flag(writer, ref, finding.reason)
+        return current
+
+    async def finish(write_error: BaseException | None = None) -> bool:
+        # Imported here because at_use builds on the checks that ask this question.
+        from cayu.knowledge.at_use import DEFAULT_KNOWLEDGE_FLAG_LOOKUP_SECONDS
+
+        # After cancellation allow one flag lookup window to check and settle the write.
+        # Cancellation can reach the writer first or arrive while we wait for the read.
+        limit = DEFAULT_KNOWLEDGE_FLAG_LOOKUP_SECONDS
+        task = asyncio.create_task(verify())
+        outcome = await await_shielded_task_outcome(
+            task,
+            timeout_s=limit if isinstance(write_error, asyncio.CancelledError) else None,
+            timeout_after_cancellation_s=limit,
+        )
+        if outcome.timed_out:
+            task.cancel()
+            task.add_done_callback(_consume_detached_task_outcome)
+        restore_task_cancellation_requests(
+            outcome.cancellation_requests_consumed, cancellation=outcome.cancellation
+        )
+        if outcome.timed_out or (outcome.error is not None and write_error is not None):
+            _LOG.warning(
+                "The question about %s@%d may need the flag pass to settle it: %s",
+                ref.entry_id,
+                ref.revision,
+                "verification timed out" if outcome.timed_out else type(outcome.error).__name__,
+            )
+        if write_error is not None:
+            return False  # The caller re-raises the original write failure.
+        if outcome.cancellation is not None:
+            raise outcome.cancellation
+        if outcome.error is not None:
+            raise outcome.error
+        return bool(outcome.result)
+
+    try:
+        flag = await raise_knowledge_flag(
+            writer,
+            ref,
+            finding.reason,
+            finding.title,
+            text=finding.flag_text,
+            severity=finding.severity,
+            audience=finding.audience,
+        )
+    except BaseException as error:
+        # A failed write may have committed. Its cancellation or failure must survive
+        # even if the follow-up read fails too.
+        await finish(error)
+        raise
+    return flag if await finish() else None
+
+
 async def ask_about_cannot_tell(
     writer: NoticeWriter | None,
     notices: NoticeStore | None,
     ref: KnowledgeRevisionRef,
     verdict: Any,
     *,
+    knowledge: Any,
     known: Iterable[KnowledgeFlag] | None = None,
 ) -> KnowledgeFlag | None:
     """Ask a person about ``ref`` when :func:`may_ask`, through ``writer`` (the notice
@@ -105,14 +206,11 @@ async def ask_about_cannot_tell(
             return KnowledgeFlag(ref=ref, reason=RECHECK_CANNOT_TELL_REASON, notice=current)
         if not _askable(current):
             return None
-        finding = cannot_tell_finding(ref, verdict)
-        return await raise_knowledge_flag(
+        return await publish_question(
             writer if writer is not None else notices,
-            ref,
-            finding.reason,
-            finding.title,
-            text=finding.text,
-            audience=finding.audience,
+            cannot_tell_finding(ref, verdict),
+            knowledge.get_entry,
+            getattr(knowledge, "get_review_entry", None),
         )
     except asyncio.CancelledError:
         raise
@@ -124,3 +222,44 @@ async def ask_about_cannot_tell(
             type(error).__name__,
         )
         return None
+
+
+@dataclass(frozen=True)
+class CannotTellSettlement:
+    """Resolves the question asked about a revision its entry has just left (a new
+    revision, archived) through ``writer``, as the flag maintenance pass would later: it
+    leaves the inbox, and with the application as the writer a session waiting on it wakes
+    at once. Open and acknowledged flags alike, as the pass resolves both."""
+
+    notices: NoticeStore
+    writer: NoticeWriter
+
+    async def __call__(self, ref: KnowledgeRevisionRef) -> None:
+        """Call once the change is durable. One read, and a write only when there is a
+        question; never raises but for cancellation: the pass settles what this didn't."""
+
+        try:
+            current = await self.notices.get_notice(
+                knowledge_flag_key(ref, RECHECK_CANNOT_TELL_REASON)
+            )
+            if current is not None and current.status != "resolved":
+                await resolve_knowledge_flag(self.writer, ref, RECHECK_CANNOT_TELL_REASON)
+        except Exception as error:
+            _LOG.warning(
+                "The question about %s@%d stays until the flag pass settles it: %s",
+                ref.entry_id,
+                ref.revision,
+                type(error).__name__,
+            )
+
+
+def cannot_tell_settlement(
+    notices: NoticeStore | None, writer: NoticeWriter | None = None, checks: Any = None
+) -> CannotTellSettlement | None:
+    """The settlement for questions kept in ``notices``, or ``None`` when there can be
+    none: no notice store, or ``checks`` that don't ask (``ask_on_cannot_tell``). Without
+    ``checks`` (a local store) each settled revision costs that one read."""
+
+    if notices is None or (checks is not None and not checks.ask_on_cannot_tell):
+        return None
+    return CannotTellSettlement(notices, notices if writer is None else writer)

@@ -736,3 +736,30 @@ def test_an_older_agent_refusing_an_edit_it_cannot_make_says_it_may_be_older(
         assert "may run a Cayu whose `cayu knowledge edit` needs new text" in error["message"]
         current = asyncio.run(app.knowledge_store.get_entry(entry, access_scope=SCOPE))
         assert current is not None and current.revision == 1
+
+
+def test_a_local_edit_resolves_the_question_on_the_revision_it_leaves(
+    database: Path, capsys
+) -> None:
+    from cayu.knowledge.checks import RECHECK_CANNOT_TELL_REASON
+    from cayu.knowledge.flags import knowledge_flag_key
+
+    async def statuses(ask: bool) -> list[str]:
+        notices = SQLiteNoticeStore(database)
+        try:
+            if ask:
+                await raise_knowledge_flag(
+                    notices, _ref("returns"), RECHECK_CANNOT_TELL_REASON, "?"
+                )
+            reasons = (RECHECK_CANNOT_TELL_REASON, "sku_discontinued")
+            keys = [knowledge_flag_key(_ref("returns"), reason) for reason in reasons]
+            return [(await notices.get_notice(key)).status for key in keys]
+        finally:
+            await notices.close()
+
+    assert asyncio.run(statuses(True)) == ["open", "open"]
+    target = ("--revision", "1", "--sqlite", str(database))
+    code, edited = _json(capsys, "edit", "returns", "Returns within 60 days.", *target)
+    assert code == 0, edited
+    # Resolved in the store, which a worker's reconcile reads; the other reason's stays.
+    assert asyncio.run(statuses(False)) == ["resolved", "open"]

@@ -77,7 +77,7 @@ from cayu.server._artifact_query import read_titles
 from cayu.server._inbox_access import PENDING_KINDS, InboxAccessGate
 from cayu.server._inbox_counts import conditional_counts, count_inbox
 from cayu.server._inbox_cursor import InboxCursorSeal
-from cayu.server._kept_knowledge import KNOWLEDGE_REVIEWER_VERSION
+from cayu.server._kept_knowledge import KNOWLEDGE_REVIEWER_VERSION, settle_kept_correction
 from cayu.server._knowledge_preview import INBOX_DETAIL_CHARS, knowledge_excerpt
 from cayu.server.contracts import ApiErrorResponse
 from cayu.server.inbox import (
@@ -1535,7 +1535,7 @@ def inbox_operations(
                 # Keeping a proposed correction edits the entry it corrects.
                 await inbox_gate.require_corrected(auth_context, workflow, locator.entry_id)
                 # A repeated keep by the same reviewer replays the recorded approval.
-                await workflow.keep(
+                kept = await workflow.keep(
                     locator.entry_id,
                     operation_id=_knowledge_operation_id(locator),
                     reviewer_identity=identity,
@@ -1543,6 +1543,7 @@ def inbox_operations(
                     annotations=annotations,
                     expected_revision=locator.revision,
                 )
+                await settle_kept_correction(cayu_app, kept)
             else:
                 dropped = await workflow.reject_reviewed(
                     locator.entry_id,

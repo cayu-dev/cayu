@@ -36,6 +36,7 @@ from typing import Any, Literal, cast
 
 from cayu._resource_access_errors import ResourceAccessDenied
 from cayu._validation import require_clean_nonblank, require_unicode_scalar_text
+from cayu.knowledge._cannot_tell_flags import cannot_tell_settlement
 from cayu.knowledge._flag_settlement import PERSON_CONFIRMED_REASON
 from cayu.knowledge.access import knowledge_not_admitted
 from cayu.knowledge.activation_contracts import (
@@ -490,6 +491,12 @@ class FlagKnowledgeTool(Tool):
             # The revision it is about is no longer current: the change settled it, so it
             # asks no one anything more. It stays, resolved, as the record of why.
             await resolve_knowledge_flag(writer, ref, self._reason)
+        if archived is True and binding is not None:
+            # A published correction resolved the question a recheck asked about the
+            # revision (``revise_knowledge_entry``); an archive resolves it here.
+            settle = cannot_tell_settlement(binding.notices, binding.writer, binding.checks)
+            if settle is not None:
+                await settle(ref)
         return _result(
             ref,
             self._reason,

@@ -46,6 +46,7 @@ from cayu.knowledge.records import (
 from cayu.notices import Notice, NoticeConflict, NoticeStore
 
 if TYPE_CHECKING:
+    from cayu.knowledge._cannot_tell_flags import CannotTellSettlement
     from cayu.knowledge.base import KnowledgeStore
     from cayu.knowledge.checks import KnowledgeChecks
     from cayu.knowledge.scopes import KnowledgeAccessScope
@@ -279,6 +280,7 @@ async def revise_knowledge_entry(
     basis: list[KnowledgeBasisItem] | None = None,
     correction: dict[str, Any] | None = None,
     notices: NoticeStore | None = None,
+    settle: CannotTellSettlement | None = None,
 ) -> dict[str, Any]:
     """Publish the next revision of kept ``entry`` with ``text``, ``title`` and ``kind``
     (each kept as it is when ``None``), fenced to ``expected_revision``. ``metadata`` sets
@@ -301,6 +303,10 @@ async def revise_knowledge_entry(
     An edit without text keeps the current revision's text, chunks and evidence. With
     ``notices`` it is refused while the current revision has an open flag: it would settle
     the flag as edited though the text the flag questions is unchanged.
+
+    ``settle`` (``cannot_tell_settlement``) resolves the question asked about the revision
+    the edit leaves once the new one is stored, a replay's too; a failure there is logged
+    and the edit stands.
     """
 
     patch = _metadata_patch(metadata)
@@ -314,6 +320,8 @@ async def revise_knowledge_entry(
         else _build_revision(entry, text, title, kind)
     )
     if _is_replay(entry, revised, expected_revision, by, patch):
+        if settle is not None:
+            await settle(KnowledgeRevisionRef(entry_id=entry.id, revision=expected_revision))
         return _revision_response(
             entry, previous=expected_revision, replayed=True, redact=redact, patch=patch
         )
@@ -373,6 +381,8 @@ async def revise_knowledge_entry(
         ) from None
     except ValueError as exc:
         raise KnowledgeSettlementRefused("invalid", str(exc).splitlines()[0]) from None
+    if settle is not None:
+        await settle(KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision))
     return _revision_response(
         saved, previous=entry.revision, replayed=False, redact=redact, patch=patch
     )

@@ -49,6 +49,7 @@ from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from cayu._resource_access_errors import ResourceAccessDenied
+from cayu.knowledge._cannot_tell_flags import RECHECK_CANNOT_TELL_REASON, publish_question
 from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.flags import (
     KnowledgeFlag,
@@ -78,7 +79,11 @@ from cayu.knowledge.records import (
     KnowledgeRevisionRef,
     KnowledgeStatus,
 )
-from cayu.knowledge.scopes import KnowledgeAccessDenied, KnowledgeAccessScope
+from cayu.knowledge.scopes import (
+    KnowledgeAccessDenied,
+    KnowledgeAccessScope,
+    knowledge_review_scope,
+)
 from cayu.knowledge.search import KnowledgeListQuery, encode_knowledge_list_cursor
 from cayu.notices import NoticeSeverity, NoticeStore
 
@@ -306,19 +311,29 @@ class KnowledgeFlagMaintenance:
                 incomplete.append(producer.id)
 
         confirmed, rejected, unchecked = await self._route(found, at)
-        raised = [
-            await raise_knowledge_flag(
-                self._writer,
-                f.ref,
-                f.reason,
-                f.title,
-                text=f.flag_text,
-                severity=f.severity,
-                audience=f.audience,
-            )
-            for f in confirmed
-        ]
-        keep = {(f.ref, f.reason) for f in (*confirmed, *unchecked)}
+        raised: list[KnowledgeFlag] = []
+        for f in confirmed:
+            if f.reason == RECHECK_CANNOT_TELL_REASON:
+                question = await publish_question(
+                    self._writer, f, self._entry_state, self._review_entry
+                )
+                if question is None:
+                    rejected.append(f)
+                    continue
+                raised.append(question)
+            else:
+                raised.append(
+                    await raise_knowledge_flag(
+                        self._writer,
+                        f.ref,
+                        f.reason,
+                        f.title,
+                        text=f.flag_text,
+                        severity=f.severity,
+                        audience=f.audience,
+                    )
+                )
+        keep = {(f.ref, f.reason) for f in (*raised, *unchecked)}
         # An incomplete scan vouches for no current revision, not even ones it reached, but
         # a flag on an entry that is gone, or on a revision that is no longer current or
         # active, doesn't depend on what the scan reached: those still settle.
@@ -392,6 +407,11 @@ class KnowledgeFlagMaintenance:
             unchecked=tuple(unchecked),
             incomplete=tuple(incomplete),
             settling_truncated=truncated,
+        )
+
+    async def _review_entry(self, entry_id: str) -> KnowledgeEntry | None:
+        return await self._store.get_entry(
+            entry_id, access_scope=knowledge_review_scope(self._access_scope)
         )
 
     async def _entry_state(self, entry_id: str) -> KnowledgeEntry | None:

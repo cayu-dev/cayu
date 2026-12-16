@@ -3691,6 +3691,7 @@ async def _check_one_at_use(
                         binding.notices,
                         ref,
                         verdict,
+                        knowledge=knowledge,
                         known=None if existing is None else existing.get(ref, ()),
                     )
                     if flag is not None and asked is not None:
@@ -4042,7 +4043,9 @@ async def _record_recheck(
             else:
                 clean = False
                 if asks(checks, check, verdict):
-                    await ask_about_cannot_tell(binding.writer, binding.notices, ref, verdict)
+                    await ask_about_cannot_tell(
+                        binding.writer, binding.notices, ref, verdict, knowledge=knowledge
+                    )
         if any(verdict.correction is not None for _, verdict in wrong):
             # Every flag is raised first, as at a waited use: a correction that is
             # published moves the entry on, and the other verdicts are about the revision

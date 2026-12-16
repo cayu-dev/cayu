@@ -216,6 +216,7 @@ from cayu.server._kept_knowledge import (
     register_kept_knowledge,
     reviewed_decision_entry,
     reviewed_decision_revision,
+    settle_kept_correction,
 )
 from cayu.server._knowledge_additions import register_knowledge_addition
 from cayu.server._knowledge_list_text import TEXT_QUERY, pending_rows, text_page_limit
@@ -9723,6 +9724,7 @@ def create_router(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        await settle_kept_correction(cayu_app, result)
         reason = kept_correction = None
         if isinstance(result, KnowledgeReviewApproval):
             recorded = result.receipt.authority.decision.annotations.get("reason")
