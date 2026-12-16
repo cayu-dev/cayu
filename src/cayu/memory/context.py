@@ -618,7 +618,9 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
             and request.knowledge_store is not None
         )
         marking = self.mark_unrecheckable and request.knowledge_store is not None
-        if not self.show_knowledge_flags and not checking and not marking:
+        # Withholding while a person is asked never depends on showing flags or checking.
+        asking = checks is not None and checks.checks.ask_wait is not None
+        if not self.show_knowledge_flags and not checking and not marking and not asking:
             return NO_KNOWLEDGE_USE_NOTES
         refs = [ref for item in items if (ref := _recalled_knowledge_ref(item)) is not None]
         reader = (
@@ -635,7 +637,7 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
                 show_flags=self.show_knowledge_flags,
                 reader_scope=_knowledge_access_scope(request),
             )
-            if self.show_knowledge_flags or checking
+            if self.show_knowledge_flags or checking or asking
             else NO_KNOWLEDGE_USE_NOTES
         )
         if marking:

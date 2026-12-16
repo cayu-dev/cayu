@@ -21,7 +21,7 @@ from cayu.knowledge.flags import (
     raise_knowledge_flag,
 )
 from cayu.knowledge.records import KnowledgeRevisionRef
-from cayu.notices import NoticeStore
+from cayu.notices import Notice, NoticeStore
 
 _LOG = logging.getLogger(__name__)
 
@@ -73,6 +73,10 @@ async def may_ask(
     if known is not None and any(flag.reason == RECHECK_CANNOT_TELL_REASON for flag in known):
         return False
     current = await notices.get_notice(knowledge_flag_key(ref, RECHECK_CANNOT_TELL_REASON))
+    return _askable(current)
+
+
+def _askable(current: Notice | None) -> bool:
     return current is None or (current.status == "resolved" and current.acknowledged_at is None)
 
 
@@ -85,13 +89,21 @@ async def ask_about_cannot_tell(
     known: Iterable[KnowledgeFlag] | None = None,
 ) -> KnowledgeFlag | None:
     """Ask a person about ``ref`` when :func:`may_ask`, through ``writer`` (the notice
-    store when ``None``); the flag raised, or ``None``. Nothing without a notice store to
-    decide by; a failure is logged. Text and audience are written together."""
+    store when ``None``); the flag raised, or the one already open (as read, nothing
+    written), or ``None``. Nothing without a notice store to decide by; a failure is
+    logged. Text and audience are written together."""
 
     if notices is None:
         return None
     try:
-        if not await may_ask(notices, ref, known):
+        listed = [flag for flag in known or () if flag.reason == RECHECK_CANNOT_TELL_REASON]
+        if listed:
+            return listed[0] if listed[0].status == "open" else None
+        current = await notices.get_notice(knowledge_flag_key(ref, RECHECK_CANNOT_TELL_REASON))
+        if current is not None and current.status == "open":
+            # Asked by another use since this one read its flags: already open.
+            return KnowledgeFlag(ref=ref, reason=RECHECK_CANNOT_TELL_REASON, notice=current)
+        if not _askable(current):
             return None
         finding = cannot_tell_finding(ref, verdict)
         return await raise_knowledge_flag(

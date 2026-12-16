@@ -37,6 +37,16 @@ if TYPE_CHECKING:
     from cayu.tools.targeted_projection import TargetedToolMode
 
 
+def _require_servable(app: CayuApp, tool: Tool) -> None:
+    _session_wakes._require_servable_pause(app, tool)
+    # A wait for knowledge review reads reviews only the app's own checks seal.
+    checks = getattr(tool, "knowledge_review_checks", None)
+    if checks is not None and checks is not app.knowledge_checks:
+        raise ValueError(
+            f"Tool {tool.spec.name!r} must be built with the application's knowledge_checks."
+        )
+
+
 class RegistrationEntrances:
     """Registering an application's agents and providers."""
 
@@ -85,7 +95,7 @@ class RegistrationEntrances:
             registration_site=_registration_site(),
             tools=tools,
             proposal_tools=proposal_tools,
-            pause_check=partial(_session_wakes._require_servable_pause, self),
+            pause_check=partial(_require_servable, self),
             tool_effect_reconcilers=tool_effect_reconcilers,
             mcp_toolsets=mcp_toolsets,
             hosted_tools=hosted_tools,

@@ -272,6 +272,8 @@ worker runs under a task parks that task while it sleeps; return
 subagent sleeps too, and a foreground parent's call waits for it. Rounds that paused
 for approval and task-backed runs without a task worker don't sleep: the call
 returns an error result instead.
+`KnowledgeReviewWaitTool` waits the same way while a person is asked about knowledge
+(`KnowledgeChecks(ask_wait=...)`).
 
 Recurring work fits one of two shapes. A scheduled task that starts a new session
 per run keeps each run small, but a run knows only what earlier runs wrote to

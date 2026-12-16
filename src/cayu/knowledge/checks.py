@@ -100,6 +100,7 @@ import inspect
 import logging
 import random
 import re
+import secrets
 import threading
 from collections import Counter, OrderedDict
 from collections.abc import (
@@ -140,6 +141,7 @@ from cayu.knowledge._confirmation_rules import (
     _knowledge_confirmation,
     _newer_items,
 )
+from cayu.knowledge._review_wait import bind_application
 from cayu.knowledge._store_tokens import STORE_TOKENS
 from cayu.knowledge.access import intersect_scope, runtime_knowledge_operation
 from cayu.knowledge.activation_contracts import (
@@ -577,12 +579,19 @@ def _nothing() -> None:
 
 
 def _refuse_proceeding_withheld(
-    unchecked: KnowledgeUncheckedDisplay, while_rechecking: KnowledgeWhileRechecking
+    unchecked: KnowledgeUncheckedDisplay,
+    while_rechecking: KnowledgeWhileRechecking,
+    ask_wait: timedelta | None = None,
 ) -> None:
     if unchecked == "withhold" and while_rechecking == "proceed":
         raise ValueError(
             "while_rechecking='proceed' shows an entry before any check judged it, which "
             "unchecked='withhold' refuses; choose one."
+        )
+    if ask_wait is not None and while_rechecking == "proceed":
+        raise ValueError(
+            "while_rechecking='proceed' shows an entry before any check judged it, which "
+            "ask_wait refuses while a person is asked; choose one."
         )
 
 
@@ -858,6 +867,11 @@ class KnowledgeChecks:
     model answered says it can't tell: one flag of reason ``RECHECK_CANNOT_TELL_REASON``
     on that revision, never asked again once a person answered it. What the model is shown
     stays ``unchecked``'s. It needs a notice store.
+
+    ``ask_wait`` (unset by default) withholds a revision while that flag is open, for at
+    most this long after it was raised, whatever ``unchecked`` says, and tells the model
+    it may wait for the person (``cayu.tools.knowledge_review_wait``). It needs
+    ``ask_on_cannot_tell``, and is refused with ``while_rechecking="proceed"``.
     """
 
     def __init__(
@@ -882,12 +896,26 @@ class KnowledgeChecks:
         governance: KnowledgeGovernanceConfig | None = None,
         activation_policy: KnowledgeActivationPolicy | None = None,
         ask_on_cannot_tell: bool = False,
+        ask_wait: timedelta | None = None,
     ) -> None:
         if type(at_use) is not bool:
             raise TypeError("at_use must be a bool.")
         if type(ask_on_cannot_tell) is not bool:
             raise TypeError("ask_on_cannot_tell must be a bool.")
         self.ask_on_cannot_tell = ask_on_cannot_tell
+        if ask_wait is not None:
+            # At most as long as sleep_until sleeps by default: the wait is such a sleep.
+            from cayu.tools.sleep_until import DEFAULT_MAX_SLEEP
+
+            if type(ask_wait) is not timedelta or not timedelta(0) < ask_wait <= DEFAULT_MAX_SLEEP:
+                raise ValueError(
+                    f"ask_wait must be a positive timedelta of {DEFAULT_MAX_SLEEP} or less."
+                )
+            if not ask_on_cannot_tell:
+                raise ValueError("ask_wait waits for a person ask_on_cannot_tell asks; set it.")
+            # Seals the reviews this registry hands out, until an app gives it its keyring's.
+            self._review_key, self._review_keyring = secrets.token_bytes(32), False
+        self.ask_wait = ask_wait
         if unchecked not in ("mark", "silent", "withhold"):
             raise ValueError("unchecked must be 'mark', 'silent' or 'withhold'.")
         if wrong not in ("propose", "correct", "withhold"):
@@ -907,7 +935,7 @@ class KnowledgeChecks:
         self.unchecked: KnowledgeUncheckedDisplay = unchecked
         self.wrong: KnowledgeWrongHandling = wrong
         self.while_rechecking = _while_rechecking(while_rechecking)
-        _refuse_proceeding_withheld(unchecked, self.while_rechecking)
+        _refuse_proceeding_withheld(unchecked, self.while_rechecking, ask_wait)
         self.fresh_for: KnowledgeCheckFreshness | None = (
             None if fresh_for is None else _freshness(fresh_for, "fresh_for")
         )
@@ -977,6 +1005,10 @@ class KnowledgeChecks:
         for check in checks:
             self.register(check)
 
+    def _bind_application(self, keyring: Any, clock: Callable[[], datetime] | None) -> None:
+        # The app's seal key and clock for ask_wait (``_review_wait.bind_application``).
+        bind_application(self, keyring, clock)
+
     def register(self, check: KnowledgeCheck) -> KnowledgeCheck:
         """Add ``check``. Ids are unique, and each reason code belongs to one check."""
 
@@ -985,7 +1017,7 @@ class KnowledgeChecks:
         if check.id in self._checks:
             raise ValueError(f"A check with id {check.id!r} is already registered.")
         if check.while_rechecking is not None:
-            _refuse_proceeding_withheld(self.unchecked, check.while_rechecking)
+            _refuse_proceeding_withheld(self.unchecked, check.while_rechecking, self.ask_wait)
         for reason in check.reasons:
             if reason in self._owners:
                 raise ValueError(
@@ -3309,6 +3341,8 @@ class KnowledgeAtUseVerdicts:
     current: dict[KnowledgeRevisionRef, KnowledgeEntry] = field(default_factory=dict)
     #: Revisions shown while a check of them runs on in the background.
     rechecking: set[KnowledgeRevisionRef] = field(default_factory=set)
+    #: The flags this use raised to ask a person (``ask_on_cannot_tell``), by revision.
+    asked: dict[KnowledgeRevisionRef, list[KnowledgeFlag]] = field(default_factory=dict)
 
 
 async def _older_revision_unchecked(
@@ -3381,6 +3415,7 @@ async def _check_one_at_use(
     current: dict[KnowledgeRevisionRef, KnowledgeEntry] | None = None,
     recorder: Any = None,
     rechecking: set[KnowledgeRevisionRef] | None = None,
+    asked: dict[KnowledgeRevisionRef, list[KnowledgeFlag]] | None = None,
 ) -> tuple[list[KnowledgeFlag], bool]:
     """The open flags to show for ``ref`` and whether it counts as not checked.
 
@@ -3651,13 +3686,15 @@ async def _check_one_at_use(
                 # A check that never ran says nothing about the source.
                 news = news or verdict is not _NOT_RUN
                 if asks(checks, check, verdict):
-                    await ask_about_cannot_tell(
+                    flag = await ask_about_cannot_tell(
                         binding.writer,
                         binding.notices,
                         ref,
                         verdict,
                         known=None if existing is None else existing.get(ref, ()),
                     )
+                    if flag is not None and asked is not None:
+                        asked[ref] = [flag]
 
     # Checks a change withheld earlier waits on: due now, whatever would spare them.
     owed = checks._owed_checks(here, ref)
@@ -4145,6 +4182,7 @@ async def check_knowledge_at_use(
                 current=result.current,
                 recorder=knowledge,
                 rechecking=result.rechecking,
+                asked=result.asked,
             )
         except asyncio.CancelledError:
             raise

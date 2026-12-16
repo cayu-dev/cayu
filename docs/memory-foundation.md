@@ -1690,6 +1690,49 @@ repeated can't tell reads the flag and writes nothing. It needs a notice store, 
 covers checks at use (waited for or left running) and the scheduled pass; a change the
 application reports (`recheck_knowledge_on_change`) asks nobody.
 
+`KnowledgeChecks(ask_wait=timedelta(...))`, unset by default, lets the model wait for
+that person. It needs `ask_on_cannot_tell=True`, is refused with
+`while_rechecking="proceed"` (on the registry or a check), and is at most
+`sleep_until`'s default longest sleep (`DEFAULT_MAX_SLEEP`), since the wait is such a sleep.
+A question's window runs from when the notice store stamped its flag raised until
+`ask_wait` later. Within it, while the flag is open, the revision is withheld whatever
+`unchecked` says, as `unchecked="withhold"` lists one, with its open flag beside it
+where flags are shown and a fixed line in place of its text: "Withheld while a person is
+asked whether this still holds. If the await_knowledge_review tool is available, pass it
+this review to wait for their answer (several may go in one call), then read the entry
+again: " and a review, nothing of the flag's text. That holds on every use whose bound
+checks have the notice store holding the flag (the use whose recheck raised it while
+the use waited, one racing it, later ones), in the knowledge tools and automatic recall,
+checking or showing flags or not (with neither, that store is read for it, once). A
+revision no check judged in a use (held, timed out, no free slot, can't tell) has its
+flags read again once the checks are done, one more bounded read, so a question another
+use asked meanwhile withholds it too; one this use judged still correct is shown on that
+judgement, and so is one whose question is asked after the use read its flags. Without
+bound checks or their notice store, nothing is withheld, and a use that cannot read
+that store shows the revision as the rest of the use decides. A person's answer ends it
+at once; after the window the revision shows as `unchecked` says. So one question holds
+a revision back for one window at most. A later can't tell asks again, as a new
+question with a window of its own, only after the flag was resolved without an answer:
+by the application (`resolve_notice`), or by the maintenance pass for a revision that
+stopped being active and became active again.
+
+The model chooses whether to wait: register `KnowledgeReviewWaitTool(app.knowledge_checks)`
+(`await_knowledge_review`, opt-in; registration refuses another registry). A call names
+up to as many reviews as one knowledge tool result lists, and parks the session as
+`sleep_until` does until the latest end among their windows, at most `ask_wait` from the
+call; then the model reads the entries again and sees what became of them. Each review is
+sealed with a key derived from the app's public authority alias keyring (with none, the
+registry's own key, so another process or a restart refuses it), and the tool refuses a
+review it can't verify, so no call waits past a window it was given; rotating the
+keyring's active key refuses earlier reviews, and the model reads the entry again for a
+new one. A model that doesn't wait goes on without the entry: what it is shown never
+depends on calling the tool. This version wakes at the window's end, not when the person
+answers. The window is judged by the app's clock, the one wakes are due by: the registry
+takes it when the app does, and an app refuses a registry with another clock. The tool
+has `sleep_until`'s requirements
+([task scheduling](task-scheduling.md#let-an-agent-sleep-and-continue-later)), and evals
+replay treats an agent with it as it treats one with `sleep_until`.
+
 The flag asks a person, and only a person or a new revision answers it. Any
 acknowledgement, from the inbox or by confirming the entry (`cayu knowledge confirm`,
 which acknowledges the revision's open flags), stands for that revision. Check

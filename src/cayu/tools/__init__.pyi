@@ -196,6 +196,7 @@ from cayu.tools.knowledge import RememberKnowledgeTool as RememberKnowledgeTool
 from cayu.tools.knowledge import SearchKnowledgeTool as SearchKnowledgeTool
 from cayu.tools.knowledge_flagging import FlagKnowledgeTool as FlagKnowledgeTool
 from cayu.tools.knowledge_lookup import FindKnowledgeTool as FindKnowledgeTool
+from cayu.tools.knowledge_review_wait import KnowledgeReviewWaitTool as KnowledgeReviewWaitTool
 from cayu.tools.named_checks import ExactNamedCheckCommandPolicy as ExactNamedCheckCommandPolicy
 from cayu.tools.named_checks import NamedCheck as NamedCheck
 from cayu.tools.named_checks import RunCheckTool as RunCheckTool

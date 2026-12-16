@@ -1198,6 +1198,7 @@ def _cayu_tool_material_extractors() -> dict[type[object], _ExecutionProfileMate
         SearchKnowledgeTool,
     )
     from cayu.tools.knowledge_lookup import FindKnowledgeTool
+    from cayu.tools.knowledge_review_wait import KnowledgeReviewWaitTool
     from cayu.tools.named_checks import RunCheckTool
     from cayu.tools.patches import ApplyPatchTool
     from cayu.tools.plan import PlanTool
@@ -1230,6 +1231,7 @@ def _cayu_tool_material_extractors() -> dict[type[object], _ExecutionProfileMate
         ScreenshotPageTool,
         UserInputTool,
         SleepUntilTool,
+        KnowledgeReviewWaitTool,
         PlanTool,
         WebFetchTool,
         WebAccessRoutingTool,

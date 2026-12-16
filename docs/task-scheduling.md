@@ -389,6 +389,10 @@ from cayu.tools import SleepUntilTool
 app.register_agent(agent, tools=[SleepUntilTool(max_sleep=timedelta(days=7))])
 ```
 
+`KnowledgeReviewWaitTool` (`await_knowledge_review`) sleeps the same way, with the same
+requirements, while a person is asked about knowledge the model was shown
+([knowledge checks](memory-foundation.md)).
+
 The model passes exactly one of `duration_seconds` or `until`, an ISO 8601
 timestamp with an offset. The application clock turns it into one UTC deadline
 once. A deadline further away than `max_sleep` (30 days by default), a missing
