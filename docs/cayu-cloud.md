@@ -3984,8 +3984,9 @@ does. A Cayu Cloud without the route answers that it doesn't offer retrying case
 ### Reviewing proposed cases
 
 Cases proposed for an Agent, by Compass's case writers or from the Agent's own eval suite, wait at
-the Organization's case service until a developer or admin confirms each one, which makes it a
-development case, or discards it with a reason:
+the Organization's case service until a developer or admin confirms each one (storing it in
+development or held-out; no Compound mission or Cayu Cloud eval runs these cases yet) or discards
+it with a reason:
 
 ```console
 cayu cloud cases list --application example-agent
@@ -3994,16 +3995,19 @@ cayu cloud cases confirm --application example-agent CASE_ID [CASE_ID ...] --not
 cayu cloud cases discard --application example-agent CASE_ID --reason "Duplicate of another case."
 ```
 
-`list` prints the counts of proposals waiting, development cases and sealed cases, then a page of
+`list` prints the counts waiting for review, stored in development and stored in held-out, mission coverage
+(`A mission uses the Release's own tests. It runs 0 cases from review.` when Cloud reports
+`declared_only`, eligible development and held-out counts when `checked`, or `Coverage not checked`
+otherwise), and a page of
 proposals (`--limit`, 20 by default, sent as given; `--cursor` for the next page, whose command it
 prints): each case's id, when it was proposed, its suite, and where it came from. For a case drawn
 from a session it looks the session up in the Agent's activity (its runs, or the source run when
 the case names one) and prints the session's agent and when it started, or else the session id
-when the activity doesn't know it. `list --development` lists the development cases instead: each
-one's id (what a Compound mission's start asks for), when it was confirmed and by whom (CONFIRMED
-BY prints the case service's own name for the reviewer, as Cloud gives it), its suite
-and where it came from. The case service shows a development case's content to no one, so there
-is no `show` for it. The route gives no preview of a case's input; `show` prints
+when the activity doesn't know it. `list --development` lists the cases stored in development
+instead: each one's id, when it was confirmed and by whom (CONFIRMED BY prints the case service's
+own name for the reviewer, as Cloud gives it), its suite and where it came from. The case service
+shows a stored development case's content to no one, so there is no `show` for it. The route gives
+no preview of a case's input; `show` prints
 it: the input and the assertions the case expects, or a portable case's input and assertions as
 JSON, as the portal's review shows them. `show` finds the case's content revision in the list,
 unless `--revision` gives it.
@@ -5345,8 +5349,9 @@ cayu cloud compound changes pull MISSION_ID CHANGE_ID
   ```
 
   A requirement's `kind` is `improvement`, judged by the Release's existing evals and its
-  objectives, or `must_do`, decided by the Arena cases a person confirmed, which it lists in
-  `evidence.cases`. A requirement may also name its `source`, `evidence` and `finding`; one
+  objectives, or `must_do`, which cites confirmed Arena case ids in `evidence.cases` (check
+  `readiness` for `must_do_requirements` and `mission_coverage`; declared-only missions run only
+  the Release's own tests). A requirement may also name its `source`, `evidence` and `finding`; one
   without a `source` is recorded as the starting person's. `agent_id`, the agent the brief is
   for, is the Agent's id when left out, and `schema_version` is 1, as the web app writes a
   brief; the CLI sends everything else as written. Instead of a file, `--title TEXT` with

@@ -291,14 +291,20 @@ def test_list_shows_the_counts_and_tells_proposals_apart(
     assert code == 0, err
     lines = out.splitlines()
     assert lines[0] == (
-        "Cases for Agent example-agent: 2 waiting for review, 14 development, 7 sealed"
+        "Cases for Agent example-agent: 2 waiting for review; "
+        "14 stored in development, 7 stored in held-out"
     )
-    assert lines[2].split() == ["CASE", "PROPOSED", "SUITE", "FROM"]
-    assert lines[3].startswith(f"{_CASE_A}  2026-12-10 09:30:00Z  support")
+    assert lines[1] == "Mission coverage: Coverage not checked"
+    assert lines[2] == (
+        "No Compound mission or Cayu Cloud eval runs these cases: a mission is judged by the evals "
+        "the Agent declares."
+    )
+    assert lines[4].split() == ["CASE", "PROPOSED", "SUITE", "FROM"]
+    assert lines[5].startswith(f"{_CASE_A}  2026-12-10 09:30:00Z  support")
     # The session's agent and its earliest run's start, from the Agent's activity.
-    assert lines[3].endswith("a reviewed failure, support session started 2026-12-09 08:00:00Z")
-    assert lines[4].endswith("the agent's eval suite")
     assert lines[5].endswith("a reviewed failure, support session started 2026-12-09 08:00:00Z")
+    assert lines[6].endswith("the agent's eval suite")
+    assert lines[7].endswith("a reviewed failure, support session started 2026-12-09 08:00:00Z")
     assert lines[-1] == (
         "More: `cayu cloud cases list --application example-agent --limit 20 --cursor next-page`"
     )
@@ -419,7 +425,7 @@ def test_a_source_the_activity_doesnt_know_shows_its_session(
     code, out, _ = _text(["list", "--application", "example-agent"], capsys)
 
     assert code == 0
-    assert out.splitlines()[3].endswith(f"a reviewed failure, session {_SESSION}")
+    assert out.splitlines()[5].endswith(f"a reviewed failure, session {_SESSION}")
 
 
 def test_list_development_lists_the_confirmed_cases_with_their_ids(
@@ -444,10 +450,10 @@ def test_list_development_lists_the_confirmed_cases_with_their_ids(
 
     assert code == 0, err
     lines = out.splitlines()
-    assert lines[2] == "Development cases (their content is shown to no one):"
-    assert lines[4].split() == ["CASE", "CONFIRMED", "CONFIRMED", "BY", "SUITE", "FROM"]
-    assert lines[5].startswith(f"{_CASE_A}  2026-12-12 10:00:00Z")
-    assert "user:person" in lines[5]
+    assert lines[4] == "Stored in development (their content is shown to no one):"
+    assert lines[6].split() == ["CASE", "CONFIRMED", "CONFIRMED", "BY", "SUITE", "FROM"]
+    assert lines[7].startswith(f"{_CASE_A}  2026-12-12 10:00:00Z")
+    assert "user:person" in lines[7]
     assert lines[-1] == (
         "More: `cayu cloud cases list --application example-agent --limit 20 --development "
         "--cursor more`"
@@ -577,6 +583,8 @@ def test_confirm_records_each_case_on_its_listed_revisions(
     assert out.splitlines() == [
         f"Confirmed {_CASE_A} (decision {'1' * 64})",
         f"Confirmed {_CASE_B} (decision {'2' * 64})",
+        "No Compound mission or Cayu Cloud eval runs these cases: a mission is judged by the evals "
+        "the Agent declares.",
     ]
     first, second = fake.decisions()
     assert json.loads(first.content) == {
@@ -781,7 +789,7 @@ def test_a_sessions_start_is_its_earliest_run_on_the_last_page(
     code, out, _ = _text(["list", "--application", "example-agent"], capsys)
 
     assert code == 0
-    assert out.splitlines()[3].endswith("support session started 2026-12-08 08:00:00Z")
+    assert out.splitlines()[5].endswith("support session started 2026-12-08 08:00:00Z")
     assert fake.reads(_RUNS) == 2
 
 
@@ -800,7 +808,7 @@ def test_a_session_with_more_runs_than_are_read_says_started_by(
 
     assert code == 0
     # Its share of the reads, two pages: the earliest of them, and it started no later.
-    assert out.splitlines()[3].endswith("support session started by 2026-12-08 08:00:00Z")
+    assert out.splitlines()[5].endswith("support session started by 2026-12-08 08:00:00Z")
 
 
 def test_lookups_are_bounded_and_rows_past_the_bound_show_their_session(
@@ -820,7 +828,7 @@ def test_lookups_are_bounded_and_rows_past_the_bound_show_their_session(
     code, out, _ = _text(["list", "--application", "example-agent", "--limit", "50"], capsys)
 
     assert code == 0
-    rows = out.splitlines()[3:53]
+    rows = out.splitlines()[5:55]
     assert fake.reads(_RUNS) == 40
     assert rows[39].endswith("support session started 2026-12-09 08:00:00Z")
     assert rows[40].endswith(f"session session-{40:032d}")
@@ -1165,3 +1173,104 @@ def test_a_cli_sign_in_names_its_person_and_organization_without_asking_cloud() 
     with pytest.raises(cloud_cli.CloudAuthError) as refused:
         cloud_cli._signed_in_as(sign_in, organization="org_other")
     assert refused.value.category == "organization_unavailable"
+
+
+@pytest.mark.parametrize(
+    ("mission_coverage", "expected_coverage", "expect_warning"),
+    [
+        (
+            {
+                "status": "declared_only",
+                "release_id": "rel-example-1",
+                "eval_target": None,
+                "eligible_development_count": 0,
+                "eligible_held_out_count": 0,
+                "reason": "declared_suite_only",
+                "summary": "A mission uses the Release's own tests. It runs 0 cases from review.",
+            },
+            "Mission coverage: A mission uses the Release's own tests. "
+            "It runs 0 cases from review.",
+            True,
+        ),
+        (
+            {
+                "status": "unchecked",
+                "release_id": None,
+                "eval_target": None,
+                "eligible_development_count": None,
+                "eligible_held_out_count": None,
+                "reason": "no_selected_release",
+                "summary": "Coverage not checked",
+            },
+            "Mission coverage: Coverage not checked",
+            True,
+        ),
+        (
+            {"status": "future_mode", "eligible_development_count": 0},
+            "Mission coverage: Coverage not checked",
+            True,
+        ),
+        (
+            {
+                "status": "checked",
+                "eligible_development_count": True,
+                "eligible_held_out_count": 2,
+            },
+            "Mission coverage: Coverage not checked",
+            True,
+        ),
+        (
+            {
+                "status": "checked",
+                "eligible_development_count": -1,
+                "eligible_held_out_count": 2,
+            },
+            "Mission coverage: Coverage not checked",
+            True,
+        ),
+        (
+            {
+                "status": "checked",
+                "release_id": "rel-example-1",
+                "eval_target": "default",
+                "eligible_development_count": 3,
+                "eligible_held_out_count": 2,
+                "reason": None,
+            },
+            "Mission coverage: 3 development, 2 held-out",
+            False,
+        ),
+    ],
+)
+def test_list_renders_mission_coverage_and_preserves_json(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    mission_coverage: dict[str, Any],
+    expected_coverage: str,
+    expect_warning: bool,
+) -> None:
+    summary = {**_SUMMARY, "mission_coverage": mission_coverage}
+    cloud(
+        {
+            ("GET", f"{_ROOT}/summary"): httpx.Response(200, json=summary),
+            ("GET", f"{_ROOT}/proposals"): httpx.Response(200, json=_page()),
+        }
+    )
+
+    code, out, err = _text(["list", "--application", "example-agent"], capsys)
+    assert code == 0, err
+    lines = out.splitlines()
+    assert lines[0] == (
+        "Cases for Agent example-agent: 2 waiting for review; "
+        "14 stored in development, 7 stored in held-out"
+    )
+    assert lines[1] == expected_coverage
+    warning = (
+        "No Compound mission or Cayu Cloud eval runs these cases: a mission is judged by the evals "
+        "the Agent declares."
+    )
+    assert (warning in lines) is expect_warning
+
+    code, payload = _json(["list", "--application", "example-agent"], capsys)
+    assert code == 0
+    assert payload["result"]["summary"]["mission_coverage"] == mission_coverage

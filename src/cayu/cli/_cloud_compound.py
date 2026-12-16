@@ -42,8 +42,9 @@ _HOSTED_ENDED = frozenset({"completed", "failed", "stopped"})
 # lets fail with one error before it restarts the root.
 ROOT_FAILURES_NEED_A_PERSON = 5
 # The kinds of requirement a brief holds, as Compound's brief model names them: an improvement
-# is judged by the Release's existing evals and its objectives, and a must-do is decided by the
-# Arena cases a person confirmed, which it lists in its evidence.
+# is judged by the Release's existing evals and its objectives, and a must-do cites confirmed
+# Arena case ids in evidence.cases (only installs where readiness reports must_do_requirements
+# true accept must-do requirements; declared-only missions run only the Release's own tests).
 REQUIREMENT_KINDS = ("improvement", "must_do")
 # The commands that change a mission, which belongs to one Organization.
 MISSION_WRITES = ("approve-plan", "steer", "pause", "resume", "stop")
@@ -73,7 +74,8 @@ def add_compound_parser(
         description=(
             "Start a mission on one of the Agent's Releases (its selected one by default). "
             "The mission waits for its plan's approval (`approve-plan`) before it spends "
-            "anything, unless --without-pre-spend-approval."
+            "anything, unless --without-pre-spend-approval. Includes mission_coverage when "
+            "Cloud reports it."
         ),
     )
     start.add_argument("--application", required=True, help="The Agent's name, slug or id.")
@@ -86,8 +88,10 @@ def add_compound_parser(
             "The mission's brief, as a JSON file: an object with a non-empty title and "
             "requirements, a list of one or more objects, each with a kind and a non-empty "
             "text. A kind is improvement (judged by the Release's existing evals and its "
-            "objectives) or must_do (decided by Arena cases a person confirmed, which it lists "
-            "in evidence.cases). A requirement may also name its source (by default, you), "
+            "objectives) or must_do (citing confirmed Arena case ids in evidence.cases; check "
+            "readiness for must_do_requirements and mission_coverage, since a declared-only "
+            "mission runs only the Release's own tests). A requirement may also name its source "
+            "(by default, you), "
             "evidence and finding. agent_id (by default, the Agent's id) and schema_version "
             '(by default, 1) may be left out. For example: {"title": "Fewer manual accruals", '
             '"requirements": [{"kind": "improvement", "text": "Reverse last month\'s accruals '
@@ -151,7 +155,7 @@ def add_compound_parser(
         description=(
             "Whether a mission can start on the Agent's selected Release: its declared eval "
             "targets, whether the host pauses for plan approval, the install's default spend "
-            "limits, and what would refuse a start."
+            "limits, mission_coverage, and what would refuse a start."
         ),
     ).add_argument("--application", required=True, help="The Agent's name, slug or id.")
 
@@ -208,7 +212,7 @@ def add_compound_parser(
             "One mission: Cloud's record of it and Compound's status. A mission whose root "
             "turns are failing (hosted.root_failure) is also named on standard error."
             " commands.evaluations lists the Cloud evaluations of the Release it improves, "
-            "where its own evaluations are."
+            "where its own evaluations are. Includes mission_coverage when Cloud reports it."
         ),
     ).add_argument("mission_id")
 
@@ -717,8 +721,8 @@ def _brief_warnings(brief: dict[str, Any]) -> list[str]:
             raise refuse(f"{field}.text must be non-empty text.")
         if kind == "must_do" and not _object(requirement.get("evidence")).get("cases"):
             raise refuse(
-                f"{field} is must_do, so its evidence.cases must list the Arena cases a "
-                "person confirmed that decide it."
+                f"{field} is must_do, so its evidence.cases must cite the confirmed Arena case "
+                "ids it references."
             )
         if kind not in REQUIREMENT_KINDS:
             warnings.append(

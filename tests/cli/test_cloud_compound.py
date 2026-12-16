@@ -514,8 +514,8 @@ def _improvement(text: object = "Reverse accruals before posting.") -> dict[str,
         ),
         (
             {"title": "Accruals", "requirements": [{"kind": "must_do", "text": "Reverse."}]},
-            "The brief's requirements[0] is must_do, so its evidence.cases must list the Arena "
-            "cases a person confirmed that decide it.",
+            "The brief's requirements[0] is must_do, so its evidence.cases must cite the confirmed "
+            "Arena case ids it references.",
         ),
         (
             {"agent_id": "", "title": "Accruals", "requirements": [_improvement()]},
@@ -1208,3 +1208,71 @@ def test_watch_until_completed_keeps_waiting_on_a_failing_root(
     assert "root is failing: 9 turns in a row failed" in captured.err
     # A mission that ended has no root_failure, which isn't its root working again.
     assert "works again" not in captured.err
+
+
+def test_readiness_start_and_status_pass_mission_coverage_through(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    coverage = {
+        "status": "declared_only",
+        "release_id": "rel-example-1",
+        "eval_target": "default",
+        "eligible_development_count": 0,
+        "eligible_held_out_count": 0,
+        "reason": "declared_suite_only",
+        "summary": "This mission uses the Release's own tests. It runs 0 cases from review.",
+    }
+    cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", "/v1/compound/agents/month-end-close/readiness"): httpx.Response(
+                200,
+                json={
+                    "application_id": "month-end-close",
+                    "release_id": "rel-example-1",
+                    "mission_coverage": coverage,
+                },
+            ),
+            ("POST", _MISSIONS): httpx.Response(
+                202,
+                json={
+                    "mission_id": "mis_1",
+                    "application_id": "month-end-close",
+                    "source_release_id": "rel-example-1",
+                    "pre_spend_approval": "host",
+                    "mission_coverage": coverage,
+                },
+            ),
+            ("GET", _MISSION): httpx.Response(
+                200,
+                json={**_detail("running"), "mission_coverage": coverage},
+            ),
+        }
+    )
+
+    code, readiness = _run(["readiness", "--application", "month-end-close"], capsys)
+    assert code == 0
+    assert readiness["result"]["mission_coverage"] == coverage
+
+    code, started = _run(
+        [
+            "start",
+            "--application",
+            "month-end-close",
+            "--title",
+            "Fewer manual accruals",
+            "--requirement",
+            "Reverse accruals before posting.",
+            "--idempotency-key",
+            "start-coverage-1",
+        ],
+        capsys,
+    )
+    assert code == 0
+    assert started["result"]["mission_coverage"] == coverage
+
+    code, status_out = _run(["status", "mis_1"], capsys)
+    assert code == 0
+    assert status_out["result"]["mission_coverage"] == coverage

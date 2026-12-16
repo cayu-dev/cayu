@@ -74,6 +74,13 @@ _MAX_ACTIVITY_READS = 2 * _DEFAULT_PAGE
 _SESSION_PAGES = _MAX_ACTIVITY_READS // _DEFAULT_PAGE
 #: Revisions and decision ids are shown whole: a digest and its prefix.
 _ID_LIMIT = 100
+#: Warning shown alongside review counts and confirmations until missions run review cases.
+_NO_MISSION_RUNS_WARNING = (
+    "No Compound mission or Cayu Cloud eval runs these cases: a mission is judged by the evals "
+    "the Agent declares."
+)
+_DECLARED_ONLY_COVERAGE = "A mission uses the Release's own tests. It runs 0 cases from review."
+_UNCHECKED_COVERAGE = "Coverage not checked"
 
 
 def add_review_parsers(
@@ -85,12 +92,12 @@ def add_review_parsers(
 
     listed = actions.add_parser(
         "list",
-        help="List the cases proposed for an Agent, or its development cases.",
+        help="List the cases proposed for an Agent, or its stored development cases.",
         description=(
             "List the cases proposed for the Agent that wait for review, or with --development "
-            "its development cases (the ones confirmed), with the counts of proposals, "
-            "development cases and sealed cases. Needs a developer or admin signed in with "
-            "`cayu cloud login`."
+            "its cases stored in development, with the counts waiting for review, stored in "
+            "development, stored in held-out, and mission coverage. Needs a developer or admin "
+            "signed in with `cayu cloud login`."
         ),
     )
     listed.add_argument("--application", required=True, help=APPLICATION_HELP)
@@ -98,8 +105,8 @@ def add_review_parsers(
         "--development",
         action="store_true",
         help=(
-            "List the development cases instead: their ids, when they were confirmed and by "
-            "whom. The case service shows their content to no one, by design."
+            "List the cases stored in development instead: their ids, when they were confirmed "
+            "and by whom. The case service shows their content to no one, by design."
         ),
     )
     listed.add_argument(
@@ -131,10 +138,11 @@ def add_review_parsers(
 
     confirm = actions.add_parser(
         "confirm",
-        help="Confirm proposed cases, making them development cases.",
+        help="Confirm proposed cases so the case service stores them.",
         description=(
-            "Confirm each case as it is listed now: it becomes one of the Agent's development "
-            "cases. Needs a developer or admin signed in with `cayu cloud login`."
+            "Confirm each case as it is listed now so the case service stores it. "
+            f"{_NO_MISSION_RUNS_WARNING} Needs a developer or admin signed in with "
+            "`cayu cloud login`."
         ),
     )
     confirm.add_argument("--application", required=True, help=APPLICATION_HELP)
@@ -657,16 +665,20 @@ def render_review(output: Mapping[str, Any]) -> str:
         cards = (
             [card for card in listed if isinstance(card, dict)] if isinstance(listed, list) else []
         )
+        coverage_line, show_warning = _mission_coverage_line(summary)
         lines = [
             f"Cases for Agent {_cell(summary.get('application_id'))}: "
-            f"{_cell(summary.get('pending_proposal_count'))} waiting for review, "
-            f"{_cell(summary.get('development_case_count'))} development, "
-            f"{_cell(summary.get('sealed_case_count'))} sealed"
+            f"{_cell(summary.get('pending_proposal_count'))} waiting for review; "
+            f"{_cell(summary.get('development_case_count'))} stored in development, "
+            f"{_cell(summary.get('sealed_case_count'))} stored in held-out",
+            f"Mission coverage: {coverage_line}",
         ]
+        if show_warning:
+            lines.append(_NO_MISSION_RUNS_WARNING)
         if not cards:
             return "\n".join(lines)
         if development:
-            lines += ["", "Development cases (their content is shown to no one):"]
+            lines += ["", "Stored in development (their content is shown to no one):"]
             rows = [
                 (
                     _cell(card.get("case_id")),
@@ -697,7 +709,7 @@ def render_review(output: Mapping[str, Any]) -> str:
     if operation == "cases.show":
         return "\n".join(_snapshot_lines(result, sessions))
     verb = "Confirmed" if operation == "cases.confirm" else "Discarded"
-    return "\n".join(
+    decided_lines = [
         f"{verb} {_cell(item.get('case_id'))}"
         + (
             f" (decision {_cell(item['receipt'].get('decision_id'), limit=_ID_LIMIT)})"
@@ -705,7 +717,31 @@ def render_review(output: Mapping[str, Any]) -> str:
             else ""
         )
         for item in result["items"]
-    )
+    ]
+    if operation == "cases.confirm":
+        decided_lines.append(_NO_MISSION_RUNS_WARNING)
+    return "\n".join(decided_lines)
+
+
+def _whole_count(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _mission_coverage_line(summary: Mapping[str, Any]) -> tuple[str, bool]:
+    """Coverage text for `cases list` and whether to append the declared-only warning."""
+
+    coverage = summary.get("mission_coverage")
+    if not isinstance(coverage, Mapping):
+        return _UNCHECKED_COVERAGE, True
+    status = coverage.get("status")
+    if status == "declared_only":
+        return _DECLARED_ONLY_COVERAGE, True
+    if status == "checked":
+        dev = _whole_count(coverage.get("eligible_development_count"))
+        held = _whole_count(coverage.get("eligible_held_out_count"))
+        if dev is not None and held is not None:
+            return f"{dev} development, {held} held-out", False
+    return _UNCHECKED_COVERAGE, True
 
 
 def _snapshot_lines(snapshot: Mapping[str, Any], sessions: Mapping[str, Any]) -> list[str]:
