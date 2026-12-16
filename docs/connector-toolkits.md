@@ -180,6 +180,9 @@ local = LocalConnections(
 read_tools = slack.tools(local)
 ```
 
+For Slack, `slack.connections_from_environment()` does the same from `SLACK_BOT_TOKEN`
+([Slack from code](#slack-from-code)).
+
 ## Tools
 
 | Tool | Does | Effect | Needs approval |
@@ -230,6 +233,99 @@ Each is an `ApprovalFloorToolPolicy`, which `cayu check` reads: a toolkit's writ
 `review_fields()` names the arguments an approver sees, for
 [`ToolArgumentReview`](human-review.md): the channel, thread and text of a Slack post or edit, and
 the SQL with its database and schema for `snowflake_execute`.
+
+## Slack from code
+
+`slack.SlackClient(client=None, slot="slack")` calls Slack's Web API from an Agent's own code,
+such as a workflow posting a fixed digest, with no model in between. It uses the same calls,
+answers and errors as the Slack tools, so on Cayu Cloud the broker attaches the bot token and
+checks each method against the binding's scopes:
+
+```python
+from cayu.connectors import slack
+
+client = slack.SlackClient(slack.connections_from_environment())
+posted = await client.post_message("#releases", digest, mrkdwn=True, unfurl_links=False)
+history = await client.call("conversations.history", query={"channel": posted["channel"]})
+```
+
+- **Posts.** `post_message(channel, text, *, thread_ts=None, mrkdwn=None, unfurl_links=None,
+  unfurl_media=None, blocks=None, metadata=None)` posts to a channel's ID or `#name`, or replies
+  in a thread, and answers Slack's answer with the post's `channel` ID and `ts`. `mrkdwn`,
+  `unfurl_links` and `unfurl_media` are sent only when given, so Slack's defaults hold
+  otherwise; `blocks` is a nonempty list of Block Kit objects, each with its `type`, with
+  `text` as the notification's and fallback's text; `metadata` is Slack's message metadata (an
+  `event_type` and an `event_payload` object). A blank channel or text, a text over 40,000 characters or a
+  malformed option raises `ValueError` before anything is sent. A post is sent once and never
+  resent.
+- **Other methods.** `call(method, query=..., body=...)` answers any method's JSON when Slack
+  says `ok`: a `body` goes as a JSON `POST`, as Slack's writes take it, and otherwise `query` as
+  a `GET`'s parameters, as its reads take them, each value text (`"5"`, `"true"`). A `method`
+  that isn't a method's name (`chat.postMessage`), or a `query` with a `body`, raises
+  `ValueError` unsent.
+- **Errors.** A failure raises `slack.SlackError`: `code` is `slack_error` with Slack's own
+  `slack_error` (`channel_not_found`, `not_in_channel`, ...) when Slack refused the method,
+  `too_many_calls` with `retry_after` when it rate-limited the call, `upstream_status` with
+  the HTTP `status` of an answer that isn't Slack's JSON, `no_connection_client`, or the slot's
+  refusal (`connection_unbound`, `upstream_failed`, ...). `ambiguous` is true for a write that
+  may have taken effect before it failed, Slack's own `fatal_error` and `internal_error`
+  included: read the channel before posting again.
+
+`slack.connections_from_environment()` answers the broker on Cayu Cloud. Off it, it answers
+`SLACK_BOT_TOKEN` as `token_connections(token)`, the slot straight to `https://slack.com` with
+that bot token; with neither it answers None, and `SlackClient(None)` raises `ValueError`
+naming it. A broker always wins over a token, as with GitHub, so the same code reads the
+binding's credential on Cayu Cloud and the token on a laptop.
+
+### Testing with a fake Slack
+
+`cayu.connectors.slack.testing.FakeSlack` is a connection client that answers from data, so an
+application's tests run the real `SlackClient`, or the Slack tools, without Slack or the
+network:
+
+```python
+from cayu.connectors import slack
+from cayu.connectors.slack.testing import Call, Channel, FakeSlack, Post, reply
+
+fake = FakeSlack()
+releases = fake.add_channel("releases")
+fake.add_message(releases.id, "Yesterday's digest")
+await run_digest(slack.SlackClient(fake))  # or fake.client()
+[post] = fake.posts
+assert post.channel == releases.id and post.arguments["unfurl_links"] is False
+assert not fake.unanswered
+```
+
+- **Data.** `add_channel(name, id=None)` answers a `Channel` whose `messages` a test may read or
+  change; `add_message(channel, text, user=..., ts=None, thread_ts=None, **fields)` adds a
+  message by a person, or a reply, and answers it. A channel is named by its ID or `#name`.
+  Threads are one level deep, as Slack's: a reply to a reply joins its parent's thread.
+  Each new `ts` is the fake's `clock` second and a sequence number, later than any before.
+- **Methods.** `chat.postMessage` posts by the fake's bot (`bot_id`, `user_id`) to a channel's
+  ID or name, replying in a thread when given `thread_ts`, and answers `ok` with its `channel`,
+  `ts` and `message`; it refuses an unknown channel (`channel_not_found`), a blank or missing
+  text with no blocks (`no_text`) and a text over 40,000 characters (`msg_too_long`).
+  `conversations.history` answers a channel's top-level messages newest first and
+  `conversations.replies` a thread's parent then its replies oldest first; both take a channel
+  ID, `limit` (100 by default), `cursor`, `oldest`, `latest`, `inclusive` and
+  `include_all_metadata` (without it, a message's `metadata` is left out), and answer
+  `has_more` and `response_metadata.next_cursor`. The fake bounds and pages a thread's parent
+  like its replies, and answers a reply's `ts` with its whole thread. An unknown thread is
+  `thread_not_found`, a bad cursor `invalid_cursor`, a bad bound `invalid_ts_oldest` or
+  `invalid_ts_latest`.
+- **Nothing guessed.** Any other method, an argument of these the fake doesn't know (such as
+  `reply_broadcast`), a query value that isn't text or a reply to a message it doesn't have
+  raises `NotImplementedError` and is kept in `unanswered`: assert it is empty, as an
+  application may catch the error.
+- **Failures.** `fail(method, error=, status=, headers=, times=)` answers the next matching
+  calls (`method` is a glob, such as `chat.*`) with `ok: false` and `error`;
+  `fail("chat.postMessage", error="ratelimited", status=429, headers={"retry-after": "30"})`
+  is Slack's rate limit. `refuse(code, method, retry_after=None)` fails them at the slot's
+  host, as `upstream_failed` for no answer or a refusal such as `connection_unbound` or
+  `too_many_calls`.
+- **Recording.** `requests` holds every `Call`, with its `api_method`, query, headers, body and
+  `arguments`; `posts` every `Post` made, with its channel ID, `ts`, text, thread and the
+  arguments sent.
 
 ## Snowflake statements
 

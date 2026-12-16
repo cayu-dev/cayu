@@ -934,7 +934,15 @@
     },
     "cayu.connectors.slack": {
       "defined_in": {
+        "cayu.connectors.slack.client": [
+          "SlackClient"
+        ],
+        "cayu.connectors.slack.credentials": [
+          "connections_from_environment",
+          "token_connections"
+        ],
         "cayu.connectors.slack.toolkit": [
+          "SlackError",
           "approval_policy",
           "review_fields",
           "tools"
@@ -942,6 +950,7 @@
       },
       "identities": {},
       "present": [
+        "API_URL",
         "DEFAULT_PAGE_SIZE",
         "DEFAULT_SLOT",
         "MAX_MESSAGE_CHARACTERS",
@@ -5757,6 +5766,19 @@
           "Review",
           "Tag",
           "WorkflowRun",
+          "reply"
+        ]
+      },
+      "identities": {},
+      "present": []
+    },
+    "cayu.connectors.slack.testing": {
+      "defined_in": {
+        "cayu.connectors.slack.testing": [
+          "Call",
+          "Channel",
+          "FakeSlack",
+          "Post",
           "reply"
         ]
       },

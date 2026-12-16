@@ -1,5 +1,11 @@
-"""Slack tools for an application's ``slack`` connection slot.
+"""Slack from code and as tools, through an application's ``slack`` connection slot.
 
+``SlackClient(client=None, slot="slack")`` lets an Agent's own code call Slack's Web API:
+``post_message`` (with ``mrkdwn``, ``unfurl_links``, ``blocks`` and ``metadata`` passed through)
+and ``call(method, query=..., body=...)`` for any other method, each raising ``SlackError`` when
+Slack or the slot refuses. On Cayu Cloud the broker attaches the bot token; off it,
+``connections_from_environment()`` reads ``SLACK_BOT_TOKEN`` (``token_connections``), and
+``cayu.connectors.slack.testing.FakeSlack`` answers a test's calls from data.
 ``tools(client=None, slot="slack")`` answers ``slack_list_channels``, ``slack_read_channel``,
 ``slack_read_thread`` and ``slack_lookup_user``; with ``include_writes=True`` also
 ``slack_post_message`` and ``slack_update_message``. ``approval_policy(inner)`` asks for approval

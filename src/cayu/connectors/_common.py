@@ -160,12 +160,16 @@ def call_error_result(
     return error_result(code, str(error), said, retry_after_seconds=error.retry_after)
 
 
-def ambiguous_write_result(code: str, message: str, check: str) -> ToolResult:
+def ambiguous_write_result(code: str, message: str, check: str, **details: Any) -> ToolResult:
     """A write that may have taken effect before it failed: never advised to be retried before
     ``check``, in the toolkit's words for how."""
 
     return error_result(
-        code, message, f"It may have taken effect; {check} before retrying.", ambiguous=True
+        code,
+        message,
+        f"It may have taken effect; {check} before retrying.",
+        ambiguous=True,
+        **details,
     )
 
 

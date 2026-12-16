@@ -7,6 +7,7 @@ import json
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from cayu._validation import thaw_json_value
 from cayu.connections import ConnectionCallError, ConnectionClient, ConnectionResponse
 from cayu.connectors import _common
 from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
@@ -26,6 +27,10 @@ _READ_TEXT_LIMITS = (4_000, 1_000, 300, 100)
 #: How long a channel's topic and purpose may be, tried in turn until the page fits.
 _TOPIC_LIMITS = (250, 80, 0)
 _JSON = {"content-type": "application/json; charset=utf-8"}
+#: How to tell whether a write that may have taken effect did, before sending it again.
+_CHECK_POSTED = "read the channel's latest messages"
+#: Slack's errors for a call it failed partway, which may have taken effect before it failed.
+_SLACK_FAILURES = frozenset({"fatal_error", "internal_error"})
 #: The message metadata a post carries, naming the call that made it, so a lookup can find it.
 _CALL_EVENT_TYPE = "cayu_tool_call"
 _CALL_MARKER_NAMESPACE = b"cayu.connectors.slack.post_message:"
@@ -119,11 +124,41 @@ _REASONS: dict[str, Callable[[Mapping[str, Any]], str]] = {
 
 
 class SlackError(Exception):
-    """A Slack call that failed, holding the tool error that says so."""
+    """A Slack call that failed, holding the tool error that says so (``result``).
+
+    ``code`` names the failure: ``slack_error`` when Slack refused the method, with Slack's own
+    ``error`` in ``slack_error`` (``channel_not_found``, ``not_in_channel``, ...);
+    ``too_many_calls`` with ``retry_after`` when it was rate-limited; ``upstream_status`` with
+    the HTTP ``status`` of an answer that wasn't Slack's JSON; ``no_connection_client``; or the
+    slot's refusal (``connection_unbound``, ``upstream_failed``, ...). ``ambiguous`` is true for
+    a write that may have taken effect before it failed: check before sending it again."""
 
     def __init__(self, result: ToolResult) -> None:
         super().__init__(result.content)
         self.result = result
+
+    @property
+    def code(self) -> str:
+        return str(self._detail("error"))
+
+    @property
+    def slack_error(self) -> str | None:
+        return self._detail("slack_error")
+
+    @property
+    def status(self) -> int | None:
+        return self._detail("status")
+
+    @property
+    def retry_after(self) -> float | None:
+        return self._detail("retry_after_seconds")
+
+    @property
+    def ambiguous(self) -> bool:
+        return self._detail("ambiguous") is True
+
+    def _detail(self, name: str) -> Any:
+        return (self.result.structured or {}).get(name)
 
 
 class _InvalidArguments(ValueError):
@@ -184,15 +219,13 @@ async def call(
                 "POST",
                 f"/api/{method}",
                 headers=_JSON,
-                body=json.dumps(body, ensure_ascii=False).encode(),
+                body=json.dumps(thaw_json_value(body), ensure_ascii=False).encode(),
             )
     except ConnectionCallError as error:
         raise SlackError(
-            _common.call_error_result(
-                error, slot, write=body is not None, check="read the channel's latest messages"
-            )
+            _common.call_error_result(error, slot, write=body is not None, check=_CHECK_POSTED)
         ) from None
-    return _answer(method, response)
+    return _answer(method, response, write=body is not None)
 
 
 def call_metadata(idempotency_key: str) -> dict[str, Any]:
@@ -220,25 +253,39 @@ def _call_marker(idempotency_key: str) -> str:
     return hashlib.sha256(_CALL_MARKER_NAMESPACE + idempotency_key.encode()).hexdigest()
 
 
-def _answer(method: str, response: ConnectionResponse) -> dict[str, Any]:
+def _answer(method: str, response: ConnectionResponse, *, write: bool) -> dict[str, Any]:
+    """Slack's JSON answer when ``ok``, else ``SlackError``. A write answered with a 5xx, a
+    200 that isn't Slack's JSON, or Slack's own ``fatal_error`` or ``internal_error`` may have
+    taken effect: its error is ``ambiguous``."""
+
     if response.status == 429:
         raise SlackError(_common.connector_rate_limited(response, "Slack"))
     answer = _common.json_body(response)
     if response.status != 200 or answer is None:
+        message = f"Slack answered {method} with HTTP {response.status}."
+        failed = response.status >= 500 or response.status == 200
         raise SlackError(
-            _common.error_result(
+            _common.ambiguous_write_result(
+                "upstream_status", message, _CHECK_POSTED, status=response.status
+            )
+            if write and failed
+            else _common.error_result(
                 "upstream_status",
-                f"Slack answered {method} with HTTP {response.status}.",
-                _common.TEMPORARY if response.status >= 500 or response.status == 200 else None,
+                message,
+                _common.TEMPORARY if failed else None,
                 status=response.status,
             )
         )
     if answer.get("ok") is not True:
         error = answer.get("error")
         error = error if isinstance(error, str) and error else "unknown_error"
+        message = f"Slack refused {method}: {error}."
+        failed = error in _SLACK_FAILURES
         raise SlackError(
-            _common.error_result(
-                "slack_error", f"Slack refused {method}: {error}.", slack_error=error
+            _common.ambiguous_write_result("slack_error", message, _CHECK_POSTED, slack_error=error)
+            if write and failed
+            else _common.error_result(
+                "slack_error", message, _common.TEMPORARY if failed else None, slack_error=error
             )
         )
     return answer
@@ -346,15 +393,16 @@ class _PostMessage(_SlackTool):
     )
 
     async def _run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
-        body: dict[str, Any] = {"channel": _required(args, "channel"), "text": _message_text(args)}
-        thread_ts = _optional(args, "thread_ts")
-        if thread_ts is not None:
-            body["thread_ts"] = thread_ts
+        body = post_body(args)
         if ctx.idempotency_key is not None:
             body["metadata"] = call_metadata(ctx.idempotency_key)
         answer = await self._call("chat.postMessage", body=body)
         return _common.answer_result(
-            {"channel": answer.get("channel"), "ts": answer.get("ts"), "thread_ts": thread_ts}
+            {
+                "channel": answer.get("channel"),
+                "ts": answer.get("ts"),
+                "thread_ts": body.get("thread_ts"),
+            }
         )
 
 
@@ -384,6 +432,17 @@ class _UpdateMessage(_SlackTool):
             },
         )
         return _common.answer_result({"channel": answer.get("channel"), "ts": answer.get("ts")})
+
+
+def post_body(args: Mapping[str, Any]) -> dict[str, Any]:
+    """``chat.postMessage``'s body for ``args``' ``channel``, ``text`` and ``thread_ts``; a
+    ``ValueError`` names an argument that isn't one."""
+
+    body: dict[str, Any] = {"channel": _required(args, "channel"), "text": _message_text(args)}
+    thread_ts = _optional(args, "thread_ts")
+    if thread_ts is not None:
+        body["thread_ts"] = thread_ts
+    return body
 
 
 def _message_text(args: Mapping[str, Any]) -> str:
