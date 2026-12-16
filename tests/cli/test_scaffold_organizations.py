@@ -18,10 +18,9 @@ from pathlib import Path
 import pytest
 
 from cayu.cli import main
-from cayu.cli.generate_preset import _declared_plan
 from cayu.cli.scaffold import project_files
 from cayu.cli.scaffold_check import _normalized_declared_plan
-from cayu.cli.scaffold_plan import ScaffoldPlanError, normalize_application_plan
+from cayu.cli.scaffold_plan import ScaffoldPlanError, declared_plan, normalize_application_plan
 
 ORGANIZATIONS = ("--with", "organizations", "--without", "knowledge,memory")
 # What b2b projects recorded before web-app and organizations were capabilities.
@@ -209,7 +208,7 @@ def test_an_older_b2b_projects_record_still_reads_as_b2b() -> None:
     current = _plan("b2b").capabilities
 
     assert _normalized_declared_plan(contract).capabilities == current
-    plan = _declared_plan(contract, name="acme-desk", agent_name="acme_desk", ci="github")
+    plan = declared_plan(contract, name="acme-desk", agent_name="acme_desk", ci="github")
     assert plan.capabilities == current
     # Only b2b reads a record that way: an agent project without them has neither.
     agent = _normalized_declared_plan({**contract, "preset": "agent"})

@@ -30,12 +30,10 @@ from cayu.cli.scaffold_plan import (
     UNKNOWN_NAME_CODES,
     ApplicationPlan,
     ScaffoldPlanError,
-    declared_capabilities,
+    declared_plan,
     newer_cayu_may_own,
     newer_cayu_may_read,
-    normalize_application_plan,
     normalize_extension_declarations,
-    preset_spec,
     removed_capability_files,
 )
 from cayu.runtime.checks import DiagnosticSeverity, ProjectDiagnostic
@@ -602,40 +600,11 @@ def _invalid_scaffold_contract(
 
 
 def _normalized_declared_plan(contract: Mapping[str, object]) -> ApplicationPlan:
-    required_strings = ("preset", "provider", "execution")
-    for field in required_strings:
-        if type(contract.get(field)) is not str:
-            raise ScaffoldPlanError("invalid_" + field, f"{field} must be a string")
     # Projects generated before CAYU_DATABASE_URL selection record a retired
     # database choice. Accept either old value; storage drift is reported separately.
     if "database" in contract and contract["database"] not in _LEGACY_DATABASE_CHOICES:
         raise ScaffoldPlanError("invalid_database", 'database must be "sqlite" or "postgres"')
-    capabilities = contract.get("capabilities")
-    if not isinstance(capabilities, list) or any(type(item) is not str for item in capabilities):
-        raise ScaffoldPlanError(
-            "invalid_capabilities",
-            "capabilities must be a list of strings",
-        )
-
-    preset = cast("str", contract["preset"])
-    selected_preset = preset_spec(preset)
-    recorded = declared_capabilities(preset, cast("list[str]", capabilities))
-    defaults = set(selected_preset.default_capabilities)
-    selected = set(recorded)
-    plan = normalize_application_plan(
-        name="declared-scaffold",
-        agent_name="declared-agent",
-        preset=preset,
-        provider=cast("str", contract["provider"]),
-        execution=cast("str", contract["execution"]),
-        with_capabilities=tuple(sorted(selected - defaults)),
-        without_capabilities=tuple(sorted(defaults - selected)),
-    )
-    if tuple(recorded) != plan.capabilities:
-        raise ScaffoldPlanError(
-            "capabilities_not_normalized",
-            "capabilities must match the normalized selected plan",
-        )
+    plan = declared_plan(contract, name="declared-scaffold", agent_name="declared-agent")
     extensions = contract.get("extensions", [])
     if not isinstance(extensions, list) or any(type(item) is not str for item in extensions):
         raise ScaffoldPlanError("invalid_extensions", "extensions must be a list of strings")

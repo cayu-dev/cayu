@@ -20,7 +20,7 @@ import tempfile
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -57,11 +57,10 @@ from cayu.cli.scaffold_plan import (
     UNKNOWN_NAME_CODES,
     ApplicationPlan,
     ScaffoldPlanError,
-    declared_capabilities,
+    declared_plan,
     newer_cayu_may_own,
     newer_cayu_may_read,
     normalize_application_plan,
-    preset_spec,
 )
 from cayu.workspaces.local import LocalWorkspace
 
@@ -201,7 +200,7 @@ def plan_preset_conversion(
         None if agents_md is None else agents_md.decode("utf-8", errors="replace")
     )
     try:
-        source = _declared_plan(contract, name=name, agent_name=declared_agent_name, ci=ci)
+        source = declared_plan(contract, name=name, agent_name=declared_agent_name, ci=ci)
     except ScaffoldPlanError as exc:
         if exc.code in UNKNOWN_NAME_CODES:
             reason = f"the declared scaffold plan names something this Cayu doesn't know: {exc}"
@@ -402,37 +401,6 @@ def render_preset_conversion(plan: PresetConversionPlan, *, applied: bool) -> st
         lines.append("Verify:")
         lines.extend(f"  {command}" for command in plan.verification_commands)
     return "\n".join(lines)
-
-
-def _declared_plan(
-    contract: Mapping[str, object], *, name: str, agent_name: str, ci: str
-) -> ApplicationPlan:
-    for field in ("preset", "provider", "execution"):
-        if type(contract.get(field)) is not str:
-            raise ScaffoldPlanError("invalid_" + field, f"{field} must be a string")
-    recorded = contract.get("capabilities")
-    if not isinstance(recorded, list) or any(type(item) is not str for item in recorded):
-        raise ScaffoldPlanError("invalid_capabilities", "capabilities must be a list of strings")
-    preset = cast("str", contract["preset"])
-    defaults = set(preset_spec(preset).default_capabilities)
-    recorded = list(declared_capabilities(preset, cast("list[str]", recorded)))
-    selected = set(recorded)
-    plan = normalize_application_plan(
-        name=name,
-        agent_name=agent_name,
-        preset=preset,
-        provider=cast("str", contract["provider"]),
-        execution=cast("str", contract["execution"]),
-        with_capabilities=tuple(sorted(selected - defaults)),
-        without_capabilities=tuple(sorted(defaults - selected)),
-        ci=ci,
-    )
-    if list(plan.capabilities) != recorded:
-        raise ScaffoldPlanError(
-            "capabilities_not_normalized",
-            "capabilities must match the normalized selected plan",
-        )
-    return plan
 
 
 def _declared_agent_name(root: Path) -> str | None:

@@ -17,7 +17,12 @@ from cayu.cli import main
 from cayu.cli._constant_branches import has_constant_branches
 from cayu.cli.project import project_context
 from cayu.cli.scaffold import project_files
-from cayu.cli.scaffold_plan import PRESETS, normalize_application_plan
+from cayu.cli.scaffold_plan import (
+    PRESETS,
+    ScaffoldPlanError,
+    declared_plan,
+    normalize_application_plan,
+)
 
 
 def _json_output(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
@@ -1002,3 +1007,71 @@ main(["new", "recoverable", "--dir", {str(tmp_path)!r}])
         for path in tmp_path.glob(".cayu-tree-publication-*.jsonl")
         if not path.name.endswith("-receipt.jsonl")
     ]
+
+
+def _coding_record(**fields: object) -> dict[str, object]:
+    """A `[tool.cayu.scaffold]` record of a coding project on Docker, with *fields* set."""
+
+    plan = normalize_application_plan(
+        name="project", agent_name="project", preset="coding", execution="docker"
+    )
+    record: dict[str, object] = {
+        "preset": "coding",
+        "provider": "neutral",
+        "execution": "docker",
+        "capabilities": list(plan.capabilities),
+    }
+    return {**record, **fields}
+
+
+@pytest.mark.parametrize(
+    "options", ({}, {"coding_toolchain": "python", "coding_command_authority": "structured"})
+)
+def test_a_coding_record_reads_with_its_recorded_or_default_coding_options(
+    options: dict[str, object],
+) -> None:
+    plan = declared_plan(_coding_record(**options), name="project", agent_name="project")
+
+    assert (plan.coding_toolchain, plan.coding_command_authority) == ("python", "structured")
+
+
+@pytest.mark.parametrize(
+    ("options", "reason"),
+    (
+        ({"coding_toolchain": "rust"}, "unknown_coding_toolchain"),
+        ({"coding_command_authority": "shell"}, "unknown_coding_command_authority"),
+        ({"coding_toolchain": 7}, "invalid_coding_toolchain"),
+        ({"coding_command_authority": ["structured"]}, "invalid_coding_command_authority"),
+    ),
+)
+def test_recorded_coding_options_are_validated_not_ignored(
+    options: dict[str, object], reason: str
+) -> None:
+    with pytest.raises(ScaffoldPlanError) as raised:
+        declared_plan(_coding_record(**options), name="project", agent_name="project")
+
+    assert raised.value.code == reason
+
+
+@pytest.mark.parametrize(
+    ("preset", "execution"), (("coding", "none"), ("agent", "docker"), ("agent", "none"))
+)
+def test_coding_options_left_on_a_project_off_coding_or_docker_are_ignored(
+    preset: str, execution: str
+) -> None:
+    # A project moved off the coding preset or Docker by hand may keep them.
+    capabilities = normalize_application_plan(
+        name="project", agent_name="project", preset=preset, execution=execution
+    ).capabilities
+    record = {
+        "preset": preset,
+        "provider": "neutral",
+        "execution": execution,
+        "capabilities": list(capabilities),
+        "coding_toolchain": "rust",
+        "coding_command_authority": 7,
+    }
+
+    plan = declared_plan(record, name="project", agent_name="project")
+
+    assert (plan.coding_toolchain, plan.coding_command_authority) == (None, None)

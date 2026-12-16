@@ -7,7 +7,7 @@ describes source generation only; a scaffold plan is never runtime authority.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, cast
 
@@ -1049,6 +1049,67 @@ def normalize_extension_declarations(
     if extensions != normalized:
         raise ScaffoldPlanError("extensions_not_normalized", "extensions must be sorted and unique")
     return normalized
+
+
+def declared_plan(
+    contract: Mapping[str, object], *, name: str, agent_name: str, ci: str = "github"
+) -> ApplicationPlan:
+    """The plan a project's `[tool.cayu.scaffold]` records, as this version normalizes it.
+
+    Both readers of the contract, `cayu check` and `cayu generate preset`, go through
+    here, so a recorded field can't be read by one and missed by the other.
+    """
+
+    for field in ("preset", "provider", "execution"):
+        if type(contract.get(field)) is not str:
+            raise ScaffoldPlanError("invalid_" + field, f"{field} must be a string")
+    capabilities = contract.get("capabilities")
+    if not isinstance(capabilities, list) or any(type(item) is not str for item in capabilities):
+        raise ScaffoldPlanError("invalid_capabilities", "capabilities must be a list of strings")
+    preset = cast("str", contract["preset"])
+    execution = cast("str", contract["execution"])
+    recorded = declared_capabilities(preset, cast("list[str]", capabilities))
+    defaults = set(preset_spec(preset).default_capabilities)
+    selected = set(recorded)
+    coding_toolchain, coding_command_authority = _declared_coding_options(
+        contract, preset=preset, execution=execution
+    )
+    plan = normalize_application_plan(
+        name=name,
+        agent_name=agent_name,
+        preset=preset,
+        provider=cast("str", contract["provider"]),
+        execution=execution,
+        with_capabilities=tuple(sorted(selected - defaults)),
+        without_capabilities=tuple(sorted(defaults - selected)),
+        ci=ci,
+        coding_toolchain=coding_toolchain,
+        coding_command_authority=coding_command_authority,
+    )
+    if recorded != plan.capabilities:
+        raise ScaffoldPlanError(
+            "capabilities_not_normalized",
+            "capabilities must match the normalized selected plan",
+        )
+    return plan
+
+
+def _declared_coding_options(
+    contract: Mapping[str, object], *, preset: str, execution: str
+) -> tuple[str | None, str | None]:
+    # `cayu new` records them only for a coding project on Docker, the only plans
+    # `normalize_application_plan` gives them to; elsewhere, such as on a project moved
+    # off either by hand, they mean nothing and are ignored.
+    if preset != "coding" or execution != "docker":
+        return None, None
+
+    def option(field: str) -> str | None:
+        value = contract.get(field)
+        if value is not None and type(value) is not str:
+            raise ScaffoldPlanError("invalid_" + field, f"{field} must be a string")
+        return value
+
+    return option("coding_toolchain"), option("coding_command_authority")
 
 
 def declared_capabilities(preset: str, recorded: Sequence[str]) -> tuple[str, ...]:
