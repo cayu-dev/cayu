@@ -29,9 +29,10 @@ if TYPE_CHECKING:
     from cayu.cli._cloud_api import CloudApiClient
 
 DEFAULT_SINCE = "24h"
-_SPAN = re.compile(r"([1-9][0-9]{0,5})([mhd])")
+# Any whole number of minutes, hours or days; one past the earliest time Python's datetime
+# holds is refused here.
+_SPAN = re.compile(r"([1-9][0-9]*)([mhd])")
 _UNITS = {"m": "minutes", "h": "hours", "d": "days"}
-_MAX_SPAN = timedelta(days=366)
 
 
 def since_span(value: str) -> timedelta:
@@ -40,9 +41,11 @@ def since_span(value: str) -> timedelta:
     span = _SPAN.fullmatch(value)
     if span is None:
         raise argparse.ArgumentTypeError(f"{value!r} is not a span like 30m, 24h or 7d")
-    delta = timedelta(**{_UNITS[span[2]]: int(span[1])})
-    if delta > _MAX_SPAN:
-        raise argparse.ArgumentTypeError("must be at most 366d")
+    try:
+        delta = timedelta(**{_UNITS[span[2]]: int(span[1])})
+        _ = datetime.now(UTC) - delta
+    except OverflowError:
+        raise argparse.ArgumentTypeError("is before the earliest time this CLI can write") from None
     return delta
 
 

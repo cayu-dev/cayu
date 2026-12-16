@@ -1776,10 +1776,10 @@ def test_usage_agent_reads_every_page_and_totals_them(
     cloud(
         {
             ("GET", _APPS): httpx.Response(200, json=_AGENTS),
-            ("GET", f"{path}?limit=100"): httpx.Response(
+            ("GET", path): httpx.Response(
                 200, json=_usage_page([_usage("r2", "2026-11-20T00:00:00Z")], cursor)
             ),
-            ("GET", f"{path}?limit=100&cursor={cursor}"): httpx.Response(
+            ("GET", f"{path}?cursor={cursor}"): httpx.Response(
                 200, json=_usage_page([_usage("r1", "2026-11-01T00:00:00Z")], None)
             ),
         }
@@ -1823,7 +1823,7 @@ class _UsageRoutes(dict[tuple[str, str], Any]):
 
     def __missing__(self, key: tuple[str, str]) -> Any:
         method, raw = key
-        if method != "GET" or not raw.startswith(_USAGE_PATH + "?"):
+        if method != "GET" or not (raw == _USAGE_PATH or raw.startswith(_USAGE_PATH + "?")):
             raise KeyError(key)
         return self.page
 
@@ -1994,8 +1994,8 @@ def test_usage_agent_keeps_clouds_refusal_of_another_query(
     assert "too old" in output["error"]["message"]
     # Once with the window, then once without it, as for a Cloud older than the window.
     assert [sorted(query) for query in routes.queries] == [
-        ["cursor", "limit", "since"],
-        ["cursor", "limit"],
+        ["cursor", "since"],
+        ["cursor"],
     ]
 
 
@@ -2120,28 +2120,26 @@ class _EmptyPageRoutes(_UsageRoutes):
         return httpx.Response(200, json=_usage_page([], "c" * 64))
 
 
-def test_usage_totals_say_they_are_partial_when_pages_remain(
-    cloud, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+def test_usage_pages_that_repeat_a_cursor_stop_with_an_error(
+    cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from cayu.cli import _cloud_gateway
+    routes = _EmptyPageRoutes("honours")
+    cloud(routes)
 
-    monkeypatch.setattr(_cloud_gateway, "MAX_USAGE_PAGES", 1)
+    code, output = _run(["usage", "agent", "--application", "my-agent", "--all", "--json"], capsys)
+
+    assert (code, output["error"]["category"]) == (2, "api_response_invalid")
+    assert "repeat a cursor" in output["error"]["message"]
+    assert len(routes.queries) == 2
+
+
+def test_usage_one_page_says_more_remain(cloud, capsys: pytest.CaptureFixture[str]) -> None:
     cloud(_EmptyPageRoutes("honours"))
 
-    arguments = ["cloud", "gateway", "usage", "agent", "--application", "my-agent"]
-    assert main([*arguments, "--since", "2026-11-01T00:00:00Z"]) == 0
+    assert main(["cloud", "gateway", "usage", "agent", "--application", "my-agent"]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert "Total so far: 0 settled requests, $0.00" in lines
-    assert (
-        "Stopped at the limit of 1 pages one command reads, with more remaining: the window "
-        "may hold more; go on with --cursor below."
-    ) in lines
     assert lines[-1] == f"More: --cursor {'c' * 64}"
-
-    code, output = _run([*arguments[2:], "--all", "--json"], capsys)
-    assert code == 0
-    assert output["result"]["complete"] is False
-    assert output["result"]["next_cursor"] == "c" * 64
 
 
 _SUMMARY = "/v1/gateway/agents/my-agent/usage/summary"
@@ -2302,3 +2300,53 @@ def test_an_amount_has_no_ceiling_of_the_clis_own() -> None:
     for amount in ("abc", "-1", "1.0000000001", "01"):
         with pytest.raises(argparse.ArgumentTypeError):
             dollars_to_nano(amount)
+
+
+def test_create_sends_many_models_and_a_long_expiry_and_shows_clouds_refusal(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    refusal = {"detail": [{"loc": ["body", "allowed_models"], "msg": "Too many", "type": "x"}]}
+    fake = cloud(
+        {
+            ("GET", _ME): httpx.Response(200, json={**_IDENTITY, _PERSONAL: True}),
+            ("POST", _KEYS): httpx.Response(422, json=refusal),
+        }
+    )
+    models = [item for index in range(300) for item in ("--model", f"model-{index}")]
+
+    code, output = _run(
+        ["keys", "create", "--name", "n", *models, "--expires", "999999d", "--personal"], capsys
+    )
+
+    assert code == 2
+    assert output["error"]["message"].endswith("(allowed_models): Too many")
+    assert len(_body(fake.requests[-1])["allowed_models"]) == 300
+
+
+@pytest.mark.parametrize("expires", ["0d", "-1h", "10x", "9999999999d"])
+def test_create_refuses_an_expiry_it_cant_write(
+    expires: str, cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({})
+
+    code, output = _run(
+        ["keys", "create", "--name", "n", "--model", "m", "--expires", expires], capsys
+    )
+
+    assert (code, output["error"]["category"]) == (2, "invalid_input")
+    assert fake.requests == []
+
+
+def test_page_size_is_sent_as_given_and_help_states_no_bound(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({("GET", f"{_KEYS}?limit=5000"): httpx.Response(200, json={"items": []})})
+
+    code, _ = _run(["keys", "list", "--limit", "5000", "--json"], capsys)
+    assert code == 0 and fake.requests[-1].url.params["limit"] == "5000"
+
+    with pytest.raises(SystemExit):
+        main(["cloud", "gateway", "keys", "list", "--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "Cayu Cloud decides when it is left out" in help_text
+    assert "1 to 100" not in help_text

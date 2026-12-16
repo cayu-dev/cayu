@@ -485,7 +485,7 @@ def test_service_health_says_who_paused_the_agent_and_why(
     assert shown in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("span", ["24", "0h", "1w", "400d"])
+@pytest.mark.parametrize("span", ["24", "0h", "1w", "-5d", "99999999999d"])
 def test_service_health_refuses_a_bad_since(span: str, capsys: pytest.CaptureFixture[str]) -> None:
     code = main(["cloud", "service", "health", "--application", "agent-1", "--since", span])
 
@@ -605,3 +605,12 @@ def test_the_oldest_inbox_item_is_only_read_from_a_whole_inbox(
             return await agent.oldest_inbox_item_at()
 
     assert asyncio.run(read()) is None
+
+
+def test_service_health_takes_a_long_since() -> None:
+    from datetime import timedelta
+
+    from cayu.cli._cloud_service_health import since_span
+
+    assert since_span("400d") == timedelta(days=400)
+    assert since_span("2000d") == timedelta(days=2000)

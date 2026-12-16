@@ -30,8 +30,6 @@ from cayu.cli._cloud_api import CloudApiError
 from cayu.cli._cloud_diagnostics import safe_text
 
 DROPS_KEPT_CHANGE = "drops_kept_change"
-# Cayu Cloud's bound on one deploy's acknowledgements; keep it identical to Cloud's.
-MAX_ACKNOWLEDGED_CHANGES = 32
 _FIELD = "acknowledge_dropped_changes"
 _FLAG = "--acknowledge-dropped-change"
 _CHANGE_ID = re.compile(r"[0-9a-f]{64}")
@@ -96,13 +94,7 @@ def acknowledged_changes(arguments: argparse.Namespace) -> tuple[str, ...]:
             _change_id(value)
         except argparse.ArgumentTypeError as exc:
             raise CloudApiError("invalid_input", f"{_FLAG}: {exc}") from None
-    changes = tuple(sorted(set(given)))
-    if len(changes) > MAX_ACKNOWLEDGED_CHANGES:
-        raise CloudApiError(
-            "invalid_input",
-            f"At most {MAX_ACKNOWLEDGED_CHANGES} distinct {_FLAG} changes can be given.",
-        )
-    return changes
+    return tuple(sorted(set(given)))
 
 
 def acknowledgement_payload(changes: Sequence[str]) -> dict[str, Any] | None:
@@ -186,12 +178,7 @@ def raise_kept_change_refusal(
             "checkout keeps it, with its mission's id from `cayu cloud compound list`."
         )
     drop, drop_stripped = _pasteable(_with_acknowledgements(deploy_command, named))
-    if drop is not None and drop.count(_FLAG) > MAX_ACKNOWLEDGED_CHANGES:
-        notes.append(
-            f"One deploy acknowledges at most {MAX_ACKNOWLEDGED_CHANGES} changes, so these "
-            "can't all be dropped in one deploy: pull some of them into the source first."
-        )
-    elif drop is None:
+    if drop is None:
         notes.append(
             "The deploy can't be repeated here as a command to paste: run it again adding "
             f"{_FLAG} CHANGE_ID for each change listed."

@@ -19,8 +19,6 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from cayu.cli._output import terminal_safe
 
-_MAX_NAME = 100
-
 
 def add_timezone_parser(areas: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Add `timezone` to `cayu cloud gateway`."""
@@ -67,8 +65,6 @@ def _add_json_argument(parser: argparse.ArgumentParser) -> None:
 def timezone_name(value: str) -> str:
     """The canonical IANA name of ``value``, or a refusal saying what is accepted."""
 
-    if not 1 <= len(value) <= _MAX_NAME:
-        raise argparse.ArgumentTypeError(f"must be an IANA timezone of 1 to {_MAX_NAME} characters")
     try:
         # A case-insensitive file system finds "europe/london", which Cloud's zone list doesn't.
         if value in available_timezones():

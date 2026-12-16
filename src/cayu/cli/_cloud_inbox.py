@@ -24,6 +24,8 @@ from typing import Any
 from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
+from cayu.cli._cloud_compass import _invalid_here
+from cayu.cli._cloud_compass_probes import _positive_whole_number
 from cayu.cli._cloud_service_logs import log_time
 from cayu.cli._cloud_writes import (
     CloudWriteError,
@@ -35,8 +37,6 @@ from cayu.cli._inbox_client import DECISION_FILTERS_UNSUPPORTED, DECISION_OUTCOM
 
 #: The decisions an item takes, each a command of its own.
 DECISIONS = ("approve", "deny", "answer", "dismiss", "keep", "drop")
-#: The most decision records Cloud answers with in one page.
-_DECISIONS_PAGE_LIMIT = 100
 _APPLICATION_HELP = "The Agent's name, slug or id."
 
 
@@ -158,8 +158,8 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
     )
     decisions.add_argument(
         "--limit",
-        type=_page_limit,
-        help=f"At most this many (1 to {_DECISIONS_PAGE_LIMIT}; Cloud's default otherwise).",
+        type=_positive_whole_number,
+        help="At most this many; Cayu Cloud decides when it is left out.",
     )
     decisions.add_argument(
         "--cursor", help="Go on from a page: the next_cursor it printed, with the same filters."
@@ -247,7 +247,10 @@ def _decisions(
     ):
         if value is not None:
             query[name] = value
-    result = client.request("GET", "/v1/inbox/decisions", query=query or None)
+    try:
+        result = client.request("GET", "/v1/inbox/decisions", query=query or None)
+    except CloudApiError as exc:
+        raise _invalid_here(exc) or exc from None
     if filters and not isinstance(result.get("filters"), dict):
         # A Cloud that doesn't echo the filters ignored them, and listed every record.
         raise CloudApiError("decision_filters_unsupported", DECISION_FILTERS_UNSUPPORTED)
@@ -260,13 +263,3 @@ def _agent(application_id: str) -> str:
 
 def _answer(operation: str, result: dict[str, Any]) -> dict[str, Any]:
     return {"operation": f"inbox.{operation}", "result": result}
-
-
-def _page_limit(value: str) -> int:
-    try:
-        number = int(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be a whole number") from exc
-    if not 1 <= number <= _DECISIONS_PAGE_LIMIT:
-        raise argparse.ArgumentTypeError(f"must be 1 to {_DECISIONS_PAGE_LIMIT}")
-    return number

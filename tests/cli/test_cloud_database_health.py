@@ -154,7 +154,7 @@ def test_json_keeps_only_the_known_fields(cloud, capsys: pytest.CaptureFixture[s
         "observed_at": "postgresql://admin:secret@host/db",
         "unavailable": {"pooler": "postgresql://admin:secret@host/db"},
     }
-    cloud({("GET", f"{_HEALTH}?window_minutes=15"): httpx.Response(200, json=leaky)})
+    cloud({("GET", f"{_HEALTH}"): httpx.Response(200, json=leaky)})
 
     code, out = _run(["--json"], capsys)
 
@@ -179,7 +179,7 @@ def test_a_path_that_isnt_text_is_dropped(
     cloud, capsys: pytest.CaptureFixture[str], path: object
 ) -> None:
     answer = {**_ANSWER, "round_trips": {**_ANSWER["round_trips"], "path": path}}
-    cloud({("GET", f"{_HEALTH}?window_minutes=15"): httpx.Response(200, json=answer)})
+    cloud({("GET", f"{_HEALTH}"): httpx.Response(200, json=answer)})
 
     code, out = _run(["--json"], capsys)
 
@@ -195,7 +195,7 @@ def test_unavailable_parts_say_why(cloud, capsys: pytest.CaptureFixture[str]) ->
         "instance": None,
         "unavailable": {"pooler": "no_samples", "instance": "metrics_not_permitted"},
     }
-    cloud({("GET", f"{_HEALTH}?window_minutes=15"): httpx.Response(200, json=answer)})
+    cloud({("GET", f"{_HEALTH}"): httpx.Response(200, json=answer)})
 
     code, out = _run([], capsys)
 
@@ -214,7 +214,7 @@ def test_a_burstable_class_is_told_apart(cloud, capsys: pytest.CaptureFixture[st
             "cpu_credit_balance": None,
         },
     }
-    cloud({("GET", f"{_HEALTH}?window_minutes=15"): httpx.Response(200, json=answer)})
+    cloud({("GET", f"{_HEALTH}"): httpx.Response(200, json=answer)})
 
     code, out = _run([], capsys)
 
@@ -252,7 +252,7 @@ def test_a_burstable_class_is_told_apart(cloud, capsys: pytest.CaptureFixture[st
 def test_refusals_say_what_they_mean(
     cloud, capsys: pytest.CaptureFixture[str], response: httpx.Response, message: str
 ) -> None:
-    cloud({("GET", f"{_HEALTH}?window_minutes=15"): response})
+    cloud({("GET", f"{_HEALTH}"): response})
 
     code, out = _run(["--json"], capsys)
 
@@ -260,12 +260,39 @@ def test_refusals_say_what_they_mean(
     assert message in out
 
 
-@pytest.mark.parametrize(("value", "minutes"), [("15m", 15), ("1m", 1), ("2h", 120), ("6h", 360)])
+@pytest.mark.parametrize(
+    ("value", "minutes"), [("15m", 15), ("1m", 1), ("2h", 120), ("6h", 360), ("900h", 54000)]
+)
 def test_the_window_is_minutes_or_hours(value: str, minutes: int) -> None:
     assert window_minutes(value) == minutes
 
 
-@pytest.mark.parametrize("value", ["0m", "7h", "361m", "90s", "1d", "soon", "15"])
-def test_a_window_outside_the_bounds_is_refused(value: str) -> None:
+@pytest.mark.parametrize("value", ["0m", "0h", "-1m", "90s", "1d", "soon", "15"])
+def test_a_window_that_is_not_a_positive_span_is_refused(value: str) -> None:
     with pytest.raises(argparse.ArgumentTypeError):
         window_minutes(value)
+
+
+def test_a_long_window_is_sent_and_clouds_refusal_is_shown_in_its_words(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    detail = [
+        {"loc": ["query", "window_minutes"], "msg": "Input is past a fake bound", "type": "x"}
+    ]
+    fake = cloud(
+        {("GET", f"{_HEALTH}?window_minutes=54000"): httpx.Response(422, json={"detail": detail})}
+    )
+
+    code, out = _run(["--window", "900h", "--json"], capsys)
+
+    assert code != 0 and "window_minutes=54000" in str(fake.requests[-1].url)
+    assert "Input is past a fake bound" in json.loads(out)["error"]["message"]
+
+
+def test_help_states_no_window_of_clouds(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["cloud", "service", "database", "--help"])
+
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "Cayu Cloud decides when it is left out" in help_text
+    assert "6h" not in help_text and "(15m)" not in help_text

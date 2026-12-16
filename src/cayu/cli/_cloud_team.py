@@ -15,6 +15,8 @@ from typing import Any
 from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
+from cayu.cli._cloud_compass import _invalid_here
+from cayu.cli._cloud_compass_probes import _positive_whole_number
 from cayu.cli._output import terminal_safe
 
 #: The `team` commands that change the Organization's members or invitations.
@@ -25,7 +27,6 @@ _ADMIN_ACTIONS = frozenset({"invitations", *TEAM_CHANGES})
 _AGENT_PEOPLE = frozenset({"people", "agent-people", "set-agent-people"})
 _MEMBERS = "/v1/organization/members"
 _INVITATIONS = "/v1/organization/invitations"
-_MAX_MEMBERS_PAGE = 100
 
 
 def add_team_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -51,9 +52,8 @@ def add_team_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser
     )
     members.add_argument(
         "--limit",
-        type=_page_size,
-        default=_MAX_MEMBERS_PAGE,
-        help=f"Members per page, 1 to {_MAX_MEMBERS_PAGE} (default {_MAX_MEMBERS_PAGE}).",
+        type=_positive_whole_number,
+        help="Members per page; Cayu Cloud decides when it is left out.",
     )
     members.add_argument("--cursor", help="The next_cursor of the previous page.")
     actions.add_parser(
@@ -182,6 +182,9 @@ def _with_reason(exc: CloudApiError) -> CloudApiError:
             names = ", ".join(terminal_safe(user_id) for user_id in unknown[:20])
             return _reworded(exc, f"{exc} Not in the Organization: {names}.")
         return exc
+    invalid = _invalid_here(exc)
+    if invalid is not None:
+        return invalid
     if exc.code is None and exc.status_code in {404, 422} and exc.detail is not None:
         return _reworded(exc, f"{exc} Cayu Cloud said: {exc.detail}")
     return exc
@@ -206,10 +209,10 @@ def _team_request(
 ) -> dict[str, Any]:
     action = arguments.team_command
     if action == "members":
-        query = {"limit": str(arguments.limit)}
+        query = {} if arguments.limit is None else {"limit": str(arguments.limit)}
         if arguments.cursor:
             query["cursor"] = arguments.cursor
-        return client.request("GET", _MEMBERS, query=query)
+        return client.request("GET", _MEMBERS, query=query or None)
     if action == "roles":
         return client.request("GET", "/v1/organization/roles")
     if action == "invitations":
@@ -239,13 +242,3 @@ def _team_request(
         return client.request("GET", path)
     user_ids = [] if arguments.no_one else list(dict.fromkeys(arguments.user_ids))
     return client.request("PUT", path, payload={"user_ids": user_ids})
-
-
-def _page_size(value: str) -> int:
-    try:
-        number = int(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be a whole number") from exc
-    if not 1 <= number <= _MAX_MEMBERS_PAGE:
-        raise argparse.ArgumentTypeError(f"must be 1 to {_MAX_MEMBERS_PAGE}")
-    return number

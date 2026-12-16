@@ -271,8 +271,32 @@ def test_decisions_refuses_filters_a_cloud_did_not_apply(
     assert output["error"]["category"] == "decision_filters_unsupported"
 
 
-def test_decisions_limit_is_one_page_of_cloud(capsys: pytest.CaptureFixture[str]) -> None:
-    code, output = _run(["decisions", "--limit", "101"], capsys)
+def test_decisions_sends_a_large_limit_and_shows_clouds_refusal(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    detail = [{"loc": ["query", "limit"], "msg": "Input is past a fake bound", "type": "x"}]
+    fake = cloud(
+        {("GET", "/v1/inbox/decisions?limit=100000"): httpx.Response(422, json={"detail": detail})}
+    )
+
+    code, output = _run(["decisions", "--limit", "100000"], capsys)
+
+    assert code == 2 and len(fake.requests) == 1
+    assert "Input is past a fake bound" in output["error"]["message"]
+
+
+@pytest.mark.parametrize("limit", ["0", "-1", "many"])
+def test_decisions_refuses_a_limit_that_is_not_positive(
+    limit: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, output = _run(["decisions", "--limit", limit], capsys)
 
     assert (code, output["error"]["category"]) == (2, "invalid_input")
-    assert "1 to 100" in output["error"]["message"]
+
+
+def test_decisions_help_states_no_page_size_of_clouds(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["cloud", "inbox", "decisions", "--help"])
+
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "Cayu Cloud decides when it is left out" in help_text and "100" not in help_text

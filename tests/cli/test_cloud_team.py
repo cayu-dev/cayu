@@ -81,7 +81,7 @@ def test_team_reads_need_no_organization_check(cloud, capsys: pytest.CaptureFixt
             ("GET", "/v1/organization/members?limit=20&cursor=next-1"): httpx.Response(
                 200, json={"items": [_MEMBER], "next_cursor": None}
             ),
-            ("GET", "/v1/organization/members?limit=100"): httpx.Response(
+            ("GET", "/v1/organization/members"): httpx.Response(
                 200, json={"items": [_MEMBER], "next_cursor": "next-1"}
             ),
             ("GET", "/v1/organization/roles"): httpx.Response(
@@ -114,12 +114,33 @@ def test_team_reads_need_no_organization_check(cloud, capsys: pytest.CaptureFixt
     assert all(request.url.path != "/v1/me" for request in fake.requests)
 
 
-def test_members_refuses_a_page_size_cloud_would_refuse(
-    capsys: pytest.CaptureFixture[str],
+def test_members_sends_a_large_page_size_and_shows_clouds_refusal(
+    cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    code, output = _run(["team", "members", "--limit", "101"], capsys)
-    assert code == 2
-    assert "must be 1 to 100" in output["error"]["message"]
+    detail = [{"loc": ["query", "limit"], "msg": "Input is past a fake bound", "type": "x"}]
+    route = ("GET", "/v1/organization/members?limit=100000")
+    fake = cloud({route: httpx.Response(422, json={"detail": detail})})
+
+    code, output = _run(["team", "members", "--limit", "100000"], capsys)
+
+    assert code == 2 and len(fake.requests) == 1
+    assert "Input is past a fake bound" in output["error"]["message"]
+
+
+@pytest.mark.parametrize("limit", ["0", "-1", "many"])
+def test_members_refuses_a_page_size_that_is_not_positive(
+    limit: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, output = _run(["team", "members", "--limit", limit], capsys)
+    assert (code, output["error"]["category"]) == (2, "invalid_input")
+
+
+def test_members_help_states_no_page_size_of_clouds(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["cloud", "team", "members", "--help"])
+
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "Cayu Cloud decides when it is left out" in help_text and "100" not in help_text
 
 
 def test_team_changes_say_where_they_act_and_send_what_cloud_takes(
@@ -289,7 +310,7 @@ def test_team_refusals_say_who_may_run_them_and_why(
             ("POST", "/v1/organization/invitations"): httpx.Response(
                 403, json={"detail": "Organization administrator access is required."}
             ),
-            ("GET", "/v1/organization/members?limit=100"): httpx.Response(
+            ("GET", "/v1/organization/members"): httpx.Response(
                 403, json={"detail": "A signed-in Cayu Cloud user is required."}
             ),
             ("PUT", "/v1/organization/members/user_ada/role"): httpx.Response(

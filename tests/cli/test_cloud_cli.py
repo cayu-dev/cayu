@@ -5481,3 +5481,22 @@ def test_cloud_env_eval_scope_names_what_was_stored_before_a_refusal(tmp_path: P
 
 def test_cloud_env_scope_is_agent_unless_eval_is_asked() -> None:
     assert main(["cloud", "env", "list", "--application", "a", "--scope", "live"]) == 2
+
+
+def test_deployment_list_sends_a_large_limit_to_the_listing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    asked: list[int] = []
+
+    def listing(_client: object, application_id: str, *, limit: int) -> dict[str, Any]:
+        asked.append(limit)
+        return {"schema_version": 1, "application_id": application_id, "items": []}
+
+    monkeypatch.setattr(cloud_cli, "_cloud_client", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(cloud_cli, "_application_id", lambda _client, name: name)
+    monkeypatch.setattr(cloud_cli, "list_releases", listing)
+
+    arguments = ["cloud", "deployment", "list", "--application", "my-agent", "--limit", "5000"]
+    assert main([*arguments, "--json"]) == 0
+    assert asked == [5000]
+    capsys.readouterr()

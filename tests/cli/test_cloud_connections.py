@@ -3030,7 +3030,8 @@ def test_activity_refuses_a_cursor_a_cloud_before_paging_would_ignore(
         ["--since", "2026-11-19T09:00:00"],
         ["--since", "0d"],
         ["--limit", "0"],
-        ["--limit", "501"],
+        ["--limit", "many"],
+        ["--since", "99999999999d"],
     ],
 )
 def test_activity_refuses_a_malformed_since_or_limit_before_asking_cloud(
@@ -3042,6 +3043,24 @@ def test_activity_refuses_a_malformed_since_or_limit_before_asking_cloud(
 
     assert (code, output["error"]["category"]) == (2, "invalid_input")
     assert fake.requests == []
+
+
+def test_activity_sends_a_large_limit_and_shows_clouds_refusal_in_its_words(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    detail = [{"loc": ["query", "limit"], "msg": "Input is past a fake bound", "type": "x"}]
+    route = ("GET", "/v1/connections/warehouse/activity?limit=100000")
+    fake = cloud({route: httpx.Response(422, json={"detail": detail})})
+
+    code, output = _run(["connections", "activity", "warehouse", "--limit", "100000"], capsys)
+
+    assert code == 2 and len(fake.requests) == 1
+    assert "Input is past a fake bound" in output["error"]["message"]
+
+    with pytest.raises(SystemExit):
+        main(["cloud", "connections", "activity", "--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "500" not in help_text and "default is 100" not in help_text
 
 
 _REPOSITORIES = ("GET", "/v1/connections/my-github-app/repositories")

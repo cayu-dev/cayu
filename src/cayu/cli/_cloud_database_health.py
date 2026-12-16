@@ -10,9 +10,9 @@ CPU credits.
 - Round trips: measured by Cloud as it answers, from its API in the Agent's network straight to
   the instance (connecting, then ten ``SELECT 1``).
 - Connections: the Agent role's connections to its database now, by state.
-- Pooler: what PgBouncer measured for the Agent's database over the window (`--window`, 15
-  minutes by default, at most 6 hours): average query, transaction and wait times, the longest
-  wait, and the most waiting clients and server connections in any minute.
+- Pooler: what PgBouncer measured for the Agent's database over the window (`--window`; Cayu
+  Cloud decides how long when it is left out): average query, transaction and wait times, the
+  longest wait, and the most waiting clients and server connections in any minute.
 - Instance: the shared instance's CPU, CPU credit balance and connections over the window.
 
 A part Cloud can't read is shown as unavailable with its reason. Nothing is changed, and the
@@ -31,12 +31,11 @@ from datetime import datetime
 from typing import Any, cast
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
+from cayu.cli._cloud_compass import _invalid_here
 from cayu.cli._cloud_releases import _when, add_output_argument, render_failure
 from cayu.cli._cloud_settings import _cell, _table
 
 SCHEMA_VERSION = 1
-DEFAULT_WINDOW_MINUTES = 15
-MAX_WINDOW_MINUTES = 360
 _INSTANCE_CLASS = re.compile(r"db\.[a-z0-9]+\.[a-z0-9]+")
 _REASON = re.compile(r"[a-z_]{1,64}")
 _SPAN = re.compile(r"(\d+)([mh])")
@@ -68,14 +67,14 @@ _REASONS = {
 
 
 def window_minutes(value: str) -> int:
-    """`--window`: a span of whole minutes or hours (`15m`, `2h`), from 1 minute to 6 hours."""
+    """`--window`: a span of whole minutes or hours (`15m`, `2h`), at least 1 minute."""
 
     span = _SPAN.fullmatch(value)
     if span is None:
         raise argparse.ArgumentTypeError(f"{value!r} is not a span like 15m or 2h")
     minutes = int(span[1]) * (60 if span[2] == "h" else 1)
-    if not 1 <= minutes <= MAX_WINDOW_MINUTES:
-        raise argparse.ArgumentTypeError("must be from 1m to 6h")
+    if minutes < 1:
+        raise argparse.ArgumentTypeError("must be at least 1m")
     return minutes
 
 
@@ -83,9 +82,11 @@ def add_service_database_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--window",
         type=window_minutes,
-        default=DEFAULT_WINDOW_MINUTES,
         metavar="SPAN",
-        help="How far back the pooler and instance figures reach: 15m, 1h, up to 6h (15m).",
+        help=(
+            "How far back the pooler and instance figures reach, such as 15m or 1h; Cayu Cloud "
+            "decides when it is left out."
+        ),
     )
     add_output_argument(parser, render_database_health, failure=render_failure)
 
@@ -97,7 +98,7 @@ def service_database(
         answer = client.request(
             "GET",
             f"/v1/applications/{application_id}/service/database",
-            query={"window_minutes": str(arguments.window)},
+            query=None if arguments.window is None else {"window_minutes": str(arguments.window)},
         )
     except CloudApiError as exc:
         raise _health_error(exc) from None
@@ -227,6 +228,9 @@ def _ms(value: object) -> str:
 def _health_error(error: CloudApiError) -> CloudApiError:
     """Say what a refused read means; Cloud's own code and message win where it sends one."""
 
+    invalid = _invalid_here(error)
+    if invalid is not None:
+        return invalid
     if error.code == "agent_database_not_found":
         message = "The Agent has no database yet; deploy it first."
     elif error.code == "agent_database_health_unavailable":

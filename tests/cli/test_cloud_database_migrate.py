@@ -144,6 +144,8 @@ class RejectingCloud:
                 "Cayu Cloud API returned HTTP 422.",
                 status_code=422,
                 rejected_fields=self.fields,
+                # As the client keeps a validation refusal's messages.
+                validation_messages=tuple("Extra inputs are not permitted" for _ in self.fields),
             )
         raise AssertionError(f"unexpected Cloud request: {method} {path}")
 

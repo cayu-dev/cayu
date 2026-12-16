@@ -1996,3 +1996,12 @@ def test_turning_case_review_on_or_off_again_keeps_values_that_begin_with_a_dash
         parsed = _parsed(command)
         assert (parsed.cases_command, parsed.application) == (action, "example-agent")
         assert (parsed.context, parsed.intended_organization) == (Path("-ctx.json"), "-acme")
+
+
+def test_a_duration_back_takes_any_whole_number_the_clock_can_write() -> None:
+    import argparse
+    from datetime import UTC, datetime
+
+    assert _cloud_case_writes._when("400000m") < datetime.now(UTC).isoformat()
+    with pytest.raises(argparse.ArgumentTypeError, match="earliest time"):
+        _cloud_case_writes._when("99999999999d")

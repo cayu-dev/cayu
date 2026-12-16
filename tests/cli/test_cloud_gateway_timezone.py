@@ -330,3 +330,12 @@ def test_set_says_where_it_acts_and_refuses_another_organization(
     assert code == 2
     assert "org_other" in output["error"]["message"]
     assert len(fake.requests) == requests
+
+
+def test_a_long_name_is_judged_by_the_zone_list_alone() -> None:
+    import argparse
+
+    from cayu.cli._cloud_gateway_timezone import timezone_name
+
+    with pytest.raises(argparse.ArgumentTypeError, match="isn't an IANA timezone name"):
+        timezone_name("Europe/" + "x" * 200)

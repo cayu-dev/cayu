@@ -79,6 +79,8 @@ from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_api_keys import API_KEY_PREFIX
+from cayu.cli._cloud_compass import _invalid_here
+from cayu.cli._cloud_compass_probes import _positive_whole_number
 from cayu.cli._cloud_connector_tools import (
     add_connector_tools_parser,
     add_run_tool_parser,
@@ -179,9 +181,9 @@ ACTIVITY_PAGING_UNAVAILABLE = (
     "without --cursor, narrowing it with --since and --limit."
 )
 
-#: The most calls one `connections activity` page asks for, as Cloud allows.
-MAX_ACTIVITY_LIMIT = 500
-_DURATION = re.compile(r"([1-9][0-9]{0,5})([mhd])")
+# Any whole number of minutes, hours or days back; one past the earliest time Python's
+# datetime holds is refused here, and Cloud judges the rest.
+_DURATION = re.compile(r"([1-9][0-9]*)([mhd])")
 #: A connection's `error` code, alone or before its message (`role_not_assumable: AWS ...`).
 _ERROR_CODE = re.compile(r"[a-z][a-z0-9_]*")
 _CODED_ERROR = re.compile(r"(?P<code>[a-z][a-z0-9_]*)(?:: (?P<said>.+))?", re.DOTALL)
@@ -483,14 +485,14 @@ def add_connections_parsers(
         metavar="DURATION|TIME",
         help=(
             "Only calls since then: a duration back from now (30m, 24h, 7d) or a time with "
-            "its offset (2026-11-19T09:00:00Z). Cloud's default is the last 24 hours."
+            "its offset (2026-11-19T09:00:00Z). Cayu Cloud decides when it is left out."
         ),
     )
     activity.add_argument(
         "--limit",
-        type=_activity_limit,
+        type=_positive_whole_number,
         metavar="N",
-        help=f"At most N calls, 1-{MAX_ACTIVITY_LIMIT}. Cloud's default is 100.",
+        help="At most N calls; Cayu Cloud decides when it is left out.",
     )
     activity.add_argument(
         "--cursor",
@@ -1269,8 +1271,13 @@ def _since(value: str) -> str:
 
     duration = _DURATION.fullmatch(value)
     if duration:
-        back = timedelta(**{_DURATION_UNITS[duration.group(2)]: int(duration.group(1))})
-        return (datetime.now(UTC) - back).isoformat()
+        try:
+            back = timedelta(**{_DURATION_UNITS[duration.group(2)]: int(duration.group(1))})
+            return (datetime.now(UTC) - back).isoformat()
+        except OverflowError:
+            raise argparse.ArgumentTypeError(
+                "is before the earliest time this CLI can write"
+            ) from None
     try:
         moment = datetime.fromisoformat(value)
     except ValueError:
@@ -1281,12 +1288,6 @@ def _since(value: str) -> str:
             "2026-11-19T09:00:00Z"
         )
     return moment.isoformat()
-
-
-def _activity_limit(value: str) -> int:
-    if not value.isdecimal() or not 1 <= int(value) <= MAX_ACTIVITY_LIMIT:
-        raise argparse.ArgumentTypeError(f"must be a whole number from 1 to {MAX_ACTIVITY_LIMIT}")
-    return int(value)
 
 
 def _yes_no(value: object) -> str:
@@ -1659,7 +1660,10 @@ def _activity(arguments: argparse.Namespace, client: CloudApiClient, path: str) 
         )
         if value is not None
     }
-    result = client.request("GET", f"{path}/activity", query=query)
+    try:
+        result = client.request("GET", f"{path}/activity", query=query)
+    except CloudApiError as exc:
+        raise _invalid_here(exc) or exc from None
     if arguments.cursor is not None and "next_cursor" not in result:
         # A Cayu Cloud from before paging ignores the cursor and answers the first page.
         raise _command_error("activity_paging_unavailable", ACTIVITY_PAGING_UNAVAILABLE)

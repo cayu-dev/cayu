@@ -983,7 +983,8 @@ it, and says what to run instead when a credential was left out or a command can
   For a repository Cloud builds, pull it in a checkout of that repository (with `--path` set to
   the manifest's directory when it isn't the root) and push it.
 - **Drop it on purpose** (`next.drop`): the same deploy with `--acknowledge-dropped-change
-  CHANGE_ID` for each change (repeatable, the full 64-character id, at most 32 in one deploy).
+  CHANGE_ID` for each change (repeatable, the full 64-character id; Cloud judges how many one
+  deploy takes, and its refusal is shown in its own words).
   Cloud records that you dropped it, on the new Release and on the one that promoted the
   change, and stops checking it.
 
@@ -1552,7 +1553,8 @@ cayu cloud team set-role USER_ID --role admin
 cayu cloud team remove USER_ID --membership-id MEMBERSHIP_ID
 ```
 
-`members` lists one page of members (`--limit`, 1 to 100) with each one's `user_id`, role and
+`members` lists one page of members (`--limit`; Cloud decides the page when it is left out)
+with each one's `user_id`, role and
 `membership_id`; pass the answer's `next_cursor` as `--cursor` for the next page. `roles` lists
 the role slugs that `invite` and `set-role` take. `invite` emails an invitation; inviting an
 email that already has a pending invitation with the same role answers that invitation instead
@@ -2506,7 +2508,8 @@ Shared db.t4g.small (every Agent of the install):
 - The instance's figures cover the window too. Every Agent of the install shares the instance;
   CPU credits apply only to burstable classes (`db.t*`), whose CPU slows down when they run out.
 
-`--window` takes `15m` (the default) up to `6h`. A part Cloud can't read is shown as unavailable
+`--window` takes a span such as `15m` or `2h`; Cloud decides the window when it is left out,
+and shows one it refuses in its own words. A part Cloud can't read is shown as unavailable
 with the reason, for example `no PgBouncer lines for this Agent in the window` for an idle Agent.
 `--json` prints the JSON envelope the other `cayu cloud` commands print. Its result keeps only
 the fields above, each checked (numbers stay numbers), so it never carries a host or credential.
@@ -3614,8 +3617,9 @@ cayu cloud gateway usage agent-month --application my-agent 2026-10
 ```
 
 `usage agent` lists the Agent's settled requests with their cost, and totals by model, model
-level and model slot, a page at a time (`--limit`, `--cursor`). `--all` reads every page (up to
-100) and totals them; `--since` and `--until` keep the requests made in that time, at or after
+level and model slot, a page at a time (`--limit`, `--cursor`). `--all` reads every page
+and totals them, and stops with `api_response_invalid` if Cloud's pages repeat a cursor;
+`--since` and `--until` keep the requests made in that time, at or after
 `--since` and before `--until`, and imply `--all`.
 Cloud takes the window as the route's `since` and `until` query parameters and seeks to it, so
 a window long ago reads only its own pages; the command stops when Cloud says the listing is
@@ -4357,8 +4361,9 @@ made through the connection, newest first: the time, the Agent (its name, its id
 Cloud no longer has, or `connection check` for a call a check made), the slot, the method and
 path, the connector's status or the code Cloud refused the call with, and how long it took; never
 a query, body or credential. `--since` takes a duration back from now (`30m`, `24h`, `7d`) or a
-time with its offset (`2026-11-19T09:00:00Z`), the last 24 hours by default; `--limit N` (1-500,
-100 by default) caps a page, and when more follow the command prints the `--cursor` and the
+time with its offset (`2026-11-19T09:00:00Z`); `--limit N` caps a page; Cloud decides both
+when they are left out, and shows a value it refuses in its own words. When more follow the
+command prints the `--cursor` and the
 `--since` instant that read the page, which the next page needs so it reads the same window
 (a relative `--since` would move with the clock). `--json` prints the JSON envelope, with Cloud's
 `items`, `next_cursor`, `since`, `until` and `retention_days`. A Cayu Cloud from before paging
@@ -5651,7 +5656,8 @@ cayu cloud inbox decisions --application my-agent --since 2d --outcome failed --
   (`pending`, `settled`, `replayed`, `refused` with its code, or `failed` when Cloud couldn't
   tell). `--since` and `--until` take a span back from now (`90m`, `2d`) or an ISO 8601 time,
   `--outcome` repeats, and `--item` and `--session` choose one item's or session's records.
-  It answers one page (`--limit`, 1 to 100); go on with the `next_cursor` it printed as
+  It answers one page (`--limit`; Cloud decides the page when it is left out); go on with the
+  `next_cursor` it printed as
   `--cursor`, with the same filters.
 
 Each decision takes `--idempotency-key`; without one a fresh key is chosen and printed, on an

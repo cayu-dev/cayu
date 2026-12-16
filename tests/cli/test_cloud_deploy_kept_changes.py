@@ -299,20 +299,26 @@ def test_a_change_id_that_isnt_one_is_refused_before_anything_is_sent(
     assert fake.requests == []
 
 
-def test_more_than_32_changes_are_refused_before_anything_is_sent(
+def test_many_changes_are_sent_and_clouds_refusal_is_shown_in_its_words(
     cloud: Callable[..., _Cloud], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    fake = cloud(_local_routes())
-    many = [f"{index:064x}" for index in range(33)]
+    detail = [
+        {
+            "loc": ["body", "acknowledge_dropped_changes"],
+            "msg": "List is past a fake bound",
+            "type": "x",
+        }
+    ]
+    fake = cloud(_local_routes(httpx.Response(422, json={"detail": detail})))
+    many = [f"{index:064x}" for index in range(300)]
     options = [item for change in many for item in ("--acknowledge-dropped-change", change)]
     assert _deploy(*options) == 2
-    error = _error(capsys)
-    assert error["category"] == "invalid_input"
-    assert "At most 32" in error["message"]
-    assert fake.requests == []
+    (create,) = fake.sent(_CREATE)
+    assert _sent(create)["acknowledge_dropped_changes"] == sorted(many)
+    assert "List is past a fake bound" in _error(capsys)["message"]
 
 
-def test_32_distinct_changes_one_given_twice_are_within_the_bound(
+def test_distinct_changes_one_given_twice_are_sent_once(
     cloud: Callable[..., _Cloud], capsys: pytest.CaptureFixture[str]
 ) -> None:
     fake = cloud(_local_routes())
@@ -446,7 +452,7 @@ def test_a_mission_id_not_in_a_mission_ids_shape_is_never_put_in_a_command(
     assert error["next"]["drop"].endswith(f"--acknowledge-dropped-change {_CHANGE} agent")
 
 
-def test_more_changes_than_one_deploy_acknowledges_get_no_drop_command(
+def test_many_changes_get_one_drop_command(
     cloud: Callable[..., _Cloud], capsys: pytest.CaptureFixture[str]
 ) -> None:
     many = [f"{index:064x}" for index in range(33)]
@@ -454,9 +460,7 @@ def test_more_changes_than_one_deploy_acknowledges_get_no_drop_command(
     assert _deploy() == 2
     error = _error(capsys)
     assert len(error["changes"]) == 33 and len(error["next"]["keep"]) == 33
-    assert "drop" not in error["next"]
-    assert "at most 32 changes" in error["note"]
-    assert "pull some of them into the source first" in error["message"]
+    assert error["next"]["drop"].count("--acknowledge-dropped-change") == 33
 
 
 def test_a_refusal_whose_changes_cant_be_read_still_says_what_to_do(

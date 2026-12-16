@@ -72,10 +72,16 @@ from cayu.cli._cloud_cli_sign_in import (
     CloudCliSignInClient,
     device_name,
 )
-from cayu.cli._cloud_compass import CompassWriteError, add_compass_parser, compass_command
+from cayu.cli._cloud_compass import (
+    CompassWriteError,
+    _invalid_here,
+    add_compass_parser,
+    compass_command,
+)
 from cayu.cli._cloud_compass_grants import WRITES as COMPASS_GRANT_WRITES
 from cayu.cli._cloud_compass_probes import MODEL_RUNS_WRITES as COMPASS_MODEL_RUNS_WRITES
 from cayu.cli._cloud_compass_probes import PROBE_WRITES as COMPASS_PROBE_WRITES
+from cayu.cli._cloud_compass_probes import _positive_whole_number
 from cayu.cli._cloud_compound import MISSION_WRITES as COMPOUND_MISSION_WRITES
 from cayu.cli._cloud_compound import add_compound_parser, compound_command
 from cayu.cli._cloud_compound_pull import ChangePullError
@@ -171,7 +177,6 @@ from cayu.cli._cloud_releases import add_output_argument as _add_release_output_
 from cayu.cli._cloud_releases import (
     list_releases,
     release_application_id,
-    release_limit,
     render_application,
     render_releases,
     show_application,
@@ -1566,7 +1571,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     deployment_list.add_argument("--application", required=True, help=APPLICATION_HELP)
     deployment_list.add_argument(
         "--limit",
-        type=release_limit,
+        type=_positive_whole_number,
         default=_DEFAULT_RELEASE_LIMIT,
         metavar="N",
         help=f"The newest N releases (default {_DEFAULT_RELEASE_LIMIT}).",
@@ -4640,6 +4645,11 @@ def _deploy(
                 _raise_candidate_refusal(exc)
                 if exc.status_code == 422:
                     _raise_rejected_candidate(exc)
+            # Once every refusal above has had its say: a value the CLI sent as given that
+            # Cloud's validation refused, in Cloud's words.
+            invalid = _invalid_here(exc)
+            if invalid is not None:
+                raise invalid from None
             if (
                 exc.status_code != 409
                 or (retry_payload is None and not staging)

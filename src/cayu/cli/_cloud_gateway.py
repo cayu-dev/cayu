@@ -46,6 +46,7 @@ from urllib.parse import quote
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_api_keys import new_private_file, write_private_file
 from cayu.cli._cloud_compass import _invalid_here
+from cayu.cli._cloud_compass_probes import _positive_whole_number
 from cayu.cli._cloud_gateway_month import add_month_parser, month_argument, month_usage
 from cayu.cli._cloud_gateway_timezone import (
     TimezoneRefused,
@@ -74,14 +75,12 @@ KEY_SCOPES = ("inference", "receipts")
 PERIODS = ("daily", "weekly", "monthly")
 _LIFETIME = "lifetime"
 _DEFAULT_THRESHOLDS_BASIS_POINTS = (5000, 8000, 10000)
-_MAX_MODELS = 256
-_MAX_PAGE = 100
-#: `usage agent --all` reads at most this many pages before it stops and gives the cursor.
-MAX_USAGE_PAGES = 100
 _NANO_PER_USD = 1_000_000_000
 # Any whole number of dollars, to the nano-dollar the request counts in; Cloud judges the rest.
 _USD = re.compile(r"(0|[1-9][0-9]*)(\.[0-9]{1,9})?")
-_DURATION = re.compile(r"([1-9][0-9]{0,4})([dh])")
+# Any whole number of days or hours; a key's expiry past the latest time Python's datetime
+# holds is refused here, and Cloud judges the rest.
+_DURATION = re.compile(r"([1-9][0-9]*)([dh])")
 _PERIOD_AMOUNT = re.compile(r"([a-z]+)=(.+)")
 
 # The `/v1/me` answer's flag for each part of Gateway management.
@@ -440,8 +439,8 @@ def _add_usage_parser(areas: argparse._SubParsersAction[argparse.ArgumentParser]
         help="An Agent's settled requests, with spend by model.",
         description=(
             "List the Agent's settled requests with their cost, and totals by model, model "
-            "level and model slot. One page by default; --all reads every page (up to "
-            f"{MAX_USAGE_PAGES}), and --since/--until keep the requests made in that time. "
+            "level and model slot. One page by default; --all reads every page, "
+            "and --since/--until keep the requests made in that time. "
             "Cloud keeps the pages to that window (an older Cloud lists every page, newest "
             "first, and the command keeps the window itself, stopping at a page older than "
             "--since). "
@@ -549,8 +548,8 @@ def _add_period_arguments(parser: argparse.ArgumentParser, name: str, help: str)
 def _add_page_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--limit",
-        type=_page_size,
-        help=f"At most this many items (1 to {_MAX_PAGE}).",
+        type=_positive_whole_number,
+        help="At most this many items; Cayu Cloud decides when it is left out.",
     )
     parser.add_argument("--cursor", help="Go on after an earlier page, from its next_cursor.")
 
@@ -561,20 +560,17 @@ def _add_json_argument(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _page_size(value: str) -> int:
-    if not value.isdecimal() or not 1 <= int(value) <= _MAX_PAGE:
-        raise argparse.ArgumentTypeError(f"must be a whole number from 1 to {_MAX_PAGE}")
-    return int(value)
-
-
 def expiry(value: str) -> str:
     """A key's expiry: a duration from now (``30d``, ``12h``) or an aware ISO 8601 time."""
 
     duration = _DURATION.fullmatch(value)
     if duration is not None:
         amount = int(duration.group(1))
-        delta = timedelta(days=amount) if duration.group(2) == "d" else timedelta(hours=amount)
-        return (datetime.now(UTC) + delta).isoformat()
+        try:
+            delta = timedelta(days=amount) if duration.group(2) == "d" else timedelta(hours=amount)
+            return (datetime.now(UTC) + delta).isoformat()
+        except OverflowError:
+            raise argparse.ArgumentTypeError("is past the latest time this CLI can write") from None
     return instant(value).isoformat()
 
 
@@ -769,7 +765,7 @@ def _create_key(
         "owner_kind": "personal" if arguments.personal else "service",
         "agent_id": agent,
         "expires_at": arguments.expires,
-        "allowed_models": _models(arguments.models),
+        "allowed_models": _distinct(arguments.models),
         "scopes": _distinct(arguments.scope or ["inference"]),
     }
     lost = (
@@ -847,7 +843,7 @@ def _restrict_key(arguments: argparse.Namespace, client: CloudApiClient, _: str 
         raise _error("invalid_input", "Give --model, --scope or --expires to narrow the key.")
     key = _key(client, arguments.key_id)
     _require_active(key)
-    models = key["allowed_models"] if arguments.models is None else _models(arguments.models)
+    models = key["allowed_models"] if arguments.models is None else _distinct(arguments.models)
     scopes = key["scopes"] if arguments.scope is None else _distinct(arguments.scope)
     expires = key["expires_at"] if arguments.expires is None else arguments.expires
     # Cloud refuses widening a key for good; say which part would widen it.
@@ -1091,7 +1087,7 @@ def _set_models(
         raise _error(
             "invalid_input", "Only the Organization's policy locks Agents to its default model."
         )
-    models = None if arguments.models is None else _models(arguments.models)
+    models = None if arguments.models is None else _distinct(arguments.models)
     if arguments.follow_catalog:
         models = []
     default_changes = arguments.default_model is not None or arguments.no_default
@@ -1656,7 +1652,6 @@ def _agent_usage(
         return client.request("GET", path, query=query)
     if since is not None and until is not None and not since < until:
         raise _error("invalid_input", "--since must be earlier than --until.")
-    query.setdefault("limit", str(_MAX_PAGE))
     # Cloud keeps a page to the window and seeks to it by index. A Cloud older than that
     # refuses the parameters; it is read without them, and the filter below keeps the window.
     window = {
@@ -1669,7 +1664,9 @@ def _agent_usage(
     page: dict[str, Any] = {}
     pages = 0
     remaining: str | None = None
-    while pages < MAX_USAGE_PAGES:
+    # A cursor seen before means the pages don't advance; a valid list is read to its end.
+    seen: set[str] = set() if arguments.cursor is None else {arguments.cursor}
+    while True:
         try:
             page = client.request("GET", path, query={**query, **window})
         except CloudApiError as exc:
@@ -1694,6 +1691,9 @@ def _agent_usage(
         if since is not None and listed and all(_before(item, since) for item in listed):
             remaining = None
             break
+        if remaining in seen:
+            raise CloudApiError("api_response_invalid", "Cloud's usage pages repeat a cursor.")
+        seen.add(remaining)
         query = {**query, "cursor": remaining}
     evaluations_windowed = False
     if windowed:
@@ -1800,13 +1800,6 @@ def _page_query(arguments: argparse.Namespace, cursor: str = "cursor") -> dict[s
     if arguments.cursor is not None:
         query[cursor] = arguments.cursor
     return query
-
-
-def _models(models: Sequence[str]) -> list[str]:
-    chosen = _distinct(models)
-    if len(chosen) > _MAX_MODELS:
-        raise _error("invalid_input", f"Give at most {_MAX_MODELS} models.")
-    return chosen
 
 
 def _distinct(values: Sequence[str]) -> list[str]:
@@ -1999,12 +1992,6 @@ def render_usage(outcome: Mapping[str, Any]) -> str:
             else "Evaluations, apart"
         )
         lines.append(f"{apart}: {nano_to_dollars(spent)}")
-    if cursor is not None and "pages" in result:
-        window = " the window may hold more;" if "since" in result else ""
-        lines.append(
-            f"Stopped at the limit of {result['pages']} pages one command reads, with more "
-            f"remaining:{window} go on with --cursor below."
-        )
     return "\n".join([*lines, *_next_page(result)])
 
 

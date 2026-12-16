@@ -106,7 +106,9 @@ STARTED_NOTHING = frozenset(
 #: Cloud's server errors after which Compass may have queued the job (`_answer_lost`).
 _MAY_HAVE_STARTED = frozenset({"compass_outcome_unknown", "compass_unavailable"})
 _TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504})
-_DURATION = re.compile(r"(\d{1,5})([dhm])")
+# Any whole number of days, hours or minutes back; one past the earliest time Python's datetime
+# holds is refused here, and Cloud judges the rest.
+_DURATION = re.compile(r"(\d+)([dhm])")
 _UNITS = {"d": "days", "h": "hours", "m": "minutes"}
 _LABEL_WIDTH = len("Sources unwritten:")
 
@@ -135,8 +137,13 @@ def _when(text: str) -> str:
 
     duration = _DURATION.fullmatch(text)
     if duration is not None:
-        amount = timedelta(**{_UNITS[duration.group(2)]: int(duration.group(1))})
-        moment = datetime.now(UTC).replace(microsecond=0) - amount
+        try:
+            amount = timedelta(**{_UNITS[duration.group(2)]: int(duration.group(1))})
+            moment = datetime.now(UTC).replace(microsecond=0) - amount
+        except OverflowError:
+            raise argparse.ArgumentTypeError(
+                "is before the earliest time this CLI can write"
+            ) from None
     else:
         try:
             moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
