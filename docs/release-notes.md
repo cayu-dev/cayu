@@ -1,5 +1,252 @@
 # Release notes
 
+## v0.28.0
+
+Upgrade: No storage migration is needed when moving from 0.27.0: storage
+stays at revision 169 with compatibility floor 161, so a deploy can be rolled
+back to 0.27.0 by redeploying it. Server contract stays 94 and app manifest
+schema stays 19; no CLI JSON `schema_version` changed. Sessions started on
+0.27.0 with `ModelCompactor` or `PromptCacheCompactor` need an
+execution-profile adoption or a new session because both built-in compactors
+moved from material version 3 to 4 (and the same applies if rolling back a
+0.28.0 session to 0.27.0). Read Breaking changes if you use built-in
+compactors, run `cayu` CLI commands without a terminal, script removed
+`cayu cloud` commands, `cayu cloud doctor`, `cayu cloud gateway usage agent`,
+or client-side CLI limits, run bound knowledge rechecks, declare numeric
+managed settings, use fork controllers or queued dispatch, configure provider
+failover, resume onto a different model target, use dynamic secret-scope
+environments, or run distributed scripted evals.
+
+### Breaking changes
+
+- `ModelCompactor` and `PromptCacheCompactor` now reject compaction summaries
+  that the provider ended early (`length`, `content_filter`, or `incomplete`
+  status) for every caller with a non-retryable `ModelProviderError`
+  (`error_code="compaction_output_truncated"`), instead of keeping partial
+  summary text. Completed usage is retained under
+  `compaction_outcome="truncated_summary"` without mutating the checkpoint.
+  When a compaction attempt fails with a `ModelProviderError` (other than a
+  stream deadline) after completing, `context.compaction.failed` (and the
+  `compaction_failure` object on `session.failed` and task failure payloads)
+  now retains its sanitized provider failure fields (`status_code`,
+  `provider_error_code`, `provider_error_type`, `provider_retryable`, and
+  `retry_disposition`) while keeping `model.completed` without a duplicate
+  `model.error`. Both built-in compactors advanced from execution-profile
+  material version 3 to 4, so existing sessions using them require
+  execution-profile adoption or a new session on upgrade.
+- Removed `cayu cloud admin`, `cayu cloud platform`, `cayu cloud
+  access-requests`, `cayu cloud organizations create` and `rename`, and
+  platform-admin cross-Organization `--organization` targeting on Agent
+  export, import, and database commands (`cayu cloud applications import` now
+  enforces the Agent-home check and treats `--organization` as the
+  acting-Organization confirmation flag). `cayu cloud doctor` no longer reads
+  the platform report or includes `platform` in its JSON result. Organization
+  repairs now live under `cayu cloud runtimes hold|release-hold|retire` and
+  `cayu cloud activity reader show|setup|restart`; use `cayu cloud deployment
+  destroy --wait` in place of `cayu cloud admin cleanup`.
+- `cayu` CLI commands run without a terminal now print the once-a-day
+  newer-release notice to stderr in the format of the command's own output:
+  JSON commands emit one `{"cayu_notice": {...}}` line, text commands print
+  the plain sentence, and JSON Lines commands print nothing. `cayu serve` and
+  `cayu worker` skip the check and notice completely. Scripts that treat any
+  stderr output as a failure should set `CAYU_NO_VERSION_CHECK=1`.
+- An agent knowledge recheck run at use under a member binding no longer
+  writes its still-correct confirmation, renewal, or observed basis to the
+  shared store for other readers. It keeps a process-local shadow for that
+  binding instead, so other readers are unaffected and may run their own
+  recheck, and a worker restart drops the shadow.
+- Bundled OpenAI (including the subscription adapter), Chat Completions, and
+  Cayu Gateway adapters now classify usage-policy and safety refusals
+  (`content_filter`, `content_policy_violation`, `cyber_policy`,
+  `invalid_prompt`, and `moderation_blocked`) with `provider_refusal="policy"`
+  and `provider_refusal_code` on `model.error` and `RunOutcome.failure`; on
+  `ModelProviderError`, both keys are inside its `provider_refusal`
+  dictionary. Policy refusals are now always non-retryable on the refusing
+  model and can move to the next configured ordinary-model failover target
+  without local retries.
+- `int` and `number` managed settings (including floats and declared `default`
+  values) outside the signed 64-bit durable JSON integer range (`-(2**63)` to
+  `2**63 - 1`) are now refused during validation and before adoption instead
+  of failing later when `session.started` is written.
+- Resuming a session onto a different model target, or resuming with model
+  failover configured, now runs hosted-tool preflight on the target provider
+  (and every failover candidate) before admission, rejecting unsupported
+  hosted tools without changing the retained session, transcript, or events.
+- For environments with dynamic secret resolution scopes, workspace copy-back
+  and binding finalization failure evidence now withholds exception messages
+  (`"binding finalize failed"`) and extension-defined exception type names
+  (`"Exception"`), preserving built-in exception types, `CancelledError`,
+  `SyncBindingSourceConflictError`, failure phases, outcomes, and
+  committed-output evidence.
+- Every continuation of a fork controller's fork (including wakes, recovery,
+  host `resume`, and `dispatch`, with or without `host_tool_rule`) now
+  enforces the controller's current enrollment, `agents`, and host-tool
+  allowance before each step and tool call: steps fail with
+  `ForkControllerDenied`, disallowed calls end as `tool.call.blocked`
+  (`blocked_by="fork_controller_allowance"`, with no tool hooks), recovery
+  closes ambiguous or approval-gated fork calls as refused instead of
+  pausing, and `deliver_session_wake` raises `ForkControllerDenied` (leaving
+  the wake open) when a fork's controller body agent is no longer registered.
+- When only a resume's per-request run settings (`max_steps`, `limits`,
+  `retry_policy`, `tool_completion`, `structured_output`, or `budget_limits`)
+  differ from those the session was admitted with, the runtime now raises
+  `ExecutionProfileRunSettingsMismatch` (a subclass of
+  `ExecutionProfileMismatchError`), and the fork controller HTTP route
+  answers 409 with code `run_settings_mismatch` instead of
+  `execution_profile_mismatch`.
+- Queued dispatch now freezes its required execution profile's policy
+  component from the dispatch request rather than copying the predecessor's
+  policies, matching inline dispatch and resume.
+- A queued dispatch's cancellation fence now lets cancellation propagate and
+  stops after three refused writes per fence call instead of retrying
+  indefinitely; the drain makes up to three fence calls before joining the
+  operation and one final call after the operation ends (if not cancelled).
+  An unfenced claim stays held until its lease lapses, when reclaim returns
+  unstarted claims to `pending` and fences started ones.
+- `cayu cloud` compass, cases, isolated eval, gateway USD, and deploy
+  candidate commands no longer enforce copied client-side service bounds
+  (including the 3600-second minimum on `deploy --no-promote
+  --expires-in-seconds`), and `cases` proposal lookups and isolated `eval
+  runs list` now follow listing cursors to the end instead of stopping at a
+  fixed page cap (failing if a cursor repeats). These commands send typed
+  values as given, report Cloud's validation messages directly, match any
+  stored candidate expiry on replay when `--expires-in-seconds` is omitted,
+  and keep a case-writing request whose expiry is unknown until it is
+  answered or dropped with `cayu cloud cases write --forget`. Runtime-owned
+  limits remain (`compass grants propose --expires-in-seconds` and `eval runs
+  list --on live --limit`), as do gateway `--limit`, `--model`, and `usage
+  agent --all` page limits.
+- `cayu cloud gateway usage agent` now refuses `--since` at or after
+  `--until` with `invalid_input` instead of returning an empty filtered
+  result.
+- Distributed eval workers now validate and consume scripted providers using
+  the run's admitted `max_concurrency` rather than the worker's local slot
+  count, rejecting non-concurrent scripted providers even on a worker with
+  one local slot.
+
+### Deprecations
+
+- `cayu.managed_settings.model_setting()`, deprecated in 0.19.0, and fencing
+  a claimed task mutation with only `lease_expires_at`, deprecated in 0.18.0,
+  remain deprecated and are due for removal in a future minor release. Use
+  `CayuApp.require_model()` with `register_agent(..., model_slot=...)`, and
+  pass the claim's `claim_generation`.
+
+### Added
+
+- `cayu cloud cases status|enable|disable`, `write`, `writes list|show`,
+  `list`, `show`, `confirm`, `discard`, and `retry-writers` to turn case
+  review on or off for an Agent, start and follow case-writing jobs, review
+  proposed cases, and mark failed case writers to run again.
+- `cayu cloud gateway usage agent-month` to inspect an Agent's settled
+  monthly Gateway requests and cost per day and per model.
+- `cayu cloud runtimes hold|release-hold|retire` and `cayu cloud activity
+  reader show|setup|restart` for Organization-level runtime artifact holds,
+  retirement, and activity reader management.
+- `KnowledgeChecks(ask_on_cannot_tell=True)` (off by default) raises one
+  `recheck_cannot_tell` flag per revision (a reason code now reserved by
+  `KnowledgeChecks`) when an agent recheck answers that it cannot tell,
+  settled only by a person's answer or when the revision is edited, retired,
+  or deleted; `KnowledgeFlagProducer(settle_only=...)` lets producers own
+  reasons for settling only.
+- `KnowledgeOutcomeSignals(denied_approvals=..., failed_evals=...)` on
+  `CayuApp` (both off by default) records denied tool approvals and failed
+  evaluations as rejected-work knowledge outcomes for revisions shown since
+  the previous decision or failed eval, and `RejectedWorkFlags(...,
+  within=timedelta(...))` can require outcomes to fall within one time
+  window.
+- Fork controller tool governance options:
+  `ForkController(host_tool_rule=ForkHostToolRule.EFFECT_FREE_WITHOUT_APPROVAL,
+  excluded_host_tools=...)` to admit an agent's non-MCP, non-pausing
+  effect-free tools that run without approval dynamically (and list them
+  under `agent_host_tools` in `ForkControllerEnrollment`),
+  `simulate_host_tools=True` to expose non-pausing tools outside the
+  allowance as simulated calls recorded without running,
+  `max_tool_calls_per_fork` to bound real tool calls per fork, and
+  `Tool.stand_in(arguments)` with `stand_in_tools` (and matching
+  `CAYU_FORK_CONTROLLER_*` environment variables) to let trusted stand-ins
+  answer simulated calls off the event loop.
+- `KnowledgeStore.newest_change_sequence()` reports a store's newest
+  change-log sequence in one indexed read (with a default fallback to
+  `read_changes`).
+- GitHub connector additions: `GitHubClient.with_permissions(...)` and
+  `GitHubClient.permissions` (`PERMISSIONS_HEADER`), exported
+  `RAW_MEDIA_TYPE` for raw file/blob reads, `markers_of(...)` to read every
+  marker in a body, `file_issue_once(..., assignees=...)` (with
+  `WrittenOnce.assigned` and `assignment_error`), richer `PullRequestFacts`
+  (`body`, `head_repository`, `default_branch`, `private`), and expanded
+  `FakeGitHub` routes and payloads.
+
+### Changed
+
+- `ForkController(allow_model_runs=True)` and
+  `CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS=true` no longer require a per-fork
+  dollar cap: `total_budget_limit` (or `CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD`
+  with the reservation token variables) can be set on its own, uncapped
+  controllers no longer require a durable `budget_ledger` or exclude
+  provider-hosted tools, and enrollments report unset caps as `None` (`null`
+  over HTTP). Adding `fork_budget_limit` to a fork that already spent without
+  one fails closed with `ForkControllerDenied`. `cayu cloud compass model-runs
+  allow` no longer requires `--fork-budget-usd` or `--total-budget-usd` and
+  adds `--reservation-input-tokens` and `--reservation-output-tokens`.
+- `cayu cloud service status` no longer emits the retired system-Agent
+  mismatch warning.
+- `cayu cloud gateway usage agent` with `--since` or `--until` now sends the
+  window as `since` and `until` query parameters so Cayu Cloud seeks to the
+  window's own pages, stops when Cloud reports `complete: true` (or, on an
+  older Cloud that answers 400 `unsupported_request`, falls back to reading
+  without those parameters and stops after a non-empty page whose requests
+  all came before `--since`), and sets `evaluations_windowed: true` when
+  Cloud keeps the window and every returned request falls within it
+  (`evaluations_windowed: false` otherwise).
+- The Cayu Cloud inventory reporter checks knowledge store change sequences
+  on each idle pass and registers again when reported tools, settings, or
+  shared knowledge change (including scoped stores built after startup),
+  holding usage reports at the event sequence before the check.
+- `SandboxBrokerClient.wait_until_ready` polls starting brokered sandboxes
+  every 0.25 seconds (or `poll_interval_s` when shorter) for the first five
+  seconds after leaving the queue before falling back to `poll_interval_s`
+  (default 1 second).
+- Session deletion reuses each artifact store's listing within one closure,
+  skips the redundant pre-claim listing, and logs per-dependent-store timing
+  for set-closure planning and erasure.
+- `TaskStoreDispatcher.run_worker` retains a queued dispatch's claim beside
+  the loop (up to 16 retained claims) while its finished session releases
+  terminal hooks or trailing cleanup, letting the worker claim and run later
+  tasks instead of starving the queue.
+- Refreshed model and pricing provenance dates in the bundled model catalog
+  and price book.
+
+### Fixed
+
+- Forks that keep their source's finalization and structured-output profile
+  components now record their source's admitted loop settings (`max_steps`,
+  `limits`, `retry_policy`, and `structured_output`) at creation and fall back
+  to lineage for older forks, so resuming them without repeating those
+  settings is no longer refused.
+- Runner workspace operations send their guest program on stdin with exact
+  length framing instead of as a command argument, avoiding the Docker
+  runner's per-argument limit.
+- A stop that cancels a run while it writes a sleep, question, or
+  foreground-child pause now publishes the recorded stop from the run itself
+  and releases its fence instead of falling back to an abandoned-run
+  interruption.
+- Recovery accepts a model step's own earlier pre-dispatch budget reservation
+  release (with nothing charged and no dispatch fence) instead of failing
+  resume on a release conflict.
+- Rejected worker metrics validation now releases the shared poller
+  subscription and closes the slot's resources inside the cleanup block.
+- Queued successor invocations keep their request policies registered under
+  the policy owner so receipt recovery with omitted policies succeeds.
+- Shared budget checks update their default provider and model when execution
+  initializes or switches to a fallback target.
+- Managed settings HTTP reports serialize without ASCII escaping so the
+  encoded body matches the UTF-8 byte-size check.
+- Completed tool results returned while handling cancellation are published
+  or durably staged before interruption stops the run.
+- Eval workers retry transient store contention when refreshing fenced eval
+  run claims instead of abandoning a live claim.
+
 ## v0.27.0
 
 Upgrade: Run `cayu storage migrate`: storage goes from revision 167 to 169,
