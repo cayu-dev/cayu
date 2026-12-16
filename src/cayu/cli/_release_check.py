@@ -32,7 +32,7 @@ import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TextIO
+from typing import Literal, TextIO, cast
 
 from cayu.cli._output import OutputKind
 from cayu.cli._scaffold_test_tools import _package_name
@@ -337,6 +337,109 @@ def upgrade_hint(method: InstallMethod) -> str:
     if method == "uvx":
         return "To run the latest release, use `uvx cayu@latest`."
     return "To update, upgrade the cayu package the way you installed it."
+
+
+@dataclass(frozen=True)
+class NewerProjectRequirement:
+    """A project's own `cayu` requirement names a newer Cayu than the one running."""
+
+    required: str
+    installed: str
+    method: InstallMethod
+    hint: str
+
+    def describe(self) -> str:
+        return f"This project requires cayu {self.required}; this is cayu {self.installed}."
+
+    def parameters(self) -> dict[str, object]:
+        return {
+            "required_version": self.required,
+            "installed_version": self.installed,
+            "install_method": self.method,
+        }
+
+
+def project_requires_newer_cayu(
+    root: Path, document: Mapping[str, object]
+) -> NewerProjectRequirement | None:
+    """The newer Cayu that the project at *root* (its parsed pyproject.toml) requires.
+
+    Only an `==` pin, which `cayu new` writes, or a `>=` bound names a version. A Cayu
+    run from a source checkout, or a project that takes `cayu` from a path, has no
+    release to update to: `cayu new` from a checkout pins the checkout's own version,
+    which its installed metadata may not have caught up with.
+    """
+
+    # Imported here: only a project that fails to read gets this far.
+    from cayu.cli._serve_readiness import (
+        _cayu_requirements,
+        _cayu_source,
+        _uv_settings,
+        _version_specifiers,
+    )
+
+    if _cayu_source(_uv_settings(document).get("sources")) is not None:
+        return None
+    project = document.get("project")
+    dependencies = (
+        cast("Mapping[str, object]", project).get("dependencies")
+        if isinstance(project, Mapping)
+        else None
+    )
+    installed = installed_release()
+    required = next(
+        (
+            version
+            for requirement in _cayu_requirements(dependencies)
+            for operator, version in _version_specifiers(requirement) or ()
+            if operator in {"==", ">="} and is_newer_release(version, installed)
+        ),
+        None,
+    )
+    if required is None:
+        return None
+    method = install_method()
+    if method == "source":
+        return None
+    if method == "project" and _environment_is_inside(root):
+        hint = "Run `uv sync` so this project's environment has the cayu it requires."
+    else:
+        hint = _update_hint(method)
+    return NewerProjectRequirement(required, installed, method, hint)
+
+
+def project_update_hint(root: Path, document: Mapping[str, object]) -> str | None:
+    """How to update the Cayu running in the project at *root*, or None when it can't be.
+
+    A Cayu run from a source checkout, or a project taking `cayu` from a path, has no
+    release to update to.
+    """
+
+    from cayu.cli._serve_readiness import _cayu_source, _uv_settings
+
+    if _cayu_source(_uv_settings(document).get("sources")) is not None:
+        return None
+    method = install_method()
+    if method == "source":
+        return None
+    if method == "project" and _environment_is_inside(root):
+        return upgrade_hint("project")
+    return _update_hint(method)
+
+
+def _update_hint(method: InstallMethod) -> str:
+    # Another project's environment is updated like any other install: this project's
+    # requirement doesn't decide its version.
+    return upgrade_hint("unknown" if method == "project" else method)
+
+
+def _environment_is_inside(root: Path) -> bool:
+    """Whether the running Cayu's environment is inside the project at *root*."""
+
+    try:
+        return Path(sys.prefix).resolve().is_relative_to(root.resolve())
+    except (OSError, RuntimeError):
+        return False
 
 
 def _requests_format(arguments: Sequence[str], flags: set[str], formats: frozenset[str]) -> bool:

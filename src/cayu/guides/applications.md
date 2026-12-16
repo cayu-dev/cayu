@@ -90,6 +90,22 @@ composition work, and agent registration that no longer originates from the
 explicit registration module. Removing the contract is an intentional custom
 layout migration, not a supported way to silence a finding.
 
+A plan written by a newer Cayu than the one running can name a preset,
+capability, adapter or coding option this version doesn't know, or rely on
+defaults and pairings it doesn't support. When this version can't read the plan
+for such a reason, and the project's own `cayu` requirement (the `==` pin
+`cayu new` writes, or a `>=` bound) names a newer version than the installed
+one, `cayu check` reports `SCAFFOLD_CONTRACT_NEWER_CAYU` with both versions and
+the update command for the way Cayu is installed, instead of
+`SCAFFOLD_CONTRACT_INVALID`: update `cayu`, then check again before changing
+the project. A later `convention` names the same versions, and
+`cayu generate preset` names them when it stops for the same reasons. Without
+such a requirement, or with Cayu run from a source checkout or taken from a path
+in `[tool.uv.sources]`, the finding stays `SCAFFOLD_CONTRACT_INVALID`; for an
+unknown name its message says it may come from a newer Cayu. A plan of the wrong
+shape, such as a value of the wrong type or unsorted `extensions`, is
+`SCAFFOLD_CONTRACT_INVALID` whatever the requirement.
+
 Generated projects list their test tools (pytest, and ruff where the preset
 uses it) under `[dependency-groups].dev`, which `uv sync` and `uv run` install
 by default; `uv sync --no-dev` leaves them out. `[project.optional-dependencies]`

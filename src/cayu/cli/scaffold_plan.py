@@ -47,6 +47,43 @@ class ScaffoldPlanError(ValueError):
         self.code = code
 
 
+# The plan names something this version doesn't have, as a plan a newer Cayu wrote
+# can.
+UNKNOWN_NAME_CODES = frozenset(
+    {
+        "unknown_capability",
+        "unknown_coding_command_authority",
+        "unknown_coding_toolchain",
+        "unknown_execution",
+        "unknown_preset",
+        "unknown_provider",
+    }
+)
+# A plan of the wrong shape, which no version reads. Every other code depends on this
+# version's catalog of names, defaults and supported pairings, which a newer Cayu can
+# extend.
+_SHAPE_CODES = frozenset(
+    {
+        "extension_overlap",
+        "extensions_not_normalized",
+        "runtime_only_not_normalized",
+        "runtime_only_not_selected",
+    }
+)
+
+
+def newer_cayu_may_own(convention: object) -> bool:
+    """Whether a newer Cayu than this one could own *convention*: only a later number."""
+
+    return type(convention) is int and convention > 1
+
+
+def newer_cayu_may_read(code: str) -> bool:
+    """Whether a newer Cayu than this one could read a plan this one refused with *code*."""
+
+    return not code.startswith("invalid_") and code not in _SHAPE_CODES
+
+
 @dataclass(frozen=True, slots=True)
 class PresetSpec:
     """One maintained coherent application shape."""

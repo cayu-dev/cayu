@@ -30,6 +30,7 @@ from cayu.cli._generator_transaction import (
     generator_planning_guard,
     recover_generator_transaction,
 )
+from cayu.cli._release_check import project_requires_newer_cayu
 from cayu.cli.generate import (
     GENERATOR_PLAN_SCHEMA_VERSION,
     GeneratorApplyError,
@@ -53,9 +54,12 @@ from cayu.cli.scaffold_check import _scaffold_contract
 from cayu.cli.scaffold_ci import generated_ci_choice
 from cayu.cli.scaffold_convention import _creation_command, local_database_path
 from cayu.cli.scaffold_plan import (
+    UNKNOWN_NAME_CODES,
     ApplicationPlan,
     ScaffoldPlanError,
     declared_capabilities,
+    newer_cayu_may_own,
+    newer_cayu_may_read,
     normalize_application_plan,
     preset_spec,
 )
@@ -134,6 +138,13 @@ def _failure(code: str, message: str, output_format: str) -> int:
     return 2
 
 
+def _with_newer_cayu(reason: str, root: Path, document: Mapping[str, object]) -> str:
+    """*reason*, followed by the newer Cayu the project requires and how to update to it."""
+
+    newer = project_requires_newer_cayu(root, document)
+    return reason if newer is None else f"{reason}. {newer.describe()} {newer.hint}"
+
+
 def _manual(reason: str, *, path: str = "pyproject.toml") -> PresetConversionPlan:
     return PresetConversionPlan(
         status="manual_action_required",
@@ -164,8 +175,12 @@ def plan_preset_conversion(
             "there is no [tool.cayu.scaffold] contract; only projects created by "
             "`cayu new` can be converted"
         )
-    if contract.get("convention") != 1:
-        return _manual(f"scaffold convention {contract.get('convention')!r} is not supported")
+    convention = contract.get("convention")
+    if convention != 1:
+        reason = f"scaffold convention {convention!r} is not supported"
+        if newer_cayu_may_own(convention):
+            reason = _with_newer_cayu(reason, root, document)
+        return _manual(reason)
     project_table = document.get("project")
     name = project_table.get("name") if isinstance(project_table, Mapping) else None
     if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
@@ -188,7 +203,13 @@ def plan_preset_conversion(
     try:
         source = _declared_plan(contract, name=name, agent_name=declared_agent_name, ci=ci)
     except ScaffoldPlanError as exc:
-        return _manual(f"the declared scaffold plan is invalid: {exc}")
+        if exc.code in UNKNOWN_NAME_CODES:
+            reason = f"the declared scaffold plan names something this Cayu doesn't know: {exc}"
+        else:
+            reason = f"the declared scaffold plan is invalid: {exc}"
+        if newer_cayu_may_read(exc.code):
+            reason = _with_newer_cayu(reason, root, document)
+        return _manual(reason)
     try:
         target = normalize_application_plan(
             name=name,

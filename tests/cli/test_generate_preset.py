@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -255,3 +256,35 @@ def test_invalid_target_plan_fails_before_planning(
     error = json.loads(capsys.readouterr().out)["error"]
     assert error["code"] == "GENERATOR_PLAN_FAILED"
     assert "not supported by preset 'service'" in error["message"]
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    (('provider = "openai"', 'provider = "from-the-future"'), ("convention = 1", "convention = 2")),
+)
+def test_a_project_from_a_newer_cayu_names_the_version_to_update_to(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    old: str,
+    new: str,
+) -> None:
+    _bypass_coding_dependency_preflight(monkeypatch)
+    monkeypatch.setattr("cayu.cli._release_check.install_method", lambda: "uv-tool")
+    project = _agent_project(tmp_path, capsys)
+    pyproject = project / "pyproject.toml"
+    text = re.sub(r"\[tool\.uv\.sources\]\ncayu = \{[^\n]*\}\n", "", pyproject.read_text("utf-8"))
+    text = re.sub(
+        r'"cayu\[otel,postgres,server\]==[^"]+"', '"cayu[otel,postgres,server]==99.0.0"', text
+    )
+    assert old in text
+    pyproject.write_text(text.replace(old, new), encoding="utf-8")
+    monkeypatch.chdir(project)
+
+    code, plan = _convert(capsys)
+
+    assert code == 1
+    assert plan["status"] == "manual_action_required"
+    (conflict,) = plan["conflicts"]
+    assert "This project requires cayu 99.0.0" in conflict["reason"]
+    assert conflict["reason"].endswith("To update, run `uv tool upgrade cayu`.")

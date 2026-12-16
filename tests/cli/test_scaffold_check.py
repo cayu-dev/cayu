@@ -4,14 +4,18 @@ import ast
 import asyncio
 import importlib
 import json
+import re
+import shutil
 import sys
 from pathlib import Path
 
 import pytest
 
+from cayu._version import package_version
 from cayu.cli import main
 from cayu.cli.project import project_context
 from cayu.cli.scaffold_check import (
+    IMPORT_BLOCKING_CODES,
     application_not_imported_diagnostic,
     check_declared_scaffold,
     check_declared_scaffold_source,
@@ -1717,3 +1721,273 @@ def test_cli_source_gate_scans_parents_of_missing_factory_modules(
             and item["path"].startswith("factory_extension/__init__.py:")
             for item in report["diagnostics"]
         )
+
+
+_NEWER_PIN = "cayu[otel,postgres,server]==99.0.0"
+_FUTURE_PRESET = ('preset = "agent"', 'preset = "from-the-future"')
+
+
+@pytest.fixture(scope="module")
+def _generated_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """One `cayu new project`, copied by each newer-Cayu test.
+
+    Generated from this checkout, it takes `cayu` from the checkout's path; that source
+    is removed, as in a project made by a released Cayu.
+    """
+
+    parent = tmp_path_factory.mktemp("generated")
+    assert main(["new", "project", "--dir", str(parent)]) == 0
+    template = parent / "project"
+    pyproject = template / "pyproject.toml"
+    text = pyproject.read_text(encoding="utf-8")
+    text = re.sub(r"\[tool\.uv\.sources\]\ncayu = \{[^\n]*\}\n", "", text)
+    pyproject.write_text(text, encoding="utf-8")
+    return template
+
+
+def _project_requiring(
+    template: Path, tmp_path: Path, requirement: str | None = _NEWER_PIN
+) -> Path:
+    """A copy of the generated project whose `cayu` requirement is *requirement*.
+
+    None keeps the pin `cayu new` wrote, this version's own.
+    """
+
+    project = tmp_path / "project"
+    shutil.copytree(template, project)
+    if requirement is not None:
+        text = (project / "pyproject.toml").read_text(encoding="utf-8")
+        pinned = re.search(r'"cayu\[otel,postgres,server\]==[^"]+"', text)
+        assert pinned is not None
+        _replace_in_pyproject(project, pinned[0], f'"{requirement}"')
+    return project
+
+
+def _replace_in_pyproject(project: Path, old: str, new: str) -> None:
+    pyproject = project / "pyproject.toml"
+    text = pyproject.read_text(encoding="utf-8")
+    assert old in text
+    pyproject.write_text(text.replace(old, new), encoding="utf-8")
+
+
+def _installed_with(monkeypatch: pytest.MonkeyPatch, method: str) -> None:
+    monkeypatch.setattr("cayu.cli._release_check.install_method", lambda: method)
+
+
+def test_a_plan_from_a_newer_cayu_stops_the_import() -> None:
+    assert "SCAFFOLD_CONTRACT_NEWER_CAYU" in IMPORT_BLOCKING_CODES
+
+
+@pytest.mark.parametrize(
+    "requirement",
+    (
+        _NEWER_PIN,
+        "cayu[otel,postgres,server]>=99.0.0",
+        "Cayu==99.0",
+        "cayu>=99.0.0,<100; python_version >= '3.11'",
+    ),
+)
+def test_a_plan_from_a_newer_cayu_asks_to_update_instead_of_calling_it_invalid(
+    _generated_template: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requirement: str,
+) -> None:
+    _installed_with(monkeypatch, "uv-tool")
+    project = _project_requiring(_generated_template, tmp_path, requirement)
+    _replace_in_pyproject(project, *_FUTURE_PRESET)
+
+    (finding,) = check_declared_scaffold_source(project)
+
+    installed = package_version()
+    required = re.search(r"(?:==|>=)([0-9.]+)", requirement)[1]
+    assert finding.code == "SCAFFOLD_CONTRACT_NEWER_CAYU"
+    assert finding.severity is DiagnosticSeverity.ERROR
+    assert f"requires cayu {required}; this is cayu {installed}" in finding.message
+    assert "invalid" not in finding.message
+    assert finding.hint == "To update, run `uv tool upgrade cayu`."
+    assert finding.parameters == {
+        "reason": "unknown_preset",
+        "required_version": required,
+        "installed_version": installed,
+        "install_method": "uv-tool",
+    }
+
+
+@pytest.mark.parametrize("inside", (True, False))
+def test_only_the_checked_projects_own_environment_is_a_sync_away(
+    _generated_template: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    inside: bool,
+) -> None:
+    _installed_with(monkeypatch, "project")
+    project = _project_requiring(_generated_template, tmp_path)
+    _replace_in_pyproject(project, 'provider = "neutral"', 'provider = "from-the-future"')
+    # The running Cayu's environment: the project's own, or another project's.
+    environment = project / ".venv" if inside else tmp_path / "elsewhere" / ".venv"
+    monkeypatch.setattr(sys, "prefix", str(environment))
+
+    (finding,) = check_declared_scaffold_source(project)
+
+    assert finding.code == "SCAFFOLD_CONTRACT_NEWER_CAYU"
+    assert finding.parameters["reason"] == "unknown_provider"
+    assert ("uv sync" in finding.hint) is inside
+
+
+@pytest.mark.parametrize("source", ("checkout", "path"))
+def test_a_cayu_run_or_taken_from_source_is_not_told_to_update(
+    _generated_template: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+) -> None:
+    _installed_with(monkeypatch, "source" if source == "checkout" else "uv-tool")
+    project = _project_requiring(_generated_template, tmp_path)
+    if source == "path":
+        with (project / "pyproject.toml").open("a", encoding="utf-8") as pyproject:
+            pyproject.write('\n[tool.uv.sources]\nCayu = { path = "../cayu", editable = true }\n')
+    _replace_in_pyproject(project, *_FUTURE_PRESET)
+
+    (finding,) = check_declared_scaffold_source(project)
+
+    assert finding.code == "SCAFFOLD_CONTRACT_INVALID"
+    assert "newer Cayu wrote it" not in finding.hint
+
+
+@pytest.mark.parametrize(
+    "requirement",
+    (
+        # What `cayu new` wrote, at this version.
+        None,
+        # Requirements that name no newer version.
+        "cayu[otel,postgres,server]",
+        "cayu[otel,postgres,server]==0.1.0",
+        "cayu[otel,postgres,server]~=99.0",
+        "cayu[otel,postgres,server]<99",
+        "not-cayu==99.0.0",
+    ),
+)
+def test_an_unknown_name_without_a_newer_requirement_stays_invalid(
+    _generated_template: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requirement: str | None,
+) -> None:
+    _installed_with(monkeypatch, "uv-tool")
+    project = _project_requiring(_generated_template, tmp_path, requirement)
+    _replace_in_pyproject(project, *_FUTURE_PRESET)
+
+    (finding,) = check_declared_scaffold_source(project)
+
+    assert finding.code == "SCAFFOLD_CONTRACT_INVALID"
+    assert finding.parameters == {"reason": "unknown_preset"}
+    assert f"cayu {package_version()} doesn't know (unknown_preset)" in finding.message
+    assert "newer Cayu" in finding.message
+    assert finding.hint.startswith("If a newer Cayu wrote it: To update, run `uv tool upgrade")
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "reason"),
+    (
+        ('preset = "agent"', "preset = 3", "invalid_preset"),
+        ("extensions = []", 'extensions = "web-app"', "invalid_extensions"),
+    ),
+)
+def test_a_malformed_plan_is_invalid_even_in_a_project_requiring_a_newer_cayu(
+    _generated_template: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    old: str,
+    new: str,
+    reason: str,
+) -> None:
+    _installed_with(monkeypatch, "uv-tool")
+    project = _project_requiring(_generated_template, tmp_path)
+    _replace_in_pyproject(project, old, new)
+
+    (finding,) = check_declared_scaffold_source(project)
+
+    assert finding.code == "SCAFFOLD_CONTRACT_INVALID"
+    assert finding.message == f"The declared scaffold plan is invalid ({reason})."
+    assert "newer" not in finding.hint
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "reason"),
+    (
+        # A newer Cayu can change a preset's defaults, so the recorded list may be its own.
+        (
+            'capabilities = ["approvals", "artifacts"',
+            'capabilities = ["artifacts", "approvals"',
+            "capabilities_not_normalized",
+        ),
+        # Or support a pairing this version doesn't.
+        (
+            'preset = "agent"\nprovider = "neutral"\nexecution = "none"',
+            'preset = "service"\nprovider = "neutral"\nexecution = "docker"',
+            "unsupported_adapter",
+        ),
+    ),
+)
+def test_a_plan_a_newer_cayu_may_read_asks_to_update_first(
+    _generated_template: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    old: str,
+    new: str,
+    reason: str,
+) -> None:
+    _installed_with(monkeypatch, "uv-tool")
+    project = _project_requiring(_generated_template, tmp_path)
+    _replace_in_pyproject(project, old, new)
+
+    (finding,) = check_declared_scaffold_source(project)
+
+    assert finding.code == "SCAFFOLD_CONTRACT_NEWER_CAYU"
+    assert finding.parameters["reason"] == reason
+    assert "then check again" in finding.message
+
+
+def test_a_later_convention_names_the_newer_cayu_the_project_requires(
+    _generated_template: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _installed_with(monkeypatch, "uvx")
+    project = _project_requiring(_generated_template, tmp_path)
+    _replace_in_pyproject(project, "convention = 1", "convention = 2")
+
+    (finding,) = check_declared_scaffold_source(project)
+
+    assert finding.code == "SCAFFOLD_CONVENTION_UNSUPPORTED"
+    assert finding.message.endswith(
+        f"This project requires cayu 99.0.0; this is cayu {package_version()}."
+    )
+    assert finding.hint == "To run the latest release, use `uvx cayu@latest`."
+    assert finding.parameters["observed_convention"] == 2
+    assert finding.parameters["required_version"] == "99.0.0"
+
+
+@pytest.mark.parametrize("convention", ('"1"', "0"))
+def test_a_wrong_convention_names_no_newer_cayu(
+    _generated_template: Path,
+    tmp_path: Path,
+    convention: str,
+) -> None:
+    project = _project_requiring(_generated_template, tmp_path)
+    _replace_in_pyproject(project, "convention = 1", f"convention = {convention}")
+
+    (finding,) = check_declared_scaffold_source(project)
+
+    assert finding.code == "SCAFFOLD_CONVENTION_UNSUPPORTED"
+    assert "required_version" not in finding.parameters
+
+
+def test_a_plan_this_version_reads_needs_no_update_whatever_the_requirement(
+    _generated_template: Path,
+    tmp_path: Path,
+) -> None:
+    project = _project_requiring(_generated_template, tmp_path)
+
+    assert check_declared_scaffold_source(project) == ()
