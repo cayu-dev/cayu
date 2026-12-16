@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from cayu.cli._output import add_output_options, output_destination
+from cayu.cli._output import add_output_options, output_destination, terminal_safe
 from cayu.cli.project import (
     CayuProject,
     ProjectError,
@@ -46,7 +46,7 @@ def add_check_parser(subparsers: Any) -> None:
         nargs="?",
         help="Override project discovery with a module:factory target.",
     )
-    add_output_options(parser)
+    add_output_options(parser, default="table")
     parser.add_argument(
         "--tag",
         action="append",
@@ -578,7 +578,7 @@ def _render_invocation_error(message: str, *, as_json: bool) -> None:
             )
         )
     else:
-        print(f"error: {message}", file=sys.stderr)
+        print(f"error: {terminal_safe(message, keep_lines=True)}", file=sys.stderr)
 
 
 def _render_human(report: ProjectCheckReport) -> str:
@@ -592,4 +592,5 @@ def _render_human(report: ProjectCheckReport) -> str:
         if item.documentation_anchor:
             lines.append(f"  Docs: {item.documentation_anchor}")
         lines.append(f"  Verify: {item.verification_command}")
-    return "\n".join(lines)
+    # Findings quote project files (TOML keys, file names) that may carry escape sequences.
+    return terminal_safe("\n".join(lines), keep_lines=True)

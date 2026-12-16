@@ -35,6 +35,54 @@ def build_app():
     ]
 
 
+def test_check_prints_the_readable_report_by_default(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    (tmp_path / "readable_app.py").write_text(
+        "from cayu import CayuApp\n\n\ndef build_app():\n    return CayuApp(enable_logging=False)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    sys.modules.pop("readable_app", None)
+
+    assert main(["check", "readable_app:build_app"]) == 1
+
+    assert capsys.readouterr().out.startswith(
+        "ERROR APP_NO_AGENTS agents: The application does not register an agent.\n"
+        "  Fix: Register at least one AgentSpec with CayuApp.register_agent().\n"
+    )
+
+
+def test_readable_check_output_shows_control_characters_instead_of_sending_them(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    from cayu.cli.check import _render_human
+    from cayu.runtime.checks import ProjectCheckReport
+
+    (tmp_path / "escape_app.py").write_text(
+        "def build_app():\n    raise RuntimeError('boom \\x1b]52;c;cHduZWQ=\\x07')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    sys.modules.pop("escape_app", None)
+
+    assert main(["check", "escape_app:build_app"]) == 2
+    assert "boom \\x1b]52;c;cHduZWQ=\\x07" in capsys.readouterr().err
+
+    from cayu import CayuApp
+    from cayu.runtime.checks import check_manifest
+
+    report = check_manifest(CayuApp(enable_logging=False).describe()).model_dump()
+    report["diagnostics"][0]["message"] = "key \x1b]52;c;cHduZWQ=\x07 unsupported"
+    rendered = _render_human(ProjectCheckReport.model_validate(report))
+    assert "\x1b" not in rendered and "\x07" not in rendered
+    assert "key \\x1b]52;c;cHduZWQ=\\x07 unsupported" in rendered
+
+
 def test_deploy_check_reports_supported_public_service_posture(
     tmp_path: Path,
     monkeypatch,
@@ -400,7 +448,7 @@ def build_app():
     monkeypatch.chdir(tmp_path)
     sys.modules.pop("broken_project", None)
 
-    assert main(["check"]) == 1
+    assert main(["check", "--json"]) == 1
 
     report = json.loads(capsys.readouterr().out)
     assert report["schema_version"] == "2"
@@ -432,11 +480,11 @@ def build_app():
     assert provider_finding["documentation_anchor"].endswith("#agent-provider-not-found")
 
     destination = tmp_path / "check.json"
-    assert main(["check", "--output", str(destination)]) == 1
+    assert main(["check", "--json", "--output", str(destination)]) == 1
     assert json.loads(destination.read_text(encoding="utf-8"))["diagnostics"]
 
 
-def test_check_json_distinguishes_factory_failure_from_findings(
+def test_check_distinguishes_factory_failure_from_findings(
     tmp_path: Path,
     monkeypatch,
     capsys,
@@ -459,3 +507,9 @@ def test_check_json_distinguishes_factory_failure_from_findings(
         "code": "PROJECT_CHECK_FAILED",
         "message": "Application factory failed (RuntimeError): boot exploded",
     }
+
+    sys.modules.pop("failed_project", None)
+    assert main(["check"]) == 2
+    readable = capsys.readouterr()
+    assert readable.out == ""
+    assert "error: Application factory failed (RuntimeError): boot exploded" in readable.err
