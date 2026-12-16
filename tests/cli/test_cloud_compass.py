@@ -2060,7 +2060,8 @@ def test_grants_propose_help_states_no_default_of_compass(
     assert raised.value.code == 0
     help_text = " ".join(capsys.readouterr().out.split())
     assert "30 days" not in help_text and "0.05" not in help_text
-    assert help_text.count("left out, Compass decides") == 2
+    assert "(default workspace)" not in help_text
+    assert help_text.count("left out, Compass decides") == 3
 
 
 def test_grants_decisions_send_the_note(cloud, capsys: pytest.CaptureFixture[str]) -> None:
@@ -2785,6 +2786,8 @@ def test_probe_help_states_no_limit_or_default_of_compass(
     assert "at most 20" not in help_text and "1 to 50" not in help_text
     assert "(default 3," not in help_text and "(default 10)" not in help_text
     assert "Compass decides how many" in help_text
+    assert "(the default)" not in help_text and "By default it holds none" not in help_text
+    assert "next action and why" not in help_text
 
 
 def test_probe_run_takes_one_outcome_rule(cloud, capsys: pytest.CaptureFixture[str]) -> None:

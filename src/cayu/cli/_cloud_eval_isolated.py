@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiError
+from cayu.cli._cloud_compass import _invalid_here
 from cayu.cli._output import note, terminal_safe
 
 if TYPE_CHECKING:
@@ -39,13 +40,6 @@ TERMINAL = frozenset({"completed", "failed", "cancelled"})
 # exits with for a failed or cancelled one (its eval_run_failed and eval_run_cancelled
 # refusals, which exit as every `cayu cloud` refusal does).
 NO_RESULT_EXIT = 2
-# Cloud's bounds on one evaluation (its evaluation service contract).
-MAX_TRIALS = 10
-MAX_CONCURRENCY = 32
-# Cloud's largest page of evaluations; `runs list` reads as many pages as its --limit needs.
-PAGE_LIMIT = 100
-# How many pages one `runs list` reads at most, looking for runs of one status.
-MAX_PAGES = 20
 # A Cayu Cloud whose evaluation service predates corpus suites, or that runs none, refuses one so.
 _NOT_OFFERED = frozenset({"suite_kind_unsupported", "evaluations_unavailable"})
 # A read that may succeed later: Cloud's API was out of reach, deploying or overloaded.
@@ -152,7 +146,7 @@ def run_isolated(
                 "--database postgres, or with --database none.",
                 details={"code": exc.code},
             ) from None
-        raise
+        raise _invalid_here(exc) or exc from None
     evaluation_id = _evaluation_id(evaluation, error=error)
     commands |= run_commands(application_id, evaluation_id, recovery_arguments)
     result: dict[str, Any] = {
@@ -228,20 +222,23 @@ def list_isolated(
 ) -> dict[str, Any]:
     """The Agent's newest ``limit`` evaluations, of ``status`` when given, in the shape `runs
     list` prints. Cloud filters by nothing but Release, so a status filter reads further pages
-    until it has ``limit`` runs or the list ends (at most ``MAX_PAGES`` pages).
+    until it has ``limit`` runs or the list ends.
     ``release_id`` is that Release filter. A finished run with a runner (a Compound mission's)
-    gets its runner results from its receipt: its status says only that each trial ended."""
+    gets its runner results from its receipt: its status says only that each trial ended.
+    Each page is the size Cloud gives when none is asked for."""
 
     path = f"/v1/applications/{quote(application_id, safe='')}/evaluations"
     items: list[dict[str, Any]] = []
     cursor: str | None = None
-    for _ in range(MAX_PAGES):
-        query = {"limit": str(PAGE_LIMIT if status is not None else min(limit, PAGE_LIMIT))}
+    # A cursor seen before means the list doesn't advance; a valid list is read to its end.
+    seen: set[str] = set()
+    while True:
+        query: dict[str, str] = {}
         if cursor is not None:
             query["cursor"] = cursor
         if release_id is not None:
             query["release_id"] = release_id
-        page = client.request("GET", path, query=query)
+        page = client.request("GET", path, query=query or None)
         for item in page.get("items") or []:
             if isinstance(item, dict) and (status is None or item.get("status") == status):
                 items.append(item)
@@ -249,6 +246,9 @@ def list_isolated(
         cursor = next_cursor if isinstance(next_cursor, str) and next_cursor else None
         if cursor is None or len(items) >= limit:
             break
+        if cursor in seen:
+            raise CloudApiError("api_response_invalid", "Cloud's evaluations repeat a cursor.")
+        seen.add(cursor)
     return {
         "on": "isolated",
         "items": [_listed(client, application_id, item) for item in items[:limit]],

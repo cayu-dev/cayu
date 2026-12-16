@@ -305,8 +305,8 @@ def test_candidate_flags_need_no_promote(flags: tuple[str, str]) -> None:
         ("--requirement", "req 1"),
         ("--receipt", "evaluation-1"),
         ("--receipt", "evaluation-1=" + "z" * 64),
-        ("--expires-in-seconds", "3599"),
-        ("--expires-in-seconds", "2592001"),
+        ("--expires-in-seconds", "0"),
+        ("--expires-in-seconds", "a day"),
     ],
 )
 def test_invalid_candidate_flags_are_refused(flags: tuple[str, str]) -> None:
@@ -314,6 +314,37 @@ def test_invalid_candidate_flags_are_refused(flags: tuple[str, str]) -> None:
         cloud_cli._build_parser().parse_args(["deploy", ".", "--no-promote", *flags])
 
     assert raised.value.category == "invalid_input"
+
+
+def test_a_long_candidate_expiry_is_sent_for_cloud_to_judge(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    arguments = cloud_cli._build_parser().parse_args(
+        ["deploy", ".", "--no-promote", "--expires-in-seconds", "999999999"]
+    )
+
+    assert arguments.expires_in_seconds == 999999999
+    with pytest.raises(SystemExit):
+        cloud_cli._build_parser().parse_args(["deploy", "--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "2592000" not in help_text and "604800" not in help_text
+    assert "left out, Cloud decides" in help_text
+
+
+def test_a_candidate_whose_expiry_was_left_to_cloud_matches_any_expiry() -> None:
+    release = {"id": "dep_existing", "candidate": stored_candidate({"expires_in_seconds": 3600})}
+    requested = {"evaluated_against_deployment_id": None}
+
+    cloud_cli._require_candidate_statement(
+        release, requested=requested, application_id="smoke-agent"
+    )
+    with pytest.raises(cloud_cli.CloudCommandError) as raised:
+        cloud_cli._require_candidate_statement(
+            release,
+            requested={**requested, "expires_in_seconds": 7200},
+            application_id="smoke-agent",
+        )
+    assert raised.value.category == "candidate_conflict"
 
 
 def test_a_receipt_given_with_two_fingerprints_is_refused() -> None:
@@ -698,6 +729,7 @@ class RejectingCloud(CandidateCloud):
     def __init__(self, fields: tuple[tuple[str, str], ...]) -> None:
         super().__init__()
         self.fields = fields
+        self.messages: tuple[str, ...] = ()
 
     def request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         if method == "POST" and path == "/v1/applications/smoke-agent/deployments":
@@ -706,6 +738,7 @@ class RejectingCloud(CandidateCloud):
                 "Cayu Cloud API returned HTTP 422.",
                 status_code=422,
                 rejected_fields=self.fields,
+                validation_messages=self.messages,
             )
         return super().request(method, path, **kwargs)
 
@@ -716,10 +749,15 @@ def test_a_cloud_without_candidate_releases_is_named_as_the_reason(tmp_path: Pat
     assert unsupported.value.category == "candidate_unsupported"
     assert "nothing was deployed" in str(unsupported.value)
 
-    # A Cloud that knows candidates but rejects this statement says so instead.
+    # A Cloud that knows candidates but rejects this statement says so instead, in its words.
+    rejecting = RejectingCloud((("body.candidate", "value_error"),))
+    rejecting.messages = ("Value error, expires_in_seconds is too long",)
     with pytest.raises(cloud_cli.CloudCommandError) as invalid:
-        _deploy(RejectingCloud((("body.candidate", "value_error"),)), tmp_path, *_STAGE)
+        _deploy(rejecting, tmp_path, *_STAGE)
     assert invalid.value.category == "candidate_invalid"
+    assert str(invalid.value).endswith(
+        "Cayu Cloud said: Value error, expires_in_seconds is too long"
+    )
 
     with pytest.raises(CloudApiError) as other:
         _deploy(

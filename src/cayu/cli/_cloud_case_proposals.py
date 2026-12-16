@@ -36,8 +36,8 @@ from urllib.parse import quote
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_case_state import CaseReviewState
 from cayu.cli._cloud_case_writes import utc_time
-from cayu.cli._cloud_compass_grants import _whole_number
-from cayu.cli._cloud_compass_probes import _clouds_message
+from cayu.cli._cloud_compass import _invalid_here
+from cayu.cli._cloud_compass_probes import _clouds_message, _positive_whole_number
 from cayu.cli._cloud_features import _reworded
 from cayu.cli._cloud_gateway import _route_missing
 from cayu.cli._cloud_reference import APPLICATION_HELP
@@ -46,13 +46,9 @@ from cayu.cli._cloud_settings import _cell, _table
 from cayu.cli._output import note as _note
 from cayu.cli._output import terminal_safe
 
-#: The case service's limits: a page of at most 100 cases, a note of at most 4096 characters.
-_MAX_PAGE = 100
-_MAX_NOTE = 4096
+#: The page `list` asks for when no --limit is given. Larger pages and longer notes are sent
+#: as given, and the case service's refusal is shown in its own words.
 _DEFAULT_PAGE = 20
-#: How many pages `show`, `confirm` and `discard` read to find a case's revisions: every proposal
-#: of an Agent with up to this many times `_MAX_PAGE` waiting.
-_MAX_PAGES = 50
 #: Transport errors before the request was sent (`_cloud_api._TRANSPORT_ERRORS`).
 _NEVER_SENT = frozenset({"connect_failed", "connect_timeout", "pool_timeout"})
 #: Where the case service says a case came from.
@@ -108,9 +104,9 @@ def add_review_parsers(
     )
     listed.add_argument(
         "--limit",
-        type=_whole_number(1, _MAX_PAGE),
+        type=_positive_whole_number,
         default=_DEFAULT_PAGE,
-        help=f"At most this many proposals, 1 to {_MAX_PAGE} (default {_DEFAULT_PAGE}).",
+        help=f"At most this many proposals (default {_DEFAULT_PAGE}).",
     )
     listed.add_argument("--cursor", help="The next page, as the last one named it.")
     add_output_argument(listed, render)
@@ -143,7 +139,7 @@ def add_review_parsers(
     )
     confirm.add_argument("--application", required=True, help=APPLICATION_HELP)
     confirm.add_argument("case_ids", metavar="CASE_ID", nargs="+")
-    confirm.add_argument("--note", help=f"A note kept with the decision ({_MAX_NOTE} characters).")
+    confirm.add_argument("--note", help="A note kept with the decision.")
     add_output_argument(confirm, render)
 
     discard = actions.add_parser(
@@ -156,9 +152,7 @@ def add_review_parsers(
     )
     discard.add_argument("--application", required=True, help=APPLICATION_HELP)
     discard.add_argument("case_ids", metavar="CASE_ID", nargs="+")
-    discard.add_argument(
-        "--reason", required=True, help=f"Why the cases are discarded ({_MAX_NOTE} characters)."
-    )
+    discard.add_argument("--reason", required=True, help="Why the cases are discarded.")
     add_output_argument(discard, render)
 
 
@@ -301,7 +295,7 @@ def _session(
     for _page in range(_SESSION_PAGES):
         if not reads.left():
             break
-        query = {"session_id": session_id, "limit": str(_MAX_PAGE)}
+        query = {"session_id": session_id}
         if cursor is not None:
             query["cursor"] = cursor
         page = reads.get(client, activity, query)
@@ -357,8 +351,10 @@ def _cards(
     wanted = set(case_ids)
     found: dict[str, dict[str, Any]] = {}
     cursor: str | None = None
-    for _page in range(_MAX_PAGES):
-        query = {"limit": str(_MAX_PAGE), **({} if cursor is None else {"cursor": cursor})}
+    # A cursor seen before means the list doesn't advance; a valid list is read to its end.
+    seen: set[str] = set()
+    while True:
+        query = None if cursor is None else {"cursor": cursor}
         page = client.request("GET", f"{root}/proposals", query=query)
         items = page.get("items")
         for card in items if isinstance(items, list) else []:
@@ -367,6 +363,9 @@ def _cards(
         cursor = page.get("next_cursor") if isinstance(page.get("next_cursor"), str) else None
         if wanted <= found.keys() or not cursor:
             break
+        if cursor in seen:
+            raise CloudApiError("api_response_invalid", "Cloud's proposals repeat a cursor.")
+        seen.add(cursor)
     missing = [case_id for case_id in case_ids if case_id not in found]
     if missing:
         raise _command_error(
@@ -395,15 +394,10 @@ def _decide(
 
     decision = arguments.cases_command
     note = arguments.note if decision == "confirm" else arguments.reason
-    if note is not None:
-        if not note.strip():
-            raise ValueError(
-                "Give a reason to discard the cases."
-                if decision == "discard"
-                else "--note is blank."
-            )
-        if len(note) > _MAX_NOTE:
-            raise ValueError(f"The note is at most {_MAX_NOTE} characters.")
+    if note is not None and not note.strip():
+        raise ValueError(
+            "Give a reason to discard the cases." if decision == "discard" else "--note is blank."
+        )
     case_ids = list(dict.fromkeys(arguments.case_ids))
     kept = state.decisions()
     finish = _Finish(application_id, recovery_arguments, kept)
@@ -598,6 +592,9 @@ def _explained(exc: CloudApiError) -> CloudApiError:
 
     if _route_missing(exc):
         return _reworded(exc, UNSUPPORTED, category="case_review_unsupported")
+    invalid = _invalid_here(exc)
+    if invalid is not None:
+        return invalid
     if exc.status_code == 403 and exc.code is None:
         # Cloud's review routes refuse an API key with a sentence and no code.
         return _reworded(

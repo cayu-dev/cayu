@@ -108,7 +108,7 @@ def add_grants_parser(
     propose.add_argument(
         "--scope",
         choices=("workspace", "session"),
-        help="Where the grant applies (default workspace).",
+        help="Where the grant applies; left out, Compass decides.",
     )
     expiry = propose.add_mutually_exclusive_group()
     expiry.add_argument(

@@ -580,6 +580,23 @@ def test_an_expired_kept_request_is_dropped_without_asking(
     assert [post.get("confirmed_at_most_usd") for post in fake.posts()] == ["10", "10"]
 
 
+def test_a_kept_request_without_an_expiry_stays_until_answered_or_forgotten(
+    tmp_path: Path,
+) -> None:
+    signed_in = SignedIn("https://cloud.example.test", "org-a", "person-a")
+    state = CaseReviewState.for_agent(tmp_path, signed_in, "example-agent")
+    request = {"agent": None, "start": _START, "end": _END, "after_job_id": None}
+    unknown = {**request, "kept_at": "2020-01-01T00:00:00Z", "expires_at": None}
+    expired = {**request, "after_job_id": "job-0", "expires_at": "2020-01-02T00:00:00Z"}
+    state.keep_write(unknown)
+    state.keep_write(expired)
+
+    # Years later, only the one whose allowance has expired is dropped.
+    assert state.pending_writes() == ([unknown], [expired])
+    assert state.pending_writes() == ([unknown], [])
+    assert state.forget_writes() == [unknown]
+
+
 def test_forget_drops_the_kept_request_without_sending_it(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:

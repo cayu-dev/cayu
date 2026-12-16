@@ -45,6 +45,7 @@ from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_api_keys import new_private_file, write_private_file
+from cayu.cli._cloud_compass import _invalid_here
 from cayu.cli._cloud_gateway_month import add_month_parser, month_argument, month_usage
 from cayu.cli._cloud_gateway_timezone import (
     TimezoneRefused,
@@ -78,7 +79,8 @@ _MAX_PAGE = 100
 #: `usage agent --all` reads at most this many pages before it stops and gives the cursor.
 MAX_USAGE_PAGES = 100
 _NANO_PER_USD = 1_000_000_000
-_USD = re.compile(r"(0|[1-9][0-9]{0,7})(\.[0-9]{1,9})?")
+# Any whole number of dollars, to the nano-dollar the request counts in; Cloud judges the rest.
+_USD = re.compile(r"(0|[1-9][0-9]*)(\.[0-9]{1,9})?")
 _DURATION = re.compile(r"([1-9][0-9]{0,4})([dh])")
 _PERIOD_AMOUNT = re.compile(r"([a-z]+)=(.+)")
 
@@ -671,6 +673,9 @@ def _explained(
         if served is None:
             return _error("gateway_management_unavailable", MANAGEMENT_UNKNOWN)
         return exc
+    invalid = _invalid_here(exc)
+    if invalid is not None:
+        return invalid
     detail = exc.body or {}
     if exc.code == "personal_keys_unavailable":
         return _with_message(exc, PERSONAL_KEYS_UNAVAILABLE)

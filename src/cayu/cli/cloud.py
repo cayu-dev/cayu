@@ -407,12 +407,6 @@ _PASSED_SESSION_CHECKS = frozenset(
 )
 # A waiting preflight's `waiting_for` (Cloud names sessions, session_read or agent_wake).
 _SESSION_WAITING_FOR = re.compile(r"[a-z][a-z0-9_]{0,63}")
-# Cloud's bounds on a candidate release's statement (`deploy --no-promote`).
-_MIN_CANDIDATE_LIFETIME_SECONDS = 60 * 60
-_DEFAULT_CANDIDATE_LIFETIME_SECONDS = 7 * 24 * 60 * 60
-_MAX_CANDIDATE_LIFETIME_SECONDS = 30 * 24 * 60 * 60
-_MAX_CANDIDATE_REQUIREMENTS = 100
-_MAX_CANDIDATE_RECEIPTS = 100
 # `--evaluated-against none`: the change was evaluated while the Agent had no selected release.
 _NO_BASELINE = "none"
 # Conflicts that no release of the submitted source can explain, so none is looked up. A
@@ -2075,9 +2069,8 @@ def _add_candidate_arguments(parser: argparse.ArgumentParser) -> None:
         type=_candidate_lifetime_seconds,
         metavar="SECONDS",
         help=(
-            "With --no-promote: how long the candidate can be promoted "
-            f"({_MIN_CANDIDATE_LIFETIME_SECONDS} to {_MAX_CANDIDATE_LIFETIME_SECONDS}; "
-            f"Cloud's default is {_DEFAULT_CANDIDATE_LIFETIME_SECONDS})."
+            "With --no-promote: how long the candidate can be promoted, in seconds; left "
+            "out, Cloud decides."
         ),
     )
     parser.add_argument(
@@ -2120,14 +2113,10 @@ def _evaluated_against(value: str) -> str:
 
 
 def _candidate_lifetime_seconds(value: str) -> int:
-    if (
-        re.fullmatch(r"[1-9][0-9]{0,7}", value) is None
-        or not _MIN_CANDIDATE_LIFETIME_SECONDS <= int(value) <= _MAX_CANDIDATE_LIFETIME_SECONDS
-    ):
-        raise argparse.ArgumentTypeError(
-            f"must be a whole number of seconds between {_MIN_CANDIDATE_LIFETIME_SECONDS} and "
-            f"{_MAX_CANDIDATE_LIFETIME_SECONDS}"
-        )
+    """A whole number of seconds above 0; Cloud judges the rest."""
+
+    if re.fullmatch(r"[1-9][0-9]*", value) is None:
+        raise argparse.ArgumentTypeError("must be a whole number of seconds above 0")
     return int(value)
 
 
@@ -2195,16 +2184,6 @@ def _requested_candidate(arguments: argparse.Namespace) -> dict[str, Any] | None
             raise CloudCommandError(
                 "invalid_input", f"--receipt {receipt_id} is given with two fingerprints."
             )
-    if len(requirements) > _MAX_CANDIDATE_REQUIREMENTS:
-        raise CloudCommandError(
-            "invalid_input",
-            f"At most {_MAX_CANDIDATE_REQUIREMENTS} distinct --requirement values can be given.",
-        )
-    if len(fingerprints) > _MAX_CANDIDATE_RECEIPTS:
-        raise CloudCommandError(
-            "invalid_input",
-            f"At most {_MAX_CANDIDATE_RECEIPTS} distinct --receipt values can be given.",
-        )
     return {
         "evaluated_against_deployment_id": None if baseline == _NO_BASELINE else baseline,
         **{name: value for name, value in fields.items() if value is not None},
@@ -2222,15 +2201,14 @@ def _requested_candidate(arguments: argparse.Namespace) -> dict[str, Any] | None
     }
 
 
-def _candidate_statement(candidate: dict[str, Any]) -> dict[str, Any]:
-    """A candidate statement with Cloud's defaults filled in, as two are compared."""
+def _candidate_statement(candidate: dict[str, Any], *, expiry: bool = True) -> dict[str, Any]:
+    """A candidate statement as two are compared; without ``expiry`` when the request left
+    it to Cloud, so any expiry Cloud gave the stored one matches."""
 
     return {
         "brief_id": candidate.get("brief_id"),
         "evaluated_against_deployment_id": candidate.get("evaluated_against_deployment_id"),
-        "expires_in_seconds": candidate.get(
-            "expires_in_seconds", _DEFAULT_CANDIDATE_LIFETIME_SECONDS
-        ),
+        "expires_in_seconds": candidate.get("expires_in_seconds") if expiry else None,
         "receipts": candidate.get("receipts", []),
         "requirement_ids": candidate.get("requirement_ids", []),
         "snapshot_root": candidate.get("snapshot_root"),
@@ -2274,7 +2252,8 @@ def _require_candidate_statement(
             f"Cayu Cloud already has a release of this source{named} and it is not a "
             "candidate. Change the source to stage it as a candidate.",
         )
-    if _candidate_statement(stored) != _candidate_statement(requested):
+    expiry = "expires_in_seconds" in requested
+    if _candidate_statement(stored, expiry=expiry) != _candidate_statement(requested):
         raise CloudCommandError(
             "candidate_conflict",
             f"Cayu Cloud already has a candidate release of this source{named} staged with "
@@ -2460,11 +2439,13 @@ def _raise_rejected_candidate(exc: CloudApiError) -> None:
         location == "body.candidate" or location.startswith("body.candidate.")
         for location, _ in exc.rejected_fields
     ):
+        said = "; ".join(exc.validation_messages)
         raise CloudCommandError(
             "candidate_invalid",
             "Cayu Cloud rejected the candidate statement, whose rules may be newer than this "
             "CLI's; nothing was deployed. Check --evaluated-against, --expires-in-seconds, "
-            "--snapshot-root, --brief, --requirement and --receipt.",
+            "--snapshot-root, --brief, --requirement and --receipt."
+            + (f" Cayu Cloud said: {said}" if said else ""),
         ) from exc
 
 

@@ -231,7 +231,7 @@ def add_probe_parser(
         action="append",
         dest="host_tools",
         metavar="NAME",
-        help=("A host tool the fork may hold; repeat for each. By default it holds none."),
+        help="A host tool the fork may hold; repeat for each. Left out, Compass decides.",
     )
     run.add_argument(
         "--trials",
@@ -266,16 +266,14 @@ def add_probe_parser(
         "--role",
         choices=("failure", "guard"),
         help=(
-            "A variant's checkpoint: a failure (the default) or a guard, where the step went "
+            "A variant's checkpoint: a failure or a guard, where the step went "
             "fine; --kept-if and --kept-unless make it a guard."
+            " Left out, Compass decides."
         ),
     )
     run.add_argument(
         "--finish",
-        help=(
-            "The sentence a variant's run ends on, in both arms (default: state the next "
-            "action and why)."
-        ),
+        help="The sentence a variant's run ends on, in both arms; left out, Compass decides.",
     )
     run.add_argument(
         "--answer-format",

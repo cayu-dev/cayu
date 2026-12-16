@@ -184,8 +184,8 @@ def add_eval_parser(
         default=1,
         metavar="N",
         help=(
-            f"Isolated only: how many times to run the whole suite, each in its own allocation "
-            f"(1 to {isolated.MAX_TRIALS}, default 1)."
+            "Isolated only: how many times to run the whole suite, each in its own allocation "
+            "(default 1)."
         ),
     )
     run.add_argument(
@@ -344,10 +344,13 @@ def add_eval_parser(
     )
     listing.add_argument(
         "--limit",
-        type=_list_limit,
+        type=_positive_count,
         default=DEFAULT_LIST_LIMIT,
         metavar="N",
-        help=f"The newest N runs (default {DEFAULT_LIST_LIMIT}, at most {MAX_LIST_LIMIT}).",
+        help=(
+            f"The newest N runs (default {DEFAULT_LIST_LIMIT}; with --on live at most "
+            f"{MAX_LIST_LIMIT}, the Agent's page)."
+        ),
     )
     add_output_argument(listing, render_runs, failure=render_failure)
     show = run_actions.add_parser(
@@ -497,6 +500,11 @@ def _isolated_runs(
             if arguments.release is not None:
                 raise CloudEvalError(
                     "invalid_input", "--release lists isolated runs: leave out --on live."
+                )
+            if arguments.limit > MAX_LIST_LIMIT:
+                # The live Agent takes --limit as its page size, bounded by its own store.
+                raise CloudEvalError(
+                    "invalid_input", f"--limit is at most {MAX_LIST_LIMIT} with --on live."
                 )
             return None
         if arguments.target_key is not None:
@@ -672,17 +680,6 @@ def require_place_options(arguments: argparse.Namespace) -> None:
                 "invalid_input",
                 f"{_options(given)} only with --on live: an isolated run's trial limits are "
                 "its corpus suite's own.",
-            )
-        if arguments.max_concurrency > isolated.MAX_CONCURRENCY:
-            raise CloudEvalError(
-                "invalid_input",
-                f"--max-concurrency is at most {isolated.MAX_CONCURRENCY} for an isolated run.",
-            )
-        if arguments.trials > isolated.MAX_TRIALS:
-            raise CloudEvalError("invalid_input", f"--trials is at most {isolated.MAX_TRIALS}.")
-        if (arguments.max_parallel_trials or 1) > isolated.MAX_TRIALS:
-            raise CloudEvalError(
-                "invalid_input", f"--max-parallel-trials is at most {isolated.MAX_TRIALS}."
             )
         return
     given = [name for name in _ISOLATED_ONLY if getattr(arguments, name) is not None]
@@ -1757,14 +1754,9 @@ def _cost_amount(value: str) -> Decimal:
 
 
 def _run_cost_amount(value: str) -> str:
-    """A USD amount above 0 and at most 10000, to at most nine decimal places (what Cayu
-    Cloud's evaluation service accepts as max_run_cost), as a plain decimal string."""
+    """A USD amount above 0, as a plain decimal string; Cayu Cloud judges the rest."""
 
-    amount = _cost_amount(value)
-    exponent = amount.as_tuple().exponent
-    if amount > 10_000 or not isinstance(exponent, int) or exponent < -9:
-        raise argparse.ArgumentTypeError("must be at most 10000, to at most nine decimal places")
-    return format(amount, "f")
+    return format(_cost_amount(value), "f")
 
 
 def _currency(value: str) -> str:

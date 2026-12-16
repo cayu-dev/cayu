@@ -307,6 +307,67 @@ def test_list_shows_the_counts_and_tells_proposals_apart(
     assert "acting in Organization" not in err
 
 
+def test_list_sends_the_limit_given_and_shows_clouds_refusal_in_its_words(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    refusal = {"detail": [{"loc": ["query", "limit"], "msg": "Too large", "type": "invalid"}]}
+    fake = cloud(
+        {
+            ("GET", f"{_ROOT}/summary"): httpx.Response(200, json=_SUMMARY),
+            ("GET", f"{_ROOT}/proposals"): httpx.Response(422, json=refusal),
+        }
+    )
+
+    code, output = _json(["list", "--application", "example-agent", "--limit", "5000"], capsys)
+
+    assert code == 2
+    assert output["error"]["message"].endswith("(query.limit): Too large")
+    (page,) = [request for request in fake.requests if request.url.path == f"{_ROOT}/proposals"]
+    assert page.url.params["limit"] == "5000"
+    for limit in ("0", "many"):
+        assert _json(["list", "--application", "example-agent", "--limit", limit], capsys)[0] == 2
+    assert fake.reads(f"{_ROOT}/proposals") == 1
+
+
+def test_a_decision_finds_its_case_on_the_last_page_and_sends_a_long_note(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    arena = _Arena(_card(_CASE_A, "1"))
+    pages = 60
+
+    def paged(request: httpx.Request) -> httpx.Response:
+        assert "limit" not in request.url.params
+        page = int(request.url.params.get("cursor", "0"))
+        if page + 1 < pages:
+            return httpx.Response(200, json=_page(cursor=str(page + 1)))
+        return arena.proposals(request)
+
+    fake = cloud({**arena.routes(), ("GET", f"{_ROOT}/proposals"): paged})
+    note = "n" * 5000
+
+    code, output = _json(
+        ["confirm", "--application", "example-agent", _CASE_A, "--note", note], capsys
+    )
+
+    assert code == 0, output
+    assert fake.reads(f"{_ROOT}/proposals") == pages
+    (decision,) = fake.decisions()
+    assert json.loads(decision.content)["note"] == note
+
+
+def test_a_decision_stops_on_a_repeated_proposals_cursor(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({("GET", f"{_ROOT}/proposals"): httpx.Response(200, json=_page(cursor="same"))})
+
+    code, output = _json(["confirm", "--application", "example-agent", _CASE_A], capsys)
+
+    assert code != 0
+    assert output["error"]["category"] == "api_response_invalid"
+    assert fake.reads(f"{_ROOT}/proposals") == 2
+    assert fake.decisions() == []
+
+
 def test_list_json_is_clouds_answers_and_the_source_sessions(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 from typing import Any
@@ -1494,6 +1495,28 @@ def test_limits_set_keeps_other_periods_and_creates_an_agent_policy(
     ]
 
 
+def test_limits_set_sends_a_large_cap_and_shows_clouds_refusal_in_its_words(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    refusal = {"detail": [{"loc": ["body", "changes"], "msg": "Too large", "type": "invalid"}]}
+    fake = cloud(
+        {
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(
+                200, json=_configuration(_row("organization", "org_1", _ORG_POLICY))
+            ),
+            ("POST", _EDIT): httpx.Response(422, json=refusal),
+        }
+    )
+
+    code, output = _run(["limits", "set", "--cap", "monthly=123456789012"], capsys)
+
+    assert code == 2
+    assert output["error"]["message"].endswith("(changes): Too large")
+    (change,) = _body(fake.requests[-1])["changes"]
+    assert change["rules"]["hard_limits"][0]["ceiling_nano_usd"] == 123456789012 * 10**9
+
+
 def test_limits_set_removes_a_cap_and_keeps_a_held_lifetime_cap(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2101,3 +2124,12 @@ def test_usage_agent_month_keeps_clouds_refusal_for_an_agent_it_wont_show(
     assert code != 0
     assert output["error"]["code"] == "forbidden"
     assert "Organization admin" in output["error"]["message"]
+
+
+def test_an_amount_has_no_ceiling_of_the_clis_own() -> None:
+    from cayu.cli._cloud_gateway import dollars_to_nano
+
+    assert dollars_to_nano("123456789012.5") == 123456789012_500_000_000
+    for amount in ("abc", "-1", "1.0000000001", "01"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            dollars_to_nano(amount)

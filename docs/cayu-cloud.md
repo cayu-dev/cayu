@@ -1799,8 +1799,8 @@ cayu cloud deployment discard DEPLOYMENT_ID --application my-agent
   only an evaluation that happened. Cloud refuses the candidate, and later its promotion,
   while another release is selected, so a change is never published over a release it
   wasn't compared with.
-- `--expires-in-seconds` (3600 to 2592000) bounds how long it can be promoted; Cloud's default
-  is 604800 (seven days). Cloud then discards it.
+- `--expires-in-seconds` bounds how long it can be promoted; left out, Cloud decides. Cloud then
+  discards it.
 - `--snapshot-root` (the evaluated Cayu `AgentSnapshot` root, lowercase hex SHA-256),
   `--brief`, `--requirement` and `--receipt RECEIPT_ID=FINGERPRINT` (both repeatable) record
   the evaluation. Cloud returns them with the release, also after promotion, and never deploys
@@ -1816,7 +1816,8 @@ state Cloud reports.
 Running it again with the same source and flags replays the same candidate, also after a
 client timeout. When Cloud answers that the source already has a release, for example
 because the acknowledgement or session flags differ, the deploy takes that release up only
-if it is a candidate with the same baseline, evaluation and expiry; otherwise it exits `2`
+if it is a candidate with the same baseline, evaluation and expiry (any expiry when
+`--expires-in-seconds` is left out); otherwise it exits `2`
 with category `candidate_conflict` naming the release, and nothing is promoted. An
 acknowledgement or session choice the candidate found again doesn't carry is reported in
 `result.not_applied`; as for any deploy, a kept session choice more permissive than the one
@@ -2657,8 +2658,8 @@ cayu cloud eval environment show --application my-agent
 
 `eval run` reads the corpus file (at most 8 MiB), checks that it has the suite, and states the
 run's bound on standard error and as `bound`: cases × trials per case × `--trials` (each a run
-of the whole suite in its own allocation, 1 to 10, default 1) = total trials,
-`--max-concurrency` (cases at once in each allocation, at most 32), each trial's timeout, and
+of the whole suite in its own allocation, default 1) = total trials,
+`--max-concurrency` (cases at once in each allocation), each trial's timeout, and
 the eval environment it asks for. It then submits the corpus and one evaluation of the Agent's
 selected Release, or `--release RELEASE`, under an idempotency key: `--operation-id ID`, or a
 fresh one it prints in a continuation command that repeats the same request with the same
@@ -2688,7 +2689,7 @@ the run once the others running beside it have. A run that shares one database
 (`--isolation run`) still runs its allocations one at a time.
 
 `--max-run-cost AMOUNT` caps what the whole run may spend on model calls, in USD (such as
-`5.00`; above 0, at most 10000, to at most nine decimal places). It needs a Cayu Cloud whose
+`5.00`; above 0, sent as given). It needs a Cayu Cloud whose
 trials call its own Gateway, and a Cayu Cloud that can't hold the cap refuses the run with
 `run_cost_unsupported`. There, each evaluation calls the Gateway with a key of its own, so its
 spend shows apart from the Agent's, and the cap is held at the Gateway: calls past it are
@@ -3840,8 +3841,8 @@ Agent, case review off or paused, the case service unavailable or not configured
 watching the Agent or without its grant) proves nothing about it: the kept request stays, the
 command starts nothing and says so, and the next `write` asks again. So a lost answer never starts
 a job without a yes given in that run. A kept request expires with the model-run allowance it was
-confirmed under (or 720 hours after it was kept, the longest an allowance lasts, when that isn't
-known), and `cayu cloud cases write --application AGENT --forget` drops it without asking Cloud: it
+confirmed under (when that isn't known, it stays kept until Cloud answers it or it is forgotten),
+and `cayu cloud cases write --application AGENT --forget` drops it without asking Cloud: it
 only reads and changes this computer's own record, so it works while Cloud can't answer, and takes
 the Agent's id or a name it was written to by. The kept file is
 updated under a lock, so two terminals keep and drop only their own requests. An answer that names
@@ -3978,7 +3979,7 @@ cayu cloud cases discard --application example-agent CASE_ID --reason "Duplicate
 ```
 
 `list` prints the counts of proposals waiting, development cases and sealed cases, then a page of
-proposals (`--limit`, 20 by default, up to 100; `--cursor` for the next page, whose command it
+proposals (`--limit`, 20 by default, sent as given; `--cursor` for the next page, whose command it
 prints): each case's id, when it was proposed, its suite, and where it came from. For a case drawn
 from a session it looks the session up in the Agent's activity (its runs, or the source run when
 the case names one) and prints the session's agent and when it started, or else the session id

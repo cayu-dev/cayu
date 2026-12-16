@@ -222,6 +222,103 @@ def test_a_runs_options_reach_its_request_and_its_continuation_repeats_it(
     assert result["commands"]["show"].endswith(f"runs show --application {_AGENT} evl_1")
 
 
+def test_trial_counts_are_sent_as_given_for_cloud_to_judge(
+    tmp_path: Path, cloud: _EvaluationsCloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    options = ("--trials", "50", "--max-parallel-trials", "40", "--max-concurrency", "64")
+    code, answer, _ = _eval(capsys, *_run(tmp_path, *options, "--max-run-cost", "250000"))
+
+    assert code == 0, answer
+    (body,) = cloud.submitted
+    assert (body["trials"], body["max_parallel_trials"], body["max_concurrency"]) == (50, 40, 64)
+    assert body["max_run_cost"] == {"amount": "250000", "currency": "USD"}
+    for option in ("--trials", "--max-concurrency", "--max-parallel-trials"):
+        assert _eval(capsys, *_run(tmp_path, option, "0"))[0] == 2
+    assert len(cloud.submitted) == 1
+
+
+def test_runs_list_of_one_status_follows_the_cursor_to_the_end(
+    cloud: _EvaluationsCloud, capsys: pytest.CaptureFixture[str], monkeypatch
+) -> None:
+    queries: list[dict[str, str]] = []
+    original = cloud.request
+
+    def listed(method: str, path: str, **options: Any) -> dict[str, Any]:
+        if not path.endswith("/evaluations"):
+            return original(method, path, **options)
+        query = dict(options.get("query") or {})
+        queries.append(query)
+        page = int(query.get("cursor", "0"))
+        if page < 40:
+            item = {"id": f"evl_{page}", "status": "running"}
+            return {"items": [item], "next_cursor": str(page + 1)}
+        return {"items": [{"id": "evl_last", "status": "cancelled"}], "next_cursor": None}
+
+    monkeypatch.setattr(cloud, "request", listed)
+    code, listed_runs, _ = _eval(
+        capsys, "runs", "list", "--application", _AGENT, "--status", "cancelled"
+    )
+
+    assert code == 0, listed_runs
+    assert [item["id"] for item in listed_runs["result"]["items"]] == ["evl_last"]
+    assert listed_runs["result"]["has_more"] is False
+    assert len(queries) == 41 and all("limit" not in query for query in queries)
+
+
+def test_runs_list_stops_on_a_repeated_cursor(
+    cloud: _EvaluationsCloud, capsys: pytest.CaptureFixture[str], monkeypatch
+) -> None:
+    reads: list[str] = []
+    original = cloud.request
+
+    def listed(method: str, path: str, **options: Any) -> dict[str, Any]:
+        if not path.endswith("/evaluations"):
+            return original(method, path, **options)
+        reads.append(path)
+        return {"items": [{"id": "evl_1", "status": "running"}], "next_cursor": "same"}
+
+    monkeypatch.setattr(cloud, "request", listed)
+    code, answer, _ = _eval(capsys, "runs", "list", "--application", _AGENT, "--status", "failed")
+
+    assert code != 0
+    assert answer["error"]["category"] == "api_response_invalid"
+    assert len(reads) == 2
+
+
+def test_runs_list_takes_a_limit_past_the_live_agents_page(
+    cloud: _EvaluationsCloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, listed_runs, _ = _eval(capsys, "runs", "list", "--application", _AGENT, "--limit", "500")
+    assert code == 0, listed_runs
+
+    code, refused, _ = _eval(
+        capsys, "runs", "list", "--application", _AGENT, "--on", "live", "--limit", "500"
+    )
+    assert code == 2 and "--on live" in refused["error"]["message"]
+
+
+def test_a_validation_refusal_of_a_run_is_shown_in_clouds_words(
+    tmp_path: Path, cloud: _EvaluationsCloud, capsys: pytest.CaptureFixture[str], monkeypatch
+) -> None:
+    import httpx
+
+    from cayu.cli._cloud_api import _rejection
+
+    original = cloud.request
+    detail = [{"loc": ["body", "trials"], "msg": "Too many trials", "type": "invalid"}]
+
+    def refusing(method: str, path: str, **options: Any) -> dict[str, Any]:
+        if method == "POST" and path.endswith("/evaluations"):
+            raise _rejection(httpx.Response(422, json={"detail": detail}))
+        return original(method, path, **options)
+
+    monkeypatch.setattr(cloud, "request", refusing)
+    code, answer, _ = _eval(capsys, *_run(tmp_path, "--trials", "50"))
+
+    assert code == 2, answer
+    assert answer["error"]["message"].endswith("(trials): Too many trials")
+
+
 def test_each_place_refuses_the_options_only_the_other_takes(
     tmp_path: Path, cloud: _EvaluationsCloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -232,7 +329,6 @@ def test_each_place_refuses_the_options_only_the_other_takes(
         (("--on", "live", "--trials", "2"), "--trials"),
         (("--on", "live", "--isolation", "run"), "--isolation"),
         (("--on", "live", "--max-parallel-trials", "2"), "--max-parallel-trials"),
-        (("--max-parallel-trials", "11"), "--max-parallel-trials"),
         (("--on", "live", "--max-run-cost", "5"), "--max-run-cost"),
     ):
         code, answer, _ = _eval(capsys, *_run(tmp_path, *extra))
@@ -857,7 +953,8 @@ def test_runs_list_shows_trials_and_a_missions_runner_exits_of_one_release(
     )
 
     assert code == 0, listed
-    assert queries == [{"limit": "20", "release_id": "dep_example"}]
+    # Cloud's own page size: the CLI asks for none.
+    assert queries == [{"release_id": "dep_example"}]
     shown = {
         item["id"]: (
             item["trials_finished"],
@@ -935,7 +1032,7 @@ def test_a_run_cost_cap_reaches_the_request_its_bound_and_its_continuation(
 def test_a_run_cost_cap_outside_clouds_bounds_is_refused_before_any_request(
     tmp_path: Path, cloud: _EvaluationsCloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    for amount in ("0", "-1", "10000.5", "0.0000000001", "nan", "five"):
+    for amount in ("0", "-1", "nan", "five"):
         code, answer, _ = _eval(capsys, *_run(tmp_path, "--max-run-cost", amount))
         assert code == 2, (amount, answer)
         assert "--max-run-cost" in answer["error"]["message"]

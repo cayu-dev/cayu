@@ -33,7 +33,7 @@ import json
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -42,10 +42,6 @@ from cayu.cli._cloud_private_state import write_private_json
 
 #: How many case-writing jobs are kept for `cases writes list`, newest first.
 KEPT_JOBS = 20
-#: A kept request whose expiry is unknown is dropped from this computer's own file this long
-#: after it was kept. It bounds that file only, never a request sent to Cayu Cloud, and
-#: `--forget` drops one sooner.
-LONGEST_ALLOWANCE = timedelta(hours=720)
 _DIRECTORY = "case-review"
 _LOCKS = "cayu-cloud-case-review-locks-v1"
 
@@ -93,15 +89,11 @@ def _scope(signed_in: SignedIn, application_id: str) -> dict[str, Any]:
     }
 
 
-def expires_at(request: Mapping[str, Any]) -> datetime:
-    """When a kept start stops mattering: when the allowance it was confirmed under expires, or
-    `LONGEST_ALLOWANCE` after it was kept where that isn't known."""
+def expires_at(request: Mapping[str, Any]) -> datetime | None:
+    """When a kept start stops mattering: when the allowance it was confirmed under expires.
+    None where that isn't known: it is then kept until Cloud answers it or `--forget` drops it."""
 
-    given = _instant(request.get("expires_at"))
-    if given is not None:
-        return given
-    kept = _instant(request.get("kept_at")) or datetime.now(UTC)
-    return kept + LONGEST_ALLOWANCE
+    return _instant(request.get("expires_at"))
 
 
 @dataclass(frozen=True)
@@ -218,7 +210,11 @@ class CaseReviewState:
 
         def split(value: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
             kept = self._writes(value)
-            live = {key: request for key, request in kept.items() if expires_at(request) > moment}
+            live = {
+                key: request
+                for key, request in kept.items()
+                if (expiry := expires_at(request)) is None or expiry > moment
+            }
             expired = [request for key, request in kept.items() if key not in live]
             if expired:
                 value["pending_writes"] = live
