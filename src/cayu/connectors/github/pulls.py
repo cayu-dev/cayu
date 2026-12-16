@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Awaitable, Collection, Mapping
+from collections.abc import Awaitable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
@@ -14,8 +14,10 @@ from typing import Any, TypeVar
 from cayu.connectors.github._errors import (
     GitHubConnectionRefused,
     GitHubError,
+    GitHubGraphQLFailed,
     GitHubNotFound,
     GitHubPermissionDenied,
+    GitHubUnavailable,
 )
 from cayu.connectors.github._graphql import (
     ErrorFilter,
@@ -36,6 +38,13 @@ _GHOST_LOGIN = "ghost"
 #: the most pages it reads.
 _LIST_PAGE_SIZE = 20
 _DEFAULT_LIST_PAGES = 10
+#: The most pull requests GraphQL answers a page.
+MAX_LIST_PAGE_SIZE = 100
+#: The statuses GitHub answers when it gave up on a query that ran too long (its GraphQL stops
+#: one after 10 seconds), which a smaller page can still answer.
+_GAVE_UP_STATUSES = frozenset({502, 504})
+#: Why a read asked for ``checks=False`` has no checks.
+_CHECKS_NOT_READ = "Not read: the read asked for checks=False."
 #: The latest reviews ``list_pulls`` reads of each pull request.
 _LIST_REVIEWS = 40
 #: Check runs a ``read_pull`` page asks for: each can carry 128 KiB of output, under the
@@ -66,8 +75,7 @@ query PullRequestCompare($owner: String!, $name: String!, $base: String!, $head:
 """
 _PULLS_QUERY = """
 query PullRequestFacts(
-  $owner: String!, $name: String!, $first: Int!, $reviews: Int!, $cursor: String,
-  $states: [PullRequestState!]
+  $owner: String!, $name: String!, $first: Int!, $cursor: String, $states: [PullRequestState!]
 ) {
   repository(owner: $owner, name: $name) {
     isPrivate
@@ -80,13 +88,15 @@ query PullRequestFacts(
     }
   }
 }
-fragment Actor on Actor { __typename login }
+"""
+_FACTS_FRAGMENT = """
+fragment PullRequestFactsActor on Actor { __typename login }
 fragment PullRequestFacts on PullRequest {
   number title url state isDraft createdAt updatedAt mergedAt mergeable mergeStateStatus
   baseRefName headRefName headRefOid
   headRepository { nameWithOwner }
-  author { ...Actor }
-  mergedBy { ...Actor }
+  author { ...PullRequestFactsActor }
+  mergedBy { ...PullRequestFactsActor }
   labels(first: 100) { nodes { name } }
   assignees(first: 50) { nodes { __typename login } }
   reviewRequests(first: 50) {
@@ -100,14 +110,20 @@ fragment PullRequestFacts on PullRequest {
       }
     }
   }
-  reviews(last: $reviews, states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED]) {
+  reviews(last: %(reviews)d, states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED]) {
     pageInfo { hasPreviousPage }
-    nodes { databaseId state submittedAt url author { ...Actor } commit { oid } }
+    nodes { databaseId state submittedAt url author { ...PullRequestFactsActor } commit { oid } }
   }
   commits(last: 1) {
     nodes {
       commit {
-        oid committedDate
+        oid committedDate%(checks)s
+      }
+    }
+  }
+}
+"""
+_CHECKS_FIELDS = """
         statusCheckRollup {
           contexts(first: 100) {
             totalCount
@@ -121,12 +137,7 @@ fragment PullRequestFacts on PullRequest {
               ... on StatusContext { context state targetUrl createdAt }
             }
           }
-        }
-      }
-    }
-  }
-}
-"""
+        }"""
 _sleep = asyncio.sleep
 _Value = TypeVar("_Value")
 
@@ -351,6 +362,7 @@ async def read_pull(
     reviewer_app: str | None = None,
     mergeable_wait_seconds: float = MERGEABLE_WAIT_SECONDS,
     comments: bool = True,
+    checks: bool = True,
 ) -> PullRequestFacts:
     """Every fact about pull request ``number`` of ``repository``, through GitHub's REST API.
 
@@ -361,7 +373,8 @@ async def read_pull(
     statuses are each a fact of their own: one this credential may not read (403) or can't find
     (404) is left out with a ``FactGap``, and the rest stands. So is any fact, reviews and
     comments included, whose answer is over the slot's size limit. Only reads (GET and GraphQL
-    queries), so a read-only client reads it all.
+    queries), so a read-only client reads it all. ``checks=False`` skips the check runs,
+    workflow runs and statuses: ``checks`` is then empty and incomplete, with a ``checks`` gap.
     """
 
     if number < 1:
@@ -385,18 +398,22 @@ async def read_pull(
             gh.list(
                 f"{commit}/check-runs", query={"per_page": _CHECK_RUNS_PAGE}, item_key="check_runs"
             ),
-        ),
+        )
+        if checks
+        else _nothing(),
         _fact(
             "workflow_runs",
             gh.list(f"{root}/actions/runs", query={"head_sha": head_sha}, item_key="workflow_runs"),
-        ),
-        _fact("checks", gh.list(f"{commit}/status", item_key="statuses")),
+        )
+        if checks
+        else _nothing(),
+        _fact("checks", gh.list(f"{commit}/status", item_key="statuses")) if checks else _nothing(),
         _fact("reviews", gh.list(f"{root}/pulls/{number}/reviews"), missing=False),
         _fact("comments", gh.list(f"{root}/issues/{number}/comments"), missing=False)
         if comments
         else _nothing(),
     )
-    gaps: list[FactGap] = []
+    gaps: list[FactGap] = [] if checks else [FactGap("checks", _CHECKS_NOT_READ)]
     for fact in (compared, committed, check_runs, runs, statuses, reviews, conversation):
         if isinstance(fact, FactGap):
             gaps.append(fact)
@@ -475,43 +492,67 @@ async def list_pulls(
     reviewer_app: str | None = None,
     max_pages: int = _DEFAULT_LIST_PAGES,
     mergeable_wait_seconds: float = MERGEABLE_WAIT_SECONDS,
+    checks: bool = True,
+    page_size: int = _LIST_PAGE_SIZE,
+    min_page_size: int = 1,
 ) -> PullRequestList:
     """A repository's pull requests in ``states`` (None: all), most recently updated first,
-    through one GraphQL query a page of 20 (at most ``max_pages`` pages).
+    through one GraphQL query a page of ``page_size`` (20), at most ``max_pages`` pages of it.
 
     ``updated_since`` (timezone-aware) keeps only those updated after it and stops at the first
     page that reaches past it. Open pull requests whose ``mergeable`` GitHub hasn't worked out
     are read again together, once, after ``mergeable_wait_seconds`` (0: never). A check run this
     credential can't read (``FORBIDDEN``) leaves that pull request's checks incomplete, with a
     ``FactGap``; one whose workflow run it can't read (no ``actions: read``) leaves only a
-    ``workflow_runs`` gap. Any other error fails the listing. Not read here: ``behind_by``,
+    ``workflow_runs`` gap. ``checks=False`` reads no checks, which makes a page of a busy
+    repository several times faster: each pull request's ``checks`` is then empty and
+    incomplete, with a ``checks`` gap.
+
+    A page GitHub gave up on (``page_too_slow``) is asked for again at half the size, down to
+    ``min_page_size``, once the client's own retries are spent; the smaller size is kept for the
+    pages after it, and ``max_pages`` still counts pages of ``page_size``, so a smaller page never
+    reads fewer pull requests: the budget is pull requests, not queries, and each size is tried
+    as often as the client's ``read_retries`` allow before it is halved (``read_retries=0``
+    halves at once). Any other error fails the listing. Not read here: ``behind_by``,
     ``ahead_by``, ``comments``, ``body``, review bodies, check summaries, workflow names and run
     attempts (``read_pull`` reads them).
     """
 
     if max_pages < 1:
         raise ValueError("max_pages is at least 1.")
+    if not 1 <= min_page_size <= page_size <= MAX_LIST_PAGE_SIZE:
+        raise ValueError(
+            f"page_size and min_page_size are from 1 to {MAX_LIST_PAGE_SIZE}, "
+            "min_page_size at most page_size."
+        )
     if mergeable_wait_seconds < 0:
         raise ValueError("mergeable_wait_seconds can't be negative.")
     if updated_since is not None and updated_since.tzinfo is None:
         raise ValueError("updated_since is a timezone-aware datetime.")
     owner, _, name = repository.partition("/")
+    query = _PULLS_QUERY + pull_facts_fragment(checks=checks)
     variables: dict[str, object] = {
         "owner": owner,
         "name": name,
-        "first": _LIST_PAGE_SIZE,
-        "reviews": _LIST_REVIEWS,
         "states": None if states is None else [PullState(state).name for state in states],
         "cursor": None,
     }
     pulls: list[PullRequestFacts] = []
-    for _ in range(max_pages):
-        answer = await gh.graphql(
-            _PULLS_QUERY,
-            variables,
-            repository=repository,
-            accept=forbidden_under("statusCheckRollup"),
-        )
+    budget = max_pages * page_size
+    asked = 0
+    size = page_size
+    while True:
+        variables["first"] = first = min(size, budget - asked)
+        try:
+            answer = await gh.graphql(
+                query, variables, repository=repository, accept=forbidden_under("statusCheckRollup")
+            )
+        except GitHubError as error:
+            if first <= min_page_size or not page_too_slow(error):
+                raise
+            size = max(first // 2, min_page_size)
+            continue
+        asked += first
         found = answer.data["repository"]
         listing = found["pullRequests"]
         forbidden = _forbidden_by_node(answer.accepted)
@@ -521,7 +562,9 @@ async def list_pulls(
         }
         page = [
             replace(
-                _graphql_pull(repository, node, reviewer_app, forbidden.get(index, (0, 0))),
+                _graphql_pull(
+                    repository, node, reviewer_app, forbidden.get(index, (0, 0)), checks=checks
+                ),
                 **about,
             )
             for index, node in enumerate(listing.get("nodes") or ())
@@ -530,12 +573,60 @@ async def list_pulls(
         recent = [pull for pull in page if _updated_after(pull, updated_since)]
         pulls.extend(recent)
         info = listing.get("pageInfo") or {}
-        if not info.get("hasNextPage") or len(recent) < len(page):
+        complete = not info.get("hasNextPage") or len(recent) < len(page)
+        if complete or asked >= budget:
             break
         variables["cursor"] = info.get("endCursor")
-    else:
-        return PullRequestList(await _settled(gh, repository, pulls, mergeable_wait_seconds), False)
-    return PullRequestList(await _settled(gh, repository, pulls, mergeable_wait_seconds), True)
+    return PullRequestList(await _settled(gh, repository, pulls, mergeable_wait_seconds), complete)
+
+
+def page_too_slow(error: GitHubError) -> bool:
+    """Whether GitHub, or the slot, gave up on a read before answering it whole, so the same
+    read asking for less can still answer: a 502 or 504 (GitHub's GraphQL stops a query after
+    10 seconds), no answer at all, an answer cut off (a body that isn't JSON) or one over the
+    slot's size limit."""
+
+    if isinstance(error, GitHubUnavailable):
+        status = error.status
+        return status is None or status in _GAVE_UP_STATUSES or 200 <= status < 300
+    if isinstance(error, GitHubGraphQLFailed):
+        return error.data is None and not error.errors
+    return isinstance(error, GitHubConnectionRefused) and error.code == _TOO_LARGE
+
+
+def pull_facts_fragment(*, checks: bool = True) -> str:
+    """The GraphQL fragment ``PullRequestFacts`` (and ``PullRequestFactsActor``, which it uses) that
+    ``pull_facts_from_graphql`` reads, for a query of the caller's own that spreads
+    ``...PullRequestFacts`` on a pull request, such as one an issue links. ``checks=False``
+    leaves out the head's checks."""
+
+    return _FACTS_FRAGMENT % {
+        "reviews": _LIST_REVIEWS,
+        "checks": _CHECKS_FIELDS if checks else "",
+    }
+
+
+def pull_facts_from_graphql(
+    repository: str,
+    node: Mapping[str, Any],
+    *,
+    checks: bool = True,
+    reviewer_app: str | None = None,
+    accepted: Iterable[GraphQLError] = (),
+    at: Sequence[str | int] = (),
+) -> PullRequestFacts:
+    """A pull request of ``repository`` as ``list_pulls`` answers it, from GraphQL's ``node``
+    read through ``pull_facts_fragment(checks=...)``; give the same ``checks``.
+
+    Send the query with ``accept=forbidden_under("statusCheckRollup")``, as ``list_pulls``
+    does, and give the answer's ``accepted`` errors and ``at``, the node's path in the answer's
+    data (``("repository", "pullRequest")``): a check, or the App that made it, this credential
+    can't read then leaves the checks incomplete, and a check's workflow run a ``workflow_runs``
+    gap, as in a listing. The repository's ``default_branch`` and ``private`` aren't in the
+    fragment, so they are left unknown."""
+
+    forbidden = _forbidden_under(accepted, at) if at else (0, 0)
+    return _graphql_pull(repository, node, reviewer_app, forbidden, checks=checks)
 
 
 def _mergeable(value: object, state: object) -> bool | None:
@@ -814,7 +905,7 @@ def _under_alias(error: GraphQLError) -> bool:
     )
 
 
-def _forbidden_by_node(accepted: tuple[GraphQLError, ...]) -> dict[int, tuple[int, int]]:
+def _forbidden_by_node(accepted: Iterable[GraphQLError]) -> dict[int, tuple[int, int]]:
     """For each pull request of a page, by its index: how many of its checks this credential
     can't see, and how many of its checks' workflow runs (they need ``actions: read``). An
     error on a check's workflow run leaves the check read; any other, on the rollup, a check
@@ -824,15 +915,24 @@ def _forbidden_by_node(accepted: tuple[GraphQLError, ...]) -> dict[int, tuple[in
     for error in accepted:
         path = error.path
         index = path[3] if path[:3] == _NODES_PATH and len(path) > 3 else None
-        if not isinstance(index, int):
-            continue
-        hidden, runs = found.get(index, (0, 0))
-        if "workflowRun" in path:
-            runs += 1
-        else:
-            hidden += 1
-        found[index] = (hidden, runs)
+        if isinstance(index, int):
+            found[index] = _counted(found.get(index, (0, 0)), path)
     return found
+
+
+def _forbidden_under(accepted: Iterable[GraphQLError], at: Sequence[str | int]) -> tuple[int, int]:
+    """``_forbidden_by_node``'s counts for the one pull request at the path ``at``."""
+
+    found = (0, 0)
+    for error in accepted:
+        if len(error.path) > len(at) and tuple(error.path[: len(at)]) == tuple(at):
+            found = _counted(found, error.path)
+    return found
+
+
+def _counted(found: tuple[int, int], path: Sequence[str | int]) -> tuple[int, int]:
+    hidden, runs = found
+    return (hidden, runs + 1) if "workflowRun" in path else (hidden + 1, runs)
 
 
 def _updated_after(pull: PullRequestFacts, since: datetime | None) -> bool:
@@ -844,14 +944,17 @@ def _graphql_pull(
     node: Mapping[str, Any],
     reviewer_app: str | None,
     forbidden: tuple[int, int],
+    *,
+    checks: bool,
 ) -> PullRequestFacts:
     commits = (node.get("commits") or {}).get("nodes") or [{}]
     commit = (commits[-1] or {}).get("commit") or {}
-    contexts = (commit.get("statusCheckRollup") or {}).get("contexts") or {}
+    # Without checks, what the node may hold of them is no answer to rely on.
+    contexts = ((commit.get("statusCheckRollup") or {}).get("contexts") or {}) if checks else {}
     nodes = contexts.get("nodes") or []
     read = [context for context in nodes if context]
     total = contexts.get("totalCount") or 0
-    gaps = []
+    gaps = [] if checks else [FactGap("checks", _CHECKS_NOT_READ)]
     hidden, runs = forbidden
     unreadable = max(hidden, len(nodes) - len(read))
     if unreadable:

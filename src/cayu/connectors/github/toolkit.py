@@ -641,12 +641,16 @@ class _ListPulls(_GitHubTool):
         if state not in _STATES:
             raise _InvalidArguments(f"state is one of {', '.join(_STATES)}.")
         limit = _integer(args, "limit", _DEFAULT_PULLS, _MAX_PULLS)
+        # Even pages that add up to ``limit`` (or just past it), so a halved page never asks
+        # for pull requests the answer drops, and a failure on one can't lose those it has.
+        pages = math.ceil(limit / _PULLS_PAGE)
         listed = await list_pulls(
             gh,
             repository,
             states=_STATES[state],
             reviewer_app=self._reviewer_app,
-            max_pages=math.ceil(limit / _PULLS_PAGE),
+            max_pages=pages,
+            page_size=math.ceil(limit / pages),
         )
         pulls = [
             {

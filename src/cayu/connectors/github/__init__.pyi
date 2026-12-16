@@ -46,6 +46,7 @@ from cayu.connectors.github.markers import markers_of as markers_of
 from cayu.connectors.github.markers import plain_text as plain_text
 from cayu.connectors.github.markers import trusted_markers as trusted_markers
 from cayu.connectors.github.markers import with_marker as with_marker
+from cayu.connectors.github.pulls import MAX_LIST_PAGE_SIZE as MAX_LIST_PAGE_SIZE
 from cayu.connectors.github.pulls import MERGEABLE_WAIT_SECONDS as MERGEABLE_WAIT_SECONDS
 from cayu.connectors.github.pulls import PASSING_CONCLUSIONS as PASSING_CONCLUSIONS
 from cayu.connectors.github.pulls import CheckState as CheckState
@@ -59,6 +60,9 @@ from cayu.connectors.github.pulls import PullRequestList as PullRequestList
 from cayu.connectors.github.pulls import PullReview as PullReview
 from cayu.connectors.github.pulls import PullState as PullState
 from cayu.connectors.github.pulls import list_pulls as list_pulls
+from cayu.connectors.github.pulls import page_too_slow as page_too_slow
+from cayu.connectors.github.pulls import pull_facts_fragment as pull_facts_fragment
+from cayu.connectors.github.pulls import pull_facts_from_graphql as pull_facts_from_graphql
 from cayu.connectors.github.pulls import read_pull as read_pull
 from cayu.connectors.github.toolkit import approval_policy as approval_policy
 from cayu.connectors.github.toolkit import review_fields as review_fields

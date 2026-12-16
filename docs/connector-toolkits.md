@@ -397,7 +397,8 @@ token, such as GitHub Actions' `GITHUB_TOKEN`, is no user's: name its login,
 - **Errors.** Each failure is a `GitHubError` with `method`, `path`, `status`, GitHub's
   `message` and `errors[]` text, `codes` and `request_id`: `GitHubNotFound`,
   `GitHubPermissionDenied` (with `accepted_permissions`), `GitHubConflict` (409, 422),
-  `GitHubRateLimited` (with `retry_after`, `secondary`), `GitHubUnavailable`,
+  `GitHubRateLimited` (with `retry_after`, `secondary`), `GitHubUnavailable` (also a success
+  whose body isn't JSON, as when a gateway cuts GitHub's answer off; that one isn't retried),
   `GitHubConnectionRefused` (the broker's `code`), `GitHubAppNotInstalled`,
   `GitHubWriteRefused` and `GitHubGraphQLFailed`. A write that may have reached GitHub before
   it failed has `ambiguous` set: a 5xx, a lost answer, the slot's `upstream_failed` or
@@ -489,10 +490,31 @@ with a gap if that ref has moved off the record's head), `mergeable` and GitHub'
 `mergeable_state`, `checks`, `reviews` (every one, oldest first) and `comments` (`comments=False`
 skips them). `latest_reviews` is each reviewer's standing review as GitHub decides it: their
 latest approval, request for changes or dismissal; a later comment-only review leaves it standing.
-`list_pulls(gh, repository, states=..., updated_since=...)` answers many through GraphQL, 20 a
-page, as the same record without `behind_by`, `ahead_by`, comments, descriptions (`body` is None),
-review bodies, check summaries, workflow names or run attempts; `PullRequestList.complete` is
-false when `max_pages` (10) stopped it.
+`list_pulls(gh, repository, states=..., updated_since=...)` answers many through GraphQL,
+`page_size` (20, at most 100) a page, as the same record without `behind_by`, `ahead_by`,
+comments, descriptions (`body` is None), review bodies, check summaries, workflow names or run
+attempts; `PullRequestList.complete` is false when `max_pages` (10) stopped it.
+
+- **Without checks.** `checks=False`, on either, reads no checks: on a busy repository the
+  checks are most of what a page costs. Each record's `checks` is then empty and incomplete
+  (`state` is `unknown`), with a `checks` gap.
+- **Busy repositories.** GitHub's GraphQL stops a query after 10 seconds, and answers 502 or
+  504; a page of pull requests with many checks each can take that long. A page GitHub gave up
+  on (`page_too_slow(error)`: a 502 or 504 once the client's retries are spent, no answer, an
+  answer cut off, or one over the slot's size limit) is asked for again at half the size, down
+  to `min_page_size` (1), and the smaller size is kept for the pages after it. `max_pages`
+  still counts pages of `page_size`, so a smaller page never reads fewer pull requests: the
+  budget is pull requests, not queries. Each size is tried as often as the client's
+  `read_retries` (2) allow before it is halved; `read_retries=0` halves at once. Any other
+  error, or a page that fails at the floor, fails the listing.
+- **Your own query.** `pull_facts_fragment(checks=...)` is the GraphQL fragment
+  `PullRequestFacts` (with `PullRequestFactsActor`, which it uses), and
+  `pull_facts_from_graphql(repository, node, checks=..., reviewer_app=..., accepted=..., at=...)`
+  reads a node of it into the same record, so a query of the caller's own, such as the pull
+  requests an issue links, answers what `list_pulls` would (without the repository's
+  `default_branch` and `private`). Send it with `accept=forbidden_under("statusCheckRollup")`
+  and give the answer's `accepted` errors and the node's path in the data (`at`), so checks
+  the credential can't see leave the same gaps as in a listing.
 
 - **Mergeability.** GitHub works `mergeable` out after the first read. An open pull request
   whose `mergeable` is unknown is read again once after `mergeable_wait_seconds` (2); a listing

@@ -894,6 +894,9 @@
           "PullReview",
           "PullState",
           "list_pulls",
+          "page_too_slow",
+          "pull_facts_fragment",
+          "pull_facts_from_graphql",
           "read_pull"
         ],
         "cayu.connectors.github.toolkit": [
@@ -910,6 +913,7 @@
         "ErrorFilter",
         "LegacyReader",
         "MAX_BODY_BYTES",
+        "MAX_LIST_PAGE_SIZE",
         "MERGEABLE_WAIT_SECONDS",
         "PASSING_CONCLUSIONS",
         "PERMISSIONS_HEADER",

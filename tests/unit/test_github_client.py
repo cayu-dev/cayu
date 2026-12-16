@@ -1103,3 +1103,27 @@ def test_concurrent_first_logins_list_the_slot_once_for_the_client_and_its_views
 
     assert asyncio.run(both()) == ["cayu-triage[bot]"] * 3
     assert broker.listed == 1
+
+
+@pytest.mark.parametrize(
+    "body", [b'{"id": 1, "na', b"<html>upstream timed out</html>", b"\xff\xfe"]
+)
+def test_a_success_whose_body_isnt_json_is_github_unavailable(body: bytes) -> None:
+    broker = FakeBroker(lambda _: Answer(body=body, headers={"x-github-request-id": "ABC:1"}))
+    gh = _gh(broker)
+
+    with pytest.raises(github.GitHubUnavailable) as read:
+        asyncio.run(gh.get("/repos/acme/widgets/pulls/1"))
+    assert (read.value.method, read.value.path, read.value.status) == (
+        "GET",
+        "/repos/acme/widgets/pulls/1",
+        200,
+    )
+    assert read.value.request_id == "ABC:1" and not read.value.ambiguous
+    assert "isn't JSON" in str(read.value) and f"{len(body)} bytes" in str(read.value)
+    with pytest.raises(github.GitHubUnavailable) as listed:
+        asyncio.run(gh.list("/repos/acme/widgets/pulls"))
+    assert listed.value.path == "/repos/acme/widgets/pulls"
+    with pytest.raises(github.GitHubUnavailable) as written:
+        asyncio.run(gh.post("/repos/acme/widgets/issues/1/comments", json={"body": "x"}))
+    assert written.value.ambiguous and written.value.method == "POST"

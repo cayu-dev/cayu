@@ -73,7 +73,8 @@ class GitHubConflict(GitHubError):
 
 
 class GitHubUnavailable(GitHubError):
-    """A 5xx, or no answer from GitHub or the connection; ``ambiguous`` for a write."""
+    """A 5xx, no answer from GitHub or the connection, or a success whose body isn't JSON (cut
+    off); ``ambiguous`` for a write."""
 
 
 class GitHubWriteRefused(GitHubError):

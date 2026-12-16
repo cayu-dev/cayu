@@ -204,9 +204,10 @@ def test_comments_too_large_to_read_leave_a_gap_and_the_rest_of_the_facts() -> N
     assert not fake.unanswered
 
 
-def test_list_pulls_answers_each_pull_in_brief() -> None:
-    fake = _fake()
-    node = {
+def _brief_node() -> dict[str, Any]:
+    """A pull request as the listing's query answers it."""
+
+    return {
         "number": 7,
         "title": "Fix the cache",
         "url": f"https://github.com/{REPO}/pull/7",
@@ -228,6 +229,11 @@ def test_list_pulls_answers_each_pull_in_brief() -> None:
         "reviews": {"pageInfo": {"hasPreviousPage": False}, "nodes": []},
         "commits": {"nodes": []},
     }
+
+
+def test_list_pulls_answers_each_pull_in_brief() -> None:
+    fake = _fake()
+    node = _brief_node()
     asked: list[Any] = []
 
     def listing(variables: Any, repository: str) -> dict[str, Any]:
@@ -273,6 +279,27 @@ def test_list_pulls_answers_each_pull_in_brief() -> None:
     assert asked == [["OPEN"], ["MERGED"]]
     assert _error(_run(tool, repository=REPO, state="draft"))["error"] == "invalid_arguments"
     assert not fake.unanswered
+
+
+def test_list_pulls_asks_for_no_more_than_its_limit_after_halving_a_page() -> None:
+    fake = _fake()
+    node = _brief_node()
+    asked: list[int] = []
+
+    def listing(variables: Any, repository: str) -> dict[str, Any]:
+        asked.append(variables["first"])
+        nodes = [{**node, "number": 100 - len(asked) * 10 - n} for n in range(variables["first"])]
+        page = {"pageInfo": {"hasNextPage": True, "endCursor": f"c{len(asked)}"}, "nodes": nodes}
+        return {"data": {"repository": {"pullRequests": page}}}
+
+    fake.on_graphql("PullRequestFacts", listing)
+    # GitHub gives up on the first page, through the client's own retries.
+    fake.fail("POST", "/graphql", status=504, times=3)
+
+    answer = _answer(_run(_tools(fake)["github_list_pulls"], repository=REPO, limit=5))
+
+    assert asked == [2, 2, 1]
+    assert len(answer["pulls"]) == 5 and answer["complete"] is False
 
 
 def test_read_issue_answers_its_body_and_newest_comments() -> None:

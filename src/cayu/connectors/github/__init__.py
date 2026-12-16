@@ -10,7 +10,10 @@ permissions. On Cayu Cloud the broker attaches the credential; off it,
 and private key (``token_connections``, ``app_connections``). ``read_pull`` and ``list_pulls``
 answer a pull request's facts as a ``PullRequestFacts`` record: mergeability, CI checks with
 their workflow run attempts and one ``CheckState``, the reviewer App's check apart, reviews and
-comments. ``comment_once`` and ``file_issue_once`` write once however often a task restarts:
+comments; ``checks=False`` skips the checks, a listing's page GitHub gives up on is asked for
+again at half the size (``page_too_slow``), and ``pull_facts_fragment`` with
+``pull_facts_from_graphql`` read the same record through a query of the caller's own.
+``comment_once`` and ``file_issue_once`` write once however often a task restarts:
 the body ends with a hidden ``Marker``, looked up first among the caller's own login's writes
 (``trusted_markers`` reads them back; ``markers_of`` reads every marker of a body). ``tools(client=None, slot="github")`` answers GitHub to a
 model as ``github_read_pull``, ``github_list_pulls``, ``github_read_issue`` and

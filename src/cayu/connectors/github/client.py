@@ -140,13 +140,37 @@ class _LoopBound(Generic[_Bound]):
         return self._value
 
 
+@dataclass(frozen=True)
 class GitHubResponse(ConnectionResponse):
-    """GitHub's answer to ``GitHubClient.request``."""
+    """GitHub's answer to ``GitHubClient.request``: to ``method`` ``path``."""
+
+    method: str = ""
+    path: str = ""
 
     def json(self) -> Any:
-        """The body as JSON; None when it is empty."""
+        """The body as JSON; None when it is empty. A body that isn't JSON, such as one a
+        gateway cut off while GitHub was still answering, raises ``GitHubUnavailable``
+        (``ambiguous`` for a write, which GitHub answered as done). It is found after the call
+        returned, so it isn't retried with ``read_retries``."""
 
-        return json_module.loads(self.body) if self.body else None
+        if not self.body:
+            return None
+        try:
+            return json_module.loads(self.body)
+        except ValueError:
+            raise GitHubUnavailable(
+                error_text(
+                    f"GitHub answered {self.status} to {self.method} {self.path} with a body "
+                    f"that isn't JSON ({len(self.body)} bytes; cut off, or not GitHub's)",
+                    "",
+                    self.header("x-github-request-id"),
+                ),
+                method=self.method,
+                path=self.path,
+                status=self.status,
+                request_id=self.header("x-github-request-id"),
+                ambiguous=self.method not in _READS,
+            ) from None
 
 
 @dataclass(frozen=True)
@@ -691,7 +715,7 @@ class GitHubClient:
                     request_id=missing.request_id,
                 ) from None
             else:
-                response = GitHubResponse(answer.status, answer.headers, answer.body)
+                response = GitHubResponse(answer.status, answer.headers, answer.body, method, path)
                 failure = _limited_or_unavailable(
                     response, method, path, ambiguous=not retry_failures
                 )

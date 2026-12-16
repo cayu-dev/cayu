@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -914,3 +915,212 @@ def test_list_pulls_refuses_a_naive_since_or_no_pages() -> None:
     with pytest.raises(ValueError, match="max_pages"):
         _list(broker, max_pages=0)
     assert broker.sent == []
+
+
+def _scripted(answers: list[Any]) -> FakeBroker:
+    """A broker answering each call with the next of ``answers``: an ``Answer`` or ``Refusal``
+    as it is, anything else as a 200's JSON body."""
+
+    left = list(answers)
+
+    def connector(sent: Sent) -> Answer | Refusal:
+        answer = left.pop(0)
+        return answer if isinstance(answer, (Answer, Refusal)) else Answer(body=answer)
+
+    return FakeBroker(connector)
+
+
+def test_read_pull_can_skip_the_checks() -> None:
+    broker = _rest(_routes())
+    facts = _read(broker, checks=False)
+
+    assert facts.checks == PullChecks((), (), complete=False)
+    assert facts.checks.state is CheckState.UNKNOWN
+    assert [gap.fact for gap in facts.gaps] == ["checks"]
+    paths = [sent.path for sent in broker.sent]
+    assert not any(
+        "check-runs" in path or "/status" in path or "actions/runs" in path for path in paths
+    )
+    assert facts.reviews and facts.head_committed_at is not None
+
+
+def test_list_pulls_can_skip_the_checks() -> None:
+    broker = _graphql([{"data": _page([_node(7)])}])
+    (pull,) = _list(broker, checks=False).pulls
+
+    (query,) = _queries(broker)
+    assert "statusCheckRollup" not in query["query"] and "committedDate" in query["query"]
+    assert pull.checks == PullChecks((), (), complete=False)
+    assert [gap.fact for gap in pull.gaps] == ["checks"]
+    assert pull.head_committed_at == _when(11, 8) and pull.reviews
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        Answer(status=502, body={"message": "Bad gateway"}),
+        Answer(status=504, body={"message": "Gateway timeout"}),
+        Answer(body=b'{"data": {"repos'),
+        Refusal(502, "upstream_failed"),
+        Refusal(502, "upstream_response_too_large"),
+    ],
+)
+def test_a_page_github_gives_up_on_is_asked_for_again_at_half_the_size(
+    failure: Answer | Refusal,
+) -> None:
+    broker = _scripted(
+        [
+            failure,
+            failure,
+            {"data": _page([_node(9), _node(8)], more=True, cursor="c1")},
+            {"data": _page([_node(7)])},
+        ]
+    )
+    listing = _list(broker, page_size=20, min_page_size=5)
+
+    assert [pull.number for pull in listing.pulls] == [9, 8, 7] and listing.complete
+    firsts = [query["variables"]["first"] for query in _queries(broker)]
+    assert firsts == [20, 10, 5, 5]
+    assert [query["variables"]["cursor"] for query in _queries(broker)] == [None, None, None, "c1"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        Answer(status=500, body={"message": "Server error"}),
+        Answer(status=503, body={"message": "Unavailable"}),
+        Answer(body={"errors": [{"type": "INTERNAL", "message": "boom"}]}),
+        Refusal(403, "scope_not_allowed"),
+    ],
+)
+def test_other_failures_still_fail_the_listing(failure: Answer | Refusal) -> None:
+    broker = FakeBroker(lambda _: failure)
+    with pytest.raises(github.GitHubError):
+        _list(broker)
+    assert [query["variables"]["first"] for query in _queries(broker)] == [20]
+
+
+def test_a_page_that_fails_at_the_floor_fails_the_listing() -> None:
+    broker = FakeBroker(lambda _: Answer(status=504, body={"message": "Gateway timeout"}))
+    with pytest.raises(github.GitHubUnavailable):
+        _list(broker, page_size=4, min_page_size=2)
+    assert [query["variables"]["first"] for query in _queries(broker)] == [4, 2]
+
+
+def test_max_pages_counts_pages_of_the_size_asked_for_after_a_page_is_halved() -> None:
+    broker = _scripted(
+        [
+            Answer(status=502, body={}),
+            *[{"data": _page([_node(n)], more=True, cursor=f"c{n}")} for n in (10, 9, 8, 7)],
+        ]
+    )
+    listing = _list(broker, page_size=4, max_pages=2)
+
+    assert [pull.number for pull in listing.pulls] == [10, 9, 8, 7] and not listing.complete
+    assert [query["variables"]["first"] for query in _queries(broker)] == [4, 2, 2, 2, 2]
+
+
+def test_list_pulls_refuses_page_sizes_out_of_range() -> None:
+    for sizes in ({"page_size": 0}, {"page_size": 101}, {"page_size": 5, "min_page_size": 6}):
+        with pytest.raises(ValueError, match="page_size"):
+            _list(_graphql([]), **sizes)
+
+
+def test_a_query_of_the_callers_own_reads_the_same_record() -> None:
+    node = _node(7)
+    fragment = github.pull_facts_fragment()
+    assert "fragment PullRequestFacts on PullRequest" in fragment
+    assert "statusCheckRollup" not in github.pull_facts_fragment(checks=False)
+    assert "$" not in fragment
+
+    listed = _list(
+        _graphql([{"data": _page([node])}]), reviewer_app=REVIEWER, mergeable_wait_seconds=0
+    )
+    parsed = github.pull_facts_from_graphql(REPO, node, reviewer_app=REVIEWER)
+    assert replace(listed.pulls[0], default_branch="", private=None) == parsed
+    skipped = github.pull_facts_from_graphql(REPO, node, checks=False)
+    assert skipped.checks.ci == () and [gap.fact for gap in skipped.gaps] == ["checks"]
+
+
+def test_what_a_page_too_slow_is() -> None:
+    def unavailable(status: int | None) -> github.GitHubError:
+        return github.GitHubUnavailable("x", method="POST", path="/graphql", status=status)
+
+    assert github.page_too_slow(unavailable(None))
+    assert github.page_too_slow(unavailable(502)) and github.page_too_slow(unavailable(504))
+    assert github.page_too_slow(unavailable(200))
+    assert not github.page_too_slow(unavailable(500)) and not github.page_too_slow(unavailable(503))
+    cut = github.GitHubGraphQLFailed("x", errors=(), data=None, method="POST", path="/graphql")
+    assert github.page_too_slow(cut)
+    failed = github.GitHubGraphQLFailed(
+        "x", errors=({"type": "X"},), data=None, method="POST", path="/graphql"
+    )
+    assert not github.page_too_slow(failed)
+    big = github.GitHubConnectionRefused(
+        "x", code="upstream_response_too_large", method="POST", path="/graphql"
+    )
+    assert github.page_too_slow(big)
+    assert not github.page_too_slow(github.GitHubNotFound("x", method="GET", path="/"))
+
+
+def test_the_public_parser_counts_what_the_credential_cant_read_at_its_node() -> None:
+    green = _context_run("test", "SUCCESS")
+    green["checkSuite"]["workflowRun"] = None
+    node = _node(7, contexts=[green, None])
+    at = ("repository", "issue", "timelineItems", "nodes", 2, "source")
+    commit = ("commits", "nodes", 0, "commit", "statusCheckRollup", "contexts", "nodes")
+    accepted = [
+        github.GraphQLError("FORBIDDEN", FORBIDDEN_CHECK, (*at, *commit, 1)),
+        github.GraphQLError(
+            "FORBIDDEN", FORBIDDEN_CHECK, (*at, *commit, 0, "checkSuite", "workflowRun")
+        ),
+        # Another node's, which this one leaves alone.
+        github.GraphQLError("FORBIDDEN", FORBIDDEN_CHECK, (*at[:-2], 3, "source", *commit, 0)),
+    ]
+
+    parsed = github.pull_facts_from_graphql(REPO, node, accepted=accepted, at=at)
+
+    assert parsed.checks.state is CheckState.UNKNOWN
+    assert [gap.fact for gap in parsed.gaps] == ["checks", "workflow_runs"]
+    assert "1 check(s)" in parsed.gaps[0].reason and "1 check(s)'" in parsed.gaps[1].reason
+    unplaced = github.pull_facts_from_graphql(REPO, node, accepted=accepted)
+    assert [gap.fact for gap in unplaced.gaps] == ["checks"]
+
+
+def test_halving_keeps_updated_since_and_stops_past_it() -> None:
+    answers: list[Any] = [
+        Answer(status=504, body={}),
+        {"data": _page([_node(5, _at(15)), _node(4, _at(14))], more=True, cursor="c1")},
+        {"data": _page([_node(3, _at(13)), _node(1, _at(11))], more=True, cursor="c2")},
+    ]
+    broker = _scripted(answers)
+    listing = _list(broker, states=None, updated_since=_when(12), page_size=4)
+
+    assert [pull.number for pull in listing.pulls] == [5, 4, 3] and listing.complete
+    assert [query["variables"]["first"] for query in _queries(broker)] == [4, 2, 2]
+    assert [query["variables"]["cursor"] for query in _queries(broker)] == [None, None, "c1"]
+
+
+def test_each_size_is_retried_by_the_client_before_it_is_halved(waits: list[float]) -> None:
+    answers: list[Any] = [Answer(status=502, body={})] * 3 + [{"data": _page([_node(7)])}]
+    broker = _scripted(answers)
+    gh = github.GitHubClient(broker.client, read_retries=2)
+    listing = asyncio.run(github.list_pulls(gh, REPO, page_size=8, mergeable_wait_seconds=0))
+
+    assert [pull.number for pull in listing.pulls] == [7]
+    assert [query["variables"]["first"] for query in _queries(broker)] == [8, 8, 8, 4]
+
+
+def test_a_last_page_smaller_than_the_floor_is_not_halved() -> None:
+    answers: list[Any] = [
+        Answer(status=502, body={}),
+        {"data": _page([_node(9)], more=True, cursor="c1")},
+        Answer(status=502, body={}),
+        {"data": _page([_node(8)], more=True, cursor="c2")},
+        Answer(status=502, body={}),
+    ]
+    broker = _scripted(answers)
+    with pytest.raises(github.GitHubUnavailable):
+        _list(broker, page_size=20, min_page_size=8, max_pages=1)
+    # Halved to 10, then to the floor of 8; the 2 left of the budget fail below the floor.
+    assert [query["variables"]["first"] for query in _queries(broker)] == [20, 10, 10, 8, 2]
