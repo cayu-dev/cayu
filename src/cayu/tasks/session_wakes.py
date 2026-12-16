@@ -17,6 +17,11 @@ the owning task, which completes, fails or parks again as its session does.
 A subagent sleeps the same way. Its foreground parent's call waits on it; the task
 that owns the parent, if any, parks on the subagent's wake, whose attempt continues
 the subagent and then each parent up the chain under its claim on that task.
+
+A wake tool may also say when a call may wake before its deadline (``may_wake_early``).
+Reconciliation asks it, and when it may, gives the wake early attempts of their own,
+numbered after every attempt the deadline can have, so the attempt for the deadline is
+left as it was. An early attempt delivers like any other.
 """
 
 from __future__ import annotations
@@ -40,7 +45,7 @@ from cayu.approvals.user_input import (
     session_wake_tool_result,
     user_input_lifecycle_authority_from_checkpoint,
 )
-from cayu.approvals.wakes import pending_session_wake_from_checkpoint
+from cayu.approvals.wakes import early_waker, pending_session_wake_from_checkpoint
 from cayu.events import EventType
 from cayu.sessions._checkpoint_mutations import SessionRuntimePublicationConflict
 from cayu.sessions._foreground_child_checkpoint import (
@@ -86,6 +91,9 @@ _RETRY_BACKOFF = timedelta(seconds=30)
 _MAX_RETRY_BACKOFF = timedelta(hours=1)
 # Backoff and window bound the attempts; this only bounds a scan of malformed data.
 _MAX_ATTEMPT_SCAN = 128
+# Early attempts are numbered after it, up to as many again: a release that reads no
+# early attempt refuses the number and fails the task, and makes no successor of it.
+_EARLY = _MAX_ATTEMPT_SCAN
 # Store and application clocks can disagree by a little. A due task whose deadline
 # the application clock has not reached yet waits this long at most, holding its
 # lease; a larger disagreement fails the attempt instead of resuming early.
@@ -191,7 +199,9 @@ def _successor(previous: Task) -> TaskCreate | None:
     if retry_until is None:
         first_ran = previous.started_at or previous.available_at or deadline
         retry_until = max(deadline, first_ran) + SESSION_WAKE_RETRY_WINDOW
-    backoff = min(_RETRY_BACKOFF * 2 ** (attempt - 1), _MAX_RETRY_BACKOFF)
+    # An early attempt's backoff starts over; its window ends at the deadline.
+    tried, last = (attempt - _EARLY, 2 * _EARLY) if attempt > _EARLY else (attempt, _EARLY)
+    backoff = _RETRY_BACKOFF * min(2 ** (tried - 1), _MAX_RETRY_BACKOFF // _RETRY_BACKOFF)
     # The later of when it was due and when it ran: an attempt cancelled before
     # it was due still waits out its own due time first.
     base = max(
@@ -200,7 +210,7 @@ def _successor(previous: Task) -> TaskCreate | None:
         if moment is not None
     )
     available_at = base + backoff
-    if available_at > retry_until or attempt >= _MAX_ATTEMPT_SCAN:
+    if available_at > retry_until or attempt >= last:
         return None
     return _attempt_task(session_id, wake_id, deadline, attempt + 1, available_at, retry_until)
 
@@ -301,6 +311,8 @@ async def _deliver(
     wake_id: str,
     task_worker_id: str | None = None,
     task_handoff_id: str | None = None,
+    early: bool = False,
+    asked: bool = False,
 ) -> SessionWakeOutcome:
     from cayu.runtime._session_wake_publication import close_pending_wake
 
@@ -314,7 +326,9 @@ async def _deliver(
         return SessionWakeOutcome.CLOSED
     timer = pending.wake
     assert timer is not None
-    if app._clock() < timer.deadline:
+    if app._clock() < timer.deadline and not (
+        early and (asked or await _wakes_early(app, pending, asleep=asleep))
+    ):
         raise SessionWakeNotDue(timer.deadline)
     if not asleep and await _needs_manual_recovery(app, session_id, wake_id):
         return SessionWakeOutcome.MANUAL_RECOVERY_REQUIRED
@@ -392,7 +406,7 @@ def _wake_task_identity(task: Task) -> tuple[str, str, datetime, int, datetime |
         or not wake_id
         or deadline is None
         or type(attempt) is not int
-        or not 1 <= attempt <= _MAX_ATTEMPT_SCAN
+        or not 1 <= attempt <= 2 * _EARLY
         or task.id != _attempt_task_id(wake_id, attempt)
     ):
         raise ValueError("Session wake task is malformed.")
@@ -410,19 +424,19 @@ def _aware(value: object) -> datetime | None:
 
 
 async def _deliver_when_due(
-    app: CayuApp, *, session_id: str, wake_id: str, worker_id: str
+    app: CayuApp, *, session_id: str, wake_id: str, worker_id: str, early: bool = False
 ) -> SessionWakeOutcome:
     owner = await _wake_owner(app, session_id)
     if owner is not None:
         return await _deliver_to_owning_task(
-            app, owner, session_id=session_id, wake_id=wake_id, worker_id=worker_id
+            app, owner, session_id=session_id, wake_id=wake_id, worker_id=worker_id, early=early
         )
     if await _stop_ended_chain(app, session_id):
         return SessionWakeOutcome.CLOSED
     try:
-        return await _deliver(app, session_id=session_id, wake_id=wake_id)
-    except SessionWakeNotDue as early:
-        await _wait_out_clock_skew(app, early)
+        return await _deliver(app, session_id=session_id, wake_id=wake_id, early=early)
+    except SessionWakeNotDue as not_due:
+        await _wait_out_clock_skew(app, not_due)
         return await _deliver(app, session_id=session_id, wake_id=wake_id)
 
 
@@ -440,6 +454,7 @@ async def _deliver_to_owning_task(
     session_id: str,
     wake_id: str,
     worker_id: str | None,
+    early: bool = False,
 ) -> SessionWakeOutcome:
     """Continue a task-owned session through the task's handoff parked on this wake.
 
@@ -455,11 +470,12 @@ async def _deliver_to_owning_task(
     delivered = session is not None and await _delivered(app, session_id, wake_id)
     if delivered and not subagent:
         return SessionWakeOutcome.ALREADY_DELIVERED
-    pending = None if session is None else (await _open_wake(app, session))[0]
+    pending, sleeping = (None, False) if session is None else await _open_wake(app, session)
     asleep = pending is not None and pending.input_id == wake_id
     if asleep:
         assert pending is not None and pending.wake is not None
-        if app._clock() < pending.wake.deadline:
+        early = early and await _wakes_early(app, pending, asleep=sleeping)
+        if app._clock() < pending.wake.deadline and not early:
             await _wait_out_clock_skew(app, SessionWakeNotDue(pending.wake.deadline))
     parked = TaskParkedWait(
         kind="session_wake", wait_id=wake_id, session_id=session_id if subagent else None
@@ -482,7 +498,9 @@ async def _deliver_to_owning_task(
         try:
             if subagent:
                 with _holding_task_claim(claimed):
-                    outcome = await _deliver(owned_app, session_id=session_id, wake_id=wake_id)
+                    outcome = await _deliver(
+                        owned_app, session_id=session_id, wake_id=wake_id, early=early, asked=asleep
+                    )
                     if (
                         await _continue_waiting_parents(
                             owned_app, session_id, root=claimed.session_id or session_id
@@ -500,6 +518,8 @@ async def _deliver_to_owning_task(
                         wake_id=wake_id,
                         task_worker_id=claimed_by,
                         task_handoff_id=claimed.interrupted_handoff_id,
+                        early=early,
+                        asked=asleep,
                     )
                 )
         except Exception as error:
@@ -601,19 +621,33 @@ async def _handle_session_wake_task(app: CayuApp, task: Task, worker_id: str) ->
     task_store = app.task_store
     if task_store is None:
         raise RuntimeError("Session wakes require a task store.")
-    session_id, wake_id, *_ = _wake_task_identity(task)
+    session_id, wake_id, _, attempt, _ = _wake_task_identity(task)
     try:
         outcome = await _deliver_when_due(
-            app, session_id=session_id, wake_id=wake_id, worker_id=worker_id
+            app, session_id=session_id, wake_id=wake_id, worker_id=worker_id, early=attempt > _EARLY
         )
-    except Exception:
+    except Exception as error:
         # The failed attempt is the inspectable evidence; its successor keeps the
-        # still-open wake from sleeping forever within the retry window.
-        successor = _successor(task)
+        # still-open wake from sleeping forever within the retry window. An early
+        # attempt refused as not due has none: reconciliation makes the next.
+        early_refused = attempt > _EARLY and isinstance(error, SessionWakeNotDue)
+        successor = None if early_refused else _successor(task)
         if successor is not None:
             await app.create_task(successor)
         raise
     await complete_managed_task(task_store, task, worker_id, {"outcome": outcome.value})
+
+
+async def _load_attempts(
+    task_store: TaskStore, wake_id: str, first: int, last: int
+) -> tuple[Task, ...]:
+    attempts: list[Task] = []
+    for attempt in range(first, last + 1):
+        task = await task_store.load_task(_attempt_task_id(wake_id, attempt))
+        if task is None:
+            break
+        attempts.append(task)
+    return tuple(attempts)
 
 
 async def session_wake_attempts(app: CayuApp, wake_id: str) -> tuple[Task, ...]:
@@ -622,13 +656,7 @@ async def session_wake_attempts(app: CayuApp, wake_id: str) -> tuple[Task, ...]:
     task_store = app.task_store
     if task_store is None:
         return ()
-    attempts: list[Task] = []
-    for attempt in range(1, _MAX_ATTEMPT_SCAN + 1):
-        task = await task_store.load_task(_attempt_task_id(wake_id, attempt))
-        if task is None:
-            break
-        attempts.append(task)
-    return tuple(attempts)
+    return await _load_attempts(task_store, wake_id, 1, _MAX_ATTEMPT_SCAN)
 
 
 async def _ensure_wake_attempt(app: CayuApp, pending: PendingUserInput) -> bool | None:
@@ -660,20 +688,129 @@ async def wake_retries_spent(task_store: TaskStore, wake_id: str, *, now: dateti
     Nothing continues it on its own any more: ``deliver_session_wake`` does.
     """
 
-    last: Task | None = None
-    for attempt in range(1, _MAX_ATTEMPT_SCAN + 1):
-        task = await task_store.load_task(_attempt_task_id(wake_id, attempt))
-        if task is None:
-            break
-        last = task
+    attempts = await _load_attempts(task_store, wake_id, 1, _MAX_ATTEMPT_SCAN)
+    last = attempts[-1] if attempts else None
     return last is not None and not attempt_is_live(last, now=now) and _successor(last) is None
+
+
+def _early_waker(app: CayuApp, agent_name: str, tool_name: str | None):
+    """The call's tool's ``may_wake_early``, from the registry alone."""
+
+    return early_waker(app._get_registered_agent, agent_name, tool_name)
+
+
+async def _wakes_early(app: CayuApp, pending: PendingUserInput, *, asleep: bool) -> bool:
+    """Whether an early attempt may deliver now: its tool has the hook and, while the call
+    still sleeps, says so again. The attempt's number alone never wakes a call."""
+
+    waker = _early_waker(app, pending.agent_name, pending.tool_name)
+    return waker is not None and (not asleep or await waker(dict(pending.arguments), app=app))
+
+
+async def _early_attempts(app: CayuApp, wake_id: str) -> tuple[Task, ...]:
+    """One wake's early attempts in order."""
+
+    assert app.task_store is not None
+    return await _load_attempts(app.task_store, wake_id, _EARLY + 1, 2 * _EARLY)
+
+
+async def _ensure_early_attempt(app: CayuApp, pending: PendingUserInput, *, asleep: bool) -> bool:
+    """Give a wake that may wake now, before its deadline, a live early attempt; return
+    whether one was created. A sleeping call's tool is asked with the call's own stored
+    arguments; a wake already closed was found due then and is not asked again."""
+
+    timer = pending.wake
+    assert timer is not None
+    waker = _early_waker(app, pending.agent_name, pending.tool_name)
+    if waker is None or app._clock() >= timer.deadline:
+        return False
+    # A live early attempt asks again when it runs; nothing more is read for it here.
+    early = await _early_attempts(app, pending.input_id)
+    if early and attempt_is_live(early[-1], now=app._clock()):
+        return False
+    if asleep:
+        if not await waker(dict(pending.arguments), app=app):
+            return False
+    elif await _delivered(app, pending.session_id, pending.input_id):
+        return False
+    # The first is due since the call slept, so every reconciler builds the same one.
+    first = (pending.session_id, pending.input_id, timer.deadline, _EARLY + 1, timer.resolved_at)
+    request = _successor(early[-1]) if early else _attempt_task(*first, timer.deadline)
+    if request is None:
+        return False
+    await app.create_task(request)
+    return True
+
+
+class _EarlyWakes:
+    """The notices that may let a call wake early, and this app's one sweep for them.
+
+    The app reports each notice it acknowledges or resolves. One some hook's tool waits
+    on (``wakes_early_on``; any notice for a tool without it) starts a background sweep,
+    or has the running one go again, and shutdown waits for it. A sweep is the early part
+    of :func:`reconcile_session_wakes`, reading only calls of a tool with the hook.
+    """
+
+    def __init__(self) -> None:
+        self.matches: list = []
+        self.sweep: asyncio.Task[None] | None = None
+        self.again = False
+
+    def notice_changed(self, app: CayuApp, key: str) -> None:
+        if not any(match(key) for match in self.matches):
+            return
+        if self.sweep is not None and not self.sweep.done():
+            self.again = True
+            return
+        self.sweep = asyncio.get_running_loop().create_task(self._sweeps(app))
+
+    def pending(self) -> set[asyncio.Future]:
+        return set() if self.sweep is None or self.sweep.done() else {self.sweep}
+
+    async def _sweeps(self, app: CayuApp) -> None:
+        self.again = True
+        while self.again:
+            self.again = False
+            try:
+                await _wake_early_sleepers(app)
+            except Exception as exc:
+                # Reconciliation on the worker's cadence does it later.
+                _logger.warning("Waking sessions early failed (%s).", type(exc).__name__)
+
+
+async def _wake_early_sleepers(app: CayuApp, *, limit: int = 200) -> None:
+    cursor: str | None = None
+    while app.task_store is not None:
+        query = PendingActionQuery(
+            kind=PendingActionKind.WAKE,
+            statuses=frozenset({SessionStatus.INTERRUPTED}),
+            cursor=cursor,
+            limit=min(limit, 200),
+        )
+        page = await app.session_store.query_pending_actions(query)
+        for action in page.actions:
+            if _early_waker(app, action.session.agent_name, action.tool_name) is None:
+                continue
+            try:
+                session = await app.session_store.load(action.session.id)
+                opened = (None, False) if session is None else await _open_wake(app, session)
+                if opened[0] is not None:
+                    await _ensure_early_attempt(app, opened[0], asleep=opened[1])
+            except Exception as exc:
+                _logger.warning(
+                    "Could not wake %s early (%s).", action.session.id, type(exc).__name__
+                )
+        if not page.has_more or page.next_cursor is None:
+            return
+        cursor = page.next_cursor
 
 
 async def reconcile_session_wakes(app: CayuApp, *, limit: int = 200) -> int:
     """Give every open wake a live attempt; return how many attempts were created.
 
     It covers a crash before the first attempt existed and an attempt that ended
-    (failed, cancelled, or completed) while the session still sleeps. It reads
+    (failed, cancelled, or completed) while the session still sleeps, and gives a wake
+    whose tool says it may wake before its deadline an early attempt. It reads
     bounded pages of sleeping sessions and is safe to repeat; a session it cannot
     reconcile is logged and skipped. It also stops a chain of subagent calls whose
     task ended after its subagent woke, when no attempt is left to stop it.
@@ -700,13 +837,15 @@ async def reconcile_session_wakes(app: CayuApp, *, limit: int = 200) -> int:
                 session = await app.session_store.load(action.session.id)
                 if session is None:
                     continue
-                pending, _ = await _open_wake(app, session)
+                pending, asleep = await _open_wake(app, session)
                 if pending is None:
                     continue
                 ensured = await _ensure_wake_attempt(app, pending)
                 if ensured is None:
                     spent.append(pending.input_id)
                 elif ensured:
+                    created += 1
+                if await _ensure_early_attempt(app, pending, asleep=asleep):
                     created += 1
             except Exception as exc:
                 # One damaged sleeping session must not stop the others or a worker.
@@ -971,6 +1110,9 @@ def _require_servable_pause(app: CayuApp, tool: Tool) -> None:
             "supports_parked_interrupted_task_handoffs), as the built-in stores do."
         )
     app._uses_session_wakes = True
+    if callable(getattr(tool, "may_wake_early", None)):
+        app._early_wakes = app._early_wakes or _EarlyWakes()
+        app._early_wakes.matches.append(getattr(tool, "wakes_early_on", lambda key: True))
 
 
 async def _require_deletable(app: CayuApp, session_id: str) -> None:
@@ -1010,7 +1152,8 @@ async def _cancel_session_wake(app: CayuApp, session_id: str) -> None:
 async def _cancel_session_wake_attempts(app: CayuApp, wake_id: str) -> None:
     """Cancel one wake's unstarted attempts; the closed pause stays the authority."""
 
-    for task in await session_wake_attempts(app, wake_id):
+    early = await _early_attempts(app, wake_id) if app._early_wakes is not None else ()
+    for task in (*await session_wake_attempts(app, wake_id), *early):
         if task.status is not TaskStatus.PENDING or task.schedule is None:
             continue
         try:

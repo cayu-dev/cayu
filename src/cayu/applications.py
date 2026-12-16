@@ -1332,6 +1332,8 @@ class CayuApp(
         self._notice_store = notice_store
         # Set when an agent registers a wake tool; task workers then reconcile wakes.
         self._uses_session_wakes = False
+        # And when one may wake a call early (``may_wake_early``): its notices and sweep.
+        self._early_wakes: Any = None
         self._external_wait_hosting: ExternalWaitHosting | None = None
         self._tool_authorization_grant_hosting: ToolAuthorizationGrantHosting | None = None
         self._tool_call_preauthorization_hosting: ToolCallPreauthorizationHosting | None = None
@@ -5891,6 +5893,7 @@ class CayuApp(
             *self._session_control.stopped_handoff_heartbeats(),
             *abandoned_task_lease_operations(self._admission),
             *retained_local_execution_tasks(self._admission),
+            *(self._early_wakes.pending() if self._early_wakes is not None else ()),
         }
 
     def _detached_recovery_work(self) -> set[asyncio.Future[Any]]:

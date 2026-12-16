@@ -1726,8 +1726,16 @@ registry's own key, so another process or a restart refuses it), and the tool re
 review it can't verify, so no call waits past a window it was given; rotating the
 keyring's active key refuses earlier reviews, and the model reads the entry again for a
 new one. A model that doesn't wait goes on without the entry: what it is shown never
-depends on calling the tool. This version wakes at the window's end, not when the person
-answers. The window is judged by the app's clock, the one wakes are due by: the registry
+depends on calling the tool. The session wakes before the window's end once no question
+its reviews name is open: a person acknowledged it (from the inbox or by confirming the
+entry), the application resolved it, or a question raised after the review's window
+replaced it. Workers find that on their reclaim cadence (`reclaim_every_s`, 60 seconds
+by default), and an app that acknowledges or resolves the flag itself starts the wake
+at once in its own process (one background sweep at a time; other notices start none).
+Either way it is the wake the deadline would deliver, with the same result, and reads
+one notice per question asked, again just before it wakes. Editing or retiring the entry doesn't settle the old
+revision's question by itself; the session wakes once the flag maintenance pass resolves
+it. The window is judged by the app's clock, the one wakes are due by: the registry
 takes it when the app does, and an app refuses a registry with another clock. The tool
 has `sleep_until`'s requirements
 ([task scheduling](task-scheduling.md#let-an-agent-sleep-and-continue-later)), and evals

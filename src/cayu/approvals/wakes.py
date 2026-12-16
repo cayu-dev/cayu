@@ -107,6 +107,22 @@ def public_pending_wake_payload(wake: PendingSessionWake) -> dict[str, Any]:
     }
 
 
+def early_waker(resolve_agent: Any, agent_name: str, tool_name: str | None) -> Any:
+    """The sleeping call's registered tool's ``may_wake_early``, or ``None``.
+
+    A wake tool may define ``async may_wake_early(arguments, *, app) -> bool``: given the
+    model's stored call arguments, which it verifies before reading anything, whether
+    the call may wake before its deadline. Only the registry is read.
+    """
+
+    try:
+        registered = resolve_agent(agent_name).executable_tool(tool_name or "")
+    except KeyError:
+        return None
+    waker = getattr(getattr(registered, "tool", None), "may_wake_early", None)
+    return waker if callable(waker) else None
+
+
 def require_no_pending_wake(checkpoint: dict[str, Any] | None) -> None:
     """Refuse work that would bypass a sleeping tool call."""
 

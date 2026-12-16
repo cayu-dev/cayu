@@ -94,7 +94,7 @@ from cayu.approvals.user_input import (
     user_input_resolution_request_digest,
     user_input_supersession_intent_for,
 )
-from cayu.approvals.wakes import WAKE_SCHEDULED_INTERRUPTION_TYPE
+from cayu.approvals.wakes import WAKE_SCHEDULED_INTERRUPTION_TYPE, early_waker
 from cayu.budgets._run_limit_accounting import (
     RunLimitAccountingContext,
     rebase_run_limit_accounting_context,
@@ -1515,6 +1515,10 @@ class RecoveryCoordinator:
             wake_delivery=delivers_wake,
             claimed=candidate_intent is not None,
             now=self._clock(),
+            early=(
+                early_waker(self._resolve_registered_agent, pending.agent_name, pending.tool_name)
+                is not None
+            ),
         )
         active_profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
         if (
@@ -9883,8 +9887,9 @@ def _require_wake_authority(
     wake_delivery: bool,
     claimed: bool,
     now: datetime,
+    early: bool = False,
 ) -> None:
-    """Only a due wake delivery, with the exact timer result, answers a sleep."""
+    """Only a due (or tool-allowed early) wake delivery with its timer result answers a sleep."""
 
     if pending.wake is None:
         if wake_delivery:
@@ -9900,7 +9905,7 @@ def _require_wake_authority(
         )
     if response.answer != session_wake_tool_result(pending):
         raise SessionRuntimePublicationConflict("Session wake result conflicts with its pause.")
-    if now < pending.wake.deadline:
+    if now < pending.wake.deadline and not early:
         raise SessionRuntimePublicationConflict("Session wake is not due yet.")
 
 

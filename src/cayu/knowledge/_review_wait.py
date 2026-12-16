@@ -16,8 +16,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from cayu.knowledge._cannot_tell_flags import RECHECK_CANNOT_TELL_REASON
-from cayu.knowledge.flags import KnowledgeFlag
+from cayu.knowledge.flags import KnowledgeFlag, knowledge_flag_key, parse_knowledge_flag_key
 from cayu.knowledge.records import MAX_KNOWLEDGE_ENTRY_ID_BYTES, KnowledgeRevisionRef
+from cayu.notices import NoticeStore
 
 KNOWLEDGE_REVIEW_WAIT_TOOL_NAME = "await_knowledge_review"
 #: How the line starts that stands in for a revision's text while a person is asked about
@@ -125,6 +126,36 @@ def _read(key: bytes, token: object) -> tuple[KnowledgeRevisionRef, datetime] | 
     return KnowledgeRevisionRef(
         entry_id=entry_id, revision=revision
     ), _EPOCH + micros * _MICROSECOND
+
+
+async def reviews_answered(checks: Any, notices: NoticeStore | None, reviews: object) -> bool:
+    """Whether no question ``reviews`` name is still open: each was acknowledged (a
+    person answered it or confirmed the entry) or resolved, or replaced by a question
+    asked after the review's window ended. A review's end is its question's raise plus
+    the ``ask_wait`` it was sealed under, so an open flag raised before that end is the
+    question it named, whatever ``ask_wait`` is now. One point read per question; false
+    if a review can't be verified, as for the wait tool, or there is no notice store."""
+
+    if notices is None or type(reviews) is not list or not reviews:
+        return False
+    asked: set[tuple[KnowledgeRevisionRef, datetime]] = set()
+    for review in reviews:
+        read = read_review_token(checks._review_key, review)
+        if read is None:
+            return False
+        asked.add(read)
+    for ref, end in asked:
+        notice = await notices.get_notice(knowledge_flag_key(ref, RECHECK_CANNOT_TELL_REASON))
+        if notice is not None and notice.status == "open" and notice.raised_at < end:
+            return False
+    return True
+
+
+def asks_for_review(notice_key: str) -> bool:
+    """Whether a notice is the flag of a question a review names."""
+
+    parsed = parse_knowledge_flag_key(notice_key)
+    return parsed is not None and parsed[1] == RECHECK_CANNOT_TELL_REASON
 
 
 def awaiting_review(

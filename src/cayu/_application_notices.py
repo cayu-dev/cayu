@@ -25,10 +25,13 @@ class NoticeEntrances:
             raise RuntimeError("The app has no notice_store; pass CayuApp(notice_store=...).")
         return self._notice_store
 
-    def _notices_changed(self: CayuApp) -> None:
+    def _notices_changed(self: CayuApp, *, settled: str | None = None) -> None:
         handoff = self.human_attention_handoff
         if handoff is not None:
             handoff.notices_changed()
+        if settled is not None and self._early_wakes is not None:
+            # A call asleep on this notice may wake now (``may_wake_early``).
+            self._early_wakes.notice_changed(self, settled)
 
     @_tracked_entrance
     async def raise_notice(
@@ -66,7 +69,7 @@ class NoticeEntrances:
         """Take the notice out of the inbox; ``None`` when it was never raised."""
 
         notice = await self._require_notice_store().resolve_notice(key)
-        self._notices_changed()
+        self._notices_changed(settled=key)
         return notice
 
     @_tracked_entrance
@@ -83,7 +86,7 @@ class NoticeEntrances:
         notice = await self._require_notice_store().acknowledge_notice(
             key, occurrence, by=by, reason=_redacted(self, reason)
         )
-        self._notices_changed()
+        self._notices_changed(settled=key)
         return notice
 
 

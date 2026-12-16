@@ -391,7 +391,16 @@ app.register_agent(agent, tools=[SleepUntilTool(max_sleep=timedelta(days=7))])
 
 `KnowledgeReviewWaitTool` (`await_knowledge_review`) sleeps the same way, with the same
 requirements, while a person is asked about knowledge the model was shown
-([knowledge checks](memory-foundation.md)).
+([knowledge checks](memory-foundation.md)). It may also wake early: a wake tool can
+define `async may_wake_early(arguments, *, app) -> bool`, and `reconcile_session_wakes`
+asks it with the sleeping call's stored arguments, which are the model's, so the tool
+verifies them before reading anything. When it says yes, the wake gets an early attempt
+(`cayu-session-wake-<wake id>.129` onwards, available at once, not listed by
+`session_wake_attempts`) that asks again and delivers it like the deadline's attempt,
+which stays and later finds the call answered. An early attempt for a tool without the
+hook, or one it refuses, fails as not due and leaves the call asleep. Parents a crash
+left waiting on an early-woken subagent continue at its deadline. A release without
+early wakes fails such a task as malformed and wakes the session at its deadline.
 
 The model passes exactly one of `duration_seconds` or `until`, an ISO 8601
 timestamp with an offset. The application clock turns it into one UTC deadline

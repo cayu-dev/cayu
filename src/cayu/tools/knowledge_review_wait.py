@@ -6,8 +6,10 @@ from typing import Any
 from cayu.knowledge._review_wait import (
     KNOWLEDGE_REVIEW_WAIT_TOOL_NAME,
     MAX_KNOWLEDGE_REVIEW_CHARS,
+    asks_for_review,
     later,
     read_review_token,
+    reviews_answered,
 )
 from cayu.knowledge.checks import KnowledgeChecks
 from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
@@ -30,8 +32,8 @@ class KnowledgeReviewWaitTool(Tool):
     among the reviews' windows, at most ``ask_wait`` from now, and the model then reads
     the entries again. The window's end comes from the review, which the registry sealed:
     a review it didn't seal (made up, changed, or under another key) is refused, so
-    the session never waits past a window, however often it calls. It wakes at that end,
-    not when the person answers.
+    the session never waits past a window, however often it calls. It wakes earlier
+    once no question it waits on is open (``may_wake_early``).
     """
 
     pauses_session = True
@@ -114,6 +116,22 @@ class KnowledgeReviewWaitTool(Tool):
         deadline = min(max(ends), later(now, ask_wait))
         until = deadline.isoformat().replace("+00:00", "Z")
         return SleepUntilPlan(requested={"until": until}, deadline=deadline, resolved_at=now)
+
+    def wakes_early_on(self, notice_key: str) -> bool:
+        """Whether acknowledging or resolving this notice may let a call wake early."""
+
+        return asks_for_review(notice_key)
+
+    async def may_wake_early(self, arguments: dict[str, Any], *, app: Any) -> bool:
+        """Whether a call asleep with these stored arguments (the model's, so each review
+        is verified before any read) may wake now: no question they name is still open.
+        Wake reconciliation and the early attempt ask, reading the app's notice store; the
+        woken model reads the entries again in its own scope."""
+
+        reviews = arguments.get("reviews")
+        if type(reviews) is not list or len(reviews) > MAX_KNOWLEDGE_REVIEWS_PER_WAIT:
+            return False
+        return await reviews_answered(self.checks, app.notice_store, reviews)
 
     async def run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         try:
