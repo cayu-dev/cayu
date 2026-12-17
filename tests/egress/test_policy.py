@@ -111,7 +111,43 @@ def test_http_policy_root_denied_prefix_denies_all_paths_even_if_allowed() -> No
         ),
         (
             {"name": "bad", "allowed_hosts": ["api.example.com"], "allowed_endpoints": []},
-            "allowed endpoint",
+            "allowed endpoint or allowed path prefix",
+        ),
+        (
+            {"name": "bad", "allowed_hosts": ["api.example.com"]},
+            "allowed endpoint or allowed path prefix",
+        ),
+        (
+            {
+                "name": "bad",
+                "allowed_hosts": ["api.example.com"],
+                "allowed_path_prefixes": [("GET", "relative")],
+            },
+            "start with",
+        ),
+        (
+            {
+                "name": "bad",
+                "allowed_hosts": ["api.example.com"],
+                "allowed_path_prefixes": ["/v1"],
+            },
+            "pairs",
+        ),
+        (
+            {
+                "name": "bad",
+                "allowed_hosts": ["api.example.com"],
+                "allowed_path_prefixes": [("GET", "/v1/../admin")],
+            },
+            "dot path segment",
+        ),
+        (
+            {
+                "name": "bad",
+                "allowed_hosts": ["api.example.com"],
+                "allowed_path_prefixes": [("GET", "/v1/%61dmin")],
+            },
+            "decoded canonical",
         ),
         (
             {
@@ -154,6 +190,114 @@ def test_http_policy_does_not_interpret_provider_body_semantics() -> None:
     result = policy.authorize(request)
 
     assert result.allowed is True
+
+
+def _prefix_policy(**kwargs) -> HttpEgressPolicy:
+    return HttpEgressPolicy(
+        name="index",
+        allowed_hosts=["pkgs.example.com"],
+        allowed_path_prefixes=kwargs.pop("allowed_path_prefixes", [("GET", "/simple")]),
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("path", ["/simple", "/simple/", "/simple/pkg/", "/simple/pkg/a%20b"])
+def test_http_policy_prefix_admits_paths_beneath_it(path: str) -> None:
+    policy = _prefix_policy()
+
+    result = policy.authorize(_request("GET", path, host="pkgs.example.com"))
+
+    assert result.allowed is True
+    assert result.metadata["policy"] == "index"
+
+
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("GET", "/simplex"),
+        ("GET", "/simple-pkg/"),
+        ("GET", "/other/simple/"),
+        ("POST", "/simple/pkg/"),
+        ("HEAD", "/simple/pkg/"),
+    ],
+)
+def test_http_policy_prefix_matches_on_segment_boundary_and_method(method: str, path: str) -> None:
+    policy = _prefix_policy()
+
+    result = policy.authorize(_request(method, path, host="pkgs.example.com"))
+
+    assert result.allowed is False
+    assert "allowlist" in (result.reason or "")
+
+
+def test_http_policy_trailing_slash_prefix_is_the_same_prefix() -> None:
+    policy = _prefix_policy(allowed_path_prefixes=[("get", "/simple/")])
+
+    assert policy.allowed_path_prefixes == frozenset({("GET", "/simple")})
+    assert policy.authorize(_request("GET", "/simple/pkg/", host="pkgs.example.com")).allowed
+
+
+def test_http_policy_root_prefix_admits_every_path_for_its_method() -> None:
+    policy = _prefix_policy(allowed_path_prefixes=[("POST", "/")])
+
+    assert policy.authorize(_request("POST", "/", host="pkgs.example.com")).allowed
+    assert policy.authorize(_request("POST", "/a/b?c", host="pkgs.example.com")).allowed
+    assert not policy.authorize(_request("GET", "/", host="pkgs.example.com")).allowed
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/simple/../admin",
+        "/simple/./pkg",
+        "/simple/%2e%2e/admin",
+        "/simple/%2E%2E/admin",
+        "/simple/..%2Fadmin",
+        "/simple/..;/admin",
+        "/simple/pkg;x=1/",
+        "/simple/pkg%3b/",
+        "/simple//pkg/",
+        "/simple/%252e%252e/admin",
+        "/simple/..\\admin",
+    ],
+)
+def test_http_policy_prefix_refuses_ambiguous_path_spellings(path: str) -> None:
+    policy = _prefix_policy()
+
+    result = policy.authorize(_request("GET", path, host="pkgs.example.com"))
+
+    assert result.allowed is False
+
+
+def test_http_policy_prefix_refuses_an_encoded_path_that_decodes_elsewhere() -> None:
+    policy = _prefix_policy(allowed_path_prefixes=[("GET", "/")], denied_prefixes=["/admin"])
+
+    assert not policy.authorize(_request("GET", "/admin/keys", host="pkgs.example.com")).allowed
+    assert not policy.authorize(_request("GET", "/%61dmin/keys", host="pkgs.example.com")).allowed
+    for path in ("/admin;/keys", "/admin;x=1/keys", "/admin%3b/keys", "/public//admin/keys"):
+        assert not policy.authorize(_request("GET", path, host="pkgs.example.com")).allowed
+    assert policy.authorize(_request("GET", "/public/keys", host="pkgs.example.com")).allowed
+
+
+def test_http_policy_denied_prefix_wins_over_allowed_prefix() -> None:
+    policy = _prefix_policy(denied_prefixes=["/simple/private"])
+
+    denied = policy.authorize(_request("GET", "/simple/private/pkg/", host="pkgs.example.com"))
+
+    assert denied.allowed is False
+    assert "explicitly denied" in (denied.reason or "")
+    assert policy.authorize(_request("GET", "/simple/privates/", host="pkgs.example.com")).allowed
+
+
+def test_http_policy_combines_exact_endpoints_and_prefixes() -> None:
+    policy = _prefix_policy(
+        allowed_endpoints=[("POST", "/search")],
+        allowed_path_prefixes=[("GET", "/simple"), ("HEAD", "/simple")],
+    )
+
+    assert policy.authorize(_request("POST", "/search", host="pkgs.example.com")).allowed
+    assert not policy.authorize(_request("POST", "/search/x", host="pkgs.example.com")).allowed
+    assert policy.authorize(_request("HEAD", "/simple/pkg/", host="pkgs.example.com")).allowed
 
 
 @pytest.mark.parametrize("method", ["GET", "HEAD"])

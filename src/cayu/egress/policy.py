@@ -84,10 +84,17 @@ def _deny(reason: str, **metadata: Any) -> ProxyAuthorizationResult:
 class HttpEgressPolicy(EgressPolicy):
     """Coarse HTTP egress policy for brokered credentials.
 
-    This policy constrains credential use by host, method, and path. It does not
-    infer provider-specific business semantics from request bodies or opaque
-    provider object ids; applications and provider-scoped credentials remain
-    responsible for business authorization.
+    This policy constrains credential use by host, method, and path. A request
+    is admitted by an exact ``(method, path)`` pair in ``allowed_endpoints`` or
+    by a ``(method, prefix)`` pair in ``allowed_path_prefixes``, which admits
+    the prefix and every path beneath it on a path-segment boundary
+    (``/simple`` admits ``/simple/pkg/`` but not ``/simplex``). A path admitted
+    by prefix must be unambiguous (no dot segment, ``;``, ``//``, backslash or
+    double encoding), so it cannot leave the prefix or enter a denied one after
+    the upstream decodes or normalizes it. ``denied_prefixes``
+    win over both. It does not infer provider-specific business semantics from
+    request bodies or opaque provider object ids; applications and
+    provider-scoped credentials remain responsible for business authorization.
     """
 
     def __init__(
@@ -95,18 +102,24 @@ class HttpEgressPolicy(EgressPolicy):
         *,
         name: str,
         allowed_hosts: Iterable[str],
-        allowed_endpoints: Iterable[tuple[str, str]],
+        allowed_endpoints: Iterable[tuple[str, str]] = (),
+        allowed_path_prefixes: Iterable[tuple[str, str]] = (),
         denied_prefixes: Iterable[str] = (),
     ) -> None:
         self.name = require_clean_nonblank(name, "name")
         self.allowed_hosts = _normalize_hosts(allowed_hosts)
         self.allowed_endpoints = _normalize_endpoints(allowed_endpoints)
+        self.allowed_path_prefixes = _normalize_method_prefixes(allowed_path_prefixes)
+        if not self.allowed_endpoints and not self.allowed_path_prefixes:
+            raise ValueError(
+                "HttpEgressPolicy requires at least one allowed endpoint or allowed path prefix."
+            )
         self.denied_prefixes = _normalize_prefixes(denied_prefixes)
         _require_authority_policy_size(
             self,
             operations=sum(
                 not any(_path_matches_prefix(path, prefix) for prefix in self.denied_prefixes)
-                for _, path in self.allowed_endpoints
+                for _, path in (*self.allowed_endpoints, *self.allowed_path_prefixes)
             ),
         )
 
@@ -124,14 +137,46 @@ class HttpEgressPolicy(EgressPolicy):
                     policy=self.name,
                 )
 
-        if (request.method, request.path) not in self.allowed_endpoints:
-            return _deny(
-                f"{request.method} {request.path} is not in the allowlist "
-                f"for policy {self.name!r}.",
-                policy=self.name,
-            )
+        if (request.method, request.path) in self.allowed_endpoints or self._admits_by_prefix(
+            request.method, request.path
+        ):
+            return ProxyAuthorizationResult(allowed=True, metadata={"policy": self.name})
 
-        return ProxyAuthorizationResult(allowed=True, metadata={"policy": self.name})
+        return _deny(
+            f"{request.method} {request.path} is not in the allowlist for policy {self.name!r}.",
+            policy=self.name,
+        )
+
+    def _admits_by_prefix(self, method: str, path: str) -> bool:
+        prefixes = [prefix for allowed, prefix in self.allowed_path_prefixes if allowed == method]
+        return bool(prefixes) and _prefix_admits_path(path, prefixes, self.denied_prefixes)
+
+
+def _prefix_admits_path(
+    path: str,
+    prefixes: Iterable[str],
+    denied_prefixes: Iterable[str],
+) -> bool:
+    """Whether a path sits beneath a prefix in a form no upstream can reroute.
+
+    The upstream may decode or normalize the path before routing it, so every
+    alternate routing spelling (dot segments, ``;`` parameters, ``//``, ``\\``,
+    double encoding) is refused, and the decoded form must stay beneath the
+    prefix and outside every denied prefix.
+    """
+
+    try:
+        decoded = _require_unambiguous_browser_path(path, field_name="request path")
+    except ValueError:
+        return False
+    if any(
+        _path_matches_prefix(form, denied) for form in (path, decoded) for denied in denied_prefixes
+    ):
+        return False
+    return any(
+        _path_matches_prefix(path, prefix) and _path_matches_prefix(decoded, prefix)
+        for prefix in prefixes
+    )
 
 
 class BrowserEgressPolicy(EgressPolicy):
@@ -269,8 +314,23 @@ def _normalize_endpoints(endpoints: Iterable[tuple[str, str]]) -> frozenset[tupl
         if not path.startswith("/"):
             raise ValueError("allowed endpoint paths must start with '/'.")
         normalized.append((method, path))
-    if not normalized:
-        raise ValueError("HttpEgressPolicy requires at least one allowed endpoint.")
+    return frozenset(normalized)
+
+
+def _normalize_method_prefixes(
+    prefixes: Iterable[tuple[str, str]],
+) -> frozenset[tuple[str, str]]:
+    normalized: list[tuple[str, str]] = []
+    for entry in prefixes:
+        if not isinstance(entry, Sequence) or isinstance(entry, str) or len(entry) != 2:
+            raise TypeError("allowed_path_prefixes entries must be (method, prefix) pairs.")
+        method = require_clean_nonblank(entry[0], "allowed path prefix method").upper()
+        (prefix,) = _normalize_browser_policy_prefixes(
+            (entry[1],),
+            field_name="allowed_path_prefixes",
+            policy_name="HttpEgressPolicy",
+        )
+        normalized.append((method, prefix))
     return frozenset(normalized)
 
 

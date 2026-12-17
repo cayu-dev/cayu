@@ -393,3 +393,97 @@ def test_policy_operation_limit_does_not_count_denied_endpoints() -> None:
     authority = _bounded_authority_from_policies({policy.name: policy})
 
     assert len(authority.policies[0].operations) == 512
+
+
+def _prefix_authority(
+    *,
+    endpoints: tuple[tuple[str, str], ...] = (),
+    prefixes: tuple[tuple[str, str], ...] = (),
+    denied: tuple[str, ...] = (),
+):
+    policy = HttpEgressPolicy(
+        name="provider",
+        allowed_hosts=("api.example.com",),
+        allowed_endpoints=endpoints,
+        allowed_path_prefixes=prefixes,
+        denied_prefixes=denied,
+    )
+    return _bounded_authority_from_policies({policy.name: policy})
+
+
+def test_http_policy_projects_path_prefixes_as_prefix_operations() -> None:
+    authority = _prefix_authority(
+        endpoints=(("POST", "/v1/search"),),
+        prefixes=(("GET", "/v1/items/"), ("GET", "/v1/private/keys")),
+        denied=("/v1/private",),
+    )
+
+    (policy,) = authority.policies
+    assert [(item.method, item.path, item.match) for item in policy.operations] == [
+        ("GET", "/v1/items", "prefix"),
+        ("POST", "/v1/search", "exact"),
+    ]
+    assert policy.denied_path_prefixes == ("/v1/private",)
+
+
+def test_http_policy_without_prefixes_keeps_its_authority_fingerprint() -> None:
+    policy = HttpEgressPolicy(
+        name="provider",
+        allowed_hosts=("api.example.com",),
+        allowed_endpoints=(("GET", "/v1/items"),),
+    )
+    with_empty_prefixes = HttpEgressPolicy(
+        name="provider",
+        allowed_hosts=("api.example.com",),
+        allowed_endpoints=(("GET", "/v1/items"),),
+        allowed_path_prefixes=(),
+    )
+
+    assert (
+        _bounded_authority_from_policies({policy.name: policy}).fingerprint
+        == _bounded_authority_from_policies({policy.name: with_empty_prefixes}).fingerprint
+    )
+
+
+def test_http_policy_path_prefix_comparison_is_narrower_or_wider() -> None:
+    exact = _prefix_authority(endpoints=(("GET", "/v1/items/1"),))
+    items = _prefix_authority(prefixes=(("GET", "/v1/items"),))
+    root = _prefix_authority(prefixes=(("GET", "/"),))
+    root_without_private = _prefix_authority(prefixes=(("GET", "/"),), denied=("/v1/private",))
+    other_method = _prefix_authority(prefixes=(("POST", "/v1/items"),))
+    sibling = _prefix_authority(prefixes=(("GET", "/v1/itemsx"),))
+
+    assert compare_egress_authority(exact, items) is EgressAuthorityChangeKind.WIDER
+    assert compare_egress_authority(items, exact) is EgressAuthorityChangeKind.NARROWER
+    assert compare_egress_authority(items, root) is EgressAuthorityChangeKind.WIDER
+    assert compare_egress_authority(root, items) is EgressAuthorityChangeKind.NARROWER
+    assert compare_egress_authority(root, root_without_private) is (
+        EgressAuthorityChangeKind.NARROWER
+    )
+    assert compare_egress_authority(root_without_private, root) is (EgressAuthorityChangeKind.WIDER)
+    assert compare_egress_authority(items, other_method) is (EgressAuthorityChangeKind.INCOMPARABLE)
+    assert compare_egress_authority(items, sibling) is EgressAuthorityChangeKind.INCOMPARABLE
+
+
+def test_policy_operation_limit_counts_path_prefixes() -> None:
+    with pytest.raises(ValueError, match="at most 512 operations"):
+        HttpEgressPolicy(
+            name="too-many-operations",
+            allowed_hosts=("api.example.com",),
+            allowed_endpoints=tuple(("GET", f"/operation-{index}") for index in range(256)),
+            allowed_path_prefixes=tuple(("GET", f"/prefix-{index}") for index in range(257)),
+        )
+
+
+@pytest.mark.parametrize("path", ["/%61dmin/keys", "/public/../admin/keys", "/admin;/keys"])
+def test_exact_path_a_prefix_would_refuse_is_not_covered_by_it(path: str) -> None:
+    root_without_admin = _prefix_authority(prefixes=(("GET", "/"),), denied=("/admin",))
+    with_exact = _prefix_authority(
+        endpoints=(("GET", path),),
+        prefixes=(("GET", "/"),),
+        denied=("/admin",),
+    )
+
+    assert compare_egress_authority(root_without_admin, with_exact) is (
+        EgressAuthorityChangeKind.WIDER
+    )

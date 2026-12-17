@@ -27,6 +27,7 @@ from cayu.egress.policy import (
     HttpEgressPolicy,
     OpenInternetEgressPolicy,
     PublicWebEgressPolicy,
+    _prefix_admits_path,
 )
 
 EGRESS_AUTHORITY_SCHEMA_VERSION = 1
@@ -536,8 +537,12 @@ def build_egress_authority_identity(
             raise ValueError("Virtual-egress policy mapping keys must match policy.name.")
         if type(policy) is HttpEgressPolicy:
             operations = tuple(
-                EgressAuthorityOperation(method=method, path=path, match="exact")
-                for method, path in policy.allowed_endpoints
+                EgressAuthorityOperation(method=method, path=path, match=match)
+                for match, pairs in (
+                    ("exact", policy.allowed_endpoints),
+                    ("prefix", policy.allowed_path_prefixes),
+                )
+                for method, path in pairs
                 if not any(_path_matches_prefix(path, prefix) for prefix in policy.denied_prefixes)
             )
             identity = EgressAuthorityPolicyIdentity(
@@ -758,6 +763,10 @@ def _permission_covers(parent: _Permission, child: _Permission) -> bool:
     if not path_covered:
         return False
     if child.match == "exact":
+        if parent.match == "prefix":
+            # A prefix admits only unambiguous paths, matched in decoded form
+            # too, so an exact path it would refuse is not covered by it.
+            return _prefix_admits_path(child.path, (parent.path,), parent.denied_path_prefixes)
         return not any(
             _path_matches_prefix(child.path, prefix) for prefix in parent.denied_path_prefixes
         )

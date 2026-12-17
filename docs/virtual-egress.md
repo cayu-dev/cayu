@@ -335,6 +335,20 @@ literals, whitespace, and invalid DNS labels are rejected before any vault
 secret is resolved. Use the explicit upstream route mapping when a logical
 credential hostname must reach a private service origin.
 
+`allowed_endpoints` admits exact `(method, path)` pairs. When an API's paths
+carry identifiers, or a package index serves one path per file, name
+`(method, prefix)` pairs in `allowed_path_prefixes` instead: each admits the
+prefix and every path beneath it on a path-segment boundary, so `("GET",
+"/v1/items")` admits `/v1/items/42` but not `/v1/itemsx`, and `("GET", "/")`
+admits every path for that method. A path admitted by a prefix must be
+unambiguous: no `.` or `..` segment, `;`, `//`, `\` or double encoding, plain
+or percent-encoded, and its percent-decoded form must stay beneath the prefix
+and outside every denied prefix. Matching is case-sensitive, as it is for
+`denied_prefixes`. `denied_prefixes` win over both lists, and a policy needs at
+least one endpoint or prefix. The egress authority records each prefix as a
+prefix operation, so swapping an exact path for a prefix that covers it compares
+as wider, and the reverse as narrower.
+
 ```python
 from cayu import AgentSpec, CayuApp
 from cayu.environments import EnvironmentSpec, ExecutionRequirements

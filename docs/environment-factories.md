@@ -458,12 +458,13 @@ factory = SandboxCodingEnvironmentFactory(
     policies={
         "pypi": HttpEgressPolicy(
             name="pypi",
-            allowed_hosts=["pypi.org"],
-            allowed_endpoints=[("GET", "/simple/")],
+            allowed_hosts=["pypi.org", "files.pythonhosted.org"],
+            allowed_path_prefixes=[("GET", "/simple"), ("GET", "/packages")],
         )
     },
     approved_destinations=[
-        ApprovedEgressDestination(destination="pypi.org", policy_name="pypi")
+        ApprovedEgressDestination(destination=host, policy_name="pypi")
+        for host in ("pypi.org", "files.pythonhosted.org")
     ],
     transfer_limits=SandboxWorkspaceTransferLimits(max_total_bytes=256 * 1024 * 1024),
 )
