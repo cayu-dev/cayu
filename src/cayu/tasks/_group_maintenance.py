@@ -9,6 +9,7 @@ from cayu.runtime._task_store_operation_boundary import (
     capture_task_store_operation,
     raise_task_store_operation_failure,
 )
+from cayu.tasks._terminalization import _keep_store_loss_recognizable
 from cayu.tasks.graphs import graph_identifier
 from cayu.tasks.groups import TaskGroupUnavailable
 from cayu.tasks.store import TaskStore
@@ -45,7 +46,7 @@ class TaskGroupMaintenance:
         if not self._due(now):
             return
         outcome = await capture_task_store_operation(
-            lambda: self.advance(store, now=now),
+            lambda: _keep_store_loss_recognizable(lambda: self.advance(store, now=now)),
             operation_name="Task group maintenance",
             redactor=redactor,
         )

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import TypeVar
 
@@ -298,6 +298,7 @@ async def settle_task_retry_attempt_with_retry(
 
 
 _R = TypeVar("_R", TaskTerminalizationReceipt, TaskRetrySettlementResult)
+_T = TypeVar("_T")
 
 
 class _ReceiptRereadUnavailable(Exception):
@@ -527,8 +528,35 @@ def _task_terminalization_error_is_acknowledgement_ambiguous(exc: Exception) -> 
             )
         if module.startswith("psycopg") and name == "OperationalError":
             sqlstate = getattr(exc, "sqlstate", None)
-            return sqlstate is None or (isinstance(sqlstate, str) and sqlstate.startswith("08"))
+            # A server shutting down or starting up ends a session with 57P01 to
+            # 57P03 (PostgreSQL's admin_shutdown, crash_shutdown and
+            # cannot_connect_now) rather than only closing it; which of the two
+            # the client reads depends on timing.
+            return sqlstate is None or (
+                isinstance(sqlstate, str)
+                and (sqlstate.startswith("08") or sqlstate in {"57P01", "57P02", "57P03"})
+            )
     return False
+
+
+async def _keep_store_loss_recognizable(operation: Callable[[], Awaitable[_T]]) -> _T:
+    """Run a store call whose failure a capture boundary detaches.
+
+    The boundary keeps ``ConnectionError`` and ``TimeoutError`` and turns other
+    types into ``RuntimeError``, a driver's own connection error among them.
+    One that the rule above reads as a lost connection is raised as
+    ``ConnectionError`` first, so a caller can still tell it apart.
+    """
+
+    try:
+        return await operation()
+    except Exception as exc:
+        if type(exc) in {
+            ConnectionError,
+            TimeoutError,
+        } or not _task_terminalization_error_is_acknowledgement_ambiguous(exc):
+            raise
+        raise ConnectionError(f"{type(exc).__name__}: {exc}") from exc
 
 
 def _task_terminalization_error_category(exc: Exception) -> str:

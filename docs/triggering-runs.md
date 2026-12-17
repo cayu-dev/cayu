@@ -287,6 +287,13 @@ Setting `stop` stops new claims and lets all active handlers finish. Cancelling
 the worker applies the same cancellation-fence and quiescent-settlement rules to
 every slot as to one worker; ordinary handlers may continue draining. An
 infrastructure exception stops and drains all slots before propagating.
+Losing the task store is the exception: once it has answered a claim in this
+run, a lost connection or timeout on the worker's own claim-path calls to it
+(claim preparation, the claim, expired-claim reclamation, the recovery scan's
+task reads) is logged once, retried every `poll_interval_s`, and logged again
+when a claim returns, so a database restart or failover doesn't end the worker.
+Another store's failure, a task store that never answered, failures in handler
+work, and an until-idle run still stop and propagate.
 
 `concurrency` adds sessions to one process, not CPU cores: a process runs the
 runtime's own work for all of its sessions on one core, so past a few

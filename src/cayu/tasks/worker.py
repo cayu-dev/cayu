@@ -28,13 +28,14 @@ import contextlib
 import logging
 import math
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
 from hashlib import sha256
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from cayu._exception_groups import (
     exception_cause,
@@ -128,7 +129,10 @@ from cayu.tasks._cancellation import (
     _task_cancellation_terminalization_request,
 )
 from cayu.tasks._event_budget_warnings import EventBudgetCheck, with_event_budget_expiry
-from cayu.tasks._execution_settlement import TaskExecutionSettlement
+from cayu.tasks._execution_settlement import (
+    TaskExecutionSettlement,
+    has_task_execution_settlement_pending,
+)
 from cayu.tasks._group_maintenance import TaskGroupMaintenance
 from cayu.tasks._schedule_wakeup import next_schedule_wake_at, observe_schedule_wakeup
 from cayu.tasks._task_run_settlement import (
@@ -139,7 +143,9 @@ from cayu.tasks._task_run_settlement import (
     release_unstarted_claims,
 )
 from cayu.tasks._terminalization import (
+    _keep_store_loss_recognizable,
     _settle_claim_or_requested_cancellation,
+    _task_terminalization_error_is_acknowledgement_ambiguous,
     _terminalize_claimed_task_or_detect_peer_winner,
     settle_task_retry_attempt_with_retry,
 )
@@ -309,6 +315,11 @@ _CONTINUATION_PROGRESS_EVENT_TYPES = (
 )
 
 logger = logging.getLogger(__name__)
+_StoreResultT = TypeVar("_StoreResultT")
+# The worker whose recovery page is running, so its task-store reads are marked.
+_RECOVERY_TASK_STORE_OUTAGE: ContextVar[_TaskStoreOutage | None] = ContextVar(
+    "cayu_recovery_task_store_outage", default=None
+)
 
 
 async def complete_managed_task(
@@ -709,6 +720,16 @@ async def run_task_worker(
       stops new claims and drains active handlers; cancelling this coroutine
       applies the existing cancellation/settlement rules to every active slot.
       Infrastructure errors stop and drain the group before propagating.
+      Losing the task store, once it has answered a claim in this run, is not
+      one of them when it fails the worker's own claim-path calls (claim
+      preparation, the claim, expired-claim reclamation, the interrupted-
+      handoff recovery page's task reads): a lost connection or a timeout
+      (``ConnectionError``, ``TimeoutError``, a PostgreSQL connection failure
+      or server shutdown, a SQLite I/O error) is logged once, the slot waits
+      ``poll_interval_s`` and tries again, and the worker logs once more when
+      a claim returns. Anything else, another store's failure, a task store
+      never reached, failures in handler work, and an until-idle run still
+      stop and propagate.
     - ``execution_timeout_s`` is the longest one handler call may take, grace
       period included, counted from handler start, whether or not its runs are
       attached to the task. ``None`` (the default) sets no limit. The last
@@ -914,6 +935,7 @@ async def run_task_worker(
     )
     infrastructure_stop = asyncio.Event()
     slot_stop = infrastructure_stop if concurrency > 1 else stop
+    store_outage = _TaskStoreOutage(poll_interval_s)
 
     def slot_should_stop() -> bool:
         return infrastructure_stop.is_set() or _worker_should_stop(app, stop)
@@ -1004,20 +1026,24 @@ async def run_task_worker(
             await _sweep_external_waits(app, task_store, query)
             if materialized_work_contract_queue_supported:
                 reclaim_outcome = await capture_task_store_operation(
-                    lambda: task_store.reclaim_expired(query=query, **reclaim_bound),
+                    lambda: _keep_store_loss_recognizable(
+                        lambda: task_store.reclaim_expired(query=query, **reclaim_bound)
+                    ),
                     operation_name="Expired task-claim reclamation",
                     redactor=app._secret_redactor,
                     mutation_store=task_store,
                     mutation_method_name="reclaim_expired",
                 )
                 if reclaim_outcome.failure is not None:
-                    failure = reclaim_outcome.failure
+                    failure = store_outage.marked(reclaim_outcome.failure)
                     del reclaim_outcome
                     raise_task_store_operation_failure(failure)
                 reclaimed = reclaim_outcome.result
                 del reclaim_outcome
             else:
-                reclaimed = await task_store.reclaim_expired(query=query, **reclaim_bound)
+                reclaimed = await store_outage.call(
+                    lambda: task_store.reclaim_expired(query=query, **reclaim_bound)
+                )
             if isinstance(reclaimed, TaskReclaimResult):
                 # Count fences too: only released tasks appear in the result list.
                 reclaimed_count = reclaimed.processed_count
@@ -1133,14 +1159,19 @@ async def run_task_worker(
                 and loop.time() >= next_interrupted_handoff_recovery_at
             ):
                 poller.metrics.maintenance(recovery=True)
-                recovery_page = await _recover_expired_interrupted_task_handoffs(
-                    app,
-                    task_store,
-                    worker_id=worker_id,
-                    after=expired_handoff_after,
-                    limit=_INTERRUPTED_HANDOFF_RECOVERY_BATCH_SIZE,
-                    stop=slot_stop,
-                )
+                # The page marks a lost task store on its task-store reads only.
+                outage_token = _RECOVERY_TASK_STORE_OUTAGE.set(store_outage)
+                try:
+                    recovery_page = await _recover_expired_interrupted_task_handoffs(
+                        app,
+                        task_store,
+                        worker_id=worker_id,
+                        after=expired_handoff_after,
+                        limit=_INTERRUPTED_HANDOFF_RECOVERY_BATCH_SIZE,
+                        stop=slot_stop,
+                    )
+                finally:
+                    _RECOVERY_TASK_STORE_OUTAGE.reset(outage_token)
                 if until_idle is not None:
                     until_idle.record_recovery_page(
                         recovery_page, first_page=expired_handoff_after is None
@@ -1282,8 +1313,12 @@ async def run_task_worker(
                 nonlocal observation, observed_after_steps
                 # Maintenance is a database poll too. Only the admitted worker may
                 # scan; otherwise an idle cohort fans out before claim admission.
-                await group_maintenance.step(task_store, app._secret_redactor, now=loop.time())
-                await reconcile_task_event_deadlines(task_store)
+                await store_outage.call(
+                    lambda: group_maintenance.step(
+                        task_store, app._secret_redactor, now=loop.time()
+                    )
+                )
+                await store_outage.call(lambda: reconcile_task_event_deadlines(task_store))
                 if until_idle is not None:
                     observed_after_steps = until_idle.handled_steps
                     observation = await observe_schedule_wakeup(task_store, query)
@@ -1291,10 +1326,12 @@ async def run_task_worker(
             async def claim_next_task() -> Task | None:
                 if materialized_work_contract_queue_supported:
                     claim_outcome = await capture_task_store_operation(
-                        lambda: task_store.claim_task(
-                            worker_id,
-                            query,
-                            lease_seconds=lease_seconds,
+                        lambda: _keep_store_loss_recognizable(
+                            lambda: task_store.claim_task(
+                                worker_id,
+                                query,
+                                lease_seconds=lease_seconds,
+                            )
                         ),
                         operation_name="Task claim",
                         redactor=app._secret_redactor,
@@ -1320,7 +1357,9 @@ async def run_task_worker(
             async def recorded_claim() -> Task | None:
                 nonlocal claim_dispatched
                 claim_dispatched = True
-                claimed_task = await claim_next_task()
+                claimed_task = await store_outage.call(claim_next_task)
+                # Recorded as the claim returns: a handler it starts may run for hours.
+                store_outage.answered()
                 if claimed_task is not None:
                     claimed_by_call.append(UnstartedClaim.of(claimed_task))
                 return claimed_task
@@ -1511,6 +1550,24 @@ async def run_task_worker(
             )
 
             async def counted_step(now: float, handled: int) -> DurableWorkerStep:
+                try:
+                    return await budgeted_step(now, handled)
+                except Exception as exc:
+                    # Losing the task store on this worker's own claim-path calls,
+                    # once it has answered, is not a fault of this worker: it
+                    # waits one poll interval and tries again, as a restarted
+                    # worker would. Any other store's failure, a task store that
+                    # never answered, and an until-idle run still propagate.
+                    if (
+                        until_idle is not None
+                        or not store_outage.answered_once
+                        or not store_outage.raised(exc)
+                    ):
+                        raise
+                    store_outage.lost(exc)
+                return DurableWorkerStep(stop=await _wait_or_stop(poll_interval_s, slot_stop))
+
+            async def budgeted_step(now: float, handled: int) -> DurableWorkerStep:
                 # Checked before any maintenance: a closing app's stores may already
                 # be closed. A step already running is waited for by shutdown.
                 if slot_should_stop():
@@ -4749,9 +4806,14 @@ async def _recover_expired_interrupted_task_handoffs(
 ) -> _InterruptedHandoffRecoveryPage:
     """Recover at most one store page before yielding to ordinary task work."""
 
-    candidates = await task_store.list_expired_interrupted_task_handoff_candidates(
-        after=after,
-        limit=limit,
+    # A worker's outage marks a lost task store on these task-store reads only.
+    store_outage = _RECOVERY_TASK_STORE_OUTAGE.get()
+    store_call = _TaskStoreOutage.passthrough if store_outage is None else store_outage.call
+    candidates = await store_call(
+        lambda: task_store.list_expired_interrupted_task_handoff_candidates(
+            after=after,
+            limit=limit,
+        )
     )
     recovered = 0
     failed: set[str] = set()
@@ -4780,7 +4842,7 @@ async def _recover_expired_interrupted_task_handoffs(
             continue
         # The page is only discovery evidence: a delayed callback may have
         # handed this claim off while the scan was in flight.
-        current = await task_store.load_task(task.id)
+        current = await store_call(lambda task_id=task.id: task_store.load_task(task_id))
         if (
             current is None
             or current.status is not TaskStatus.RUNNING
@@ -6387,3 +6449,70 @@ def _worker_should_stop(app: CayuApp, stop: asyncio.Event | None) -> bool:
 async def _wait_or_stop(seconds: float, stop: asyncio.Event | None) -> bool:
     """Sleep for ``seconds`` or until ``stop`` is set. Returns True if stopped."""
     return await wait_or_stop(seconds, stop)
+
+
+def _task_store_unavailable(error: Exception) -> bool:
+    """Whether ``error`` says the task store could not be reached, and nothing else.
+
+    It is the rule terminalization uses for a lost acknowledgement: a lost
+    connection or a timeout, a PostgreSQL connection failure, or a SQLite I/O
+    error. A failure that carries a pending settlement belongs to its caller,
+    so it never counts.
+    """
+
+    return not has_task_execution_settlement_pending(
+        error
+    ) and _task_terminalization_error_is_acknowledgement_ambiguous(error)
+
+
+class _TaskStoreOutage:
+    """One worker's view of its task store: answering, or lost since it last answered.
+
+    Only the worker's own task-store calls go through ``call``, so a failure is
+    read as the task store going away only where that store raised it.
+    """
+
+    def __init__(self, retry_every_s: float) -> None:
+        self._retry_every_s = retry_every_s
+        self.answered_once = False
+        self.away = False
+
+    def marked(self, error: BaseException) -> BaseException:
+        """``error``, marked as this store going away when the rule says it is."""
+
+        if isinstance(error, Exception) and _task_store_unavailable(error):
+            error._cayu_task_store_outage = self  # ty: ignore[unresolved-attribute]
+        return error
+
+    def raised(self, error: BaseException) -> bool:
+        """Whether ``error`` is this store going away, as one of its own calls raised it."""
+
+        return getattr(error, "_cayu_task_store_outage", None) is self
+
+    @staticmethod
+    async def passthrough(operation: Callable[[], Awaitable[_StoreResultT]]) -> _StoreResultT:
+        return await operation()
+
+    async def call(self, operation: Callable[[], Awaitable[_StoreResultT]]) -> _StoreResultT:
+        try:
+            return await operation()
+        except Exception as exc:
+            self.marked(exc)
+            raise
+
+    def lost(self, error: Exception) -> None:
+        if self.away:
+            return
+        self.away = True
+        logger.warning(
+            "The task store is unavailable (%s); the worker tries again every %g seconds.",
+            type(error).__name__,
+            self._retry_every_s,
+        )
+
+    def answered(self) -> None:
+        self.answered_once = True
+        if not self.away:
+            return
+        self.away = False
+        logger.warning("The task store answers again; the worker claims tasks as before.")
