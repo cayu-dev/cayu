@@ -163,6 +163,7 @@ from cayu.providers import (
     ModelProvider,
     OpenAIProvider,
     OpenAISubscriptionProvider,
+    ProviderNotConfigured,
 )
 from cayu import CayuApp
 from cayu.evals import ScriptedModelProvider
@@ -201,7 +202,7 @@ class _ScaffoldPlaceholderProvider(ScriptedModelProvider):
 
     def preflight_model_target(self, *, model: str) -> None:
         del model
-        raise RuntimeError(self._setup_error)
+        raise ProviderNotConfigured(self._setup_error)
 
 
 def configured_provider() -> ModelProvider:

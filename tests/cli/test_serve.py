@@ -580,6 +580,30 @@ def test_scaffolded_agent_serves_publicly_with_environment_operator_credentials(
 
 
 @pytest.mark.usefixtures("_memory_evidence_key")
+def test_scaffolded_agent_without_a_provider_answers_a_conversation_with_the_setup_step(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    _write_scaffold(tmp_path, "smoke-agent")
+    monkeypatch.delenv("CAYU_PROVIDER", raising=False)
+    launched: dict[str, Any] = {}
+    uvicorn = ModuleType("uvicorn")
+    uvicorn.run = lambda server, *, host, port: launched.update(server=server)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "uvicorn", uvicorn)
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["serve", "--dev"]) == 0
+
+    with TestClient(launched["server"]) as client:
+        response = client.post("/api/run", json={"agent": "smoke-agent", "prompt": "hello"})
+
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"].startswith(
+        "no provider is selected; set CAYU_PROVIDER to openai, anthropic,"
+    )
+
+
+@pytest.mark.usefixtures("_memory_evidence_key")
 def test_scaffolded_agent_refuses_to_serve_without_operator_credentials(
     tmp_path: Path,
     monkeypatch,

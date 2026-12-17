@@ -47,7 +47,7 @@
     "app.py": "732ae094f763755f9a130feb32dd4c2d7a12286067f0c55183b09511a259deaa",
     "configuration/__init__.py": "6e8e535fb74dfca3eeefff8412d5411252e52deb60d29f0af3b7551b2fee7fba",
     "configuration/settings.py": "48f45f03d347c942b0701e0a7d5dd18146995a6a137b0af7a238ba0281d58269",
-    "configuration/providers.py": "c4a2f077d69269afc88ec8da895799cc6d8c751d30a36db3a48b6466b3c79513",
+    "configuration/providers.py": "6e83e7e2521957cf9f9d7acfa7cd29de3b55f0925e0986033b707e7a694ec1d7",
     "configuration/storage.py": "54e0b2bab79342d491f131455e75bc08223e2190cc1857aded73c56b52721497",
     "configuration/runtime.py": "e91a556e78418e0599da733e743279ed8b555783957d0732c01886994d90e37c",
     "agents/agent.py": "1756d1cee8869be7334b0e50301c97eee3c04c762eceb77004ede1366c9449e2",

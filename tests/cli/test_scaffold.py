@@ -36,7 +36,7 @@ from cayu.evals.models import EvalStatus
 from cayu.evals.reporting import load_eval_run
 from cayu.evals.testing import ScriptedModelProvider
 from cayu.messages import Message
-from cayu.providers.base import ModelStreamEvent
+from cayu.providers.base import ModelStreamEvent, ProviderNotConfigured
 from cayu.providers.chat_completions import ChatCompletionsProvider
 from cayu.runners.docker_workload import DockerImageIdentity
 from cayu.sessions.memory import InMemorySessionStore
@@ -2527,7 +2527,7 @@ def test_scaffold_does_not_infer_provider_from_credentials(
     assert isinstance(provider, ScriptedModelProvider)
     assert provider.name == "unconfigured"
     assert app.describe().agents[0].model == "provider-model-unconfigured"
-    with pytest.raises(RuntimeError, match="no provider is selected"):
+    with pytest.raises(ProviderNotConfigured, match="no provider is selected"):
         module.validate_run_configuration(app, "myproj")
 
 
@@ -2760,7 +2760,7 @@ def test_scaffold_openrouter_requires_model_before_live_run(
     assert app.describe().agents[0].model == "openrouter-model-unconfigured"
     assert outcome.events == ()
     assert outcome.error == (
-        "RuntimeError: provider 'openrouter' requires an explicit CAYU_MODEL model slug"
+        "ProviderNotConfigured: provider 'openrouter' requires an explicit CAYU_MODEL model slug"
     )
     assert asyncio.run(session_store.load("openrouter-missing-model-direct-sdk")) is None
 
