@@ -392,6 +392,29 @@ Grant revocation is enforced against in-flight broker requests: teardown marks
 the grant revoked, waits for active request leases to drain, and the broker
 re-checks liveness after vault resolution before forwarding upstream.
 
+### Fixed environment variables
+
+A sandbox gets the adapter's own variables (its proxy and CA settings) and one
+variable per virtual credential. When a tool also needs a companion setting (a
+region, a placeholder secret its SDK insists on before it will send a request,
+a switch that turns off a metadata lookup), pass it in `environment`:
+
+```python
+factory = VirtualEgressEnvironmentFactory(
+    ...,
+    environment={"EXAMPLE_REGION": "eu-west-1", "EXAMPLE_METADATA_DISABLED": "true"},
+)
+```
+
+The variables are set in every sandbox the factory creates, after the
+adapter's and before the credentials', and are kept across authority renewal
+and cutover. They are plain configuration, never secrets: the broker never
+swaps them, and the factory refuses a value in the virtual credential
+namespace. A name that is also a credential's `env_name` is refused
+when the factory is built; a name the adapter's binding sets is refused when
+the sandbox is prepared, before a runner is created.
+`SandboxCodingEnvironmentFactory` takes the same `environment`.
+
 ### Credentialless approved destinations for coding agents
 
 An approved destination can use the same enforced egress network without a

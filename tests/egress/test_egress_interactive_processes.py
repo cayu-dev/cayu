@@ -74,6 +74,7 @@ def _managed(capability: RunnerInteractiveProcessCapability | None):
     runner = object.__new__(_EgressManagedRunner)
     runner._runner = SimpleNamespace(interactive_process_capability=lambda: capability)
     runner._egress_grants = (SimpleNamespace(presented_value="cayu_vc_presented"),)
+    runner._fixed_environment = {}
     runner._begin_workspace_dispatch = dispatches.begin
     runner._finish_workspace_dispatch = dispatches.finish
     return runner, dispatches
@@ -164,5 +165,37 @@ def test_failed_start_retains_egress_dispatch_until_cleanup(cancelled):
         assert not dispatches.active
         [(_, result, failure)] = dispatches.finished
         assert failure is None and result.exit_code == 0
+
+    asyncio.run(scenario())
+
+
+def test_fixed_environment_values_are_not_interactive_secrets() -> None:
+    class _OverlayProcess(_Process):
+        @property
+        def secret_values(self) -> tuple[str, ...]:
+            return ("inner-process-secret", "1", "")
+
+    class _OverlayCapability(_Capability):
+        def __init__(self) -> None:
+            super().__init__()
+            self.process = _OverlayProcess()
+
+        @property
+        def secret_values(self) -> tuple[str, ...]:
+            return ("transport-token", "1", "")
+
+    runner, _dispatches = _managed(_OverlayCapability())
+    runner._fixed_environment = {"APP_FLAG": "1", "APP_EMPTY": ""}
+
+    async def scenario() -> None:
+        capability = runner.interactive_process_capability()
+        assert capability.secret_values == ("cayu_vc_presented", "transport-token")
+        process = await capability.open_interactive_process(ExecCommand.process("cli"))
+        assert process.secret_values == (
+            "cayu_vc_presented",
+            "transport-token",
+            "inner-process-secret",
+        )
+        await process.close()
 
     asyncio.run(scenario())

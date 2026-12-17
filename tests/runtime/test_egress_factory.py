@@ -9,6 +9,7 @@ import warnings
 from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, cast
 
 import pytest
@@ -2004,6 +2005,116 @@ def test_factory_rejects_duplicate_credential_env_names() -> None:
                 ),
             ],
         )
+
+
+def test_factory_adds_fixed_environment_between_binding_and_credentials() -> None:
+    adapter = _RecordingAdapter()
+    factory = _virtual_factory(
+        adapter=adapter,
+        environment={"APP_REGION": "eu-west-1", "APP_METADATA_DISABLED": "true"},
+    )
+
+    async def run() -> None:
+        result = await factory.create(
+            EnvironmentFactoryRequest(
+                session_id="sess_fixed_env",
+                agent_name="agent",
+                environment_name="egress-env",
+            )
+        )
+        runner = result.environment.runner
+        assert runner is not None
+        await runner.close()
+
+    asyncio.run(run())
+
+    overlay = adapter.captured["runner_request"].env_overlay
+    assert list(overlay) == [
+        "HTTPS_PROXY",
+        "APP_REGION",
+        "APP_METADATA_DISABLED",
+        "STRIPE_SECRET_KEY",
+    ]
+    assert overlay["APP_REGION"] == "eu-west-1"
+    assert overlay["APP_METADATA_DISABLED"] == "true"
+    assert overlay["STRIPE_SECRET_KEY"].startswith("sk_test_cayu_vc_")
+
+
+def test_factory_refuses_fixed_environment_named_like_a_credential() -> None:
+    with pytest.raises(ValueError, match="must not repeat a virtual credential env_name"):
+        _virtual_factory(runner_kind="docker", environment={"STRIPE_SECRET_KEY": "placeholder"})
+
+
+@pytest.mark.parametrize("value", ["cayu_vc_" + "0" * 48, "sk_test_cayu_vc_placeholder"])
+def test_factory_refuses_fixed_environment_value_in_virtual_namespace(value: str) -> None:
+    with pytest.raises(ValueError, match="virtual credential namespace: APP_TOKEN") as raised:
+        _virtual_factory(runner_kind="docker", environment={"APP_TOKEN": value})
+
+    assert value not in str(raised.value)
+
+
+@pytest.mark.parametrize("name", ["", "A=B", "A\0B"])
+def test_factory_refuses_invalid_fixed_environment_names(name: str) -> None:
+    with pytest.raises((TypeError, ValueError)):
+        _virtual_factory(runner_kind="docker", environment={name: "value"})
+
+
+def test_factory_refuses_fixed_environment_named_like_a_binding_variable() -> None:
+    adapter = _RecordingAdapter()
+    factory = _virtual_factory(adapter=adapter, environment={"HTTPS_PROXY": "http://other:8080"})
+
+    with pytest.raises(ValueError, match="variable the egress adapter sets: HTTPS_PROXY"):
+        asyncio.run(
+            factory.create(
+                EnvironmentFactoryRequest(
+                    session_id="sess_fixed_env_collision",
+                    agent_name="agent",
+                    environment_name="egress-env",
+                )
+            )
+        )
+
+    assert "runner_request" not in adapter.captured
+    assert adapter.torn_down == 1
+
+
+def test_docker_factory_refuses_fixed_environment_values_with_line_breaks() -> None:
+    with pytest.raises(ValueError, match="line breaks"):
+        _virtual_factory(runner_kind="docker", environment={"APP_CONFIG": "{\n}"})
+
+
+def test_fixed_environment_is_neither_interactive_secret_nor_renewable_over_binding() -> None:
+    adapter = _RecordingAdapter()
+    factory = _virtual_factory(adapter=adapter, environment={"APP_FLAG": "1", "APP_EMPTY": ""})
+
+    async def run() -> None:
+        result = await factory.create(
+            EnvironmentFactoryRequest(
+                session_id="sess_fixed_env_interactive",
+                agent_name="agent",
+                environment_name="egress-env",
+            )
+        )
+        runner = result.environment.runner
+        assert runner is not None
+        grant_value = adapter.captured["grant"].presented_value
+        assert runner._interactive_secret_values(("1", "", grant_value, "token")) == (
+            grant_value,
+            "token",
+        )
+        factory._environment = MappingProxyType({"HTTPS_PROXY": "http://other:8080"})
+        with pytest.raises(ValueError, match="variable the egress adapter sets: HTTPS_PROXY"):
+            await factory.renew_parked_authority(
+                factory_result=result,
+                expected_authority=factory.egress_authority_identity,
+                session_id="sess_fixed_env_interactive",
+                environment_name="egress-env",
+                agent_name="agent",
+                execution_profile_fingerprint=None,
+            )
+        await runner.close()
+
+    asyncio.run(run())
 
 
 def test_virtual_credential_spec_rejects_unsupported_credential_kind() -> None:

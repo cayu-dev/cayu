@@ -18,6 +18,7 @@ usable on its own.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -161,6 +162,7 @@ class SandboxCodingEnvironmentFactory(VirtualEgressEnvironmentFactory):
         resolver: SecretResolver | None = None,
         setup_commands: Sequence[str] = (),
         setup_command_timeout_s: int = DEFAULT_SETUP_COMMAND_TIMEOUT_SECONDS,
+        environment: Mapping[str, str] = MappingProxyType({}),
         transfer_limits: SandboxWorkspaceTransferLimits | None = None,
         sync_back: Literal["always", "on_success", "never"] = "on_success",
         sandbox_excluded_directory_names: Sequence[str] = (),
@@ -235,6 +237,7 @@ class SandboxCodingEnvironmentFactory(VirtualEgressEnvironmentFactory):
             image=image,
             setup_commands=setup_commands,
             setup_command_timeout_s=setup_command_timeout_s,
+            environment=environment,
             adapter=adapter,
             inner_binding=SyncBinding(
                 target_workspace_plan_factory=target_plan,

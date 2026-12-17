@@ -210,6 +210,7 @@ class _OutcomeAdapter(SandboxEgressAdapter):
         self._reconcile_receipt = reconcile_receipt
         self.calls = 0
         self.reconcile_calls = 0
+        self.reconcile_requests: list[EgressAuthorityCutoverRequest] = []
 
     async def prepare(self, **kwargs) -> EgressBinding:
         del kwargs
@@ -231,7 +232,7 @@ class _OutcomeAdapter(SandboxEgressAdapter):
         return "d" * 64
 
     async def reconcile_authority_cutover(self, request):
-        del request
+        self.reconcile_requests.append(request)
         self.reconcile_calls += 1
         return self._reconcile_receipt
 
@@ -1485,6 +1486,7 @@ def test_managed_runner_reconciles_persisted_installing_with_current_resources(t
             environment_name=authorized.environment_name,
             environment_fingerprint=material.environment_fingerprint,
             audit=audit,
+            fixed_environment={"APP_MODE": "read-only"},
         )
 
         active = await managed._reconcile_egress_authority(
@@ -1496,6 +1498,11 @@ def test_managed_runner_reconciles_persisted_installing_with_current_resources(t
 
         assert active.state is EgressAuthorityTransitionState.ACTIVE
         assert adapter.reconcile_calls == 1
+        (request,) = adapter.reconcile_requests
+        assert dict(request.target_env_overlay) == {
+            "APP_MODE": "read-only",
+            **{grant.env_name: grant.presented_value for grant in material.target_grants},
+        }
         assert await store.load(authorized.session_id) == active
         assert managed._egress_cutover_needs_attention is False
 
