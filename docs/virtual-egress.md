@@ -8,7 +8,11 @@ secret — not in env, files, `/proc`, logs, or on the wire. Isolation strength
 still comes from the explicitly selected runner: ordinary Docker containers are
 not a secure sandbox boundary.
 
-Choose the backend using the [canonical execution path and host table](execution-capabilities.md#choose-a-sandbox-and-restrict-network-access): Docker locally, Lambda MicroVM in the cloud.
+Choose the backend using the [canonical execution path and host table](execution-capabilities.md#choose-a-sandbox-and-restrict-network-access): Docker locally.
+An Agent hosted on Cayu Cloud uses a Cloud sandbox with
+[agent broker egress](#cayu-cloud-sandboxes-with-agent-broker-egress), and
+Lambda MicroVM is the option in your own AWS account
+([runner support](#runner-support)).
 
 ## Why not just `secret_env`?
 
