@@ -6,6 +6,7 @@ API key, whatever its scopes. `create` generates the key here, writes it to a ne
 owner can read, and sends Cloud only the key's SHA-256 digest, so the key never leaves this
 machine and is never printed. Cloud gives the key the scopes its purpose names (Cayu Cloud's
 `docs/runbooks/api-keys.md`), or those `--scope` names; `--expires-at` optionally sets when it stops working.
+`list` prints a table for a person and the JSON envelope with `--json`.
 """
 
 from __future__ import annotations
@@ -15,10 +16,14 @@ import hashlib
 import os
 import secrets
 import sys
+from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
+
+from cayu.cli._cloud_releases import _when
+from cayu.cli._cloud_settings import _cell, _table
 
 if TYPE_CHECKING:
     from cayu.cli._cloud_api import CloudApiClient
@@ -109,15 +114,23 @@ def add_api_keys_parser(commands: argparse._SubParsersAction[argparse.ArgumentPa
             "Cloud answers the key it kept, or keeps it now."
         ),
     )
-    actions.add_parser(
+    listed = actions.add_parser(
         "list",
         help="List the Organization's keys.",
-        description="List the Organization's API keys, revoked ones included, never the keys.",
+        description=(
+            "List the Organization's API keys, revoked ones included, never the keys: each "
+            "key's id, name, scopes, who issued it, when it was created, when it expires and "
+            "was last used, and whether it is active, expired or revoked."
+        ),
     )
+    listed.add_argument(
+        "--json", action="store_true", help="Print the JSON envelope instead of a table."
+    )
+    listed.set_defaults(_cloud_render=render_keys)
     revoke = actions.add_parser(
         "revoke",
         help="Stop one key working, at once.",
-        description="Revoke one Organization API key; it stays listed as inactive.",
+        description="Revoke one Organization API key; it stays listed as revoked.",
     )
     revoke.add_argument("key_id", help="The key's id (key_...), from `api-keys list`.")
 
@@ -130,6 +143,69 @@ def api_keys_command(arguments: argparse.Namespace, *, client: CloudApiClient) -
         key = client.request("DELETE", f"{_PATH}/{quote(arguments.key_id, safe='')}")
         return {"operation": "api-keys.revoke", "result": key}
     return {"operation": "api-keys.create", "result": _create(arguments, client=client)}
+
+
+def render_keys(outcome: Mapping[str, Any]) -> str:
+    """The keys as a table. A field an older Cloud doesn't send shows `-`; one it sends empty
+    means the key never expires, or hasn't been used since Cloud recorded it."""
+
+    items = outcome["result"].get("items") or []
+    if not items:
+        return "No API keys."
+    now = _now()
+    return "\n".join(
+        _table(
+            ("KEY", "NAME", "SCOPES", "ISSUED BY", "CREATED", "EXPIRES", "LAST USED", "STATE"),
+            [
+                (
+                    _cell(item.get("id")),
+                    _cell(item.get("name")),
+                    _cell(", ".join(item.get("scopes") or []) or None),
+                    _cell(item.get("issued_by")),
+                    _when(item.get("created_at")),
+                    _since_recorded(item, "expires_at", _when),
+                    _since_recorded(item, "last_used_on", _cell),
+                    _state(item, now=now),
+                )
+                for item in items
+            ],
+        )
+    )
+
+
+def _since_recorded(item: Mapping[str, Any], field: str, shown: Callable[[object], str]) -> str:
+    """`never` for a field Cloud sends empty, `-` for one an older Cloud doesn't send."""
+
+    if field not in item:
+        return "-"
+    return "never" if item[field] is None else shown(item[field])
+
+
+def _now() -> datetime:
+    """The clock a key's expiry is compared with."""
+
+    return datetime.now(UTC)
+
+
+def _state(item: Mapping[str, Any], *, now: datetime) -> str:
+    """`revoked` before `expired`: a revoked key stays revoked whatever its expiry."""
+
+    active = item.get("active")
+    if active is None:
+        return "-"
+    if not active:
+        return "revoked"
+    expires_at = item.get("expires_at")
+    if isinstance(expires_at, str):
+        try:
+            expiry = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+        except ValueError:
+            return "active"
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=UTC)
+        if expiry <= now:
+            return "expired"
+    return "active"
 
 
 def _create(arguments: argparse.Namespace, *, client: CloudApiClient) -> dict[str, Any]:

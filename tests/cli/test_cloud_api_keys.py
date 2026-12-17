@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
-from cayu.cli import _cloud_api, main
+from cayu.cli import _cloud_api, _cloud_api_keys, main
 from cayu.cli import cloud as cloud_cli
 from cayu.cli._cloud_api import CloudApiClient
 
@@ -427,13 +428,122 @@ def test_list_and_revoke(cloud, capsys: pytest.CaptureFixture[str]) -> None:
         }
     )
 
-    code, listed = _run(["list"], capsys)
+    code, listed = _run(["list", "--json"], capsys)
     assert code == 0
-    assert listed["operation"] == "api-keys.list"
-    assert listed["result"]["items"][0]["name"] == "github-actions"
+    assert listed == {"ok": True, "operation": "api-keys.list", "result": {"items": [_key()]}}
 
     code, revoked = _run(["revoke", "key_1"], capsys)
     assert code == 0
     assert revoked["operation"] == "api-keys.revoke"
     assert revoked["result"]["active"] is False
     assert [request.method for request in fake.requests] == ["GET", "DELETE"]
+
+
+def test_list_prints_a_table_with_issuer_expiry_last_use_and_state(
+    cloud, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_cloud_api_keys, "_now", lambda: datetime(2026, 12, 17, tzinfo=UTC))
+    cloud(
+        {
+            ("GET", _KEYS): httpx.Response(
+                200,
+                json={
+                    "items": [
+                        _key(
+                            issued_by="user:user_1",
+                            expires_at="2027-01-31T23:59:59.999999+00:00",
+                            last_used_on="2026-12-01",
+                        ),
+                        _key(
+                            id="key_2",
+                            name="compass",
+                            scopes=["read", "report"],
+                            active=False,
+                            issued_by="operator",
+                            expires_at=None,
+                            last_used_on=None,
+                        ),
+                    ]
+                },
+            )
+        }
+    )
+
+    assert main(["cloud", "api-keys", "list"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "KEY    NAME            SCOPES        ISSUED BY    CREATED            EXPIRES            "
+        "LAST USED   STATE",
+        "key_1  github-actions  deploy, read  user:user_1  2026-10-31 12:00Z  2027-01-31 23:59Z  "
+        "2026-12-01  active",
+        "key_2  compass         read, report  operator     2026-10-31 12:00Z  never              "
+        "never       revoked",
+    ]
+
+
+def test_list_shows_a_key_past_its_expiry_as_expired_unless_revoked(
+    cloud, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_cloud_api_keys, "_now", lambda: datetime(2027, 2, 1, tzinfo=UTC))
+    past = "2027-01-31T23:59:59Z"
+    cloud(
+        {
+            ("GET", _KEYS): httpx.Response(
+                200,
+                json={
+                    "items": [
+                        _key(expires_at=past, last_used_on=None, issued_by="operator"),
+                        _key(
+                            id="key_2",
+                            active=False,
+                            expires_at=past,
+                            last_used_on=None,
+                            issued_by="operator",
+                        ),
+                        _key(
+                            id="key_3",
+                            expires_at="2027-02-01T00:00:01+00:00",
+                            last_used_on=None,
+                            issued_by="operator",
+                        ),
+                    ]
+                },
+            )
+        }
+    )
+
+    assert main(["cloud", "api-keys", "list"]) == 0
+    states = [row.split()[-1] for row in capsys.readouterr().out.splitlines()[1:]]
+    assert states == ["expired", "revoked", "active"]
+
+
+def test_list_shows_a_dash_for_what_an_older_cloud_does_not_send(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A Cloud from before issuers, expiries and last use were recorded.
+    cloud({("GET", _KEYS): httpx.Response(200, json={"items": [_key()]})})
+
+    assert main(["cloud", "api-keys", "list"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "KEY    NAME            SCOPES        ISSUED BY  CREATED            EXPIRES  LAST USED  "
+        "STATE",
+        "key_1  github-actions  deploy, read  -          2026-10-31 12:00Z  -        -          "
+        "active",
+    ]
+
+
+def test_list_shortens_a_long_name_and_escapes_control_characters(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud({("GET", _KEYS): httpx.Response(200, json={"items": [_key(name="a" * 99 + "\x1b")]})})
+
+    assert main(["cloud", "api-keys", "list"]) == 0
+    row = capsys.readouterr().out.splitlines()[1]
+    assert row.startswith("key_1  " + "a" * 57 + "...  deploy, read")
+    assert "\x1b" not in row
+
+
+def test_list_says_when_there_are_no_keys(cloud, capsys: pytest.CaptureFixture[str]) -> None:
+    cloud({("GET", _KEYS): httpx.Response(200, json={"items": []})})
+
+    assert main(["cloud", "api-keys", "list"]) == 0
+    assert capsys.readouterr().out == "No API keys.\n"

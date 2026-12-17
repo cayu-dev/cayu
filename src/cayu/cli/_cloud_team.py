@@ -23,7 +23,8 @@ from cayu.cli._output import terminal_safe
 TEAM_CHANGES = ("invite", "revoke", "set-role", "remove")
 #: The `team` commands that need an Organization admin; `members` and `roles` need a member.
 _ADMIN_ACTIONS = frozenset({"invitations", *TEAM_CHANGES})
-#: The `team` commands about the people who work with Agents, which an API key may run.
+#: The `team` commands about the people who work with Agents. An API key may read them, but
+#: `set-agent-people` needs a signed-in person: Cloud refuses a key with `person_required`.
 _AGENT_PEOPLE = frozenset({"people", "agent-people", "set-agent-people"})
 _MEMBERS = "/v1/organization/members"
 _INVITATIONS = "/v1/organization/invitations"
@@ -125,7 +126,8 @@ def add_team_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser
         description=(
             "Make exactly these people the Agent's people, replacing the ones it has. Each "
             "must be in the Organization (`team people`); anyone who isn't is refused with "
-            "person_unknown and nothing changes."
+            "person_unknown and nothing changes. Needs a signed-in person (`cayu cloud login`); "
+            "Cloud refuses an Organization API key with person_required."
         ),
     )
     set_people.add_argument("--application", required=True, help="The Agent's name, slug or id.")

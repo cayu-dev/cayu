@@ -3444,6 +3444,7 @@ refuses an API key, whatever its scopes, so sign in with `cayu cloud login` firs
 ```console
 cayu cloud api-keys create --name github-actions --purpose ci --key-file ~/.config/cayu/ci-key
 cayu cloud api-keys list
+cayu cloud api-keys list --json
 cayu cloud api-keys revoke key_0123456789abcdef
 ```
 
@@ -3466,9 +3467,16 @@ asking Cloud. A Cayu Cloud installation that doesn't set expiries yet refuses an
 `api_key_expiry_unsupported`; either creates no key.
 
 To rotate a key, create its replacement, move its holder to the new key file, then revoke the
-old key. A revoked key stops working at once and stays listed as inactive. The results report
-each key's `id`, `name`, `scopes`, `active` and `created_at`, and, from a Cayu Cloud that
-records them, `issued_by`, `expires_at` and `last_used_on`; never the key.
+old key. A revoked key stops working at once and stays listed as revoked.
+
+`list` prints a table: each key's id, name, scopes, who issued it (`user:<id>` or `operator`),
+when it was created and when it expires (UTC, to the minute), the day it was last used (`never`
+when it doesn't expire or hasn't been used), and whether it is active, expired or revoked
+(revoked wins over expired). A column an older Cayu Cloud doesn't report shows `-`. Scripts pass
+`--json` for the JSON envelope, whose
+`result.items` report each key's `id`, `name`, `scopes`, `active` and `created_at`, and, from a
+Cayu Cloud that records them, `issued_by`, `expires_at` and `last_used_on`; never the key.
+`create` and `revoke` print the JSON envelope.
 
 ## Gateway keys, models, limits and usage
 
