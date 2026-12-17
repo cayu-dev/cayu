@@ -2031,3 +2031,49 @@ def test_chunked_request_body_is_forwarded_intact() -> None:
     assert upstream.sent is not None
     # The full chunked body was reassembled, not truncated.
     assert upstream.sent.body == b"email=chunked%40ex.co"
+
+
+def _verified_leaf(authority: SessionCertificateAuthority, host: str) -> x509.Certificate:
+    """Complete TLS in memory as a client that trusts the session CA and checks ``host``."""
+
+    client_to_server, server_to_client = ssl.MemoryBIO(), ssl.MemoryBIO()
+    server = authority.server_ssl_context(host).wrap_bio(
+        client_to_server, server_to_client, server_side=True
+    )
+    client_context = ssl.create_default_context(cadata=authority.ca_cert_pem().decode())
+    client = client_context.wrap_bio(server_to_client, client_to_server, server_hostname=host)
+    finished: set[str] = set()
+    for _ in range(20):
+        for name, side in (("client", client), ("server", server)):
+            if name in finished:
+                continue
+            try:
+                side.do_handshake()
+                finished.add(name)
+            except ssl.SSLWantReadError:
+                pass
+        if finished == {"client", "server"}:
+            break
+    assert finished == {"client", "server"}
+    der = client.getpeercert(binary_form=True)
+    assert der is not None
+    return x509.load_der_x509_certificate(der)
+
+
+@pytest.mark.parametrize("length", [64, 65, 253])
+def test_leaf_certificate_serves_a_hostname_of_any_valid_length(length: int) -> None:
+    labels = ["a" * 63, "b" * 63, "c" * 63, "d" * 61]
+    host = ".".join(labels)[: length - len(".example")].rstrip(".") + ".example"
+    assert len(host) == length
+    authority = SessionCertificateAuthority()
+    try:
+        certificate = _verified_leaf(authority, host)
+    finally:
+        authority.close()
+
+    names = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    assert names.get_values_for_type(x509.DNSName) == [host]
+    common_names = certificate.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)
+    common_name = common_names[0].value
+    assert len(common_name) <= 64
+    assert common_name == (host if length <= 64 else host.split(".", 1)[0])

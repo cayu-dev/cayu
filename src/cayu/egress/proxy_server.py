@@ -237,7 +237,9 @@ class SessionCertificateAuthority:
         now = self._now()
         cert = (
             x509.CertificateBuilder()
-            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)]))
+            .subject_name(
+                x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, _leaf_common_name(host))])
+            )
             .issuer_name(self._cert.subject)
             .public_key(leaf_key.public_key())
             .serial_number(x509.random_serial_number())
@@ -275,6 +277,24 @@ class SessionCertificateAuthority:
                 os.unlink(certfile)
             with contextlib.suppress(OSError):
                 os.unlink(keyfile)
+
+
+# RFC 5280's upper bound for a common name (ub-common-name), which cryptography enforces.
+_MAX_COMMON_NAME_CHARS = 64
+
+
+def _leaf_common_name(host: str) -> str:
+    """Return a subject common name for a leaf whose SAN carries ``host``.
+
+    Clients match the DNS subject alternative name, not the common name, when a SAN is
+    present (RFC 6125, section 6.4.4), so the common name only labels the certificate.
+    A host over RFC 5280's bound is labelled with its first DNS label, which is at most
+    63 octets (RFC 1035) and so always fits.
+    """
+
+    if len(host) <= _MAX_COMMON_NAME_CHARS:
+        return host
+    return host.split(".", 1)[0][:_MAX_COMMON_NAME_CHARS]
 
 
 def _leaf_file_stem(host: str) -> str:
