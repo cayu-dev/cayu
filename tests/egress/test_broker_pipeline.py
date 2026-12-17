@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import dataclasses
 import gzip
 import json
 import ssl
@@ -10,7 +11,7 @@ import threading
 import time
 import warnings
 import zlib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -41,10 +42,15 @@ from cayu.egress import (
     VirtualCredentialRegistry,
 )
 from cayu.egress.broker import CAYU_EGRESS_ERROR_HEADER
+from cayu.egress.credential_kinds import (
+    SUPPORTED_CREDENTIAL_KINDS,
+    AppliedCredential,
+    OutboundRequest,
+)
 from cayu.egress.errors import MAX_EGRESS_DESTINATION_DENIED_REASON_CHARS
 from cayu.egress.policy import PublicWebEgressPolicy
 from cayu.egress.proxy_server import _serialize_response as serialize_proxy_response
-from cayu.vaults import ResolvedSecret, SecretRef, StaticVault
+from cayu.vaults import REDACTED_SECRET, ResolvedSecret, SecretRef, StaticVault
 
 try:
     from compression import zstd as _zstd  # type: ignore[import-not-found]
@@ -2473,7 +2479,7 @@ def test_child_credential_resolution_cancellation_is_diagnostically_sanitized(
     assert error.__cause__ is None
     assert error.__context__ is None
     assert response.status_code == 502
-    assert response.headers[CAYU_EGRESS_ERROR_HEADER] == "request_denied"
+    assert response.headers[CAYU_EGRESS_ERROR_HEADER] == "credential_resolution_failed"
     assert caught == []
     assert canary not in diagnostics
 
@@ -3120,3 +3126,450 @@ def test_broker_uses_rotated_secret_per_request() -> None:
         "Bearer sk_test_rotated_one",
         "Bearer sk_test_rotated_two",
     ]
+
+
+# --- The request-level credential step -------------------------------------------------
+
+
+_WIRE_SECRET = "sk_test_wire_secret"
+
+
+@pytest.mark.parametrize(
+    ("credential_kind", "presented_header", "presented_template", "forwarded"),
+    [
+        ("stripe_bearer", "Authorization", "Bearer {value}", ("Authorization", "Bearer {secret}")),
+        ("opaque_bearer", "Authorization", "Bearer {value}", ("Authorization", "Bearer {secret}")),
+        ("opaque_token", "Authorization", "token {value}", ("Authorization", "token {secret}")),
+        ("opaque_x_api_key", "X-Api-Key", "{value}", ("x-api-key", "{secret}")),
+        ("opaque_x_goog_api_key", "X-Goog-Api-Key", "{value}", ("x-goog-api-key", "{secret}")),
+    ],
+)
+def test_header_credential_kinds_send_the_same_wire_request(
+    credential_kind: str,
+    presented_header: str,
+    presented_template: str,
+    forwarded: tuple[str, str],
+) -> None:
+    # A header-only kind replaces its one header and leaves the rest of the wire request
+    # alone: these exact names, values and order are what goes upstream.
+    captured: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, content=b"ok", request=request)
+
+    async def run() -> CapturedResponse:
+        registry = VirtualCredentialRegistry()
+        broker = TransparentEgressBroker(
+            registry=registry,
+            resolver=StaticVault({"key": _WIRE_SECRET}),
+            policies={
+                "api": HttpEgressPolicy(
+                    name="api",
+                    allowed_hosts=["api.example.com"],
+                    allowed_endpoints=[("POST", "/v1/items")],
+                )
+            },
+            upstream=HttpxUpstream(
+                transport=httpx.MockTransport(handler),
+                destination_resolver=_destination_resolver("93.184.216.34"),
+            ),
+        )
+        grant = registry.mint(
+            session_id="sess_1",
+            env_name="API_KEY",
+            secret=SecretRef(name="key"),
+            destination="api.example.com",
+            credential_kind=credential_kind,
+            policy_name="api",
+        )
+        return await broker.handle_request(
+            CapturedRequest(
+                method="POST",
+                host="api.example.com",
+                path="/v1/items",
+                query="a=1",
+                headers={
+                    "Host": "api.example.com",
+                    "Content-Type": "application/json",
+                    presented_header: presented_template.format(value=grant.presented_value),
+                    "Accept-Encoding": "gzip, br",
+                    "Connection": "keep-alive",
+                    "Content-Length": "7",
+                    "X-Request-Id": "req-1",
+                },
+                body=b'{"a":1}',
+            )
+        )
+
+    response = asyncio.run(run())
+
+    assert response.status_code == 200
+    sent = captured[0]
+    assert str(sent.url) == "https://93.184.216.34/v1/items?a=1"
+    assert sent.content == b'{"a":1}'
+    assert [
+        (name.decode(), value.decode())
+        for name, value in sent.headers.raw
+        if name.lower() != b"user-agent"
+    ] == [
+        ("Accept", "*/*"),
+        ("Connection", "keep-alive"),
+        ("Content-Type", "application/json"),
+        ("X-Request-Id", "req-1"),
+        (forwarded[0], forwarded[1].format(secret=_WIRE_SECRET)),
+        ("Host", "api.example.com"),
+        ("Accept-Encoding", "identity"),
+        ("Content-Length", "7"),
+    ]
+
+
+class _KindSpy:
+    """Stands in for a credential kind's refuse and apply steps."""
+
+    def __init__(
+        self,
+        *,
+        refusal: str | None = None,
+        secrets: Callable[[str], tuple[str, ...]] = lambda secret: (secret,),
+        error: Exception | None = None,
+    ) -> None:
+        self.refusal = refusal
+        self.secrets = secrets
+        self.error = error
+        self.refused: list[OutboundRequest] = []
+        self.applied: list[tuple[str, OutboundRequest, datetime]] = []
+
+    def refuse(self, request: OutboundRequest) -> str | None:
+        self.refused.append(request)
+        return self.refusal
+
+    def apply(self, secret: str, request: OutboundRequest, now: datetime) -> AppliedCredential:
+        self.applied.append((secret, request, now))
+        if self.error is not None:
+            raise self.error
+        headers = {
+            name: value
+            for name, value in request.headers.items()
+            if name.lower() != "authorization"
+        }
+        headers["Authorization"] = f"Signed {secret}"
+        headers["X-Signed-At"] = now.isoformat()
+        return AppliedCredential(headers=headers, secrets=self.secrets(secret))
+
+
+def _spied_kind(monkeypatch: pytest.MonkeyPatch, spy: _KindSpy) -> None:
+    descriptor = SUPPORTED_CREDENTIAL_KINDS["stripe_bearer"]
+    monkeypatch.setitem(
+        SUPPORTED_CREDENTIAL_KINDS,
+        "stripe_bearer",
+        dataclasses.replace(descriptor, apply=spy.apply, refuse=spy.refuse),
+    )
+
+
+_SIGNING_TIME = datetime(2026, 7, 6, 12, 30, tzinfo=UTC)
+
+
+def _clocked_broker(
+    upstream: Any,
+) -> tuple[
+    TransparentEgressBroker, VirtualCredentialRegistry, _RecordingResolver, list[EgressDecision]
+]:
+    registry = VirtualCredentialRegistry()
+    resolver = _RecordingResolver(StaticVault({"stripe_test_key": REAL_SECRET}))
+    decisions: list[EgressDecision] = []
+    broker = TransparentEgressBroker(
+        registry=registry,
+        resolver=resolver,
+        policies={"stripe-example": _stripe_example_policy()},
+        upstream=upstream,
+        audit=decisions.append,
+        clock=lambda: _SIGNING_TIME,
+    )
+    return broker, registry, resolver, decisions
+
+
+def test_credential_kind_applies_to_the_final_wire_request_at_the_broker_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spy = _KindSpy()
+    _spied_kind(monkeypatch, spy)
+    upstream = _FakeUpstream(CapturedResponse(status_code=200, body=b"{}"))
+    broker, registry, resolver, decisions = _clocked_broker(upstream)
+    grant = _mint(registry)
+    request = CapturedRequest(
+        method="POST",
+        host="api.stripe.com",
+        path="/v1/customers",
+        query="expand=data",
+        headers={
+            "Authorization": f"Bearer {grant.presented_value}",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept-Encoding": "gzip",
+            "Host": "api.stripe.com",
+            "Content-Length": "13",
+            "Connection": "keep-alive",
+            "Proxy-Authorization": "Basic c2FuZGJveA==",
+        },
+        body=b"email=a%40b.co",
+    )
+
+    response = asyncio.run(broker.handle_request(request))
+
+    assert response.status_code == 200
+    assert len(spy.refused) == 1
+    (secret, outbound, now) = spy.applied[0]
+    assert secret == REAL_SECRET
+    assert now == _SIGNING_TIME
+    assert spy.refused[0] == outbound
+    assert (outbound.method, outbound.host, outbound.path, outbound.query, outbound.body) == (
+        "POST",
+        "api.stripe.com",
+        "/v1/customers",
+        "expand=data",
+        b"email=a%40b.co",
+    )
+    assert dict(outbound.headers) == {
+        "Authorization": f"Bearer {grant.presented_value}",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept-Encoding": "identity",
+        "Host": "api.stripe.com",
+    }
+    with pytest.raises(TypeError):
+        outbound.headers["X-Added"] = "1"  # type: ignore[index]
+    assert upstream.sent is not None
+    assert upstream.sent.headers["Authorization"] == f"Signed {REAL_SECRET}"
+    assert upstream.sent.headers["X-Signed-At"] == _SIGNING_TIME.isoformat()
+    assert upstream.sent.headers["Host"] == "api.stripe.com"
+    assert upstream.sent.headers["Accept-Encoding"] == "identity"
+    assert resolver.resolve_count == 1
+    assert decisions[-1].allowed is True
+
+
+def test_credential_kind_refusal_is_400_before_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spy = _KindSpy(refusal="Streaming payloads are not supported.")
+    _spied_kind(monkeypatch, spy)
+    upstream = _FakeUpstream(CapturedResponse(status_code=200))
+    broker, registry, resolver, decisions = _clocked_broker(upstream)
+    grant = _mint(registry)
+
+    response = asyncio.run(broker.handle_request(_request(grant.presented_value, "/v1/customers")))
+
+    assert response.status_code == 400
+    assert response.headers[CAYU_EGRESS_ERROR_HEADER] == "unsupported_credential_use"
+    assert json.loads(response.body) == {
+        "error": {
+            "message": "Streaming payloads are not supported.",
+            "code": "unsupported_credential_use",
+        }
+    }
+    assert resolver.resolve_count == 0
+    assert spy.applied == []
+    assert upstream.sent is None
+    assert decisions[-1].allowed is False
+    assert decisions[-1].error_code == "unsupported_credential_use"
+    assert decisions[-1].reason == "Streaming payloads are not supported."
+
+
+def test_policy_denial_comes_before_the_credential_kind_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spy = _KindSpy(refusal="never reached")
+    _spied_kind(monkeypatch, spy)
+    upstream = _FakeUpstream(CapturedResponse(status_code=200))
+    broker, registry, resolver, _decisions = _clocked_broker(upstream)
+    grant = _mint(registry)
+
+    response = asyncio.run(broker.handle_request(_request(grant.presented_value, "/v1/payouts")))
+
+    assert response.status_code == 403
+    assert response.headers[CAYU_EGRESS_ERROR_HEADER] == "destination_denied"
+    assert spy.refused == []
+    assert resolver.resolve_count == 0
+    assert upstream.sent is None
+
+
+def test_credential_resolution_failure_has_its_own_error_code() -> None:
+    class _FailingResolver:
+        def __init__(self) -> None:
+            self.resolve_count = 0
+
+        async def resolve(
+            self,
+            ref: SecretRef,
+            *,
+            scope: dict[str, Any] | None = None,
+        ) -> ResolvedSecret:
+            self.resolve_count += 1
+            raise RuntimeError(f"vault unavailable near {REAL_SECRET}")
+
+    registry = VirtualCredentialRegistry()
+    resolver = _FailingResolver()
+    decisions: list[EgressDecision] = []
+    upstream = _FakeUpstream(CapturedResponse(status_code=200))
+    broker = TransparentEgressBroker(
+        registry=registry,
+        resolver=resolver,
+        policies={"stripe-example": _stripe_example_policy()},
+        upstream=upstream,
+        audit=decisions.append,
+    )
+    grant = _mint(registry)
+
+    response = asyncio.run(broker.handle_request(_request(grant.presented_value, "/v1/customers")))
+
+    assert response.status_code == 502
+    assert response.headers[CAYU_EGRESS_ERROR_HEADER] == "credential_resolution_failed"
+    assert REAL_SECRET.encode() not in response.body
+    assert resolver.resolve_count == 1
+    assert upstream.sent is None
+    assert decisions[-1].error_code == "credential_resolution_failed"
+    _no_real_secret(decisions)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError(f"unreadable credential {REAL_SECRET}"),
+        TypeError("not an AppliedCredential"),
+    ],
+)
+def test_credential_application_failure_is_502_without_detail(
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+) -> None:
+    spy = _KindSpy(error=error)
+    _spied_kind(monkeypatch, spy)
+    upstream = _FakeUpstream(CapturedResponse(status_code=200))
+    broker, registry, resolver, decisions = _clocked_broker(upstream)
+    grant = _mint(registry)
+
+    response = asyncio.run(broker.handle_request(_request(grant.presented_value, "/v1/customers")))
+
+    assert response.status_code == 502
+    assert response.headers[CAYU_EGRESS_ERROR_HEADER] == "credential_application_failed"
+    assert json.loads(response.body)["error"]["message"] == (
+        "Credential could not be applied to the request."
+    )
+    assert REAL_SECRET.encode() not in response.body
+    assert resolver.resolve_count == 1
+    assert upstream.sent is None
+    assert decisions[-1].error_code == "credential_application_failed"
+    _no_real_secret(decisions)
+
+
+def test_credential_kind_must_return_an_applied_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    descriptor = SUPPORTED_CREDENTIAL_KINDS["stripe_bearer"]
+    monkeypatch.setitem(
+        SUPPORTED_CREDENTIAL_KINDS,
+        "stripe_bearer",
+        dataclasses.replace(
+            descriptor, apply=lambda secret, request, now: {"Authorization": secret}
+        ),
+    )
+    upstream = _FakeUpstream(CapturedResponse(status_code=200))
+    broker, registry, _resolver, _decisions = _clocked_broker(upstream)
+    grant = _mint(registry)
+
+    response = asyncio.run(broker.handle_request(_request(grant.presented_value, "/v1/customers")))
+
+    assert response.status_code == 502
+    assert response.headers[CAYU_EGRESS_ERROR_HEADER] == "credential_application_failed"
+    assert upstream.sent is None
+
+
+def test_every_value_a_credential_kind_returns_is_scrubbed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key_id = "fake-key-id-0001"
+    session_part = "session-part-not-a-real-token"
+    spy = _KindSpy(secrets=lambda secret: (secret, key_id, session_part))
+    _spied_kind(monkeypatch, spy)
+    echoed = f"{REAL_SECRET} {key_id} {session_part}"
+    upstream = _FakeUpstream(
+        CapturedResponse(
+            status_code=400,
+            headers={"X-Echo": echoed},
+            set_cookie_headers=(f"debug={key_id}; Path=/",),
+            body=f"<Error><Message>{echoed}</Message></Error>".encode(),
+        )
+    )
+    broker, registry, _resolver, decisions = _clocked_broker(upstream)
+    grant = _mint(registry)
+
+    response = asyncio.run(broker.handle_request(_request(grant.presented_value, "/v1/customers")))
+
+    returned = repr(response) + response.body.decode()
+    for value in (REAL_SECRET, key_id, session_part):
+        assert value not in returned
+    assert response.headers["X-Echo"] == " ".join([REDACTED_SECRET] * 3)
+    assert response.set_cookie_headers == (f"debug={REDACTED_SECRET}; Path=/",)
+    assert response.body.count(REDACTED_SECRET.encode()) == 3
+    _no_real_secret(decisions)
+
+
+def test_applied_credential_requires_values_to_scrub() -> None:
+    with pytest.raises(ValueError, match="at least one"):
+        AppliedCredential(headers={}, secrets=())
+    with pytest.raises(ValueError, match="at least one"):
+        AppliedCredential(headers={}, secrets=("",))
+    with pytest.raises(TypeError, match="strings"):
+        AppliedCredential(headers={"X": 1}, secrets=("value",))  # type: ignore[dict-item]
+
+
+def test_broker_clock_must_be_callable() -> None:
+    with pytest.raises(TypeError, match="clock"):
+        TransparentEgressBroker(
+            registry=VirtualCredentialRegistry(),
+            policies={},
+            clock=_SIGNING_TIME,  # type: ignore[arg-type]
+        )
+
+
+def test_credential_kind_sees_the_host_and_target_the_upstream_sends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spy = _KindSpy()
+    _spied_kind(monkeypatch, spy)
+    captured: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, content=b"{}", request=request)
+
+    upstream = HttpxUpstream(
+        routes={"api.stripe.com": "https://stripe.service.local:8443"},
+        transport=httpx.MockTransport(handler),
+        destination_resolver=_destination_resolver("10.0.0.10"),
+    )
+    policy = HttpEgressPolicy(
+        name="stripe-example",
+        allowed_hosts=["api.stripe.com"],
+        allowed_endpoints=[("GET", "/v1/customers")],
+    )
+    broker, registry, _resolver, _decisions = _build(
+        upstream=upstream, policies={"stripe-example": policy}
+    )
+    grant = _mint(registry)
+    request = CapturedRequest(
+        method="GET",
+        host="api.stripe.com",
+        path="/v1/customers",
+        query='filter="open"&q=a b',
+        headers={"Authorization": f"Bearer {grant.presented_value}"},
+    )
+
+    response = asyncio.run(broker.handle_request(request))
+
+    assert response.status_code == 200
+    _secret, outbound, _now = spy.applied[0]
+    sent = captured[0]
+    # The kind signs what goes on the wire: the routed authority, the encoded target.
+    assert outbound.headers["Host"] == sent.headers["host"] == "stripe.service.local:8443"
+    assert outbound.host == "api.stripe.com"
+    assert (outbound.path, outbound.query) == ("/v1/customers", "filter=%22open%22&q=a%20b")
+    assert sent.url.raw_path == b"/v1/customers?filter=%22open%22&q=a%20b"

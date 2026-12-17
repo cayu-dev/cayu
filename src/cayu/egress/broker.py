@@ -11,6 +11,7 @@ import threading
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Literal, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
@@ -40,6 +41,8 @@ from cayu.egress._resolution import (
 )
 from cayu.egress.agent_broker import AgentBrokerEntryRefusedError, AgentBrokerUpstreamTransport
 from cayu.egress.credential_kinds import (
+    AppliedCredential,
+    OutboundRequest,
     extract_presented_credential,
     supported_credential_kind_descriptor,
     uses_virtual_credential_namespace,
@@ -1402,7 +1405,7 @@ class HttpxUpstream:
                 ) from exc
             return head.model_copy(update={"body": bytes(body)})
 
-    async def _target(self, request: CapturedRequest) -> _ResolvedUpstreamTarget:
+    def _origin(self, request: CapturedRequest) -> tuple[str | None, str, str, int]:
         route = self._routes.get(request.host)
         origin = route or f"{request.protocol}://{request.host}:{request.port}"
         split = urlsplit(origin)
@@ -1410,6 +1413,16 @@ class HttpxUpstream:
         if host is None:  # pragma: no cover - constructors already validate origins
             raise ValueError("Upstream target has no hostname.")
         port = split.port or (443 if split.scheme == "https" else 80)
+        return route, split.scheme, host, port
+
+    def _host_header(self, request: CapturedRequest) -> str:
+        """The ``Host`` this upstream sends for a request: a route's authority, if routed."""
+
+        _route, scheme, host, port = self._origin(request)
+        return _format_authority(host, port, scheme)
+
+    async def _target(self, request: CapturedRequest) -> _ResolvedUpstreamTarget:
+        route, scheme, host, port = self._origin(request)
         try:
             if self._owns_destination_resolver:
                 addresses = tuple(await self._destination_resolver(host, port))
@@ -1446,13 +1459,13 @@ class HttpxUpstream:
             for address in addresses
         )
         pinned_host = normalized[0]
-        pinned_authority = _format_authority(pinned_host, port, split.scheme)
-        host_header = _format_authority(host, port, split.scheme)
+        pinned_authority = _format_authority(pinned_host, port, scheme)
+        host_header = _format_authority(host, port, scheme)
         suffix = f"?{request.query}" if request.query else ""
         return _ResolvedUpstreamTarget(
-            url=f"{split.scheme}://{pinned_authority}{request.path}{suffix}",
+            url=f"{scheme}://{pinned_authority}{request.path}{suffix}",
             host_header=host_header,
-            sni_hostname=host if split.scheme == "https" else None,
+            sni_hostname=host if scheme == "https" else None,
         )
 
 
@@ -1566,9 +1579,14 @@ class TransparentEgressBroker:
         upstream_total_timeout_s: float = DEFAULT_EGRESS_UPSTREAM_TOTAL_TIMEOUT_S,
         response_buffer_budget_bytes: int | None = None,
         response_buffer_budget: EgressResponseBufferBudget | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         if resolver is not None:
             validate_secret_resolver(resolver, "resolver")
+        if not callable(clock):
+            raise TypeError("clock must be callable.")
+        # The time a credential kind applies a credential at (a signature's time).
+        self._clock = clock
         max_active_upstream_operations = _bounded_upstream_operations(
             max_active_upstream_operations
         )
@@ -1895,8 +1913,46 @@ class TransparentEgressBroker:
                     "Virtual credential authentication scheme does not match its grant.",
                 )
 
-            # Resolve + rewrite in one guarded step; a failure here (bad vault, etc.)
-            # is reported distinctly from an upstream failure and never leaks a value.
+            # The request as it will go upstream: the request target as HTTPX encodes
+            # it, and the broker's final wire headers, the values that
+            # _forward_authorized_buffered and HttpxUpstream set again later (Host is
+            # a route's authority when the upstream routes this host). A credential
+            # kind that signs the request therefore covers what is sent.
+            wire_path, wire_query = _wire_path_and_query(request.path, request.query)
+            outbound = OutboundRequest(
+                method=request.method,
+                host=request.host,
+                path=wire_path,
+                query=wire_query,
+                headers={
+                    **{
+                        key: value
+                        for key, value in _forwardable_headers(request.headers).items()
+                        if key.lower() != "accept-encoding"
+                    },
+                    "Accept-Encoding": "identity",
+                    "Host": (
+                        self._upstream._host_header(request)
+                        if isinstance(self._upstream, HttpxUpstream)
+                        else request.host
+                    ),
+                },
+                body=request.body,
+            )
+            # The kind refuses a request shape it can't broker before the vault is called.
+            refusal = credential_kind.refuse(outbound)
+            if refusal is not None:
+                return self._deny(
+                    request,
+                    grant.grant_id,
+                    policy.name,
+                    400,
+                    refusal,
+                    error_code="unsupported_credential_use",
+                )
+
+            # A resolution failure (bad vault, etc.) is reported distinctly from a
+            # policy denial and an upstream failure, and never leaks a value.
             try:
                 if self._resolver is None:
                     raise RuntimeError("No credential resolver is configured.")
@@ -1916,7 +1972,12 @@ class TransparentEgressBroker:
                 )
             except Exception:
                 return self._deny(
-                    request, grant.grant_id, policy.name, 502, "Credential resolution failed."
+                    request,
+                    grant.grant_id,
+                    policy.name,
+                    502,
+                    "Credential resolution failed.",
+                    error_code="credential_resolution_failed",
                 )
 
             try:
@@ -1940,18 +2001,35 @@ class TransparentEgressBroker:
                         "(set require_test_mode_credentials=False to allow live keys).",
                     )
 
-            rewritten = request.model_copy(
-                update={"headers": credential_kind.rewrite_headers(real_secret, request.headers)}
-            )
+            try:
+                applied = credential_kind.apply(real_secret, outbound, self._clock())
+                if not isinstance(applied, AppliedCredential):
+                    raise TypeError("A credential kind must return an AppliedCredential.")
+            except Exception:
+                # No detail: an error raised while parsing a resolved value could echo it.
+                return self._deny(
+                    request,
+                    grant.grant_id,
+                    policy.name,
+                    502,
+                    "Credential could not be applied to the request.",
+                    error_code="credential_application_failed",
+                )
 
             return await self._forward_authorized(
                 request=request,
-                upstream_request=rewritten,
+                upstream_request=request.model_copy(
+                    update={
+                        "headers": dict(applied.headers),
+                        "path": outbound.path,
+                        "query": outbound.query,
+                    }
+                ),
                 authorization=_ForwardingAuthorization(
                     grant_id=grant.grant_id,
                     policy_name=policy.name,
                     authorization_kind="virtual_credential",
-                    secrets=(real_secret,),
+                    secrets=applied.secrets,
                     require_identity_encoding=isinstance(
                         policy, (BrowserEgressPolicy, PublicWebEgressPolicy)
                     ),
@@ -3039,6 +3117,22 @@ def _header_get(headers: Mapping[str, str], name: str) -> str | None:
         if key.lower() == lowered:
             return value
     return None
+
+
+def _wire_path_and_query(path: str, query: str) -> tuple[str, str]:
+    """Return the request target as HTTPX sends it: percent-encoded, dot segments removed.
+
+    Encoding it again leaves it unchanged, so the upstream sends exactly this target.
+    A target HTTPX can't build is left as captured and fails at the upstream as before.
+    """
+
+    suffix = f"?{query}" if query else ""
+    try:
+        target = httpx.URL(f"https://target.invalid{path}{suffix}").raw_path.decode("ascii")
+    except (httpx.InvalidURL, UnicodeDecodeError, ValueError):
+        return path, query
+    wire_path, _, wire_query = target.partition("?")
+    return wire_path, wire_query
 
 
 def _forwardable_headers(headers: Mapping[str, str]) -> dict[str, str]:

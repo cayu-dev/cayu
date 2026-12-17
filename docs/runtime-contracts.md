@@ -13766,6 +13766,24 @@ deny path even when its scheme is missing or unrecognized; it cannot fall
 through to a credentialless destination. Header scheme selection is therefore
 part of the credential grant, not a caller-owned rewrite hint.
 
+A credential kind applies its credential in one request-level step. After the
+grant's destination, the policy and the kind's scheme check pass, the kind may
+refuse the request's shape before the vault is called: the broker answers 400
+`unsupported_credential_use` with the kind's reason. A resolution failure answers
+502 `credential_resolution_failed`. The kind then receives the resolved secret,
+the request exactly as it will go upstream (method, host, path, query, body and
+the broker's final headers: hop-by-hop headers removed, `Host` and
+`Accept-Encoding: identity` set) and the time from the broker's clock
+(`TransparentEgressBroker(clock=...)`, the current UTC time by default). The
+path and query are percent-encoded as they are sent, and `Host` is the route's
+authority when `HttpxUpstream(routes=...)` routes the host, while the request's
+`host` stays the grant's destination. It
+returns the request's complete headers and every value response scrubbing must
+remove, at least one. An exception there answers 502
+`credential_application_failed` with no detail, since an error raised while
+reading a resolved value could echo it. The five built-in kinds replace one
+header and scrub the one secret, so what they send is unchanged.
+
 Virtual-egress destinations are canonical bare hostnames. Credential specs,
 grants, captured requests, HTTP policy allowlists, CONNECT targets, and default
 upstream route aliases lowercase the hostname and remove a trailing DNS dot

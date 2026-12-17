@@ -280,6 +280,16 @@ proof and its compatibility boundary. `opaque_x_api_key` and
 workload's SDK sends the virtual value there and the broker forwards the real
 key in the same header.
 
+A credential kind sees the whole outbound request, not only its headers: after
+the policy check it may refuse a request shape before the vault is called (400
+`unsupported_credential_use`), and once the secret is resolved it gets the
+request as it will be sent, with the broker's final `Host` and
+`Accept-Encoding: identity`, and the broker's clock, and returns the complete
+headers and every value to scrub from the response. A vault failure answers 502
+`credential_resolution_failed`, and a failure to apply the resolved value 502
+`credential_application_failed`, so a workload can tell them from a policy
+denial. See [runtime contracts](runtime-contracts.md) for the exact order.
+
 Install the TLS/Docker pieces with the optional extra:
 
 ```

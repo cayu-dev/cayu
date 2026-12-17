@@ -3,6 +3,8 @@ from __future__ import annotations
 import base64
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
+from types import MappingProxyType
 from typing import Literal, TypeAlias, cast
 
 _STRIPE_TEST_PREFIX = "sk_test_cayu_vc_"
@@ -11,7 +13,6 @@ _VIRTUAL_VALUE_ENTROPY_BYTES = 24
 _VIRTUAL_VALUE_TOKEN_HEX_CHARS = _VIRTUAL_VALUE_ENTROPY_BYTES * 2
 _HEX_CHARS = frozenset("0123456789abcdef")
 
-HeaderRewriter = Callable[[str, Mapping[str, str]], dict[str, str]]
 CredentialKind: TypeAlias = Literal[
     "stripe_bearer", "opaque_bearer", "opaque_token", "opaque_x_api_key", "opaque_x_goog_api_key"
 ]
@@ -35,22 +36,72 @@ class PresentedCredential:
 
 
 @dataclass(frozen=True)
+class OutboundRequest:
+    """The request exactly as the broker will send it upstream.
+
+    ``headers`` are the broker's final wire headers (hop-by-hop headers removed,
+    ``Host`` and ``Accept-Encoding: identity`` set), so a credential kind that signs
+    the request covers what is actually sent. They are read-only."""
+
+    method: str
+    host: str
+    path: str
+    query: str
+    headers: Mapping[str, str]
+    body: bytes
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "headers", MappingProxyType(dict(self.headers)))
+
+
+@dataclass(frozen=True)
+class AppliedCredential:
+    """What a credential kind returns for one request.
+
+    ``headers`` are the upstream request's complete headers. ``secrets`` holds every
+    value response scrubbing must remove; it is never empty."""
+
+    headers: dict[str, str]
+    secrets: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.headers, dict) or not all(
+            isinstance(key, str) and isinstance(value, str) for key, value in self.headers.items()
+        ):
+            raise TypeError("AppliedCredential.headers must map strings to strings.")
+        if (
+            not isinstance(self.secrets, tuple)
+            or not self.secrets
+            or not all(isinstance(secret, str) and secret for secret in self.secrets)
+        ):
+            raise ValueError("AppliedCredential.secrets must hold at least one non-empty string.")
+
+
+# Says why a request of an accepted scheme can't be brokered, or None. It sees no secret
+# and runs before the secret is resolved.
+CredentialRefusal = Callable[[OutboundRequest], str | None]
+# Given the resolved secret, the outbound request and the broker's clock, returns the
+# request's complete headers and every value response scrubbing must remove.
+CredentialApplier = Callable[[str, OutboundRequest, datetime], AppliedCredential]
+
+
+def _refuse_nothing(request: OutboundRequest) -> str | None:
+    return None
+
+
+@dataclass(frozen=True)
 class CredentialKindDescriptor:
     """Virtual credential behavior for one provider/API credential shape."""
 
     credential_kind: str
     virtual_prefix: str
     accepted_authorization_schemes: tuple[AuthorizationScheme, ...]
-    header_rewriter: HeaderRewriter | None = None
+    apply: CredentialApplier
+    refuse: CredentialRefusal = _refuse_nothing
     test_mode_real_secret_prefixes: tuple[str, ...] = ()
     # The header the credential is presented and forwarded in; ``authorization`` uses
     # ``accepted_authorization_schemes``, an API key header carries the bare value.
     credential_header: str = "authorization"
-
-    def rewrite_headers(self, secret: str, headers: Mapping[str, str]) -> dict[str, str]:
-        if self.header_rewriter is None:
-            raise ValueError(f"Unsupported credential kind {self.credential_kind!r}.")
-        return self.header_rewriter(secret, headers)
 
     def accepts(self, presented: PresentedCredential) -> bool:
         if presented.header != self.credential_header:
@@ -81,22 +132,16 @@ def _without_header(headers: Mapping[str, str], name: str) -> dict[str, str]:
     return {key: value for key, value in headers.items() if key.lower() != lowered}
 
 
-def _authorization_rewriter(scheme: str) -> HeaderRewriter:
-    def rewrite(secret: str, headers: Mapping[str, str]) -> dict[str, str]:
-        rewritten = _without_header(headers, "authorization")
-        rewritten["Authorization"] = f"{scheme} {secret}"
-        return rewritten
+def _header_applier(header: str, prefix: str = "") -> CredentialApplier:
+    """Replace one header with the secret (after ``prefix``); the secret is the one value
+    to scrub."""
 
-    return rewrite
+    def apply(secret: str, request: OutboundRequest, now: datetime) -> AppliedCredential:
+        headers = _without_header(request.headers, header)
+        headers[header] = prefix + secret
+        return AppliedCredential(headers=headers, secrets=(secret,))
 
-
-def _api_key_header_rewriter(header: str) -> HeaderRewriter:
-    def rewrite(secret: str, headers: Mapping[str, str]) -> dict[str, str]:
-        rewritten = _without_header(headers, header)
-        rewritten[header] = secret
-        return rewritten
-
-    return rewrite
+    return apply
 
 
 def extract_presented_credential(headers: Mapping[str, str]) -> PresentedCredential | None:
@@ -155,33 +200,33 @@ SUPPORTED_CREDENTIAL_KINDS: dict[str, CredentialKindDescriptor] = {
         credential_kind="stripe_bearer",
         virtual_prefix=_STRIPE_TEST_PREFIX,
         accepted_authorization_schemes=("bearer", "basic"),
-        header_rewriter=_authorization_rewriter("Bearer"),
+        apply=_header_applier("Authorization", "Bearer "),
         test_mode_real_secret_prefixes=("sk_test_", "rk_test_"),
     ),
     "opaque_bearer": CredentialKindDescriptor(
         credential_kind="opaque_bearer",
         virtual_prefix=_GENERIC_PREFIX,
         accepted_authorization_schemes=("bearer",),
-        header_rewriter=_authorization_rewriter("Bearer"),
+        apply=_header_applier("Authorization", "Bearer "),
     ),
     "opaque_token": CredentialKindDescriptor(
         credential_kind="opaque_token",
         virtual_prefix=_GENERIC_PREFIX,
         accepted_authorization_schemes=("token",),
-        header_rewriter=_authorization_rewriter("token"),
+        apply=_header_applier("Authorization", "token "),
     ),
     "opaque_x_api_key": CredentialKindDescriptor(
         credential_kind="opaque_x_api_key",
         virtual_prefix=_GENERIC_PREFIX,
         accepted_authorization_schemes=(),
-        header_rewriter=_api_key_header_rewriter("x-api-key"),
+        apply=_header_applier("x-api-key"),
         credential_header="x-api-key",
     ),
     "opaque_x_goog_api_key": CredentialKindDescriptor(
         credential_kind="opaque_x_goog_api_key",
         virtual_prefix=_GENERIC_PREFIX,
         accepted_authorization_schemes=(),
-        header_rewriter=_api_key_header_rewriter("x-goog-api-key"),
+        apply=_header_applier("x-goog-api-key"),
         credential_header="x-goog-api-key",
     ),
 }

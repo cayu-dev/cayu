@@ -17,9 +17,11 @@ from tests.egress.test_broker_pipeline import (
     LATIN1_SECRET,
     REAL_SECRET,
     _destination_resolver,
+    _KindSpy,
     _mint,
     _non_ascii_secret_broker,
     _request,
+    _spied_kind,
     _stripe_example_policy,
 )
 
@@ -181,9 +183,33 @@ def test_streamed_scrubbing_redacts_a_secret_split_at_any_chunk_boundary(split: 
     payload = b"data: " + REAL_SECRET.encode() + b"\n\n"
     cut = len(b"data: ") + split
 
+    data = _streamed_data([payload[:cut], payload[cut:]])
+
+    assert data == b"data: " + REDACTED_SECRET.encode() + b"\n\n"
+
+
+def test_streamed_scrubbing_redacts_every_value_a_credential_kind_returns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key_id = "fake-key-id-0001"
+    session_part = "session-part-not-a-real-token"
+    _spied_kind(monkeypatch, _KindSpy(secrets=lambda secret: (secret, key_id, session_part)))
+    payload = f"data: {REAL_SECRET} {key_id} {session_part}\n\n".encode()
+    # Split inside the key id, so its bytes cross a chunk boundary.
+    cut = payload.index(key_id.encode()) + 4
+
+    data = _streamed_data([payload[:cut], payload[cut:]])
+
+    redacted = REDACTED_SECRET.encode()
+    assert data == b"data: " + b" ".join([redacted] * 3) + b"\n\n"
+
+
+def _streamed_data(chunks: list[bytes]) -> bytes:
+    """Stream ``chunks`` through a credentialed request and return the scrubbed body."""
+
     async def body() -> AsyncIterator[bytes]:
-        yield payload[:cut]
-        yield payload[cut:]
+        for chunk in chunks:
+            yield chunk
 
     async def run() -> list[tuple[str, object]]:
         broker, registry, _decisions = _broker(_StreamingOrigin(body).upstream())
@@ -205,8 +231,7 @@ def test_streamed_scrubbing_redacts_a_secret_split_at_any_chunk_boundary(split: 
 
     assert items[0][0] == "head"
     assert items[-1] == ("end", None)
-    data = b"".join(payload for kind, payload in items if kind == "data")  # type: ignore[misc]
-    assert data == b"data: " + REDACTED_SECRET.encode() + b"\n\n"
+    return b"".join(payload for kind, payload in items if kind == "data")  # type: ignore[misc]
 
 
 # Ends in U+00C3, whose Latin-1 byte is the lead byte of its UTF-8 form, so the
