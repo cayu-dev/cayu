@@ -205,6 +205,16 @@ def add_compound_parser(
         "list", help="Your Organization's missions.", description="Your Organization's missions."
     )
     listing.add_argument("--application", help="Only this Agent's missions.")
+    glance = actions.add_parser(
+        "at-a-glance",
+        help="Each mission's numbers at a glance.",
+        description=(
+            "Each of your Organization's missions, newest first, with the numbers Cayu Cloud's "
+            "pages show for it: where it stands, the changes it kept and those waiting for a "
+            "review, what its evaluations cost, and its seed's and current head's eval score."
+        ),
+    )
+    glance.add_argument("--application", help="Only this Agent's missions.")
     actions.add_parser(
         "status",
         help="One mission.",
@@ -403,9 +413,10 @@ def compound_command(
             return _answer(operation, client.request("GET", path))
         settings = _settings(arguments.setting)
         return _answer(operation, client.request("PUT", path, payload={"settings": settings}))
-    if action == "list":
+    if action in ("list", "at-a-glance"):
+        path = "/v1/compound/missions" if action == "list" else "/v1/compound/at-a-glance"
         query = None if application_id is None else {"application_id": application_id}
-        return _answer(action, client.request("GET", "/v1/compound/missions", query=query))
+        return _answer(action, client.request("GET", path, query=query))
     mission = _mission(arguments.mission_id)
     if action == "status":
         detail = client.request("GET", mission)

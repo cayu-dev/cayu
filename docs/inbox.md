@@ -691,7 +691,10 @@ $ cayu inbox approve inbox_... --remember
 ```
 
 `dismiss` takes recovery items, approvals and questions, as described above.
-`acknowledge` takes notices.
+`acknowledge` takes notices. On a Cayu Cloud Agent (`--application`),
+`acknowledge --idempotency-key KEY` (1 to 128 characters) sends the acknowledgement under
+your key, so sending it again with the same key acts once; without one each command
+chooses a fresh key. The local inbox takes no key and refuses the option.
 `answer` answers a question with TEXT, or with `--option N`, the question's choice
 number N as `show` numbers them (from 1). It goes through the same settle and
 human-review flow as `approve`, is recorded with you as its decider, and locally

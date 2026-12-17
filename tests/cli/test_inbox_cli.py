@@ -580,6 +580,76 @@ def _cloud_cli(monkeypatch, routes) -> _Cloud:
     return cloud
 
 
+_NOTICE = {**_PENDING, "kind": "notice", "decisions": ["acknowledge"]}
+_ACKNOWLEDGED = {
+    **_SETTLED,
+    "item": {
+        **_SETTLED["item"],
+        "kind": "notice",
+        "settlement": {"decision": "acknowledge", "decided_by": {"subject": "user_1"}},
+    },
+}
+
+
+def test_a_cloud_acknowledgement_is_sent_under_the_callers_idempotency_key(
+    monkeypatch, capsys
+) -> None:
+    routes = {
+        ("GET", "/inbox_a"): {**_STATE, "kind": "notice", "item": _NOTICE},
+        ("POST", "/inbox_a/settle"): _ACKNOWLEDGED,
+    }
+    acknowledge = ["inbox", "acknowledge", "inbox_a", "--application", "bugs", "--json"]
+
+    cloud = _cloud_cli(monkeypatch, routes)
+    assert main([*acknowledge, "--reason", "Seen.", "--idempotency-key", "ack-1"]) == 0
+    assert _json(capsys)["decision"] == "acknowledge"
+    assert cloud.calls[-1] == (
+        "POST",
+        "/v1/applications/bugs/inbox/inbox_a/settle",
+        {"payload": {"decision": "acknowledge", "reason": "Seen."}, "idempotency_key": "ack-1"},
+    )
+
+    # Without one, each acknowledgement gets a fresh key, as before.
+    cloud = _cloud_cli(monkeypatch, routes)
+    assert main(acknowledge) == 0
+    assert main(acknowledge) == 0
+    capsys.readouterr()
+    first, second = (call[2]["idempotency_key"] for call in cloud.calls if call[0] == "POST")
+    assert first != second and len(first) >= 24
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        (["--idempotency-key", "ack-1"], "applies to a Cayu Cloud Agent"),
+        (["--application", "bugs", "--idempotency-key", ""], "1 to 128 characters"),
+        (["--application", "bugs", "--idempotency-key", "k" * 129], "1 to 128 characters"),
+        (["--application", "bugs", "--idempotency-key", "ack-42 "], "printable ASCII"),
+        (["--application", "bugs", "--idempotency-key", "ack\n42"], "printable ASCII"),
+        (["--application", "bugs", "--idempotency-key", "cl\u00e9"], "printable ASCII"),
+    ],
+)
+def test_an_idempotency_key_is_refused_locally_or_outside_clouds_bound(
+    monkeypatch, capsys, arguments, message
+) -> None:
+    cloud = _cloud_cli(monkeypatch, {})
+
+    assert main(["inbox", "acknowledge", "inbox_a", *arguments, "--json"]) == 1
+    error = _json(capsys)["error"]
+    assert error["code"] == "invalid_input" and message in error["message"]
+    assert cloud.calls == []
+
+
+def test_only_acknowledge_takes_an_idempotency_key(capsys) -> None:
+    with pytest.raises(SystemExit) as raised:
+        main(["inbox", "acknowledge", "--help"])
+    assert raised.value.code == 0
+    assert "--idempotency-key KEY" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as raised:
+        main(["inbox", "dismiss", "inbox_a", "--reason", "x", "--idempotency-key", "k"])
+    assert raised.value.code == 2
+
+
 def test_an_agent_without_reviews_is_decided_without_a_reference_unless_it_has_a_policy(
     monkeypatch, capsys
 ) -> None:

@@ -45,6 +45,8 @@ CLI_SCHEMA_VERSION = "1"
 #: The purpose `ToolArgumentReview` accepts unless it is configured otherwise.
 _DEFAULT_PURPOSE = "approvals"
 _REASON_MAX_CHARS = 4096
+#: The longest Idempotency-Key Cayu Cloud's inbox settle route takes.
+_IDEMPOTENCY_KEY_MAX_CHARS = 128
 _CELL_MAX_CHARS = 60
 _DISMISSABLE = frozenset({"recovery", "approval", "question"})
 #: The Runtime's bound on one inbox page, and the page --cursor alone reads.
@@ -231,6 +233,15 @@ def add_inbox_parser(subparsers: Any) -> None:
     acknowledge.add_argument(
         "--reason",
         help=f"Why, recorded with the acknowledgement (at most {_REASON_MAX_CHARS} characters).",
+    )
+    acknowledge.add_argument(
+        "--idempotency-key",
+        metavar="KEY",
+        help=(
+            "With --application: send the acknowledgement under this key (1 to "
+            f"{_IDEMPOTENCY_KEY_MAX_CHARS} characters), so sending it again with the same key "
+            "acts once. Without one a fresh key is chosen."
+        ),
     )
     _add_target_options(acknowledge)
 
@@ -501,6 +512,25 @@ async def _run(args: argparse.Namespace) -> int:
             _check_reason(reason)
         if args.application is not None and args.reviewer is not None:
             raise ValueError("--reviewer applies to the local inbox; a Cloud Agent records you.")
+        idempotency_key = getattr(args, "idempotency_key", None)
+        if idempotency_key is not None:
+            if args.application is None:
+                raise ValueError(
+                    "--idempotency-key applies to a Cayu Cloud Agent (--application); "
+                    "the local inbox takes no key."
+                )
+            if not 1 <= len(idempotency_key) <= _IDEMPOTENCY_KEY_MAX_CHARS:
+                raise ValueError(
+                    f"--idempotency-key must be 1 to {_IDEMPOTENCY_KEY_MAX_CHARS} characters."
+                )
+            if (
+                not idempotency_key.isascii()
+                or not idempotency_key.isprintable()
+                or idempotency_key != idempotency_key.strip()
+            ):
+                raise ValueError(
+                    "--idempotency-key must be printable ASCII without surrounding whitespace."
+                )
         if args.as_subject is not None and (
             args.application is not None or args.reviewer is not None
         ):
@@ -549,7 +579,12 @@ async def _inbox(
 
         client = cloud_client(context=args.context, timeout_seconds=args.timeout_seconds)
         application_id = await asyncio.to_thread(resolve_application_id, client, args.application)
-        yield CloudInbox(client, application_id)
+        given = getattr(args, "idempotency_key", None)
+        yield (
+            CloudInbox(client, application_id)
+            if given is None
+            else CloudInbox(client, application_id, idempotency_key=lambda: given)
+        )
         return
     project = resolve_project(args.target, command=command)
     with project_context(project.root):

@@ -84,6 +84,7 @@ def test_help_lists_every_mission_command(capsys: pytest.CaptureFixture[str]) ->
         "evaluation",
         "approve-plan",
         "list",
+        "at-a-glance",
         "status",
         "watch",
         "steer",
@@ -839,6 +840,12 @@ def test_reads_send_their_paging_and_need_no_organization_check(
             ("GET", f"{_MISSIONS}?application_id=month-end-close"): httpx.Response(
                 200, json={"items": [{"mission_id": "mis_1"}]}
             ),
+            ("GET", "/v1/compound/at-a-glance"): httpx.Response(
+                200, json={"items": [{"mission_id": "mis_1", "kept_changes": 2}]}
+            ),
+            ("GET", "/v1/compound/at-a-glance?application_id=month-end-close"): httpx.Response(
+                200, json={"items": [{"mission_id": "mis_1", "kept_changes": 2}]}
+            ),
             ("GET", "/v1/compound/agents/month-end-close/readiness"): httpx.Response(
                 200, json={"ready": True}
             ),
@@ -854,6 +861,8 @@ def test_reads_send_their_paging_and_need_no_organization_check(
 
     for arguments, operation in (
         (["list", "--application", "month-end-close"], "compound.list"),
+        (["at-a-glance"], "compound.at-a-glance"),
+        (["at-a-glance", "--application", "month-end-close"], "compound.at-a-glance"),
         (["readiness", "--application", "month-end-close"], "compound.readiness"),
         (
             ["candidates", "list", "mis_1", "--offset", "10", "--limit", "5"],
@@ -866,6 +875,27 @@ def test_reads_send_their_paging_and_need_no_organization_check(
         assert (code, output["operation"]) == (0, operation), output
         assert "organization" not in output
     assert all(request.url.path != _ME for request in fake.requests)
+
+
+def test_at_a_glance_prints_clouds_rows_and_a_cloud_without_the_route_exits_2(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rows = {"items": [{"mission_id": "mis_1", "kept_changes": 2, "seed_validation": None}]}
+    answers = [
+        httpx.Response(200, json=rows),
+        httpx.Response(404, json={"detail": "Not Found"}),
+    ]
+    cloud({("GET", "/v1/compound/at-a-glance"): lambda _request: answers.pop(0)})
+
+    code, output = _run(["at-a-glance"], capsys)
+
+    assert code == 0, output
+    assert output["result"] == rows
+
+    code, output = _run(["at-a-glance"], capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == "api_request_rejected", output
 
 
 def test_evaluation_set_replaces_the_settings_and_refuses_a_repeated_name(

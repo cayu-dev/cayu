@@ -5340,6 +5340,7 @@ them from the CLI, with a developer or Organization administrator's login.
 cayu cloud compound readiness --application my-agent
 cayu cloud compound start --application my-agent --brief brief.json --budget budget.json
 cayu cloud compound status MISSION_ID
+cayu cloud compound at-a-glance --application my-agent
 cayu cloud compound approve-plan MISSION_ID --plan PLAN_FINGERPRINT
 cayu cloud compound watch MISSION_ID
 cayu cloud compound requests list MISSION_ID
@@ -5401,6 +5402,12 @@ cayu cloud compound changes pull MISSION_ID CHANGE_ID
   directive, `pause` and `resume` take an optional `--reason`, and `stop` ends the mission
   for good. `requests list` and `requests answer` read and answer what it asks; `--message`
   or `--message-file` gives the text.
+- **Every mission at a glance.** `at-a-glance` lists the Organization's missions, newest
+  first, or with `--application` one Agent's, each with the numbers Cayu Cloud's pages show
+  for it: where it stands, the changes it kept and those waiting for a review, what its
+  evaluations cost, and its seed's and current head's eval score (`seed_validation`,
+  `current_head_validation`), each null where Compound doesn't say. A Cloud without this
+  route answers `404`, which exits `2` like any other refusal.
 - **A failing root.** A running mission whose root's turns fail (its model calls never
   complete, its provider refuses them, or a limit stops a turn before its first step) stays
   `running` and tries again after a backoff. Its `hosted.root_failure` says why: the last
