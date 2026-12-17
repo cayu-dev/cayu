@@ -213,7 +213,7 @@ async def _drive_real_docker_cutover() -> dict[str, object]:
             VirtualCredentialSpec(
                 env_name="OLD_TOKEN",
                 secret=SecretRef(name="old"),
-                destination=_OLD_HOST,
+                destinations=(_OLD_HOST,),
                 policy_name="old-policy",
             ),
         ),
@@ -231,7 +231,7 @@ async def _drive_real_docker_cutover() -> dict[str, object]:
             VirtualCredentialSpec(
                 env_name="NEW_TOKEN",
                 secret=SecretRef(name="new"),
-                destination=_NEW_HOST,
+                destinations=(_NEW_HOST,),
                 policy_name="new-policy",
             ),
         ),
@@ -457,7 +457,7 @@ def test_public_resume_rotates_the_runtime_retained_docker_allocation() -> None:
                 VirtualCredentialSpec(
                     env_name="OLD_TOKEN",
                     secret=SecretRef(name="old"),
-                    destination=_OLD_HOST,
+                    destinations=(_OLD_HOST,),
                     policy_name="old-policy",
                 ),
             ),
@@ -475,7 +475,7 @@ def test_public_resume_rotates_the_runtime_retained_docker_allocation() -> None:
                 VirtualCredentialSpec(
                     env_name="NEW_TOKEN",
                     secret=SecretRef(name="new"),
-                    destination=_NEW_HOST,
+                    destinations=(_NEW_HOST,),
                     policy_name="new-policy",
                 ),
             ),

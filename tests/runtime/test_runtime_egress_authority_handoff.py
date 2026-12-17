@@ -121,7 +121,7 @@ def _factory(
             VirtualCredentialSpec(
                 env_name="HANDOFF_TOKEN",
                 secret=SecretRef(name="handoff_secret"),
-                destination="api.example.com",
+                destinations=("api.example.com",),
                 policy_name=_POLICY,
             )
         ],

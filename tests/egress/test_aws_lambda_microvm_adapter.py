@@ -456,7 +456,7 @@ def _broker_and_grant(
         session_id=session_id,
         env_name="INTERNAL_TOKEN",
         secret=SecretRef(name="token"),
-        destination="receiver.internal",
+        destinations=("receiver.internal",),
         credential_kind="opaque_bearer",
         policy_name="internal",
     )

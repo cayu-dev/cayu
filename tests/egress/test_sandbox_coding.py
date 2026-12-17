@@ -45,7 +45,7 @@ _POLICY = {
 _CREDENTIAL = VirtualCredentialSpec(
     env_name="RECEIVER_TOKEN",
     secret=SecretRef(name="receiver"),
-    destination="receiver.example",
+    destinations=("receiver.example",),
     policy_name="receiver",
 )
 

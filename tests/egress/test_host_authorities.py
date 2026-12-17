@@ -74,7 +74,7 @@ def test_captured_request_hides_malformed_host_from_bounded_diagnostics() -> Non
             lambda host: VirtualCredentialSpec(
                 env_name="API_KEY",
                 secret=SecretRef(name="api_key"),
-                destination=host,
+                destinations=(host,),
                 policy_name="provider",
             ),
             id="credential-spec",
@@ -84,7 +84,7 @@ def test_captured_request_hides_malformed_host_from_bounded_diagnostics() -> Non
                 session_id="session",
                 env_name="API_KEY",
                 secret=SecretRef(name="api_key"),
-                destination=host,
+                destinations=(host,),
                 credential_kind="opaque_bearer",
                 policy_name="provider",
             ),
@@ -113,14 +113,14 @@ def test_virtual_egress_host_boundaries_share_canonical_case_and_trailing_dot() 
     spec = VirtualCredentialSpec(
         env_name="API_KEY",
         secret=SecretRef(name="api_key"),
-        destination=raw_host,
+        destinations=(raw_host,),
         policy_name="provider",
     )
     grant = VirtualCredentialRegistry().mint(
         session_id="session",
         env_name="API_KEY",
         secret=SecretRef(name="api_key"),
-        destination=raw_host,
+        destinations=(raw_host,),
         credential_kind="opaque_bearer",
         policy_name="provider",
     )
@@ -128,6 +128,6 @@ def test_virtual_egress_host_boundaries_share_canonical_case_and_trailing_dot() 
     assert request.host == "api.example.com"
     assert policy_request.host == "api.example.com"
     assert policy.allowed_hosts == frozenset({"api.example.com"})
-    assert spec.destination == "api.example.com"
-    assert grant.destination == "api.example.com"
+    assert spec.destinations == ("api.example.com",)
+    assert grant.destinations == frozenset({"api.example.com"})
     assert policy.authorize(policy_request).allowed is True

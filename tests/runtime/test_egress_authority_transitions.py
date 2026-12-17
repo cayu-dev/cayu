@@ -243,7 +243,7 @@ def _cutover_material(authorized):
         session_id=authorized.session_id,
         env_name="TARGET_TOKEN",
         secret=SecretRef(name="target"),
-        destination="api.example.com",
+        destinations=("api.example.com",),
         credential_kind="stripe_bearer",
         policy_name="provider",
     )

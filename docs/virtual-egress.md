@@ -327,6 +327,13 @@ Credential `env_name` values must be unique. Duplicate names are rejected at
 factory construction so the sandbox cannot receive one virtual value while the
 broker minted several ambiguous grants.
 
+A credential's `destinations` are the exact hosts it may be presented to, one
+or more: an API spread across hosts (per service or per region) takes one
+credential for all of them. The broker admits CONNECT and requests to any of
+them, and the durable authority records one binding per host. There is no
+suffix or wildcard form, because a provider's shared domain can include hosts
+that its other customers control.
+
 Credential destinations and policy hosts are bare hostnames, not URL or
 authority strings. Cayu canonicalizes case and a trailing DNS dot consistently
 across configuration, capture, policy, DNS, TLS SNI, and the HTTP `Host` header.
@@ -374,7 +381,7 @@ factory = VirtualEgressEnvironmentFactory(
     credentials=[VirtualCredentialSpec(
         env_name="STRIPE_SECRET_KEY",
         secret=SecretRef(name="stripe_test_key"),
-        destination="api.stripe.com",
+        destinations=["api.stripe.com"],
         policy_name="stripe-example",
     )],
     runner_kind="docker",                      # explicit trusted container selection
@@ -1258,6 +1265,7 @@ credentialless records have a null `grant_id`. They are emitted best-effort from
 or reorder around terminal session events; the enforcement decision itself is
 still synchronous inside the broker. Payloads carry grant id, destination,
 method, path, policy name, and decision/status.
+The grant events carry the grant's `destinations`, sorted.
 
 ## Scope: what virtual egress does and does not cover
 

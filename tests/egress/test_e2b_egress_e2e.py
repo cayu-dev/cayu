@@ -356,7 +356,7 @@ async def _drive_authority_cutover(ca_path: Path) -> dict[str, object]:
         session_id="e2b-egress-cutover-e2e",
         env_name="OLD_TOKEN",
         secret=SecretRef(name="old"),
-        destination=old_host,
+        destinations=(old_host,),
         credential_kind="stripe_bearer",
         policy_name=old_policy.name,
     )
@@ -365,7 +365,7 @@ async def _drive_authority_cutover(ca_path: Path) -> dict[str, object]:
         session_id="e2b-egress-cutover-e2e",
         env_name="NEW_TOKEN",
         secret=SecretRef(name="new"),
-        destination=new_host,
+        destinations=(new_host,),
         credential_kind="stripe_bearer",
         policy_name=new_policy.name,
     )
@@ -671,7 +671,7 @@ def test_public_resume_rotates_the_runtime_retained_e2b_sandbox() -> None:
                 VirtualCredentialSpec(
                     env_name="OLD_TOKEN",
                     secret=SecretRef(name="old"),
-                    destination=old_host,
+                    destinations=(old_host,),
                     policy_name=old_policy.name,
                 ),
             ),
@@ -690,7 +690,7 @@ def test_public_resume_rotates_the_runtime_retained_e2b_sandbox() -> None:
                 VirtualCredentialSpec(
                     env_name="NEW_TOKEN",
                     secret=SecretRef(name="new"),
-                    destination=new_host,
+                    destinations=(new_host,),
                     policy_name=new_policy.name,
                 ),
             ),

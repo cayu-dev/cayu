@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import io
 import os
 import stat
@@ -809,7 +810,7 @@ def _credential_spec() -> VirtualCredentialSpec:
     return VirtualCredentialSpec(
         env_name="STRIPE_SECRET_KEY",
         secret=SecretRef(name="stripe_test_key"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         policy_name=POLICY_NAME,
     )
 
@@ -1387,6 +1388,93 @@ def test_factory_propagates_overlay_secret_authority_through_managed_handle(
         expected_present,
         expected_present,
     )
+
+
+# The authority fingerprint of `_virtual_factory()` with its single-host credential,
+# recorded when a credential was bound to exactly one host. A single-host spec must
+# keep it, so no stored session needs its egress authority adopted again.
+_SINGLE_HOST_AUTHORITY_FINGERPRINT = (
+    "1d99236be6437c6a3e7e557b8e3186d47f852592cc260f823648ea697e1e6a1d"
+)
+
+
+def test_single_host_credential_keeps_its_authority_fingerprint() -> None:
+    identity = _virtual_factory(adapter=_RecordingAdapter("fake")).egress_authority_identity
+
+    assert identity.fingerprint == _SINGLE_HOST_AUTHORITY_FINGERPRINT
+    assert [(binding.destination, binding.credential_kind) for binding in identity.bindings] == [
+        ("api.stripe.com", "stripe_bearer")
+    ]
+
+
+def test_multi_host_credential_binds_each_host_and_reports_them() -> None:
+    hosts = ("files.stripe.com", "api.stripe.com")
+    policy = HttpEgressPolicy(
+        name=POLICY_NAME,
+        allowed_hosts=hosts,
+        allowed_endpoints=[("POST", "/v1/customers")],
+    )
+    spec = dataclasses.replace(_credential_spec(), destinations=hosts)
+    events: list[Event] = []
+
+    async def emitter(event: Event) -> Event:
+        events.append(event)
+        return event
+
+    adapter = _RecordingAdapter("fake")
+    factory = _virtual_factory(
+        adapter=adapter,
+        policies={POLICY_NAME: policy},
+        credentials=[spec],
+        event_emitter=emitter,
+    )
+    single_host = _virtual_factory(
+        adapter=_RecordingAdapter("fake"),
+        policies={POLICY_NAME: policy},
+        credentials=[dataclasses.replace(spec, destinations=("api.stripe.com",))],
+    ).egress_authority_identity
+
+    async def run() -> tuple[tuple[str, ...], frozenset[str]]:
+        result = await factory.create(
+            EnvironmentFactoryRequest(
+                session_id="sess_multi_host",
+                agent_name="agent",
+                environment_name="egress-env",
+            )
+        )
+        runner = result.environment.runner
+        assert runner is not None
+        try:
+            return (
+                adapter.captured["runner_request"].egress_destinations,
+                adapter.captured["grant"].destinations,
+            )
+        finally:
+            await runner.close()
+
+    egress_destinations, grant_destinations = asyncio.run(run())
+
+    identity = factory.egress_authority_identity
+    assert [binding.destination for binding in identity.bindings] == [
+        "api.stripe.com",
+        "files.stripe.com",
+    ]
+    assert {
+        (binding.policy_name, binding.credential_kind, binding.credential_authority_fingerprint)
+        for binding in identity.bindings
+    } == {
+        (
+            single_host.bindings[0].policy_name,
+            single_host.bindings[0].credential_kind,
+            single_host.bindings[0].credential_authority_fingerprint,
+        )
+    }
+    assert identity.bindings[0] == single_host.bindings[0]
+    assert egress_destinations == ("api.stripe.com", "files.stripe.com")
+    assert grant_destinations == frozenset(hosts)
+    minted = [event for event in events if event.type == EventType.EGRESS_GRANT_MINTED]
+    assert minted and minted[0].payload["destinations"] == ["api.stripe.com", "files.stripe.com"]
+    assert "destination" not in minted[0].payload
 
 
 def test_egress_wrapped_runner_failure_preserves_backend_identity() -> None:
@@ -1994,13 +2082,13 @@ def test_factory_rejects_duplicate_credential_env_names() -> None:
                 VirtualCredentialSpec(
                     env_name="STRIPE_SECRET_KEY",
                     secret=SecretRef(name="stripe_test_key"),
-                    destination="api.stripe.com",
+                    destinations=("api.stripe.com",),
                     policy_name=POLICY_NAME,
                 ),
                 VirtualCredentialSpec(
                     env_name="STRIPE_SECRET_KEY",
                     secret=SecretRef(name="stripe_test_key"),
-                    destination="api.stripe.com",
+                    destinations=("api.stripe.com",),
                     policy_name=POLICY_NAME,
                 ),
             ],
@@ -2124,7 +2212,7 @@ def test_virtual_credential_spec_rejects_unsupported_credential_kind() -> None:
         VirtualCredentialSpec(
             env_name="API_KEY",
             secret=SecretRef(name="api_key"),
-            destination="api.example.com",
+            destinations=("api.example.com",),
             policy_name=POLICY_NAME,
             credential_kind=credential_kind,
         )
@@ -8679,7 +8767,7 @@ def test_revocation_emission_retry_does_not_duplicate_partially_emitted_grants()
         VirtualCredentialSpec(
             env_name=f"STRIPE_SECRET_KEY_{index}",
             secret=SecretRef(name=secret_name),
-            destination="api.stripe.com",
+            destinations=("api.stripe.com",),
             policy_name=POLICY_NAME,
         )
         for index, secret_name in enumerate(secret_names, start=1)

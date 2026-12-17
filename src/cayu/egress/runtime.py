@@ -100,7 +100,8 @@ from cayu.egress.credential_kinds import (
     uses_virtual_credential_namespace,
     validate_credential_kind,
 )
-from cayu.egress.destinations import normalize_egress_hostname, validate_approved_destinations
+from cayu.egress.destinations import validate_approved_destinations
+from cayu.egress.grants import _normalize_credential_destinations
 from cayu.egress.transitions import (
     _EGRESS_AUTHORITY_PARKED_OUTCOME,
     EgressAuthorityAdoptionHandler,
@@ -260,7 +261,10 @@ class VirtualCredentialSpec:
 
     env_name: str
     secret: SecretRef
-    destination: str
+    # The exact hosts the credential may be presented to: normalized, deduplicated
+    # and sorted. No suffix or wildcard: a provider's shared domain can include
+    # hosts that other customers of the provider control.
+    destinations: tuple[str, ...]
     policy_name: str
     credential_kind: CredentialKind = "stripe_bearer"
     ttl_seconds: float | None = None
@@ -268,8 +272,12 @@ class VirtualCredentialSpec:
     def __post_init__(self) -> None:
         object.__setattr__(
             self,
-            "destination",
-            normalize_egress_hostname(self.destination, field_name="destination"),
+            "destinations",
+            tuple(
+                sorted(
+                    _normalize_credential_destinations(self.destinations, field_name="destinations")
+                )
+            ),
         )
         object.__setattr__(self, "credential_kind", validate_credential_kind(self.credential_kind))
 
@@ -817,8 +825,10 @@ class VirtualEgressEnvironmentFactory(EnvironmentFactory):
             policies=self._policies,
             bindings=(
                 *(
+                    # One binding per host, so a single-host credential keeps
+                    # the binding, and the fingerprint, it always had.
                     EgressAuthorityBindingIdentity(
-                        destination=spec.destination,
+                        destination=destination,
                         policy_name=spec.policy_name,
                         credential_kind=spec.credential_kind,
                         credential_authority_fingerprint=(
@@ -826,6 +836,7 @@ class VirtualEgressEnvironmentFactory(EnvironmentFactory):
                         ),
                     )
                     for spec in self._credentials
+                    for destination in spec.destinations
                 ),
                 *(
                     EgressAuthorityBindingIdentity(
@@ -961,7 +972,7 @@ class VirtualEgressEnvironmentFactory(EnvironmentFactory):
                 session_id=authorized.session_id,
                 env_name=spec.env_name,
                 secret=spec.secret,
-                destination=spec.destination,
+                destinations=spec.destinations,
                 credential_kind=spec.credential_kind,
                 policy_name=spec.policy_name,
                 ttl_seconds=spec.ttl_seconds,
@@ -1129,7 +1140,7 @@ class VirtualEgressEnvironmentFactory(EnvironmentFactory):
                 session_id=session_id,
                 env_name=spec.env_name,
                 secret=spec.secret,
-                destination=spec.destination,
+                destinations=spec.destinations,
                 credential_kind=spec.credential_kind,
                 policy_name=spec.policy_name,
                 ttl_seconds=spec.ttl_seconds,
@@ -1462,7 +1473,7 @@ class VirtualEgressEnvironmentFactory(EnvironmentFactory):
                 session_id=request.session_id,
                 env_name=spec.env_name,
                 secret=spec.secret,
-                destination=spec.destination,
+                destinations=spec.destinations,
                 credential_kind=spec.credential_kind,
                 policy_name=spec.policy_name,
                 ttl_seconds=spec.ttl_seconds,
@@ -5957,7 +5968,7 @@ class _EgressTeardownBinding(WorkspaceBinding):
 def _grant_payload(grant: VirtualCredentialGrant) -> dict[str, Any]:
     return {
         "grant_id": grant.grant_id,
-        "destination": grant.destination,
+        "destinations": sorted(grant.destinations),
         "credential_kind": grant.credential_kind,
         "policy_name": grant.policy_name,
         "env_name": grant.env_name,
@@ -6055,7 +6066,7 @@ def _ordered_destinations(
     return tuple(
         dict.fromkeys(
             [
-                *(grant.destination for grant in grants),
+                *(host for grant in grants for host in sorted(grant.destinations)),
                 *(destination.destination for destination in approved_destinations),
             ]
         )

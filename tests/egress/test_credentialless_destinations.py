@@ -530,7 +530,7 @@ def test_factory_supports_mixed_credentialed_and_credentialless_destinations() -
             VirtualCredentialSpec(
                 env_name="API_KEY",
                 secret=SecretRef(name="api_key"),
-                destination="api.example.com",
+                destinations=("api.example.com",),
                 policy_name="private-api",
                 credential_kind="opaque_bearer",
             )

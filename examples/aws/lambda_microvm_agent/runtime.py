@@ -107,7 +107,7 @@ def build_runtime(
             VirtualCredentialSpec(
                 env_name=INTERNAL_SERVICE_TOKEN,
                 secret=SecretRef(name="internal_service_token"),
-                destination=config.internal_service_host,
+                destinations=(config.internal_service_host,),
                 policy_name=INTERNAL_SERVICE_POLICY,
                 credential_kind="opaque_bearer",
             )

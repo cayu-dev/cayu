@@ -174,7 +174,7 @@ async def drive_adversarial_egress_contract(
             VirtualCredentialSpec(
                 env_name="STRIPE_SECRET_KEY",
                 secret=SecretRef(name="stripe"),
-                destination="api.stripe.com",
+                destinations=("api.stripe.com",),
                 policy_name="stripe",
             )
         ],

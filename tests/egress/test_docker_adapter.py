@@ -378,7 +378,7 @@ def _broker_with_grant() -> tuple[
         session_id="sess_1",
         env_name="STRIPE_SECRET_KEY",
         secret=SecretRef(name="stripe_test_key"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         credential_kind="stripe_bearer",
         policy_name="provider-example",
     )
@@ -566,7 +566,7 @@ def test_prepare_names_are_unique_across_sessions() -> None:
                 session_id="same-id",
                 env_name="STRIPE_SECRET_KEY",
                 secret=SecretRef(name="stripe_test_key"),
-                destination="api.stripe.com",
+                destinations=("api.stripe.com",),
                 credential_kind="stripe_bearer",
                 policy_name="stripe-example",
             )
@@ -661,7 +661,7 @@ def test_teardown_revokes_all_grants_before_waiting_on_active_lease() -> None:
             session_id="sess_1",
             env_name="OTHER_KEY",
             secret=SecretRef(name="other_key"),
-            destination="api.example.com",
+            destinations=("api.example.com",),
             credential_kind="opaque_bearer",
         )
         first_lease = registry.acquire(first.presented_value)

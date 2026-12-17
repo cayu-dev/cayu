@@ -121,7 +121,7 @@ def _app(
             VirtualCredentialSpec(
                 env_name="STRIPE_SECRET_KEY",
                 secret=SecretRef(name="stripe_test_key"),
-                destination="api.stripe.com",
+                destinations=("api.stripe.com",),
                 policy_name=_POLICY,
             )
         ],
@@ -174,7 +174,7 @@ def test_steps_share_one_egress_sandbox_and_its_grants_are_audited_on_the_run(tm
     assert prepared["session_id"].startswith("run-egress.shared-")
     (grant,) = prepared["grants"]
     assert grant.env_name == "STRIPE_SECRET_KEY"
-    assert grant.destination == "api.stripe.com"
+    assert grant.destinations == frozenset({"api.stripe.com"})
     assert len(adapter.runners) == 1
     assert _REAL_SECRET not in str(adapter.overlays)
     # The planner ending didn't revoke the grant or tear the sandbox down;

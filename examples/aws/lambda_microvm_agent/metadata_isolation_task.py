@@ -317,7 +317,7 @@ async def _prepare_virtual_credential_boundary(
         session_id=session_id,
         env_name=INTERNAL_SERVICE_TOKEN,
         secret=SecretRef(name="internal_service_token"),
-        destination=INTERNAL_SERVICE_HOST,
+        destinations=(INTERNAL_SERVICE_HOST,),
         credential_kind="opaque_bearer",
         policy_name=INTERNAL_SERVICE_POLICY,
     )

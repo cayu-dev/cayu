@@ -9,6 +9,7 @@ from cayu.egress import (
     VirtualCredentialError,
     VirtualCredentialGrant,
     VirtualCredentialRegistry,
+    VirtualCredentialSpec,
 )
 from cayu.vaults import SecretRef
 
@@ -40,14 +41,14 @@ def test_mint_produces_stripe_shaped_virtual_value() -> None:
         session_id="sess_1",
         env_name="STRIPE_SECRET_KEY",
         secret=SecretRef(name="stripe_test_key"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         credential_kind="stripe_bearer",
         policy_name="provider-example",
     )
 
     assert grant.presented_value.startswith("sk_test_cayu_vc_")
     assert grant.env_name == "STRIPE_SECRET_KEY"
-    assert grant.destination == "api.stripe.com"
+    assert grant.destinations == frozenset({"api.stripe.com"})
     assert grant.policy_name == "provider-example"
 
 
@@ -58,7 +59,7 @@ def test_grant_holds_only_a_secret_ref_never_a_value() -> None:
         session_id="sess_1",
         env_name="STRIPE_SECRET_KEY",
         secret=SecretRef(name="stripe_test_key"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         credential_kind="stripe_bearer",
     )
 
@@ -78,7 +79,7 @@ def test_generic_kind_uses_generic_prefix() -> None:
         session_id="sess_1",
         env_name="API_KEY",
         secret=SecretRef(name="generic_key"),
-        destination="api.example.com",
+        destinations=("api.example.com",),
         credential_kind="opaque_bearer",
     )
 
@@ -92,7 +93,7 @@ def test_opaque_token_kind_uses_generic_prefix() -> None:
         session_id="sess_1",
         env_name="GH_TOKEN",
         secret=SecretRef(name="github_token"),
-        destination="api.github.com",
+        destinations=("api.github.com",),
         credential_kind="opaque_token",
     )
 
@@ -107,7 +108,7 @@ def test_unsupported_kind_is_rejected() -> None:
             session_id="sess_1",
             env_name="API_KEY",
             secret=SecretRef(name="generic_key"),
-            destination="api.example.com",
+            destinations=("api.example.com",),
             credential_kind="mystery_kind",
         )
 
@@ -118,7 +119,7 @@ def test_lookup_returns_live_grant() -> None:
         session_id="sess_1",
         env_name="STRIPE_SECRET_KEY",
         secret=SecretRef(name="stripe_test_key"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         credential_kind="stripe_bearer",
     )
 
@@ -140,7 +141,7 @@ def test_expired_credential_is_rejected() -> None:
         session_id="sess_1",
         env_name="STRIPE_SECRET_KEY",
         secret=SecretRef(name="stripe_test_key"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         credential_kind="stripe_bearer",
         ttl_seconds=60,
     )
@@ -158,7 +159,7 @@ def test_active_grants_excludes_expired_grants() -> None:
         session_id="sess_1",
         env_name="STRIPE_SECRET_KEY",
         secret=SecretRef(name="stripe_test_key"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         credential_kind="stripe_bearer",
         ttl_seconds=60,
     )
@@ -175,7 +176,7 @@ def test_revoke_rejects_further_use() -> None:
         session_id="sess_1",
         env_name="STRIPE_SECRET_KEY",
         secret=SecretRef(name="stripe_test_key"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         credential_kind="stripe_bearer",
     )
 
@@ -192,7 +193,7 @@ def test_revoke_and_wait_marks_active_lease_revoked_before_waiting() -> None:
             session_id="sess_1",
             env_name="STRIPE_SECRET_KEY",
             secret=SecretRef(name="stripe_test_key"),
-            destination="api.stripe.com",
+            destinations=("api.stripe.com",),
             credential_kind="stripe_bearer",
         )
         lease = registry.acquire(grant.presented_value)
@@ -217,14 +218,14 @@ def test_revoke_session_and_wait_revokes_all_grants_before_waiting() -> None:
             session_id="sess_1",
             env_name="STRIPE_SECRET_KEY",
             secret=SecretRef(name="stripe_test_key"),
-            destination="api.stripe.com",
+            destinations=("api.stripe.com",),
             credential_kind="stripe_bearer",
         )
         second = registry.mint(
             session_id="sess_1",
             env_name="OTHER_KEY",
             secret=SecretRef(name="other_key"),
-            destination="api.example.com",
+            destinations=("api.example.com",),
             credential_kind="opaque_bearer",
         )
         first_lease = registry.acquire(first.presented_value)
@@ -250,7 +251,7 @@ def test_revoked_grant_cannot_be_bound_again() -> None:
         session_id="sess_1",
         env_name="STRIPE_SECRET_KEY",
         secret=SecretRef(name="stripe_test_key"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         credential_kind="stripe_bearer",
     )
 
@@ -265,7 +266,7 @@ def test_lookup_rejects_grant_whose_id_was_revoked() -> None:
         session_id="sess_1",
         env_name="STRIPE_SECRET_KEY",
         secret=SecretRef(name="stripe_test_key"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         credential_kind="stripe_bearer",
     )
 
@@ -285,21 +286,21 @@ def test_revoke_session_revokes_all_session_grants() -> None:
         session_id="sess_1",
         env_name="STRIPE_SECRET_KEY",
         secret=SecretRef(name="stripe_test_key"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         credential_kind="stripe_bearer",
     )
     second = registry.mint(
         session_id="sess_1",
         env_name="OTHER_KEY",
         secret=SecretRef(name="other_key"),
-        destination="api.example.com",
+        destinations=("api.example.com",),
         credential_kind="opaque_bearer",
     )
     survivor = registry.mint(
         session_id="sess_2",
         env_name="STRIPE_SECRET_KEY",
         secret=SecretRef(name="stripe_test_key"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         credential_kind="stripe_bearer",
     )
 
@@ -321,7 +322,7 @@ def test_bind_registers_external_grant_and_rejects_duplicates() -> None:
         env_name="STRIPE_SECRET_KEY",
         presented_value=_MANUAL_STRIPE_VIRTUAL,
         secret=SecretRef(name="stripe_test_key"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         credential_kind="stripe_bearer",
         created_at=clock.now,
     )
@@ -343,7 +344,7 @@ def test_bind_accepts_virtual_credential_grant_subclasses() -> None:
         env_name="STRIPE_SECRET_KEY",
         presented_value=_MANUAL_STRIPE_VIRTUAL,
         secret=SecretRef(name="stripe_test_key"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         credential_kind="stripe_bearer",
         created_at=clock.now,
     )
@@ -361,7 +362,7 @@ def test_bind_rejects_external_grant_with_raw_provider_secret_presented_value() 
         env_name="STRIPE_SECRET_KEY",
         presented_value="sk_test_51ActuallyRealProviderSecret",
         secret=SecretRef(name="stripe_test_key"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         credential_kind="stripe_bearer",
         created_at=clock.now,
     )
@@ -378,7 +379,7 @@ def test_mint_rejects_caller_supplied_raw_provider_secret_as_presented_value() -
             session_id="sess_1",
             env_name="STRIPE_SECRET_KEY",
             secret=SecretRef(name="stripe_test_key"),
-            destination="api.stripe.com",
+            destinations=("api.stripe.com",),
             credential_kind="stripe_bearer",
             presented_value="sk_test_51ActuallyRealProviderSecret",
         )
@@ -391,7 +392,7 @@ def test_mint_accepts_caller_supplied_cayu_virtual_presented_value() -> None:
         session_id="sess_1",
         env_name="STRIPE_SECRET_KEY",
         secret=SecretRef(name="stripe_test_key"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         credential_kind="stripe_bearer",
         presented_value=_MANUAL_STRIPE_VIRTUAL,
     )
@@ -405,7 +406,7 @@ def test_grant_is_immutable() -> None:
         session_id="sess_1",
         env_name="STRIPE_SECRET_KEY",
         secret=SecretRef(name="stripe_test_key"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         credential_kind="stripe_bearer",
     )
 
@@ -421,7 +422,7 @@ def test_zero_ttl_is_rejected() -> None:
             session_id="sess_1",
             env_name="STRIPE_SECRET_KEY",
             secret=SecretRef(name="stripe_test_key"),
-            destination="api.stripe.com",
+            destinations=("api.stripe.com",),
             credential_kind="stripe_bearer",
             ttl_seconds=0,
         )
@@ -449,3 +450,68 @@ def test_an_api_key_header_is_a_presented_credential_only_when_it_holds_a_virtua
     assert extract_presented_credential(
         {"Authorization": "Bearer other", "x-api-key": "own"}
     ) == PresentedCredential("other", "bearer")
+
+
+def test_grant_binds_one_credential_to_a_set_of_exact_hosts() -> None:
+    registry, _ = _registry()
+
+    grant = registry.mint(
+        session_id="sess_1",
+        env_name="API_KEY",
+        secret=SecretRef(name="api_key"),
+        destinations=["Monitoring.Example.com.", "logs.example.com", "monitoring.example.com"],
+        credential_kind="opaque_bearer",
+        policy_name="provider-example",
+    )
+
+    assert grant.destinations == frozenset({"monitoring.example.com", "logs.example.com"})
+
+
+@pytest.mark.parametrize(
+    ("destinations", "error", "match"),
+    [
+        ((), ValueError, "at least one host"),
+        ("api.example.com", TypeError, "not one string"),
+        (("api.example.com", "*.example.com"), ValueError, "not a valid hostname"),
+    ],
+)
+def test_grant_destinations_are_one_or_more_exact_hosts(
+    destinations: object, error: type[Exception], match: str
+) -> None:
+    registry, _ = _registry()
+
+    with pytest.raises(error, match=match):
+        registry.mint(
+            session_id="sess_1",
+            env_name="API_KEY",
+            secret=SecretRef(name="api_key"),
+            destinations=destinations,  # type: ignore[arg-type]
+            credential_kind="opaque_bearer",
+            policy_name="provider-example",
+        )
+
+
+def test_credential_spec_normalizes_its_destinations() -> None:
+    spec = VirtualCredentialSpec(
+        env_name="API_KEY",
+        secret=SecretRef(name="api_key"),
+        destinations=["Monitoring.Example.com.", "logs.example.com", "monitoring.example.com"],
+        policy_name="provider-example",
+        credential_kind="opaque_bearer",
+    )
+
+    assert spec.destinations == ("logs.example.com", "monitoring.example.com")
+    with pytest.raises(ValueError, match="at least one host"):
+        VirtualCredentialSpec(
+            env_name="API_KEY",
+            secret=SecretRef(name="api_key"),
+            destinations=(),
+            policy_name="provider-example",
+        )
+    with pytest.raises(TypeError, match="not one string"):
+        VirtualCredentialSpec(
+            env_name="API_KEY",
+            secret=SecretRef(name="api_key"),
+            destinations="api.example.com",  # type: ignore[arg-type]
+            policy_name="provider-example",
+        )

@@ -62,7 +62,7 @@ def _broker_and_grant() -> tuple[
         session_id="session-a",
         env_name="STRIPE_SECRET_KEY",
         secret=SecretRef(name="stripe"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         credential_kind="stripe_bearer",
         policy_name="stripe",
     )
@@ -174,7 +174,7 @@ def test_registered_builtin_enforces_credentialless_broker_without_fake_grants(
             session_id="probe-only",
             env_name="PROBE",
             secret=SecretRef(name="probe"),
-            destination="probe.example.com",
+            destinations=("probe.example.com",),
             credential_kind="opaque_bearer",
         )
         fixture.release_probe.arm(registry, cleanup_probe_grant.presented_value)

@@ -664,7 +664,7 @@ def _adoption_handoff_factory(
             VirtualCredentialSpec(
                 env_name="PROVIDER_KEY",
                 secret=SecretRef(name="provider"),
-                destination="api.example.com",
+                destinations=("api.example.com",),
                 policy_name=policy.name,
                 credential_kind=credential_kind,
             ),

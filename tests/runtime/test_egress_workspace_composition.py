@@ -200,7 +200,7 @@ def _factory(
             VirtualCredentialSpec(
                 env_name="PROVIDER_KEY",
                 secret=SecretRef(name="provider_key"),
-                destination="api.example.com",
+                destinations=("api.example.com",),
                 policy_name="provider",
             )
         ],

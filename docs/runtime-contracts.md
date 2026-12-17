@@ -13784,6 +13784,12 @@ remove, at least one. An exception there answers 502
 reading a resolved value could echo it. The five built-in kinds replace one
 header and scrub the one secret, so what they send is unchanged.
 
+A virtual credential is bound to a set of exact hosts:
+`VirtualCredentialSpec.destinations` and the grant's `destinations` hold one or
+more, normalized and deduplicated, and CONNECT and request admission accept any
+of them. The durable egress authority records one binding per host and
+credential, the same binding a credential bound to that host alone produces.
+
 Virtual-egress destinations are canonical bare hostnames. Credential specs,
 grants, captured requests, HTTP policy allowlists, CONNECT targets, and default
 upstream route aliases lowercase the hostname and remove a trailing DNS dot

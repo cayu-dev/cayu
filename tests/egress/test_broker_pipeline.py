@@ -170,7 +170,7 @@ def _mint(registry: VirtualCredentialRegistry, **overrides: Any):
         "session_id": "sess_1",
         "env_name": "STRIPE_SECRET_KEY",
         "secret": SecretRef(name="stripe_test_key"),
-        "destination": "api.stripe.com",
+        "destinations": ("api.stripe.com",),
         "credential_kind": "stripe_bearer",
         "policy_name": "stripe-example",
     }
@@ -839,7 +839,7 @@ def test_opaque_token_request_injects_real_secret_upstream_only() -> None:
         registry,
         env_name="GH_TOKEN",
         secret=SecretRef(name="github_token"),
-        destination="api.github.com",
+        destinations=("api.github.com",),
         credential_kind="opaque_token",
         policy_name="github-read",
     )
@@ -890,7 +890,7 @@ def test_api_key_header_request_injects_real_secret_in_its_own_header(
         registry,
         env_name="MODEL_API_KEY",
         secret=SecretRef(name="github_token"),
-        destination=host,
+        destinations=(host,),
         credential_kind=credential_kind,
         policy_name="model-api",
     )
@@ -936,7 +936,7 @@ def test_api_key_header_kinds_reject_a_credential_presented_elsewhere(
         registry,
         env_name="MODEL_API_KEY",
         secret=SecretRef(name="github_token"),
-        destination="api.anthropic.com",
+        destinations=("api.anthropic.com",),
         credential_kind=credential_kind,
         policy_name="model-api",
     )
@@ -984,7 +984,7 @@ def test_opaque_credential_rejects_mismatched_or_missing_authorization_scheme(
         registry,
         env_name="GH_TOKEN",
         secret=SecretRef(name="github_token"),
-        destination="api.github.com",
+        destinations=("api.github.com",),
         credential_kind=credential_kind,
         policy_name="github-read",
     )
@@ -1228,7 +1228,7 @@ def test_expired_credential_denied() -> None:
 def test_destination_mismatch_denied() -> None:
     upstream = _FakeUpstream(CapturedResponse(status_code=200, body=b"{}"))
     broker, registry, resolver, _ = _build(upstream=upstream)
-    grant = _mint(registry, destination="api.stripe.com")
+    grant = _mint(registry, destinations=("api.stripe.com",))
 
     # A request whose host differs from the grant binding.
     request = CapturedRequest(
@@ -3179,7 +3179,7 @@ def test_header_credential_kinds_send_the_same_wire_request(
             session_id="sess_1",
             env_name="API_KEY",
             secret=SecretRef(name="key"),
-            destination="api.example.com",
+            destinations=("api.example.com",),
             credential_kind=credential_kind,
             policy_name="api",
         )
@@ -3528,6 +3528,73 @@ def test_broker_clock_must_be_callable() -> None:
             policies={},
             clock=_SIGNING_TIME,  # type: ignore[arg-type]
         )
+
+
+# --- One credential for several hosts --------------------------------------------------
+
+
+def _multi_host_broker() -> tuple[
+    TransparentEgressBroker,
+    VirtualCredentialRegistry,
+    _RecordingResolver,
+    _FakeUpstream,
+    Any,
+]:
+    upstream = _FakeUpstream(CapturedResponse(status_code=200, body=b"{}"))
+    policy = HttpEgressPolicy(
+        name="provider-read",
+        allowed_hosts=["monitoring.example.com", "logs.example.com", "other.example.com"],
+        allowed_endpoints=[("POST", "/")],
+    )
+    broker, registry, resolver, _decisions = _build(
+        upstream=upstream, policies={"provider-read": policy}
+    )
+    grant = _mint(
+        registry,
+        env_name="API_KEY",
+        secret=SecretRef(name="github_token"),
+        destinations=("monitoring.example.com", "logs.example.com"),
+        credential_kind="opaque_bearer",
+        policy_name="provider-read",
+    )
+    return broker, registry, resolver, upstream, grant
+
+
+def test_connect_is_admitted_for_each_host_of_a_grant_and_no_other() -> None:
+    broker, _registry, _resolver, _upstream, _grant = _multi_host_broker()
+
+    for host in ("monitoring.example.com", "logs.example.com", "LOGS.example.com."):
+        assert asyncio.run(broker.authorize_connect_destination(host=host, port=443))
+    # In the policy, but not in the grant's hosts.
+    assert not asyncio.run(broker.authorize_connect_destination(host="other.example.com", port=443))
+    assert not asyncio.run(broker.authorize_connect_destination(host="example.com", port=443))
+
+
+def test_request_is_admitted_for_each_host_of_a_grant_and_refused_elsewhere() -> None:
+    broker, _registry, resolver, upstream, grant = _multi_host_broker()
+
+    def request(host: str) -> CapturedRequest:
+        return CapturedRequest(
+            method="POST",
+            host=host,
+            path="/",
+            headers={"Authorization": f"Bearer {grant.presented_value}"},
+        )
+
+    for host in ("monitoring.example.com", "logs.example.com"):
+        response = asyncio.run(broker.handle_request(request(host)))
+        assert response.status_code == 200
+        assert upstream.sent is not None and upstream.sent.host == host
+    assert resolver.resolve_count == 2
+
+    upstream.sent = None
+    refused = asyncio.run(broker.handle_request(request("other.example.com")))
+
+    assert refused.status_code == 403
+    assert refused.headers[CAYU_EGRESS_ERROR_HEADER] == "destination_denied"
+    assert json.loads(refused.body)["error"]["message"] == "Destination not bound to grant."
+    assert resolver.resolve_count == 2
+    assert upstream.sent is None
 
 
 def test_credential_kind_sees_the_host_and_target_the_upstream_sends(

@@ -60,7 +60,7 @@ factory = VirtualEgressEnvironmentFactory(
         VirtualCredentialSpec(
             env_name="GH_TOKEN",
             secret=SecretRef(name="github_cli_token"),
-            destination="api.github.com",
+            destinations=["api.github.com"],
             policy_name=POLICY,
             credential_kind="opaque_token",
         )

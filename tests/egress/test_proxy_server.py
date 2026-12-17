@@ -299,7 +299,7 @@ def _mint(registry: VirtualCredentialRegistry) -> Any:
         session_id="sess_1",
         env_name="STRIPE_SECRET_KEY",
         secret=SecretRef(name="stripe_test_key"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         credential_kind="stripe_bearer",
         policy_name="stripe-example",
     )

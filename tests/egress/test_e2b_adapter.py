@@ -291,7 +291,7 @@ def _broker_and_grant() -> tuple[TransparentEgressBroker, Any]:
         session_id="session-1",
         env_name="STRIPE_SECRET_KEY",
         secret=SecretRef(name="stripe"),
-        destination="api.stripe.com",
+        destinations=("api.stripe.com",),
         credential_kind="stripe_bearer",
         policy_name="stripe",
     )

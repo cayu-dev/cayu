@@ -634,7 +634,7 @@ _CASES = (
             env_name="SECRET",
             presented_value="cayu_virtual_test_value",
             secret=SecretRef(name="secret"),
-            destination="api.example.com",
+            destinations=("api.example.com",),
             credential_kind="stripe_bearer",
             created_at=_NOW,
             metadata={"probe": value},

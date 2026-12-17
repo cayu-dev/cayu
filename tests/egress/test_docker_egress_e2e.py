@@ -282,7 +282,7 @@ async def _drive_factory() -> dict[str, object]:
             VirtualCredentialSpec(
                 env_name="STRIPE_SECRET_KEY",
                 secret=SecretRef(name="stripe_test_key"),
-                destination="api.stripe.com",
+                destinations=("api.stripe.com",),
                 policy_name="stripe-example",
             )
         ],

@@ -63,7 +63,7 @@ def _broker_and_grant(session_id: str):
         session_id=session_id,
         env_name="PROVIDER_KEY",
         secret=SecretRef(name="provider"),
-        destination="api.example.com",
+        destinations=("api.example.com",),
         credential_kind="opaque_bearer",
         policy_name=policy.name,
     )

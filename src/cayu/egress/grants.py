@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
@@ -24,6 +24,19 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+def _normalize_credential_destinations(value: Any, *, field_name: str) -> frozenset[str]:
+    """Normalize the exact hosts one virtual credential is bound to: one or more."""
+
+    if isinstance(value, str | bytes) or not isinstance(value, Iterable):
+        raise TypeError(f"`{field_name}` must be a collection of host names, not one string.")
+    destinations = frozenset(
+        normalize_egress_hostname(host, field_name=field_name) for host in value
+    )
+    if not destinations:
+        raise ValueError(f"`{field_name}` must name at least one host.")
+    return destinations
+
+
 class VirtualCredentialGrant(BaseModel):
     """A per-session binding of a virtual credential to a real secret reference.
 
@@ -40,7 +53,8 @@ class VirtualCredentialGrant(BaseModel):
     env_name: str
     presented_value: str
     secret: SecretRef
-    destination: str
+    # The exact hosts the credential may be presented to.
+    destinations: frozenset[str]
     credential_kind: str
     policy_name: str | None = None
     created_at: datetime
@@ -52,10 +66,10 @@ class VirtualCredentialGrant(BaseModel):
     def validate_nonblank(cls, value: str, info) -> str:
         return require_clean_nonblank(value, info.field_name)
 
-    @field_validator("destination")
+    @field_validator("destinations", mode="before")
     @classmethod
-    def validate_destination(cls, value: str, info) -> str:
-        return normalize_egress_hostname(value, field_name=info.field_name)
+    def validate_destinations(cls, value: Any, info) -> frozenset[str]:
+        return _normalize_credential_destinations(value, field_name=info.field_name)
 
     @field_validator("policy_name")
     @classmethod
@@ -99,7 +113,7 @@ class VirtualCredentialRegistry:
         session_id: str,
         env_name: str,
         secret: SecretRef,
-        destination: str,
+        destinations: Iterable[str],
         credential_kind: str,
         policy_name: str | None = None,
         ttl_seconds: float | None = None,
@@ -120,7 +134,9 @@ class VirtualCredentialRegistry:
             env_name=env_name,
             presented_value=value,
             secret=secret,
-            destination=destination,
+            destinations=_normalize_credential_destinations(
+                destinations, field_name="destinations"
+            ),
             credential_kind=credential_kind,
             policy_name=policy_name,
             created_at=now,

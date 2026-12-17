@@ -222,7 +222,7 @@ def _factory(adapter: KubernetesSandboxEgressAdapter, **options: Any):
             VirtualCredentialSpec(
                 env_name="MODEL_API_KEY",
                 secret=SecretRef(name="model"),
-                destination="api.model.example",
+                destinations=("api.model.example",),
                 policy_name="model",
             )
         ],

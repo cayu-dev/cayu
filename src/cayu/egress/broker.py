@@ -1797,7 +1797,7 @@ class TransparentEgressBroker:
         ):
             return normalized_host
         if any(
-            grant.destination == normalized_host
+            normalized_host in grant.destinations
             and grant.policy_name is not None
             and grant.policy_name in self._policies
             for grant in self._registry.active_grants()
@@ -1860,7 +1860,7 @@ class TransparentEgressBroker:
             grant = lease.grant
 
             if (
-                grant.destination != request.host
+                request.host not in grant.destinations
                 or request.protocol != "https"
                 or request.port != 443
             ):

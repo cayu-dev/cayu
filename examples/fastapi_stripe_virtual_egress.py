@@ -148,7 +148,7 @@ async def main() -> None:
             VirtualCredentialSpec(
                 env_name="STRIPE_SECRET_KEY",
                 secret=SecretRef(name="stripe_test_key"),
-                destination="api.stripe.com",
+                destinations=("api.stripe.com",),
                 policy_name=POLICY_NAME,
             )
         ],

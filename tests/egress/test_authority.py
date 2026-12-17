@@ -314,7 +314,7 @@ def test_factory_commits_secret_ref_identity_without_publishing_it() -> None:
                 VirtualCredentialSpec(
                     env_name="PROVIDER_TOKEN",
                     secret=SecretRef(name=secret_name),
-                    destination="api.example.com",
+                    destinations=("api.example.com",),
                     policy_name=policy.name,
                     credential_kind="opaque_bearer",
                 ),

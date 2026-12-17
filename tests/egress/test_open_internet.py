@@ -82,7 +82,7 @@ def test_open_internet_refuses_credentials_and_mixed_authority():
                 VirtualCredentialSpec(
                     env_name="RECEIVER_TOKEN",
                     secret=SecretRef(name="receiver"),
-                    destination="receiver.example",
+                    destinations=("receiver.example",),
                     policy_name="receiver",
                 )
             ],

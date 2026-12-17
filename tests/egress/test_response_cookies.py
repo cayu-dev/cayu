@@ -78,7 +78,7 @@ def test_login_cookies_survive_upstream_broker_and_real_tls_proxy(
                 session_id="cookie-test",
                 env_name="TOKEN",
                 secret=SecretRef(name="cookie-test"),
-                destination="login.example.test",
+                destinations=("login.example.test",),
                 credential_kind="opaque_bearer",
                 policy_name=policy.name,
             )
