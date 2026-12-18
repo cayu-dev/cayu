@@ -1846,6 +1846,7 @@ def test_serialized_trajectory_cannot_forge_runtime_input_attestation():
 def test_single_turn_structured_promotion_requires_matching_tool_free_target():
     from cayu.evals.execution import CorpusTarget, compile_corpus_suite
     from cayu.evals.scenario import scenario_from_corpus_case
+    from cayu.providers import OpenAIWebSearch
     from cayu.tools import ToolCapabilityCeiling
 
     spec = StructuredOutputSpec(
@@ -1910,6 +1911,14 @@ def test_single_turn_structured_promotion_requires_matching_tool_free_target():
     assert request.structured_output == spec
     assert request.tool_capability_ceiling == base.tool_capability_ceiling
     assert b"additionalProperties" not in export_promotion_corpus(candidate)
+
+    def assert_target_mismatch(other):
+        with pytest.raises(SessionPromotionError) as error:
+            preview(other)
+        assert error.value.code is SessionPromotionErrorCode.STRUCTURED_TARGET_MISMATCH
+        with pytest.raises(ValueError, match="Structured replay requires"):
+            compile_corpus_suite(document, other, candidate.suite.id)
+
     for changed in (
         {"structured_output": None},
         {"structured_output": spec.model_copy(update={"name": "different"})},
@@ -1918,11 +1927,31 @@ def test_single_turn_structured_promotion_requires_matching_tool_free_target():
         {"tool_capability_ceiling": None},
     ):
         other = target.model_copy(update={"request_base": base.model_copy(update=changed)})
-        with pytest.raises(SessionPromotionError) as error:
-            preview(other)
-        assert error.value.code is SessionPromotionErrorCode.STRUCTURED_TARGET_MISMATCH
-        with pytest.raises(ValueError, match="Structured replay requires"):
-            compile_corpus_suite(document, other, candidate.suite.id)
+        assert_target_mismatch(other)
+    hosted_app = CayuApp(enable_logging=False)
+    hosted_app.register_provider(ScriptedModelProvider([], name="fake"), default=True)
+    hosted_app.register_agent(
+        AgentSpec(name="assistant", model="fake-model"), hosted_tools=[OpenAIWebSearch()]
+    )
+    assert_target_mismatch(target.model_copy(update={"app": hosted_app}))
+
+    used_hosted_tool = _event_before_terminal(trajectory, EventType.MODEL_HOSTED_TOOL_CALL)
+    with pytest.raises(SessionPromotionError) as unsupported:
+        promotable_run_input(
+            app, used_hosted_tool, source_agent_name="assistant", replay_target=target
+        )
+    assert unsupported.value.code is SessionPromotionErrorCode.STRUCTURED_OUTPUT_UNSUPPORTED
+
+    # An exact retry only recovers a previously admitted run. It rechecks the
+    # original input without dispatching or authorizing another tool call.
+    recovered = promotion._promotable_run_input_from_validated(
+        app,
+        used_hosted_tool,
+        source_agent_name="assistant",
+        admitted_input=candidate.case.input,
+    )
+    assert recovered.to_run_input_spec() == candidate.case.input
+
     assert trajectory.session is not None
     metadata = dict(trajectory.session.metadata)
     metadata.pop("cayu:execution_profile")

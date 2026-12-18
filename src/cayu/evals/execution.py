@@ -1214,6 +1214,9 @@ def _matches_structured_replay(target: CorpusTarget, revision: str) -> bool:
         and target.external_process is None
         and ceiling is not None
         and not ceiling.tool_names
+        # Provider-hosted tools are separate from the direct tool ceiling.
+        and target.request_base.agent_name in target.app.list_agents()
+        and not target.app.get_agent(target.request_base.agent_name).hosted_tools
         and _requested_structured_output_revision(target) == revision
     )
 

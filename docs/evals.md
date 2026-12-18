@@ -3651,9 +3651,12 @@ not only on the root.
 
 For a structured response, register a trusted `CorpusTarget` whose
 `request_base` includes the original `StructuredOutputSpec` and an explicit
-`ToolCapabilityCeiling(tool_names=())`. Leave bootstrap messages empty. A
-completed session with one user message, no tools or descendants, and a
-validated answer can then become a case. The SDK takes this target as
+`ToolCapabilityCeiling(tool_names=())`. Leave bootstrap messages empty.
+Register the replay agent without provider-hosted tools. The direct tool
+ceiling does not limit them, and a captured provider-hosted tool call also
+prevents structured replay. A completed session with one user message,
+no tools or descendants, and a validated answer can then become a case.
+The SDK takes this target as
 `replay_target` when building and scoring the promotion. The case carries
 only a digest of the schema, name, strategy, repair prompt and retry count.
 Compilation checks it again. A generated target without the schema cannot

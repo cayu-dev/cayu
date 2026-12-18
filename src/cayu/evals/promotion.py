@@ -1129,6 +1129,8 @@ def _structured_replay_revision(
     if admitted_input is not None:
         if admitted_input.structured_output_revision != revision:
             raise _promotion_error(SessionPromotionErrorCode.STRUCTURED_TARGET_MISMATCH)
+    elif any(event.type == EventType.MODEL_HOSTED_TOOL_CALL for event in trajectory.events):
+        raise _promotion_error(SessionPromotionErrorCode.STRUCTURED_OUTPUT_UNSUPPORTED)
     elif (
         target is None
         or target.request_base.agent_name != session.agent_name
