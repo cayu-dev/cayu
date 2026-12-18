@@ -547,6 +547,7 @@ class InMemoryTaskStore(TaskStore):
     supports_native_task_index: ClassVar[bool] = True
     supports_session_closure_claims: ClassVar[bool] = True
     supports_session_retention_epochs: ClassVar[bool] = True
+    supports_session_retention_plan_release: ClassVar[bool] = True
     verified_work_mutations_are_cancellation_quiescent: ClassVar[bool] = True
     service_durability: RuntimeStoreDurability = RuntimeStoreDurability.DEVELOPMENT
 
@@ -2819,6 +2820,7 @@ class InMemoryTaskStore(TaskStore):
         session_instance_id: str,
         run_epoch: int,
         expected_session_instance_id: str | None = None,
+        release_plan_id: str | None = None,
     ) -> None:
         from cayu.tasks._session_retention_fence import (
             require_retention_predecessor,
@@ -2837,11 +2839,11 @@ class InMemoryTaskStore(TaskStore):
             if floor is not None and floor[0] != session_instance_id:
                 self._retired_retention_instances.add((session_id, floor[0]))
                 floor = None
-            run_epoch = max(run_epoch, 0 if floor is None else floor[1])
-            self._session_retention_epochs[session_id] = (session_instance_id, run_epoch)
+            floor_epoch = max(run_epoch, 0 if floor is None else floor[1])
+            self._session_retention_epochs[session_id] = (session_instance_id, floor_epoch)
             claim = self._session_closure_claims.get(session_id)
             if claim is not None and retention_claim_superseded(
-                claim, session_instance_id, run_epoch
+                claim, session_instance_id, run_epoch, release_plan_id=release_plan_id
             ):
                 del self._session_closure_claims[session_id]
 

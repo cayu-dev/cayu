@@ -484,6 +484,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
     _supports_read_only = True
     supports_session_closure_claims: ClassVar[bool] = True
     supports_session_retention_epochs: ClassVar[bool] = True
+    supports_session_retention_plan_release: ClassVar[bool] = True
     verified_work_mutations_are_cancellation_quiescent: ClassVar[bool] = True
     service_durability: RuntimeStoreDurability = RuntimeStoreDurability.DURABLE
     _min_required_revision = _POSTGRES_TASK_MIN_REQUIRED_REVISION
@@ -2090,6 +2091,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         session_instance_id: str,
         run_epoch: int,
         expected_session_instance_id: str | None = None,
+        release_plan_id: str | None = None,
     ) -> None:
         from cayu.tasks._session_retention_fence import (
             require_retention_predecessor,
@@ -2120,7 +2122,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                     session_instance_id,
                     expected_session_instance_id,
                 )
-                run_epoch = max(run_epoch, 0 if floor is None else floor[0])
+                floor_epoch = max(run_epoch, 0 if floor is None else floor[0])
                 await cur.execute(
                     "UPDATE cayu_task_session_retention_epochs SET retired = TRUE "
                     "WHERE session_id = %s AND session_instance_id != %s AND NOT retired",
@@ -2129,7 +2131,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                 await cur.execute(
                     "INSERT INTO cayu_task_session_retention_epochs (session_id, session_instance_id, run_epoch) VALUES (%s, %s, %s) "
                     "ON CONFLICT(session_id, session_instance_id) DO UPDATE SET run_epoch=excluded.run_epoch",
-                    (session_id, session_instance_id, run_epoch),
+                    (session_id, session_instance_id, floor_epoch),
                 )
                 await cur.execute(
                     "SELECT claim_json FROM cayu_task_session_closure_claims WHERE session_id = %s",
@@ -2137,7 +2139,10 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                 )
                 row = await cur.fetchone()
                 if row is not None and retention_claim_superseded(
-                    TaskSessionClosureClaim.model_validate(row[0]), session_instance_id, run_epoch
+                    TaskSessionClosureClaim.model_validate(row[0]),
+                    session_instance_id,
+                    run_epoch,
+                    release_plan_id=release_plan_id,
                 ):
                     await cur.execute(
                         "DELETE FROM cayu_task_session_closure_claims WHERE session_id = %s",

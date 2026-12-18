@@ -2370,6 +2370,11 @@ owner. A comparison conflict retries the read/check/advance sequence only while
 the requested session incarnation remains current. Database stores require schema
 revision 124. Custom task stores opt into this protocol with
 `supports_session_retention_epochs=True` and implement both epoch methods.
+A store that also sets `supports_session_retention_plan_release=True` accepts
+`release_plan_id` in `advance_session_retention_epoch`; cleanup after a failed
+abandonment then releases that plan's claim at the session's unchanged epoch, so
+the close can be retried. Without it, cleanup advances the floor past that epoch,
+and the session can be abandoned again only after a later run is admitted.
 Session closure claims alone continue to support deletion and ordinary runs;
 abandonment requires both capabilities. If an epoch operation fails after a
 RUNNING admission commits, Runtime joins interruption and exact invocation release

@@ -599,6 +599,7 @@ class SQLiteTaskStore(TaskStore):
     supports_native_task_index: ClassVar[bool] = True
     supports_session_closure_claims: ClassVar[bool] = True
     supports_session_retention_epochs: ClassVar[bool] = True
+    supports_session_retention_plan_release: ClassVar[bool] = True
     verified_work_mutations_are_cancellation_quiescent: ClassVar[bool] = True
 
     def __init__(
@@ -4592,6 +4593,7 @@ class SQLiteTaskStore(TaskStore):
         session_instance_id: str,
         run_epoch: int,
         expected_session_instance_id: str | None = None,
+        release_plan_id: str | None = None,
     ) -> None:
         from cayu.tasks._session_retention_fence import (
             require_retention_predecessor,
@@ -4616,7 +4618,7 @@ class SQLiteTaskStore(TaskStore):
                     session_instance_id,
                     expected_session_instance_id,
                 )
-                run_epoch = max(run_epoch, 0 if floor is None else floor[0])
+                floor_epoch = max(run_epoch, 0 if floor is None else floor[0])
                 self._connection.execute(
                     "UPDATE cayu_task_session_retention_epochs SET retired = 1 "
                     "WHERE session_id = ? AND session_instance_id != ? AND retired = 0",
@@ -4625,7 +4627,7 @@ class SQLiteTaskStore(TaskStore):
                 self._connection.execute(
                     "INSERT INTO cayu_task_session_retention_epochs (session_id, session_instance_id, run_epoch) VALUES (?, ?, ?) "
                     "ON CONFLICT(session_id, session_instance_id) DO UPDATE SET run_epoch=excluded.run_epoch",
-                    (session_id, session_instance_id, run_epoch),
+                    (session_id, session_instance_id, floor_epoch),
                 )
                 row = self._connection.execute(
                     "SELECT claim_json FROM cayu_task_session_closure_claims WHERE session_id = ?",
@@ -4635,6 +4637,7 @@ class SQLiteTaskStore(TaskStore):
                     TaskSessionClosureClaim.model_validate_json(row[0]),
                     session_instance_id,
                     run_epoch,
+                    release_plan_id=release_plan_id,
                 ):
                     self._connection.execute(
                         "DELETE FROM cayu_task_session_closure_claims WHERE session_id = ?",

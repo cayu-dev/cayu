@@ -39,8 +39,14 @@ def require_current_retention_claim(
 
 
 def retention_claim_superseded(
-    claim: TaskSessionClosureClaim, instance_id: str, run_epoch: int
+    claim: TaskSessionClosureClaim,
+    instance_id: str,
+    run_epoch: int,
+    *,
+    release_plan_id: str | None = None,
 ) -> bool:
     return claim.retention_run_epoch is not None and (
-        claim.retention_instance_id != instance_id or claim.retention_run_epoch < run_epoch
+        claim.retention_instance_id != instance_id
+        or claim.retention_run_epoch < run_epoch
+        or (claim.retention_run_epoch == run_epoch and claim.plan_id == release_plan_id)
     )

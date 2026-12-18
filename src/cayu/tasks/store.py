@@ -352,6 +352,9 @@ class TaskStore(ABC):
     # Retention-purpose closure claims and both monotonic epoch methods.
     # Deletion-only closure support does not imply this capability.
     supports_session_retention_epochs: ClassVar[bool] = False
+    # ``advance_session_retention_epoch`` accepts ``release_plan_id``. Without it, a
+    # failed abandonment releases its claim by fencing the session's epoch instead.
+    supports_session_retention_plan_release: ClassVar[bool] = False
     verified_work_mutations_are_cancellation_quiescent: ClassVar[bool] = False
     service_durability: RuntimeStoreDurability = RuntimeStoreDurability.UNVERIFIED
 
@@ -1054,11 +1057,15 @@ class TaskStore(ABC):
         session_instance_id: str,
         run_epoch: int,
         expected_session_instance_id: str | None = None,
+        release_plan_id: str | None = None,
     ) -> None:
         """Fence older provisional retention claims and release their task admission.
 
         Call only after durable session admission, or after a failed abandonment
         whose atomic checkpoint still lacks its terminal abandonment record.
+        For the latter, a store declaring supports_session_retention_plan_release
+        receives release_plan_id, which also releases that plan's claim at the
+        requested epoch without fencing retries at the same epoch.
         The monotonic floor must reject delayed claims from older invocations.
         Replacing an incarnation compares against expected_session_instance_id,
         which must be read before checking the session store's current identity.

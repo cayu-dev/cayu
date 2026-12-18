@@ -5852,7 +5852,10 @@ class IncompleteSessionRecovery:
     ) -> Session:
         """Freeze the session's task set, then fail it with its abandonment evidence."""
 
-        from cayu.runtime._session_abandonment_fence import claim_abandonment_task_fence
+        from cayu.runtime._session_abandonment_fence import (
+            abandonment_task_plan_id,
+            claim_abandonment_task_fence,
+        )
         from cayu.sessions._abandonment_checkpoint import abandonment_checkpoint_publication
 
         tasks = self._session_tasks.task_store
@@ -5863,6 +5866,9 @@ class IncompleteSessionRecovery:
             from cayu.runtime._checkpoint_store import load_runtime_session_checkpoint_snapshot
             from cayu.tasks._session_retention_fence import RetentionEpochConflict
 
+            # Release this plan's claim at the unchanged epoch, so a retry can claim
+            # again. A store that can't release one plan fences the epoch instead.
+            plan_release = tasks.supports_session_retention_plan_release
             while True:
                 predecessor = await tasks.load_session_retention_epoch(session.id)
                 current, checkpoint = await load_runtime_session_checkpoint_snapshot(
@@ -5873,15 +5879,23 @@ class IncompleteSessionRecovery:
                     or ABANDONED_SESSION_CHECKPOINT_KEY in (checkpoint or {})
                 ):
                     return
+                expected = None if predecessor is None else predecessor[0]
                 try:
-                    await tasks.advance_session_retention_epoch(
-                        session.id,
-                        session_instance_id=session.instance_id,
-                        run_epoch=session.run_epoch + 1,
-                        expected_session_instance_id=None
-                        if predecessor is None
-                        else predecessor[0],
-                    )
+                    if plan_release:
+                        await tasks.advance_session_retention_epoch(
+                            session.id,
+                            session_instance_id=session.instance_id,
+                            run_epoch=session.run_epoch,
+                            release_plan_id=abandonment_task_plan_id(session.id),
+                            expected_session_instance_id=expected,
+                        )
+                    else:
+                        await tasks.advance_session_retention_epoch(
+                            session.id,
+                            session_instance_id=session.instance_id,
+                            run_epoch=session.run_epoch + 1,
+                            expected_session_instance_id=expected,
+                        )
                 except RetentionEpochConflict:
                     continue
                 return
@@ -6135,17 +6149,13 @@ class IncompleteSessionRecovery:
         ) -> None:
             unclaimed(current_session, current, store_now)
             if inactive_for_seconds and current_session.last_activity_at != checked_activity:
-                # Activity since the store-time check. Refusing here, after the task set
-                # was claimed, retires that claim, so this session is then left to
-                # recovery where its environment is registered; it takes a write within
-                # the moment between the check and this transition.
+                # Activity since the store-time check.
                 raise RuntimeError(
                     f"Session had activity within the last {inactive_for_seconds} seconds."
                 )
 
         # Refuse a live owner, a live recovery claim or recent activity at store time
-        # before the abandonment claims the session's task set: a refusal after that
-        # claim retires it, and the unchanged session couldn't claim it again.
+        # before the abandonment claims the session's task set.
         try:
             await self._session_store.reserve_stalled_run_recovery(
                 session.id,
@@ -6265,8 +6275,7 @@ class IncompleteSessionRecovery:
             return None  # Writes nothing.
 
         # Refuse another recovery's live claim or recent activity at store time before
-        # the abandonment claims the session's task set: a refusal after that claim
-        # retires it, and the unchanged session couldn't claim it again.
+        # the abandonment claims the session's task set.
         try:
             await self._session_store.reserve_stalled_run_recovery(
                 session.id,
