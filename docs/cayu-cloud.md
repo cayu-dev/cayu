@@ -1618,9 +1618,9 @@ null; one from before the ceiling on a run's steps prints "Steps per run: not of
 Cayu Cloud". A Cloud without the limits route at all gives `organization_limits_unsupported`.
 
 `set` sets the ceilings it names (`PUT /v1/organization/limits/ceilings`) and leaves the others
-as they are; it needs at least one option. `--compass-mission-budget-usd` is the most one mission
-on the Organization's Compound may spend, in US dollars, and so the most an enrollment with
-Compass may set as its mission budget; `--remove-compass-mission-budget` removes it.
+as they are; it needs at least one option. `--compass-mission-budget-usd` sets the highest mission
+stop limit a person or Compass can request in US dollars. See [Compound missions](#compound-missions).
+`--remove-compass-mission-budget` removes the ceiling.
 `--run-max-steps` is the most model steps one run of any of the Organization's Agents may take;
 `--remove-run-max-steps` removes it. The JSON envelope's `changed` lists the ceilings `set`
 named. A ceiling changes no enrollment and no setting; what Cloud does above the mission budget
@@ -1630,7 +1630,7 @@ depends on what asks:
   `over_organization_ceiling`; an enrollment saved above it before stays as it is;
 - a mission a person or an API key starts (`cayu cloud compound start`) is refused with 422
   `over_organization_ceiling` when its `--budget` names a `max_cost_microunits` above it, or when
-  it is `--unbounded`; one that names no cost limit runs under the ceiling;
+  it is `--unbounded`; one that names no cost limit uses this stop limit or a lower one.
 - a mission Compass files is refused with 422 `over_organization_ceiling`, and nothing is
   recorded or started;
 - a mission Compass made ready, which Cloud starts on its own, isn't started: it waits, and Cloud
@@ -5364,8 +5364,10 @@ member is refused with `code` `developer_required`. They mirror Cloud's operator
   watches; the Agent must register it, or it won't start with Compass's fork
   controller. Repeat it to watch several. Each `enroll` sets the whole
   enrollment: options left out (`--max-forks`, `--min-runs`, `--lookback-days`,
-  `--mission-budget-usd` and `--monthly-budget-usd`) are not sent, and Cloud
-  decides them; `compass show` prints what it chose. An agent
+  and `--mission-budget-usd`) use defaults where available. The mission amount is the highest
+  stop limit Compass can request for one [mission](#compound-missions). Set `--monthly-budget-usd`
+  to at least one mission's budget. Compass checks whether another mission budget fits
+  this calendar month. `compass show` prints the settings. An agent
   left out is no longer watched. `--release` picks the Release whose objectives judge
   findings (the selected one by default), and `--api-path /cayu/api` is for an
   Agent that mounts Cayu with `mount_cayu` instead of running `cayu serve`.
@@ -5636,7 +5638,11 @@ cayu cloud compound changes pull MISSION_ID CHANGE_ID
   plain-text settings every mission on the Agent gives its evaluation, so never a secret.
 - **Starting.** `start` takes the brief as a JSON file and, with `--budget`, the mission's
   resources merged over the install's defaults (`max_cost_microunits`, `max_total_tokens`,
-  `max_wall_seconds`; at least one stays). `--release` picks another Release than the
+  `max_wall_seconds`; at least one stays). New work stops at the mission's cost limit.
+  The final cost can be higher. A fresh baseline is charged
+  separately and evaluations and model calls in progress can still add charges. A missing
+  bill when the final record is written can leave the total permanently unknown.
+  `--release` picks another Release than the
   selected one, `--eval-target` one of several declared targets, and
   `--acceptance-dimension correctness|cost|time|attention` what it improves. A start whose
   answer was lost is refused with `start_outcome_unknown` on a later try; `--adopt

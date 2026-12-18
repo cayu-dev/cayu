@@ -99,7 +99,7 @@ def test_show_prints_the_limits_use_agents_and_ceilings(
         "    example-agent    web, worker  0     1000              2048",
         "    example-reports  web          1     500               1024",
         "  Ceilings its admin sets:",
-        "    Compass mission budget: 50 USD",
+        "    Highest mission stop limit: 50 USD",
         "    Steps per run: 40",
         "    Set: 2026-11-30T12:00:00+00:00 by user:ada",
     ]
@@ -145,7 +145,7 @@ def test_show_with_no_limits_no_agents_and_no_ceiling_set(
     assert "    CPU (millicores)  0     none" in out
     assert "  Agents that count: none" in out
     assert out.splitlines()[-2:] == [
-        "    Compass mission budget: none",
+        "    Highest mission stop limit: none",
         "    Steps per run: none",
     ]
 
@@ -160,7 +160,7 @@ def test_a_cloud_without_the_run_ceiling_says_it_isnt_offered(
     code, out, _ = _text(["show"], capsys)
 
     assert code == 0
-    assert "    Compass mission budget: 50 USD" in out
+    assert "    Highest mission stop limit: 50 USD" in out
     assert "    Steps per run: not offered by this Cayu Cloud" in out
 
 
@@ -269,12 +269,12 @@ def test_set_sends_the_ceiling_and_says_where_it_acts(
     (request,) = fake.requests
     assert json.loads(request.content) == {"compass_mission_budget_usd": "12.50"}
     assert out.splitlines() == [
-        "Compass mission budget: 12.50 USD",
+        "Highest mission stop limit: 12.50 USD",
         "Set: 2026-11-30T12:00:00+00:00 by user:ada",
         "Cayu Cloud refuses with over_organization_ceiling an enrollment whose mission budget "
         "is above it, a mission Compass files above it, and a mission a person or an API key "
-        "starts with a cost limit above it or unbounded; a start that names no cost limit runs "
-        "under it. A mission Compass made ready above it isn't started: it waits, and Cloud "
+        "starts with a cost limit above it or unbounded; a start that names no cost limit uses "
+        "this limit or a lower one. New work stops at the mission's cost limit. The final cost can be higher. A mission Compass made ready above it isn't started: it waits, and Cloud "
         "tries it again on its later passes. An enrollment saved above it before stays as it is.",
     ]
     assert "acting in Organization Test Organization (org_test)" in err
@@ -291,8 +291,9 @@ def test_set_help_says_what_cloud_does_with_each_kind_of_start_above_the_ceiling
     assert "a mission a person or an API key starts with a cost limit above it or unbounded" in (
         text
     )
-    assert "a start that names no cost limit runs under it" in text
+    assert "a start that names no cost limit uses this limit or a lower one" in text
     assert "A mission Compass made ready above it isn't started: it waits" in text
+    assert "New work stops at the mission's cost limit. The final cost can be higher." in text
     assert "over_organization_ceiling" in text
 
 
@@ -309,7 +310,7 @@ def test_set_removes_the_ceiling_with_null(cloud, capsys: pytest.CaptureFixture[
 
     code, out, _ = _text(["set", "--remove-compass-mission-budget"], capsys)
     assert code == 0
-    assert out.splitlines()[0] == "Compass mission budget: removed"
+    assert out.splitlines()[0] == "Highest mission stop limit: removed"
 
 
 @pytest.mark.parametrize(
@@ -396,7 +397,7 @@ def test_text_is_made_safe_for_the_terminal(cloud, capsys: pytest.CaptureFixture
 
     assert code == 0
     assert "\x1b" not in out
-    assert "Compass mission budget: 5?[2J USD" in out
+    assert "Highest mission stop limit: 5?[2J USD" in out
 
 
 def test_set_sends_only_the_ceilings_it_names(cloud, capsys: pytest.CaptureFixture[str]) -> None:

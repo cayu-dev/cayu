@@ -170,7 +170,13 @@ def test_enroll_help_states_no_default_of_clouds(capsys: pytest.CaptureFixture[s
     help_text = " ".join(capsys.readouterr().out.split())
     for stated in ("default 12", "default 5", "default 14", "default 20", "default 100", "1-16"):
         assert stated not in help_text
-    assert help_text.count("left out, Cayu Cloud decides") == 5
+    assert help_text.count("left out, Cayu Cloud decides") == 3
+    assert "Cloud uses the default when available" in help_text
+    assert "New work stops at the mission's cost limit. The final cost can be higher." in help_text
+    assert "Highest stop limit Compass can request" in help_text
+    assert "room for another mission" in help_text
+    assert "fresh baseline" not in help_text
+    assert "Set this to at least one mission's budget" in help_text
 
 
 def test_enroll_help_leaves_out_the_retired_options_and_says_who_runs_the_model(

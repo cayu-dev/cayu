@@ -734,9 +734,12 @@ def test_brief_and_requirement_are_one_or_the_other(capsys: pytest.CaptureFixtur
 def test_the_docs_and_help_give_the_briefs_shape_and_when_a_budget_is_needed(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as raised:
         main(["cloud", "compound", "start", "--help"])
+    assert raised.value.code == 0
     help_text = " ".join(capsys.readouterr().out.split())
+    assert "New work stops at the mission's cost limit. The final cost can be higher." in help_text
+    assert "fresh baseline" in help_text and "permanently unknown" in help_text
     text = _DOCS.read_text(encoding="utf-8")
     section = text[text.index("\n## Compound missions\n") : text.index("\n## Console projects\n")]
     example = json.loads(section.split("```json\n", 1)[1].split("```", 1)[0])
@@ -751,6 +754,15 @@ def test_the_docs_and_help_give_the_briefs_shape_and_when_a_budget_is_needed(
     for name in ("default_budget", "allow_unbounded"):
         assert f"`{name}`" in prose and name in help_text
     assert "--requirement" in prose and "--title" in prose
+
+
+def test_readiness_help_explains_the_cost_limit(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as raised:
+        main(["cloud", "compound", "readiness", "--help"])
+    assert raised.value.code == 0
+    text = " ".join(capsys.readouterr().out.split())
+    assert "New work stops at the mission's cost limit. The final cost can be higher." in text
+    assert "fresh baseline" not in text
 
 
 def test_a_mission_is_approved_steered_answered_and_its_change_reviewed(

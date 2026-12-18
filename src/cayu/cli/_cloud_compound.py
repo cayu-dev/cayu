@@ -24,6 +24,7 @@ from urllib.parse import quote
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_compass_findings import DIMENSIONS
 from cayu.cli._cloud_compound_pull import pull_change
+from cayu.cli._cloud_mission_cost import MISSION_COST_NOTE
 from cayu.cli._cloud_writes import (
     add_idempotency_key_argument,
     add_message_arguments,
@@ -112,6 +113,9 @@ def add_compound_parser(
             "The mission's resources, as JSON, merged over the install's defaults: for example "
             '{"max_cost_microunits": 50000000, "max_total_tokens": 20000000, '
             '"max_wall_seconds": 86400}. A mission keeps at least one of these limits.'
+            f" {MISSION_COST_NOTE} A fresh baseline is charged separately. Evaluations and model "
+            "calls in progress can still add charges. A missing bill at the end can leave "
+            "the total permanently unknown."
             " Where the install sets none (`readiness` shows every limit in default_budget "
             "null), a start needs --budget naming one, or --unbounded where `readiness` shows "
             "allow_unbounded true."
@@ -155,7 +159,8 @@ def add_compound_parser(
         description=(
             "Whether a mission can start on the Agent's selected Release: its declared eval "
             "targets, whether the host pauses for plan approval, the install's default spend "
-            "limits, mission_coverage, and what would refuse a start."
+            "limits, mission_coverage, and what would refuse a start. "
+            f"{MISSION_COST_NOTE}"
         ),
     ).add_argument("--application", required=True, help="The Agent's name, slug or id.")
 

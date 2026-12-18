@@ -6,8 +6,8 @@ against them, each Agent that counts, and, as `ceilings`, the ceilings an admin 
 Organization sets. Reading needs a developer or an admin, or an API key that can read.
 
 `set` sets the ceilings it names (`PUT /v1/organization/limits/ceilings`) and leaves the others
-as they are. `compass_mission_budget_usd` is the most one mission on the Organization's Compound
-may spend, and so the most an enrollment with Compass may set as its mission budget;
+as they are. `compass_mission_budget_usd` limits the budget a mission or enrollment
+can request. Actual costs can be higher.
 `--remove-compass-mission-budget` removes it. `run_max_steps` is the most model steps one run of
 the Organization's Agents may take; `--remove-run-max-steps` removes it. Only a signed-in admin
 of the Organization sets them: Cloud refuses anyone else, an API key included, with
@@ -31,6 +31,7 @@ from typing import Any
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_features import _reworded
 from cayu.cli._cloud_gateway import _route_missing
+from cayu.cli._cloud_mission_cost import MISSION_COST_NOTE
 from cayu.cli._cloud_releases import add_output_argument
 from cayu.cli._cloud_settings import _cell, _table
 
@@ -54,7 +55,8 @@ _NOT_OFFERED = "not offered by this Cayu Cloud"
 CEILING_HOLDS = (
     "Cayu Cloud refuses with over_organization_ceiling an enrollment whose mission budget is "
     "above it, a mission Compass files above it, and a mission a person or an API key starts "
-    "with a cost limit above it or unbounded; a start that names no cost limit runs under it. "
+    "with a cost limit above it or unbounded; a start that names no cost limit uses this limit or a lower one. "
+    f"{MISSION_COST_NOTE} "
     "A mission Compass made ready above it isn't started: it waits, and Cloud tries it again on "
     "its later passes. An enrollment saved above it before stays as it is."
 )
@@ -104,11 +106,10 @@ def add_organization_limits_parser(
 
     change = commands.add_parser(
         "set",
-        help="Set or remove the ceilings on one mission's spend and one run's steps (admins).",
+        help="Set or remove the ceilings on mission budgets and steps per run (admins).",
         description=(
-            "Set or remove the ceilings it names, leaving the others as they are. The most one "
-            "mission on the Organization's Compound may spend is also the most an enrollment "
-            f"with Compass may set as its mission budget. {CEILING_HOLDS} The most model steps "
+            "Set or remove the ceilings it names, leaving the others as they are. The ceiling limits "
+            f"the mission budget a person or Compass can request. {CEILING_HOLDS} The most model steps "
             f"one run of the Organization's Agents may take: {RUN_CEILING_HOLDS} Needs a "
             "signed-in Organization admin (`cayu cloud login`); Cloud refuses an API key."
         ),
@@ -117,7 +118,7 @@ def add_organization_limits_parser(
     budget.add_argument(
         "--compass-mission-budget-usd",
         metavar="USD",
-        help='The ceiling in US dollars, such as "50" or "12.50".',
+        help='The highest mission stop limit allowed in US dollars, such as "50" or "12.50".',
     )
     budget.add_argument(
         "--remove-compass-mission-budget",
@@ -275,7 +276,10 @@ def _ceiling_lines(ceilings: Mapping[str, Any], *, changed: set[str] | None) -> 
 
     currency = _cell(ceilings.get("currency") or "USD")
     shown = {
-        _MISSION_BUDGET: ("Compass mission budget", lambda value: f"{_cell(value)} {currency}"),
+        _MISSION_BUDGET: (
+            "Highest mission stop limit",
+            lambda value: f"{_cell(value)} {currency}",
+        ),
         _RUN_STEPS: ("Steps per run", _cell),
     }
     lines: list[str] = []
