@@ -233,6 +233,15 @@ _GUEST_CA_FILE_MODE = 0o644
 _CREDENTIALLESS_EGRESS_AUTHORITY_FINGERPRINT = sha256(
     b"cayu.egress-credential-authority.v1\0credentialless"
 ).hexdigest()
+# Optional per-request fields of ``EgressDecision``, carried in the event only when set.
+_EGRESS_REQUEST_RECORD_FIELDS = (
+    "credential",
+    "aws_service",
+    "aws_region",
+    "aws_operation",
+    "request_bytes",
+    "response_bytes",
+)
 VIRTUAL_EGRESS_EVENT_TYPES = (
     EventType.CREDENTIAL_MODE_SELECTED,
     EventType.EGRESS_GRANT_MINTED,
@@ -5016,6 +5025,11 @@ class _EgressAuditBridge:
                     "reason": decision.reason,
                     "authorization_kind": decision.authorization_kind,
                     **({"error_code": decision.error_code} if decision.error_code else {}),
+                    **{
+                        name: value
+                        for name in _EGRESS_REQUEST_RECORD_FIELDS
+                        if (value := getattr(decision, name)) is not None
+                    },
                 },
             ),
             self._execution_profile_fingerprint,

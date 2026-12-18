@@ -31,6 +31,7 @@ from cayu.egress.authority import build_egress_authority_identity as build_egres
 from cayu.egress.authority import compare_egress_authority as compare_egress_authority
 from cayu.egress.aws import AWS_PLACEHOLDER_SECRET as AWS_PLACEHOLDER_SECRET
 from cayu.egress.aws import AWS_SANDBOX_ENVIRONMENT as AWS_SANDBOX_ENVIRONMENT
+from cayu.egress.aws import aws_endpoint_hosts as aws_endpoint_hosts
 from cayu.egress.broker import CapturedRequest as CapturedRequest
 from cayu.egress.broker import CapturedResponse as CapturedResponse
 from cayu.egress.broker import EgressDecision as EgressDecision

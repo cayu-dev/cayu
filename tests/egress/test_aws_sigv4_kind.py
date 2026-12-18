@@ -124,10 +124,11 @@ def _verify(request: CapturedRequest) -> None:
 
 def _broker(
     value: str,
-) -> tuple[Any, VirtualCredentialRegistry, _Resolver, _VerifyingUpstream, list[EgressDecision]]:
+    upstream: Any = None,
+) -> tuple[Any, VirtualCredentialRegistry, _Resolver, Any, list[EgressDecision]]:
     registry = VirtualCredentialRegistry()
     resolver = _Resolver(value)
-    upstream = _VerifyingUpstream()
+    upstream = upstream or _VerifyingUpstream()
     decisions: list[EgressDecision] = []
     broker = TransparentEgressBroker(
         registry=registry,
@@ -136,7 +137,7 @@ def _broker(
             "aws-read": HttpEgressPolicy(
                 name="aws-read",
                 allowed_hosts=list(_HOSTS),
-                allowed_path_prefixes=[("GET", "/"), ("POST", "/")],
+                allowed_path_prefixes=[("GET", "/"), ("HEAD", "/"), ("POST", "/")],
             )
         },
         upstream=upstream,
@@ -202,15 +203,7 @@ def _no_real_part(decisions: list[EgressDecision]) -> None:
 def test_an_sdk_request_is_re_signed_with_the_real_credential(token: bool) -> None:
     broker, registry, resolver, upstream, decisions = _broker(_credential_value(token))
     grant = _grant(registry)
-    request = _client_request(
-        grant.presented_value,
-        service="sts",
-        region="us-east-1",
-        method="POST",
-        host="sts.us-east-1.amazonaws.com",
-        headers={"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"},
-        body=b"Action=GetCallerIdentity&Version=2011-06-15",
-    )
+    request = _sts_call(grant.presented_value)
 
     response = asyncio.run(broker.handle_request(request))
 
@@ -457,3 +450,271 @@ def test_fixed_environment_refuses_real_aws_credentials() -> None:
         with pytest.raises(ValueError, match="must not hold AWS credentials") as caught:
             _validate_fixed_environment({name: "fake-real-looking-value"}, [])
         assert "fake-real-looking-value" not in str(caught.value)
+
+
+def _sts_call(stand_in: str) -> CapturedRequest:
+    return _client_request(
+        stand_in,
+        service="sts",
+        region="us-east-1",
+        method="POST",
+        host="sts.us-east-1.amazonaws.com",
+        headers={"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"},
+        body=b"Action=GetCallerIdentity&Version=2011-06-15",
+    )
+
+
+def test_a_query_protocol_decision_records_the_request() -> None:
+    broker, registry, _, _, decisions = _broker(_credential_value(True))
+    grant = _grant(registry)
+    response = asyncio.run(broker.handle_request(_sts_call(grant.presented_value)))
+    decision = decisions[-1]
+    assert decision.allowed is True
+    assert (decision.credential, decision.aws_service, decision.aws_region) == (
+        "aws",
+        "sts",
+        "us-east-1",
+    )
+    assert decision.aws_operation == "GetCallerIdentity"
+    assert decision.request_bytes == len(b"Action=GetCallerIdentity&Version=2011-06-15")
+    # The scrubbed body as handed on, not the upstream's.
+    assert decision.response_bytes == len(response.body)
+    assert b"[REDACTED_SECRET]" in response.body
+
+
+def test_a_json_protocol_operation_comes_from_its_target() -> None:
+    broker, registry, _, _, decisions = _broker(_credential_value(True))
+    grant = _grant(registry)
+    request = _client_request(
+        grant.presented_value,
+        service="ce",
+        region="us-east-1",
+        method="POST",
+        host="ce.us-east-1.amazonaws.com",
+        headers={
+            "Content-Type": "application/x-amz-json-1.1",
+            "X-Amz-Target": "AWSInsightsIndexService.GetCostAndUsage",
+        },
+        body=b"{}",
+    )
+    asyncio.run(broker.handle_request(request))
+    assert (decisions[-1].aws_service, decisions[-1].aws_operation) == ("ce", "GetCostAndUsage")
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+def test_a_rest_request_has_no_operation_field(method: str) -> None:
+    class _Empty:
+        def prepare(self, request: CapturedRequest, *, limits: EgressUpstreamLimits) -> Any:
+            async def send() -> CapturedResponse:
+                # A custom upstream may return a body even for HEAD.
+                return CapturedResponse(
+                    status_code=200, headers={"Content-Length": "5"}, body=b"hello"
+                )
+
+            return EgressUpstreamOperation(send)
+
+    broker, registry, _, _, decisions = _broker(_credential_value(True), _Empty())
+    grant = _grant(registry)
+    request = _client_request(
+        grant.presented_value,
+        service="s3",
+        region="us-west-2",
+        method=method,
+        host="s3.us-west-2.amazonaws.com",
+        path="/example-bucket/key",
+    )
+    asyncio.run(broker.handle_request(request))
+    decision = decisions[-1]
+    assert decision.allowed is True
+    assert (decision.aws_service, decision.aws_operation) == ("s3", None)
+    # The proxy never sends a HEAD response's body.
+    assert (decision.request_bytes, decision.response_bytes) == (
+        0,
+        0 if method == "HEAD" else 5,
+    )
+
+
+def test_denials_record_what_was_read_before_them() -> None:
+    broker, registry, resolver, _, decisions = _broker(_credential_value(True))
+    grant = _grant(registry)
+    # Refused by the kind (SigV4A), before resolution.
+    asyncio.run(broker.handle_request(_sigv4a(_sts_call(grant.presented_value), "")))
+    refused = decisions[-1]
+    assert refused.allowed is False
+    assert (refused.credential, refused.aws_service, refused.aws_operation) == (
+        "aws",
+        "sts",
+        "GetCallerIdentity",
+    )
+    assert refused.request_bytes == len(b"Action=GetCallerIdentity&Version=2011-06-15")
+    assert refused.response_bytes is None
+    # Denied by the policy.
+    denied_request = _sts_call(grant.presented_value).model_copy(update={"method": "DELETE"})
+    asyncio.run(broker.handle_request(denied_request))
+    assert (decisions[-1].allowed, decisions[-1].credential) == (False, "aws")
+    # An unknown stand-in: no grant, so only the body length.
+    asyncio.run(broker.handle_request(_sts_call("cayu_vc_" + "cd" * 24)))
+    unknown = decisions[-1]
+    assert (unknown.allowed, unknown.credential, unknown.aws_service) == (False, None, None)
+    assert unknown.request_bytes == len(b"Action=GetCallerIdentity&Version=2011-06-15")
+    assert resolver.resolve_count == 0
+    _no_real_part(decisions)
+
+
+def test_a_streamed_response_counts_the_bytes_handed_on_at_its_end() -> None:
+    from cayu.egress.broker import _ResponseStreamChannel
+
+    chunks = [b"data: " + _KEY_ID.encode() + b"\n\n", b"data: two\n\n"]
+
+    class _Streaming:
+        def prepare(self, request: CapturedRequest, *, limits: EgressUpstreamLimits) -> Any:
+            stream = limits.response_stream
+            assert stream is not None
+
+            async def send() -> CapturedResponse:
+                head = CapturedResponse(
+                    status_code=200, headers={"Content-Type": "text/event-stream"}
+                )
+                assert await stream.start(head)
+                for chunk in chunks:
+                    await stream.write(chunk)
+                return head
+
+            return EgressUpstreamOperation(send)
+
+    async def run() -> tuple[bytes, list[EgressDecision]]:
+        broker, registry, _, _, decisions = _broker(_credential_value(True), _Streaming())
+        grant = _grant(registry)
+        channel = _ResponseStreamChannel(asyncio.get_running_loop())
+        _response, buffers = await broker._handle_request_holding_buffer(
+            _sts_call(grant.presented_value), response_stream=channel
+        )
+        for response_buffer in buffers:
+            response_buffer.release()
+        handed_on = b""
+        while (item := channel.get(0)) is not None:
+            kind, payload = item
+            if kind == "data":
+                handed_on += payload
+        return handed_on, decisions
+
+    handed_on, decisions = asyncio.run(run())
+    assert _KEY_ID.encode() not in handed_on
+    assert decisions[-1].allowed is True
+    assert decisions[-1].response_bytes == len(handed_on)
+    assert decisions[-1].response_bytes != sum(len(chunk) for chunk in chunks)
+
+
+def test_the_event_carries_the_recorded_fields_only_when_set() -> None:
+    from cayu.egress.runtime import _EgressAuditBridge
+
+    emitted: list[Any] = []
+
+    async def run() -> None:
+        async def emitter(event: Any) -> Any:
+            emitted.append(event)
+            return event
+
+        bridge = _EgressAuditBridge(
+            loop=asyncio.get_running_loop(),
+            emitter=emitter,
+            session_id="sess_1",
+            interaction_id=None,
+            agent_name="agent",
+            environment_name="env",
+            execution_profile_fingerprint=None,
+        )
+        common = {
+            "destination": "ce.us-east-1.amazonaws.com",
+            "method": "POST",
+            "path": "/",
+            "grant_id": "g1",
+            "policy_name": "aws-read",
+            "reason": None,
+        }
+        bridge(
+            EgressDecision(
+                allowed=True,
+                status_code=200,
+                credential="aws",
+                aws_service="ce",
+                aws_region="us-east-1",
+                aws_operation="GetCostAndUsage",
+                request_bytes=2,
+                response_bytes=7,
+                **common,
+            )
+        )
+        bridge(EgressDecision(allowed=False, status_code=403, request_bytes=0, **common))
+        await bridge.drain()
+
+    asyncio.run(run())
+    first, second = (event.payload for event in emitted)
+    assert {key: first[key] for key in first if key.startswith("aws_") or "bytes" in key} == {
+        "aws_service": "ce",
+        "aws_region": "us-east-1",
+        "aws_operation": "GetCostAndUsage",
+        "request_bytes": 2,
+        "response_bytes": 7,
+    }
+    assert first["credential"] == "aws"
+    assert "credential" not in second
+    assert "aws_service" not in second
+    assert second["request_bytes"] == 0
+
+
+def test_endpoint_hosts_come_from_the_sdk_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("botocore")
+    from cayu.egress import aws_endpoint_hosts
+
+    # A configured endpoint override on this machine must not change the list.
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "https://example.test")
+    monkeypatch.setenv("AWS_USE_FIPS_ENDPOINT", "true")
+    monkeypatch.setenv("AWS_USE_DUALSTACK_ENDPOINT", "true")
+    monkeypatch.setenv("AWS_PROFILE", "profile-that-does-not-exist")
+    hosts = aws_endpoint_hosts(
+        ["ce", "sts", "cloudwatch", "s3"],
+        ["us-east-1", "eu-west-1"],
+        s3_buckets=["example-bucket"],
+    )
+    assert "ce.us-east-1.amazonaws.com" in hosts
+    assert {"sts.us-east-1.amazonaws.com", "sts.eu-west-1.amazonaws.com"} <= set(hosts)
+    assert "monitoring.eu-west-1.amazonaws.com" in hosts
+    assert {"s3.amazonaws.com", "example-bucket.s3.amazonaws.com"} <= set(hosts)
+    assert "example-bucket.s3.eu-west-1.amazonaws.com" in hosts
+    assert hosts == sorted(set(hosts))
+    assert not any("example.test" in host for host in hosts)
+
+
+@pytest.mark.parametrize(
+    ("content_type", "target", "body", "operation"),
+    [
+        # A query-protocol body runs its Action whatever X-Amz-Target says.
+        (
+            "application/x-www-form-urlencoded",
+            "Ec2.DescribeRegions",
+            b"Action=RunInstances&MinCount=1",
+            "RunInstances",
+        ),
+        ("application/x-amz-json-1.1", "Svc_2014.StartQuery", b"{}", "StartQuery"),
+        # A target on a body that isn't AWS JSON names nothing the service runs.
+        ("application/json", "Svc.StartQuery", b"{}", None),
+        ("application/x-www-form-urlencoded", None, b"Version=1&Action=Describe", "Describe"),
+    ],
+)
+def test_the_operation_comes_from_the_source_the_protocol_reads(
+    content_type: str, target: str | None, body: bytes, operation: str | None
+) -> None:
+    from cayu.egress.credential_kinds import describe_aws_request
+
+    headers = {
+        "Authorization": "AWS4-HMAC-SHA256 Credential=cayu_vc_x/20270115/us-east-1/ec2/"
+        "aws4_request, SignedHeaders=host;x-amz-date, Signature=00",
+        "Content-Type": content_type,
+    }
+    if target is not None:
+        headers["X-Amz-Target"] = target
+    details = describe_aws_request("aws_sigv4", headers, body)
+    assert details.get("aws_operation") == operation
+    assert (details["aws_service"], details["aws_region"]) == ("ec2", "us-east-1")
+    assert describe_aws_request("opaque_bearer", headers, body) == {}

@@ -503,6 +503,20 @@ credential variable as a credential unless it holds a virtual stand-in or that
 placeholder, so a sandbox with an `aws_sigv4` credential passes it, and a real
 key, secret or session token still fails it.
 
+`aws_endpoint_hosts(services, regions, *, s3_buckets=())` (`cayu[aws]`) builds the
+host list from the AWS SDK's own endpoint rules instead of a table you keep:
+`services` are boto3 client names, each bucket in `s3_buckets` adds its
+virtual-hosted name, and an endpoint override configured on the machine is
+ignored. If the sandbox's SDK resolves a host the list lacks, the broker denies it
+with "Destination not bound to grant.", so the mismatch shows.
+
+Each request's `egress.request.authorized` or `egress.request.denied` event also
+names the AWS service and region from the credential scope (`aws_service`,
+`aws_region`) and, where the request names one, the operation (`aws_operation`:
+`X-Amz-Target`'s part after the last `.`, or a form body's `Action`; REST requests
+have none, their method and path say it), so an application can count and price
+its AWS requests from its own event stream.
+
 ### Credentialless approved destinations for coding agents
 
 An approved destination can use the same enforced egress network without a
@@ -1331,7 +1345,13 @@ a CONNECT refusal before HTTP credential or path authority exists, and it and
 credentialless records have a null `grant_id`. They are emitted best-effort from the proxy path and can lag
 or reorder around terminal session events; the enforcement decision itself is
 still synchronous inside the broker. Payloads carry grant id, destination,
-method, path, policy name, and decision/status.
+method, path, policy name, and decision/status, plus `request_bytes` (the request
+body's length) and, for a virtual credential, `credential` (the grant's secret
+name, never its value). A request whose response was handed on carries
+`response_bytes`, the scrubbed body's length as the workload received it; for a
+streamed response it is counted to the stream's end, where the event is recorded.
+An `aws_sigv4` request adds `aws_service`, `aws_region` and, where it names one,
+`aws_operation`. Each field is left out where it has no value.
 The grant events carry the grant's `destinations`, sorted.
 
 ## Scope: what virtual egress does and does not cover

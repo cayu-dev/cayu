@@ -12,7 +12,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 import httpx
@@ -43,6 +43,7 @@ from cayu.egress.agent_broker import AgentBrokerEntryRefusedError, AgentBrokerUp
 from cayu.egress.credential_kinds import (
     AppliedCredential,
     OutboundRequest,
+    describe_aws_request,
     extract_presented_credential,
     presigned_virtual_aws_credential,
     supported_credential_kind_descriptor,
@@ -266,6 +267,28 @@ class EgressDecision:
         "virtual_credential"
     )
     error_code: str | None = None
+    # The grant's secret name (never its value), for a virtual-credential request.
+    credential: str | None = None
+    # The AWS service, region and operation of an ``aws_sigv4`` request, as the
+    # request names them; the operation is absent for REST services.
+    aws_service: str | None = None
+    aws_region: str | None = None
+    aws_operation: str | None = None
+    # The request body's length, and the length of the scrubbed response body as
+    # handed on (counted to a streamed response's end); absent where there is none.
+    request_bytes: int | None = None
+    response_bytes: int | None = None
+
+
+@dataclass(frozen=True)
+class _RequestRecord:
+    """What a decision records about the request beyond its destination and policy."""
+
+    credential: str | None = None
+    aws: Mapping[str, str] = field(default_factory=dict)
+
+    def fields(self) -> dict[str, Any]:
+        return {"credential": self.credential, **self.aws}
 
 
 @dataclass(frozen=True)
@@ -450,6 +473,7 @@ class _ForwardingAuthorization:
     authorization_kind: AuthorizationKind
     secrets: tuple[str, ...] = ()
     require_identity_encoding: bool = False
+    record: _RequestRecord | None = None
 
 
 @dataclass
@@ -1882,6 +1906,10 @@ class TransparentEgressBroker:
 
         try:
             grant = lease.grant
+            record = _RequestRecord(
+                credential=grant.secret.name,
+                aws=describe_aws_request(grant.credential_kind, request.headers, request.body),
+            )
 
             if (
                 request.host not in grant.destinations
@@ -1895,6 +1923,7 @@ class TransparentEgressBroker:
                     403,
                     "Destination not bound to grant.",
                     error_code="destination_denied",
+                    record=record,
                 )
 
             policy = self._policies.get(grant.policy_name) if grant.policy_name else None
@@ -1905,6 +1934,7 @@ class TransparentEgressBroker:
                     grant.policy_name,
                     403,
                     "No egress policy bound to grant.",
+                    record=record,
                 )
 
             decision = policy.authorize(request.policy_view())
@@ -1917,6 +1947,7 @@ class TransparentEgressBroker:
                     403,
                     decision.reason or "Denied by policy.",
                     error_code="destination_denied",
+                    record=record,
                 )
 
             credential_kind = supported_credential_kind_descriptor(grant.credential_kind)
@@ -1927,6 +1958,7 @@ class TransparentEgressBroker:
                     policy.name,
                     403,
                     f"Unsupported credential kind {grant.credential_kind!r}.",
+                    record=record,
                 )
             if not credential_kind.accepts(presented):
                 return self._deny(
@@ -1935,6 +1967,7 @@ class TransparentEgressBroker:
                     policy.name,
                     403,
                     "Virtual credential authentication scheme does not match its grant.",
+                    record=record,
                 )
 
             # The request as it will go upstream: the request target as HTTPX encodes
@@ -1973,6 +2006,7 @@ class TransparentEgressBroker:
                     400,
                     refusal,
                     error_code="unsupported_credential_use",
+                    record=record,
                 )
 
             # A resolution failure (bad vault, etc.) is reported distinctly from a
@@ -1993,6 +2027,7 @@ class TransparentEgressBroker:
                     503,
                     "Credential resolution capacity is exhausted.",
                     error_code="credential_resolution_capacity_exhausted",
+                    record=record,
                 )
             except Exception:
                 return self._deny(
@@ -2002,13 +2037,19 @@ class TransparentEgressBroker:
                     502,
                     "Credential resolution failed.",
                     error_code="credential_resolution_failed",
+                    record=record,
                 )
 
             try:
                 lease.ensure_active()
             except VirtualCredentialError:
                 return self._deny(
-                    request, grant.grant_id, policy.name, 403, "Virtual credential is not valid."
+                    request,
+                    grant.grant_id,
+                    policy.name,
+                    403,
+                    "Virtual credential is not valid.",
+                    record=record,
                 )
 
             # Test-mode-only guard: the key class is checked inside broker code (the
@@ -2023,6 +2064,7 @@ class TransparentEgressBroker:
                         403,
                         "Bound credential is not a test-mode key; refusing "
                         "(set require_test_mode_credentials=False to allow live keys).",
+                        record=record,
                     )
 
             try:
@@ -2038,6 +2080,7 @@ class TransparentEgressBroker:
                     502,
                     "Credential could not be applied to the request.",
                     error_code="credential_application_failed",
+                    record=record,
                 )
 
             return await self._forward_authorized(
@@ -2054,6 +2097,7 @@ class TransparentEgressBroker:
                     policy_name=policy.name,
                     authorization_kind="virtual_credential",
                     secrets=applied.secrets,
+                    record=record,
                     require_identity_encoding=isinstance(
                         policy, (BrowserEgressPolicy, PublicWebEgressPolicy)
                     ),
@@ -2452,6 +2496,7 @@ class TransparentEgressBroker:
                 503,
                 "Egress response buffer budget is exhausted; retry when other downloads finish.",
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code="upstream_capacity_exhausted",
             )
         except _UpstreamCapacityError:
@@ -2462,6 +2507,7 @@ class TransparentEgressBroker:
                 503,
                 "Upstream operation capacity is exhausted.",
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code="upstream_capacity_exhausted",
             )
         except _UpstreamDestinationDeniedError:
@@ -2472,6 +2518,7 @@ class TransparentEgressBroker:
                 403,
                 "Upstream destination is not publicly routable.",
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code="destination_denied",
             )
         except EgressDestinationDeniedError as exc:
@@ -2482,6 +2529,7 @@ class TransparentEgressBroker:
                 403,
                 exc.reason,
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code="destination_denied",
             )
         except AgentBrokerEntryRefusedError as exc:
@@ -2492,6 +2540,7 @@ class TransparentEgressBroker:
                 502,
                 exc.reason,
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code="upstream_entry_refused",
             )
         except _UpstreamDnsError:
@@ -2502,6 +2551,7 @@ class TransparentEgressBroker:
                 502,
                 "Upstream destination resolution failed.",
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code="dns_failure",
             )
         except _UpstreamTimeoutError:
@@ -2512,6 +2562,7 @@ class TransparentEgressBroker:
                 504,
                 "Upstream request timed out.",
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code="timeout",
             )
         except _UpstreamResponseTooLargeError:
@@ -2522,6 +2573,7 @@ class TransparentEgressBroker:
                 502,
                 "Upstream response exceeded the configured byte limit.",
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code="oversized_response",
             )
         except _UpstreamUnsupportedEncodingError:
@@ -2532,6 +2584,7 @@ class TransparentEgressBroker:
                 502,
                 "Upstream response content encoding is unsupported.",
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code="unsupported_content",
             )
         except _UpstreamContentDecodingError:
@@ -2542,6 +2595,7 @@ class TransparentEgressBroker:
                 502,
                 "Upstream response content encoding is invalid.",
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code="fetch_failed",
             )
         except _ResponseStreamStoppedError as stopped:
@@ -2554,6 +2608,7 @@ class TransparentEgressBroker:
                 502,
                 "Upstream request failed.",
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code=_upstream_failure_code(error),
             )
         if response_stream is not None and response_stream.started:
@@ -2588,6 +2643,7 @@ class TransparentEgressBroker:
                 502,
                 "Upstream returned an encoded response body.",
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code="unsupported_content",
             )
         if authorization.require_identity_encoding:
@@ -2599,6 +2655,7 @@ class TransparentEgressBroker:
                     502,
                     "Upstream response exceeded the browser byte limit.",
                     authorization_kind=authorization.authorization_kind,
+                    record=authorization.record,
                     error_code="oversized_response",
                 )
         elif len(response.body) > effective_response_limit:
@@ -2609,6 +2666,7 @@ class TransparentEgressBroker:
                 502,
                 "Upstream response exceeded the proxy byte limit.",
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code="oversized_response",
             )
         if response.representation_length is not None and (
@@ -2634,6 +2692,7 @@ class TransparentEgressBroker:
                 503,
                 "Egress response buffer budget is exhausted; retry when other downloads finish.",
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code="upstream_capacity_exhausted",
             )
         except _UpstreamCookieHeadersError:
@@ -2644,6 +2703,7 @@ class TransparentEgressBroker:
                 502,
                 "Upstream Set-Cookie headers are invalid or exceed their bound.",
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code="fetch_failed",
             )
         except _UpstreamResponseTooLargeError:
@@ -2654,6 +2714,7 @@ class TransparentEgressBroker:
                 502,
                 "Redacted upstream response exceeded the proxy byte limit.",
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code="oversized_response",
             )
         self._record(
@@ -2667,6 +2728,12 @@ class TransparentEgressBroker:
                 policy_name=authorization.policy_name,
                 reason=None,
                 authorization_kind=authorization.authorization_kind,
+                request_bytes=len(request.body),
+                **(authorization.record.fields() if authorization.record else {}),
+                # The proxy never sends a HEAD response's body.
+                response_bytes=0
+                if request.method.upper() == "HEAD"
+                else len(scrubbed_response.body),
             )
         )
         return scrubbed_response
@@ -2744,6 +2811,7 @@ class TransparentEgressBroker:
                 502,
                 "Upstream returned a body for a response it streamed.",
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code="upstream_failed",
             )
         if ensure_authority is not None:
@@ -2763,6 +2831,7 @@ class TransparentEgressBroker:
                 503,
                 "Egress response buffer budget is exhausted; retry when other downloads finish.",
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code="upstream_capacity_exhausted",
             )
         except _UpstreamResponseTooLargeError:
@@ -2773,6 +2842,7 @@ class TransparentEgressBroker:
                 502,
                 "Upstream response exceeded the configured byte limit.",
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code="oversized_response",
             )
         except Exception:
@@ -2783,6 +2853,7 @@ class TransparentEgressBroker:
                 502,
                 "Upstream request failed.",
                 authorization_kind=authorization.authorization_kind,
+                record=authorization.record,
                 error_code="upstream_failed",
             )
         head = response_stream._head
@@ -2798,6 +2869,10 @@ class TransparentEgressBroker:
                 policy_name=authorization.policy_name,
                 reason=None,
                 authorization_kind=authorization.authorization_kind,
+                request_bytes=len(request.body),
+                **(authorization.record.fields() if authorization.record else {}),
+                # Every scrubbed byte the stream handed on, its held-back tail included.
+                response_bytes=response_stream._forwarded_bytes,
             )
         )
         # No await follows: the end marker and the recorded decision cannot be
@@ -2821,6 +2896,7 @@ class TransparentEgressBroker:
             504 if error_code == "proxy_broker_timeout" else 502,
             "The streamed response was cancelled before it completed.",
             authorization_kind=authorization.authorization_kind,
+            record=authorization.record,
             error_code=error_code,
         )
 
@@ -2839,6 +2915,7 @@ class TransparentEgressBroker:
             502,
             "Client disconnected during the streamed response.",
             authorization_kind=authorization.authorization_kind,
+            record=authorization.record,
             error_code="client_disconnected",
         )
 
@@ -3040,6 +3117,7 @@ class TransparentEgressBroker:
             403,
             reason,
             authorization_kind=authorization.authorization_kind,
+            record=authorization.record,
         )
 
     def _begin_credentialless_request(self) -> bool:
@@ -3070,6 +3148,7 @@ class TransparentEgressBroker:
             "virtual_credential"
         ),
         error_code: str = "request_denied",
+        record: _RequestRecord | None = None,
     ) -> CapturedResponse:
         self._record(
             EgressDecision(
@@ -3083,6 +3162,8 @@ class TransparentEgressBroker:
                 reason=reason,
                 authorization_kind=authorization_kind,
                 error_code=error_code,
+                request_bytes=len(request.body),
+                **(record.fields() if record else {}),
             )
         )
         body = json.dumps({"error": {"message": reason, "code": error_code}}).encode()

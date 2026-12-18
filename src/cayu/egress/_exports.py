@@ -3,6 +3,7 @@
 EXPORTS: dict[str, tuple[str, str]] = {
     "AWS_PLACEHOLDER_SECRET": ("cayu.egress.aws", "AWS_PLACEHOLDER_SECRET"),
     "AWS_SANDBOX_ENVIRONMENT": ("cayu.egress.aws", "AWS_SANDBOX_ENVIRONMENT"),
+    "aws_endpoint_hosts": ("cayu.egress.aws", "aws_endpoint_hosts"),
     "AgentBrokerUpstreamTransport": ("cayu.egress.agent_broker", "AgentBrokerUpstreamTransport"),
     "ApprovedEgressDestination": ("cayu.egress.destinations", "ApprovedEgressDestination"),
     "BrowserEgressPolicy": ("cayu.egress.policy", "BrowserEgressPolicy"),
@@ -158,6 +159,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
 PUBLIC_NAMES = [
     "AWS_PLACEHOLDER_SECRET",
     "AWS_SANDBOX_ENVIRONMENT",
+    "aws_endpoint_hosts",
     "AgentBrokerUpstreamTransport",
     "ApprovedEgressDestination",
     "BrowserEgressPolicy",

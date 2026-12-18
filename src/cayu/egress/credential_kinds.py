@@ -338,6 +338,50 @@ def _apply_aws_sigv4(secret: str, request: OutboundRequest, now: datetime) -> Ap
     return AppliedCredential(headers=headers, secrets=credential.secret_values())
 
 
+_AWS_OPERATION = re.compile(r"[A-Za-z0-9]+")
+_FORM_MEDIA_TYPE = "application/x-www-form-urlencoded"
+# AWS's JSON protocols send application/x-amz-json-1.0 or -1.1 with X-Amz-Target.
+_JSON_MEDIA_TYPE_PREFIX = "application/x-amz-json"
+
+
+def describe_aws_request(
+    credential_kind: str, headers: Mapping[str, str], body: bytes
+) -> dict[str, str]:
+    """The AWS service, region and operation an ``aws_sigv4`` request names, as far as it does.
+
+    Read from the request alone, never a secret: the service and region from the client's
+    ``Credential=`` scope, the operation from ``X-Amz-Target`` for an AWS JSON body (the
+    part after the last ``.``) or a form body's ``Action`` (query protocol). A REST request has
+    no operation field; its method and path are its operation. A value that isn't
+    well-formed is left out."""
+
+    if credential_kind != "aws_sigv4":
+        return {}
+    details: dict[str, str] = {}
+    signature = _aws_signature(headers)
+    if not isinstance(signature, str):
+        details["aws_service"] = signature.service
+        details["aws_region"] = signature.region
+    # The source the protocol reads, chosen by the body's media type: a query-protocol
+    # service runs the form's Action whatever X-Amz-Target says, so a workload can't
+    # make the record name another operation.
+    operation: str | None = None
+    media_type = (_header(headers, "content-type") or "").split(";", 1)[0].strip().lower()
+    if media_type.startswith(_JSON_MEDIA_TYPE_PREFIX):
+        target = _header(headers, "x-amz-target")
+        if target is not None:
+            operation = target.strip().rpartition(".")[2]
+    elif media_type == _FORM_MEDIA_TYPE:
+        for piece in body.split(b"&"):
+            name, _, value = piece.partition(b"=")
+            if name == b"Action":
+                operation = unquote(value.decode("ascii", "replace"))
+                break
+    if operation is not None and _AWS_OPERATION.fullmatch(operation):
+        details["aws_operation"] = operation
+    return details
+
+
 def presigned_aws_query(query: str) -> bool:
     """Whether a query carries AWS query authentication (a presigned URL)."""
 

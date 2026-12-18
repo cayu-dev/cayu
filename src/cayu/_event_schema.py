@@ -3067,8 +3067,9 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
         public_authority_keys=_EXECUTION_PROFILE_PUBLIC_AUTHORITY_KEYS,
     )
     egress_request_policy = _observed_policy(
-        "action allowed authorization_kind credential destination execution_profile_fingerprint "
-        "grant_id metadata method path policy_name reason request_id status_code",
+        "action allowed authorization_kind aws_operation aws_region aws_service credential "
+        "destination execution_profile_fingerprint grant_id metadata method path "
+        "policy_name reason request_bytes request_id response_bytes status_code",
         authority_keys={"execution_profile_fingerprint"},
         public_authority_keys=_EXECUTION_PROFILE_PUBLIC_AUTHORITY_KEYS,
         untrusted_container_keys={"metadata"},
