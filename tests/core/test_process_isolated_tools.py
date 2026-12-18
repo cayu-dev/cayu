@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock
 from uuid import uuid4
 
 import httpx
@@ -2023,6 +2024,31 @@ def test_real_child_rejects_a_loaded_factory_with_conflicting_identity() -> None
         )
 
     assert caught.value.code == "child_factory_identity_mismatch"
+
+
+def test_request_stdin_can_finish_closing_after_the_cleanup_grace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        monkeypatch.setattr(loop, "time", lambda: now)
+
+        async def delayed_close() -> None:
+            nonlocal now
+            closed = asyncio.Event()
+            loop.call_later(1, closed.set)
+            now += 1
+            await closed.wait()
+
+        writer = Mock(spec=asyncio.StreamWriter)
+        writer.wait_closed.side_effect = delayed_close
+        async with asyncio.timeout(10):
+            await isolated_process._write_request(writer, b"{}")
+        writer.close.assert_called_once_with()
+        writer.wait_closed.assert_awaited_once()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.process

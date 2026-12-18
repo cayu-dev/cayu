@@ -2089,10 +2089,9 @@ async def _write_request(writer: asyncio.StreamWriter, data: bytes) -> None:
     finally:
         writer.close()
         with suppress(BrokenPipeError, ConnectionResetError):
-            await asyncio.wait_for(
-                writer.wait_closed(),
-                timeout=_PIPE_CLOSE_SETTLEMENT_SECONDS,
-            )
+            # Closing stdin flushes buffered request bytes as the worker starts.
+            # The exchange deadline bounds this write, not the cleanup grace.
+            await writer.wait_closed()
 
 
 async def _close_process_stdin(writer: asyncio.StreamWriter) -> None:

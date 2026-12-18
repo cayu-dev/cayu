@@ -114,9 +114,6 @@ from cayu.context.structured_output import (
     StructuredOutputSpec,
     require_secret_free_structured_output_spec,
 )
-from cayu.context.structured_output import (
-    _require_native_structured_output_support as _require_provider_native_output_support,
-)
 from cayu.environments.factory import EnvironmentFactoryOperation
 from cayu.events import (
     Event,
@@ -300,6 +297,7 @@ from cayu.runtime._session_finalization import (
     _interaction_transition_replay_failures,
     _recovery_task_event,
 )
+from cayu.runtime._session_preparation import _require_native_structured_output_support
 from cayu.runtime._stranded_approval_denial import require_stranded_approval_review
 from cayu.runtime._terminal_event_publication import TerminalEventPublication
 from cayu.runtime._terminal_evidence_finalization import (
@@ -557,18 +555,6 @@ def _approval_failure_identity(request: ToolApprovalRequest) -> ApprovalTaskFail
         tool_round_id=request.tool_round_id,
         tool_call_id=request.tool_call_id,
         resolution_request_digest=approval_support.approval_resolution_request_digest(request),
-    )
-
-
-def _require_native_structured_output_support(
-    structured_output: StructuredOutputSpec | None,
-    *,
-    registered_provider: runtime_records.RegisteredProvider,
-) -> None:
-    _require_provider_native_output_support(
-        structured_output,
-        provider_name=registered_provider.name,
-        provider=registered_provider.provider,
     )
 
 

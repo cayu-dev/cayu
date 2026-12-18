@@ -1261,7 +1261,10 @@ def _settled_task_retry_attempt(
     elif request.disposition is TaskRetryAttemptDisposition.SUCCEEDED:
         status = TaskStatus.COMPLETED
         disposition = TaskRetrySeriesDisposition.SUCCEEDED
-    elif request.disposition is TaskRetryAttemptDisposition.CANCELLED:
+    elif request.disposition is TaskRetryAttemptDisposition.CANCELLED or (
+        request.disposition is TaskRetryAttemptDisposition.RETRYABLE_FAILURE
+        and event_refusal is TaskRetrySeriesDisposition.CANCELLED
+    ):
         status = TaskStatus.CANCELLED
         disposition = TaskRetrySeriesDisposition.CANCELLED
     elif request.disposition is TaskRetryAttemptDisposition.NON_RETRYABLE_FAILURE:
