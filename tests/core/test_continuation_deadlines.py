@@ -570,6 +570,74 @@ def test_work_attempts_refuse_a_resume_deadline_they_would_ignore() -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.anyio
+@pytest.mark.store_semantics
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+async def test_conflicting_retries_preserve_the_time_left_at_the_last_approval_pause(
+    skip_ahead, monkeypatch, backend, tmp_path, request, sqlite_resources
+) -> None:
+    from tests.environments.test_factory_secret_scope import _Factory
+
+    import cayu.deadlines as deadlines
+    from cayu.environments import EnvironmentFactoryOperation, EnvironmentSpec
+
+    # Conflict reports must be timestamped after the stored deadline passes.
+    monkeypatch.setattr("cayu.events.datetime", deadlines.datetime)
+
+    class FlakyFactory(_Factory):
+        failed = False
+
+        async def create(self, request):
+            if request.operation is EnvironmentFactoryOperation.RECONNECT and not self.failed:
+                self.failed = True
+                skip_ahead(30)  # Time spent reconnecting, unlike the human wait, counts.
+                raise RuntimeError("transient reconnect failure")
+            return await super().create(request)
+
+    store = _store(backend, tmp_path, request)
+    async with sqlite_resources as resources, _app(store) as app:
+        if backend == "sqlite":
+            resources.own(store)
+        app.register_environment_factory(
+            EnvironmentSpec(name="managed"), FlakyFactory(), default=True
+        )
+        await _pause_in_handler(app, "filing", "approval")
+        failed = await _settle(app, "filing", "approval")
+        pause = failed[-1]
+        assert pause.type is EventType.SESSION_INTERRUPTED
+        assert pause.payload["interruption_type"] == "tool_approval_required"
+        assert any(e.type is EventType.ENVIRONMENT_FACTORY_FAILED for e in failed)
+        original = (await store.load("filing")).execution_deadline
+        assert original.origin == "run_default"
+        left = original.expires_at - pause.timestamp
+        pending = (await store.load_checkpoint("filing"))["pending_tool_approval"]
+        skip_ahead(180)
+        assert original.expired
+        for deadline in (None, ExecutionDeadline.after(600)):
+            conflicting = ToolApprovalRequest(
+                session_id="filing",
+                approval_id=pending["approval_id"],
+                tool_round_id=pending["tool_round_id"],
+                tool_call_id=pending["tool_call_id"],
+                decision=ToolApprovalDecision.APPROVE,
+                reason="other review",
+                execution_deadline=deadline,
+            )
+            refusal = [e async for e in app.resolve_tool_approval(conflicting)]
+            assert refusal[-1].type is EventType.SESSION_INTERRUPTED
+            assert "different resolution request" in refusal[-1].payload["error"]
+            assert refusal[-1].timestamp > original.expires_at
+            assert (await store.load("filing")).execution_deadline.expires_at == original.expires_at
+
+        skip_ahead(180)
+        retried_at = skip_ahead.now()
+        retried = await _settle(app, "filing", "approval")
+        assert retried[-1].type is EventType.SESSION_COMPLETED
+        renewed = (await store.load("filing")).execution_deadline
+        assert renewed.origin == "run_default"
+        assert abs((renewed.expires_at - retried_at - left).total_seconds()) < 5
+
+
 def test_renewing_the_same_pause_twice_gives_back_the_same_time(skip_ahead) -> None:
     from cayu.runtime._continuation_deadline import plan_continuation_deadline
 

@@ -154,6 +154,7 @@ from cayu.runtime._approved_tool_arguments import (
     arguments_revision_payload,
 )
 from cayu.runtime._auxiliary_invocation import AuxiliaryInvocationPolicy
+from cayu.runtime._continuation_deadline import SettleAdmissionHook
 from cayu.runtime._continuation_environment import ContinuationEnvironment
 from cayu.runtime._continuation_failure import _continuation_failure_payload
 from cayu.runtime._continuation_task_failure import (
@@ -2209,7 +2210,7 @@ class RecoveryCoordinator:
         *,
         task_id: str | None = None,
         before_mutation: RecoveryMutationHook | None = None,
-        after_admission: RecoveryAdmissionHook | None = None,
+        after_admission: SettleAdmissionHook | None = None,
         on_admitted: Callable[[Session], None] | None = None,
         participant_context: CollaborationAccessContext | None = None,
     ) -> AsyncGenerator[Event, None]:
@@ -2236,7 +2237,7 @@ class RecoveryCoordinator:
         *,
         task_id: str | None = None,
         before_mutation: RecoveryMutationHook | None = None,
-        after_admission: RecoveryAdmissionHook | None = None,
+        after_admission: SettleAdmissionHook | None = None,
         on_admitted: Callable[[Session], None] | None = None,
         foreground_gate: GateReplay | None = None,
         participant_context: CollaborationAccessContext | None = None,
@@ -2530,12 +2531,13 @@ class RecoveryCoordinator:
         pending_approval: PendingToolApproval | None = None
         pending_round: pending_rounds.PendingToolRound | None = None
         claimed_intent: pending_approval_reader.ApprovalResolutionIntent | None = None
+        decision_admitted = False
 
         def claim_exact_approval(
             _current_session: Session,
             checkpoint: dict[str, Any] | None,
         ) -> dict[str, Any] | None:
-            nonlocal claimed_intent, pending_approval, pending_round
+            nonlocal claimed_intent, decision_admitted, pending_approval, pending_round
             pending_approval, pending_round = _pending_approval_and_round_for_atomic_claim(
                 checkpoint,
                 approval_id=request.approval_id,
@@ -2615,6 +2617,7 @@ class RecoveryCoordinator:
                     ] = current_intent.model_dump(mode="json")
             if current_intent is not None:
                 claimed_intent = current_intent
+                decision_admitted = accepted_request
                 if foreground_gate is not None:
                     claimed_checkpoint = foreground_gate.select(
                         _current_session, claimed_checkpoint
@@ -2645,7 +2648,14 @@ class RecoveryCoordinator:
                 claimed_checkpoint,
                 redactor=self._secret_redactor,
             )
+            decision_admitted = claimed_intent is not None
             return claimed_checkpoint
+
+        async def after_approval_admission() -> Session | None:
+            # A conflicting retry can resume to report the interruption without
+            # admitting the decision. Recheck task authority but keep the deadline.
+            assert after_admission is not None
+            return await after_admission(decision_admitted=decision_admitted)
 
         try:
             (
@@ -2659,7 +2669,7 @@ class RecoveryCoordinator:
                 checkpoint_transform=claim_exact_approval,
                 execution_profile_snapshot=execution_profile_snapshot,
                 before_mutation=before_mutation,
-                after_admission=after_admission,
+                after_admission=after_approval_admission if after_admission is not None else None,
                 on_admitted=on_admitted,
                 invocation_context=invocation_context,
                 profile_adoption=profile_adoption,
@@ -2707,6 +2717,7 @@ class RecoveryCoordinator:
             budget_policy=budget_policy_snapshot,
             deferred_messages=pending_round.deferred_messages,
             claimed_resolution_intent=claimed_intent,
+            approval_retry_conflict=claimed_intent is not None and not decision_admitted,
             invocation_context=invocation_context,
             foreground_gate=foreground_gate,
             model_continuation_check=model_continuation_check,
@@ -4941,6 +4952,7 @@ class RecoveryCoordinator:
         emit_resume_event: bool = True,
         enforce_expiry: bool = True,
         claimed_resolution_intent: pending_approval_reader.ApprovalResolutionIntent | None = None,
+        approval_retry_conflict: bool = False,
         recovery_closure_only: bool = False,
         invocation_context: InvocationContext | None = None,
         foreground_gate: GateReplay | None = None,
@@ -6004,6 +6016,8 @@ class RecoveryCoordinator:
                         redactor=self._secret_redactor,
                     ),
                 }
+                if approval_retry_conflict:
+                    payload["approval_retry_conflict"] = True
                 if manual_recovery is not None:
                     payload["approval_id"] = pending_approval.approval_id
                     payload["tool_call_id"] = manual_recovery.tool_call_id

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from cayu.approvals.tools import ToolApprovalRequest
 from cayu.approvals.user_input import UserInputResponse
@@ -35,7 +35,6 @@ from cayu.deadlines import (
     waiting_for_a_person_counts,
 )
 from cayu.events import Event, EventType
-from cayu.runtime._recovery_admission import RecoveryAdmissionHook
 from cayu.runtime._run_limit_stream import DeadlineOutcomeAdmission
 from cayu.sessions._deadline_replacement import (
     RUN_IN_PROGRESS_STATUSES,
@@ -69,25 +68,43 @@ _LIFECYCLE_EVENTS = (
 
 
 async def human_wait_pause(store: SessionStore, session: Session) -> Event | None:
-    """The session's pause for a person, if that pause is its latest lifecycle event."""
+    """Find the current pause, ignoring conflict reports for that same approval."""
 
-    records = await store.query_events(
-        EventQuery(
-            session_id=session.id,
-            event_types=_LIFECYCLE_EVENTS,
-            order_by=EventOrder.SEQUENCE_DESC,
-            limit=1,
+    before_sequence = None
+    conflict_approval_id = None
+    while True:
+        records = await store.query_events(
+            EventQuery(
+                session_id=session.id,
+                event_types=_LIFECYCLE_EVENTS,
+                order_by=EventOrder.SEQUENCE_DESC,
+                before_sequence=before_sequence,
+                limit=1,
+            )
         )
-    )
-    if not records:
-        return None
-    event = records[0].event
-    if (
-        event.type is not EventType.SESSION_INTERRUPTED
-        or event.payload.get("interruption_type") not in HUMAN_WAIT_INTERRUPTIONS
-    ):
-        return None
-    return event
+        if not records:
+            return None
+        event = records[0].event
+        interruption = event.payload.get("interruption_type")
+        if (
+            event.type != EventType.SESSION_INTERRUPTED
+            or interruption not in HUMAN_WAIT_INTERRUPTIONS
+        ):
+            return None
+        if interruption != "tool_approval_required":
+            return event if conflict_approval_id is None else None
+        approval = event.payload.get("approval")
+        approval_id = approval.get("approval_id") if isinstance(approval, dict) else None
+        if conflict_approval_id is not None and approval_id != conflict_approval_id:
+            return None
+        if event.payload.get("approval_retry_conflict") is not True:
+            return event
+        # Reporting a conflict didn't resume execution or renew its deadline.
+        # Keep the pause's timestamp and ID, including across repeated retries.
+        if not isinstance(approval_id, str):
+            return None
+        conflict_approval_id = approval_id
+        before_sequence = records[0].sequence
 
 
 async def renewed_human_wait_deadline(
@@ -271,25 +288,31 @@ class ContinuationDeadlinePlan:
         )
 
 
+class SettleAdmissionHook(Protocol):
+    async def __call__(self, *, decision_admitted: bool = True) -> Session | None: ...
+
+
 def after_settle_admission(
     store: SessionStore,
     plan: ContinuationDeadlinePlan | None,
     admission: DeadlineOutcomeAdmission,
     authority: Callable[[], Awaitable[None]] | None,
-) -> RecoveryAdmissionHook | None:
-    """The hook a settle runs once its decision is admitted: authority, then the deadline.
+) -> SettleAdmissionHook | None:
+    """Recheck task authority inside the admitted run, then store the deadline.
 
-    Storing the deadline here, after every decision check passed and inside
-    the admitted run, means a refused or stale decision never changes it.
+    A run admitted only to report a conflicting approval still needs the
+    authority check, but its decision cannot replace the stored deadline.
     """
 
-    if plan is None or plan.deadline is None:
-        return authority
+    if authority is None and (plan is None or plan.deadline is None):
+        return None
 
-    async def admitted() -> Session:
+    async def admitted(*, decision_admitted: bool = True) -> Session | None:
         if authority is not None:
             await authority()
-        return await plan.commit(store, admission)
+        if decision_admitted and plan is not None and plan.deadline is not None:
+            return await plan.commit(store, admission)
+        return None
 
     return admitted
 
