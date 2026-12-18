@@ -1,6 +1,8 @@
 """Explicit public exports; implementations load on first access."""
 
 EXPORTS: dict[str, tuple[str, str]] = {
+    "AwsRoleSession": ("cayu.vaults.aws_role_session", "AwsRoleSession"),
+    "AwsRoleSessionVault": ("cayu.vaults.aws_role_session", "AwsRoleSessionVault"),
     "ChainVault": ("cayu.vaults.composite", "ChainVault"),
     "LocalEnvVault": ("cayu.vaults.local_env", "LocalEnvVault"),
     "REDACTED_SECRET": ("cayu.vaults.redaction", "REDACTED_SECRET"),
@@ -24,10 +26,13 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "copy_secret_ref": ("cayu.vaults.base", "copy_secret_ref"),
     "resolve_secret_env": ("cayu.vaults.base", "resolve_secret_env"),
     "secret_env_refs": ("cayu.vaults.base", "secret_env_refs"),
+    "sign_aws_request": ("cayu.vaults.aws_role_session", "sign_aws_request"),
     "validate_secret_resolver": ("cayu.vaults.base", "validate_secret_resolver"),
 }
 
 PUBLIC_NAMES = [
+    "AwsRoleSession",
+    "AwsRoleSessionVault",
     "ChainVault",
     "LocalEnvVault",
     "REDACTED_SECRET",
@@ -51,5 +56,6 @@ PUBLIC_NAMES = [
     "copy_secret_ref",
     "resolve_secret_env",
     "secret_env_refs",
+    "sign_aws_request",
     "validate_secret_resolver",
 ]

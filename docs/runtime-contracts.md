@@ -17890,6 +17890,63 @@ active environment vault at the execution boundary. The model should not receive
 a general-purpose secret-reading tool. Application-owned tools can use secrets
 internally by resolving refs in trusted code and returning safe results.
 
+### AWS role sessions
+
+`AwsRoleSessionVault` turns a long-lived AWS access key, which only needs
+permission to assume roles, into short-lived role sessions. It is in core and
+needs no extra: it calls STS `AssumeRole` directly with httpx, signed by
+Cayu's own SigV4 signer, and never logs STS's answer.
+
+```python
+vault = AwsRoleSessionVault(
+    base=LocalEnvVault({"aws-base-key-id": "AWS_BASE_KEY_ID",
+                        "aws-base-secret": "AWS_BASE_SECRET"}),
+    sessions={
+        "reader": AwsRoleSession(
+            role_arn="arn:aws:iam::<account>:role/<role>",
+            access_key_id=SecretRef(name="aws-base-key-id"),
+            secret_access_key=SecretRef(name="aws-base-secret"),
+            role_session_name="example-app",
+            sts_region="us-east-1",
+            external_id="<external id>",       # optional, sent as ExternalId
+            source_identity="example-app",     # optional, sent as SourceIdentity
+        ),
+    },
+)
+```
+
+- Each resolved value is compact JSON, `{"access_key_id": ..., "secret_access_key": ...,
+  "session_token": ...}`, with `expires_at` (ISO 8601) in the metadata. That is the
+  credential format AWS request signing reads, so a static key from any vault in the same
+  form works there too.
+- A session is reused while it has at least 15 minutes left and refreshed on the first
+  resolve after that. Fifteen minutes is the longest time AWS publishes for a signed
+  request to reach a service (many allow only five), so a request signed with a session
+  either arrives while the session is valid or is refused for its own age. `duration_seconds`
+  must therefore be more than 900 (STS's minimum); left unset, STS's default of one hour
+  applies. Nothing runs on a timer.
+- Concurrent resolves of one session share one STS call, which a cancelled caller does
+  not cancel. Sessions are cached per vault and session name, never per caller.
+- The base key is resolved through `base`, with no scope, on every refresh and not kept,
+  so a rotated key is used from the next refresh.
+- A failure raises `VaultError` naming the role and STS's error code (for example
+  `AccessDenied`), with no value and no cause, and logs the same at warning on
+  `cayu.vaults.aws_role_session`. A failed refresh is not cached; while the cached
+  session has not expired, it keeps being returned.
+- `sts_host` names the STS endpoint for partitions other than `aws`; by default it is
+  `sts.<sts_region>.amazonaws.com`.
+
+`sign_aws_request(credential, method, url, headers, body, now, *, region, service)` signs
+an application's own AWS request with a resolved value in that format and returns the
+headers to send, so trusted code that calls AWS itself uses the same signer:
+
+```python
+credential = await vault.resolve(SecretRef(name="reader"))
+headers = sign_aws_request(credential, "POST", url, headers, body, datetime.now(UTC),
+                           region="us-east-1", service="logs")
+response = await client.post(url, headers=headers, content=body)
+```
+
 ## Credential Proxy
 
 `Vault` resolves `SecretRef` values. `CredentialProxy` is the runtime boundary
