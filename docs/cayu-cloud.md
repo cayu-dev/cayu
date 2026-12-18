@@ -3717,6 +3717,10 @@ cayu cloud gateway keys create --personal --name laptop --model MODEL_ID \
 `GET https://gateway.example.com/v1/models` with the key lists the models it may call, and
 each model's `wire_apis` says which clients' APIs serve it.
 
+Send a Gateway key only in a header (`Authorization` or `x-api-key`), never in a URL. A load
+balancer may log the URL before the Gateway refuses it, so the Gateway's public address revokes
+a valid key it receives in a URL; make a new one if that happens.
+
 Keep a client's own sign-in out of the profile you use with the Gateway (a saved login can take
 precedence over the key, and then another account pays). Every answer carries
 `X-Cayu-Request-Id`; an Organization admin reads its key, cost and settlement with `cayu cloud
