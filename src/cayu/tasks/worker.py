@@ -1140,7 +1140,11 @@ async def run_task_worker(
                 raise
             await _stop_busy_slot_maintenance(maintenance, idle, None)
 
+        # A continuation can finish before a later claim-path call needs a retry.
+        handled_this_step = 0
+
         async def run_step(_now: float, handled: int) -> DurableWorkerStep:
+            nonlocal handled_this_step
             nonlocal expired_handoff_after
             nonlocal continuation_after
             nonlocal continuation_scan_scanned
@@ -1199,7 +1203,6 @@ async def run_task_worker(
                 if slot_should_stop():
                     return DurableWorkerStep(stop=True, activity=meaningful_activity)
             continuation_activity = False
-            handled_this_step = 0
             if (
                 recovered_interrupted_task_handler is not None
                 and not until_idle_skips_scan()
@@ -1550,6 +1553,8 @@ async def run_task_worker(
             )
 
             async def counted_step(now: float, handled: int) -> DurableWorkerStep:
+                nonlocal handled_this_step
+                handled_this_step = 0
                 try:
                     return await budgeted_step(now, handled)
                 except Exception as exc:
@@ -1565,7 +1570,11 @@ async def run_task_worker(
                     ):
                         raise
                     store_outage.lost(exc)
-                return DurableWorkerStep(stop=await _wait_or_stop(poll_interval_s, slot_stop))
+                return DurableWorkerStep(
+                    handled=handled_this_step,
+                    stop=await _wait_or_stop(poll_interval_s, slot_stop),
+                    activity=handled_this_step > 0,
+                )
 
             async def budgeted_step(now: float, handled: int) -> DurableWorkerStep:
                 # Checked before any maintenance: a closing app's stores may already
