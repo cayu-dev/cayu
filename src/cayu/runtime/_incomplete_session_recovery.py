@@ -3831,6 +3831,8 @@ class IncompleteSessionRecovery:
         execution_profile: ExecutionProfileIdentity,
         invocation_context: InvocationContext,
         retain_cleanup_context: Callable[[InvocationContext], None],
+        pending_approval_id: str | None = None,
+        pending_user_input_id: str | None = None,
     ) -> IncompleteSessionRecoveryResult:
         """Reconnect and retry finalization without changing its terminal outcome."""
 
@@ -4052,12 +4054,19 @@ class IncompleteSessionRecovery:
                             "Completion finalization recovery and cleanup failed.",
                             [authoritative_error, cleanup_error],
                         ) from cleanup_error
+        actions = [IncompleteSessionRecoveryAction.REPAIRED_WORKSPACE_FINALIZATION]
+        if pending_approval_id is not None:
+            actions.append(IncompleteSessionRecoveryAction.PENDING_APPROVAL)
+        if pending_user_input_id is not None:
+            actions.append(IncompleteSessionRecoveryAction.PENDING_USER_INPUT)
         return IncompleteSessionRecoveryResult(
             session_id=session.id,
             previous_status=previous_status,
             status=session.status,
-            actions=(IncompleteSessionRecoveryAction.REPAIRED_WORKSPACE_FINALIZATION,),
+            actions=tuple(actions),
             events=tuple(events),
+            pending_approval_id=pending_approval_id,
+            pending_user_input_id=pending_user_input_id,
             message=(
                 "Recovered committed workspace output without re-running model or tool effects."
             ),
@@ -4173,13 +4182,14 @@ class IncompleteSessionRecovery:
                 or invocation_context is None
             ):
                 raise RuntimeError("Pending completion finalization lost recovery authority.")
-            if any(
-                item is not None
-                for item in (
-                    provider_interrupt_payload,
-                    pending_approval,
-                    pending_user_input,
-                    pending_tool_round,
+            # An interruption can retain a human gate and its tool round.
+            # Retrying copy-back leaves that continuation untouched.
+            if provider_interrupt_payload is not None or (
+                pending_completion_finalization["outcome"] != "interrupted"
+                and (
+                    pending_approval is not None
+                    or pending_user_input is not None
+                    or pending_tool_round is not None
                 )
             ):
                 raise RuntimeError(
@@ -4192,6 +4202,12 @@ class IncompleteSessionRecovery:
                 previous_status=previous_status,
                 claim_id=claim_id,
                 marker=pending_completion_finalization,
+                pending_approval_id=None
+                if pending_approval is None
+                else pending_approval.approval_id,
+                pending_user_input_id=None
+                if pending_user_input is None
+                else pending_user_input.input_id,
                 registered_agent=registered_agent,
                 registered_environment=registered_environment,
                 execution_profile=execution_profile_snapshot.profile,

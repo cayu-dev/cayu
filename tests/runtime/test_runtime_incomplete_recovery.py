@@ -31,6 +31,7 @@ from tests.runtime.runtime_session_support import (
 from tests.runtime.runtime_tool_support import (
     PureRecordingTool,
     RequireApprovalPolicy,
+    SideEffectApprovalPolicy,
     SideEffectTool,
 )
 
@@ -46,6 +47,7 @@ from cayu.approvals.tools import (
     ToolApprovalRecoveryOutcome,
     ToolApprovalRequest,
 )
+from cayu.environments import Environment, EnvironmentSpec, SyncBinding
 from cayu.events import EventType
 from cayu.messages import Message
 from cayu.observability.hooks import RuntimeHook, ToolCallHookContext
@@ -67,7 +69,9 @@ from cayu.sessions.recovery import (
 from cayu.sessions.requests import ForkSessionRequest, ResumeRequest, RunRequest
 from cayu.tools.policy import ToolPolicyDecision
 from cayu.tools.rounds import ToolRoundRecoveryRequest
+from cayu.tools.user_input import UserInputTool
 from cayu.vaults.redaction import SecretRedactor
+from cayu.workspaces import LocalWorkspace
 
 
 async def _checkpoint_allow_policy_plan(
@@ -1270,6 +1274,95 @@ def test_cayu_app_recover_incomplete_session_preserves_pending_tool_approval():
     assert "settled_invocation_terminal_decision" not in replay_checkpoint
     assert "pending_session_interrupt" not in checkpoint
     assert tool.calls == []
+
+
+@pytest.mark.parametrize("pause", ["approval", "user_input"])
+def test_copyback_recovery_reports_retained_pause(tmp_path, pause) -> None:
+    class OfflineBinding(SyncBinding):
+        async def finalize(self, bound, **kwargs):
+            raise OSError("source temporarily unavailable")
+
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    store = InMemorySessionStore()
+    tool = SideEffectTool()
+
+    def make_app(binding, provider):
+        app = CayuApp(session_store=store, enable_logging=False)
+        app.register_provider(provider, default=True)
+        app.register_agent(
+            AgentSpec(name="assistant", model="fake-model"),
+            tools=[tool, UserInputTool()],
+            tool_policy=SideEffectApprovalPolicy(),
+        )
+        app.register_environment(
+            Environment(
+                EnvironmentSpec(name="sync"),
+                workspace=LocalWorkspace(source, workspace_id="source"),
+                binding=binding(target_workspace=LocalWorkspace(target, workspace_id="target")),
+            ),
+            default=True,
+        )
+        return app
+
+    async def scenario() -> None:
+        call = (
+            ModelStreamEvent.tool_call(id="call", name="side_effect", arguments={})
+            if pause == "approval"
+            else ModelStreamEvent.tool_call(
+                id="call", name="ask_user", arguments={"question": "Proceed?"}
+            )
+        )
+        provider = VersionedFakeProvider(
+            [call, ModelStreamEvent.completed({"finish_reason": "tool_calls"})]
+        )
+        app = make_app(OfflineBinding, provider)
+        session_id = "copyback-pause"
+        try:
+            events = await collect_events(
+                app,
+                RunRequest(
+                    agent_name="assistant",
+                    session_id=session_id,
+                    messages=[Message.text("user", "go")],
+                ),
+            )
+            interrupted = next(e for e in events if e.type is EventType.SESSION_INTERRUPTED)
+        finally:
+            await app.aclose(timeout_s=0.1)
+
+        before = await store.load_checkpoint(session_id)
+        assert before["pending_completion_finalization"]["outcome"] == "interrupted"
+        recovery_provider = VersionedFakeProvider([])
+        async with make_app(SyncBinding, recovery_provider) as fresh:
+            result = await fresh.recover_incomplete_session(
+                IncompleteSessionRecoveryRequest(session_id=session_id)
+            )
+        after = await store.load_checkpoint(session_id)
+        assert "pending_completion_finalization" not in after
+        assert result.status is SessionStatus.INTERRUPTED
+        assert recovery_provider.requests == []
+        assert tool.calls == []
+        if pause == "approval":
+            assert after["pending_tool_approval"] == before["pending_tool_approval"]
+            assert after["pending_tool_round"] == before["pending_tool_round"]
+            assert result.actions == (
+                IncompleteSessionRecoveryAction.REPAIRED_WORKSPACE_FINALIZATION,
+                IncompleteSessionRecoveryAction.PENDING_APPROVAL,
+            )
+            assert result.pending_approval_id == interrupted.payload["approval"]["approval_id"]
+            assert result.pending_user_input_id is None
+        else:
+            assert after["pending_user_input"] == before["pending_user_input"]
+            assert result.actions == (
+                IncompleteSessionRecoveryAction.REPAIRED_WORKSPACE_FINALIZATION,
+                IncompleteSessionRecoveryAction.PENDING_USER_INPUT,
+            )
+            assert result.pending_user_input_id == interrupted.payload["user_input"]["input_id"]
+            assert result.pending_approval_id is None
+
+    asyncio.run(scenario())
 
 
 def test_incomplete_sessions_recovery_request_requires_explicit_statuses():
