@@ -253,6 +253,44 @@ def test_cayu_app_recover_tool_round_rejects_invalid_targets():
     assert tool.calls == [{}]
 
 
+def test_cayu_app_recover_tool_round_rejects_staged_result_before_writing() -> None:
+    # Workspace mutations stage even a single result; idempotent calls allow manual recovery.
+    class StagedTool(SideEffectTool):
+        spec = SideEffectTool.spec.model_copy(
+            update={
+                "effect": ToolEffect.IDEMPOTENT,
+                "workspace_mutation": True,
+                "parallel_safe": False,
+            }
+        )
+
+    session_id = "sess_tool_round_manual_staged"
+    providers: list[FakeProvider] = []
+    app, store, tool, checkpoint = _crashed_tool_round_app(
+        session_id, tool=StagedTool(), provider_capture=providers
+    )
+    pending = checkpoint["pending_tool_round"]
+    [stage] = pending["staged_terminals"]
+    request = ToolRoundRecoveryRequest(
+        session_id=session_id,
+        round_id=pending["tool_round_id"],
+        tool_call_id=stage["tool_call_id"],
+        outcome=ToolApprovalRecoveryOutcome.COMPLETED,
+        message="recorded",
+    )
+    with pytest.raises(RuntimeError, match="already has a terminal event"):
+        asyncio.run(collect_tool_round_recovery_events(app, request))
+    assert not any(
+        event.payload.get("manual_recovery") for event in asyncio.run(store.load_events(session_id))
+    )
+    assert len(providers[0].requests) == 1
+
+    resume = ResumeRequest(session_id=session_id, messages=[Message.text("user", "continue")])
+    events = asyncio.run(collect_resume_events(app, resume))
+    assert events[-1].type is EventType.SESSION_COMPLETED
+    assert tool.calls == [{}]
+
+
 def test_cayu_app_recover_tool_round_rejects_never_started_call():
     store = FailingAfterPendingToolRoundCheckpointStore()
     tool = SideEffectTool()

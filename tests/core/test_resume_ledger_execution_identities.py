@@ -14,6 +14,7 @@ from cayu.runtime import _resume_ledger as resume_ledger
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _tool_round_recovery as tool_round_recovery
 from cayu.sessions import _pending_tool_round as pending_rounds
+from cayu.sessions._assistant_tool_round_publication import StagedToolCallTerminal
 from cayu.tools.base import ToolResult
 
 
@@ -710,6 +711,19 @@ def test_user_input_malformed_terminal_allows_manual_recovery() -> None:
     )
 
     assert outcomes["call-1"].result.content == str(EventType.TOOL_CALL_COMPLETED)
+
+
+def test_ordinary_round_staged_result_with_duplicate_terminals_reports_conflict() -> None:
+    pending_round = _pending_round()
+    terminal = _tool_event(EventType.TOOL_CALL_COMPLETED)
+    pending_round.staged_terminals = [StagedToolCallTerminal(tool_call_id="call-1", event=terminal)]
+
+    with pytest.raises(resume_ledger.ToolCallEvidenceConflict, match="conflicting public evidence"):
+        tool_round_recovery.validate_tool_round_recovery_target(
+            events=[terminal, _tool_event(EventType.TOOL_CALL_COMPLETED)],
+            pending_round=pending_round,
+            tool_call_id="call-1",
+        )
 
 
 def test_ordinary_round_malformed_terminal_allows_manual_recovery() -> None:

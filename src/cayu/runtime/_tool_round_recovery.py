@@ -943,9 +943,16 @@ def validate_tool_round_recovery_target(
         raise RuntimeError(
             f"Tool round recovery requires a recorded tool.call.started event: {tool_call_id}"
         )
+    has_staged_terminal = any(
+        staged.tool_call_id == tool_call_id for staged in pending_round.staged_terminals
+    )
     if state.conflicting:
+        if has_staged_terminal:
+            raise resume_ledger.ToolCallEvidenceConflict(
+                f"Tool call {tool_call_id} has a staged result and conflicting public evidence."
+            )
         return
-    if state.terminal:
+    if state.terminal or has_staged_terminal:
         raise RuntimeError(
             f"Tool call already has a terminal event and does not need recovery: {tool_call_id}. "
             "Resume the session to close the round from the persisted outcome."
