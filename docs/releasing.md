@@ -65,8 +65,7 @@ matching release-note section verbatim.
 
 Never reuse a published version, move its tag, or edit its tagged release notes.
 If PyPI succeeds but GitHub release creation fails, rerun only the failed job.
-After release, give the development branch a distinct development version. Leave
-release notes unchanged until preparation of the next release.
+Leave release notes unchanged until preparation of the next release.
 
 The scheduled/manual `Main scaffold against latest release` workflow generates a
 project from `main` and runs its tests against the latest PyPI Cayu in an isolated

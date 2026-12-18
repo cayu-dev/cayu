@@ -324,7 +324,6 @@ def test_release_runbook_records_external_security_prerequisites() -> None:
     assert "Never reuse a published version, move its tag, or edit its tagged release notes" in (
         runbook_words
     )
-    assert "development version" in runbook_words
     assert "scripts/verify_release_state.py" in runbook
     assert "0.1.0a1" not in runbook
 
