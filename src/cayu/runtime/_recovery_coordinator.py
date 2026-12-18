@@ -5305,6 +5305,7 @@ class RecoveryCoordinator:
                 )
                 request_budget_notify_events: list[Event] = []
                 recorded_tool_outcomes = list(recorded_outcomes.values())
+                staged_ids = {stage.tool_call_id for stage in publication_round.staged_terminals}
                 pending_tool_calls: list[runtime_records.ToolCallRequest] = []
                 executable_pending_tool_calls = 0
                 for pending_tool_call in approval_support.pending_round_tool_calls(
@@ -5314,6 +5315,9 @@ class RecoveryCoordinator:
                         continue
                     tool_call = approval_support.tool_call_request_from_pending(pending_tool_call)
                     pending_tool_calls.append(tool_call)
+                    # Validated stages still need publication, but not another dispatch.
+                    if tool_call.id in staged_ids:
+                        continue
                     policy_evidence = pending_approval_reader.effective_tool_policy_evidence(
                         pending_tool_call
                     )
