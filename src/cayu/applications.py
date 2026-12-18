@@ -2024,6 +2024,8 @@ class CayuApp(
             foreground_gate_policy_owner=self._foreground_gate_policy_owner,
             require_participant_execution=self._require_participant_execution,
             task_store=self.task_store,
+            linked_continuation_task_id=self._session_tasks.linked_continuation_task_id,
+            require_continuation_task_authority=self._session_tasks.require_continuation_task_authority,
             fail_deadline_task=self._session_tasks.fail_task_for_execution_deadline,
             event_writer=self._event_writer,
             session_control=self._session_control,
@@ -8941,6 +8943,7 @@ class CayuApp(
         task_handoff_id = response.task_handoff_id
         admission = DeadlineOutcomeAdmission()
         stream = self._recovery_coordinator.resolve_user_input(
+            task_id=task_id,
             on_admitted=admission.observe,
             response=response,
             participant_context=participant_context,
@@ -9056,6 +9059,7 @@ class CayuApp(
         task_worker_id = request.task_worker_id
         task_handoff_id = request.task_handoff_id
         stream = self._recovery_coordinator.recover_user_input_request(
+            task_id=task_id,
             request=request,
             participant_context=participant_context,
             before_mutation=lambda: self._require_continuation_recovery_execution(
@@ -9679,6 +9683,7 @@ class CayuApp(
         task_worker_id = request.task_worker_id
         task_handoff_id = request.task_handoff_id
         stream = self._recovery_coordinator.recover_tool_round_request(
+            task_id=task_id,
             request=request,
             participant_context=participant_context,
             before_mutation=lambda: self._require_continuation_recovery_execution(

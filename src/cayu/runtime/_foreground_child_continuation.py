@@ -30,9 +30,11 @@ from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.pending_actions import pending_action_evidence_round_from_checkpoint
 from cayu.sessions.records import Session, SessionStatus
 from cayu.sessions.store import SessionStore
+from cayu.tasks.records import TaskClaimLost, TaskStatus
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
+    from cayu.tasks.store import TaskStore
 
 # Runs one parent-continuation step, given the guard to call before each mutation.
 ContinuationRunner = Callable[
@@ -135,6 +137,7 @@ async def deliver_foreground_child_terminal(
     resume: Callable[[ForegroundChildTerminal], Awaitable[None]],
     refresh: Callable[[ForegroundChildWait, Event], Awaitable[None]],
     settle: Callable[[ForegroundChildWait, Event], Awaitable[None]],
+    task_store: TaskStore | None = None,
 ) -> bool:
     """Return false for owned work still settling; true only after durable handling.
 
@@ -312,7 +315,32 @@ async def deliver_foreground_child_terminal(
     )
     if prior_terminal is not None and prior_terminal != terminal:
         raise RuntimeError("Child terminal delivery conflicts with its durable selection.")
-    await resume(terminal)
+    try:
+        await resume(terminal)
+    except TaskClaimLost:
+        # Cancellation does not close the parent interaction. As for an explicit
+        # stop, retain the wait but let the child's own event reach its sinks.
+        pending, intent = user_input_lifecycle_authority_from_checkpoint(checkpoint)
+        if (
+            task_store is None
+            or pending is None
+            or intent is None
+            or pending.task_id is None
+            or pending.input_id != wait.parent_effect.pause_id
+            or pending.session_id != parent.id
+            or pending.session_instance_id != parent.instance_id
+        ):
+            raise
+        task = await task_store.load_task(pending.task_id)
+        if (
+            task is None
+            or task.id != pending.task_id
+            or task.session_id != parent.id
+            or task.session_instance_id != parent.instance_id
+            or task.status is not TaskStatus.CANCELLED
+        ):
+            raise
+        return True
     remaining = await store.load_checkpoint(parent.id)
     return remaining is None or remaining.get(FOREGROUND_CHILD_WAIT_KEY) != raw_wait
 
@@ -382,4 +410,5 @@ async def continue_foreground_parent(
         resume=resume,
         refresh=refresh,
         settle=settle,
+        task_store=app.task_store,
     )

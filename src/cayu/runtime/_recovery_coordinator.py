@@ -399,7 +399,7 @@ from cayu.sessions.recovery import (
 )
 from cayu.sessions.store import SessionStore
 from cayu.tasks._terminalization import _terminalize_claimed_task
-from cayu.tasks.records import Task
+from cayu.tasks.records import Task, TaskClaimLost
 from cayu.tasks.store import TaskStore
 from cayu.tools import _argument_publication as tool_argument_publication
 from cayu.tools.base import (
@@ -666,6 +666,8 @@ class RecoveryCoordinator:
             [Session, CollaborationAccessContext | None], Awaitable[None]
         ],
         task_store: TaskStore | None,
+        linked_continuation_task_id: Callable[..., Awaitable[tuple[str | None, str | None]]],
+        require_continuation_task_authority: Callable[..., Awaitable[None]],
         fail_deadline_task: Callable[..., Awaitable[bool]],
         event_writer: RuntimeEventWriter,
         session_control: SessionControl[SessionUsageTracker],
@@ -710,6 +712,8 @@ class RecoveryCoordinator:
         self._require_participant_execution = require_participant_execution
         self._foreground_gate_policy_owner = foreground_gate_policy_owner
         self._task_store = task_store
+        self._linked_continuation_task_id = linked_continuation_task_id
+        self._require_continuation_task_authority = require_continuation_task_authority
         self._fail_deadline_task = fail_deadline_task
         self._event_writer = event_writer
         self._session_control = session_control
@@ -1165,11 +1169,35 @@ class RecoveryCoordinator:
                 foreground_gate=replay,
             )
         else:
+            response = UserInputResponse.model_validate(replay.record["request"]).model_copy(
+                update={"loop_policies": policies}
+            )
+            task_id, session_instance_id = await self._linked_continuation_task_id(
+                session_id=parent.id,
+                task_worker_id=response.task_worker_id,
+                task_handoff_id=response.task_handoff_id,
+            )
+
+            # The delivery claim protects the child event, not the parent's task.
+            # Check both before claiming the answer and inside the admitted run.
+            async def require_task_authority() -> None:
+                await self._require_continuation_task_authority(
+                    session_id=parent.id,
+                    session_instance_id=session_instance_id,
+                    task_id=task_id,
+                    task_worker_id=response.task_worker_id,
+                    task_handoff_id=response.task_handoff_id,
+                )
+
+            async def require_delivery_and_task() -> None:
+                await before_mutation()
+                await require_task_authority()
+
             stream = self._resolve_user_input_owned(
-                UserInputResponse.model_validate(replay.record["request"]).model_copy(
-                    update={"loop_policies": policies}
-                ),
-                before_mutation=before_mutation,
+                response,
+                task_id=task_id,
+                before_mutation=before_mutation if task_id is None else require_delivery_and_task,
+                after_admission=None if task_id is None else require_task_authority,
                 foreground_gate=replay,
             )
         with self._session_control.active_control_ownership(parent.id):
@@ -1388,6 +1416,7 @@ class RecoveryCoordinator:
         self,
         response: UserInputResponse | UserInputRecoveryRequest,
         *,
+        task_id: str | None,
         before_mutation: RecoveryMutationHook | None = None,
         after_admission: RecoveryAdmissionHook | None = None,
         on_admitted: Callable[[Session], None] | None = None,
@@ -1400,6 +1429,7 @@ class RecoveryCoordinator:
         with self._session_control.active_control_ownership(response.session_id):
             owned = self._resolve_user_input_owned(
                 response,
+                task_id=task_id,
                 participant_context=participant_context,
                 wake_delivery=wake_delivery,
                 before_mutation=before_mutation,
@@ -1423,6 +1453,7 @@ class RecoveryCoordinator:
         self,
         response: UserInputResponse | UserInputRecoveryRequest,
         *,
+        task_id: str | None,
         before_mutation: RecoveryMutationHook | None = None,
         after_admission: RecoveryAdmissionHook | None = None,
         on_admitted: Callable[[Session], None] | None = None,
@@ -1536,6 +1567,8 @@ class RecoveryCoordinator:
             session=loaded_session,
             pending=pending,
         )
+        if task_id != pending.task_id:
+            raise TaskClaimLost("Pending user input lost its attached task identity.")
         resume_after_manual_recovery = False
         if effect_reconciliation is not None and candidate_intent is None:
             raise ToolEffectConflict("Receipt recovery lost the original user-input answer intent.")
@@ -1760,6 +1793,7 @@ class RecoveryCoordinator:
         self,
         request: UserInputRecoveryRequest,
         *,
+        task_id: str | None,
         before_mutation: RecoveryMutationHook | None = None,
         after_admission: RecoveryMutationHook | None = None,
         participant_context: CollaborationAccessContext | None = None,
@@ -1850,6 +1884,8 @@ class RecoveryCoordinator:
             session=loaded_session,
             pending=pending,
         )
+        if task_id != pending.task_id:
+            raise TaskClaimLost("Pending user input lost its attached task identity.")
         answer_request_digest = user_input_answer_request_digest(
             _user_input_recovery_answer_request(request, pending)
         )
@@ -3305,6 +3341,7 @@ class RecoveryCoordinator:
         self,
         request: ToolRoundRecoveryRequest | ToolEffectReconciliationRequest,
         *,
+        task_id: str | None,
         before_mutation: RecoveryMutationHook | None = None,
         after_admission: RecoveryMutationHook | None = None,
         participant_context: CollaborationAccessContext | None = None,
@@ -3391,6 +3428,7 @@ class RecoveryCoordinator:
                 async with _close_delegated_event_stream(
                     self.resolve_user_input(
                         response,
+                        task_id=task_id,
                         participant_context=participant_context,
                         before_mutation=before_mutation,
                         after_admission=after_admission,
