@@ -80,6 +80,8 @@ from cayu.sessions.requests import (
 )
 from cayu.sessions.store import SessionStore
 from cayu.storage.sqlite import SQLiteSessionStore, SQLiteTaskStore
+from cayu.tasks import current_task_cancellation
+from cayu.tasks._cancellation import _task_cancellation_terminalization_request
 from cayu.tasks.creation import (
     TaskCreate,
     TaskInvocationSnapshot,
@@ -1813,6 +1815,121 @@ def test_running_ordinary_task_cancellation_is_worker_terminalized(tmp_path: Pat
         assert receipt.task == terminal
 
     asyncio.run(scenario())
+
+
+@pytest.mark.anyio
+async def test_shutdown_bounds_stalled_operator_cancellation_lookup(monkeypatch) -> None:
+    stopped, reading, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class StalledLookupStore(InMemoryTaskStore):
+        verified_work_mutations_are_cancellation_quiescent = True
+
+        async def load_task(self, task_id):
+            if stopped.is_set() and not reading.is_set():
+                reading.set()
+                await release.wait()
+            return await super().load_task(task_id)
+
+    monkeypatch.setattr(task_worker_module, "_MIN_TASK_DISPOSITION_DEADLINE_S", 0.05)
+    store = StalledLookupStore()
+    app = CayuApp(task_store=store, enable_logging=False)
+    await store.create_task(TaskCreate(type="job"))
+
+    async def handler(_app, task, _worker_id):
+        await store.cancel_task(task.id, {"code": "operator"})
+        await current_task_cancellation().wait()
+        stopped.set()
+
+    worker = asyncio.create_task(
+        run_task_worker(app, store, handler, worker_id="owner", lease_seconds=1, max_tasks=1)
+    )
+    try:
+        await asyncio.wait_for(reading.wait(), 5)
+        worker.cancel("shutdown")
+        done, _ = await asyncio.wait({worker}, timeout=5)
+        assert done, "The stalled cancellation lookup kept the worker alive"
+        with pytest.raises(asyncio.CancelledError, match="shutdown") as caught:
+            await worker
+        assert isinstance(caught.value.__cause__, TimeoutError)
+    finally:
+        release.set()
+        await asyncio.gather(worker, return_exceptions=True)
+        await app.aclose()
+
+
+@pytest.mark.anyio
+async def test_worker_accepts_operator_cancellation_settled_by_handler() -> None:
+    store = InMemoryTaskStore()
+    app = CayuApp(task_store=store, enable_logging=False)
+    created = await store.create_task(TaskCreate(type="job"))
+
+    async def handler(_app, task, worker_id):
+        requested = await store.cancel_task(task.id, {"code": "operator"})
+        await current_task_cancellation().wait()
+        # A failing attached session can settle the request before the callback exits.
+        request = _task_cancellation_terminalization_request(
+            requested, worker_id=worker_id, claim_generation=task.claim_generation
+        )
+        await store.terminalize_task(request)
+        raise RuntimeError("session failed")
+
+    try:
+        assert await run_task_worker(app, store, handler, worker_id="owner", max_tasks=1) == 1
+        current = await store.load_task(created.id)
+        assert current.status is TaskStatus.CANCELLED
+        assert current.error == {"code": "operator"}
+    finally:
+        await app.aclose()
+
+
+@pytest.mark.anyio
+async def test_shutdown_joins_operator_cancellation_that_wins_handler_failure() -> None:
+    writing, commit, renewed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class DelayedCancellationStore(InMemoryTaskStore):
+        verified_work_mutations_are_cancellation_quiescent = True
+
+        async def terminalize_task(self, request):
+            if request.kind is TaskTerminalKind.FAILED:
+                # The handler finished before the heartbeat could observe the request.
+                await self.cancel_task(request.task_id, {"code": "operator"})
+            elif request.kind is TaskTerminalKind.CANCELLED:
+                writing.set()
+                await commit.wait()
+            return await super().terminalize_task(request)
+
+        async def heartbeat(self, *args, **kwargs):
+            task = await super().heartbeat(*args, **kwargs)
+            if writing.is_set():
+                renewed.set()
+            return task
+
+    store = DelayedCancellationStore()
+    app = CayuApp(task_store=store, enable_logging=False)
+    created = await store.create_task(TaskCreate(type="job"))
+
+    async def handler(*args):
+        raise RuntimeError("handler failed")
+
+    worker = asyncio.create_task(
+        run_task_worker(app, store, handler, worker_id="owner", lease_seconds=1, max_tasks=1)
+    )
+    try:
+        await asyncio.wait_for(writing.wait(), 5)
+        worker.cancel("shutdown")
+        await asyncio.wait_for(renewed.wait(), 5)
+        assert not worker.done()
+        commit.set()
+        with pytest.raises(asyncio.CancelledError, match="shutdown"):
+            await worker
+        current = await store.load_task(created.id)
+        assert current.status is TaskStatus.CANCELLED
+        assert current.error == {"code": "operator"}
+        assert current.worker_id is None
+    finally:
+        commit.set()
+        await asyncio.gather(worker, return_exceptions=True)
+        await app.aclose()
 
 
 @pytest.mark.parametrize(

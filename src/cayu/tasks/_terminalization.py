@@ -388,9 +388,14 @@ async def _terminalize_claimed_task(
     return await apply(current.lease_expires_at)
 
 
+_TerminalizeCancellation = Callable[[TaskStore, TaskTerminalizationRequest], Awaitable[Task]]
+
+
 async def _terminalize_claimed_task_or_detect_peer_winner(
     task_store: TaskStore,
     request: TaskTerminalizationRequest,
+    *,
+    terminalize_cancellation: _TerminalizeCancellation | None = None,
 ) -> bool:
     """Terminalize the claim, or conservatively identify a peer winner.
 
@@ -401,7 +406,9 @@ async def _terminalize_claimed_task_or_detect_peer_winner(
 
     request, _request_sha256 = prepare_task_terminalization(request)
     try:
-        _, settled_by_request = await _settle_claim_or_requested_cancellation(task_store, request)
+        _, settled_by_request = await _settle_claim_or_requested_cancellation(
+            task_store, request, terminalize_cancellation=terminalize_cancellation
+        )
     except TaskTerminalizationConflict:
         if not task_store.supports_idempotent_terminalization:
             raise
@@ -441,6 +448,7 @@ async def _settle_claim_or_requested_cancellation(
     request: TaskTerminalizationRequest,
     *,
     cancellation_claim_generation: int | None = None,
+    terminalize_cancellation: _TerminalizeCancellation | None = None,
 ) -> tuple[Task, bool]:
     """The terminal task, and whether the owner's cancellation request settled it.
 
@@ -507,7 +515,10 @@ async def _settle_claim_or_requested_cancellation(
         )
         if cancellation is None:
             raise
-        return await _terminalize_claimed_task(task_store, cancellation), True
+        # The worker can defer shutdown for this bounded write without shielding
+        # unrelated failure publications.
+        write = terminalize_cancellation or _terminalize_claimed_task
+        return await write(task_store, cancellation), True
 
 
 def _task_terminalization_error_is_acknowledgement_ambiguous(exc: Exception) -> bool:

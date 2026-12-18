@@ -146,6 +146,7 @@ from cayu.tasks._terminalization import (
     _keep_store_loss_recognizable,
     _settle_claim_or_requested_cancellation,
     _task_terminalization_error_is_acknowledgement_ambiguous,
+    _terminalize_claimed_task,
     _terminalize_claimed_task_or_detect_peer_winner,
     settle_task_retry_attempt_with_retry,
 )
@@ -2006,27 +2007,48 @@ async def _handle_with_heartbeat_owned(
                 )
             terminalization_label = "cancellation" if retry_cancellation_requested else "deadline"
             if retry_cancellation_requested and task.retry_series is None:
-                # The heartbeat may still be renewing (cancellation can win before dispatch,
-                # with no handler to stop it); the write presents the claim's generation,
-                # which renewals keep.
-                current = await task_store.load_task(task.id)
-                if current is None:
-                    raise RuntimeError(
-                        "Task cancellation lost its store-authoritative task after handler "
-                        "quiescence."
+
+                async def settle_ordinary_cancellation() -> None:
+                    # The heartbeat may still be renewing (cancellation can win before dispatch,
+                    # with no handler to stop it); the write presents the claim's generation,
+                    # which renewals keep.
+                    # The write has bounded retries, but the shielded lookup needs its own bound.
+                    deadline_s = max(float(lease_seconds), _MIN_TASK_DISPOSITION_DEADLINE_S)
+                    async with asyncio.timeout(deadline_s):
+                        current = await task_store.load_task(task.id)
+                    if current is None:
+                        raise RuntimeError(
+                            "Task cancellation lost its store-authoritative task after handler "
+                            "quiescence."
+                        )
+                    if (
+                        current.status is TaskStatus.CANCELLED
+                        and current.claim_generation == lease_authority.claim_generation
+                    ):
+                        # An attached session can settle the request as its handler exits.
+                        return
+                    request = _task_cancellation_terminalization_request(
+                        current,
+                        worker_id=worker_id,
+                        claim_generation=lease_authority.claim_generation,
                     )
-                request = _task_cancellation_terminalization_request(
-                    current,
-                    worker_id=worker_id,
-                    claim_generation=lease_authority.claim_generation,
-                )
-                if request is None:
-                    raise RuntimeError(
-                        "Task cancellation lost its durable request after handler quiescence."
+                    if request is None:
+                        raise RuntimeError(
+                            "Task cancellation lost its durable request after handler quiescence."
+                        )
+                    await _terminalize_claimed_task_or_detect_peer_winner(
+                        task_store,
+                        request,
                     )
-                await _terminalize_claimed_task_or_detect_peer_winner(
-                    task_store,
-                    request,
+
+                (
+                    _receipt,
+                    retry_elapsed_cancellation,
+                ) = await _complete_task_retry_terminalization_resisting_cancellation(
+                    settle_ordinary_cancellation(),
+                    label="cancellation",
+                    cancellation_baseline=cancellation_baseline,
+                    owner_cancellation=retry_elapsed_cancellation,
                 )
                 ownership_settled = True
                 if retry_elapsed_cancellation is not None:
@@ -5575,6 +5597,7 @@ async def _settle_pending_runtime_task_failure_owner(
         # Keep the elected failure mutation unchanged, but fence cancellation by
         # the stable claim: heartbeats may renew its lease during settlement.
         cancellation_claim_generation=lease_authority.claim_generation,
+        terminalize_cancellation=_terminalize_worker_cancellation,
     )
     expected_status = TaskStatus.CANCELLED if settled_by_cancellation else TaskStatus.FAILED
     if (
@@ -5923,13 +5946,16 @@ async def _enforce_task_retry_deadline_resisting_cancellation(
     )
 
 
+_TerminalResult = TypeVar("_TerminalResult")
+
+
 async def _complete_task_retry_terminalization_resisting_cancellation(
-    terminalization: Awaitable[TaskRetrySettlementResult | None],
+    terminalization: Awaitable[_TerminalResult],
     *,
     label: str,
     cancellation_baseline: int,
     owner_cancellation: asyncio.CancelledError | None,
-) -> tuple[TaskRetrySettlementResult | None, asyncio.CancelledError | None]:
+) -> tuple[_TerminalResult, asyncio.CancelledError | None]:
     """Finish an owned terminal write before redelivering caller cancellation."""
 
     owner_task = asyncio.current_task()
@@ -6160,6 +6186,24 @@ def _redact_and_bound_task_failure_text(app: CayuApp, value: str) -> str:
     return encoded_value[:keep].decode("utf-8", "ignore") + _TASK_FAILURE_TRUNCATION_MARKER
 
 
+async def _terminalize_worker_cancellation(
+    task_store: TaskStore, request: TaskTerminalizationRequest
+) -> Task:
+    """Join the cancellation write when a handler failure loses to an operator request."""
+
+    owner = asyncio.current_task()
+    assert owner is not None
+    terminal, cancellation = await _complete_task_retry_terminalization_resisting_cancellation(
+        _terminalize_claimed_task(task_store, request),
+        label="cancellation",
+        cancellation_baseline=owner.cancelling(),
+        owner_cancellation=None,
+    )
+    if cancellation is not None:
+        raise cancellation
+    return terminal
+
+
 async def _safe_fail_payload(
     app: CayuApp,
     task_store: TaskStore,
@@ -6231,6 +6275,7 @@ async def _safe_fail_payload(
                     claim_generation,
                 ),
             ),
+            terminalize_cancellation=_terminalize_worker_cancellation,
         )
         if peer_terminalization_won:
             return False
