@@ -120,6 +120,7 @@ def checkout(tmp_path):
 
 
 _REFUSED = "Fix the declaration or run again without --output."
+_DESTINATION_REFUSED = "Choose another report path or run again without --output."
 
 
 def _refuses(root, target, capsys, *, inexact=False):
@@ -580,9 +581,12 @@ def test_injected_filesystem_failures_preserve_all_inputs(checkout, monkeypatch,
                     output = capsys.readouterr()
                     case = (name, path, index, exc, command.__name__, dest)
                     assert len(trace) == index and trace[-1] == (name, path), case
-                    assert status == 2 and (
-                        _REFUSED in output.err or "--output must not overwrite" in output.err
-                    ), case
+                    expected_refusal = (
+                        _DESTINATION_REFUSED in output.err
+                        if name == "readlink"
+                        else (_REFUSED in output.err or "--output must not overwrite" in output.err)
+                    )
+                    assert status == 2 and expected_refusal, case
                     assert snapshot() == original, case
     print(f"Checked {len(calls)} filesystem calls and {len(paths)} inputs in {cases} cases.")
 
@@ -614,7 +618,11 @@ def test_output_link_resolution_failure_refuses_the_link(checkout, monkeypatch, 
             output = capsys.readouterr()
             message = json.loads(output.out)["error"]["message"] if flags else output.err
             assert failures > before
-            assert _REFUSED in message
+            assert (
+                f"The report was not written to {link} because the report destination could not "
+                f"be checked. {_DESTINATION_REFUSED}"
+            ) in message
+            assert _REFUSED not in message
             assert target.read_bytes() == b"sealed"
 
 

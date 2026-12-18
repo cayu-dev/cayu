@@ -81,10 +81,12 @@ def run_declaration(args: argparse.Namespace, *, listing: bool) -> int:
     unloaded: str | None = None
     inputs: _ReportInputs | None = None
     issues: list[str] = []
+    project_not_directory = False
     try:
         # Discovery walks upward, so a mistyped directory would silently validate
         # whichever project encloses it.
         if args.project is not None and not start.is_dir():
+            project_not_directory = True
             raise ProjectImprovementError(f"{args.project} is not a directory.")
         unloaded = "invalid_improvement_declaration"
         try:
@@ -158,15 +160,20 @@ def run_declaration(args: argparse.Namespace, *, listing: bool) -> int:
                 )
             message = _output_refusal(args.output, start, inputs)
         except Exception as exc:
-            reason = (
-                str(exc)
-                if isinstance(exc, _InexactInputs)
-                else "an input or destination could not be checked"
-            )
-            message = (
-                f"The report was not written to {args.output} because {reason}. "
-                "Fix the declaration or run again without --output."
-            )
+            if project_not_directory:
+                reason = "the project path is not a directory"
+                next_step = "Pass a project directory or run again without --output."
+            elif isinstance(exc, _DestinationCheckError):
+                reason = "the report destination could not be checked"
+                next_step = "Choose another report path or run again without --output."
+            else:
+                reason = (
+                    str(exc)
+                    if isinstance(exc, _InexactInputs)
+                    else "an input or destination could not be checked"
+                )
+                next_step = "Fix the declaration or run again without --output."
+            message = f"The report was not written to {args.output} because {reason}. {next_step}"
             # Preserve the terminal report, including any structured diagnostics.
             if args.output_format == "json":
                 document = json.loads(report)
@@ -372,19 +379,26 @@ def _readiness_text(readiness: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+class _DestinationCheckError(Exception):
+    """The report destination path itself could not be inspected."""
+
+
 def _output_refusal(output: str, start: Path, inputs: _ReportInputs) -> str | None:
     """Compare the destination with an exact snapshot before the sole open."""
     if "\x00" in output:
         return "Remove the NUL byte from --output."
     requested = Path(os.path.abspath(output))
     try:
-        destination = Path(output).resolve(strict=True)
-        info = destination.stat()
-        if not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1:
-            return "--output must not overwrite a file with multiple hard links. Choose another report path."
-    except FileNotFoundError:
-        info = None
-        destination = Path(output).resolve()
+        try:
+            destination = Path(output).resolve(strict=True)
+            info = destination.stat()
+            if not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1:
+                return "--output must not overwrite a file with multiple hard links. Choose another report path."
+        except FileNotFoundError:
+            info = None
+            destination = Path(output).resolve()
+    except Exception as exc:
+        raise _DestinationCheckError() from exc
     directory = start.resolve()
     project_files = ((p / "pyproject.toml", False) for p in (directory, *directory.parents))
 

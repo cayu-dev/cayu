@@ -378,3 +378,167 @@ def test_help_explains_when_error_reports_are_written(command, capsys):
     help_text = " ".join(capsys.readouterr().out.split())
     assert "Schema errors" in help_text
     assert "could replace an input" in help_text
+
+
+@pytest.mark.parametrize("kind", ["file", "missing"])
+@pytest.mark.parametrize("command", [run_objectives, run_metrics])
+def test_non_directory_project_output_refusal_exact_text(tmp_path, capsys, kind, command):
+    _prepare(tmp_path)
+    project_arg = tmp_path / ("pyproject.toml" if kind == "file" else "missing-project")
+    dest = tmp_path / "out.txt"
+    expected_refusal = (
+        f"The report was not written to {dest} because the project path is not a directory. "
+        "Pass a project directory or run again without --output."
+    )
+
+    assert command(_args(project_arg, dest, "table")) == 2
+    res = capsys.readouterr()
+    assert not dest.exists()
+    assert res.out == ""
+    assert res.err == f"error: {project_arg} is not a directory.\nerror: {expected_refusal}\n"
+
+    assert command(_args(project_arg, dest, "json")) == 2
+    res = capsys.readouterr()
+    assert not dest.exists()
+    assert res.err == ""
+    doc = json.loads(res.out)
+    assert doc["error"]["message"] == f"{project_arg} is not a directory.\n{expected_refusal}"
+
+
+@pytest.mark.parametrize(
+    "kind", ["under_file", "symlink_loop", "name_too_long", "unsearchable_dir"]
+)
+@pytest.mark.parametrize("command", [run_objectives, run_metrics])
+def test_uninspectable_destination_refusal_exact_text(tmp_path, capsys, kind, command):
+    import os
+
+    _prepare(tmp_path)
+    cleanup = None
+    if kind == "under_file":
+        blocker = tmp_path / "blocker"
+        blocker.write_text("not a directory")
+        dest = blocker / "report.txt"
+    elif kind == "symlink_loop":
+        loop_a = tmp_path / "loop_a"
+        loop_b = tmp_path / "loop_b"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        dest = loop_a
+    elif kind == "name_too_long":
+        dest = tmp_path / ("a" * 300)
+        try:
+            dest.resolve(strict=True)
+        except FileNotFoundError:
+            pytest.skip("filesystem accepts 300-character filenames")
+        except OSError:
+            pass
+    else:
+        if not hasattr(os, "geteuid") or os.geteuid() == 0:
+            pytest.skip("requires unprivileged directory permissions")
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        locked.chmod(0)
+        cleanup = locked
+        dest = locked / "report.txt"
+
+    expected_refusal = (
+        f"The report was not written to {dest} because the report destination could not be checked. "
+        "Choose another report path or run again without --output."
+    )
+    try:
+        assert command(_args(tmp_path, mode="table")) == 2
+        baseline_table = capsys.readouterr()
+        assert command(_args(tmp_path, dest, "table")) == 2
+        res = capsys.readouterr()
+        assert res.out == baseline_table.out
+        assert res.err == f"{baseline_table.err}error: {expected_refusal}\n"
+        assert "Fix the declaration" not in res.err
+
+        assert command(_args(tmp_path, mode="json")) == 2
+        baseline_json = json.loads(capsys.readouterr().out)
+        assert command(_args(tmp_path, dest, "json")) == 2
+        res = capsys.readouterr()
+        assert res.err == ""
+        doc = json.loads(res.out)
+        assert doc["error"]["message"] == f"{baseline_json['error']['message']}\n{expected_refusal}"
+        assert "Fix the declaration" not in doc["error"]["message"]
+    finally:
+        if cleanup is not None:
+            cleanup.chmod(0o700)
+
+
+def test_every_output_refusal_reason_pinned_in_text_and_json(tmp_path, capsys):
+    import os
+
+    _prepare(tmp_path)
+    assert run_objectives(_args(tmp_path, mode="table")) == 2
+    baseline_err = capsys.readouterr().err
+
+    def assert_refusal(dest, expected):
+        assert run_objectives(_args(tmp_path, dest, "table")) == 2
+        assert capsys.readouterr().err == f"{baseline_err}error: {expected}\n"
+        assert run_objectives(_args(tmp_path, dest, "json")) == 2
+        assert json.loads(capsys.readouterr().out)["error"]["message"] == expected
+
+    # 1. NUL byte in --output.
+    assert_refusal(f"{tmp_path}/bad\x00.txt", "Remove the NUL byte from --output.")
+
+    # 2. Hard-linked destination.
+    linked = tmp_path / "linked_report"
+    os.link(tmp_path / "report", linked)
+    assert_refusal(
+        linked,
+        "--output must not overwrite a file with multiple hard links. Choose another report path.",
+    )
+
+    # 3. Protected input destination.
+    protected = tmp_path / "goals.toml"
+    assert_refusal(
+        protected, f"--output must not overwrite {protected}. Choose another report path."
+    )
+
+    # 4. Unreadable/broken project file keeps the declaration-fix wording.
+    (tmp_path / "pyproject.toml").write_text("[tool.cayu.improvement]\nbad=[\n")
+    dest = tmp_path / "out.txt"
+    expected = (
+        f"The report was not written to {dest} because the project file could not be read and parsed. "
+        "Fix the declaration or run again without --output."
+    )
+    assert run_objectives(_args(tmp_path, mode="table")) == 2
+    broken_err = capsys.readouterr().err
+    assert run_objectives(_args(tmp_path, dest, "table")) == 2
+    assert capsys.readouterr().err == f"{broken_err}error: {expected}\n"
+    assert run_objectives(_args(tmp_path, mode="json")) == 2
+    broken_msg = json.loads(capsys.readouterr().out)["error"]["message"]
+    assert run_objectives(_args(tmp_path, dest, "json")) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["message"] == f"{broken_msg}\n{expected}"
+
+
+def test_uninspectable_destination_on_valid_project_exact_text(tmp_path, capsys):
+    import shutil
+    from pathlib import Path
+
+    example = Path(__file__).resolve().parents[2] / "examples" / "improvement_objectives"
+    project = tmp_path / "project"
+    shutil.copytree(example, project)
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory")
+    dest = blocker / "report.txt"
+    expected = (
+        f"The report was not written to {dest} because the report destination could not be checked. "
+        "Choose another report path or run again without --output."
+    )
+
+    for command in (run_objectives, run_metrics):
+        assert command(_args(project, mode="table")) == 0
+        baseline_out = capsys.readouterr().out
+        assert command(_args(project, dest, "table")) == 2
+        res = capsys.readouterr()
+        assert res.out == baseline_out
+        assert res.err == f"error: {expected}\n"
+
+        assert command(_args(project, dest, "json")) == 2
+        res = capsys.readouterr()
+        assert res.err == ""
+        doc = json.loads(res.out)
+        assert doc["error"]["message"] == expected
