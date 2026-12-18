@@ -404,7 +404,10 @@ def _run(
 
     candidate = checked["candidate"]
     conversion = checked["runnable_conversion"]
-    if conversion.get("available") is not True:
+    continuing = args.expected_execution_profile_revision is not None
+    # The server checks an exact retry against its admitted run before
+    # considering the current target's ability to start a new one.
+    if not continuing and conversion.get("available") is not True:
         raise CloudEvalError(
             "capture_not_runnable",
             f"Session {args.session_id}'s input can't be run afresh "
@@ -412,7 +415,6 @@ def _run(
             details={"reason_code": conversion.get("reason_code")},
         )
     target_key = candidate["target_key"]
-    continuing = args.expected_execution_profile_revision is not None
     entry = _published_target(api, target_key, require_ready=not continuing)
     current = (entry.get("execution_profile") or {}).get("revision")
     profile = args.expected_execution_profile_revision or current

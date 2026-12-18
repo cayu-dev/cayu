@@ -738,6 +738,8 @@ def scenario_from_corpus_case(
         raise ValueError(f"Eval corpus does not contain case {case_id!r}.")
     if case.input is None:
         raise ValueError("Captured-only corpus cases need authored scenario stimuli.")
+    if case.input.structured_output_revision is not None:
+        raise ValueError("Scenario conversion cannot preserve a structured replay contract.")
     messages = tuple(
         ScenarioUserMessageV2.create((ScenarioTextPartV2(text=message.text),))
         for message in case.input.messages

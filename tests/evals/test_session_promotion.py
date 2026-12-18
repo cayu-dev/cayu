@@ -778,6 +778,7 @@ def test_candidate_projection_is_deterministic_editable_and_identity_free():
 
     restored = PromotionCandidateV1.model_validate_json(serialized)
     assert restored == candidate
+    assert candidate.case.input is not None
     edited_input = type(candidate.case.input)(
         messages=(type(candidate.case.input.messages[0])(text="operator-edited replay input"),)
     )
@@ -1840,3 +1841,94 @@ def test_serialized_trajectory_cannot_forge_runtime_input_attestation():
         restored,
         SessionPromotionErrorCode.INPUT_EVIDENCE_UNAVAILABLE,
     )
+
+
+def test_single_turn_structured_promotion_requires_matching_tool_free_target():
+    from cayu.evals.execution import CorpusTarget, compile_corpus_suite
+    from cayu.evals.scenario import scenario_from_corpus_case
+    from cayu.tools import ToolCapabilityCeiling
+
+    spec = StructuredOutputSpec(
+        name="answer",
+        json_schema={
+            "type": "object",
+            "properties": {"answer": {"type": "string"}},
+            "required": ["answer"],
+            "additionalProperties": False,
+        },
+    )
+    app, trajectory = asyncio.run(_run_trajectory(InMemorySessionStore(), structured_output=spec))
+    base = RunRequest(
+        agent_name="assistant",
+        messages=[],
+        structured_output=spec,
+        tool_capability_ceiling=ToolCapabilityCeiling(tool_names=()),
+    )
+    target = CorpusTarget(key="assistant", app=app, request_base=base, application_release_id="v1")
+
+    def preview(selected):
+        return build_promotion_candidate(
+            app,
+            trajectory,
+            target_key=target.key,
+            source_agent_name="assistant",
+            application_release_id="v1",
+            evidence_policy=target.evidence_policy,
+            replay_target=selected,
+        )
+
+    candidate = preview(target)
+    assert candidate.case.input is not None
+    assert candidate.case.input.structured_output_revision
+    assert (
+        candidate.source.structured_output_revision
+        == candidate.case.input.structured_output_revision
+    )
+    dropped = type(candidate.case).create(
+        id=candidate.case.id,
+        suite_id=candidate.suite.id,
+        name=candidate.case.name,
+        source=candidate.case.source,
+        input=corpus.RunInputSpec(messages=candidate.case.input.messages),
+        assertions=candidate.case.assertions,
+    )
+    with pytest.raises(ValueError, match="retain the captured output contract"):
+        PromotionCandidateV1.create(
+            target_key=target.key,
+            source=candidate.source,
+            evidence_policy=target.evidence_policy,
+            evidence=candidate.evidence,
+            suite=candidate.suite,
+            case=dropped,
+        )
+    with pytest.raises(ValueError, match="cannot preserve a structured replay"):
+        scenario_from_corpus_case(corpus_from_promotion_candidate(candidate), candidate.case.id)
+    document = eval_corpus_from_json(export_promotion_corpus(candidate).decode())
+    compiled = compile_corpus_suite(document, target, candidate.suite.id)
+    request = compiled.suite.cases[0].request
+    assert request.messages == [Message.text("user", "promote this run")]
+    assert request.structured_output == spec
+    assert request.tool_capability_ceiling == base.tool_capability_ceiling
+    assert b"additionalProperties" not in export_promotion_corpus(candidate)
+    for changed in (
+        {"structured_output": None},
+        {"structured_output": spec.model_copy(update={"name": "different"})},
+        {"structured_output": spec.model_copy(update={"max_retries": 0})},
+        {"structured_output": spec.model_copy(update={"json_schema": {"type": "string"}})},
+        {"tool_capability_ceiling": None},
+    ):
+        other = target.model_copy(update={"request_base": base.model_copy(update=changed)})
+        with pytest.raises(SessionPromotionError) as error:
+            preview(other)
+        assert error.value.code is SessionPromotionErrorCode.STRUCTURED_TARGET_MISMATCH
+        with pytest.raises(ValueError, match="Structured replay requires"):
+            compile_corpus_suite(document, other, candidate.suite.id)
+    assert trajectory.session is not None
+    metadata = dict(trajectory.session.metadata)
+    metadata.pop("cayu:execution_profile")
+    missing = _runtime_attested_trajectory_copy(
+        trajectory, session=trajectory.session.model_copy(update={"metadata": metadata})
+    )
+    with pytest.raises(SessionPromotionError) as unavailable:
+        promotable_run_input(app, missing, source_agent_name="assistant", replay_target=target)
+    assert unavailable.value.code is SessionPromotionErrorCode.STRUCTURED_CONTRACT_UNAVAILABLE

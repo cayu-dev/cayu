@@ -79,7 +79,8 @@ def register_eval_addition_routes(
             ) from exc
         except SessionPromotionError as exc:
             raise HTTPException(
-                status_code=409, detail="This session cannot be converted to a runnable case."
+                status_code=409,
+                detail=f"This session cannot be converted to a runnable case. {exc}",
             ) from exc
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=422, detail="Invalid session addition.") from exc

@@ -12,6 +12,7 @@ from cayu.evals.models import Trajectory
 from cayu.evals.promotion import (
     CapturedEvaluationCandidateV1,
     SessionPromotionError,
+    _score_admitted_capture,
     build_promotion_candidate,
     corpus_from_captured_evaluation_candidate,
     corpus_from_promotion_candidate,
@@ -62,7 +63,7 @@ if TYPE_CHECKING:
     from cayu.evals.store import EvalStore
 
 CapturedCandidateValidator: TypeAlias = Callable[
-    [str, CapturedEvaluationCandidateV1, str],
+    [str, CapturedEvaluationCandidateV1, str, str | None],
     Awaitable[tuple[Trajectory, EvalTargetRegistration, CapturedEvaluationCandidateV1]],
 ]
 
@@ -268,17 +269,82 @@ def register_captured_evaluation_launch_routes(
                 status_code=409,
                 detail="Durable captured-result persistence is not available.",
             )
+        invocation = eval_run_invocation(
+            auth_context,
+            max_steps=body.max_steps,
+            limits=body.limits,
+            cost_budget=body.cost_budget,
+        )
+        invocation = bind_eval_admission_request(
+            invocation,
+            kind="captured",
+            target_key=body.candidate.target_key,
+            resource_identity={"session_id": session_id},
+            body=body,
+        )
+        admission_request_revision = invocation.admission_request_revision
+        if admission_request_revision is None:
+            raise RuntimeError("Captured eval launch lost its admission request revision.")
+        replayed = await replay_eval_run(
+            eval_store=eval_store,
+            target_key=body.candidate.target_key,
+            idempotency_key=idempotency_key,
+            admission_request_revision=admission_request_revision,
+        )
         trajectory, registration, _ = await require_current_captured_candidate(
             session_id,
             body.candidate,
             body.expected_candidate_revision,
+            replayed.spec.target_key if replayed is not None else None,
         )
         target = registration.target
+        source = body.candidate.source
+        result_target = EvalResultTargetIdentityV1(
+            target_key=target.key,
+            application_release_id=source.application_release_id,
+            app_manifest_schema_version=source.app_manifest_schema_version,
+            app_manifest_fingerprint=source.app_manifest_fingerprint,
+        )
+        if replayed is not None:
+            # Only an exact authenticated retry can reach this branch. Look up
+            # the immutable result by its admitted corpus, without reapplying
+            # today's replay contract or admitting any work.
+            corpus = await eval_store.load_corpus(replayed.spec.corpus_revision)
+            if corpus is None:
+                raise RuntimeError("Replayed captured eval corpus is unavailable.")
+            try:
+                score = _score_admitted_capture(
+                    cayu_app, trajectory, body.candidate, corpus, target.price_book
+                )
+                result = CapturedEvaluationResultV1.create(
+                    corpus=corpus,
+                    target=result_target,
+                    score=score,
+                )
+            except (SessionPromotionError, TypeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail="The captured session no longer matches its admitted input.",
+                ) from exc
+            record = await eval_store.load_result_record(result.revision)
+            stored = await eval_store.load_result_by_revision(result.revision)
+            if (
+                record is None
+                or not isinstance(stored, CapturedEvaluationResultV1)
+                or stored != result
+            ):
+                raise RuntimeError("Replayed captured eval result is unavailable.")
+            await _count_failed_evaluation(cayu_app, trajectory, record)
+            return CapturedEvaluationLaunchResponse(
+                captured=CapturedEvaluationSaveResponse(record=record, result=stored),
+                run=replayed,
+            )
         try:
             runnable_baseline = build_promotion_candidate(
                 cayu_app,
                 trajectory,
                 target_key=target.key,
+                replay_target=target,
                 source_agent_name=target.request_base.agent_name,
                 application_release_id=target.application_release_id,
                 evidence_policy=target.evidence_policy,
@@ -305,6 +371,7 @@ def register_captured_evaluation_launch_routes(
                 trajectory,
                 runnable_candidate,
                 target_key=target.key,
+                replay_target=target,
                 source_agent_name=target.request_base.agent_name,
                 application_release_id=target.application_release_id,
                 pricing=target.price_book,
@@ -313,14 +380,7 @@ def register_captured_evaluation_launch_routes(
             corpus = corpus_from_promotion_candidate(runnable_candidate)
             result = CapturedEvaluationResultV1.create(
                 corpus=corpus,
-                target=EvalResultTargetIdentityV1(
-                    target_key=runnable_candidate.target_key,
-                    application_release_id=(runnable_candidate.source.application_release_id),
-                    app_manifest_schema_version=(
-                        runnable_candidate.source.app_manifest_schema_version
-                    ),
-                    app_manifest_fingerprint=(runnable_candidate.source.app_manifest_fingerprint),
-                ),
+                target=result_target,
                 score=score,
             )
         except (TypeError, ValueError) as exc:
@@ -331,37 +391,6 @@ def register_captured_evaluation_launch_routes(
                     "The reviewed evaluation cannot be converted to runnable work.",
                 ),
             ) from exc
-        invocation = eval_run_invocation(
-            auth_context,
-            max_steps=body.max_steps,
-            limits=body.limits,
-            cost_budget=body.cost_budget,
-        )
-        invocation = bind_eval_admission_request(
-            invocation,
-            kind="captured",
-            target_key=target.key,
-            resource_identity={"session_id": session_id},
-            body=body,
-        )
-        admission_request_revision = invocation.admission_request_revision
-        if admission_request_revision is None:
-            raise RuntimeError("Captured eval launch lost its admission request revision.")
-        replayed = await replay_eval_run(
-            eval_store=eval_store,
-            target_key=target.key,
-            idempotency_key=idempotency_key,
-            admission_request_revision=admission_request_revision,
-        )
-        if replayed is not None:
-            record = await eval_store.load_result_record(result.revision)
-            if record is None:
-                raise RuntimeError("Replayed captured eval result is unavailable.")
-            await _count_failed_evaluation(cayu_app, trajectory, record)
-            return CapturedEvaluationLaunchResponse(
-                captured=CapturedEvaluationSaveResponse(record=record, result=result),
-                run=replayed,
-            )
         eval_target, compiled, invocation = await prepare_eval_run(
             active_eval_registry=active_eval_registry,
             corpus=corpus,

@@ -4,7 +4,7 @@ import hashlib
 from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal, TypeVar
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 from pydantic import (
     BaseModel,
@@ -73,6 +73,9 @@ from cayu.messages import Message, MessageRole, TextPart
 from cayu.sessions.records import SessionStatus
 from cayu.sessions.transcript_input import session_input_messages_sha256
 
+if TYPE_CHECKING:
+    from cayu.evals.execution import CorpusTarget
+
 PROMOTABLE_RUN_INPUT_SCHEMA_VERSION = 1
 PROMOTION_SOURCE_SCHEMA_VERSION = 1
 PROMOTION_CANDIDATE_SCHEMA_VERSION = 1
@@ -102,6 +105,15 @@ class PromotableRunInputV1(_SchemaV1PortableModel):
     )
     redactions_applied: StrictBool = False
 
+    structured_output_revision: StrictStr | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @field_validator("structured_output_revision")
+    @classmethod
+    def validate_output_revision(cls, value: str | None, info) -> str | None:
+        return None if value is None else _sha256_revision(value, info.field_name)
+
     @field_validator("revision")
     @classmethod
     def validate_revision_shape(cls, value: str, info) -> str:
@@ -126,6 +138,7 @@ class PromotableRunInputV1(_SchemaV1PortableModel):
         *,
         messages: Sequence[CorpusUserMessageSpec],
         redactions_applied: bool = False,
+        structured_output_revision: str | None = None,
     ) -> PromotableRunInputV1:
         ordered_messages = _ordered_sequence_argument(messages, "messages")
         validated_messages = tuple(
@@ -135,12 +148,15 @@ class PromotableRunInputV1(_SchemaV1PortableModel):
         RunInputSpec(messages=validated_messages)
         if type(redactions_applied) is not bool:
             raise TypeError("redactions_applied must be a bool.")
-        document = {
+        document: dict[str, object] = {
             "schema_version": PROMOTABLE_RUN_INPUT_SCHEMA_VERSION,
             "messages": [message.model_dump(mode="json") for message in validated_messages],
             "redactions_applied": redactions_applied,
         }
+        if structured_output_revision is not None:
+            document["structured_output_revision"] = structured_output_revision
         return cls(
+            structured_output_revision=structured_output_revision,
             schema_version=PROMOTABLE_RUN_INPUT_SCHEMA_VERSION,
             revision=_content_revision(document, "promotable run input"),
             messages=validated_messages,
@@ -149,7 +165,10 @@ class PromotableRunInputV1(_SchemaV1PortableModel):
 
     def to_run_input_spec(self) -> RunInputSpec:
         return RunInputSpec.model_validate(
-            {"messages": [message.model_dump(mode="json") for message in self.messages]}
+            {
+                "messages": [message.model_dump(mode="json") for message in self.messages],
+                "structured_output_revision": self.structured_output_revision,
+            }
         )
 
 
@@ -216,6 +235,9 @@ class PromotionSourceV1(_SchemaV1PortableModel):
     app_manifest_schema_version: StrictStr
     app_manifest_fingerprint: StrictStr
     input_revision: StrictStr
+    structured_output_revision: StrictStr | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     input_redactions_applied: StrictBool
     evidence_revision: StrictStr
     evidence_policy_revision: StrictStr
@@ -266,6 +288,7 @@ class PromotionSourceV1(_SchemaV1PortableModel):
         "evidence_revision",
         "evidence_policy_revision",
         "input_revision",
+        "structured_output_revision",
         "pricing_profile_fingerprint",
     )
     @classmethod
@@ -344,6 +367,11 @@ class PromotionCandidateV1(_SchemaV1PortableModel):
             expected_pricing_fingerprint,
         }:
             raise ValueError("Promotion evidence uses a different pricing profile.")
+        input_revision = (
+            self.case.input.structured_output_revision if self.case.input is not None else None
+        )
+        if input_revision != self.source.structured_output_revision:
+            raise ValueError("Promotion input must retain the captured output contract.")
         if self.case.source != self.source.case_source():
             raise ValueError("Promotion case source does not match candidate provenance.")
         if self.case.suite_id != self.suite.id:
@@ -803,6 +831,8 @@ class SessionPromotionErrorCode(StrEnum):
     QUEUED_INPUT_UNSUPPORTED = "queued_input_unsupported"
     LATER_INTERACTION_UNSUPPORTED = "later_interaction_unsupported"
     STRUCTURED_OUTPUT_UNSUPPORTED = "structured_output_unsupported"
+    STRUCTURED_TARGET_MISMATCH = "structured_target_mismatch"
+    STRUCTURED_CONTRACT_UNAVAILABLE = "structured_contract_unavailable"
     INPUT_EVIDENCE_UNAVAILABLE = "input_evidence_unavailable"
     INPUT_EVIDENCE_INCONSISTENT = "input_evidence_inconsistent"
     INPUT_MESSAGE_COUNT_UNSUPPORTED = "input_message_count_unsupported"
@@ -838,7 +868,14 @@ _PROMOTION_ERROR_MESSAGES = {
         "Portable corpus v6 requires exactly one initial interaction."
     ),
     SessionPromotionErrorCode.STRUCTURED_OUTPUT_UNSUPPORTED: (
-        "Portable corpus v6 does not support structured-output runs."
+        "Structured replay requires a tool-free single invocation and a trusted eval target."
+    ),
+    SessionPromotionErrorCode.STRUCTURED_CONTRACT_UNAVAILABLE: (
+        "The captured structured output contract or tool ceiling is unavailable."
+    ),
+    SessionPromotionErrorCode.STRUCTURED_TARGET_MISMATCH: (
+        "The target must request the original structured output contract with an explicit "
+        "empty tool ceiling and no bootstrap messages."
     ),
     SessionPromotionErrorCode.INPUT_EVIDENCE_UNAVAILABLE: (
         "The session has no runtime-attested fresh-input boundary."
@@ -1049,11 +1086,65 @@ def _sanitized_user_messages(
     return tuple(sanitized), redactions_applied
 
 
+def _structured_replay_revision(
+    trajectory: Trajectory,
+    target: CorpusTarget | None,
+    *,
+    admitted_input: RunInputSpec | None = None,
+) -> str:
+    from cayu.evals.execution import _matches_structured_replay
+    from cayu.execution_profiles import (
+        ExecutionProfileComponentClass,
+        direct_tool_capability_ceiling_component,
+    )
+    from cayu.sessions._execution_profile_checkpoint import execution_profile_from_session_metadata
+    from cayu.tools.exposure import tool_capability_ceiling_from_session_metadata
+
+    session = trajectory.session
+    if (
+        (target is None and admitted_input is None)
+        or session is None
+        or not trajectory.structured_output_requested
+        or trajectory.children
+        or trajectory.initial_input_message_count != 1
+        or session.status != SessionStatus.COMPLETED
+        or not any(
+            event.type == EventType.STRUCTURED_OUTPUT_VALIDATED for event in trajectory.events
+        )
+    ):
+        raise _promotion_error(SessionPromotionErrorCode.STRUCTURED_OUTPUT_UNSUPPORTED)
+    try:
+        ceiling = tool_capability_ceiling_from_session_metadata(session.metadata)
+        profile = execution_profile_from_session_metadata(session.metadata)
+        component = profile.component(ExecutionProfileComponentClass.STRUCTURED_OUTPUT)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise _promotion_error(SessionPromotionErrorCode.STRUCTURED_CONTRACT_UNAVAILABLE) from exc
+    if ceiling.tool_names or profile.component(
+        ExecutionProfileComponentClass.TOOL_VIEW_GRANTS
+    ) != direct_tool_capability_ceiling_component(()):
+        raise _promotion_error(SessionPromotionErrorCode.STRUCTURED_OUTPUT_UNSUPPORTED)
+    if component.fingerprint is None:
+        raise _promotion_error(SessionPromotionErrorCode.STRUCTURED_CONTRACT_UNAVAILABLE)
+    revision = f"sha256:{component.fingerprint}"
+    if admitted_input is not None:
+        if admitted_input.structured_output_revision != revision:
+            raise _promotion_error(SessionPromotionErrorCode.STRUCTURED_TARGET_MISMATCH)
+    elif (
+        target is None
+        or target.request_base.agent_name != session.agent_name
+        or not _matches_structured_replay(target, revision)
+    ):
+        raise _promotion_error(SessionPromotionErrorCode.STRUCTURED_TARGET_MISMATCH)
+    return revision
+
+
 def _promotable_run_input_from_validated(
     app: CayuApp,
     trajectory: Trajectory,
     *,
     source_agent_name: str,
+    replay_target: CorpusTarget | None = None,
+    admitted_input: RunInputSpec | None = None,
 ) -> PromotableRunInputV1:
     source_agent_name = _bounded_durable_text(
         source_agent_name,
@@ -1076,10 +1167,13 @@ def _promotable_run_input_from_validated(
         or trajectory.input_redactions_applied is None
     ):
         raise _promotion_error(SessionPromotionErrorCode.INPUT_EVIDENCE_UNAVAILABLE)
+    output_revision = None
     if trajectory.structured_output_requested or any(
         event_type in _STRUCTURED_OUTPUT_EVENT_TYPES for event_type in event_types
     ):
-        raise _promotion_error(SessionPromotionErrorCode.STRUCTURED_OUTPUT_UNSUPPORTED)
+        output_revision = _structured_replay_revision(
+            trajectory, replay_target, admitted_input=admitted_input
+        )
 
     input_count = trajectory.initial_input_message_count
     input_start_index = trajectory.initial_input_message_start_index
@@ -1103,6 +1197,7 @@ def _promotable_run_input_from_validated(
     try:
         return PromotableRunInputV1.create(
             messages=messages,
+            structured_output_revision=output_revision,
             redactions_applied=(redactions_applied or bool(trajectory.input_redactions_applied)),
         )
     except ValueError as exc:
@@ -1114,6 +1209,7 @@ def promotable_run_input(
     trajectory: Trajectory,
     *,
     source_agent_name: str,
+    replay_target: CorpusTarget | None = None,
 ) -> PromotableRunInputV1:
     """Return safe initial input only when one trajectory is honestly replayable in v1."""
 
@@ -1124,6 +1220,7 @@ def promotable_run_input(
         app,
         validated_trajectory,
         source_agent_name=source_agent_name,
+        replay_target=replay_target,
     )
 
 
@@ -1423,6 +1520,60 @@ def score_captured_evaluation_candidate(
         if validated_candidate.pricing_profile != pricing_identity:
             raise ValueError("Captured candidate pricing profile no longer matches.")
         validated_pricing = pricing
+    return _score_retained_evidence(
+        app, validated_trajectory, validated_candidate, validated_pricing
+    )
+
+
+def _score_admitted_capture(
+    app: CayuApp,
+    trajectory: Trajectory,
+    reviewed: CapturedEvaluationCandidateV1,
+    corpus: EvalCorpusDocument,
+    pricing: PriceBook | None,
+) -> CapturedRunScoreV1:
+    """Recover the result identity of an exact retry, never executable authority.
+
+    The admitted run pins a one-case corpus. Recheck the session's input and
+    provenance against that corpus, independently of today's target settings.
+    """
+    (case,) = corpus.cases
+    (suite,) = corpus.suites
+    if case.input is None:
+        raise ValueError("Admitted capture has no runnable input.")
+    validated = _validated_trajectory_for_promotion(trajectory)
+    original = _promotable_run_input_from_validated(
+        app,
+        validated,
+        source_agent_name=reviewed.source.source_agent_name,
+        admitted_input=case.input,
+    )
+    if original.to_run_input_spec() != case.input:
+        raise ValueError("Admitted capture no longer matches the session input.")
+    source = PromotionSourceV1(
+        **reviewed.source.model_dump(mode="python"),
+        input_revision=original.revision,
+        structured_output_revision=original.structured_output_revision,
+        input_redactions_applied=original.redactions_applied,
+    )
+    candidate = PromotionCandidateV1.create(
+        target_key=reviewed.target_key,
+        source=source,
+        evidence_policy=reviewed.evidence_policy,
+        pricing_profile=reviewed.pricing_profile,
+        evidence=reviewed.evidence,
+        suite=suite,
+        case=case,
+    )
+    return _score_retained_evidence(app, validated, candidate, pricing)
+
+
+def _score_retained_evidence(
+    app: CayuApp,
+    validated_trajectory: Trajectory,
+    validated_candidate: CapturedEvaluationCandidateV1 | PromotionCandidateV1,
+    validated_pricing: PriceBook | None,
+) -> CapturedRunScoreV1:
     cost_currencies = tuple(
         sorted(
             {
@@ -1433,7 +1584,7 @@ def score_captured_evaluation_candidate(
         )
     )
     scored_evidence = (
-        baseline_evidence
+        validated_candidate.evidence
         if not cost_currencies
         else project_assertion_evidence_view(
             app,
@@ -1578,6 +1729,7 @@ def build_promotion_candidate(
     pricing: PriceBook | None = None,
     source_label: str | None = None,
     project_root: str | Path | None = None,
+    replay_target: CorpusTarget | None = None,
 ) -> PromotionCandidateV1:
     """Build one deterministic, public-safe candidate from eligible terminal evidence."""
 
@@ -1616,6 +1768,7 @@ def build_promotion_candidate(
         app,
         validated_trajectory,
         source_agent_name=safe_source_agent_name,
+        replay_target=replay_target,
     )
     evidence = project_assertion_evidence_view(
         app,
@@ -1633,6 +1786,7 @@ def build_promotion_candidate(
         app_manifest_schema_version=manifest.schema_version,
         app_manifest_fingerprint=manifest.fingerprint,
         input_revision=run_input.revision,
+        structured_output_revision=run_input.structured_output_revision,
         input_redactions_applied=run_input.redactions_applied,
         evidence_revision=evidence.revision,
         evidence_policy_revision=validated_policy.revision,
@@ -1703,6 +1857,7 @@ def score_promotion_candidate(
     application_release_id: str,
     pricing: PriceBook | None = None,
     project_root: str | Path | None = None,
+    replay_target: CorpusTarget | None = None,
 ) -> CapturedRunScoreV1:
     """Score one reviewed candidate through the existing portable assertion engine."""
 
@@ -1739,9 +1894,13 @@ def score_promotion_candidate(
         app,
         validated_trajectory,
         source_agent_name=safe_source_agent_name,
+        replay_target=replay_target,
     )
     if (
-        validated_candidate.source.input_revision != current_run_input.revision
+        validated_candidate.case.input is None
+        or validated_candidate.case.input.structured_output_revision
+        != current_run_input.structured_output_revision
+        or validated_candidate.source.input_revision != current_run_input.revision
         or validated_candidate.source.input_redactions_applied
         != current_run_input.redactions_applied
     ):
@@ -1787,42 +1946,8 @@ def score_promotion_candidate(
         if pricing_identity != validated_candidate.pricing_profile:
             raise ValueError("Promotion candidate pricing profile no longer matches.")
         validated_pricing = pricing
-    cost_currencies = tuple(
-        sorted(
-            {
-                assertion.currency
-                for assertion in validated_candidate.case.assertions
-                if type(assertion) is MaxEstimatedCostAssertionSpec
-            }
-        )
-    )
-    scored_evidence = (
-        baseline_evidence
-        if not cost_currencies
-        else project_assertion_evidence_view(
-            app,
-            validated_trajectory,
-            evidence_policy=validated_candidate.evidence_policy,
-            pricing=validated_pricing,
-            cost_currencies=cost_currencies,
-        )
-    )
-    internal_results = evaluate_assertion_specs(
-        validated_candidate.case.assertions,
-        scored_evidence,
-    )
-    published_results = tuple(
-        _published_assertion(spec, result)
-        for spec, result in zip(
-            validated_candidate.case.assertions,
-            internal_results,
-            strict=True,
-        )
-    )
-    return CapturedRunScoreV1.create(
-        candidate=validated_candidate,
-        evidence=scored_evidence,
-        assertions=published_results,
+    return _score_retained_evidence(
+        app, validated_trajectory, validated_candidate, validated_pricing
     )
 
 

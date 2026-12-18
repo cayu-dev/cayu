@@ -1758,3 +1758,230 @@ def test_authored_derived_corpus_remains_visible_after_independent_score(
                 )
                 db.commit()
                 client.portal.call(hidden)
+
+
+def test_structured_addition_previews_bind_output_without_publishing_or_running():
+    import asyncio
+    from pathlib import Path
+    from unittest.mock import AsyncMock
+
+    from tests.evals.test_session_promotion import _run_trajectory
+
+    from cayu import RunRequest
+    from cayu.context import StructuredOutputSpec
+    from cayu.evals import StructuredOutputFieldAssertionSpec
+    from cayu.evals.execution import CorpusTarget
+    from cayu.evals.execution_profiles import EvalExecutionProfilePolicyV1
+    from cayu.evals.portable_evaluation import evaluate_assertion_spec
+    from cayu.evals.session_additions import EvalAdditionRequest, EvalNewDestination
+    from cayu.evals.store import EvalStore
+    from cayu.project_control_plane import ProjectEvalTarget
+    from cayu.server._captured_evaluation_source import CapturedEvaluationSource
+    from cayu.server._eval_addition_planner import EvalAdditionPlanner
+    from cayu.server.evals_registry import (
+        EvalTargetRegistry,
+        declared_eval_target_registrations,
+        generated_eval_target_registry,
+    )
+    from cayu.sessions import InMemorySessionStore
+    from cayu.tools import ToolCapabilityCeiling
+
+    async def run():
+        spec = StructuredOutputSpec(
+            json_schema={
+                "type": "object",
+                "properties": {"answer": {"type": "string"}},
+                "required": ["answer"],
+                "additionalProperties": False,
+            }
+        )
+        app, trajectory = await _run_trajectory(InMemorySessionStore(), structured_output=spec)
+
+        async def resolve(session_id):
+            return session_id
+
+        store = AsyncMock(spec=EvalStore)
+        wrong = StructuredOutputFieldAssertionSpec(
+            id="wrong", pointer="/answer", operator="equals", value="wrong"
+        )
+
+        def declared(target):
+            return declared_eval_target_registrations(
+                (
+                    ProjectEvalTarget(
+                        reference=f"evals.answers:{target.key}",
+                        target=target,
+                        execution_profile_policy=EvalExecutionProfilePolicyV1.safe_default(),
+                    ),
+                ),
+                project_root=Path(__file__).resolve().parents[2],
+            )
+
+        for output in (None, spec):
+            target = CorpusTarget(
+                key="assistant",
+                app=app,
+                application_release_id="v1",
+                request_base=RunRequest(
+                    agent_name="assistant",
+                    messages=[],
+                    structured_output=output,
+                    tool_capability_ceiling=ToolCapabilityCeiling(),
+                ),
+            )
+            automatic = generated_eval_target_registry(
+                app,
+                project_id="project",
+                application_release_id="v1",
+                app_manifest_fingerprint=app.describe().fingerprint,
+            )
+            assert automatic is not None
+            registry = EvalTargetRegistry(
+                (
+                    *automatic.registrations,
+                    *declared(target),
+                )
+            )
+            source = CapturedEvaluationSource(app, registry, resolve)
+            _, registration, _ = await source.load("promotion-root")
+            conversion = source.runnable_conversion(trajectory, registration)
+            if output is None:
+                assert not conversion.available
+                assert conversion.reason_code == "structured_target_mismatch"
+                continue
+            assert conversion.available
+            assert registration.target.key == target.key
+            prepared = await EvalAdditionPlanner(source, store).prepare(
+                "promotion-root",
+                EvalAdditionRequest(
+                    mode="case",
+                    destination=EvalNewDestination(suite_id="new", name="New"),
+                    case_id="reply",
+                    case_name="Reply",
+                    assertions=(wrong,),
+                ),
+            )
+            assert prepared.authored is not None
+            assert "structured_output_revision" in prepared.authored.model_dump_json()
+            assert (
+                evaluate_assertion_spec(wrong, prepared.source.evidence).outcome.value == "failed"
+            )
+        alternate = target.model_copy(update={"key": "alternate"})
+        ambiguous = EvalTargetRegistry((*registry.registrations, *declared(alternate)))
+        source = CapturedEvaluationSource(app, ambiguous, resolve)
+        _, registration, _ = await source.load("promotion-root")
+        assert registration.target.key == automatic.default_target_key
+        assert not source.runnable_conversion(trajectory, registration).available
+        score = await EvalAdditionPlanner(source, store).prepare(
+            "promotion-root",
+            EvalAdditionRequest(
+                mode="score",
+                destination=EvalNewDestination(suite_id="scores", name="Scores"),
+                case_id="observed",
+                case_name="Observed",
+            ),
+        )
+        assert score.captured is not None
+        assert not store.mock_calls
+        assert len((await app.session_store.list_sessions()).sessions) == 1
+
+    asyncio.run(run())
+
+
+def test_addition_checks_existing_output_contracts_after_target_change():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from fastapi import HTTPException
+    from tests.evals.test_session_promotion import _run_trajectory
+
+    from cayu import RunRequest
+    from cayu.context import StructuredOutputSpec
+    from cayu.evals.execution import CorpusTarget
+    from cayu.evals.session_additions import (
+        EvalAdditionRequest,
+        EvalExistingDestination,
+        EvalNewDestination,
+    )
+    from cayu.evals.store import EvalStore
+    from cayu.evals.suite_authoring import eval_suite_selection
+    from cayu.evals.suite_execution import corpus_for_authored_simple_selection
+    from cayu.server._captured_evaluation_source import CapturedEvaluationSource
+    from cayu.server._eval_addition_planner import EvalAdditionPlanner
+    from cayu.server.evals_registry import explicit_eval_target_registry
+    from cayu.sessions import InMemorySessionStore
+    from cayu.tools import ToolCapabilityCeiling
+
+    async def resolve(session_id):
+        return session_id
+
+    async def planner(retries, store):
+        spec = StructuredOutputSpec(
+            json_schema={
+                "type": "object",
+                "properties": {"answer": {"type": "string"}},
+                "required": ["answer"],
+                "additionalProperties": False,
+            },
+            max_retries=retries,
+        )
+        app, _ = await _run_trajectory(InMemorySessionStore(), structured_output=spec)
+        target = CorpusTarget(
+            key="assistant",
+            app=app,
+            application_release_id="v1",
+            request_base=RunRequest(
+                agent_name="assistant",
+                messages=[],
+                structured_output=spec,
+                tool_capability_ceiling=ToolCapabilityCeiling(),
+            ),
+        )
+        source = CapturedEvaluationSource(app, explicit_eval_target_registry(target), resolve)
+        return EvalAdditionPlanner(source, store), target
+
+    async def run():
+        store = AsyncMock(spec=EvalStore)
+        before, target = await planner(1, store)
+        after, _ = await planner(2, store)
+        addition = await before.prepare(
+            "promotion-root",
+            EvalAdditionRequest(
+                mode="case",
+                destination=EvalNewDestination(suite_id="initial", name="Initial"),
+                case_id="first",
+                case_name="First",
+            ),
+        )
+        authored = addition.authored
+        assert authored is not None
+        corpus = corpus_for_authored_simple_selection(
+            authored, eval_suite_selection(authored), target
+        )
+        store.load_authored_suite.return_value = authored
+        store.load_corpus.return_value = corpus
+        for identity in (
+            addition.plan.destination,
+            EvalSuiteViewIdentity(
+                source="corpus",
+                target_key=target.key,
+                revision=corpus.revision,
+                suite_id=corpus.suites[0].id,
+            ),
+        ):
+            request = EvalAdditionRequest(
+                mode="case",
+                destination=EvalExistingDestination(selector=identity.id),
+                case_id="second",
+                case_name="Second",
+            )
+            assert (
+                await before.prepare("promotion-root", request)
+            ).plan.destination_case_count == 2
+            with pytest.raises(HTTPException) as conflict:
+                await after.prepare("promotion-root", request)
+            assert conflict.value.status_code == 409
+            assert "different structured output contract" in conflict.value.detail
+        assert {call[0] for call in store.mock_calls} == {"load_authored_suite", "load_corpus"}
+
+    asyncio.run(run())

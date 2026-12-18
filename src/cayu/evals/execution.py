@@ -1190,6 +1190,20 @@ def _requested_structured_output_revision(target: CorpusTarget) -> str | None:
     return None if component is None else _content_revision(component, "structured output")
 
 
+def _matches_structured_replay(target: CorpusTarget, revision: str) -> bool:
+    # A corpus carries no executable schema or tool authority. Recheck the
+    # trusted request at compilation, even for a previously accepted preview.
+    ceiling = target.request_base.tool_capability_ceiling
+    return (
+        type(target) is CorpusTarget
+        and not target.bootstrap_messages
+        and target.external_process is None
+        and ceiling is not None
+        and not ceiling.tool_names
+        and _requested_structured_output_revision(target) == revision
+    )
+
+
 def _prepare_corpus_compilation(
     corpus: EvalCorpusDocument,
     target: CorpusTarget,
@@ -1309,6 +1323,13 @@ def _compile_prepared_corpus_suite(
         case_input = case_spec.input
         if case_input is None:  # Narrowed by the suite-level admission check above.
             raise RuntimeError("Captured-only eval input passed fresh-execution admission.")
+        if case_input.structured_output_revision is not None and not _matches_structured_replay(
+            validated_target, case_input.structured_output_revision
+        ):
+            raise ValueError(
+                "Structured replay requires the original output contract, no bootstrap "
+                "messages and an explicit empty tool ceiling."
+            )
         if (
             case_input.opaque_external_case_ref is not None
             and validated_target.external_process is None

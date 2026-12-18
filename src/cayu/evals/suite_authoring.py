@@ -48,6 +48,7 @@ from cayu.evals.corpus import (
     RootStatusAssertionSpec,
     RunInputSpec,
     StructuredModelJudgeAssertionSpec,
+    StructuredOutputFieldAssertionSpec,
     StructuredRubricCriterionV1,
     StructuredRubricV1,
     ToolArgumentsContainAssertionSpec,
@@ -128,6 +129,7 @@ EvalSuiteAuthoringAssertionSpecV2: TypeAlias = Annotated[
     | MaxTotalTokensAssertionSpec
     | MaxEstimatedCostAssertionSpec
     | ModelJudgeAssertionSpec
+    | StructuredOutputFieldAssertionSpec
     | StructuredModelJudgeAssertionSpec,
     Field(discriminator="kind"),
 ]
@@ -356,6 +358,7 @@ EvalSuiteAuthoringAssertionDraftSpecV2: TypeAlias = Annotated[
     | MaxTotalTokensAssertionSpec
     | MaxEstimatedCostAssertionSpec
     | ModelJudgeAssertionSpec
+    | StructuredOutputFieldAssertionSpec
     | StructuredModelJudgeAssertionDraftV1,
     Field(discriminator="kind"),
 ]

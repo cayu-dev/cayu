@@ -299,3 +299,44 @@ test("check sentences preserve zero limits, ordered calls and JSON comparison me
     "Judge: Explains the variance",
   )
 })
+
+test("structured replay survives suite edits and duplication", () => {
+  const draft = newEvalSuiteDraft("assistant.default")
+  const example = draft.cases[0]
+  example.stimulus.input.structured_output_revision = revision("d")
+  const check = {
+    kind: "structured_output_field",
+    id: "answer",
+    pointer: "/answer",
+    operator: "equals",
+    value: false,
+  }
+  example.assertions = [check]
+  const copy = duplicateEvalSuiteCase(draft.cases, 0)
+  assert.equal(copy.stimulus.input.structured_output_revision, revision("d"))
+  assert.deepEqual(copy.assertions, [check])
+  assert.equal(authoredCheckSummary(check), "Structured output /answer equals false")
+  assert.equal(validateEvalSuiteDraft(draft).ok, true)
+  check.pointer = "answer"
+  assert.equal(validateEvalSuiteDraft(draft).ok, false)
+})
+
+test("preserve null expectations and refuse rounded structured numbers", () => {
+  const draft = newEvalSuiteDraft("assistant.default")
+  const check = {
+    kind: "structured_output_field",
+    id: "answer",
+    pointer: "/answer",
+    operator: "equals",
+  }
+  draft.cases[0].assertions = [check]
+  assert.equal(authoredCheckSummary(check), "Structured output /answer equals null")
+  for (const value of [null, false, 0, [Number.MAX_SAFE_INTEGER]]) {
+    check.value = value
+    assert.equal(validateEvalSuiteDraft(draft).ok, true)
+  }
+  for (const value of [2 ** 53, { ids: [-(2 ** 53)] }]) {
+    check.value = value
+    assert.match(validateEvalSuiteDraft(draft).error, /exactly representable/)
+  }
+})

@@ -199,7 +199,23 @@ def test_a_session_runs_on_the_current_app_once_and_on_a_cloud_agent(
             lossy.setattr(CayuApi, "_bounded_request", answer_lost)
             error = _refused(capsys, "capture", "run", _SESSION_ID, *_LOCAL)
         assert error["category"] == "outcome_unknown"
-        resumed = _ok(capsys, *_command(error["commands"]["continue"]))
+        # The target can drift after admission without changing captured evidence.
+        from cayu.cli import _eval_captures
+
+        preview = _eval_captures._preview
+
+        def drifted(api, args):
+            checked = preview(api, args)
+            checked["runnable_conversion"] = {
+                "available": False,
+                "reason_code": "structured_target_mismatch",
+            }
+            return checked
+
+        with monkeypatch.context() as drift:
+            drift.setattr(_eval_captures, "_preview", drifted)
+            assert _refused(capsys, *run)["category"] == "capture_not_runnable"
+            resumed = _ok(capsys, *_command(error["commands"]["continue"]))
         assert resumed["operation_id"] == error["operation_id"]
         again = _ok(capsys, *_command(error["commands"]["continue"]))
         assert again["run"]["id"] == resumed["run"]["id"]

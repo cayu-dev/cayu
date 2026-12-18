@@ -13,6 +13,7 @@ from cayu.evals.promotion import (
     CapturedEvaluationCandidateV1,
     CapturedRunScoreV1,
     SessionPromotionError,
+    _structured_replay_revision,
     build_captured_evaluation_candidate,
     build_promotion_candidate,
     corpus_from_captured_evaluation_candidate,
@@ -50,6 +51,8 @@ class CapturedEvaluationSource:
     async def load(
         self,
         public_session_id: str,
+        *,
+        admitted_target_key: str | None = None,
     ) -> tuple[Trajectory, EvalTargetRegistration, CapturedEvaluationCandidateV1]:
         private_session_id = await self.resolve_session(public_session_id)
         try:
@@ -60,6 +63,33 @@ class CapturedEvaluationSource:
         if session is None:
             raise HTTPException(status_code=409, detail="Captured session evidence is absent.")
         registration = self.registry.registration_for_agent(session.agent_name)
+        if admitted_target_key is not None:
+            # Exact retries keep their admitted target even if a generated
+            # default would now win selection. Still rebuild its evidence.
+            registration = self.registry.registration(admitted_target_key)
+            if (
+                registration is not None
+                and registration.catalog_entry.agent_name != session.agent_name
+            ):
+                registration = None
+        elif trajectory.structured_output_requested:
+            # A generated default has no output schema. A project may have
+            # supplied the one target capable of replaying this invocation.
+            compatible = []
+            for item in self.registry.registrations:
+                if item.catalog_entry.agent_name != session.agent_name:
+                    continue
+                try:
+                    _structured_replay_revision(trajectory, item.target)
+                except SessionPromotionError:
+                    continue
+                compatible.append(item)
+            if len(compatible) == 1:
+                registration = compatible[0]
+            elif len(compatible) > 1 and registration in compatible:
+                # Never choose a replay model by accident. A schema-less
+                # default can still score the captured evidence.
+                registration = None
         if registration is None:
             raise HTTPException(
                 status_code=409,
@@ -167,6 +197,7 @@ class CapturedEvaluationSource:
                 self.app,
                 trajectory,
                 target_key=target.key,
+                replay_target=target,
                 source_agent_name=target.request_base.agent_name,
                 application_release_id=target.application_release_id,
                 evidence_policy=target.evidence_policy,
@@ -190,6 +221,7 @@ class CapturedEvaluationSource:
         session_id: str,
         candidate: CapturedEvaluationCandidateV1,
         expected_revision: str,
+        admitted_target_key: str | None = None,
     ) -> tuple[Trajectory, EvalTargetRegistration, CapturedEvaluationCandidateV1]:
         if expected_revision != candidate.revision:
             raise HTTPException(
@@ -205,7 +237,9 @@ class CapturedEvaluationSource:
             code="candidate_rejected",
             failure_subject="The captured evaluation",
         )
-        trajectory, registration, baseline = await self.load(session_id)
+        trajectory, registration, baseline = await self.load(
+            session_id, admitted_target_key=admitted_target_key
+        )
         if not self.server_fields_match(candidate, baseline):
             raise HTTPException(
                 status_code=409,

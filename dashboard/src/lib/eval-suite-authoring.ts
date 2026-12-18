@@ -43,6 +43,8 @@ function describeAuthoredCheck(check: EvalCaseDraftV2["assertions"][number]): st
         ? `at least ${minimum} times`
         : `${minimum}–${maximum} times`
   switch (check.kind) {
+    case "structured_output_field":
+      return `Structured output ${check.pointer || "(root)"} ${check.operator}${check.operator === "exists" ? "" : " " + JSON.stringify(check.value ?? null)}`
     case "root_status":
       return `Session ${check.expected === "completed" ? "completes" : "fails"}`
     case "child_status":
@@ -333,6 +335,15 @@ export function validateEvalSuiteDraft(draft: EvalSuiteDraftV3): EvalSuiteDraftV
         assertionIds.add(assertion.id)
         if (assertion.kind === "structured_model_judge") {
           validateStructuredJudgeAssertion(assertion)
+        } else if (assertion.kind === "structured_output_field") {
+          // A value read from a saved suite may already have been rounded by
+          // JSON.parse. Never resubmit that value as a new expectation.
+          requireExactNumbers(assertion.value)
+          // The server validates operator-specific values on preview.
+          requireOptionalCleanText(assertion.description, "Assertion description", 2_048)
+          if (assertion.pointer !== "" && !assertion.pointer.startsWith("/")) {
+            throw new Error("A JSON pointer must be empty or start with a slash.")
+          }
         } else if (assertion.kind === "model_judge") {
           validateModelJudgeAssertion(assertion)
         } else {
@@ -382,6 +393,16 @@ function portableScenarioId(caseId: string): string {
     return candidate
   } catch {
     return "authored-scenario"
+  }
+}
+
+function requireExactNumbers(value: unknown): void {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) {
+      throw new Error("Structured output numbers must be exactly representable in the browser.")
+    }
+  } else if (value !== null && typeof value === "object") {
+    for (const item of Object.values(value)) requireExactNumbers(item)
   }
 }
 

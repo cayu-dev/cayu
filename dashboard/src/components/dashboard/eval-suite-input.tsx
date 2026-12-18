@@ -12,7 +12,8 @@ export function SimpleInputEditor({
   edit: (evalCase: EvalCaseDraftV2) => void
 }) {
   if (!("input" in evalCase.stimulus)) return null
-  const messages = evalCase.stimulus.input.messages
+  const input = evalCase.stimulus.input
+  const messages = input.messages
   if (messages === undefined) {
     return (
       <Card size="sm" data-testid="authored-simple-input">
@@ -26,7 +27,7 @@ export function SimpleInputEditor({
   const updateMessages = (nextMessages: typeof messages) => {
     edit({
       ...evalCase,
-      stimulus: { kind: "simple_input", input: { messages: nextMessages } },
+      stimulus: { kind: "simple_input", input: { ...input, messages: nextMessages } },
     })
   }
   return (

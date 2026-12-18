@@ -17537,6 +17537,7 @@
                   "process_events_in_order": "#/components/schemas/ProcessEventsInOrderAssertionSpec",
                   "root_status": "#/components/schemas/RootStatusAssertionSpec",
                   "structured_model_judge": "#/components/schemas/StructuredModelJudgeAssertionSpec",
+                  "structured_output_field": "#/components/schemas/StructuredOutputFieldAssertionSpec",
                   "tool_arguments_contain": "#/components/schemas/ToolArgumentsContainAssertionSpec",
                   "tool_called": "#/components/schemas/ToolCalledAssertionSpec",
                   "tool_result_contains": "#/components/schemas/ToolResultContainsAssertionSpec",
@@ -17603,6 +17604,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/ModelJudgeAssertionSpec"
+                },
+                {
+                  "$ref": "#/components/schemas/StructuredOutputFieldAssertionSpec"
                 },
                 {
                   "$ref": "#/components/schemas/StructuredModelJudgeAssertionSpec"
@@ -17870,6 +17874,7 @@
                   "process_events_in_order": "#/components/schemas/ProcessEventsInOrderAssertionSpec",
                   "root_status": "#/components/schemas/RootStatusAssertionSpec",
                   "structured_model_judge": "#/components/schemas/StructuredModelJudgeAssertionDraftV1",
+                  "structured_output_field": "#/components/schemas/StructuredOutputFieldAssertionSpec",
                   "tool_arguments_contain": "#/components/schemas/ToolArgumentsContainAssertionSpec",
                   "tool_called": "#/components/schemas/ToolCalledAssertionSpec",
                   "tool_result_contains": "#/components/schemas/ToolResultContainsAssertionSpec",
@@ -17936,6 +17941,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/ModelJudgeAssertionSpec"
+                },
+                {
+                  "$ref": "#/components/schemas/StructuredOutputFieldAssertionSpec"
                 },
                 {
                   "$ref": "#/components/schemas/StructuredModelJudgeAssertionDraftV1"
@@ -39215,6 +39223,17 @@
               }
             ],
             "title": "Source Label"
+          },
+          "structured_output_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Structured Output Revision"
           }
         },
         "required": [
@@ -43490,6 +43509,17 @@
                 "type": "null"
               }
             ]
+          },
+          "structured_output_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Structured Output Revision"
           }
         },
         "title": "RunInputSpec",

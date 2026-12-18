@@ -29,7 +29,13 @@ type Kind = NonNullable<Check["kind"]>
 const GROUPS: { label: string; kinds: Kind[] }[] = [
   {
     label: "Outcome",
-    kinds: ["root_status", "child_status", "final_output_equals", "final_output_contains"],
+    kinds: [
+      "root_status",
+      "child_status",
+      "final_output_equals",
+      "final_output_contains",
+      "structured_output_field",
+    ],
   },
   {
     label: "Tools and process",
@@ -126,6 +132,10 @@ export function EvalSuiteChecks({
     if (kind === "structured_model_judge") {
       if (!defaultJudgeProfile) return
       next = newStructuredJudgeAssertion(defaultJudgeProfile, ids)
+    } else if (kind === "structured_output_field") {
+      let suffix = 1
+      while (ids.includes(`field-${suffix}`)) suffix += 1
+      next = { id: `field-${suffix}`, kind, pointer: "", operator: "exists" }
     } else if (kind === "model_judge") {
       let suffix = 1
       while (ids.includes(`judge-${suffix}`)) suffix += 1
@@ -164,7 +174,9 @@ export function EvalSuiteChecks({
                       ? "AI judge with weighted criteria"
                       : candidate === "model_judge"
                         ? "Configured evaluator with a rubric"
-                        : PROMOTION_ASSERTION_LABELS[candidate]}
+                        : candidate === "structured_output_field"
+                          ? "Structured output field exists"
+                          : PROMOTION_ASSERTION_LABELS[candidate]}
                     {unavailable(candidate) ? " (unavailable)" : ""}
                   </option>
                 ))}
@@ -210,7 +222,26 @@ export function EvalSuiteChecks({
               />
             ) : (
               <fieldset disabled={disabled} className="@container/assertion space-y-3">
-                {assertion.kind === "model_judge" ? (
+                {assertion.kind === "structured_output_field" ? (
+                  <div className="space-y-2 text-sm">
+                    <label htmlFor={`${id}-${rowKeys[index]}-pointer`}>JSON pointer</label>
+                    <Input
+                      id={`${id}-${rowKeys[index]}-pointer`}
+                      value={assertion.pointer}
+                      placeholder="/answer"
+                      onChange={(event) =>
+                        replace(index, { ...assertion, pointer: event.target.value })
+                      }
+                    />
+                    <p>Leave blank to check the whole structured answer.</p>
+                    <pre className="whitespace-pre-wrap break-words">
+                      {assertion.operator}{" "}
+                      {assertion.operator === "exists"
+                        ? null
+                        : JSON.stringify(assertion.value ?? null)}
+                    </pre>
+                  </div>
+                ) : assertion.kind === "model_judge" ? (
                   <ModelJudgeEditor
                     assertion={assertion}
                     disabled={disabled}

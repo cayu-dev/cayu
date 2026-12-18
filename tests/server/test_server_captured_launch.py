@@ -315,3 +315,116 @@ def test_captured_launch_retries_after_publication_and_replays_before_readiness(
                 assert len((await store.list_runs(EvalRunQuery(target_key=target_key))).items) == 1
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("with_default", [False, True])
+def test_captured_launch_recovers_admitted_structured_run_after_target_change(
+    sqlite_resources, monkeypatch, with_default
+):
+    from tests.evals.test_session_promotion import _run_trajectory
+
+    from cayu import RunRequest
+    from cayu.context import StructuredOutputSpec
+    from cayu.evals.execution import CorpusTarget
+    from cayu.evals.execution_profiles import EvalExecutionProfilePolicyV1
+    from cayu.project_control_plane import ProjectEvalTarget
+    from cayu.server import EvalsConfig
+    from cayu.sessions import InMemorySessionStore
+    from cayu.tools import ToolCapabilityCeiling
+
+    async def exercise():
+        async with sqlite_resources as resources:
+            spec = StructuredOutputSpec(
+                json_schema={
+                    "type": "object",
+                    "properties": {"answer": {"type": "string"}},
+                    "required": ["answer"],
+                    "additionalProperties": False,
+                }
+            )
+            app, _ = await _run_trajectory(
+                InMemorySessionStore(), session_id=_SESSION_ID, structured_output=spec
+            )
+            path_to_store = resources.path()
+
+            def client_for(output):
+                store = SQLiteEvalStore(path_to_store)
+                target = CorpusTarget(
+                    key="assistant",
+                    app=app,
+                    application_release_id="v1",
+                    request_base=RunRequest(
+                        agent_name="assistant",
+                        messages=[],
+                        structured_output=output,
+                        tool_capability_ceiling=ToolCapabilityCeiling(),
+                    ),
+                )
+                context = None
+                if with_default:
+                    # The default lacks a structured output contract. After the
+                    # change it would win selection for a brand new preview.
+                    context = resources.own(
+                        _create_project_control_plane_context(
+                            project_root=Path(__file__).resolve().parents[2],
+                            project_id="captured-launch-contract",
+                            eval_store=store,
+                            store_backend="sqlite",
+                            store_source="project",
+                            access=ProjectControlPlaneAccess.AUTHENTICATED_PRODUCTION,
+                            eval_targets=(
+                                ProjectEvalTarget(
+                                    reference="evals.answers:build_eval",
+                                    target=target,
+                                    execution_profile_policy=EvalExecutionProfilePolicyV1.safe_default(),
+                                ),
+                            ),
+                        ),
+                        kind="registry",
+                    )
+                else:
+                    resources.own(store)
+                server = create_server(
+                    app,
+                    project_context=context,
+                    config=ServerConfig.protected(
+                        _authenticate,
+                        dashboard=DashboardConfig(enabled=False),
+                        evals=None if with_default else EvalsConfig(target=target, store=store),
+                    ),
+                )
+                return httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=server), base_url="http://test"
+                )
+
+            headers = {**_AUTH_HEADERS, "Idempotency-Key": "structured-retry"}
+            async with client_for(spec) as client:
+                path, body = await _reviewed_request(client)
+                admitted = await client.post(path, headers=headers, json=body)
+                assert admitted.status_code == 202, admitted.text
+
+            async def unexpected_write(*args, **kwargs):
+                pytest.fail("Recovery cannot publish a result or admit a new run.")
+
+            monkeypatch.setattr(SQLiteEvalStore, "save_captured_result", unexpected_write)
+            monkeypatch.setattr(SQLiteEvalStore, "admit_run", unexpected_write)
+            changed = spec.model_copy(update={"max_retries": spec.max_retries + 1})
+            async with client_for(changed) as client:
+                replayed = await client.post(path, headers=headers, json=body)
+                assert replayed.status_code == 202, replayed.text
+                assert replayed.json() == admitted.json()
+                conflict = await client.post(
+                    path, headers=headers, json={**body, "max_steps": body["max_steps"] + 1}
+                )
+                assert conflict.status_code == 409
+                assert "Idempotency-Key" in conflict.json()["detail"]
+                refused = await client.post(
+                    path, headers={**headers, "Idempotency-Key": "new-launch"}, json=body
+                )
+                assert refused.status_code == 409
+                if with_default:
+                    assert refused.json()["detail"]["code"] == "preview_stale"
+                else:
+                    assert refused.json()["detail"]["reason"] == "structured_target_mismatch"
+
+    asyncio.run(exercise())

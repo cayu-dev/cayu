@@ -3328,7 +3328,7 @@ completed or failed; a failed run remains useful as a regression to fix.
 
 Schema v1 accepts exactly one fresh invocation containing one or more
 caller-supplied user messages with exactly one text part per message. It rejects
-resumes, approval continuations, queued or later input, structured output,
+resumes, approval continuations, queued or later input,
 caller-supplied system/assistant/tool messages, and file or other structured parts
 with stable `SessionPromotionErrorCode` values. These rules affect automatic
 portable promotion only: normal Cayu sessions and direct Python evals retain all
@@ -3338,6 +3338,20 @@ assertion evidence; corpus v6 does not silently infer replay input or an artifac
 assertion from uncaptured state. Caller-driven approval, resume, queued-input, and
 later-interaction phases are checked recursively across every admitted descendant,
 not only on the root.
+
+For a structured response, register a trusted `CorpusTarget` whose
+`request_base` includes the original `StructuredOutputSpec` and an explicit
+`ToolCapabilityCeiling(tool_names=())`. Leave bootstrap messages empty. A
+completed session with one user message, no tools or descendants, and a
+validated answer can then become a case. The SDK takes this target as
+`replay_target` when building and scoring the promotion. The case carries
+only a digest of the schema, name, strategy, repair prompt and retry count.
+Compilation checks it again. A generated target without the schema cannot
+replay the session. A captured score remains available.
+
+Add a `structured_output_field` assertion to a new suite to check a JSON
+pointer such as `/answer` against an independently reviewed value. Completion
+alone says nothing about that value.
 
 The initial-input boundary is a single versioned runtime-attested fact emitted by
 new runs and preserved by the built-in stores. Caller-authored copies are stripped

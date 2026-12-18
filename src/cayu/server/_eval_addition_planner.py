@@ -11,6 +11,7 @@ from cayu.evals.corpus import (
     StructuredModelJudgeAssertionSpec,
     _content_revision,
 )
+from cayu.evals.execution import _matches_structured_replay
 from cayu.evals.promotion import (
     CapturedEvaluationCandidateV1,
     build_promotion_candidate,
@@ -157,6 +158,7 @@ class EvalAdditionPlanner:
                 self.source.app,
                 trajectory,
                 target_key=target.key,
+                replay_target=target,
                 source_agent_name=target.request_base.agent_name,
                 application_release_id=target.application_release_id,
                 evidence_policy=target.evidence_policy,
@@ -259,6 +261,25 @@ class EvalAdditionPlanner:
             if isinstance(destination_document, EvalCorpusDocument)
             else destination_document.cases
         )
+        if request.mode == "case":
+            # Every simple case in this suite shares the same request base.
+            # A target key can survive changes to its output contract.
+            for member in destination_cases:
+                if isinstance(member, EvalCaseSpec):
+                    stimulus_input = member.input
+                elif isinstance(member.stimulus, EvalSimpleInputStimulusV1):
+                    stimulus_input = member.stimulus.input
+                else:
+                    continue
+                if stimulus_input is None or stimulus_input.structured_output_revision is None:
+                    continue
+                if not _matches_structured_replay(
+                    registration.target, stimulus_input.structured_output_revision
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="The destination suite requires a different structured output contract.",
+                    )
         material = dict(
             mode=request.mode,
             source_revision=baseline.revision,

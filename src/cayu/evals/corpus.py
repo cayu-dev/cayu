@@ -425,6 +425,15 @@ class RunInputSpec(_PortableModel):
         exclude_if=lambda value: value is None,
     )
 
+    structured_output_revision: StrictStr | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @field_validator("structured_output_revision")
+    @classmethod
+    def validate_output_revision(cls, value: str | None, info) -> str | None:
+        return None if value is None else _sha256_revision(value, info.field_name)
+
     @field_validator("messages", mode="before")
     @classmethod
     def validate_messages_are_ordered(cls, value: object, info) -> object:
@@ -441,6 +450,11 @@ class RunInputSpec(_PortableModel):
     def validate_total_text(self) -> RunInputSpec:
         if not self.messages and self.opaque_external_case_ref is None:
             raise ValueError("Run input requires messages or one opaque external case reference.")
+        if (
+            self.structured_output_revision is not None
+            and self.opaque_external_case_ref is not None
+        ):
+            raise ValueError("Structured replay cannot reference an external process.")
         total = sum(len(message.text) for message in self.messages)
         if total > EVAL_CORPUS_MAX_TOTAL_MESSAGE_CHARS:
             raise ValueError(
