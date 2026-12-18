@@ -210,9 +210,10 @@ def _build_app(
         root / "tasks.sqlite",
         ownership_clock=task_ownership_clock,
     )
+    # Keep the normal dispatch lease through the crash point. Recovery
+    # advances the ownership clock past expiry without waiting in real time.
     dispatcher = TaskStoreDispatcher(
         tasks,
-        lease_seconds=1,
         recover_stalled_sessions_after_seconds=0,
     )
     app = CayuApp(

@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import asyncio
 
-from examples.asynchronous_session_forks import run_asynchronous_fork_trace
-from examples.asynchronous_session_forks.process_recovery import (
-    run_fresh_process_fork_recovery_trace,
-)
+from examples.asynchronous_session_forks import process_recovery, run_asynchronous_fork_trace
+
+from cayu import SessionStatus
 
 
 def test_asynchronous_session_forks_settle_and_recover_independently() -> None:
@@ -56,7 +55,7 @@ def test_asynchronous_session_forks_settle_and_recover_independently() -> None:
 
 
 def test_asynchronous_session_forks_recover_in_fresh_processes() -> None:
-    result = run_fresh_process_fork_recovery_trace()
+    result = process_recovery.run_fresh_process_fork_recovery_trace()
 
     assert result.boundaries == (
         "claim",
@@ -78,3 +77,30 @@ def test_asynchronous_session_forks_recover_in_fresh_processes() -> None:
     }
     assert all(result.queue_task_ids.values())
     assert len(set(result.queue_task_ids.values())) == 1
+
+
+def test_delayed_fork_claim_still_reaches_provider_completion(tmp_path, monkeypatch) -> None:
+    async def run():
+        await process_recovery._setup(tmp_path)
+        app, dispatcher, sessions, tasks = process_recovery._build_app(tmp_path)
+        loop = asyncio.get_running_loop()
+        now = loop.time
+        claim = tasks.claim_task
+
+        async def slow_claim(*args, **kwargs):
+            task = await claim(*args, **kwargs)
+            if task is not None:
+                # A one-second scheduling pause after SQLite has committed the claim.
+                monkeypatch.setattr(loop, "time", lambda: now() + 1)
+            return task
+
+        monkeypatch.setattr(tasks, "claim_task", slow_claim)
+        try:
+            await dispatcher.process_next(app, worker_id="delayed-worker")
+            assert (tmp_path / "provider-calls.log").read_text().splitlines() == ["source", "child"]
+            child = await sessions.load(process_recovery._CHILD_SESSION_ID)
+            assert child is not None and child.status is SessionStatus.COMPLETED
+        finally:
+            await process_recovery._close_stores(sessions, tasks)
+
+    asyncio.run(run())
