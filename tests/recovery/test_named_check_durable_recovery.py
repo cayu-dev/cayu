@@ -17,6 +17,7 @@ from contextlib import suppress
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from tests.runners.test_docker_durable_commands import install_transport, make_runner
@@ -266,6 +267,7 @@ async def start(root: Path):
         await app.task_store.create_task(TaskCreate(task_id="check-task", type="check"))
 
         async def handle(app, task, worker_id):
+            (root / "worker-ready").touch()
             async for _event in app.run(
                 RunRequest(
                     agent_name="coding",
@@ -290,13 +292,35 @@ async def start(root: Path):
         )
 
 
-def wait_file(path, process):
-    deadline = time.monotonic() + 20
+def wait_file(
+    path: Path,
+    process: subprocess.Popen[Any],
+    *,
+    stall_timeout: float = 30.0,
+    max_wait: float = 120.0,
+) -> None:
+    """Wait until ``path`` appears, resetting ``stall_timeout`` on new entries."""
+    seen = {entry.name for entry in path.parent.iterdir()}
+    now = time.monotonic()
+    stall_deadline = now + stall_timeout
+    hard_deadline = now + max_wait
     while not path.exists():
+        current = {entry.name for entry in path.parent.iterdir()}
+        if current - seen:
+            seen |= current
+            stall_deadline = time.monotonic() + stall_timeout
         if process.poll() is not None:
-            pytest.fail("Worker exited before reaching the real command barrier")
-        if time.monotonic() >= deadline:
-            pytest.fail("Worker did not reach command barrier")
+            if path.exists():
+                return
+            pytest.fail(
+                "Worker exited before reaching the real command barrier "
+                f"(returncode={process.returncode}; reached={sorted(seen)})"
+            )
+        now = time.monotonic()
+        if now >= min(stall_deadline, hard_deadline):
+            pytest.fail(
+                f"Worker did not reach command barrier ({path.name}; reached={sorted(seen)})"
+            )
         time.sleep(0.02)
 
 
@@ -531,6 +555,39 @@ while True:
             with suppress(ProcessLookupError):
                 os.kill(int(worker_pid.read_text()), signal.SIGKILL)
         process.wait(timeout=35)
+
+
+def test_wait_file_fails_on_early_exit_and_ignores_repeated_file_churn(tmp_path):
+    exiting = subprocess.Popen([sys.executable, "-c", "raise SystemExit(7)"])
+    try:
+        with pytest.raises(pytest.fail.Exception, match=r"returncode=7"):
+            wait_file(tmp_path / "never-created", exiting, stall_timeout=30.0, max_wait=30.0)
+    finally:
+        exiting.wait(timeout=10)
+
+    wal = tmp_path / "tasks.sqlite-wal"
+    wal.write_text("initial")
+    churner = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import pathlib, sys, time\n"
+            "p = pathlib.Path(sys.argv[1])\n"
+            "while True:\n"
+            "    p.unlink(missing_ok=True)\n"
+            "    p.write_text('heartbeat')\n"
+            "    time.sleep(0.02)\n",
+            str(wal),
+        ]
+    )
+    started = time.monotonic()
+    try:
+        with pytest.raises(pytest.fail.Exception, match=r"did not reach command barrier"):
+            wait_file(tmp_path / "never-created", churner, stall_timeout=0.25, max_wait=30.0)
+    finally:
+        churner.kill()
+        churner.wait(timeout=10)
+    assert time.monotonic() - started < 15.0
 
 
 if __name__ == "__main__":
