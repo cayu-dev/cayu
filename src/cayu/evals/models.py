@@ -14,6 +14,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    JsonValue,
     PrivateAttr,
     StrictBool,
     StrictFloat,
@@ -26,7 +27,9 @@ from pydantic import (
 from cayu._validation import (
     MAX_DURABLE_JSON_INTEGER,
     MAX_PORTABLE_JSON_INTEGER,
+    canonical_durable_json_bytes,
     copy_durable_json_object,
+    copy_durable_json_value,
     copy_durable_metadata,
     copy_json_value,
     require_clean_nonblank,
@@ -438,10 +441,12 @@ class EvalTrialResult(BaseModel):
     session_id: str | None = None
     score: StrictFloat | None = Field(default=None, ge=0.0, le=1.0)
     final_output: str = ""
-    structured_output: dict[str, Any] | None = Field(
+    structured_output: JsonValue = Field(
         default=None,
         exclude_if=lambda value: value is None,
     )
+    # Omit the marker for existing records. Only a validated JSON null needs it.
+    structured_output_is_null: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     assertions: tuple[EvalAssertionResult, ...] = Field(default_factory=tuple)
     error: str | None = None
     unavailable_reason: str | None = None
@@ -524,7 +529,7 @@ class EvalTrialResult(BaseModel):
     def copy_structured_output(cls, value):
         if value is None:
             return None
-        return copy_durable_json_object(value, "structured_output")
+        return copy_durable_json_value(value, "structured_output")
 
     @field_validator("trajectory", mode="before")
     @classmethod
@@ -561,14 +566,22 @@ class EvalTrialResult(BaseModel):
         projected["usage"] = aggregate_usage_metrics_from_durable_payload(projected.get("usage"))
         return session_usage_summary_payload(SessionUsageSummary.model_validate(projected))
 
+    @property
+    def has_structured_output(self) -> bool:
+        """Whether a structured answer was retained, including an explicit JSON null."""
+
+        return self.structured_output is not None or self.structured_output_is_null
+
     @model_validator(mode="after")
     def validate_result_contract(self) -> EvalTrialResult:
+        if self.structured_output_is_null and self.structured_output is not None:
+            raise ValueError("A retained JSON null cannot also have a non-null answer.")
         if self.execution_status == "failed" and (
             self.status is not EvalStatus.ERROR
             or self.evidence_complete
             or self.score is not None
             or self.final_output
-            or self.structured_output is not None
+            or self.has_structured_output
             or self.trajectory is not None
             or any(
                 assertion.outcome not in {EvalOutcome.ERROR, EvalOutcome.UNAVAILABLE}
@@ -591,7 +604,7 @@ class EvalTrialResult(BaseModel):
             or self.evidence_complete
             or self.score is not None
             or self.final_output
-            or self.structured_output is not None
+            or self.has_structured_output
             or self.events_count != self.failure_capture.events_count
             or ((self.failure_capture.usage_basis == "unavailable") != (self.usage_summary is None))
         ):
@@ -721,12 +734,14 @@ class EvalTrialResult(BaseModel):
                 raise ValueError("events_count must match the retained trajectory.")
             if self.final_output != self.trajectory.final_output:
                 raise ValueError("final_output must match the retained trajectory.")
-            trajectory_structured_output = (
-                None
-                if self.trajectory.workflow_output is None
-                else self.trajectory.workflow_output.structured_output
-            )
-            if self.structured_output != trajectory_structured_output:
+            # JSON equality must distinguish booleans and numbers.
+            if (
+                self.has_structured_output != self.trajectory.has_structured_output
+                or canonical_durable_json_bytes(self.structured_output, "structured_output")
+                != canonical_durable_json_bytes(
+                    self.trajectory.structured_output, "structured_output"
+                )
+            ):
                 raise ValueError("structured_output must match the retained trajectory.")
             trajectory_usage = (
                 None
@@ -1947,6 +1962,24 @@ class Trajectory(BaseModel):
     _promotion_capture_sha256: str | None = PrivateAttr(default=None)
 
     @property
+    def structured_output(self) -> JsonValue:
+        """The workflow projection or the last validated answer of this root run."""
+
+        if self.workflow_output is not None:
+            return self.workflow_output.structured_output
+        event = _last_validated_output_event(self.events)
+        return None if event is None else event.payload.get("output")
+
+    @property
+    def has_structured_output(self) -> bool:
+        """Whether this root run has a structured answer, including JSON null."""
+
+        if self.workflow_output is not None:
+            return self.workflow_output.structured_output is not None
+        event = _last_validated_output_event(self.events)
+        return event is not None and "output" in event.payload
+
+    @property
     def initial_input_message_start_index(self) -> int | None:
         """Runtime-attested transcript index where fresh-run caller input begins."""
 
@@ -2254,6 +2287,15 @@ def _current_run_events(trajectory: Trajectory) -> tuple[Event, ...]:
     return trajectory.events[current_run_start:]
 
 
+def _last_validated_output_event(events: tuple[Event, ...]) -> Event | None:
+    for event in reversed(events):
+        if event.type in _TRAJECTORY_LIFECYCLE_EVENT_TYPES:
+            break
+        if event.type == EventType.STRUCTURED_OUTPUT_VALIDATED:
+            return event
+    return None
+
+
 def _validate_trajectory_terminal_boundary(trajectory: Trajectory) -> None:
     """Require one status-consistent terminal event for the current run."""
 
@@ -2424,6 +2466,20 @@ class EvalContext:
     @property
     def final_output(self) -> str:
         return self.trajectory.final_output
+
+    @property
+    def structured_output(self) -> JsonValue:
+        """The root run's structured answer, separate from its final text."""
+
+        if not self.root_evidence_available:
+            return None
+        return copy_durable_json_value(self.trajectory.structured_output, "structured_output")
+
+    @property
+    def has_structured_output(self) -> bool:
+        """Whether a structured answer is available, including an explicit JSON null."""
+
+        return self.root_evidence_available and self.trajectory.has_structured_output
 
     @property
     def probes(self) -> TrajectoryProbes:

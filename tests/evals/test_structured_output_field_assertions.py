@@ -20,7 +20,11 @@ from cayu.budgets.usage import session_usage_summary
 from cayu.context import StructuredOutputSpec
 from cayu.evals import (
     ApplicationEvaluatorAssertionSpec,
+    EvalAssertion,
+    EvalContext,
+    EvalTrialResult,
     PublishedStructuredOutputFieldDetail,
+    SessionCompleted,
     StructuredOutputFieldAssertionSpec,
 )
 from cayu.evals.corpus import (
@@ -399,6 +403,19 @@ def test_only_the_current_run_of_a_resumed_session_counts():
     assert both.metadata["observed"] == "confirmed"
 
 
+def test_output_only_context_never_uses_an_earlier_run():
+    earlier = ({"answer": "stale"},)
+    for outputs, expected in [((), None), (({"answer": 1}, ["new", False]), ["new", False])]:
+        trajectory = _trajectory(*outputs, earlier_run=earlier)
+        context = EvalContext(trajectory, _SUITE_ID, "current", {})
+        assert context.structured_output == expected
+        assert context.has_structured_output == bool(outputs)
+        if outputs:
+            context.structured_output.clear()
+            assert context.structured_output == expected
+        assert EvalContext(trajectory, _SUITE_ID, "missing", {}, False).structured_output is None
+
+
 def test_redaction_makes_compared_values_and_hidden_keys_unavailable():
     app = CayuApp(enable_logging=False, secret_redactor=SecretRedactor(_SECRET))
     trajectory = _trajectory({"verdict": "confirmed", "token": _SECRET, _SECRET: 1})
@@ -437,7 +454,23 @@ def test_oversized_outputs_and_pattern_subjects_are_unavailable_not_failed():
     assert long_subject.metadata["observation_state"] == "limit_exceeded"
 
 
-def test_agent_suites_read_the_root_sessions_validated_structured_output():
+class _ChecksAnswer(EvalAssertion):
+    @property
+    def reads_final_output_only(self):
+        return True
+
+    async def evaluate(self, context):
+        if context.structured_output == {"verdict": "confirmed"}:
+            return self.passed()
+        return self.failed("Expected a confirmed verdict.")
+
+
+@pytest.mark.parametrize(
+    "retain_output,retain_trajectory", [(True, True), (True, False), (False, False)]
+)
+def test_agent_suites_read_the_root_sessions_validated_structured_output(
+    retain_output, retain_trajectory
+):
     app = CayuApp(enable_logging=False)
     app.register_provider(
         ScriptedModelProvider([scripted_structured_output({"verdict": "confirmed"})]),
@@ -465,17 +498,117 @@ def test_agent_suites_read_the_root_sessions_validated_structured_output():
                 app=app,
                 evidence_policy=EvaluationEvidencePolicySpec.standard(),
                 trusted_pricing=None,
-            )
+            ),
+            _ChecksAnswer(),
         ],
     )
 
-    result = asyncio.run(run_eval_case(app, case, suite_id=_SUITE_ID))
+    result = asyncio.run(
+        run_eval_case(
+            app,
+            case,
+            suite_id=_SUITE_ID,
+            retain_final_output=retain_output,
+            retain_trajectory=retain_trajectory,
+        )
+    )
 
     (trial,) = result.trials
-    (assertion,) = trial.assertions
+    assert trial.structured_output == ({"verdict": "confirmed"} if retain_output else None)
+    assert trial.final_output == ""
+    if retain_trajectory:
+        saved = EvalTrialResult.model_validate_json(trial.model_dump_json())
+        assert saved.structured_output == trial.structured_output
+        assert trial.trajectory is not None
+        with pytest.raises(ValidationError, match="structured_output must match"):
+            EvalTrialResult.model_validate(
+                {**trial.model_dump(), "trajectory": trial.trajectory, "structured_output": None}
+            )
+    assertion, host_check = trial.assertions
+    assert host_check.outcome is EvalOutcome.PASSED
     assert assertion.outcome is EvalOutcome.PASSED
     assert assertion.assertion_revision == assertion_spec_revision(spec)
     assert assertion.metadata["observed"] == "confirmed"
+
+
+def test_retained_trial_preserves_non_object_answers_and_json_types():
+    app = CayuApp(enable_logging=False)
+    app.register_provider(ScriptedModelProvider([scripted_structured_output([True])]), default=True)
+    app.register_agent(AgentSpec(name="example", model="scripted-model"))
+    case = EvalCase(
+        id="flags",
+        request=RunRequest(
+            agent_name="example",
+            messages=[Message.text("user", "Return one flag.")],
+            structured_output=StructuredOutputSpec(
+                name="flags", json_schema={"type": "array", "items": {"type": "boolean"}}
+            ),
+        ),
+        assertions=[SessionCompleted()],
+    )
+    result = asyncio.run(run_eval_case(app, case, suite_id=_SUITE_ID, retain_trajectory=True))
+    (trial,) = result.trials
+    assert trial.structured_output == [True]
+    with pytest.raises(ValidationError, match="structured_output must match"):
+        EvalTrialResult.model_validate(
+            {**trial.model_dump(), "trajectory": trial.trajectory, "structured_output": [1]}
+        )
+
+
+class _ExpectNull(EvalAssertion):
+    @property
+    def reads_final_output_only(self):
+        return True
+
+    async def evaluate(self, context):
+        if context.has_structured_output and context.structured_output is None:
+            return self.passed()
+        return self.failed("Expected explicit JSON null.")
+
+
+class _BrokenProbes(_ExpectNull):
+    def required_probes(self):
+        raise ValueError("Probe unavailable.")
+
+
+@pytest.mark.parametrize("retain,broken", [(True, False), (False, False), (True, True)])
+def test_validated_null_survives_capture_failure_and_respects_retention(retain, broken):
+    app = CayuApp(enable_logging=False)
+    app.register_provider(ScriptedModelProvider([scripted_structured_output(None)]), default=True)
+    app.register_agent(AgentSpec(name="example", model="scripted-model"))
+    case = EvalCase(
+        id="abstain",
+        request=RunRequest(
+            agent_name="example",
+            messages=[Message.text("user", "Abstain.")],
+            structured_output=StructuredOutputSpec(json_schema={"type": "null"}),
+        ),
+        assertions=[_BrokenProbes() if broken else _ExpectNull()],
+    )
+    result = asyncio.run(
+        run_eval_case(
+            app, case, suite_id=_SUITE_ID, retain_final_output=retain, retain_trajectory=retain
+        )
+    )
+    (trial,) = result.trials
+    assert trial.status == ("error" if broken else "passed")
+    if broken:
+        assert trial.trajectory is None
+        assert "Probe unavailable" in trial.error
+    assert trial.structured_output is None
+    assert trial.has_structured_output is retain
+    assert (
+        EvalTrialResult.model_validate_json(trial.model_dump_json()).has_structured_output is retain
+    )
+    if trial.trajectory is not None:
+        with pytest.raises(ValidationError, match="structured_output must match"):
+            EvalTrialResult.model_validate(
+                {
+                    **trial.model_dump(),
+                    "trajectory": trial.trajectory,
+                    "structured_output_is_null": False,
+                }
+            )
 
 
 def test_workflow_targets_publish_the_projected_field_and_its_observed_value():

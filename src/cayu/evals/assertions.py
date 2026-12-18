@@ -82,7 +82,7 @@ class EvalAssertion(ABC):
         """Whether this assertion reads nothing but the run's final output.
 
         Override to return ``True`` only when ``evaluate`` reads ``context.final_output``
-        (and, for workflows, the projected structured output) and no events,
+        or ``context.structured_output`` and no events,
         transcript, usage, children, probes, or memory evidence. Such assertions
         still score a completed workflow whose child evidence exceeded its capture
         bounds; undeclared assertions are unavailable on that partial evidence.

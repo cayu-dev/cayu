@@ -1416,10 +1416,10 @@ class AnswerCheck(EvalAssertion):
         return True
 
     async def evaluate(self, context: EvalContext) -> EvalAssertionResult:
-        output = context.trajectory.workflow_output
-        if output is None or output.structured_output is None:
+        output = context.structured_output
+        if not isinstance(output, dict):
             return self.unavailable("No structured answer was retained.")
-        observed = Decimal(str(output.structured_output["answer"]))
+        observed = Decimal(str(output["answer"]))
         metadata = {"expected": str(self.expected), "observed": str(observed)}
         if abs(observed - self.expected) <= self.tolerance:
             return self.passed("The answer is within tolerance.", metadata=metadata)
@@ -1450,10 +1450,15 @@ compilation; the error names the key, the assertion ID, and the exception type
 only. Every validation, import, admission, and run compiles the corpus again, so
 keep factories deterministic and free of side effects.
 
-The built assertion receives the same `EvalContext` as any Python assertion. A
-`WorkflowEvalTarget` exposes its projected structured output as
-`context.trajectory.workflow_output.structured_output`; a `CorpusTarget` provides
-the final output, transcript, events, and probes. Cayu honors the assertion's
+The built assertion receives the same `EvalContext` as any Python assertion.
+`context.structured_output` gives the workflow's projected answer or the agent's
+last validated answer in the root session's current run. Direct Python evals
+retain it as `trial.structured_output` unless you set `retain_final_output=False`.
+Both `context.has_structured_output` and `trial.has_structured_output` distinguish
+an explicit JSON null from a missing answer. Published corpus trials omit the
+raw structured answer.
+`context.final_output` remains the text response, which can be empty for
+structured answers. Cayu honors the assertion's
 `reads_final_output_only`, `evaluates_failed_session`, and `required_probes()`,
 and publishes its result under the spec ID and the spec's content revision.
 
@@ -2457,8 +2462,8 @@ overriding the `reads_final_output_only` property to return `True`. The built-in
 The declaration matters when a completed workflow's child evidence exceeds its
 capture bounds: declared assertions are still scored from the workflow's projected
 output, and every undeclared assertion is `unavailable`. Declare it only when
-`evaluate` reads `context.final_output` (or the workflow's projected structured
-output) and no events, transcript, usage, children, probes, or memory evidence.
+`evaluate` reads `context.final_output` or `context.structured_output` and no
+events, transcript, usage, children, probes, or memory evidence.
 On partial evidence those other fields describe only the workflow root, so an
 assertion that reads them under this declaration can report a wrong result.
 

@@ -1333,7 +1333,7 @@ class EvalRunTrialCheckpoint(_EvalStoreModel):
         if (
             self.result.trajectory is not None
             or self.result.final_output
-            or self.result.structured_output is not None
+            or self.result.has_structured_output
         ):
             raise ValueError("Durable eval trial checkpoints cannot retain raw candidate output.")
         return self

@@ -104,6 +104,7 @@ from cayu.evals.models import (
     WorkspaceFileProbe,
     WorkspaceStructuralProbe,
     _artifact_text_media_type_supported,
+    _last_validated_output_event,
     _model_instance_python_input,
     _trajectory_nodes,
     _validate_trajectory_record_contract,
@@ -3382,6 +3383,7 @@ async def _run_session_case_once(
     transcript: tuple[Message, ...] = ()
     usage_summary: SessionUsageSummary | None = None
     final_output = ""
+    validated_answer: Event | None = None
     trajectory: Trajectory | None = None
     terminal_evidence: TerminalSessionEvidence | None = None
     capture_state = _CaptureState(bounds=SessionTrajectoryBounds(), strict=False)
@@ -3618,6 +3620,8 @@ async def _run_session_case_once(
                             )
                         approval_stop_unscored = not any(approval_stop_flags)
                     final_output = final_output_text(transcript)
+                    if retain_final_output:
+                        validated_answer = _last_validated_output_event(events)
                     probe_requirements = _collect_probe_requirements(case.assertions)
                     probes = await _capture_probes(
                         app, session, probe_requirements, fixture_workspace=fixture_workspace
@@ -4027,6 +4031,14 @@ async def _run_session_case_once(
             session_id=session_id,
             score=_trial_score(status, assertion_results),
             final_output=final_output if retain_final_output else "",
+            structured_output=(
+                None if validated_answer is None else validated_answer.payload.get("output")
+            ),
+            structured_output_is_null=(
+                validated_answer is not None
+                and "output" in validated_answer.payload
+                and validated_answer.payload["output"] is None
+            ),
             assertions=tuple(assertion_results),
             error=run_error,
             unavailable_reason=unavailable_reason,

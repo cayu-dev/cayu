@@ -68,7 +68,7 @@ from cayu.evals.models import (
     Trajectory,
     WorkspaceStructuralProbe,
     _artifact_text_media_type_supported,
-    _current_run_events,
+    _last_validated_output_event,
     _model_instance_python_input,
     _validate_trajectory_record_contract,
 )
@@ -1170,14 +1170,7 @@ def _project_structured_output_evidence(
         if output is None:
             return None, "not_validated"
     else:
-        validated = next(
-            (
-                event
-                for event in reversed(_current_run_events(trajectory))
-                if event.type == EventType.STRUCTURED_OUTPUT_VALIDATED
-            ),
-            None,
-        )
+        validated = _last_validated_output_event(trajectory.events)
         if validated is None:
             return None, "not_validated"
         if "output" not in validated.payload:
