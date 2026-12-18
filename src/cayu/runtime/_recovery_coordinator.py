@@ -3301,7 +3301,7 @@ class RecoveryCoordinator:
                 raise ToolEffectConflict("Receipt replay has conflicting consumption evidence.")
             if record.intent.approval_id is not None and (
                 consumption.intent.get("approval_id") != record.intent.approval_id
-                or consumption.intent.get("decision") != "approve"
+                or consumption.intent.get("decision") not in ("approve", "limit_reached")
                 or consumption.intent.get("requested_decision") != "approve"
             ):
                 raise ToolEffectConflict(
