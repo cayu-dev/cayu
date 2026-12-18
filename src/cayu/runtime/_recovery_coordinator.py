@@ -1539,7 +1539,17 @@ class RecoveryCoordinator:
             raise RuntimeError("Session has no pending user input.")
         if pending.input_id != response.input_id:
             raise ValueError(f"User input id does not match pending input: {response.input_id}")
-        delivers_wake = wake_delivery or _replays_wake_delivery(foreground_gate, pending)
+        # Receipt recovery can reuse a timer answer, never supply the first one.
+        # Both request digests are checked against this intent before the claim.
+        reuses_wake_answer = (
+            effect_reconciliation is not None
+            and pending.wake is not None
+            and candidate_intent is not None
+            and candidate_intent.resolution_stage == "answer"
+        )
+        delivers_wake = (
+            wake_delivery or _replays_wake_delivery(foreground_gate, pending) or reuses_wake_answer
+        )
         _require_wake_authority(
             pending,
             response,
@@ -1952,6 +1962,7 @@ class RecoveryCoordinator:
             pending_calls=pending.tool_calls,
             tool_call_id=request.tool_call_id,
         )
+        protected_answer = None
         if expired_replay is None:
             approval_support.validate_round_recovery_target(
                 events=await self._session_store.load_events(loaded_session.id),
@@ -1964,6 +1975,17 @@ class RecoveryCoordinator:
                     model_attempt_id=pending.model_attempt_id,
                 ),
             )
+            # A protected call cannot accept a manual result. Keep the original answer
+            # for receipt lookup; the fenced check below may still need to mark an
+            # executing effect as outcome_unknown.
+            if candidate_intent is not None and candidate_intent.resolution_stage == "answer":
+                effect = await ToolEffectStateOwner(self._session_store).resolve_call(
+                    loaded_session,
+                    tool_round_id=pending.tool_round_id,
+                    tool_call_id=pending_tool_call.tool_call_id,
+                )
+                if effect is not None:
+                    protected_answer = candidate_intent
         execution_profile_snapshot, invocation_context, _, _ = await self._prepare_gate_invocation(
             session=loaded_session,
             checkpoint=checkpoint,
@@ -2010,8 +2032,12 @@ class RecoveryCoordinator:
                 current_checkpoint,
                 pending=pending,
                 answer_request_digest=answer_request_digest,
-                resolution_stage="manual-recovery",
-                resolution_request_digest=resolution_request_digest,
+                resolution_stage="manual-recovery" if protected_answer is None else "answer",
+                resolution_request_digest=(
+                    resolution_request_digest
+                    if protected_answer is None
+                    else protected_answer.resolution_request_digest
+                ),
                 claim_run_epoch=current_session.run_epoch + 1,
                 pause_resolved_at=self._clock(),
                 redactor=self._secret_redactor,
@@ -2020,8 +2046,8 @@ class RecoveryCoordinator:
                     current_session.status is SessionStatus.INTERRUPTED
                 ),
             )
-            if expired_replay is not None and current_intent is not None:
-                # Receipt settlement rebinds accepted work; it must not turn
+            if current_intent is not None and (expired_replay is not None or protected_answer):
+                # Rebinding accepted work must not turn
                 # an executing resolution back into supersedable pending work.
                 claimed_intent = claimed_intent.model_copy(
                     update={"execution_state": current_intent.execution_state}
@@ -6625,13 +6651,6 @@ class RecoveryCoordinator:
             raise RuntimeError(
                 "User-input manual-recovery closure digest conflicts with its request."
             )
-        require_resolution_intent_matches_pending(
-            resolution_intent,
-            pending=pending,
-            answer_request_digest=answer_request_digest,
-            resolution_stage="manual-recovery",
-            resolution_request_digest=resolution_request_digest,
-        )
         tool_round_identity = ToolRoundIdentity(
             tool_round_id=pending.tool_round_id,
             model_step_id=pending.model_step_id,
@@ -6655,6 +6674,13 @@ class RecoveryCoordinator:
                 session,
                 tool_round_id=pending.tool_round_id,
                 tool_call_id=pending_tool_call.tool_call_id,
+            )
+            require_resolution_intent_matches_pending(
+                resolution_intent,
+                pending=pending,
+                answer_request_digest=answer_request_digest,
+                resolution_stage="manual-recovery",
+                resolution_request_digest=resolution_request_digest,
             )
             resolution_intent = await self._admit_user_input_resolution_execution(
                 session=session,

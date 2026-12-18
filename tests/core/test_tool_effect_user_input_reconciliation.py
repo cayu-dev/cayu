@@ -533,3 +533,101 @@ def test_user_input_sibling_receipt_recovers_without_repeating_external_effect(
             await scenario(make_store(), reopen_store)
 
     asyncio.run(run())
+
+
+@pytest.mark.anyio
+async def test_receipt_reuses_only_the_accepted_timer_answer_after_manual_refusal():
+    from tests.core.test_recovery_owner_settlement import _External, _Reconciler
+    from tests.core.test_sleep_until import _Clock, _sleeping
+
+    from cayu.approvals.actors import ResolutionActor, ResolutionActorSource
+    from cayu.approvals.tools import ToolApprovalRecoveryOutcome
+    from cayu.approvals.user_input import (
+        PendingUserInput,
+        UserInputRecoveryRequest,
+        session_wake_tool_result,
+    )
+    from cayu.runtime._tool_effect_state import ToolEffectReconciliationRequired
+    from cayu.sessions import InMemorySessionStore
+    from cayu.tasks import InMemoryTaskStore
+    from cayu.tasks.session_wakes import (
+        SESSION_WAKE_ACTOR_SUBJECT,
+        SessionWakeNotContinued,
+        deliver_session_wake,
+    )
+    from cayu.tools import SleepUntilTool
+
+    clock = _Clock()
+    store = InMemorySessionStore()
+    app = CayuApp(
+        session_store=store,
+        task_store=InMemoryTaskStore(clock=clock),
+        clock=clock,
+        enable_logging=False,
+    )
+    provider = _ScriptedProvider(
+        [("call_sleep", "sleep_until", {"duration_seconds": 1}), ("call_record", "record", {})]
+    )
+    app.register_provider(provider, default=True)
+    app.register_agent(
+        AgentSpec(name="sleeper", model="test"),
+        tools=[SleepUntilTool(), _External()],
+        tool_effect_reconcilers={
+            "record": ToolEffectReconciliationRegistration(
+                reconciler=_Reconciler(), spec=_spec(supports_lookup=True)
+            )
+        },
+    )
+    try:
+        session_id = "wake-receipt"
+        pending = PendingUserInput.model_validate(await _sleeping(app, store, session_id))
+        clock.advance(1)
+        with pytest.raises(SessionWakeNotContinued):
+            await deliver_session_wake(app, session_id=session_id, wake_id=pending.input_id)
+        response = UserInputResponse(
+            session_id=session_id,
+            input_id=pending.input_id,
+            answer=session_wake_tool_result(pending),
+            resolved_by=ResolutionActor(
+                subject=SESSION_WAKE_ACTOR_SUBJECT, source=ResolutionActorSource.SYSTEM
+            ),
+        )
+        manual = UserInputRecoveryRequest(
+            **response.model_dump(exclude_none=True),
+            tool_call_id="call_record",
+            outcome=ToolApprovalRecoveryOutcome.COMPLETED,
+            message="confirmed externally",
+        )
+        with pytest.raises(ToolEffectReconciliationRequired):
+            _ = [event async for event in app.recover_user_input(manual)]
+        target = await app.inspect_tool_effect(
+            session_id, tool_round_id=pending.tool_round_id, tool_call_id="call_record"
+        )
+        request = ToolEffectReconciliationRequest(
+            **target.model_dump(), lookup=True, user_input_response=response
+        )
+        before = await store.load_events(session_id)
+        with pytest.raises(ValueError, match="only its wake task"):
+            _ = [event async for event in app.resolve_user_input(response)]
+        for change in ({"resolved_by": None}, {"max_steps": 1}):
+            wrong = request.model_copy(
+                update={"user_input_response": response.model_copy(update=change)}
+            )
+            with pytest.raises(SessionRuntimePublicationConflict, match="different resolution"):
+                _ = [event async for event in app.reconcile_tool_effect(wrong)]
+        clock.advance(-1)
+        with pytest.raises(SessionRuntimePublicationConflict, match="not due yet"):
+            _ = [event async for event in app.reconcile_tool_effect(request)]
+        clock.advance(1)
+        assert await store.load_events(session_id) == before
+
+        recovered = [event async for event in app.reconcile_tool_effect(request)]
+        assert recovered[-1].type is EventType.SESSION_COMPLETED
+        events = await store.load_events(session_id)
+        assert (
+            sum(e.type is EventType.TOOL_CALL_STARTED and e.tool_name == "record" for e in events)
+            == 1
+        )
+        assert sum(e.payload.get("effect_reconciled") is True for e in events) == 1
+    finally:
+        await app.aclose()
