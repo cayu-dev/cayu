@@ -622,6 +622,7 @@ class SessionOutcomePublication:
         terminal_event: Event,
         *,
         enclosed: bool = False,
+        foreground_child: bool = False,
     ) -> AsyncGenerator[Event, None]:
         """Commit an interruption with the decision of what it owes, then publish that.
 
@@ -647,22 +648,55 @@ class SessionOutcomePublication:
                 ),
             )
         else:
-            (
-                state.session,
-                interaction_event,
-                _,
-            ) = await self._session_finalization.publish_sibling_interaction_transition(
-                session=state.session,
-                invocation_context=context.invocation_context,
-                registered_agent=context.registered_agent,
-                registered_environment=context.registered_environment,
-                environment_name=context.environment_name,
-                to_status=SessionStatus.INTERRUPTED,
-                execution_profile=context.execution_profile,
-                owed_outcome=await prepared_outcome(
-                    context, terminal_event, self._session_finalization
-                ),
-            )
+            try:
+                (
+                    state.session,
+                    interaction_event,
+                    _,
+                ) = await self._session_finalization.publish_sibling_interaction_transition(
+                    session=state.session,
+                    invocation_context=context.invocation_context,
+                    registered_agent=context.registered_agent,
+                    registered_environment=context.registered_environment,
+                    environment_name=context.environment_name,
+                    to_status=SessionStatus.INTERRUPTED,
+                    from_statuses={SessionStatus.RUNNING} if foreground_child else None,
+                    # The engine settles a stop that cancels the child pause's write.
+                    finalize_unsettled_cancellation=not foreground_child,
+                    execution_profile=context.execution_profile,
+                    owed_outcome=await prepared_outcome(
+                        context, terminal_event, self._session_finalization
+                    ),
+                )
+            except (SessionStatusConflict, SessionRunFenced):
+                if not foreground_child:
+                    raise
+                # A stop may have won with just its marker (status conflict) or
+                # already elected a terminal decision (run fence).
+                current = await self.session_store.load(state.session.id)
+                if (
+                    current is None
+                    or current.instance_id != state.session.instance_id
+                    or current.run_epoch != state.session.run_epoch
+                    or current.status is not SessionStatus.INTERRUPTING
+                ):
+                    raise
+                state.outcome_decision = None
+                if context.on_outcome_decided is not None:
+                    context.on_outcome_decided()
+                async for event in self._session_finalization.handle_session_interrupted(
+                    session=current,
+                    registered_agent=context.registered_agent,
+                    registered_environment=context.registered_environment,
+                    environment_name=context.environment_name,
+                    execution_profile=context.execution_profile,
+                    invocation_context=context.invocation_context,
+                    run_started_at=context.run_started_at,
+                    turn_usage_tracker=context.turn_usage_tracker,
+                    active_run=context.active_run,
+                ):
+                    yield event
+                return
         decision = _decided_by(state, interaction_event)
         if context.on_outcome_decided is not None:
             context.on_outcome_decided()
@@ -891,7 +925,7 @@ class SessionOutcomePublication:
             exc.wait,
         )
         async with contextlib.aclosing(
-            self._publish_interrupted_outcome(context, terminal_event)
+            self._publish_interrupted_outcome(context, terminal_event, foreground_child=True)
         ) as outcome_events:
             async for event in outcome_events:
                 yield event

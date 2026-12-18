@@ -1082,7 +1082,23 @@ class RecoveryCoordinator:
         execution_profile,
         invocation_context,
     ):
-        session = await self._session_store.update_status(session.id, SessionStatus.INTERRUPTED)
+        try:
+            session = await self._session_store.transition_status(
+                session.id,
+                from_statuses={SessionStatus.RUNNING},
+                to_status=SessionStatus.INTERRUPTED,
+            )
+        except SessionStatusConflict as conflict:
+            async for event in self._session_finalization.finalize_interruption_on_conflict(
+                conflict,
+                session_id=session.id,
+                registered_agent=registered_agent,
+                registered_environment=registered_environment,
+                execution_profile=execution_profile,
+                invocation_context=invocation_context,
+            ):
+                yield event
+            return
         async for event in self._terminal_event_publication.publish_recovered(
             RecoveryTerminalEventRequest(
                 event=event_with_foreground_child_wait_authority(
@@ -5963,7 +5979,7 @@ class RecoveryCoordinator:
                         to_status=SessionStatus.INTERRUPTED,
                     )
                 except SessionStatusConflict as conflict:
-                    async for event in self._finalize_interruption_that_won_status(
+                    async for event in self._session_finalization.finalize_interruption_on_conflict(
                         conflict,
                         session_id=session.id,
                         registered_agent=registered_agent,
@@ -6508,7 +6524,7 @@ class RecoveryCoordinator:
                 to_status=SessionStatus.INTERRUPTED,
             )
         except SessionStatusConflict as conflict:
-            async for event in self._finalize_interruption_that_won_status(
+            async for event in self._session_finalization.finalize_interruption_on_conflict(
                 conflict,
                 session_id=session.id,
                 registered_agent=registered_agent,
@@ -6540,38 +6556,6 @@ class RecoveryCoordinator:
                 execution_profile=execution_profile,
                 invocation_context=invocation_context,
                 run_runtime_hooks=run_runtime_hooks,
-            )
-        ):
-            yield event
-
-    async def _finalize_interruption_that_won_status(
-        self,
-        conflict: SessionStatusConflict,
-        *,
-        session_id: str,
-        registered_agent: runtime_records.RegisteredAgentState,
-        registered_environment: runtime_records.RegisteredEnvironment | None,
-        execution_profile: ExecutionProfileIdentity,
-        invocation_context: InvocationContext | None,
-    ) -> AsyncGenerator[Event, None]:
-        """Finish the interruption that moved a status this recovery tried to close.
-
-        ``conflict`` is the refused transition. It is raised again unless the
-        status is now an interruption's.
-        """
-        current = await self._recovery_ownership.require_session(session_id)
-        if current.status not in {SessionStatus.INTERRUPTING, SessionStatus.INTERRUPTED}:
-            raise conflict
-        # An operator interruption won the status transition. Finalize its
-        # durable request so its identity, reason, and cascade are preserved.
-        async for event in self._session_finalization.interrupt_recovery(
-            RecoveryInterruptionRequest(
-                session=current,
-                registered_agent=registered_agent,
-                registered_environment=registered_environment,
-                environment_name=_environment_name(registered_environment),
-                execution_profile=execution_profile,
-                invocation_context=invocation_context,
             )
         ):
             yield event
@@ -7112,7 +7096,7 @@ class RecoveryCoordinator:
                 except SessionStatusConflict as conflict:
                     # An operator interruption accepted while the environment was
                     # reconnecting keeps its status, request and cascade markers.
-                    async for event in self._finalize_interruption_that_won_status(
+                    async for event in self._session_finalization.finalize_interruption_on_conflict(
                         conflict,
                         session_id=session.id,
                         registered_agent=registered_agent,

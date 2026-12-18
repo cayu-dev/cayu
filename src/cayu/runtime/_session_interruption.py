@@ -38,6 +38,7 @@ from cayu.runtime._interruption_coordinator import (
 )
 from cayu.runtime._invocation_lifecycle import InvocationContext
 from cayu.runtime._model_completion_recovery import ModelCompletionRecovery
+from cayu.runtime._outcome_decision_settlement import bind_owed_terminal_to_run_operation
 from cayu.runtime._recovery_ownership import RecoveryOwnership
 from cayu.runtime._run_limits import SessionUsageTracker
 from cayu.runtime._session_control import INTERRUPT_REQUESTED_SESSION_STATUSES, SessionControl
@@ -76,6 +77,7 @@ from cayu.sessions._model_stage import SessionModelCompletionDispatchAlreadyAuth
 from cayu.sessions._terminal_evidence import (
     INTERRUPTION_ORIGIN_BACKGROUND_CASCADE,
     INTERRUPTION_ORIGIN_PAYLOAD_KEY,
+    _session_run_operation_from_checkpoint,
     interruption_request_id_from_payload,
     require_interruption_event_matches_pending_marker,
 )
@@ -113,7 +115,7 @@ def _store_time_checkpoint_with_claimed_pending_session_interrupt(
     """Install a supersession claim using the transition transaction's clock."""
 
     base_transform = _checkpoint_with_pending_session_interrupt(
-        payload,
+        payload if terminal_decision is None else terminal_decision.terminal_payload,
         include_interruption_cascade=include_interruption_cascade,
         cascade_created_at=cascade_created_at,
         expected_interrupted_user_input=expected_interrupted_user_input,
@@ -673,6 +675,16 @@ class SessionInterruption:
                 source_id=interruption_request_id,
                 event_kind="session",
             )
+            run_operation = _session_run_operation_from_checkpoint(interrupt_checkpoint)
+            if run_operation is not None and run_operation.run_epoch != loaded_session.run_epoch:
+                raise SessionRunFenced(
+                    "Interruption terminal decision lost its queued run-operation epoch."
+                )
+            terminal_event_id, terminal_payload = bind_owed_terminal_to_run_operation(
+                checkpoint=interrupt_checkpoint,
+                terminal_event_id=terminal_event_id,
+                terminal_payload=interrupt_payload,
+            )
             return (
                 build_invocation_terminal_decision(
                     outcome=InvocationTerminalOutcome.INTERRUPTED,
@@ -690,7 +702,7 @@ class SessionInterruption:
                     ),
                     terminal_event_id=terminal_event_id,
                     observed_at=observed_at,
-                    terminal_payload=interrupt_payload,
+                    terminal_payload=terminal_payload,
                     interruption_request_id=interruption_request_id,
                 ),
                 latest_interaction_event_id,

@@ -1231,13 +1231,24 @@ def _raise_primary_with_secondary_failure(
 
 
 def _pending_interaction_action_kind(
-    checkpoint: dict[str, Any] | None, *, run_epoch: int
+    checkpoint: dict[str, Any] | None,
+    *,
+    run_epoch: int,
+    interrupting_interaction_id: str | None = None,
 ) -> str | None:
     """Use the same durable gate classification for pause and terminal election."""
 
-    from cayu.sessions._foreground_child_checkpoint import foreground_child_state_from_checkpoint
-
-    if foreground_child_state_from_checkpoint(checkpoint)[0] is not None:
+    wait, _ = foreground_child_state_from_checkpoint(checkpoint)
+    if wait is not None:
+        marker = (checkpoint or {}).get(_PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY)
+        if (
+            interrupting_interaction_id == wait.parent_effect.interaction_id
+            and isinstance(marker, dict)
+            and marker.get("interruption_type") == _INTERRUPTION_TYPE_OPERATOR_REQUESTED
+        ):
+            # The wait still identifies the unsettled effect, but an operator stop
+            # must close its interaction so a later child result cannot resume it.
+            return None
         return "waiting_on_child_action"
     if checkpoint is not None and checkpoint.get(PENDING_WAKE_CHECKPOINT_KEY) is not None:
         return PendingActionKind.WAKE.value
@@ -2384,7 +2395,11 @@ class SessionFinalization:
         if to_status is not SessionStatus.COMPLETED and terminal_decision is None:
             outcome_checkpoint = await self.session_store.load_checkpoint(session.id)
             pending_action_kind = _pending_interaction_action_kind(
-                outcome_checkpoint, run_epoch=session.run_epoch
+                outcome_checkpoint,
+                run_epoch=session.run_epoch,
+                interrupting_interaction_id=(
+                    interaction_id if to_status is SessionStatus.INTERRUPTED else None
+                ),
             )
             if (
                 pending_action_kind is None
@@ -4728,7 +4743,9 @@ class SessionFinalization:
                 is not None
                 and not user_input_supersession_retained
                 and _pending_interaction_action_kind(
-                    decision_checkpoint, run_epoch=loaded_interrupted.run_epoch
+                    decision_checkpoint,
+                    run_epoch=loaded_interrupted.run_epoch,
+                    interrupting_interaction_id=_current_session_interaction_id(session.id),
                 )
                 is None
                 and self.supports_terminal_interaction_publication_protocol()
@@ -5739,6 +5756,38 @@ class SessionFinalization:
         async with _close_delegated_event_stream(stream) as owned_stream:
             async for event in owned_stream:
                 yield event
+
+    async def finalize_interruption_on_conflict(
+        self,
+        conflict: SessionStatusConflict,
+        *,
+        session_id: str,
+        registered_agent: runtime_records.RegisteredAgentState,
+        registered_environment: runtime_records.RegisteredEnvironment | None,
+        execution_profile: ExecutionProfileIdentity,
+        invocation_context: InvocationContext | None,
+    ) -> AsyncGenerator[Event, None]:
+        """Finish the interruption that moved a status this recovery tried to close.
+
+        ``conflict`` is the refused transition. It is raised again unless the
+        status is now an interruption's.
+        """
+        current = await self._recovery_ownership.require_session(session_id)
+        if current.status not in {SessionStatus.INTERRUPTING, SessionStatus.INTERRUPTED}:
+            raise conflict
+        # An operator interruption won the status transition. Finalize its
+        # durable request so its identity, reason, and cascade are preserved.
+        async for event in self.interrupt_recovery(
+            RecoveryInterruptionRequest(
+                session=current,
+                registered_agent=registered_agent,
+                registered_environment=registered_environment,
+                environment_name=_environment_name(registered_environment),
+                execution_profile=execution_profile,
+                invocation_context=invocation_context,
+            )
+        ):
+            yield event
 
     async def interrupt_recovery(
         self,
