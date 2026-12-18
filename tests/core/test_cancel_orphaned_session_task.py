@@ -21,6 +21,7 @@ from tests.core.test_external_waits_in_tasks_edges import (
     BACKENDS,
     _die,
     _expire,
+    _with_worker_clock,
     clocked,
 )
 from tests.core.test_external_waits_in_tasks_edges import _stores as _shared_stores
@@ -799,19 +800,20 @@ async def _sleep_then_die_in_the_woken_round(app, tasks, clock, *, attempt_lease
 
     task_id = f"job-woken-{uuid4().hex[:8]}"
     await tasks.create_task(TaskCreate(task_id=task_id, type="job"))
-    await run_task_worker_until_idle(
-        app, tasks, _run_job, worker_id="first", query=TaskQuery(type="job")
-    )
-    clock.advance(31)
-    with pytest.raises(_WorkerDied):
+    with _with_worker_clock(app):
         await run_task_worker_until_idle(
-            app,
-            tasks,
-            _refuse,
-            worker_id="worker-1",
-            lease_seconds=attempt_lease,
-            recovered_interrupted_task_handler=_never_continued,
+            app, tasks, _run_job, worker_id="first", query=TaskQuery(type="job")
         )
+        clock.advance(31)
+        with pytest.raises(_WorkerDied):
+            await run_task_worker_until_idle(
+                app,
+                tasks,
+                _refuse,
+                worker_id="worker-1",
+                lease_seconds=attempt_lease,
+                recovered_interrupted_task_handler=_never_continued,
+            )
     return task_id
 
 

@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextlib import asynccontextmanager
+from collections.abc import Iterator
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -41,6 +43,7 @@ from cayu.tasks import (
     run_task_worker_until_idle,
     session_wakes,
 )
+from cayu.tasks import worker as task_worker
 from cayu.tasks.queries import TaskQuery
 from cayu.tools import SleepUntilTool
 
@@ -226,10 +229,45 @@ async def _dies(*args, **kwargs):
 
 # A worker that dies holds its task this long; PostgreSQL leases follow the database's
 # own clock, so on it the test waits this out instead of advancing the injected clock.
-# Every store's worker also times its lease renewals on its own monotonic clock, so the
-# lease is long enough that a renewal acknowledged late on a loaded runner keeps it:
-# a lost lease would end the worker with the loss, not with its death.
+# Injected-clock stores drive the worker's lease clock through ``_with_worker_clock``
+# instead of racing wall time.
 _DYING_LEASE_SECONDS = 3
+
+
+@contextmanager
+def _with_worker_clock(app: CayuApp) -> Iterator[None]:
+    """Drive the task worker's lease clock from ``app``'s clock instead of wall time.
+
+    The worker times its conservative lease deadline on ``cayu.tasks.worker.monotonic``
+    (and ``SessionTaskLifecycle`` checks that deadline on ``time.monotonic``) and
+    schedules heartbeat renewals through ``_wait_or_stop``. Under an injected store
+    clock neither may advance on wall time while a worker is expected to reach its
+    simulated crash point, or a slow runner loses the claim before the handler dies.
+    PostgreSQL leases advance on the database clock independently of ``app._clock()``,
+    so both clocks and heartbeat waits stay real there.
+    """
+    if isinstance(app.task_store, PostgresTaskStore):
+        yield
+        return
+
+    from cayu.runtime import _session_task_lifecycle
+
+    origin = app._clock()
+
+    def monotonic_now() -> float:
+        return (app._clock() - origin).total_seconds()
+
+    async def _wait_for_stop(_seconds: float, stop: asyncio.Event | None) -> bool:
+        if stop is None:
+            return False
+        await stop.wait()
+        return True
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(task_worker, "monotonic", monotonic_now)
+        patch.setattr(_session_task_lifecycle, "time", SimpleNamespace(monotonic=monotonic_now))
+        patch.setattr(task_worker, "_wait_or_stop", _wait_for_stop)
+        yield
 
 
 async def _die(app, handler):
@@ -237,7 +275,7 @@ async def _die(app, handler):
     # the later workers the tests start: otherwise, on PostgreSQL, where an earlier
     # dead worker's lease runs out on the database's clock, a slow runner can let
     # this worker's startup recovery take that earlier task over first.
-    with pytest.raises(_WorkerDied):
+    with _with_worker_clock(app), pytest.raises(_WorkerDied):
         await run_task_worker_until_idle(
             app,
             app.task_store,
