@@ -378,6 +378,280 @@ def test_help_explains_when_error_reports_are_written(command, capsys):
     help_text = " ".join(capsys.readouterr().out.split())
     assert "Schema errors" in help_text
     assert "could replace an input" in help_text
+    assert "exits 2" in help_text
+    assert "older file" in help_text
+    assert "refusal message" in help_text
+
+
+def _older_notice(path: str) -> str:
+    return f"An older file at {path} was left unchanged. It is not from this run."
+
+
+def test_refused_output_notes_older_file_only_when_present_across_reasons(tmp_path, capsys):
+    import os
+
+    _prepare(tmp_path)
+    older = tmp_path / "report"
+    older_before = _snapshot(older)
+    missing = tmp_path / "absent.json"
+    existing_dir = tmp_path / "existing_dir"
+    existing_dir.mkdir()
+
+    # 1. Protected existing file vs missing file under a protected directory.
+    protected_file = tmp_path / "goals.toml"
+    protected_missing = tmp_path / "private" / "new.json"
+    for command in (run_objectives, run_metrics):
+        assert command(_args(tmp_path, mode="table")) == 2
+        baseline = capsys.readouterr()
+
+        assert command(_args(tmp_path, protected_file, "table")) == 2
+        res = capsys.readouterr()
+        assert res.out == ""
+        assert res.err == (
+            baseline.err
+            + f"error: --output must not overwrite {protected_file}. Choose another report path. "
+            f"{_older_notice(str(protected_file))}\n"
+        )
+
+        assert command(_args(tmp_path, protected_file, "json")) == 2
+        doc = json.loads(capsys.readouterr().out)
+        assert set(doc["error"]) == {"code", "message"}
+        assert doc["error"]["message"] == (
+            f"--output must not overwrite {protected_file}. Choose another report path. "
+            f"{_older_notice(str(protected_file))}"
+        )
+
+        assert command(_args(tmp_path, protected_missing, "table")) == 2
+        res = capsys.readouterr()
+        assert res.out == ""
+        assert res.err == (
+            baseline.err + f"error: --output must not overwrite {tmp_path / 'private'}. "
+            "Choose another report path.\n"
+        )
+
+    # 2. Multiple hard links on an existing file.
+    assert run_objectives(_args(tmp_path, mode="table")) == 2
+    baseline_obj = capsys.readouterr()
+    linked = tmp_path / "report_link"
+    os.link(older, linked)
+    assert run_objectives(_args(tmp_path, linked, "table")) == 2
+    res = capsys.readouterr()
+    assert res.err == (
+        baseline_obj.err + "error: --output must not overwrite a file with multiple hard links. "
+        f"Choose another report path. {_older_notice(str(linked))}\n"
+    )
+    assert run_objectives(_args(tmp_path, linked, "json")) == 2
+    doc = json.loads(capsys.readouterr().out)
+    assert set(doc["error"]) == {"code", "message"}
+    assert doc["error"]["message"] == (
+        "--output must not overwrite a file with multiple hard links. "
+        f"Choose another report path. {_older_notice(str(linked))}"
+    )
+
+    # 3. NUL byte in --output: byte-for-byte unchanged, no older-file notice.
+    assert run_objectives(_args(tmp_path, f"{tmp_path}/bad\x00.json", "table")) == 2
+    assert (
+        capsys.readouterr().err == baseline_obj.err + "error: Remove the NUL byte from --output.\n"
+    )
+
+    # 4. Destination-check exception: symlink loop (older entry exists) vs file path component.
+    loop_a = tmp_path / "loop_a"
+    loop_b = tmp_path / "loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    assert run_objectives(_args(tmp_path, loop_a, "table")) == 2
+    res = capsys.readouterr()
+    assert res.err.endswith(
+        f"error: The report was not written to {loop_a} because the report destination could not "
+        f"be checked. Choose another report path or run again without --output. "
+        f"{_older_notice(str(loop_a))}\n"
+    )
+
+    # 5. Inexact inputs: older file gets the notice; missing file and directory are unchanged.
+    (tmp_path / "pyproject.toml").write_text("[tool.cayu.improvement]\nbad=[\n")
+    for command in (run_objectives, run_metrics):
+        for mode in ("table", "json"):
+            assert command(_args(tmp_path, older, mode)) == 2
+            res = capsys.readouterr()
+            assert _snapshot(older) == older_before
+            expected_suffix = (
+                f"The report was not written to {older} because "
+                f"the project file could not be read and parsed. {_REFUSED} "
+                f"{_older_notice(str(older))}"
+            )
+            if mode == "table":
+                assert res.err.endswith(f"error: {expected_suffix}\n")
+            else:
+                doc = json.loads(res.out)
+                assert set(doc["error"]) == {"code", "message"}
+                assert doc["error"]["message"].endswith(f"\n{expected_suffix}")
+
+            for absent_like in (missing, existing_dir):
+                assert command(_args(tmp_path, absent_like, mode)) == 2
+                res = capsys.readouterr()
+                exact_refusal = (
+                    f"The report was not written to {absent_like} because "
+                    f"the project file could not be read and parsed. {_REFUSED}"
+                )
+                if mode == "table":
+                    assert res.err.endswith(f"error: {exact_refusal}\n")
+                    assert "An older file at" not in res.err
+                else:
+                    doc = json.loads(res.out)
+                    assert doc["error"]["message"].endswith(f"\n{exact_refusal}")
+                    assert "An older file at" not in doc["error"]["message"]
+
+
+def test_older_file_notice_special_paths_and_sanitization(tmp_path, monkeypatch, capsys):
+    import os
+
+    from cayu.cli._output import terminal_safe
+
+    _prepare(tmp_path)
+    (tmp_path / "pyproject.toml").write_text("[tool.cayu.improvement]\nbad=[\n")
+
+    # Symlink to existing file (lstat must not follow it).
+    target = tmp_path / "older.txt"
+    target.write_text("prior")
+    link = tmp_path / "link.txt"
+    link.symlink_to(target)
+    assert run_objectives(_args(tmp_path, link, "table")) == 2
+    assert _older_notice(str(link)) in capsys.readouterr().err
+    assert target.read_text() == "prior"
+
+    # Dangling symlink: lstat sees the link itself without following.
+    dangling = tmp_path / "dangling.txt"
+    dangling.symlink_to(tmp_path / "nowhere.txt")
+    assert run_objectives(_args(tmp_path, dangling, "table")) == 2
+    assert _older_notice(str(dangling)) in capsys.readouterr().err
+    assert dangling.is_symlink()
+
+    # FIFO: lstat must not open or block.
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "report.fifo"
+        os.mkfifo(fifo)
+        assert run_objectives(_args(tmp_path, fifo, "table")) == 2
+        assert _older_notice(str(fifo)) in capsys.readouterr().err
+
+    # Trailing slash on an existing file: Path(output) strips it when writing, so lstat must too.
+    trailing = f"{target}/"
+    before_target = _snapshot(target)
+    assert run_objectives(_args(tmp_path, trailing, "table")) == 2
+    assert _older_notice(trailing) in capsys.readouterr().err
+    assert _snapshot(target) == before_target
+
+    # Path component that is a regular file: lstat raises NotADirectoryError -> notice omitted.
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a dir")
+    under_file = blocker / "report.json"
+    assert run_objectives(_args(tmp_path, under_file, "table")) == 2
+    err = capsys.readouterr().err
+    assert err.endswith(
+        f"error: The report was not written to {under_file} because "
+        f"the project file could not be read and parsed. {_REFUSED}\n"
+    )
+    assert "An older file at" not in err
+
+    # Control characters and newlines in --output are inert in the new notice in both modes,
+    # while an absent tricky path keeps the pre-existing refusal text untouched.
+    tricky = tmp_path / "old\n\x1b[31m.json"
+    tricky.write_text("prior")
+    safe_tricky = terminal_safe(str(tricky))
+    assert "\n" not in safe_tricky and "\x1b" not in safe_tricky
+    assert run_objectives(_args(tmp_path, tricky, "table")) == 2
+    err = capsys.readouterr().err
+    assert _older_notice(safe_tricky) in err
+    assert "\x1b" not in err
+    assert run_objectives(_args(tmp_path, tricky, "json")) == 2
+    json_msg = json.loads(capsys.readouterr().out)["error"]["message"]
+    assert _older_notice(safe_tricky) in json_msg
+
+    absent_tricky = tmp_path / "new\n\t\x1b[31m\x9b.json"
+    assert run_objectives(_args(tmp_path, absent_tricky, "json")) == 2
+    absent_json = json.loads(capsys.readouterr().out)["error"]["message"]
+    assert f"The report was not written to {absent_tricky} because " in absent_json
+    assert "An older file at" not in absent_json
+
+    # Non-UTF-8 filename (POSIX surrogateescape): lstat succeeds without crashing, real CLI
+    # prints cleanly, and absent non-UTF-8 leaves the pre-existing refusal unchanged.
+    if sys.platform != "win32":
+        import subprocess
+
+        raw_path = os.fsencode(tmp_path) + b"/old\xff.json"
+        try:
+            fd = os.open(raw_path, os.O_CREAT | os.O_WRONLY, 0o600)
+        except OSError:
+            pass
+        else:
+            os.close(fd)
+            non_utf8 = os.fsdecode(raw_path)
+            expected_non_utf8 = f"{tmp_path}/old\\xff.json"
+            assert run_objectives(_args(tmp_path, non_utf8, "json")) == 2
+            doc = json.loads(capsys.readouterr().out)
+            assert _older_notice(expected_non_utf8) in doc["error"]["message"]
+
+            cli_present = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "cayu",
+                    "objectives",
+                    "validate",
+                    str(tmp_path),
+                    "--output",
+                    non_utf8,
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="backslashreplace",
+                check=False,
+            )
+            assert cli_present.returncode == 2
+            assert _older_notice(expected_non_utf8) in cli_present.stderr
+
+            # Absent non-UTF-8 name: lstat raises FileNotFoundError -> notice omitted cleanly.
+            missing_non_utf8 = os.fsdecode(os.fsencode(tmp_path) + b"/absent\xfe.json")
+            assert run_objectives(_args(tmp_path, missing_non_utf8, "json")) == 2
+            absent_doc = json.loads(capsys.readouterr().out)
+            assert (
+                f"The report was not written to {missing_non_utf8} because "
+                in absent_doc["error"]["message"]
+            )
+            assert "An older file at" not in absent_doc["error"]["message"]
+
+            cli_absent = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "cayu",
+                    "objectives",
+                    "validate",
+                    str(tmp_path),
+                    "--output",
+                    missing_non_utf8,
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="backslashreplace",
+                check=False,
+            )
+            assert cli_absent.returncode == 2
+            assert "An older file at" not in cli_absent.stderr
+
+    # Any unexpected lstat error simply omits the notice without altering the refusal.
+    def fail_lstat(_path):
+        raise PermissionError("blocked")
+
+    monkeypatch.setattr(os, "lstat", fail_lstat)
+    assert run_objectives(_args(tmp_path, target, "table")) == 2
+    err = capsys.readouterr().err
+    assert err.endswith(
+        f"error: The report was not written to {target} because "
+        f"the project file could not be read and parsed. {_REFUSED}\n"
+    )
+    assert "An older file at" not in err
 
 
 @pytest.mark.parametrize("kind", ["file", "missing"])
@@ -445,6 +719,8 @@ def test_uninspectable_destination_refusal_exact_text(tmp_path, capsys, kind, co
         f"The report was not written to {dest} because the report destination could not be checked. "
         "Choose another report path or run again without --output."
     )
+    if kind == "symlink_loop":
+        expected_refusal = f"{expected_refusal} {_older_notice(str(dest))}"
     try:
         assert command(_args(tmp_path, mode="table")) == 2
         baseline_table = capsys.readouterr()
@@ -488,13 +764,16 @@ def test_every_output_refusal_reason_pinned_in_text_and_json(tmp_path, capsys):
     os.link(tmp_path / "report", linked)
     assert_refusal(
         linked,
-        "--output must not overwrite a file with multiple hard links. Choose another report path.",
+        "--output must not overwrite a file with multiple hard links. Choose another report path. "
+        f"{_older_notice(str(linked))}",
     )
 
     # 3. Protected input destination.
     protected = tmp_path / "goals.toml"
     assert_refusal(
-        protected, f"--output must not overwrite {protected}. Choose another report path."
+        protected,
+        f"--output must not overwrite {protected}. Choose another report path. "
+        f"{_older_notice(str(protected))}",
     )
 
     # 4. Unreadable/broken project file keeps the declaration-fix wording.

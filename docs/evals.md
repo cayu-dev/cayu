@@ -631,6 +631,16 @@ untouched, prints the report and the reason on the terminal and exits `2`.
 In JSON the reason appears in `error.message`. Fix the declaration or run
 again without `--output`.
 
+When the guard refuses an `--output` write (for unreadable inputs, a protected
+path, multiple hard links, or an uninspectable destination), the command exits
+`2` without opening the destination, so any older file there is left unchanged
+and is not from this run. When the command can inspect that path and sees an
+older file there, the refusal notes that it was left unchanged and is not from
+this run; if the path cannot be inspected, that extra note is omitted. Exit
+status `2` alone does not distinguish a refused write from a written report
+with schema errors, so check the refusal line (or `error.message` in JSON) or
+write to a fresh path.
+
 Use UTF-8 TOML without a byte order mark. The commands read each
 `pyproject.toml` in full. The 1 MiB limit applies only to the objectives
 file and the optional metrics file. Each must be a regular file inside

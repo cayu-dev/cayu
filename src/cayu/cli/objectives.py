@@ -22,7 +22,10 @@ if TYPE_CHECKING:
 _REPORT_HELP = (
     "Write a report only if all declarations parse and every input path and module reference "
     "can be checked. Schema errors still go to the file when all inputs are known. "
-    "Otherwise the report stays on the terminal because writing it could replace an input."
+    "Otherwise the report stays on the terminal because writing it could replace an input. "
+    "Whenever --output is refused, the command exits 2 and leaves any older file at the "
+    "destination untouched; check the refusal message rather than the exit code alone, "
+    "because schema errors also exit 2 when the file is written."
 )
 
 _COMMAND_FAILED = "OBJECTIVES_COMMAND_FAILED"
@@ -174,6 +177,9 @@ def run_declaration(args: argparse.Namespace, *, listing: bool) -> int:
                 )
                 next_step = "Fix the declaration or run again without --output."
             message = f"The report was not written to {args.output} because {reason}. {next_step}"
+            notice = _older_file_notice(args.output)
+            if notice is not None:
+                message = f"{message} {notice}"
             # Preserve the terminal report, including any structured diagnostics.
             if args.output_format == "json":
                 document = json.loads(report)
@@ -186,6 +192,9 @@ def run_declaration(args: argparse.Namespace, *, listing: bool) -> int:
                 print(terminal_safe(f"error: {message}"), file=sys.stderr)
             return 2
     if message is not None:
+        notice = _older_file_notice(args.output)
+        if notice is not None:
+            message = f"{message} {notice}"
         if args.output_format == "json":
             print(_error_report(args, message), end="")
         else:
@@ -377,6 +386,34 @@ def _readiness_text(readiness: dict[str, Any]) -> str:
             terminal_safe(f"- {item['code']}{target}: {item['message']} Fix: {item['fix']}")
         )
     return "\n".join(lines) + "\n"
+
+
+def _safe_path(path: str | os.PathLike[str]) -> str:
+    """Format a path safely for terminal and JSON messages, escaping controls and raw bytes."""
+    text = os.fspath(path)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        try:
+            text = text.encode("utf-8", errors="surrogateescape").decode(
+                "utf-8", errors="backslashreplace"
+            )
+        except UnicodeEncodeError:
+            text = text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+    return terminal_safe(text)
+
+
+def _older_file_notice(output: str) -> str | None:
+    """Note when an older non-directory entry sits at ``output``, without following symlinks."""
+    if "\x00" in output:
+        return None
+    try:
+        info = os.lstat(Path(output))
+    except Exception:
+        return None
+    if stat.S_ISDIR(info.st_mode):
+        return None
+    return f"An older file at {_safe_path(output)} was left unchanged. It is not from this run."
 
 
 class _DestinationCheckError(Exception):
