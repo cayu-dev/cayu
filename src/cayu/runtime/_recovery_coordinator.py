@@ -2316,6 +2316,8 @@ class RecoveryCoordinator:
             redactor=self._secret_redactor,
             runtime_session=loaded_session,
         )
+        if task_id != candidate_approval.task_id:
+            raise RuntimeError("Tool approval changed its attached task identity.")
         candidate_intent = pending_approval_reader.approval_resolution_intent_from_checkpoint(
             checkpoint,
             redactor=self._secret_redactor,
@@ -2619,8 +2621,6 @@ class RecoveryCoordinator:
             ) from claim_conflict
         if pending_approval is None or pending_round is None:
             raise RuntimeError("Tool approval claim completed without approval state.")
-        if task_id != pending_approval.task_id:
-            raise RuntimeError("Tool approval changed its attached task identity.")
         rebind = (
             invocation_context.with_rebound_session
             if profile_adoption is None
