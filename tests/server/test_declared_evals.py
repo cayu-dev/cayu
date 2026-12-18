@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
 pytest.importorskip("fastapi")
 pytest.importorskip("sse_starlette")
 
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from tests.evals.test_corpus_execution import _corpus, _provider, _target
+from tests.core.test_model_slots import FakeBroker
+from tests.evals.test_corpus_execution import _corpus, _model_judge_target, _provider, _target
 from tests.evals.test_structured_output_field_assertions import (
     _agent_target,
     _spec,
@@ -27,13 +31,15 @@ from tests.server.test_server_evals import (
     _repeatable_execution_policy,
 )
 
+from cayu import AgentSpec, CayuApp
+from cayu.connections import ModelSlots
 from cayu.evals.execution_profiles import EvalExecutionProfilePolicyV1
 from cayu.project_control_plane import (
     ProjectControlPlaneAccess,
     ProjectEvalTarget,
     _create_project_control_plane_context,
 )
-from cayu.server import EvalsConfig, ServerConfig, create_server
+from cayu.server import AuthenticatedAccess, EvalsConfig, ServerConfig, create_server, mount_cayu
 from cayu.storage.evals_sqlite import SQLiteEvalStore
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -215,3 +221,74 @@ def test_a_declared_agent_target_asserts_on_the_structured_output_it_requests(
             assert assertion["detail"]["structured_output_revision"].startswith("sha256:")
     finally:
         asyncio.run(context.close())
+
+
+@pytest.mark.parametrize("mounted", [False, True])
+def test_declared_target_apps_read_bound_models_once_before_profile_resolution(
+    tmp_path: Path, monkeypatch, mounted: bool
+) -> None:
+    broker = FakeBroker()
+    broker.bind("primary", "bound-model")
+    app = CayuApp(enable_logging=False, model_slots=ModelSlots(broker))
+    app.register_provider(_provider(), default=True)
+    app.require_model("primary", default="fallback-model")
+    app.register_agent(AgentSpec(name="agent", model="fixture-model"), model_slot="primary")
+    own = _declared("served")
+    served = own.target.app
+    targets = []
+    judge, _ = _model_judge_target(model="bound-model")
+    for key in ("first", "second"):
+        declared = _declared(key)
+        target = declared.target.model_copy(update={"app": app, "model_judges": (judge,)})
+        targets.append(replace(declared, target=target))
+    context = _context(tmp_path, own, *targets, project_id=None)
+    starts = []
+    for candidate in (app, served):
+        start = AsyncMock(wraps=candidate.start_model_slots)
+        monkeypatch.setattr(candidate, "start_model_slots", start)
+        starts.append(start)
+    if mounted:
+        server = FastAPI()
+        mount_cayu(
+            server,
+            served,
+            path="/example",
+            dashboard=False,
+            access=AuthenticatedAccess(dependency=_authenticate),
+            _project_context=context,
+        )
+        prefix = "/example"
+    else:
+        server = create_server(
+            served, config=ServerConfig.protected(_authenticate), project_context=context
+        )
+        prefix = ""
+    with TestClient(server) as client:
+        for start in starts:
+            start.assert_awaited_once_with()
+        response = client.get(f"{prefix}/api/evals/targets", headers=_AUTH_HEADERS)
+        assert response.status_code == 200
+        by_key = {item["target_key"]: item for item in response.json()["items"]}
+        for key in ("first", "second"):
+            assert by_key[key]["execution_profile"]["candidate"]["model"] == "bound-model"
+            assert (
+                by_key[key]["judge_profile_routes"][0]["candidate_route_relation"] == "same_model"
+            )
+    assert app.lifecycle_state == served.lifecycle_state == "closed"
+
+
+def test_declared_apps_close_on_partial_slot_startup_failure(tmp_path, monkeypatch):
+    first = _declared("first")
+    second = _declared("second")
+    served = _target(_provider()).app
+    context = _context(tmp_path, first, second, project_id=None)
+    monkeypatch.setattr(
+        second.target.app, "start_model_slots", AsyncMock(side_effect=RuntimeError("slot startup"))
+    )
+    server = create_server(
+        served, config=ServerConfig.protected(_authenticate), project_context=context
+    )
+    with pytest.raises(RuntimeError, match="slot startup"), TestClient(server):
+        pytest.fail("A failed startup cannot serve trials.")
+    for app in (served, first.target.app, second.target.app):
+        assert app.lifecycle_state == "closed"

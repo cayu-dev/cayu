@@ -626,6 +626,8 @@ async def _invoke_worker(
         # No-ops outside Cayu Cloud; close_project_app stops them.
         await app.start_managed_settings(role="worker")
         await app.start_model_slots()
+        for eval_app in eval_apps:
+            await eval_app.start_model_slots()
         # A grant a stopped process left staged authorizes nothing until it is settled.
         await reconcile_hosted_tool_authorization_grants(
             app, timeout_s=STARTUP_RECONCILIATION_SECONDS

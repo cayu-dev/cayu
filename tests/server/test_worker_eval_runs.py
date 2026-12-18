@@ -9,6 +9,7 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -325,6 +326,8 @@ def test_a_worker_that_runs_until_idle_serves_its_tasks_while_an_eval_run_goes_o
     declared = _declared("worker-agent", provider)
     runtime = _runtime(store, declared)
     run_id = asyncio.run(_admit(runtime, store, declared, "worker-run"))
+    start_slots = AsyncMock(wraps=declared.target.app.start_model_slots)
+    monkeypatch.setattr(declared.target.app, "start_model_slots", start_slots)
     entrypoint_runs = 0
 
     async def tasks_idle(app, stop) -> TaskWorkerIdleResult:
@@ -349,6 +352,7 @@ def test_a_worker_that_runs_until_idle_serves_its_tasks_while_an_eval_run_goes_o
             )
         )
         assert exit_code == 0
+        start_slots.assert_awaited_once_with()
         assert entrypoint_runs >= 4
         assert asyncio.run(_status(store, run_id)) is EvalRunStatus.COMPLETED
         assert declared.target.app.lifecycle_state == "closed"

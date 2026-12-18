@@ -1663,7 +1663,11 @@ class PublishedEvalCaseResult(_PortableModel):
         if self.duration_ms != sum(trial.duration_ms for trial in self.trials):
             raise ValueError("Published case duration must equal its trial durations.")
         contracts = tuple(
-            tuple(_assertion_contract(item) for item in trial.assertions) for trial in self.trials
+            tuple(
+                _assertion_contract(item, include_candidate_route=False)
+                for item in trial.assertions
+            )
+            for trial in self.trials
         )
         if any(contract != contracts[0] for contract in contracts[1:]):
             raise ValueError("Published trials must share one ordered assertion contract.")
@@ -2153,7 +2157,11 @@ def _spec_reference_contract(reference) -> list[object] | None:
     raise AssertionError("Unreachable judge reference type.")
 
 
-def _assertion_contract(assertion: PublishedAssertionResult) -> tuple[object, ...]:
+def _assertion_contract(
+    assertion: PublishedAssertionResult, *, include_candidate_route: bool = True
+) -> tuple[object, ...]:
+    # A binding or failover can change the observed route between trials.
+    # Keep it in comparisons, but do not require the same observation to publish.
     detail = assertion.detail
     if isinstance(detail, PublishedRootStatusDetail):
         static_detail: tuple[object, ...] = (detail.kind, detail.expected)
@@ -2225,7 +2233,7 @@ def _assertion_contract(assertion: PublishedAssertionResult) -> tuple[object, ..
             detail.evaluator_key,
             detail.evaluator_implementation_revision,
             detail.judge_profile.revision,
-            detail.candidate_route_relation,
+            detail.candidate_route_relation if include_candidate_route else None,
             detail.rubric,
             detail.rubric_version,
             detail.threshold,
@@ -2236,7 +2244,7 @@ def _assertion_contract(assertion: PublishedAssertionResult) -> tuple[object, ..
             detail.kind,
             detail.judge_profile.key,
             detail.judge_profile.revision,
-            detail.candidate_route_relation,
+            detail.candidate_route_relation if include_candidate_route else None,
             detail.rubric_id,
             detail.rubric_revision,
             _published_reference_contract(detail.reference),

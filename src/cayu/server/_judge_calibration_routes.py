@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, HTTPException
 
+from cayu.connections import ModelSlotUnavailable
 from cayu.evals.calibration import (
     EVAL_JUDGE_CALIBRATION_MAX_BYTES,
     EvalJudgeCalibrationDefinitionV1,
@@ -118,8 +119,18 @@ def register_judge_calibration_routes(
                     )
                 )
             else:
+                try:
+                    relation = _candidate_judge_route_relation(target, current_profile)
+                except ModelSlotUnavailable:
+                    relation = None
+                    diagnostics.append(
+                        EvalJudgeCalibrationDiagnostic(
+                            code="target_unavailable",
+                            message="The candidate model slot is unavailable.",
+                        )
+                    )
                 if (
-                    _candidate_judge_route_relation(target, current_profile) == "same_model"
+                    relation == "same_model"
                     and current_profile.same_model_use != "allowed_and_labeled"
                 ):
                     diagnostics.append(

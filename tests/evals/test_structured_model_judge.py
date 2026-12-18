@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
+from tests.core.test_model_slots import FakeBroker
 from tests.evals.eval_store_conformance import captured_result_for_corpus
 
 import cayu.evals.judges as judges_module
@@ -14,6 +15,7 @@ import cayu.evals.result_presentation as result_presentation_module
 from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
 from cayu.budgets.pricing import ModelPrice, PriceBook
+from cayu.connections import ModelSlots
 from cayu.evals.corpus import (
     CorpusUserMessageSpec,
     EvalCaseSpec,
@@ -36,6 +38,7 @@ from cayu.evals.execution import (
     CorpusTarget,
     ModelJudgeTarget,
     PrivateJudgeReferenceTarget,
+    _run_compiled_corpus_suite,
     compile_corpus_suite,
     model_judge_profile,
     run_corpus_suite,
@@ -1123,6 +1126,31 @@ def test_private_reference_revision_changes_make_results_incomparable():
     assert CorpusComparisonReason.CORPUS_REVISION_MISMATCH in compatibility.reasons
     assert CorpusComparisonReason.CASE_CONTRACT_MISMATCH in compatibility.reasons
     assert CorpusComparisonReason.ASSERTION_CONTRACT_MISMATCH in compatibility.reasons
+
+
+def test_same_model_slot_binding_blocks_judge_at_compilation_and_after_rebinding():
+    judge, judge_provider = _judge(_judgment())
+    target, provider = _target(judge)
+    broker = FakeBroker()
+    reader = ModelSlots(broker)
+    app = CayuApp(enable_logging=False, model_slots=reader)
+    app.register_provider(provider, default=True)
+    app.require_model("primary", default="fallback-model")
+    app.register_agent(AgentSpec(name="agent", model="fixture-model"), model_slot="primary")
+    target = target.model_copy(update={"app": app})
+    corpus = _corpus(judge)
+    compiled = compile_corpus_suite(corpus, target, "quality-suite")
+    broker.bind("primary", "judge-model")
+    asyncio.run(reader.poll_once())
+    with pytest.raises(ValueError, match="profile forbids"):
+        compile_corpus_suite(corpus, target, "quality-suite")
+    assert provider.requests == []
+    result = asyncio.run(_run_compiled_corpus_suite(target, compiled, max_concurrency=1))
+    assertion = result.run.cases[0].trials[0].assertions[0]
+    assert assertion.outcome == EvalOutcome.UNAVAILABLE
+    assert assertion.detail.candidate_route_relation == "same_model"
+    assert provider.requests[0].model == "judge-model"
+    assert judge_provider.requests == []
 
 
 def test_same_model_judging_requires_explicit_permission_and_is_labeled():

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from tests.core.test_model_slots import FakeBroker
 from tests.evals.test_corpus_execution import _model_judge_corpus, _model_judge_target
 from tests.evals.test_structured_model_judge import _corpus as _structured_corpus
 from tests.evals.test_structured_model_judge import _judge, _judgment
@@ -16,12 +17,15 @@ from tests.evals.test_workflow_eval_target import (
 )
 
 from cayu import AgentSpec, CayuApp, RunRequest
+from cayu.connections import ModelSlots
 from cayu.evals import (
     ScriptedModelProvider,
     corpus_execution_result_from_json,
     corpus_execution_result_to_json,
 )
 from cayu.evals.execution import compile_corpus_suite, run_corpus_suite
+from cayu.evals.execution_comparison import CorpusComparisonReason, corpus_execution_compatibility
+from cayu.evals.workflow_target import WorkflowEvalExecution
 from cayu.providers import ModelStreamEvent
 
 
@@ -157,3 +161,76 @@ def test_workflow_judge_replay_withholds_dispatch_for_incomplete_routes(structur
     record = next(iter(results[0].metadata.values()))
     assert record["candidate_route_relation"] == "unknown"
     assert judge_provider.requests == []
+
+
+@pytest.mark.parametrize("structured", [False, True])
+@pytest.mark.parametrize("allow_same", [False, True])
+def test_shared_workflow_refreshes_bindings_and_compares_every_trial_route(structured, allow_same):
+    async def run(second_model):
+        broker = FakeBroker()
+
+        candidate_provider = ScriptedModelProvider(
+            [
+                [
+                    ModelStreamEvent.text_delta("done"),
+                    ModelStreamEvent.completed({"finish_reason": "stop"}),
+                ]
+                for _ in range(4)
+            ]
+        )
+
+        def app():
+            candidate = CayuApp(enable_logging=False, model_slots=ModelSlots(broker))
+            candidate.register_provider(candidate_provider, default=True)
+            candidate.require_model("child", default="child-model")
+            candidate.register_agent(AgentSpec(name="first", model="first-model"))
+            candidate.register_agent(
+                AgentSpec(name="second", model="second-model"), model_slot="child"
+            )
+            return candidate
+
+        reference, shared = app(), app()
+        execution = WorkflowEvalExecution(app=shared, workflow=_TwoChildWorkflow(shared))
+
+        def factory(invocation):
+            broker.bind("child", "child-model" if invocation.trial_number == 1 else second_model)
+            return execution
+
+        judge, provider = _model_judge_target(
+            requests=2,
+            allow_same_model=allow_same,
+            **({"output": _judgment()} if structured else {}),
+        )
+        spec = (
+            (_structured_corpus if structured else _model_judge_corpus)(judge)
+            .cases[0]
+            .assertions[0]
+        )
+        target = _target(reference, _TwoChildWorkflow, factory=factory).model_copy(
+            update={"model_judges": (judge,)}
+        )
+        try:
+            await reference.start_model_slots()
+            result = await run_corpus_suite(
+                target, _corpus(spec, trials=2), "workflow-suite", max_concurrency=1
+            )
+            assert len(provider.requests) == (
+                1 if second_model == "judge-model" and not allow_same else 2
+            )
+            return result
+        finally:
+            await shared.aclose()
+            await reference.aclose()
+
+    mixed = asyncio.run(run("judge-model"))
+    first, second = (trial.assertions[0] for trial in mixed.run.cases[0].trials)
+    assert first.detail.candidate_route_relation == "independent_model"
+    assert first.outcome == "passed"
+    assert second.detail.candidate_route_relation == "same_model"
+    assert second.outcome == ("passed" if allow_same else "unavailable")
+    assert corpus_execution_result_from_json(corpus_execution_result_to_json(mixed)) == mixed
+    assert corpus_execution_compatibility(mixed, mixed).comparable
+    uniform = asyncio.run(run("child-model"))
+    assert corpus_execution_compatibility(mixed, uniform).reasons == (
+        CorpusComparisonReason.ASSERTION_CONTRACT_MISMATCH,
+    )

@@ -126,6 +126,19 @@ def _judge_relation(binding: _TrustedModelJudgeBinding, context: EvalContext) ->
     Missing route evidence is unknown, even when same-model use was opted into.
     """
     if binding.candidate_route_relation != "unknown":
+        # A slot can change between compilation and session admission. Keep any
+        # recorded use of the judge's own route visible, including failover.
+        if binding.profile is not None:
+            judge = (binding.profile.provider_name, binding.profile.model)
+            session = context.session
+            if session is not None and (session.provider_name, session.model) == judge:
+                return "same_model"
+            if any(
+                event.type == EventType.MODEL_STARTED
+                and (event.payload.get("provider"), event.payload.get("model")) == judge
+                for event in context.events
+            ):
+                return "same_model"
         return binding.candidate_route_relation
     from cayu.evals.models import _trajectory_nodes
     from cayu.workflows.journal import WORKFLOW_JOURNAL_PROVIDER

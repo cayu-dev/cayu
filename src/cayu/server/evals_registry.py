@@ -27,6 +27,7 @@ from cayu.evals.execution import (
     WorkflowEvalTarget,
     _candidate_judge_route_relation,
     _copy_corpus_target,
+    _judge_route_relation,
     evaluation_target_identity,
     model_judge_profile,
 )
@@ -413,8 +414,20 @@ class EvalTargetRegistry:
                         "runtime_authority_unavailable"
                     )
                 else:
+                    candidate = prepared.snapshot.candidate
+                    routes = tuple(
+                        EvalJudgeProfileRouteCatalogEntry(
+                            judge_profile_key=profile.key,
+                            judge_profile_revision=profile.revision,
+                            candidate_route_relation=_judge_route_relation(
+                                (candidate.provider_name, candidate.model), profile
+                            ),
+                        )
+                        for profile in registration.catalog_entry.judge_profiles
+                    )
                     return registration.catalog_entry.model_copy(
                         update={
+                            "judge_profile_routes": routes,
                             "execution_profile_ready": True,
                             "execution_profile": prepared.snapshot,
                             "execution_profile_diagnostics": (),
@@ -661,7 +674,9 @@ def generated_eval_target_registry(
                 EvalJudgeProfileRouteCatalogEntry(
                     judge_profile_key=profile.key,
                     judge_profile_revision=profile.revision,
-                    candidate_route_relation=_candidate_judge_route_relation(target, profile),
+                    candidate_route_relation=_candidate_judge_route_relation(
+                        target, profile, declared_only=True
+                    ),
                 )
                 for profile in judge_profiles
             ),
@@ -810,7 +825,9 @@ def _explicit_registration(
         EvalJudgeProfileRouteCatalogEntry(
             judge_profile_key=profile.key,
             judge_profile_revision=profile.revision,
-            candidate_route_relation=_candidate_judge_route_relation(target, profile),
+            candidate_route_relation=_candidate_judge_route_relation(
+                target, profile, declared_only=True
+            ),
         )
         for profile in judge_profiles
     )

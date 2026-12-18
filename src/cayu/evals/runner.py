@@ -2593,6 +2593,20 @@ async def _run_workflow_case_once_with_public_projection(
                     "Workflow target application manifest does not match its declared identity.",
                 )
             try:
+                # Read a factory app's bindings before each trial unless its own
+                # background task already refreshes them. A shared app can retain
+                # a snapshot from an earlier trial with a different binding.
+                reference = target.app._model_slots_reader
+                reader = runtime_app._model_slots_reader
+                if (
+                    reference is not None
+                    and reference.snapshot is not None
+                    and reader is not None
+                    and reader is not reference
+                    and reader._task is None
+                    and runtime_app.model_slots()
+                ):
+                    await reader.poll_once()
                 runtime_execution_profile_fingerprint = (
                     await runtime_app.inspect_run_execution_profile(
                         copy_run_request(target.request_base)

@@ -4,12 +4,14 @@ import asyncio
 from collections.abc import Callable
 
 import pytest
+from tests.core.test_model_slots import FakeBroker
 
 from cayu._workspace_mutation import WorkspaceMutationSettlementError
 from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
 from cayu.cli import main
 from cayu.configuration import CayuConfig, EvalConfig
+from cayu.connections import ModelSlots
 from cayu.evals.assertions import (
     ChildSessionCompleted,
     FinalOutputContains,
@@ -316,12 +318,12 @@ def _suite(*assertions) -> EvalSuite:
     )
 
 
-def _corpus(*assertions) -> EvalCorpusDocument:
+def _corpus(*assertions, trials: int = 1) -> EvalCorpusDocument:
     policy = EvaluationEvidencePolicySpec.standard()
     suite = EvalSuiteSpec.create(
         id="workflow-suite",
         name="Workflow suite",
-        trial_request=TrialRequestSpec(trials=1, timeout_seconds=30),
+        trial_request=TrialRequestSpec(trials=trials, timeout_seconds=30),
     )
     case = EvalCaseSpec.create(
         id="workflow-case",
@@ -354,6 +356,54 @@ def build_cli_workflow_eval_plan() -> EvalPlan:
         workflow_target=_target(app, _NoChildWorkflow),
         suite=_suite(FinalOutputContains("done")),
     )
+
+
+def test_per_trial_app_reads_its_slots_before_workflow_profile_validation() -> None:
+    broker = FakeBroker()
+    broker.bind("primary", "bound-model")
+
+    def build_app(reader):
+        app = CayuApp(enable_logging=False, model_slots=reader)
+        provider = ScriptedModelProvider(
+            [
+                [ModelStreamEvent.text_delta("done"), ModelStreamEvent.completed({})]
+                for _ in range(2)
+            ]
+        )
+        app.register_provider(provider, default=True)
+        app.require_model("primary", default="fallback-model")
+        for agent in ("first", "second"):
+            app.register_agent(AgentSpec(name=agent, model="fixture-model"), model_slot="primary")
+        return app, provider
+
+    async def run():
+        app, _ = build_app(ModelSlots(broker))
+        reader = ModelSlots(broker)
+        trials = []
+
+        def factory(invocation):
+            trial_app, provider = build_app(reader)
+            trials.append((trial_app, provider))
+            return WorkflowEvalExecution(app=trial_app, workflow=_TwoChildWorkflow(trial_app))
+
+        target = _target(
+            app,
+            _TwoChildWorkflow,
+            factory=factory,
+            instance_scope=WorkflowEvalInstanceScope.PER_TRIAL,
+        )
+        try:
+            await app.start_model_slots()
+            result = await run_workflow_eval_suite(target, _suite(FinalOutputContains("done")))
+            assert result.status is EvalStatus.PASSED, result.cases[0].trials[0].error
+            assert [request.model for request in trials[0][1].requests] == ["bound-model"] * 2
+            assert reader._task is None
+        finally:
+            for trial_app, _ in trials:
+                await trial_app.aclose()
+            await app.aclose()
+
+    asyncio.run(run())
 
 
 def test_workflow_eval_retains_root_children_tools_usage_and_typed_output(tmp_path) -> None:

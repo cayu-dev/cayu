@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Annotated
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
 
+from cayu.connections import ModelSlotUnavailable
 from cayu.evals.corpus import PrivateJudgeReferenceV1, StructuredModelJudgeAssertionSpec
 from cayu.evals.execution import _candidate_judge_route_relation
 from cayu.evals.scenario import EvalScenarioDocumentV2
@@ -166,10 +167,18 @@ def register_suite_authoring_routes(
                                 message="The exact private judge reference is unavailable.",
                             )
                         )
-                    if (
-                        _candidate_judge_route_relation(target, profile) == "same_model"
-                        and profile.same_model_use != "allowed_and_labeled"
-                    ):
+                    try:
+                        relation = _candidate_judge_route_relation(target, profile)
+                    except ModelSlotUnavailable:
+                        relation = None
+                        diagnostics.append(
+                            EvalSuiteAuthoringDiagnostic(
+                                code="target_unavailable",
+                                case_id=case.id,
+                                message="The candidate model slot is unavailable.",
+                            )
+                        )
+                    if relation == "same_model" and profile.same_model_use != "allowed_and_labeled":
                         diagnostics.append(
                             EvalSuiteAuthoringDiagnostic(
                                 code="same_model_forbidden",

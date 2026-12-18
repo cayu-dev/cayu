@@ -4682,27 +4682,27 @@ def create_router(
         else _project_context.owner.declared_eval_apps(exclude=cayu_app)
     )
 
+    async def close_declared_app(declared_app):
+        try:
+            await declared_app.aclose()
+        except Exception:
+            logger.warning("A declared eval target's application did not close cleanly.")
+
     @contextlib.asynccontextmanager
     async def evals_lifespan(_app):
-        coordinator = (
-            None
-            if eval_runtime is None or not eval_runtime.target_keys_to_claim
-            else EvalRunCoordinator(eval_runtime)
-        )
-        if coordinator is not None:
-            coordinator.start()
-        try:
-            yield
-        finally:
-            if coordinator is not None:
-                await coordinator.stop()
-            await artifact_index.close()
-            # The declared targets' own applications stop with the server that served them.
+        async with contextlib.AsyncExitStack() as cleanup:
             for declared_app in declared_eval_apps:
-                try:
-                    await declared_app.aclose()
-                except Exception:
-                    logger.warning("A declared eval target's application did not close cleanly.")
+                cleanup.push_async_callback(close_declared_app, declared_app)
+            cleanup.push_async_callback(artifact_index.close)
+            # A worker can run the trials, but the server still resolves profiles.
+            if declared_eval_targets_served:
+                for declared_app in declared_eval_apps:
+                    await declared_app.start_model_slots()
+            if eval_runtime is not None and eval_runtime.target_keys_to_claim:
+                coordinator = EvalRunCoordinator(eval_runtime)
+                cleanup.push_async_callback(coordinator.stop)
+                coordinator.start()
+            yield
 
     router = APIRouter(prefix=api_prefix, lifespan=evals_lifespan)
     # Artifact lists and overview counts read the session store's artifact index.

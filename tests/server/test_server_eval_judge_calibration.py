@@ -213,11 +213,7 @@ def test_preview_and_run_calibrate_fixed_evidence_without_candidate_execution(tm
         asyncio.run(store.close())
 
 
-def test_structured_suite_preview_save_and_reload_share_the_server_compiled_contract(
-    tmp_path,
-) -> None:
-    judge, judge_provider = _judge_with_trials(1)
-    target, candidate_provider = _target(judge)
+def _suite_draft(judge: ModelJudgeTarget, target_key: str) -> EvalSuiteDraftV2:
     profile = model_judge_profile(judge)
     assertion = StructuredModelJudgeAssertionDraftV1(
         id="answer-quality",
@@ -230,9 +226,9 @@ def test_structured_suite_preview_save_and_reload_share_the_server_compiled_cont
         ),
         threshold="0.6",
     )
-    draft = EvalSuiteDraftV2(
+    return EvalSuiteDraftV2(
         id="refund-quality",
-        target_key=target.key,
+        target_key=target_key,
         name="Refund quality",
         cases=(
             EvalCaseDraftV2(
@@ -247,6 +243,56 @@ def test_structured_suite_preview_save_and_reload_share_the_server_compiled_cont
             ),
         ),
     )
+
+
+def test_unbound_candidate_slot_blocks_suite_and_calibration_without_model_calls(tmp_path):
+    judge, judge_provider = _judge_with_trials(1)
+    target, candidate_provider = _target(judge)
+    app = CayuApp(enable_logging=False)
+    app.register_provider(candidate_provider, default=True)
+    app.require_model("primary", default=None)
+    app.register_agent(
+        AgentSpec(name=target.request_base.agent_name, model="fixture-model"), model_slot="primary"
+    )
+    target = target.model_copy(update={"app": app})
+    store = SQLiteEvalStore(tmp_path / "evals.db")
+    try:
+        with TestClient(_server(target, store)) as client:
+            for path, draft in (
+                ("suites", _suite_draft(judge, target.key)),
+                ("judge-calibrations", _draft(judge)),
+            ):
+                preview = client.post(
+                    f"/api/evals/{path}/preview",
+                    headers=_AUTH_HEADERS,
+                    json={"draft": draft.model_dump(mode="json")},
+                )
+                assert preview.status_code == 200
+                body = preview.json()
+                assert body["ready"] is False
+                assert [item["code"] for item in body["diagnostics"]] == ["target_unavailable"]
+                if path == "suites":
+                    saved = client.post(
+                        "/api/evals/suites",
+                        headers=_AUTH_HEADERS,
+                        json={
+                            "expected_suite_revision": body["suite"]["revision"],
+                            "suite": body["suite"],
+                        },
+                    )
+                    assert saved.status_code == 409
+            assert not judge_provider.requests
+            assert not candidate_provider.requests
+    finally:
+        asyncio.run(store.close())
+
+
+def test_structured_suite_preview_save_and_reload_share_the_server_compiled_contract(
+    tmp_path,
+) -> None:
+    judge, judge_provider = _judge_with_trials(1)
+    target, candidate_provider = _target(judge)
+    draft = _suite_draft(judge, target.key)
     store = SQLiteEvalStore(tmp_path / "evals.db")
     try:
         with TestClient(_server(target, store)) as client:

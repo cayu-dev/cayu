@@ -43,7 +43,10 @@ from cayu.evals.execution import CorpusExecutionResult, EvaluationTargetIdentity
 from cayu.evals.promotion import CapturedRunScoreV1
 from cayu.evals.published import (
     PublishedAssertionResult,
+    PublishedEvalTrialResult,
+    PublishedModelJudgeDetail,
     PublishedStatus,
+    PublishedStructuredModelJudgeDetail,
     _assertion_contract,
     _published_score,
     _published_status_from_statuses,
@@ -414,18 +417,40 @@ class EvalResultProjectionV2(EvalResultProjectionV1):
 
 def _assertion_identities(
     assertions: Sequence[PublishedAssertionResult],
+    *,
+    trials: Sequence[PublishedEvalTrialResult] = (),
 ) -> tuple[EvalResultAssertionIdentityV1, ...]:
     ordered = _ordered_sequence_argument(assertions, "assertions")
+
+    def comparison_contract(index: int, assertion: PublishedAssertionResult) -> dict[str, object]:
+        material: dict[str, object] = {"contract": list(_assertion_contract(assertion))}
+        # Preserve existing comparison revisions for uniform routes. For mixed
+        # routes compare every observation in order, including withheld judgments.
+        if isinstance(
+            assertion.detail, (PublishedModelJudgeDetail, PublishedStructuredModelJudgeDetail)
+        ):
+            routes = [
+                detail.candidate_route_relation
+                for trial in trials
+                if isinstance(
+                    detail := trial.assertions[index].detail,
+                    (PublishedModelJudgeDetail, PublishedStructuredModelJudgeDetail),
+                )
+            ]
+            if len(set(routes)) > 1:
+                material["trial_routes"] = routes
+        return material
+
     return tuple(
         EvalResultAssertionIdentityV1(
             assertion_id=assertion.assertion_id,
             assertion_revision=assertion.assertion_revision,
             comparison_revision=_content_revision(
-                {"contract": list(_assertion_contract(assertion))},
+                comparison_contract(index, assertion),
                 "published assertion comparison contract",
             ),
         )
-        for assertion in ordered
+        for index, assertion in enumerate(ordered)
     )
 
 
@@ -519,7 +544,7 @@ def eval_result_projection(
                 case_revision=case.case_revision,
                 status=case.status,
                 score=case.score,
-                assertions=_assertion_identities(case.trials[0].assertions),
+                assertions=_assertion_identities(case.trials[0].assertions, trials=case.trials),
                 trial_diagnostic_codes=tuple(trial.code for trial in case.trials),
             )
             for case in run.cases

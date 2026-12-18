@@ -680,10 +680,18 @@ def model_judge_profile(target: ModelJudgeTarget) -> JudgeProfileIdentityV1:
 def _candidate_judge_route_relation(
     target: CorpusTarget,
     judge_profile: JudgeProfileIdentityV1,
+    *,
+    declared_only: bool = False,
 ) -> Literal["independent_model", "same_model"]:
     if type(target) is WorkflowEvalTarget:
         raise ValueError("Workflow judge relationships require retained execution routes.")
-    request_target = target.request_base.target
+    # Static registration precedes reader startup and a slot can require a binding.
+    # Only that initial, unresolved projection may use the manifest route.
+    request_target = (
+        target.request_base.target
+        if declared_only
+        else target.app.resolve_run_model_target(target.request_base)
+    )
     if request_target is None:
         manifest = target.app.describe()
         candidate = next(
@@ -695,6 +703,12 @@ def _candidate_judge_route_relation(
         candidate_route = (candidate.resolved_provider, candidate.model)
     else:
         candidate_route = (request_target.provider_name, request_target.model)
+    return _judge_route_relation(candidate_route, judge_profile)
+
+
+def _judge_route_relation(
+    candidate_route: tuple[str, str], judge_profile: JudgeProfileIdentityV1
+) -> Literal["independent_model", "same_model"]:
     return (
         "same_model"
         if candidate_route == (judge_profile.provider_name, judge_profile.model)
