@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,6 +15,8 @@ from tests.core.test_tool_completion import FinalTool
 import cayu.sessions._call_inspection as call_inspection
 from cayu import AgentSpec, CayuApp, Message, ResumeRequest, RunRequest
 from cayu.cli import main
+from cayu.cli._agent_session_reader import AgentSessionReader
+from cayu.cli._cloud_agent_api import CayuApiError
 from cayu.context import StructuredOutputSpec
 from cayu.evals.testing import ScriptedModelProvider, scripted_structured_output
 from cayu.events import Event, EventType
@@ -21,6 +25,7 @@ from cayu.server import ServerConfig, create_server
 from cayu.server.auth import BasicAuth
 from cayu.sessions.records import SessionIdentity
 from cayu.storage import SQLiteSessionStore
+from cayu.storage._sqlite_functions import _register_sqlite_functions
 from cayu.tools import AlwaysRequireApprovalToolPolicy
 
 _USAGE = {"input_tokens": 8, "output_tokens": 2, "total_tokens": 10}
@@ -283,6 +288,90 @@ def test_cloud_agent_reads_match_the_local_store(agent, capsys, argv) -> None:
     assert remote.get("calls") or remote.get("messages")
     if argv == ("usage", _SESSION):
         assert [call["finish_reason"] for call in remote["calls"]] == ["tool_calls", "stop"]
+
+
+def test_full_transcript_message_is_redacted_and_preserves_long_parts(agent, capsys):
+    database, _, seen = agent
+    text = "雪" * 30000 + " end"
+
+    async def append():
+        store = SQLiteSessionStore(database)
+        try:
+            await store.append_transcript_messages(
+                "sess_ledger",
+                [
+                    Message.text("user", text),
+                    Message.tool_call(
+                        tool_call_id="call-1",
+                        tool_name="lookup",
+                        arguments={"number": 42, "password": "placeholder"},
+                    ),
+                ],
+            )
+        finally:
+            await store.close()
+
+    asyncio.run(append())
+    preview = _json(
+        capsys, "transcript", "sess_ledger", "--sqlite", str(database), "--include-content", "65536"
+    )
+    first, second = preview["messages"]
+    assert first["content_truncated"]
+    local, remote = _both(
+        capsys, database, "transcript-message", "sess_ledger", str(first["index"])
+    )
+    assert seen[-1].url.path.endswith(f"/sessions/sess_ledger/transcript/{first['index']}")
+    for result in (local, remote):
+        assert result["content_truncated"] is False
+        assert result["content"][0]["text"] == text
+    local, remote = _both(
+        capsys, database, "transcript-message", "sess_ledger", str(second["index"])
+    )
+    for result in (local, remote):
+        assert "placeholder" not in json.dumps(result)
+        assert result["content"][0]["arguments"]["number"] == 42
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"index": 1},
+        {"content": [{"type": "text", "text": "partial", "truncated": True}]},
+        {"content_truncated": True},
+        {"content": [None]},
+        {"content": []},
+        {"content": [{"type": "text"}]},
+        {"content": [{"type": "text", "text": " "}]},
+    ],
+)
+def test_transcript_message_refuses_incomplete_responses(patch):
+    api = Mock()
+    api.get.return_value = {
+        "index": 0,
+        "role": "user",
+        "content": [{"type": "text", "text": "a complete answer"}],
+        **patch,
+    }
+    with pytest.raises(CayuApiError, match="invalid or incomplete"):
+        asyncio.run(AgentSessionReader(api).transcript_message(_SESSION, 0))
+
+
+def test_transcript_message_never_substitutes_the_next_retained_message(agent, capsys):
+    database, _, _ = agent
+    with sqlite3.connect(database) as connection:
+        _register_sqlite_functions(connection)
+        connection.execute(
+            "DELETE FROM cayu_transcript_messages WHERE session_id = ? AND session_order = 1",
+            (_SESSION,),
+        )
+    for source in (["--sqlite", str(database)], ["--application", "bug-hunter-agent"]):
+        for index in ("0", "999"):
+            assert main(["session", "transcript-message", _SESSION, index, *source, "--json"]) == 1
+            assert (
+                "Transcript message not found"
+                in json.loads(capsys.readouterr().out)["error"]["message"]
+            )
+        assert _json(capsys, "transcript-message", _SESSION, "1", *source)["index"] == 1
 
 
 def test_cloud_usage_pairs_reservations_on_the_agent_without_publishing_them(

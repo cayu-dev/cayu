@@ -512,6 +512,19 @@ def add_session_parser(subparsers: Any) -> None:
     )
     add_output_options(transcript_parser, formats=FORMAT_CHOICES)
 
+    message_parser = commands.add_parser(
+        "transcript-message",
+        help="Read one full redacted transcript message by absolute index.",
+        description=(
+            "Read one complete redacted message. Use the zero-based index shown by "
+            "`cayu session transcript`. A missing or removed message returns an error."
+        ),
+    )
+    message_parser.add_argument("session_id")
+    message_parser.add_argument("index", type=_nonnegative_int)
+    _add_target_options(message_parser)
+    add_output_options(message_parser, formats=FORMAT_CHOICES)
+
     output_parser = commands.add_parser(
         "output",
         help="Print a finished session's structured output.",
@@ -1460,6 +1473,21 @@ async def _run_session_command(
             return await _session_events(args, reader)
         if args.session_command == "transcript":
             return await _session_transcript(args, reader)
+        if args.session_command == "transcript-message":
+            entry = await reader.transcript_message(args.session_id, args.index)
+            _render_detail(
+                args.output_format,
+                {
+                    "schema_version": CLI_SCHEMA_VERSION,
+                    "session_id": args.session_id,
+                    "index": entry.index,
+                    "role": entry.role,
+                    "interaction_id": entry.interaction_id,
+                    "content": entry.content,
+                    "content_truncated": False,
+                },
+            )
+            return 0
         if args.session_command == "output":
             return await _session_output(args, reader)
         return 1

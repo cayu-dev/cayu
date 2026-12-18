@@ -541,6 +541,11 @@ cayu session transcript SESSION_ID --offset 0 --limit 100 --sizes
 cayu session transcript SESSION_ID --include-content 4096 --output json
 cayu session transcript SESSION_ID --interaction-id INTERACTION_ID
 
+# Read the full redacted content of one message using its transcript index.
+# Indices stay fixed after retention. A missing index gives an error.
+cayu session transcript-message SESSION_ID 1 --json
+cayu session transcript-message SESSION_ID 1 --application APP --output message.json
+
 # The structured output a finished session answered with.
 cayu session output SESSION_ID
 cayu session output SESSION_ID --interaction-id INTERACTION_ID --table

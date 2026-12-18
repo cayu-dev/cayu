@@ -464,6 +464,44 @@ class AgentSessionReader:
         total = body.get("total_messages")
         return TranscriptView(entries=entries, total_records=total if type(total) is int else 0)
 
+    async def transcript_message(self, session_id: str, index: int) -> TranscriptEntry:
+        path = _path("sessions", session_id, "transcript", str(index))
+        try:
+            body = self.api.get(path, resource="transcript message")
+        except CayuApiNotFound as exc:
+            if _SESSION_NOT_FOUND in str(exc):
+                raise ValueError(f"Session not found: {session_id}") from None
+            if "Transcript message not found" in str(exc):
+                raise ValueError(f"Transcript message not found at index {index}.") from None
+            raise _unsupported(path) from None
+        if not isinstance(body, dict) or body.get("content_truncated"):
+            raise CayuApiError("not_cayu", "The transcript message is invalid or incomplete.")
+        content = body.get("content")
+        role = body.get("role")
+        interaction_id = body.get("interaction_id")
+        if (
+            type(body.get("index")) is not int
+            or body["index"] != index
+            or not isinstance(role, str)
+            or (interaction_id is not None and not isinstance(interaction_id, str))
+            or not isinstance(content, list)
+            or not content
+            or any(
+                not isinstance(part, dict)
+                or not isinstance(part.get("type"), str)
+                or part.get("truncated")
+                or (
+                    part["type"] == "text"
+                    and (not isinstance(part.get("text"), str) or not part["text"].strip())
+                )
+                for part in content
+            )
+        ):
+            raise CayuApiError("not_cayu", "The transcript message is invalid or incomplete.")
+        return TranscriptEntry(
+            index=index, interaction_id=interaction_id, role=role, content=content
+        )
+
     async def close(self) -> None:
         self.api.close()
 

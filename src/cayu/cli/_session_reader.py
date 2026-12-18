@@ -18,6 +18,7 @@ from typing import Any, Protocol
 
 from cayu.budgets.pricing import PriceBook
 from cayu.budgets.usage import AggregateUsageMetrics
+from cayu.messages import _inspect_message_part
 from cayu.runtime._checkpoint_store import runtime_checkpoint_session_store
 from cayu.runtime._model_stage_inspection import inspect_model_stage
 from cayu.runtime.provider_operations import inspect_provider_operation
@@ -161,6 +162,8 @@ class SessionReader(Protocol):
     async def query_events(self, query: EventQuery) -> list[EventRecord]: ...
 
     async def query_transcript(self, query: TranscriptQuery) -> TranscriptView: ...
+
+    async def transcript_message(self, session_id: str, index: int) -> TranscriptEntry: ...
 
     async def event_chain(self, session_id: str, *, through_sequence: int | None) -> dict[str, Any]:
         """The `GET /api/sessions/{id}/chain` verification; raises like `require_session`."""
@@ -548,6 +551,20 @@ class StoreSessionReader:
                 for record in page.records
             ],
             total_records=page.total_records,
+        )
+
+    async def transcript_message(self, session_id: str, index: int) -> TranscriptEntry:
+        await self.require_session(session_id)
+        # A page offset counts surviving messages. An index keeps its original value.
+        window = await self.store.load_transcript_window(session_id, start_index=index, limit=1)
+        if not window.records or window.records[0].index != index:
+            raise ValueError(f"Transcript message not found at index {index}.")
+        record = window.records[0]
+        return TranscriptEntry(
+            index=record.index,
+            interaction_id=record.interaction_id,
+            role=str(record.message.role),
+            content=[_inspect_message_part(part) for part in record.message.content],
         )
 
     async def close(self) -> None:

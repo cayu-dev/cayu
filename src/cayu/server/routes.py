@@ -134,7 +134,7 @@ from cayu.knowledge.records import (
     KnowledgeVisibility,
 )
 from cayu.knowledge.search import KnowledgeListItem, encode_knowledge_list_cursor
-from cayu.messages import Message, MessageRole
+from cayu.messages import Message, MessageRole, _inspect_message_part
 from cayu.project_control_plane import ResolvedProjectControlPlaneContext
 from cayu.providers.retry_policy import RetryPolicy
 from cayu.runtime._binding_cleanup import is_containable_cleanup_error
@@ -3955,25 +3955,9 @@ TraceContextMetadata = Annotated[dict[str, Any], Depends(_trace_context_metadata
 
 
 def _serialize_message_part(cayu_app: Any, part: Any) -> dict[str, Any]:
+    payload = _inspect_message_part(part)
     if part.type == "peer_content":
-        # Server authentication is not current source/export read authority.
-        # Do not even serialize the payload or private append/permit identity.
-        return {"type": "peer_content", "disclosure": "withheld"}
-    excluded_fields = {
-        field_name
-        for field_name in ("model_step_id", "model_attempt_id", "tool_round_id")
-        if getattr(part, field_name, None) is None
-    }
-    if part.type == "provider_state":
-        # ProviderStatePart is private replay state. Its payload can contain
-        # signatures, encrypted reasoning blobs, and unknown future protocol
-        # extensions that are neither display data nor safe public evidence.
-        excluded_fields.add("state")
-    elif part.type == "thinking":
-        # The opaque round-trip state (Anthropic signatures / redacted blobs) is
-        # provider-internal and must not be exposed to transcript API consumers.
-        excluded_fields.add("provider_state")
-    payload = part.model_dump(mode="json", exclude=excluded_fields)
+        return payload
     return _redact_control_plane_values(
         cayu_app,
         payload,

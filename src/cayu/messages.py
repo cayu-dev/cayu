@@ -522,6 +522,30 @@ class PeerContentPart(BaseModel):
         return value
 
 
+def _inspect_message_part(part: Any) -> dict[str, Any]:
+    """Project a part for display before applying the caller's redaction policy."""
+
+    if part.type == "peer_content":
+        # Server authentication is not current source/export read authority.
+        # Do not even serialize the payload or private append/permit identity.
+        return {"type": "peer_content", "disclosure": "withheld"}
+    excluded_fields = {
+        field_name
+        for field_name in ("model_step_id", "model_attempt_id", "tool_round_id")
+        if getattr(part, field_name, None) is None
+    }
+    if part.type == "provider_state":
+        # ProviderStatePart is private replay state. Its payload can contain
+        # signatures, encrypted reasoning blobs, and unknown future protocol
+        # extensions that are neither display data nor safe public evidence.
+        excluded_fields.add("state")
+    elif part.type == "thinking":
+        # The opaque round-trip state (Anthropic signatures / redacted blobs) is
+        # provider-internal and must not be exposed to transcript API consumers.
+        excluded_fields.add("provider_state")
+    return part.model_dump(mode="json", exclude=excluded_fields)
+
+
 class _ValidatedContent(
     tuple[
         TextPart
