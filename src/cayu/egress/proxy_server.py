@@ -932,14 +932,14 @@ class TransparentEgressProxyServer:
                 return
             method, path, version = _parse_request_line(request_line)
             body = _read_body(tls, headers, stop=self._stop)
-            split = urlsplit(path)
+            target_path, target_query = _split_request_target(path)
             captured = CapturedRequest(
                 method=method,
                 host=host,
-                path=split.path or "/",
+                path=target_path,
                 protocol="https",
                 port=port,
-                query=split.query,
+                query=target_query,
                 headers=headers,
                 body=body,
             )
@@ -1421,6 +1421,22 @@ def _parse_request_line(request_line: bytes) -> tuple[str, str, str]:
     if malformed or not method or not target or version not in {"HTTP/1.0", "HTTP/1.1"}:
         raise _ProxyProtocolError("malformed_request_head", "Malformed request line.")
     return method, target, version
+
+
+def _split_request_target(target: str) -> tuple[str, str]:
+    """Return a request target's path and query.
+
+    An origin-form target (RFC 9112, section 3.2.1) is a path, so ``//`` at its
+    start is part of the path, as when an object key starts with ``/``. Parsing
+    it as a URL would read the first segment as an authority and drop it, and
+    the policy and the upstream would see a different path from the one sent.
+    """
+
+    if target.startswith("/"):
+        path, _, query = target.split("#", 1)[0].partition("?")
+        return path, query
+    split = urlsplit(target)
+    return split.path or "/", split.query
 
 
 def _read_body(

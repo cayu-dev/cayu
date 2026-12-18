@@ -46,6 +46,7 @@ from cayu.egress.proxy_server import (
     _read_head,
     _serialize_response,
     _serialize_response_head,
+    _split_request_target,
 )
 
 REAL_SECRET = "sk_test_51RealProxySwapSecret"
@@ -274,6 +275,7 @@ def _broker(
     upstream: Any,
     *,
     max_active_upstream_operations: int = 16,
+    allowed_endpoints: tuple[tuple[str, str], ...] = (("POST", "/v1/customers"),),
 ) -> tuple[TransparentEgressBroker, VirtualCredentialRegistry]:
     registry = VirtualCredentialRegistry()
     broker = TransparentEgressBroker(
@@ -283,7 +285,7 @@ def _broker(
             "stripe-example": HttpEgressPolicy(
                 name="stripe-example",
                 allowed_hosts=["api.stripe.com"],
-                allowed_endpoints=[("POST", "/v1/customers")],
+                allowed_endpoints=allowed_endpoints,
             )
         },
         upstream=upstream,
@@ -306,11 +308,14 @@ def _mint(registry: VirtualCredentialRegistry) -> Any:
 
 
 async def _run_through_proxy(
-    path: str, form: dict[str, str]
+    path: str,
+    form: dict[str, str],
+    *,
+    allowed_endpoints: tuple[tuple[str, str], ...] = (("POST", "/v1/customers"),),
 ) -> tuple[httpx.Response, _CapturingUpstream]:
     loop = asyncio.get_running_loop()
     upstream = _CapturingUpstream()
-    broker, registry = _broker(upstream)
+    broker, registry = _broker(upstream, allowed_endpoints=allowed_endpoints)
     grant = _mint(registry)
     server = TransparentEgressProxyServer(broker, loop=loop)
     port = await server.start()
@@ -352,6 +357,51 @@ def test_tls_interception_swaps_credential_and_captures_traffic() -> None:
     assert upstream.sent.headers["Authorization"] == f"Bearer {REAL_SECRET}"
     # The sandbox-facing response carries no real secret.
     assert REAL_SECRET not in response.text
+
+
+def test_origin_form_target_with_leading_double_slash_keeps_its_whole_path() -> None:
+    # An object key that starts with "/" puts "//" at the start of the target. It is a
+    # path, not an authority, so the policy and the upstream see every segment of it.
+    response, upstream = asyncio.run(
+        _run_through_proxy(
+            "//v1/customers?expand=x",
+            {"email": "a@b.co"},
+            allowed_endpoints=(("POST", "//v1/customers"),),
+        )
+    )
+
+    assert response.status_code == 200
+    assert upstream.sent is not None
+    assert upstream.sent.path == "//v1/customers"
+    assert upstream.sent.query == "expand=x"
+
+
+def test_leading_double_slash_target_cannot_borrow_an_allowed_path() -> None:
+    response, upstream = asyncio.run(
+        _run_through_proxy("//elsewhere/v1/customers", {"email": "a@b.co"})
+    )
+
+    assert response.status_code == 403
+    assert upstream.sent is None
+
+
+@pytest.mark.parametrize(
+    ("target", "path", "query"),
+    [
+        ("/v1/customers", "/v1/customers", ""),
+        ("/v1/customers?a=1&b=2", "/v1/customers", "a=1&b=2"),
+        ("//folder/report.txt", "//folder/report.txt", ""),
+        ("//folder/report.txt?x-id=GetObject", "//folder/report.txt", "x-id=GetObject"),
+        ("/a?b?c", "/a", "b?c"),
+        ("/a#fragment", "/a", ""),
+        ("https://api.stripe.com//v1/customers?a=1", "//v1/customers", "a=1"),
+        ("https://api.stripe.com", "/", ""),
+    ],
+)
+def test_request_target_split_reads_origin_form_as_a_path(
+    target: str, path: str, query: str
+) -> None:
+    assert _split_request_target(target) == (path, query)
 
 
 @pytest.mark.parametrize("failure", ["exception", "broker_timeout", "proxy_timeout"])
