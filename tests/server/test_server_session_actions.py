@@ -410,6 +410,56 @@ def test_tool_approval_endpoints_preserve_metadata() -> None:
     assert len(resolved_requests) == 1
 
 
+def test_staged_approval_recovery_conflicts_before_mutation_acceptance() -> None:
+    from tests.core.test_tool_round_continuation_backends import _PureRecordingTool, _runtime
+    from tests.runtime.runtime_recovery_support import FailingTerminalToolEventStore
+
+    store = FailingTerminalToolEventStore()
+    app, _, tool = _runtime(
+        store, "approve", dynamic=True, include_denied=False, tool_type=_PureRecordingTool
+    )
+    with TestClient(create_server(app, config=_LOCAL_SERVER_CONFIG)) as client:
+        paused = _sse_events(client, "/api/run", {"prompt": "run both"})
+        approval = next(e for e in paused if e["type"] == EventType.TOOL_CALL_APPROVAL_REQUESTED)
+        sid = approval["session_id"]
+        identity = {
+            "session_id": sid,
+            "approval_id": approval["payload"]["approval_id"],
+            "tool_round_id": approval["payload"]["tool_round_id"],
+            "tool_call_id": approval["payload"]["tool_call_id"],
+        }
+        resolution = {**identity, "decision": "approve"}
+        interrupted = _sse_events(client, "/api/tool-approvals/resolve", resolution)
+        assert interrupted[-1]["type"] == EventType.SESSION_INTERRUPTED
+        assert store.failed_terminal_once and len(tool.calls) == 2
+        session = client.portal.call(store.load, sid)
+        checkpoint = client.portal.call(store.load_checkpoint, sid)
+        events = client.portal.call(store.load_events, sid)
+        staged = checkpoint["pending_tool_round"]["staged_terminals"]
+        assert len(staged) == 2
+
+        response = client.post(
+            "/api/tool-approvals/recover",
+            headers={"Cayu-Mutation-ID": "staged-recovery"},
+            json={**identity, "outcome": "completed", "message": "replacement"},
+        )
+        assert response.status_code == 409, response.text
+        assert "already has a staged terminal result" in response.json()["detail"]
+        assert client.portal.call(store.load, sid) == session
+        assert client.portal.call(store.load_checkpoint, sid) == checkpoint
+        assert client.portal.call(store.load_events, sid) == events
+
+        retried = _sse_events(client, "/api/tool-approvals/resolve", resolution)
+        assert retried[-1]["type"] == EventType.SESSION_COMPLETED
+        assert len(tool.calls) == 2
+        published = client.portal.call(store.load_events, sid)
+        assert [
+            (e.id, e.payload["result"])
+            for e in published
+            if e.type is EventType.TOOL_CALL_COMPLETED
+        ] == [(s["event"]["id"], s["event"]["payload"]["result"]) for s in staged]
+
+
 def test_interrupt_session_endpoint_streams_interrupted_event() -> None:
     app = CayuApp()
     app.register_provider(OneShotProvider(), default=True)

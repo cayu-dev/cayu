@@ -18,6 +18,7 @@ from cayu.execution_profiles import (
     event_with_execution_profile_authority,
 )
 from cayu.execution_units import ToolRoundIdentity
+from cayu.observability.hooks import RuntimeHookPhase, _runtime_hook_supports_phase
 from cayu.runtime import _invocation_secrets as invocation_secrets
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _tool_execution as tool_execution
@@ -47,7 +48,7 @@ from cayu.sessions.records import Session
 from cayu.sessions.store import SessionStore
 from cayu.tools import _argument_publication as tool_argument_publication
 from cayu.tools._redaction import InvocationRedactorSnapshot
-from cayu.tools.base import ToolResult
+from cayu.tools.base import ToolEffect, ToolResult
 from cayu.tools.exposure import ResolvedToolExposureAuthority
 from cayu.tools.terminal_publication import ToolTerminalPublicationGovernor
 from cayu.vaults.redaction import SecretRedactor
@@ -258,25 +259,45 @@ class ToolRoundContinuation:
             return set()
 
         checkpoint = await self._session_store.load_checkpoint(self._session.id)
-        stages = staged_terminal_reader.checkpoint_staged_terminals(
+        _, owner = staged_terminal_reader._checkpoint_staged_terminal_owner(
             checkpoint,
             tool_round_identity=coordinator.tool_round_identity,
         )
+        stages = owner.staged_terminals
         if not stages:
             return set()
         staged_ids = {item.tool_call_id for item in stages}
+        # An approval stage can still say "pending" when no after-tool hook
+        # exists. Once all scopes are sealed, publication needs no lost hook
+        # redactor for these results. Keep effect and workspace recovery separate.
+        hook_free_approval = (
+            "approval_id" in self._pause_authority
+            and owner.assistant_publication is not None
+            and owner.assistant_publication.state == "ready"
+            and self._invocation_context is not None
+            and not any(
+                _runtime_hook_supports_phase(hook=item.hook, phase=RuntimeHookPhase.AFTER_TOOL_CALL)
+                for item in (
+                    *self._invocation_context.runtime_hooks,
+                    *self._registered_agent.runtime_hooks,
+                )
+            )
+        )
         for staged in stages:
             if staged.tool_call_id in recorded_ids or staged.hooks_state == "completed":
                 continue
-            if (
-                resume_undispatched_siblings
-                and staged.staged_at is not None
-                and staged.publication_started_at is None
-            ):
-                # The owned stage was never published or exposed to terminal
-                # hooks. With static scope, normal publication can still run
-                # those hooks once without replacing the accepted input result.
-                continue
+            if staged.staged_at is not None and staged.publication_started_at is None:
+                if resume_undispatched_siblings:
+                    # With static scope, normal publication can run the hooks once.
+                    continue
+                if hook_free_approval and staged.event.tool_name is not None:
+                    tool = self._registered_agent.executable_tool(staged.event.tool_name)
+                    if (
+                        tool is not None
+                        and tool.effect is not ToolEffect.EXTERNAL
+                        and not tool.workspace_mutation
+                    ):
+                        continue
             unavailable = tool_round_recovery.hook_scope_unavailable_recovery_event(staged.event)
             await self._session_store.transform_checkpoint(
                 self._session.id,

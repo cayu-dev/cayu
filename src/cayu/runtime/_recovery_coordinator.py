@@ -144,7 +144,11 @@ from cayu.runtime import _tool_execution as tool_execution
 from cayu.runtime import _tool_results as tool_results
 from cayu.runtime import _tool_round_recovery as tool_round_recovery
 from cayu.runtime import _transcript as transcript_helpers
-from cayu.runtime._approval_support import _pending_approval_and_round_for_atomic_claim
+from cayu.runtime._approval_support import (
+    _checkpoint_with_legacy_approval_round,
+    _pending_approval_and_round_for_atomic_claim,
+    _require_unstaged_approval_call,
+)
 from cayu.runtime._approved_tool_arguments import (
     admit_approved_tool_arguments,
     arguments_revision_payload,
@@ -516,37 +520,6 @@ def _environment_factory_resolution_error_payload(
 
 
 logger = logging.getLogger(__name__)
-
-
-def _checkpoint_with_legacy_approval_round(
-    checkpoint: dict[str, Any] | None,
-    *,
-    approval: PendingToolApproval,
-    redactor: SecretRedactor,
-    runtime_session: Session | None = None,
-) -> dict[str, Any] | None:
-    """Atomically upgrade an approval-only checkpoint at its exact claim."""
-
-    pending_round = pending_round_reader.pending_tool_round_from_checkpoint(
-        checkpoint,
-        redactor=redactor,
-        runtime_session=runtime_session,
-    )
-    if pending_round is not None:
-        return checkpoint
-    current_approval = pending_approval_reader.pending_approval_from_checkpoint(
-        checkpoint,
-        redactor=redactor,
-    )
-    if current_approval != approval:
-        raise RuntimeError("Pending tool approval changed before legacy round migration.")
-    copied = {} if checkpoint is None else copy_durable_record(checkpoint, "checkpoint")
-    copied[pending_rounds.PENDING_TOOL_ROUND_CHECKPOINT_KEY] = (
-        pending_approval_reader.planned_tool_round_from_pending_approval(approval).model_dump(
-            mode="json"
-        )
-    )
-    return copied
 
 
 def _approval_failure_identity(request: ToolApprovalRequest) -> ApprovalTaskFailureIdentity:
@@ -3118,6 +3091,12 @@ class RecoveryCoordinator:
                     current_intent,
                     approval=pending_approval,
                 )
+            if type(request) is ToolApprovalRecoveryRequest:
+                # Reject before interaction.resumed accepts the mutation. External
+                # calls must first go through the durable effect check under the fence.
+                tool = registered_agent.executable_tool(pending_tool_call.tool_name)
+                if tool is not None and tool.effect is not ToolEffect.EXTERNAL:
+                    _require_unstaged_approval_call(pending_round, request.tool_call_id)
             claimed_resolution_intent = current_intent
             return _checkpoint_with_legacy_approval_round(
                 checkpoint,
@@ -3162,7 +3141,7 @@ class RecoveryCoordinator:
             registered_environment=registered_environment,
             execution_profile_snapshot=execution_profile_snapshot,
             budget_policy=budget_policy_snapshot,
-            deferred_messages=pending_round.deferred_messages,
+            pending_round=pending_round,
             claimed_resolution_intent=claimed_resolution_intent,
             invocation_context=invocation_context,
         )
@@ -7043,7 +7022,7 @@ class RecoveryCoordinator:
         registered_environment: runtime_records.RegisteredEnvironment | None,
         execution_profile_snapshot: ActiveInvocationExecutionProfile,
         budget_policy: BudgetPolicy | None,
-        deferred_messages: list[Message],
+        pending_round: pending_rounds.PendingToolRound,
         claimed_resolution_intent: pending_approval_reader.ApprovalResolutionIntent | None,
         invocation_context: InvocationContext,
         participant_context: CollaborationAccessContext | None = None,
@@ -7088,6 +7067,7 @@ class RecoveryCoordinator:
                     tool_round_id=pending_approval.tool_round_id,
                     tool_call_id=pending_tool_call.tool_call_id,
                 )
+                _require_unstaged_approval_call(pending_round, pending_tool_call.tool_call_id)
                 recovered_result = approval_support.recovered_tool_result(request=request)
                 recovery_secret_resolution_scope = pending_approval.secret_resolution_scope
                 # The scope projection may replace the whole operator result, so
@@ -7481,7 +7461,7 @@ class RecoveryCoordinator:
                 execution_profile_snapshot=execution_profile_snapshot,
                 budget_policy=budget_policy,
                 invocation_context=environment.invocation_context,
-                deferred_messages=deferred_messages,
+                deferred_messages=pending_round.deferred_messages,
                 emit_resume_event=False,
                 enforce_expiry=False,
                 claimed_resolution_intent=claimed_resolution_intent,

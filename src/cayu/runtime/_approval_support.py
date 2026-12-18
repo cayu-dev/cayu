@@ -9,6 +9,7 @@ from cayu._command_diagnostics import COMMAND_DENIAL_HINTS
 from cayu._validation import (
     copy_durable_json_value,
     copy_durable_metadata,
+    copy_durable_record,
 )
 from cayu.approvals.tools import (
     PendingToolApproval,
@@ -1303,6 +1304,47 @@ def taint_labels_from_pending_tool_call(
     """Active taint labels persisted for this call, restored so the resumed tool is gated with the
     same taint the policy used before the pause."""
     return frozenset(pending_tool_call.active_taint_labels)
+
+
+def _require_unstaged_approval_call(
+    pending_round: pending_rounds.PendingToolRound, tool_call_id: str
+) -> None:
+    if any(staged.tool_call_id == tool_call_id for staged in pending_round.staged_terminals):
+        raise RuntimeError(
+            "Tool call already has a staged terminal result; "
+            "retry the exact original approval request."
+        )
+
+
+def _checkpoint_with_legacy_approval_round(
+    checkpoint: dict[str, Any] | None,
+    *,
+    approval: PendingToolApproval,
+    redactor: SecretRedactor,
+    runtime_session: Session | None = None,
+) -> dict[str, Any] | None:
+    """Atomically upgrade an approval-only checkpoint at its exact claim."""
+
+    pending_round = pending_round_reader.pending_tool_round_from_checkpoint(
+        checkpoint,
+        redactor=redactor,
+        runtime_session=runtime_session,
+    )
+    if pending_round is not None:
+        return checkpoint
+    current_approval = pending_approval_reader.pending_approval_from_checkpoint(
+        checkpoint,
+        redactor=redactor,
+    )
+    if current_approval != approval:
+        raise RuntimeError("Pending tool approval changed before legacy round migration.")
+    copied = {} if checkpoint is None else copy_durable_record(checkpoint, "checkpoint")
+    copied[pending_rounds.PENDING_TOOL_ROUND_CHECKPOINT_KEY] = (
+        pending_approval_reader.planned_tool_round_from_pending_approval(approval).model_dump(
+            mode="json"
+        )
+    )
+    return copied
 
 
 def _pending_approval_and_round_for_atomic_claim(
