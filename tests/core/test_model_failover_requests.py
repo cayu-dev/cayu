@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import warnings
 
 import pytest
@@ -114,12 +115,18 @@ def test_post_construction_mutation_is_rejected_before_serialization(
 
     request = model_type(**fields, failover=_policy())
     object.__setattr__(request.failover.fallbacks[0], "model", Hostile())
+    # Finalize what earlier tests in this worker left for the garbage collector, so
+    # their ResourceWarnings don't land in this block.
+    gc.collect()
     with warnings.catch_warnings(record=True) as recorded:
         warnings.simplefilter("always")
         with pytest.raises((TypeError, ValueError)) as failure:
             copier(request)
     assert canary not in str(failure.value) + repr(failure.value)
-    assert not recorded
+    assert all(canary not in str(warning.message) for warning in recorded)
+    # A collection during the block can still finalize another test's leftovers; only
+    # a warning the copy itself raised counts.
+    assert not [warning for warning in recorded if warning.category is not ResourceWarning]
     captured = capsys.readouterr()
     assert canary not in captured.out + captured.err + caplog.text
 
