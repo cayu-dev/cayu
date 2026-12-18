@@ -4208,7 +4208,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         request: TaskRetryCancellationReconciliationRequest,
     ) -> TaskRetrySettlementResult:
         request, request_sha256 = prepare_task_retry_cancellation_reconciliation(request)
-        from cayu.storage._postgres_task_graphs import lock_task_graphs
+        from cayu.storage._postgres_task_graphs import lock_task_graphs, register_retry_successor
 
         await self._ensure_ready()
         notification_sender_pid: int | None = None
@@ -4362,13 +4362,8 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                         events=_task_retry_events(durable_task, occurred_at=now),
                         committed_at=now,
                     )
-                    await self._record_task_transition(
-                        cur,
-                        task,
-                        durable_task,
-                        settled_execution=claimed_execution(task),
-                    )
-                    if receipt.successor is not None:
+                    successor = receipt.successor
+                    if successor is not None:
                         await cur.execute(
                             f"""
                             INSERT INTO cayu_tasks ({pg_support.TASK_COLUMNS})
@@ -4380,13 +4375,22 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                                 %s, %s, %s
                             )
                             """,
-                            pg_support.task_insert_values(receipt.successor),
+                            pg_support.task_insert_values(successor),
                         )
-                        await self._record_task_transition(cur, None, receipt.successor)
-                        if (
-                            receipt.successor.available_at is None
-                            or receipt.successor.available_at <= now
-                        ):
+                        await register_retry_successor(cur, durable_task, successor)
+                    await self._record_task_transition(
+                        cur,
+                        task,
+                        durable_task,
+                        settled_execution=claimed_execution(task),
+                    )
+                    if successor is not None:
+                        current_successor = await self._load_task(cur, successor.id)
+                        assert current_successor is not None
+                        await self._record_task_transition(
+                            cur, successor, current_successor, event_admission=True
+                        )
+                        if successor.available_at is None or successor.available_at <= now:
                             notification_sender_pid = (
                                 self._register_task_admission_notification_sender(conn)
                             )

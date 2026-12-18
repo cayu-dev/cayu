@@ -178,11 +178,13 @@ class StoreClaimedTrial:
     async def _renew_until_stopped(self) -> _TrialStop:
         loop = asyncio.get_running_loop()
         renewed_at = loop.time()
+        next_heartbeat = renewed_at + self._heartbeat_seconds
         while True:
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._stop.wait(), timeout=self._heartbeat_seconds)
+                await asyncio.wait_for(self._stop.wait(), timeout=next_heartbeat - loop.time())
             if self._stop.is_set():
                 return _TrialStop.STOPPING
+            started_at = loop.time()
             try:
                 observation = await self._store.heartbeat_run_trial(
                     self._claim,
@@ -195,10 +197,14 @@ class StoreClaimedTrial:
             except Exception:
                 # A store that fails for a moment may answer the next renewal;
                 # the claim is lost once its lease ran out without one.
-                if loop.time() - renewed_at >= self._lease_seconds:
+                now = loop.time()
+                if now - renewed_at >= self._lease_seconds:
                     return _TrialStop.CLAIM_LOST
+                next_heartbeat = now + min(self._poll_seconds, self._heartbeat_seconds)
                 continue
             renewed_at = loop.time()
+            # The store can extend the lease well before its reply reaches this worker.
+            next_heartbeat = started_at + self._heartbeat_seconds
             if observation.status is not EvalRunStatus.RUNNING:
                 return _TrialStop.CANCELLING
 

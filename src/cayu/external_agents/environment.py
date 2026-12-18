@@ -12,7 +12,7 @@ import shutil
 import struct
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, TypeVar
@@ -450,9 +450,10 @@ async def runner_agent_launch(
 
     # A short path under /tmp fits a Unix socket address and can be created in
     # the guest too.
-    with TemporaryDirectory(
-        prefix="cayu-agent-", dir="/tmp" if os.path.isdir("/tmp") else None
-    ) as directory:
+    with ExitStack() as setup:
+        directory = setup.enter_context(
+            TemporaryDirectory(prefix="cayu-agent-", dir="/tmp" if os.path.isdir("/tmp") else None)
+        )
         workdir = os.path.join(directory, "workspace")
         os.mkdir(workdir)
         socket_path = os.path.join(directory, "s")
@@ -479,7 +480,15 @@ async def runner_agent_launch(
         finally:
             from cayu.external_agents._cleanup import close_external_guest
 
-            await close_external_guest(close)
+            # An accepted start may still be setting up its workspace on a
+            # shared filesystem. Keep the directory through any cleanup retries.
+            launch_files = setup.pop_all()
+
+            async def finish() -> None:
+                await close()
+                launch_files.close()
+
+            await close_external_guest(finish)
 
 
 @asynccontextmanager

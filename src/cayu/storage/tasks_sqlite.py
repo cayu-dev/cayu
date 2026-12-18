@@ -6530,15 +6530,23 @@ class SQLiteTaskStore(TaskStore):
                         request,
                         "Task retry cancellation reconciliation lost its fenced transition.",
                     )
+                successor = receipt.successor
+                if successor is not None:
+                    from cayu.storage._sqlite_task_graphs import register_retry_successor
+
+                    self._insert_task_unlocked(successor)
+                    register_retry_successor(self, settled, successor)
                 self._record_task_transition_unlocked(
                     task,
                     settled,
                     settled_execution=claimed_execution(task),
                 )
-                successor = receipt.successor
                 if successor is not None:
-                    self._insert_task_unlocked(successor)
-                    self._record_task_transition_unlocked(None, successor)
+                    self._record_task_transition_unlocked(
+                        successor,
+                        self._require_task_unlocked(successor.id),
+                        event_admission=True,
+                    )
                 self._connection.execute(
                     "INSERT INTO cayu_task_retry_settlements "
                     "(task_id, idempotency_key, request_sha256, receipt_json, committed_at) "

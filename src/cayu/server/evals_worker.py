@@ -1246,12 +1246,13 @@ class EvalRunCoordinator:
             if self._stop_requested.is_set():
                 return _ClaimMonitorOutcome.STOPPING
             try:
-                if loop.time() >= next_heartbeat:
+                started_at = loop.time()
+                if started_at >= next_heartbeat:
                     record = await self._config.store.heartbeat_run_observation(
                         claim,
                         extend_seconds=self._config.lease_seconds,
                     )
-                    next_heartbeat = loop.time() + heartbeat_interval
+                    next_heartbeat = started_at + heartbeat_interval
                 else:
                     record = await self._config.store.load_run_observation(claim.run_id)
                     if (

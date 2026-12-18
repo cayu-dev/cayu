@@ -2745,6 +2745,49 @@ def test_postgres_task_retry_owner_lost_cancellation_reconciliation_and_late_wor
     asyncio.run(run())
 
 
+def test_postgres_lost_retry_descendant_keeps_successor_in_group(postgres_test_dsn):
+    from tests.core.test_task_group_quiescence import retry_group, schedule_retry
+
+    from cayu.tasks import retry_lost_task_attempt
+
+    async def ops(store):
+        app = CayuApp(task_store=store, enable_logging=False)
+        try:
+            await retry_group(app)
+            root = await store.claim_task("first", TaskQuery(type="b"))
+            retry = await schedule_retry(store, root, "first-failure")
+            child = await store.claim_task("second", TaskQuery(type="b"))
+            assert child.id == retry.successor.id and child.graph_id is None
+            await store.mark_claimed_task_execution_started(
+                child.id, "second", claim_generation=child.claim_generation
+            )
+            async with store._connection() as conn:
+                await conn.execute(
+                    "UPDATE cayu_tasks SET lease_expires_at = clock_timestamp() WHERE id = %s",
+                    (child.id,),
+                )
+            await store.reclaim_expired()
+            lost = await store.load_task(child.id)
+            assert lost.status_reason == "retry_cancellation_requested"
+            settlement = await retry_lost_task_attempt(
+                store,
+                lost,
+                validator_id="single-worker",
+                validator_version="1",
+                evidence_id="second-stopped",
+            )
+            assert settlement.successor is not None
+            successor_id = settlement.successor.id
+            assert (await store.load_task(successor_id)).status is TaskStatus.PENDING
+            await store.complete_task("a", {"won": True})
+            assert (await store.load_task(successor_id)).status is TaskStatus.CANCELLED
+            assert (await store.load_task("finalize")).status is TaskStatus.PENDING
+        finally:
+            await app.aclose()
+
+    _run(postgres_test_dsn, ops)
+
+
 def test_postgres_task_retry_worker_identity_bound_precedes_claim(postgres_dsn) -> None:
     async def run() -> None:
         await _truncate(postgres_dsn)
