@@ -7,13 +7,16 @@ import unicodedata
 from collections.abc import Iterator
 from datetime import datetime
 from fractions import Fraction
+from math import ceil, floor
 from typing import Annotated, Any, Literal, Self, cast
 
 from pydantic import (
     AfterValidator,
     BeforeValidator,
     Field,
+    StrictInt,
     StrictStr,
+    TypeAdapter,
     field_validator,
     model_validator,
 )
@@ -37,6 +40,13 @@ from cayu.evals.corpus import (
     _SchemaV1PortableModel,
 )
 
+_BUILTIN_UNITS = {
+    "correctness": "fraction",
+    "cost": "money_per_verified_completion",
+    "time": "seconds_per_verified_completion",
+    "attention": "requests_per_verified_completion",
+}
+
 
 def _entries(value: object, name: str) -> list[Any] | tuple[Any, ...]:
     entries = _ordered_sequence_input(value, name)
@@ -45,9 +55,16 @@ def _entries(value: object, name: str) -> list[Any] | tuple[Any, ...]:
     return entries
 
 
+# One numeric contract for the Python models and raw integer tokens. Exact
+# decimal strings and the reduced fractions in reports do not use JSON numbers.
+_Integer = Annotated[StrictInt, Field(ge=-MAX_PORTABLE_JSON_INTEGER, le=MAX_PORTABLE_JSON_INTEGER)]
+_read_integer = TypeAdapter(_Integer).validate_python
+_Natural = Annotated[_Integer, Field(ge=0)]
+
+
 def _exact(value: object) -> str:
-    if type(value) is int and abs(value) <= MAX_PORTABLE_JSON_INTEGER:
-        return str(value)
+    if type(value) is int:
+        return str(_read_integer(value))
     if isinstance(value, str) and value != "-0":
         _canonical_decimal_text(value.removeprefix("-"), "value")
         return value
@@ -94,7 +111,7 @@ def _id_key(value: str) -> str:
 
 
 def _metric_id(value: str) -> str:
-    if value in {"correctness", "cost", "time", "attention"}:
+    if value in _BUILTIN_UNITS:
         raise PydanticCustomError(
             "metric_id_reserved", "These four built-in IDs are reserved. Use a custom. ID."
         )
@@ -191,7 +208,19 @@ class MetricRatioV1(_PortableModel):
         return self
 
 
-MetricReducerV1 = Annotated[MetricMeanV1 | MetricRatioV1, Field(discriminator="kind")]
+class MetricCountV1(_PortableModel):
+    """One indicator per member of an independently closed, fixed population."""
+
+    kind: Literal["count"]
+    contribution: _Id
+    population_id: _Id
+    exposure_revision: _Id
+    exposure: _Integer = Field(gt=0)
+
+
+MetricReducerV1 = Annotated[
+    MetricMeanV1 | MetricRatioV1 | MetricCountV1, Field(discriminator="kind")
+]
 
 
 class MetricSampleBaselineV1(_PortableModel):
@@ -352,14 +381,30 @@ def _term_problems(data: dict[str, Any]) -> Iterator[tuple[str, str]]:
             unit = None
     if isinstance(unit, str) and (unit == "money") != (data.get("currency") is not None):
         yield "currency", "Give one uppercase currency code only for money."
+    target_fix = "Choose a target inside the domain."
+    gain_fix = "Choose a positive attainable gain."
+    reducer = _table(data.get("reducer"))
+    if reducer.get("kind") == "count":
+        try:
+            exposure = _read_integer(reducer.get("exposure"))
+        except ValueError:
+            exposure = 0  # The schema reports invalid exposure separately.
+        if exposure > 0:
+            first = max(0, ceil(low)) if low is not None else 0
+            last = min(exposure, floor(high)) if high is not None else exposure
+            low, high = Fraction(first), Fraction(last)
+            if first >= last:
+                yield "domain", "Include at least two whole counts from zero through exposure."
+            target_fix = "Choose a target between the lowest and highest whole counts allowed by the domain and exposure."
+            gain_fix = "Choose a positive gain below the span of whole counts allowed by the domain and exposure."
     if target is not None and (
         (low is not None and target < low) or (high is not None and target > high)
     ):
-        yield "target", "Choose a target inside the domain."
+        yield "target", target_fix
     if gain is not None and (
         gain <= 0 or (low is not None and high is not None and gain >= high - low)
     ):
-        yield "minimum_gain", "Choose a positive attainable gain."
+        yield "minimum_gain", gain_fix
     decision = _table(data.get("decision"))
     if decision.get("missing_evidence") == "worst_case" and domain:
         for bound in ("min", "max"):

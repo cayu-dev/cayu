@@ -63,6 +63,7 @@ def test_all_declaration_fields_are_classified_for_output_protection():
             metrics.direction metrics.display_name metrics.domain.max metrics.domain.min
             metrics.id metrics.meaning metrics.minimum_gain metrics.population.completion
             metrics.population.eligible metrics.population.failure metrics.population.unit_id
+            metrics.reducer.exposure metrics.reducer.exposure_revision metrics.reducer.population_id
             metrics.reducer.basis metrics.reducer.contribution metrics.reducer.denominator
             metrics.reducer.kind metrics.reducer.numerator metrics.source.binding
             metrics.source.check metrics.source.connection metrics.source.event_id

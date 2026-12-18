@@ -52,6 +52,9 @@ _EXAMPLES = {
     "failure": '"A verified absence counts as a miss."',
     "reducer": '{ kind = "mean", contribution = "score" }',
     "reducer.kind": '"mean"',
+    "population_id": '"panel"',
+    "exposure_revision": '"v1"',
+    "exposure": "100",
     "contribution": '"score"',
     "basis": '"binary_per_unit"',
     "stratum_field": '"category"',
@@ -86,7 +89,7 @@ _EXAMPLES = {
 _VARIANTS = {
     "source": ("named_check", "host_scorer", "connection"),
     "baseline": ("sample", "release_window"),
-    "reducer": ("mean", "ratio_of_sums"),
+    "reducer": ("mean", "ratio_of_sums", "count"),
 }
 # Expand an absent table so a single edit can supply all its required leaves.
 _REQUIRED = {
@@ -145,7 +148,7 @@ def _issue(
         fix = {
             "source": "Choose named_check with check, host_scorer with scorer, or connection with check, connection, resource, observed_field and event_id.",
             "baseline": "Choose sample with a sample ID, or release_window with release, start and end.",
-            "reducer": "Choose mean with contribution, or ratio_of_sums with basis, numerator and denominator. Count is not supported yet.",
+            "reducer": "Choose mean with contribution, or ratio_of_sums with basis, numerator and denominator. For count give contribution, population_id, exposure_revision and exposure.",
         }[key.split(".")[0]]
     if code == "metric_field_unknown":
         example = (

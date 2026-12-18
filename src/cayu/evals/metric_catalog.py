@@ -7,7 +7,7 @@ from typing import Any, Literal
 from pydantic import Field
 
 from cayu.evals.corpus import _content_revision, _PortableModel, _SchemaV1PortableModel
-from cayu.evals.metrics import CustomMetricV1, metric_measurement_fingerprint
+from cayu.evals.metrics import _BUILTIN_UNITS, CustomMetricV1, metric_measurement_fingerprint
 from cayu.evals.objectives import ProjectImprovementDeclaration, ProjectObjectivesV1
 
 
@@ -77,27 +77,27 @@ def project_metric_catalog(declaration: ProjectImprovementDeclaration) -> Metric
         BuiltinMetricRowV1(
             id="correctness",
             direction="maximize",
-            unit="fraction",
+            unit=_BUILTIN_UNITS["correctness"],
             suite_floor=True,
             target=document.correctness_target if document else None,
         ),
         BuiltinMetricRowV1(
             id="cost",
             direction="minimize",
-            unit="money_per_verified_completion",
+            unit=_BUILTIN_UNITS["cost"],
             currency=cost.currency if cost else None,
             target=cost.amount if cost else None,
         ),
         BuiltinMetricRowV1(
             id="time",
             direction="minimize",
-            unit="seconds_per_verified_completion",
+            unit=_BUILTIN_UNITS["time"],
             target=targets.seconds_per_verified_completion,
         ),
         BuiltinMetricRowV1(
             id="attention",
             direction="minimize",
-            unit="requests_per_verified_completion",
+            unit=_BUILTIN_UNITS["attention"],
             target=targets.human_attention_requests_per_verified_completion,
         ),
     ]

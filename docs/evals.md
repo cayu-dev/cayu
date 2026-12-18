@@ -844,8 +844,15 @@ put credentials, connection URLs or executable callbacks in a declaration.
   `numerator` and `denominator` fields and a required `basis`. Choose
   `binary_per_unit` for a 0 or 1 numerator and a denominator of 1 per eligible
   unit. Choose `general` for other contributions. Divide the sums. A zero total
-  denominator means unmeasured. A raw `count` needs a fixed exposure rule and
-  is not supported yet.
+  denominator means unmeasured.
+- Use `count` for one 0 or 1 `contribution` per eligible unit. Supply a
+  `population_id`, an `exposure_revision` and a positive integer `exposure`.
+  All three must match the independent intake closure. A missing grade leaves
+  the count incomplete. A fully recorded population with no hits measures zero.
+  Intersect the domain with the whole counts from zero through exposure.
+  The target must lie between the lowest and highest remaining counts. The
+  minimum gain must be strictly less than their difference. For an exposure
+  of ten, a target of ninety and a minimum gain of ten both fail validation.
 - Name the source binding, revision, reference revision, declared eval target,
   independent trial and live observers and input fields. The immutable source
   `revision` covers field schema, unit identity, eligibility, closure and stratum
@@ -883,6 +890,309 @@ the file and declaration fingerprints. With a pointer, pass `metrics=document`
 to `project_improvement_fingerprint(config, objectives, metrics=document)`.
 The declaration includes the path and canonical metrics fingerprint. Actual
 grants, observed evidence and execution artifacts are outside these terms.
+
+#### Replay metric evidence locally
+
+The Python types in `cayu.evals` separate admission, observation and scoring.
+Keep samples restricted. They contain work IDs, group assignments, source
+events, private fields and recorded grades. Share only `MetricAggregateV1`.
+Its `local_unverified` provenance means only the issuing host can authenticate
+the source, the assignments and the completeness of capture. A digest checks
+consistency. It grants no authority.
+
+1. Freeze a `MetricContextV1` with the definition, subject, scope, observer,
+   field types and execution revisions. Record `MetricIntakeV1` rows before
+   seeing outcomes. Bind their independent count and
+   `metric_intake_fingerprint(context, roster)` in the manifest closure.
+   A null closure leaves coverage unknown and cannot support a count.
+2. Use `MetricEvidenceV1.capture` for each admitted unit. A live window admits
+   work at or after its start and before its end. Delayed events keep the
+   original assignment through closure. A trial retry keeps its scheduled ID.
+   A fresh event ID, correction or cursor cannot create a new unit.
+3. Pass a resolved scorer to `score_metric_unit`. It receives the definition and
+   frozen envelope. For a custom source the observed view must match the declared
+   fields exactly. Use text for identity and assignment fields, a JSON boolean
+   for a flag, a portable integer for an integer and canonical decimal text for
+   a decimal. A confirmed absence can be graded. A recorder gap stays missing.
+4. Build `MetricSampleV1.create(manifest, contributions)` and call
+   `reduce_metric(sample)`. Identical records replay once. Conflicting grades
+   stop reduction. For example, one correct first answer, one verified miss
+   and one lost recording give an observed rate of 1/2 and coverage of 2/3.
+   The result remains incomplete. Both trial and live observers must reproduce
+   these contributions on the same fixture. Real adapter parity requires a host.
+
+Use `metric_sample_to_json` for canonical UTF-8 bytes and
+`metric_sample_from_json` or `load_metric_sample` for strict replay.
+For samples, grades, observations and aggregates, `model_validate_json` and
+the legacy `parse_raw` and `parse_file` methods use this same strict decoder.
+For strict replay, pass the original UTF-8 bytes through these readers at
+every interchange boundary. Parser options cannot relax their checks.
+
+The schema guard flags implicit JSON and string validation in ordinary
+Pydantic adapters and enclosing models. A custom constructor on a subclass
+or enclosing model can switch validation to Python mode even when it only
+forwards arguments. By then duplicate keys and padding may already be gone.
+Treat custom constructors, dictionaries, Python-mode adapters and direct
+batches as trusted Python input.
+
+Both raw and normalized records must fit in 8 MiB. Each inline view must fit
+in 10 MiB. For a larger batch, pass validated contributions directly to
+`reduce_metric(contributions, manifest=manifest)`. Replay never runs a scorer.
+Use the numerator and denominator strings for exact arithmetic. A null decimal
+means the fraction has no terminating decimal expansion. File input requires
+a readable regular file. A symbolic link to one is allowed.
+
+Use the first applicable status in this order.
+
+| Status | Condition |
+| --- | --- |
+| `unknown_coverage` | No independent closure establishes coverage. |
+| `no_eligible_work` | The closed roster is empty. |
+| `incomplete` | At least one eligible unit lacks a grade. |
+| `zero_denominator` | The total denominator is zero. |
+| `outside_metric_domain` | The complete result lies outside the declared bounds. |
+| `measured` | The complete result lies within the declared bounds. |
+
+A partial value can lie outside the domain. Its status still tells the host
+whether coverage is unknown or grades are missing. Keep the exact totals,
+missing counts and coverage for investigation. A mean contribution outside
+the unit domain fails before reduction. For correctness, the denominator
+total counts every eligible unit, including units waiting for verification.
+
+Recompute the aggregate from the recorded sample before any comparison or
+decision. Verify the source and closure independently. The aggregate checks its value against the totals and its coverage
+against the counts. Its proof digest identifies the sample. The aggregate
+itself has no digest and carries no domain to verify a supplied domain status.
+
+The built-ins use `MetricBuiltinV1` and a recorded `MetricOutcomeV1`.
+Cost, time and attention include failed attempts and divide by independently
+verified completions. Record cost in microunits and elapsed time in milliseconds.
+Deduplicate requests by ID, including mandatory requests. A simulated request
+has no witnessed waiting time. Human corrections and review coverage stay
+separate from correctness. Missing verification withholds the value.
+
+##### Record a first answer
+
+Save the first-answer TOML above as `metrics.toml`. This example records one
+question whose reference is “42 kg”, then measures the cost of the same work.
+The example reuses a placeholder digest. In a real run, supply each revision
+and proof from its own source and verify the roster independently of the
+observations. Use UTC whole seconds (`YYYY-MM-DDTHH:MM:SSZ`) for timestamps
+and `sha256:` followed by 64 lowercase hexadecimal digits for digests.
+
+```python
+from pathlib import Path
+
+import cayu.evals as evals
+
+metric = evals.project_metrics_from_toml(
+    Path("metrics.toml").read_text(encoding="utf-8")
+).metrics[0]
+rev = "sha256:" + "a" * 64
+start = "2026-01-01T00:00:00Z"
+end = "2026-01-02T00:00:00Z"
+row = evals.MetricIntakeV1(
+    work_id="work", unit_id="question-one", group_id="question-one",
+    stratum="all", intake_at=start, proof=rev,
+)
+
+
+def measure(definition, fields, *, view, outcome, scorer=None):
+    context = evals.MetricContextV1(
+        definition=definition, fields=fields,
+        subject=dict(organization="org", agent="agent", release="release",
+                     store_generation="store"),
+        scope=dict(kind="live", serving_scope="service", start=start, end=end),
+        source_namespace="service", observer="live-observer",
+        observer_revision=rev, scorer_revision=rev, judgment_revision=rev,
+        reducer_revision=rev, mapping_revision=rev, dependency_revision=rev,
+        grant_revision=rev, dataset_revision=rev,
+    )
+    closure = dict(
+        population_id="questions", exposure_revision="v1", count=1,
+        roster_digest=evals.metric_intake_fingerprint(context, [row]), proof=rev,
+    )
+    event = evals.MetricEvidenceV1.capture(
+        context, row, state="observed", source_event_id="first",
+        occurred_at="2026-01-01T00:00:12Z", provenance=rev,
+        view=view, outcome=outcome,
+    )
+    grade = evals.score_metric_unit(
+        context, row, event, scorer=scorer, judgment_revision=context.judgment_revision,
+    )
+    manifest = evals.MetricManifestV1(
+        sample_id=definition.id, purpose="measurement", context=context,
+        roster=[row], closure=closure, closed_at=end, cursor="after-first",
+        spend=dict(currency="USD", workload="0.3", grading="0", observation="0"),
+    )
+    return evals.reduce_metric(evals.MetricSampleV1.create(manifest, [grade]))
+
+
+def check_first(definition, event):
+    correct = event.view["proposal"] == "42 kg"
+    return dict(
+        kind="ratio_of_sums",
+        numerator=dict(name=definition.reducer.numerator, value=int(correct)),
+        denominator=dict(name=definition.reducer.denominator, value=1),
+    )
+
+
+ready = measure(
+    metric, {"question": "text", "closed": "boolean", "proposal": "text"},
+    view=dict(question=row.unit_id, closed=True, proposal="42 kg"),
+    outcome=None, scorer=check_first,
+)
+cost = measure(
+    evals.MetricBuiltinV1(
+        id="cost", currency="USD", boundary_revision=rev,
+        price_revision=rev, verifier_revision=rev,
+    ),
+    {}, view=None,
+    outcome=dict(
+        verdict="correct", review="unreviewed", requests=[],
+        attempts=[dict(id="attempt", cost_micros=300000, currency="USD", elapsed_ms=12000)],
+    ),
+)
+assert ready.value.decimal == "1" and cost.value.decimal == "0.3"
+```
+
+##### Intake and replay rules
+
+Each index belongs to one admitted subject, scope, metric measurement and
+source namespace. The host sets `source_namespace` to the resolved identity
+of the pinned resource. Pinning another resource changes the namespace.
+Rotating the grant leaves it unchanged. Grants and work IDs remain in the
+audit record. Windows and cursors only select observations.
+
+Each observation carries one `capture_revision` digest. Its `capture_terms`
+record holds the measurement fingerprint (`definition`), the fingerprint of
+field names and types (`fields`), the observer and its revision, and the
+mapping, dependency and dataset revisions. Replay checks the digest and
+identifies a changed term without displaying its value. A changed measurement
+requires new evidence, as does a change to how the observation was captured.
+
+A target, display name, minimum gain, baseline or decision edit preserves
+the capture. So do a grant rotation, a new reducer revision and a change of
+window bounds. Intake must still fit the window and the declared assignments.
+Pin measurement and scorer semantics independently of decision settings.
+The custom observer must match the source for that scope. Recompute the
+roster fingerprint for the new context and rebuild the sample with the
+updated manifest and the original contributions.
+The sample digest covers the full manifest. Source ownership, scorer and
+judgment checks still apply.
+
+| Identity within the index | Trial | Live |
+| --- | --- | --- |
+| Named check, host scorer or built-in unit | Scheduled ID and unit ID | Work ID and unit ID |
+| Connection unit | Scheduled ID and immutable source unit | Immutable source unit |
+| Observed event | Scheduled ID and source event ID | Source event ID across all work |
+| Attempt or request ownership | Scheduled ID and receipt ID | Receipt ID |
+| Independent group | Declared independent field and group ID | Same |
+| Stratum | Assignment field and stratum ID, or the sole stratum | Same |
+
+Replaying an identical admission counts once. Changing the row under the
+same unit key fails with `duplicate_admission`. Count distinct admissions in
+the independent closure.
+One schedule can contain multiple units. Within an arm, each scheduled ID
+corresponds to one case and repeat index and vice versa. Two schedules of
+the same question are two repeats of one group. The report counts both in
+`repeated_trials`. A case with a single schedule contributes zero repeats.
+Across arms, pair by case key, repeat index and unit ID. Require equal
+conditions digests. Scheduled IDs can differ between arms.
+
+Each case and unit keeps its group and stratum across repeats. Each group
+belongs to one stratum. When two roles name the same input field, they must
+agree even if no answer was recorded. Contradictions fail at intake with
+`assignment_mismatch`. For a connection, the observed event must also match
+the declared event field. A second unit citing that event fails with
+`event_reused`. Gaps and confirmed absences have no event. Their placeholder
+event IDs normalize to null.
+
+Within a sample, a receipt ID always names the same attempt or request,
+even across schedules. Changing the kind, amount, duration or any other
+receipt field fails with `evidence_conflict`. Record all attempts and requests
+for one unit together, including failed attempts. An `unverified` verdict
+is part of the recorded outcome. A later verified outcome cannot replace it.
+
+Pin one `judgment_revision` in the context. A different revision requires a
+separate sample. Qualification evidence with several judgments of a frozen
+output needs a separate format. Within a sample keep one grade per unit.
+A recorded observation or confirmed absence fills a recorder gap in either
+delivery order. Before comparing grades, check that all records other than
+gaps share one evidence digest per unit. Any dispute stops the whole sample.
+Arrival order never selects an answer.
+A grade can replace an unavailable result for that exact evidence. Changing
+the first answer, replacing a confirmed absence or giving two different grades
+fails with `evidence_conflict`. For two unavailable results that meet these
+rules, prefer the first applicable reason in this order.
+
+1. `unverified`
+2. `missing_reference`
+3. `scorer_unavailable`
+4. `infrastructure_failure`
+5. `recorder_gap`
+
+Break a tie by the lexicographically smaller score digest. Validate every
+record before selecting the result.
+
+Declaration prose includes the display name, meaning, eligibility and failure
+description. IDs, revisions, field names and cursors follow their own syntax.
+Recorded text in the evidence view is content. Preserve tabs, line breaks and
+Unicode spelling verbatim under the durable JSON rules. Only the scorer decides
+whether the answer has the required format. JSON integers range from
+−9007199254740991 through 9007199254740991. Counts are nonnegative and exposure
+is positive. Exact decimal text and rational output strings retain their digits.
+
+##### Evidence refusals
+
+Catch `MetricEvidenceError` at capture, scoring, loading and reduction.
+Its `code`, `field`, `message` and `fix` are safe to display. Paths use schema
+names and zero-based array positions. A map is identified by its field,
+never by a private key. `$` denotes the whole input. A digest mismatch
+identifies the failed check. A digest cannot reveal which original value
+changed. For example, `unmatched_evidence` cannot distinguish a changed
+subject from a changed namespace using only the unit key.
+
+Keep `unit_ids` and `admission_keys` restricted with the sample. Reconciliation
+reports all disputes in the failing phase, first observations and receipts,
+then grades. Both lists are sorted and deduplicated independently. Match each
+admission key to the observation’s `deduplication_key` to distinguish repeats
+that share a unit ID. Neither list appears in the printable diagnosis.
+
+| Code | What the host should do |
+| --- | --- |
+| `text_required` | Supply a JSON string. |
+| `integer_required` | Supply an unquoted portable integer. |
+| `boolean_required` | Supply true or false without quotes. |
+| `object_required` | Supply a record with named fields. |
+| `invalid_choice` | Select a declared kind or allowed literal. |
+| `invalid_text` | Remove NUL and lone surrogate characters. |
+| `invalid_range` | Check the permitted range or length. |
+| `field_required` | Supply the field in the indicated record. |
+| `unknown_field` | Remove undeclared keys from this record. |
+| `invalid_field` | Check its type, format and permitted values. |
+| `invalid_number` | Use a portable integer or canonical decimal text for amounts. |
+| `implicit_decoding` | Pass the original JSON to the record's `model_validate_json` method. |
+| `invalid_json` | Provide one bounded UTF-8 object with unique keys. |
+| `sample_too_large` | Use reduce_metric with validated contributions and their manifest. |
+| `sample_file_invalid` | Choose a readable regular file. |
+| `digest_mismatch` | Recover the original record from the trusted capture. |
+| `closure_mismatch` | Check the independent count, exposure and roster digest. |
+| `assignment_mismatch` | Check scope, dates, schedule, group and stratum against the roster. |
+| `duplicate_admission` | Restore the original admission for this unit. |
+| `unknown_stratum` | Use a stratum from the metric decision. |
+| `capture_mismatch` | Restore the recorded term or capture again. |
+| `measurement_mismatch` | Use the original measurement, source and admission. |
+| `judgment_mismatch` | Put grades from each revision in a separate sample. |
+| `unmatched_evidence` | Check the admission and closing time. |
+| `event_before_intake` | Check the event time against the intake time. |
+| `event_reused` | Check event ownership within the schedule or live scope. |
+| `evidence_conflict` | Reconcile observations, receipts and grades for the disputed units. |
+| `invalid_metric_view` | Supply exactly the declared fields and types. |
+| `invalid_metric_result` | Check the result kind, terms, values and missing reason. |
+| `outside_metric_domain` | Check the contribution against the declared bounds. |
+| `scorer_failed` | Repair the scorer and grade the same observation again. |
+| `inconsistent_aggregate` | Reduce the original sample again. |
 
 #### Metric diagnostics
 

@@ -452,7 +452,7 @@ def test_metric_contract_and_specific_remedies():
         ('"custom.first_ready"', '"time"', "id", "reserved"),
         ('"custom.first_ready"', '"first_ready"', "id", "custom."),
         ('"custom.first_ready"', '"custom.a..b"', "id", "segment"),
-        ('"ratio_of_sums"', '"count"', "reducer.kind", "not supported yet"),
+        ('"ratio_of_sums"', '"sum"', "reducer.kind", "exposure_revision"),
         ('"binary_per_unit"', '"unknown"', "reducer.basis", "binary_per_unit"),
         ('{ kind = "sample", sample = "reviewed-panel" }', "123", "baseline", "table"),
         ('"maximize"', '"other"', "direction", "minimize"),
