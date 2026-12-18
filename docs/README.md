@@ -9,7 +9,7 @@ authoritative only where a maintained guide points to the implementation or the
 
 ## Find the execution path
 
-- **Run untrusted code / choose a sandbox:** [Docker locally, Lambda MicroVM in the cloud](execution-capabilities.md#choose-a-sandbox-and-restrict-network-access), including the shared-kernel caveat and host compatibility table.
+- **Run untrusted code / choose a sandbox:** [Docker locally, a Cayu Cloud sandbox with agent broker egress when hosted on Cayu Cloud, Lambda MicroVM in your own AWS account](execution-capabilities.md#choose-a-sandbox-and-restrict-network-access), including the shared-kernel caveat and host compatibility table.
 - **Restrict network access / keep secrets out of commands:** [virtual egress (`cayu[egress]`)](virtual-egress.md), with deny-by-default policy and package-index allowlists.
 - **Understand the names:** [glossary](glossary.md).
 
@@ -27,7 +27,7 @@ authoritative only where a maintained guide points to the implementation or the
 - [Keeping kept knowledge true](../src/cayu/guides/knowledge-upkeep.md) (`cayu guide knowledge-upkeep`): what entries rest on, checks, flags and rejected work
 - [External agents source pointer](external-agents.md): redirects to the packaged guide
 - [External agents](../src/cayu/guides/external-agents.md) (`cayu guide external-agents`): Claude Code and Codex runs as Cayu sessions, with tokens, cost, deadlines and secret scrubbing
-- [Running untrusted code](../src/cayu/guides/untrusted-code.md) (`cayu guide untrusted-code`): hardened Docker with allowlisted egress locally, Lambda MicroVM in production
+- [Running untrusted code](../src/cayu/guides/untrusted-code.md) (`cayu guide untrusted-code`): hardened Docker with allowlisted egress locally, a Cayu Cloud sandbox when hosted on Cayu Cloud
 - [Cayu Cloud from the command line](../src/cayu/guides/coding-agents/cayu/skills/cayu-cloud/SKILL.md) (`cayu guide cloud`): operating Agents on Cayu Cloud, also a Claude Code and Codex skill
 
 - [Advanced runtime examples](advanced-runtime-examples.md)

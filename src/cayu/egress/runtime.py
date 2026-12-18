@@ -86,6 +86,7 @@ from cayu.egress.adapter import (
     _await_bounded_cleanup_task,
 )
 from cayu.egress.authority import _copy_egress_authority_identity
+from cayu.egress.aws import AWS_PLACEHOLDER_SECRET, is_aws_credential_variable
 from cayu.egress.broker import (
     DEFAULT_EGRESS_BROWSER_MAX_RESPONSE_BYTES,
     DEFAULT_EGRESS_MAX_ACTIVE_UPSTREAM_OPERATIONS,
@@ -6019,6 +6020,18 @@ def _validate_fixed_environment(
         raise ValueError(
             "environment values must not use the virtual credential namespace: "
             + ", ".join(virtual)
+        )
+    # A real AWS key, secret or token never enters a sandbox: the only AWS credential
+    # variable a factory sets itself is the SDK's placeholder secret.
+    aws_credentials = sorted(
+        name
+        for name, value in copied.items()
+        if is_aws_credential_variable(name) and value != AWS_PLACEHOLDER_SECRET
+    )
+    if aws_credentials:
+        raise ValueError(
+            "environment must not hold AWS credentials; use an aws_sigv4 credential "
+            "and AWS_SANDBOX_ENVIRONMENT's placeholder: " + ", ".join(aws_credentials)
         )
     return MappingProxyType(copied)
 

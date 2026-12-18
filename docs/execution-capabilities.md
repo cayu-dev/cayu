@@ -1,7 +1,10 @@
 # Execution capabilities: Docker and Lambda MicroVM
 
-Cayu runs agent work in one of two maintained execution backends: Docker locally
-and AWS Lambda MicroVM in production. This page lists what each backend supports
+Cayu runs agent work in Docker locally. An Agent hosted on Cayu Cloud runs it in
+a Cayu Cloud sandbox, brokered by Cloud, with
+[agent broker egress](virtual-egress.md#cayu-cloud-sandboxes-with-agent-broker-egress)
+for virtual egress; AWS Lambda MicroVM is the backend in your own AWS account.
+This page lists what each backend supports
 for coding and browser work, and what it refuses. Every "no" names the check that
 refuses it, so an unsupported capability fails before any model or tool call; it
 is never inferred from a backend name. Every "yes" names the deterministic tests

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import base64
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
 from typing import Literal, TypeAlias, cast
+from urllib.parse import unquote
+
+from cayu._aws_sigv4 import parse_credential_value, sign_request
 
 _STRIPE_TEST_PREFIX = "sk_test_cayu_vc_"
 _GENERIC_PREFIX = "cayu_vc_"
@@ -14,9 +18,23 @@ _VIRTUAL_VALUE_TOKEN_HEX_CHARS = _VIRTUAL_VALUE_ENTROPY_BYTES * 2
 _HEX_CHARS = frozenset("0123456789abcdef")
 
 CredentialKind: TypeAlias = Literal[
-    "stripe_bearer", "opaque_bearer", "opaque_token", "opaque_x_api_key", "opaque_x_goog_api_key"
+    "stripe_bearer",
+    "opaque_bearer",
+    "opaque_token",
+    "opaque_x_api_key",
+    "opaque_x_goog_api_key",
+    "aws_sigv4",
 ]
-AuthorizationScheme: TypeAlias = Literal["basic", "bearer", "token"]
+AuthorizationScheme: TypeAlias = Literal[
+    "basic", "bearer", "token", "aws4_hmac_sha256", "aws4_ecdsa_p256_sha256"
+]
+# AWS's two signature algorithms as they open an Authorization header (SigV4 and SigV4A).
+_AWS_SCHEMES: dict[str, AuthorizationScheme] = {
+    "aws4-hmac-sha256": "aws4_hmac_sha256",
+    "aws4-ecdsa-p256-sha256": "aws4_ecdsa_p256_sha256",
+}
+_AWS_SCOPE_PART = re.compile(r"[a-z0-9-]+")
+_AWS_SCOPE_DATE = re.compile(r"[0-9]{8}")
 
 
 # Request headers that carry a whole API key on their own, instead of in ``Authorization``:
@@ -180,6 +198,11 @@ def _extract_authorization(headers: Mapping[str, str]) -> PresentedCredential | 
         return None
 
     normalized_scheme = scheme.lower()
+    aws_scheme = _AWS_SCHEMES.get(normalized_scheme)
+    if aws_scheme is not None:
+        # The access key id is the part of Credential= before the first "/".
+        key_id = _aws_parameters(credential).get("credential", "").partition("/")[0]
+        return PresentedCredential(key_id or credential, aws_scheme)
     if normalized_scheme == "bearer":
         return PresentedCredential(credential, "bearer")
     if normalized_scheme == "token":
@@ -193,6 +216,148 @@ def _extract_authorization(headers: Mapping[str, str]) -> PresentedCredential | 
         username = decoded.split(":", 1)[0]
         return PresentedCredential(username, "basic") if username else None
     return PresentedCredential(credential, None)
+
+
+def _aws_parameters(credential: str) -> dict[str, str]:
+    """``Credential=..., SignedHeaders=..., Signature=...`` as lowercase names to values."""
+
+    parameters: dict[str, str] = {}
+    for part in credential.split(","):
+        name, separator, value = part.strip().partition("=")
+        if separator:
+            parameters.setdefault(name.strip().lower(), value.strip())
+    return parameters
+
+
+@dataclass(frozen=True)
+class _AwsSignature:
+    """The client's signature parameters: what scope to sign in and what it signed."""
+
+    scheme: str
+    region: str
+    service: str
+    signed_headers: tuple[str, ...]
+
+
+def _header(headers: Mapping[str, str], name: str) -> str | None:
+    return next((value for key, value in headers.items() if key.lower() == name), None)
+
+
+def _aws_signature(headers: Mapping[str, str]) -> _AwsSignature | str:
+    """The client's AWS signature parameters, or why they can't be used."""
+
+    value = (_header(headers, "authorization") or "").strip()
+    scheme, _, credential = value.partition(" ")
+    scheme = scheme.lower()
+    if scheme not in _AWS_SCHEMES:
+        return "The request is not signed with an AWS signature."
+    parameters = _aws_parameters(credential)
+    scope = parameters.get("credential", "").split("/")
+    if (
+        len(scope) != 5
+        or not _AWS_SCOPE_DATE.fullmatch(scope[1])
+        or scope[4] != "aws4_request"
+        or not _AWS_SCOPE_PART.fullmatch(scope[2])
+        or not _AWS_SCOPE_PART.fullmatch(scope[3])
+    ):
+        return "The AWS credential scope is malformed."
+    signed = tuple(
+        name.strip().lower() for name in parameters.get("signedheaders", "").split(";") if name
+    )
+    return _AwsSignature(scheme, scope[2], scope[3], signed)
+
+
+# Headers the signer sets itself, and the one the transport may change after signing.
+_AWS_UNSIGNED_CLIENT_HEADERS = frozenset(
+    {"authorization", "host", "x-amz-date", "x-amz-security-token", "accept-encoding"}
+)
+
+
+def _aws_signed_headers(signature: _AwsSignature, headers: Mapping[str, str]) -> list[str]:
+    """What the client signed, still present and not managed by the signer or transport.
+
+    The signer adds ``host``, ``x-amz-date``, the session token, every other ``x-amz-*``
+    header and ``Content-Type``/``Content-MD5`` itself."""
+
+    present = {name.lower() for name in headers}
+    return [
+        name
+        for name in signature.signed_headers
+        if name in present and name not in _AWS_UNSIGNED_CLIENT_HEADERS
+    ]
+
+
+def _refuse_aws_sigv4(request: OutboundRequest) -> str | None:
+    signature = _aws_signature(request.headers)
+    if isinstance(signature, str):
+        return signature
+    if signature.scheme != "aws4-hmac-sha256":
+        return "SigV4A (AWS4-ECDSA-P256-SHA256) requests are not supported; sign with SigV4."
+    content_hash = (_header(request.headers, "x-amz-content-sha256") or "").strip()
+    encoding = (_header(request.headers, "content-encoding") or "").lower()
+    if content_hash.startswith("STREAMING-") or "aws-chunked" in encoding:
+        return (
+            "Streaming AWS payloads (STREAMING-* content hashes, aws-chunked encoding) "
+            "are not supported; send the body as one payload."
+        )
+    if presigned_aws_query(request.query):
+        return "An AWS request is signed in its query and its Authorization header."
+    signed = set(_aws_signed_headers(signature, request.headers))
+    for name, value in request.headers.items():
+        lowered = name.lower()
+        always_signed = lowered.startswith("x-amz-") or lowered in {"content-type", "content-md5"}
+        if (lowered in signed or always_signed) and not value.isascii():
+            return f"The signed header {lowered} is not ASCII."
+    return None
+
+
+def _apply_aws_sigv4(secret: str, request: OutboundRequest, now: datetime) -> AppliedCredential:
+    """Sign the outbound request with the resolved AWS credential, in the client's scope.
+
+    The region and service come from the client's ``Credential=`` scope: they only pick
+    the signing key, and AWS checks them against the endpoint, whose host the grant has
+    already admitted."""
+
+    signature = _aws_signature(request.headers)
+    if isinstance(signature, str):
+        raise ValueError(signature)
+    credential = parse_credential_value(secret)
+    headers = sign_request(
+        credential=credential,
+        region=signature.region,
+        service=signature.service,
+        method=request.method,
+        host=_header(request.headers, "host") or request.host,
+        path=request.path,
+        query=request.query,
+        headers=request.headers,
+        body=request.body,
+        now=now,
+        signed_headers=_aws_signed_headers(signature, request.headers),
+    )
+    return AppliedCredential(headers=headers, secrets=credential.secret_values())
+
+
+def presigned_aws_query(query: str) -> bool:
+    """Whether a query carries AWS query authentication (a presigned URL)."""
+
+    for piece in query.split("&"):
+        name = unquote(piece.partition("=")[0]).lower()
+        if name in {"x-amz-credential", "x-amz-signature"}:
+            return True
+    return False
+
+
+def presigned_virtual_aws_credential(query: str) -> bool:
+    """Whether a presigned AWS query presents a key id in Cayu's virtual namespace."""
+
+    for piece in query.split("&"):
+        name, _, value = piece.partition("=")
+        if unquote(name).lower() == "x-amz-credential" and uses_virtual_credential_namespace(
+            unquote(value).partition("/")[0]
+        ):
+            return True
+    return False
 
 
 SUPPORTED_CREDENTIAL_KINDS: dict[str, CredentialKindDescriptor] = {
@@ -229,7 +394,23 @@ SUPPORTED_CREDENTIAL_KINDS: dict[str, CredentialKindDescriptor] = {
         apply=_header_applier("x-goog-api-key"),
         credential_header="x-goog-api-key",
     ),
+    # The sandbox's AWS SDK signs with the stand-in key id; the broker discards that
+    # signature and signs the request as sent with the resolved credential, whose value
+    # is JSON: {"access_key_id", "secret_access_key", "session_token" (optional)}.
+    "aws_sigv4": CredentialKindDescriptor(
+        credential_kind="aws_sigv4",
+        virtual_prefix=_GENERIC_PREFIX,
+        accepted_authorization_schemes=("aws4_hmac_sha256", "aws4_ecdsa_p256_sha256"),
+        apply=_apply_aws_sigv4,
+        refuse=_refuse_aws_sigv4,
+    ),
 }
+
+
+def virtual_credential_prefix() -> str:
+    """The prefix of every generic virtual credential value; no provider key starts so."""
+
+    return _GENERIC_PREFIX
 
 
 def virtual_credential_entropy_bytes() -> int:

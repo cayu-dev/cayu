@@ -15,7 +15,13 @@ from cayu.egress.adapter import (
     _raise_primary_with_cleanup_cancellation,
     validate_grant_scope,
 )
+from cayu.egress.aws import (
+    AWS_CREDENTIAL_VARIABLE_MARKERS,
+    AWS_ENDPOINT_VARIABLE_PREFIX,
+    AWS_PLACEHOLDER_SECRET,
+)
 from cayu.egress.broker import TransparentEgressBroker
+from cayu.egress.credential_kinds import virtual_credential_prefix
 from cayu.egress.errors import UnsupportedEgressCapabilityError, UnsupportedEgressError
 from cayu.egress.grants import VirtualCredentialGrant
 from cayu.egress.proxy_exposure import ExposedProxy, HttpProxyEndpoint, ProxyExposure
@@ -305,7 +311,11 @@ AGENT_PRIVILEGE_PROBE_FAILURES = {
     14: "agent commands can read an AWS credentials file",
     15: "agent commands can read the egress proxy transport token",
 }
-AGENT_PRIVILEGE_PROBE_SCRIPT = """
+# An AWS credential variable passes only when it holds no real credential: a virtual
+# credential stand-in (Cayu's prefix, which no AWS key has) or the fixed placeholder
+# secret. Real keys, secrets and session tokens still fail with exit code 13.
+AGENT_PRIVILEGE_PROBE_SCRIPT = (
+    """
 import os, sys
 fields = {}
 with open('/proc/self/status') as status:
@@ -319,8 +329,14 @@ if fields.get('NoNewPrivs') != '1':
     sys.exit(11)
 if any(int(fields.get(name, '0'), 16) for name in ('CapEff', 'CapPrm', 'CapAmb')):
     sys.exit(12)
-markers = ('ACCESS_KEY', 'SECRET', 'SESSION_TOKEN', 'CONTAINER_CREDENTIALS', 'WEB_IDENTITY')
-if any(key.startswith('AWS_') and any(m in key for m in markers) for key in os.environ):
+markers = __MARKERS__
+allowed = __ALLOWED__
+if any(
+    key.startswith('AWS_') and not key.startswith(__ENDPOINT__)
+    and any(m in key for m in markers)
+    and not (value.startswith(allowed[0]) or value == allowed[1])
+    for key, value in os.environ.items()
+):
     sys.exit(13)
 for path in ('/root/.aws/credentials', os.path.expanduser('~/.aws/credentials')):
     try:
@@ -330,7 +346,10 @@ for path in ('/root/.aws/credentials', os.path.expanduser('~/.aws/credentials'))
     sys.exit(14)
 if 'CAYU_EGRESS_PROXY_TRANSPORT_TOKEN' in os.environ:
     sys.exit(15)
-"""
+""".replace("__MARKERS__", repr(AWS_CREDENTIAL_VARIABLE_MARKERS))
+    .replace("__ENDPOINT__", repr(AWS_ENDPOINT_VARIABLE_PREFIX))
+    .replace("__ALLOWED__", repr((virtual_credential_prefix(), AWS_PLACEHOLDER_SECRET)))
+)
 
 
 async def verify_agent_privilege_boundary(

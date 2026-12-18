@@ -3918,9 +3918,11 @@ directly. Without one, inside the replay window it resolves the token-owned
 MicroVM by replay (creating it only if the original request never arrived)
 and terminates it with positive `TERMINATED` or not-found readback within the
 ten-second cleanup bound. No request for the token is signed after the replay
-deadline, and AWS rejects a SigV4 request more than 15 minutes after its
-signing time, so every token-owned MicroVM started by the replay deadline plus
-15 minutes. Once AWS's own clock, read from the `Date` header of a
+deadline, and the longest time AWS publishes for a signed request to reach a
+service is 15 minutes after its signing time (STS's `RequestExpired`: "the
+request took more than 15 minutes to reach the service"; IAM's signing overview
+says most requests must arrive within five minutes), so every token-owned
+MicroVM started by the replay deadline plus 15 minutes. Once AWS's own clock, read from the `Date` header of a
 `GetMicrovmImage` response, passes that instant plus the pinned maximum
 lifetime and a five-minute termination allowance, AWS's maximum-duration
 enforcement is the termination proof. Before then, or when AWS's time cannot be
@@ -3947,8 +3949,9 @@ requires its endpoint and image identity to match durable metadata. Before
 agent execution the adapter reinstalls the new CA, reruns setup commands and
 the network/metadata preflight, and, in `metadata_isolation="required"` mode,
 runs a guest probe proving that agent commands have no root user or group id,
-no Linux capabilities, `no_new_privs`, no AWS credential variables, and no
-readable AWS credentials file. The probe reports only exit codes. A passing
+no Linux capabilities, `no_new_privs`, no AWS credential variables (an `aws_sigv4`
+stand-in and `AWS_SANDBOX_ENVIRONMENT`'s placeholder secret hold no credential and
+pass), and no readable AWS credentials file. The probe reports only exit codes. A passing
 probe upgrades `guest_privilege_containment` and `unprivileged_guest` to
 live-verified evidence for that runner. Interrupted finalization returns
 `allocation_preserved=True` only after the control plane reports `SUSPENDED`.
@@ -13751,6 +13754,12 @@ contract. `stripe_bearer` accepts `Authorization: Bearer` and Stripe-style
 Basic username presentation, then forwards the resolved secret as Bearer;
 `opaque_bearer` accepts and forwards Bearer; `opaque_token` accepts and forwards
 the literal `Authorization: token …` scheme used by GitHub CLI.
+`aws_sigv4` accepts the stand-in as the key id in an `AWS4-HMAC-SHA256`
+`Credential=` scope (an `AWS4-ECDSA-P256-SHA256` one is refused before resolution)
+and signs the outbound request with the resolved AWS credential, a JSON object of
+`access_key_id`, `secret_access_key` and an optional `session_token`, returning all
+three as values to scrub. A request with no credential whose query carries a
+stand-in in `X-Amz-Credential` is answered 400 `unsupported_credential_use`.
 `opaque_x_api_key` and `opaque_x_goog_api_key` accept the bare virtual value in
 the `x-api-key` or `x-goog-api-key` header and forward the resolved secret in
 that header alone. Such a header is a presented credential only when its value

@@ -271,7 +271,8 @@ prepared and then accidentally discarded by an unrelated runner factory. Keep
 provider-specific business authorization in the app, provider-scoped
 credentials, or a custom policy.
 Supported credential shapes are closed for now: `stripe_bearer`,
-`opaque_bearer`, `opaque_token`, `opaque_x_api_key` and `opaque_x_goog_api_key`.
+`opaque_bearer`, `opaque_token`, `opaque_x_api_key`, `opaque_x_goog_api_key`
+and `aws_sigv4` ([AWS request signing](#aws-request-signing)).
 `opaque_token` carries an opaque secret as `Authorization: token …`; see the
 [GitHub CLI recipe](recipes/github-cli-virtual-egress.md) for the executable
 proof and its compatibility boundary. `opaque_x_api_key` and
@@ -431,10 +432,76 @@ The variables are set in every sandbox the factory creates, after the
 adapter's and before the credentials', and are kept across authority renewal
 and cutover. They are plain configuration, never secrets: the broker never
 swaps them, and the factory refuses a value in the virtual credential
-namespace. A name that is also a credential's `env_name` is refused
-when the factory is built; a name the adapter's binding sets is refused when
+namespace or an AWS key, secret or session token (any `AWS_*` credential
+variable other than `AWS_SANDBOX_ENVIRONMENT`'s placeholder secret). A name
+that is also a credential's `env_name` is refused when the factory is built; a name the adapter's binding sets is refused when
 the sandbox is prepared, before a runner is created.
 `SandboxCodingEnvironmentFactory` takes the same `environment`.
+
+### AWS request signing
+
+An unmodified AWS SDK in a sandbox can call AWS with an `aws_sigv4` credential.
+The sandbox's `AWS_ACCESS_KEY_ID` is the virtual stand-in and its secret a
+placeholder, so the SDK signs every request with values that are worth nothing;
+the broker recognizes the stand-in in the `AWS4-HMAC-SHA256` header's
+`Credential=`, discards the SDK's signature and signs the request as it will be
+sent with the real credential, at the broker's clock:
+
+```python
+from cayu.egress import AWS_SANDBOX_ENVIRONMENT, HttpEgressPolicy, VirtualCredentialSpec
+
+hosts = ["ce.us-east-1.amazonaws.com", "ec2.us-east-1.amazonaws.com"]
+factory = VirtualEgressEnvironmentFactory(
+    ...,
+    resolver=vault,
+    policies={"aws-read": HttpEgressPolicy(
+        name="aws-read",
+        allowed_hosts=hosts,
+        allowed_path_prefixes=[("GET", "/"), ("HEAD", "/"), ("POST", "/")],
+    )},
+    credentials=[VirtualCredentialSpec(
+        env_name="AWS_ACCESS_KEY_ID",
+        secret=SecretRef(name="aws-reader"),
+        destinations=hosts,
+        policy_name="aws-read",
+        credential_kind="aws_sigv4",
+    )],
+    environment={**AWS_SANDBOX_ENVIRONMENT, "AWS_DEFAULT_REGION": "us-east-1"},
+)
+```
+
+- The resolved value is JSON, `{"access_key_id": ..., "secret_access_key": ...,
+  "session_token": ...}` (`session_token` optional). Use a resolver that returns
+  the current role session in this form, or a vault holding a static key.
+- One credential covers every host in `destinations`. The region and service are
+  the ones the SDK put in its credential scope: they only pick the signing key,
+  AWS checks them against the endpoint, and the grant has already admitted the host.
+- The broker always hashes the body it sends, so it never sends `UNSIGNED-PAYLOAD`;
+  it signs the headers the SDK signed, every `x-amz-*` header, `Content-Type` and
+  `Content-MD5`, never `Accept-Encoding`, and adds `X-Amz-Security-Token` itself.
+- The key id, secret and token are scrubbed from every response, since AWS error
+  bodies can echo them.
+- Refused with 400 `unsupported_credential_use` before the vault is called: SigV4A
+  (`AWS4-ECDSA-P256-SHA256`), streaming payloads (`STREAMING-*` content hashes,
+  `aws-chunked`), a malformed credential scope, a request signed in both its header
+  and its query, a signed header that is not ASCII, and presigned URLs whose
+  `X-Amz-Credential` is a stand-in (a presigned URL that worked would carry a real
+  signature wherever it is handed).
+- The policy decides hosts and methods; the IAM role behind the credential decides
+  which operations succeed. The broker scrubs only the values it signed with, so a
+  response that carries other credentials reaches the workload intact. Leave out
+  of the role, and of the policy's hosts where you can, every operation that returns
+  one: STS calls that issue credentials (`GetSessionToken` needs no permission with
+  an IAM user's own key, so don't grant STS to a static key), and reads of secrets,
+  parameters, environment variables or user data.
+
+`AWS_SANDBOX_ENVIRONMENT` sets the placeholder secret,
+`AWS_EC2_METADATA_DISABLED=true`, and `AWS_REQUEST_CHECKSUM_CALCULATION=when_required`,
+so the SDK sends an S3 upload as one payload instead of `aws-chunked` with trailing
+checksums, which the broker can't re-sign. The agent privilege probe treats an `AWS_*`
+credential variable as a credential unless it holds a virtual stand-in or that
+placeholder, so a sandbox with an `aws_sigv4` credential passes it, and a real
+key, secret or session token still fails it.
 
 ### Credentialless approved destinations for coding agents
 

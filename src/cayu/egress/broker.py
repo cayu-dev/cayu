@@ -44,6 +44,7 @@ from cayu.egress.credential_kinds import (
     AppliedCredential,
     OutboundRequest,
     extract_presented_credential,
+    presigned_virtual_aws_credential,
     supported_credential_kind_descriptor,
     uses_virtual_credential_namespace,
 )
@@ -1842,6 +1843,17 @@ class TransparentEgressBroker:
             # a workload presents a virtual credential or an origin cookie.
             return await self._handle_credentialless(request)
         presented = extract_presented_credential(request.headers)
+        if presented is None and presigned_virtual_aws_credential(request.query):
+            # A presigned URL made in the sandbox is signed with its placeholder, and one
+            # signed here would carry a real signature wherever the URL is handed.
+            return self._deny(
+                request,
+                None,
+                None,
+                400,
+                "Presigned AWS requests are not supported; sign in the Authorization header.",
+                error_code="unsupported_credential_use",
+            )
         if presented is None:
             if self._approved_destinations:
                 return await self._handle_credentialless(request)
