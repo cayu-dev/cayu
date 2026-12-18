@@ -1,0 +1,1275 @@
+"""Report destinations must never replace declaration inputs."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from cayu.cli import main
+from cayu.evals import ProjectImprovementConfigV1, ProjectMetricsV1, ProjectObjectivesV1
+
+
+def _leaves(root, schema, path=""):
+    if "$ref" in schema:
+        yield from _leaves(root, root["$defs"][schema["$ref"].split("/")[-1]], path)
+    elif "properties" in schema:
+        for key, child in schema["properties"].items():
+            yield from _leaves(root, child, f"{path}.{key}" if path else key)
+    elif isinstance(schema.get("additionalProperties"), dict):
+        yield path + ".@key"
+        yield from _leaves(root, schema["additionalProperties"], path + ".*")
+    elif "items" in schema:
+        yield from _leaves(root, schema["items"], path)
+    elif "oneOf" in schema or "anyOf" in schema:
+        for child in schema.get("oneOf", schema.get("anyOf")):
+            yield from _leaves(root, child, path)
+    elif schema.get("type") != "null":
+        yield path
+
+
+def test_all_declaration_fields_are_classified_for_output_protection():
+    from cayu.evals.objectives import _INPUT_POINTERS
+
+    # Every new leaf needs review, including discriminator variants and map keys.
+    # No naming heuristic can distinguish paths from ordinary string fields.
+    for scope, model, ordinary in (
+        ("improvement", ProjectImprovementConfigV1, ""),
+        (
+            "objectives",
+            ProjectObjectivesV1,
+            """
+            approval_rules.autonomy_grant approval_rules.body_paths
+            approval_rules.execution_profile approval_rules.model_per_step
+            correctness_floor.metrics correctness_floor.suite_id
+            mandatory_controls.approval_gate mandatory_controls.tool_name
+            mutable_surfaces.execution_profile mutable_surfaces.model_per_step
+            sampled_review_rate_bps schema_version targets.cost_per_verified_completion.amount
+            targets.cost_per_verified_completion.currency
+            targets.human_attention_requests_per_verified_completion
+            targets.seconds_per_verified_completion
+        """,
+        ),
+        (
+            "metrics",
+            ProjectMetricsV1,
+            """
+            correctness_target schema_version metrics.baseline.end metrics.baseline.kind
+            metrics.baseline.release metrics.baseline.sample metrics.baseline.start
+            metrics.currency metrics.decision.independent_unit metrics.decision.max_correctness_loss
+            metrics.decision.max_spend.amount metrics.decision.max_spend.currency
+            metrics.decision.missing_evidence metrics.decision.power metrics.decision.risk
+            metrics.decision.strata.id metrics.decision.strata.weight metrics.decision.stratum_field
+            metrics.direction metrics.display_name metrics.domain.max metrics.domain.min
+            metrics.id metrics.meaning metrics.minimum_gain metrics.population.completion
+            metrics.population.eligible metrics.population.failure metrics.population.unit_id
+            metrics.reducer.basis metrics.reducer.contribution metrics.reducer.denominator
+            metrics.reducer.kind metrics.reducer.numerator metrics.source.binding
+            metrics.source.check metrics.source.connection metrics.source.event_id
+            metrics.source.evidence_fields metrics.source.kind metrics.source.live_observer
+            metrics.source.observed_field metrics.source.reference_revision metrics.source.resource
+            metrics.source.revision metrics.source.scorer metrics.source.trial_observer
+            metrics.target metrics.unit
+        """,
+        ),
+    ):
+        schema = model.model_json_schema()
+        pointers = {key.replace("[]", "") for key in _INPUT_POINTERS[scope]}
+        assert pointers.isdisjoint(ordinary.split())
+        assert set(_leaves(schema, schema)) == pointers | set(ordinary.split())
+
+
+_CONFIG = """[tool.cayu.improvement]
+objectives = "goals.toml"
+metrics = "measures.toml"
+eval_targets = ["checks:run"]
+evaluator_only_paths = ["private"]
+[tool.cayu.improvement.host_scorers."checks:run"]
+entry_point = "score:grade"
+withheld = ["private/one", "private/two"]
+[tool.cayu.improvement.held_out."checks:run"]
+split = "private/split.toml"
+"""
+_GOALS = """schema_version = 1
+sampled_review_rate_bps = 0
+[[correctness_floor]]
+suite_id = "answers"
+[mutable_surfaces]
+body_paths = ["prompt.txt", "body"]
+"""
+
+
+@pytest.fixture
+def checkout(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(_CONFIG)
+    (tmp_path / "goals.toml").write_text(_GOALS)
+    (tmp_path / "measures.toml").write_text("schema_version=1\ncorrectness_target=1\n")
+    (tmp_path / "private").mkdir()
+    (tmp_path / "body").mkdir()
+    for name in (
+        "private/one",
+        "private/two",
+        "private/split.toml",
+        "checks.py",
+        "score.py",
+        "prompt.txt",
+    ):
+        (tmp_path / name).write_bytes(b"original")
+    return tmp_path
+
+
+_REFUSED = "Fix the declaration or run again without --output."
+
+
+def _refuses(root, target, capsys, *, inexact=False):
+    def snapshot():
+        if not target.exists():
+            return None
+        stat = target.stat()
+        return target.read_bytes(), stat.st_ino, stat.st_mtime_ns
+
+    original = snapshot()
+    for command in (["objectives", "validate"], ["metrics", "list"]):
+        for flags in ([], ["--json"]):
+            assert main([*command, str(root), *flags, "--output", str(target)]) == 2
+            output = capsys.readouterr()
+            assert snapshot() == original
+            message = json.loads(output.out)["error"]["message"] if flags else output.err
+            assert (_REFUSED if inexact else "--output must not overwrite") in message
+
+
+@pytest.mark.parametrize("name", ["one", "two", "split.toml"])
+@pytest.mark.parametrize(
+    "state", ["valid", "missing-directory", "syntax", "bad-objectives", "bad-metrics"]
+)
+def test_nested_files_are_independent_inputs(checkout, name, state, capsys):
+    config = _CONFIG
+    if state in ("missing-directory", "syntax"):
+        config = config.replace('evaluator_only_paths = ["private"]', "")
+    if state == "syntax":
+        config += "broken = [\n"
+    if state in ("bad-objectives", "bad-metrics"):
+        (checkout / ("goals.toml" if state == "bad-objectives" else "measures.toml")).write_text(
+            "x=["
+        )
+    (checkout / "pyproject.toml").write_text(config)
+    # A hard link outside the directory tests the file in its own right.
+    alias = checkout / "alias"
+    alias.hardlink_to(checkout / "private" / name)
+    _refuses(checkout, alias, capsys, inexact=state not in {"valid", "missing-directory"})
+
+
+@pytest.mark.parametrize("field", ["held_out", "host_scorers", "metrics"])
+def test_module_references_are_protected_even_if_not_in_eval_targets(checkout, field, capsys):
+    module = checkout / "extra.py"
+    module.write_bytes(b"original")
+    if field == "metrics":
+        (checkout / "measures.toml").write_text(
+            'schema_version=1\n[[metrics]]\nsource.eval_target="extra:run"\n'
+        )
+    else:
+        config = _CONFIG.replace(f'{field}."checks:run"', f'{field}."extra:run"')
+        (checkout / "pyproject.toml").write_text(config)
+    _refuses(checkout, module, capsys)
+
+
+def test_output_protects_named_body_files_but_allows_separate_reports(checkout, capsys):
+    _refuses(checkout, checkout / "prompt.txt", capsys)
+    report = checkout / "body" / "report"
+    assert main(["objectives", "validate", str(checkout), "--output", str(report)]) == 0
+    assert report.read_bytes()
+
+
+@pytest.mark.parametrize("key", ["private/./one", "private/../private/one"])
+def test_noncanonical_private_file_still_names_an_input(checkout, key, capsys):
+    config = _CONFIG.replace('evaluator_only_paths = ["private"]', "").replace("private/one", key)
+    (checkout / "pyproject.toml").write_text(config)
+    _refuses(checkout, checkout / "private/one", capsys, inexact=True)
+
+
+def test_intact_map_key_survives_a_broken_first_assignment(checkout, capsys):
+    config = _CONFIG + '\n[tool.cayu.improvement.held_out."extra:run"]\nsplit = [\n'
+    (checkout / "pyproject.toml").write_text(config)
+    module = checkout / "extra.py"
+    module.write_bytes(b"original")
+    _refuses(checkout, module, capsys, inexact=True)
+
+
+def test_unregistered_metric_reference_survives_broken_documents(checkout, capsys):
+    (checkout / "pyproject.toml").write_text(_CONFIG + "\nbroken=[\n")
+    (checkout / "measures.toml").write_text(
+        'schema_version=1\n[[metrics]]\n[metrics.source]\neval_target="extra:run"\nbroken=[\n'
+    )
+    module = checkout / "extra.py"
+    module.write_bytes(b"original")
+    _refuses(checkout, module, capsys, inexact=True)
+
+
+def test_broken_project_cannot_replace_the_implicit_manifest(checkout, capsys):
+    config = _CONFIG.replace("eval_targets =", 'benchmark_packages=["bench"]\neval_targets =')
+    (checkout / "pyproject.toml").write_text(config + "\nbroken=[\n")
+    (checkout / "bench").mkdir()
+    path = checkout / "bench/benchmark.json"
+    path.write_bytes(b"original")
+    alias = checkout / "alias"
+    alias.hardlink_to(path)
+    _refuses(checkout, alias, capsys, inexact=True)
+
+
+def test_an_accidental_array_of_tables_prevents_output(checkout, capsys):
+    config = _CONFIG.replace("[tool.cayu.improvement]", "[[tool.cayu.improvement]]")
+    (checkout / "pyproject.toml").write_text(config)
+    _refuses(checkout, checkout / "private/split.toml", capsys, inexact=True)
+
+
+def test_broken_project_with_multiline_private_paths_prevents_output(checkout, capsys):
+    config = _CONFIG.replace('evaluator_only_paths = ["private"]', "")
+    config = config.replace(
+        '["private/one", "private/two"]', '[\n"private/a]=b",\n"private/two"\n]'
+    )
+    (checkout / "pyproject.toml").write_text(config + "\nbroken = [\n")
+    _refuses(checkout, checkout / "private/two", capsys, inexact=True)
+
+
+@pytest.mark.parametrize("broken", [False, True])
+@pytest.mark.parametrize(
+    ("files", "reserved"),
+    [
+        ((), ("sample_eval", "sample_eval.py", "src/sample_eval.py", "sample_eval/__init__.py")),
+        (
+            ("sample_eval/__init__.py",),
+            ("sample_eval/sub", "sample_eval/sub.py", "sample_eval/sub/__init__.py"),
+        ),
+        (
+            ("sample_eval/__init__.py", "sample_eval/sub/__init__.py"),
+            ("sample_eval/sub/check", "sample_eval/sub/check.py"),
+        ),
+        (("sample_eval/__init__.py", "sample_eval/sub.py"), ("sample_eval/sub/__init__.py",)),
+        (("sample_eval/__init__.py", "sample_eval/sub"), ("sample_eval/sub.py",)),
+    ],
+    ids=["first", "middle", "last", "module-not-package", "file-not-package"],
+)
+def test_partial_module_inputs_survive_failed_lookup(checkout, capsys, files, reserved, broken):
+    from cayu.evals import load_project_improvement, validate_project_improvement
+
+    config = _CONFIG.replace("checks:run", "sample_eval.sub.check:run")
+    (checkout / "pyproject.toml").write_text(config + ("broken=[\n" if broken else ""))
+    (checkout / "src").mkdir()
+    for name in files:
+        path = checkout / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("raise AssertionError()")
+    if not broken:
+        problems = validate_project_improvement(load_project_improvement(checkout))
+        assert any("sample_eval.sub.check:run cannot be found" in p for p in problems)
+    for name in (*files, *reserved):
+        _refuses(checkout, checkout / name, capsys, inexact=broken)
+    if files:
+        alias = checkout / "alias"
+        alias.hardlink_to(checkout / files[0])
+        _refuses(checkout, alias, capsys, inexact=broken)
+        report = checkout / "sample_eval/report"
+        report.write_bytes(b"stale")
+        assert main(["metrics", "list", str(checkout), "--output", str(report)]) == 2
+        assert (report.read_bytes() == b"stale") == broken
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_nested_namespace_keeps_all_search_locations_without_importing(checkout, capsys, broken):
+    config = _CONFIG.replace("checks:run", "sample_space.sub.check:run")
+    (checkout / "pyproject.toml").write_text(config + ("broken=[\n" if broken else ""))
+    for base in (checkout, checkout / "src"):
+        (base / "sample_space/sub").mkdir(parents=True)
+    for base in (checkout, checkout / "src"):
+        for name in (
+            "sample_space/__init__.py",
+            "sample_space/sub/__init__.py",
+            "sample_space/sub/check.py",
+        ):
+            _refuses(checkout, base / name, capsys, inexact=broken)
+    module = checkout / "src/sample_space/sub/check.py"
+    module.write_bytes(b"original")
+    _refuses(checkout, module, capsys, inexact=broken)
+    if not broken:
+        assert main(["objectives", "validate", str(checkout)]) == 0
+
+
+@pytest.mark.parametrize("field", ["scorer", "held_out", "host_scorers", "metric"])
+def test_partial_references_in_each_nested_pointer(checkout, capsys, field):
+    config = _CONFIG
+    target = "incomplete.missing:run"
+    if field == "metric":
+        (checkout / "measures.toml").write_text(f'[[metrics]]\nsource.eval_target="{target}"\n')
+    elif field == "scorer":
+        config = config.replace("score:grade", target)
+    else:
+        config = config.replace(f'{field}."checks:run"', f'{field}."{target}"')
+    (checkout / "pyproject.toml").write_text(config)
+    (checkout / "incomplete").mkdir()
+    init = checkout / "incomplete/__init__.py"
+    init.write_bytes(b"original")
+    _refuses(checkout, init, capsys)
+    _refuses(checkout, init.with_name("missing.py"), capsys)
+
+
+def test_partial_file_directory_and_package_inputs(checkout, capsys):
+    config = _CONFIG.replace(
+        "eval_targets =", 'corpora=["absent.json"]\nbenchmark_packages=["bench"]\neval_targets ='
+    )
+    (checkout / "pyproject.toml").write_text(config + "broken=[\n")
+    (checkout / "bench").mkdir()
+    (checkout / "private/one").unlink()
+    for name in (
+        "absent.json",
+        "bench/benchmark.json",
+        "bench/other",
+        "private/one",
+        "private/other",
+    ):
+        _refuses(checkout, checkout / name, capsys, inexact=True)
+
+
+def test_bad_module_suffix_prevents_output(checkout, capsys):
+    config = _CONFIG.replace("checks:run", "partial_suite.bad-name:run")
+    (checkout / "pyproject.toml").write_text(config)
+    (checkout / "partial_suite").mkdir()
+    init = checkout / "partial_suite/__init__.py"
+    init.write_bytes(b"original")
+    _refuses(checkout, init, capsys, inexact=True)
+
+
+def test_missing_package_manifest_keeps_the_existing_package_inputs(checkout, capsys):
+    config = _CONFIG.replace(
+        "eval_targets =", 'benchmark_packages=["bench/benchmark.json"]\neval_targets ='
+    )
+    (checkout / "pyproject.toml").write_text(config)
+    (checkout / "bench").mkdir()
+    data = checkout / "bench/input"
+    data.write_bytes(b"original")
+    _refuses(checkout, data, capsys)
+
+
+def test_missing_leaf_without_metrics_keeps_the_package_initializer(checkout, capsys):
+    from cayu.evals import load_project_improvement
+
+    (checkout / "pyproject.toml").write_text(
+        '[tool.cayu.improvement]\nobjectives="goals.toml"\neval_targets=["pkg.missing:run"]\n'
+    )
+    (checkout / "pkg").mkdir()
+    init = checkout / "pkg/__init__.py"
+    init.write_bytes(b"original")
+    declaration = load_project_improvement(checkout)
+    assert "pkg/__init__.py" in declaration.protected_paths
+    _refuses(checkout, init, capsys)
+    _refuses(checkout, checkout / "pkg/missing.py", capsys)
+
+
+def test_objectives_inspection_error_cannot_erase_metrics(checkout, monkeypatch, capsys):
+    from pathlib import Path
+
+    original = Path.is_file
+
+    def deny(path, *args, **kwargs):
+        if path == checkout / "goals.toml":
+            raise PermissionError("restricted")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", deny)
+    _refuses(checkout, checkout / "measures.toml", capsys)
+
+
+def test_inaccessible_objectives_directory_keeps_the_metrics_file(checkout, capsys):
+    import os
+
+    if not hasattr(os, "geteuid") or os.geteuid() == 0:
+        pytest.skip("requires unprivileged directory permissions")
+    directory = checkout / "restricted"
+    directory.mkdir()
+    (checkout / "goals.toml").rename(directory / "goals.toml")
+    (checkout / "pyproject.toml").write_text(_CONFIG.replace("goals.toml", "restricted/goals.toml"))
+    directory.chmod(0)
+    try:
+        _refuses(checkout, checkout / "measures.toml", capsys, inexact=True)
+    finally:
+        directory.chmod(0o700)
+
+
+@pytest.mark.parametrize("field", ["output", "objectives", "metrics", "withheld", "eval_target"])
+def test_nul_in_destination_or_pointer_prevents_output(checkout, field, capsys):
+    destination = checkout / "report"
+    destination.write_bytes(b"old report")
+    if field == "output":
+        destination = checkout / "report\x00"
+    else:
+        name = {
+            "objectives": "goals.toml",
+            "metrics": "measures.toml",
+            "withheld": "private/one",
+            "eval_target": "checks:run",
+        }[field]
+        (checkout / "pyproject.toml").write_text(_CONFIG.replace(name, name + r"\u0000"))
+    for command in (["objectives", "validate"], ["metrics", "list"]):
+        for flags in ([], ["--json"]):
+            assert main([*command, str(checkout), *flags, "--output", str(destination)]) == 2
+            output = capsys.readouterr()
+            message = json.loads(output.out)["error"]["message"] if flags else output.err
+            if field == "output":
+                assert "NUL" in message and "--output" in message
+            else:
+                assert _REFUSED in message
+                assert destination.read_bytes() == b"old report"
+
+
+def test_lexical_protection_when_a_pointer_cannot_be_inspected(checkout, capsys, monkeypatch):
+    from pathlib import Path
+
+    path = checkout / "private"
+    child = path / "unnamed"
+    child.write_bytes(b"sealed")
+    for attr in ("resolve", "is_dir", "stat"):
+        real = getattr(Path, attr)
+
+        def deny(self, *args, real=real, **kwargs):
+            if self == path:
+                raise PermissionError("restricted")
+            return real(self, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, attr, deny)
+            _refuses(checkout, child, capsys, inexact=attr == "stat")
+
+
+@pytest.mark.parametrize("error", [RecursionError, MemoryError, KeyboardInterrupt])
+def test_unexpected_loader_failure_never_opens_a_declared_input(
+    checkout, capsys, monkeypatch, error
+):
+    import cayu.evals.objectives as objectives
+
+    def fail(*args):
+        raise error("interrupted")
+
+    monkeypatch.setattr(objectives, "_declaration", fail)
+    path = checkout / "measures.toml"
+    if error is RecursionError:
+        _refuses(checkout, path, capsys)
+    else:
+        before = path.read_bytes()
+        with pytest.raises(error):
+            main(["metrics", "list", str(checkout), "--output", str(path)])
+        assert path.read_bytes() == before
+
+
+def test_injected_filesystem_failures_preserve_all_inputs(checkout, monkeypatch, capsys):
+    import os
+    from argparse import Namespace
+    from pathlib import Path
+
+    import cayu.cli.project as project
+    import cayu.evals.objectives as objectives
+    from cayu.cli.metrics import run_metrics
+    from cayu.cli.objectives import run_objectives
+
+    config = _CONFIG.replace(
+        "eval_targets =", 'corpora=["cases.json"]\nbenchmark_packages=["bench"]\neval_targets ='
+    )
+    (checkout / "pyproject.toml").write_text(config)
+    (checkout / "bench").mkdir()
+    for name in ("cases.json", "bench/benchmark.json", "bench/data", "private/other"):
+        (checkout / name).write_bytes(b"{}")
+    paths = sorted(p for p in checkout.rglob("*") if p.is_file())
+
+    def snapshot():
+        return [(p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_ino) for p in paths]
+
+    original = snapshot()
+    discover = project.discover_cayu_project_configuration
+    load = objectives._declaration
+    active = False
+    loaded = False
+    trace = []
+    fault = None
+
+    def begin(*args, **kwargs):
+        nonlocal active, loaded
+        result = discover(*args, **kwargs)
+        active, loaded = True, False
+        return result
+
+    def loaded_declaration(*args, **kwargs):
+        nonlocal loaded
+        result = load(*args, **kwargs)
+        loaded = True
+        return result
+
+    monkeypatch.setattr(project, "discover_cayu_project_configuration", begin)
+    monkeypatch.setattr(objectives, "_declaration", loaded_declaration)
+
+    def visit(name, path):
+        nonlocal active
+        # Trace every occurrence through loading. Include directory traversal
+        # during validation and readlink when checking a linked destination.
+        if not active or (loaded and name not in {"is_dir", "scandir", "readlink"}):
+            return
+        trace.append((name, str(path)))
+        if fault and len(trace) == fault[0]:
+            active = False
+            if fault[1] is UnicodeDecodeError:
+                raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid")
+            raise fault[1]("unavailable")
+
+    def wrap(owner, name):
+        real = getattr(owner, name)
+
+        def call(path, *args, **kwargs):
+            visit(name, path)
+            result = real(path, *args, **kwargs)
+            if active and name == "open":
+                read = result.read
+
+                def checked_read(*args, **kwargs):
+                    visit("read", path)
+                    return read(*args, **kwargs)
+
+                result.read = checked_read
+            return result
+
+        monkeypatch.setattr(owner, name, call)
+
+    for name in ("stat", "lstat", "is_symlink", "is_file", "is_dir", "exists", "resolve", "open"):
+        wrap(Path, name)
+    for name in ("lstat", "readlink", "scandir"):
+        wrap(os, name)
+
+    report = checkout / "report"
+    report.touch()
+    link = checkout / "link"
+    link.symlink_to(report)
+    args = Namespace(project=str(checkout), output_format="table", output=str(link))
+    run_metrics(args)
+    active = False
+    capsys.readouterr()
+    calls = trace.copy()
+    assert {
+        "stat",
+        "lstat",
+        "is_file",
+        "is_dir",
+        "open",
+        "read",
+        "resolve",
+        "scandir",
+        "readlink",
+    } <= {name for name, _ in calls}
+    cases = 0
+    for index, (name, path) in enumerate(calls, 1):
+        errors = [PermissionError, OSError]
+        if name in ("open", "read"):
+            errors.extend((IsADirectoryError, UnicodeDecodeError))
+        for exc in errors:
+            for command in (run_objectives, run_metrics):
+                for dest in paths:
+                    trace.clear()
+                    fault = index, exc
+                    if name == "readlink":
+                        link.unlink()
+                        link.symlink_to(dest)
+                    args.output = str(link if name == "readlink" else dest)
+                    status = command(args)
+                    cases += 1
+                    output = capsys.readouterr()
+                    case = (name, path, index, exc, command.__name__, dest)
+                    assert len(trace) == index and trace[-1] == (name, path), case
+                    assert status == 2 and (
+                        _REFUSED in output.err or "--output must not overwrite" in output.err
+                    ), case
+                    assert snapshot() == original, case
+    print(f"Checked {len(calls)} filesystem calls and {len(paths)} inputs in {cases} cases.")
+
+
+@pytest.mark.parametrize("error", [OSError, PermissionError])
+def test_output_link_resolution_failure_refuses_the_link(checkout, monkeypatch, capsys, error):
+    import os
+    from pathlib import Path
+
+    link = checkout / "output"
+    target = checkout / "private/unlisted"
+    target.write_bytes(b"sealed")
+    link.symlink_to(target)
+    real = os.readlink
+    failures = 0
+
+    def deny(path, *args, **kwargs):
+        nonlocal failures
+        if Path(path) == link:
+            failures += 1
+            raise error("cannot inspect link")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "readlink", deny)
+    for command in (["objectives", "validate"], ["metrics", "list"]):
+        for flags in ([], ["--json"]):
+            before = failures
+            assert main([*command, str(checkout), *flags, "--output", str(link)]) == 2
+            output = capsys.readouterr()
+            message = json.loads(output.out)["error"]["message"] if flags else output.err
+            assert failures > before
+            assert _REFUSED in message
+            assert target.read_bytes() == b"sealed"
+
+
+def test_loader_cannot_drop_previously_readable_nested_inputs(checkout, monkeypatch, capsys):
+    import cayu.evals.objectives as objectives
+
+    def fail(*args):
+        # Once loading starts even reopening a file may no longer work.
+        monkeypatch.setattr(objectives, "_input_document", lambda *args: {})
+        raise PermissionError("cannot reopen the declaration")
+
+    monkeypatch.setattr(objectives, "_declaration", fail)
+    path = checkout / "prompt.txt"
+    assert main(["metrics", "list", str(checkout), "--output", str(path)]) == 2
+    assert path.read_bytes() == b"original"
+    assert "--output must not overwrite" in capsys.readouterr().err
+
+
+def test_inaccessible_input_cannot_be_replaced_through_a_hard_link(checkout, capsys, monkeypatch):
+    import os
+
+    original = checkout / "measures.toml"
+    alias = checkout / "report"
+    alias.hardlink_to(original)
+    before = original.read_bytes()
+    samefile = os.path.samefile
+
+    def unavailable(destination, path):
+        if path == original:
+            raise PermissionError("cannot inspect the input")
+        return samefile(destination, path)
+
+    monkeypatch.setattr(os.path, "samefile", unavailable)
+    for command in (["objectives", "validate"], ["metrics", "list"]):
+        status = main([*command, str(checkout), "--output", str(alias)])
+        assert original.read_bytes() == before
+        assert status == 2 and "Choose another report path" in capsys.readouterr().err
+
+
+def test_namespace_report_cannot_displace_a_resolved_evaluator(tmp_path, capsys):
+    from cayu.evals import load_project_improvement
+
+    (tmp_path / "ns").mkdir()
+    (tmp_path / "src/ns").mkdir(parents=True)
+    (tmp_path / "src/ns/check.py").touch()
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.cayu.improvement]\nobjectives="goals.toml"\neval_targets=["ns.check:run"]\n'
+    )
+    (tmp_path / "goals.toml").write_text(_GOALS.split("[mutable_surfaces]")[0])
+    before = load_project_improvement(tmp_path)
+    assert "src/ns/check.py" in before.protected_paths
+    destination = tmp_path / "ns/check.py"
+    status = main(["metrics", "list", str(tmp_path), "--output", str(destination)])
+    after = load_project_improvement(tmp_path)
+    assert after.protected_paths == before.protected_paths
+    assert after.declaration_fingerprint == before.declaration_fingerprint
+    assert status == 2 and not destination.exists()
+    assert "--output" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("target", "locations", "package_depth"),
+    [
+        ("sample_check", 1, 0),
+        ("sample_check", 2, 0),
+        ("sample_space.check", 2, 1),
+        ("sample_space.check", 2, 0),
+        ("sample_space.inner.check", 2, 0),
+        ("sample_space.inner.check", 3, 0),
+        ("sample_space.inner.check", 3, 2),
+    ],
+    ids=["flat", "src", "package", "namespace", "nested", "three-roots", "mixed"],
+)
+def test_accepted_reports_preserve_resolution_and_fingerprint(
+    checkout, monkeypatch, capsys, target, locations, package_depth
+):
+    from importlib import invalidate_caches
+    from importlib.machinery import PathFinder, all_suffixes
+
+    from cayu.evals import load_project_improvement
+
+    roots = [checkout, checkout / "src", checkout / "third"][:locations]
+    if locations == 3:
+        monkeypatch.syspath_prepend(str(roots[-1]))
+    parts = target.split(".")
+    for root in roots:
+        root.joinpath(*parts[:-1]).mkdir(parents=True, exist_ok=True)
+    if package_depth:
+        (roots[-1].joinpath(*parts[:package_depth]) / "__init__.py").touch()
+    roots[-1].joinpath(*parts).with_suffix(".py").write_text("raise AssertionError()")
+    config = _CONFIG.replace("checks:run", f"{target}:run")
+    (checkout / "pyproject.toml").write_text(config)
+
+    def snapshot():
+        # Walk the finder independently. A fingerprint alone cannot detect a
+        # different file supplying the same dotted name.
+        invalidate_caches()
+        declaration = load_project_improvement(checkout)
+        resolved = []
+        for module in (target, "score"):
+            search = list(map(str, roots))
+            for part in module.split("."):
+                spec = PathFinder.find_spec(part, search)
+                assert spec is not None
+                search = list(spec.submodule_search_locations or ())
+                resolved.append((spec.origin, tuple(search)))
+        files = []
+        for name in (
+            *declaration.protected_paths,
+            "private/one",
+            "private/two",
+            "private/split.toml",
+            "prompt.txt",
+        ):
+            path = checkout / name
+            if path.is_file():
+                files.append((name, path.stat().st_ino, path.read_bytes()))
+        return declaration.declaration_fingerprint, resolved, files
+
+    # Include every module, package and bare component at each lookup, even
+    # when there is already a winner. A regular package narrows the next search.
+    competing = set()
+    parents = roots
+    for depth, part in enumerate(parts, 1):
+        for parent in parents:
+            stem = parent / part
+            competing.add(stem)
+            for suffix in all_suffixes():
+                competing.add(parent / (part + suffix))
+                competing.add(stem / ("__init__" + suffix))
+        parents = [parent / part for parent in parents]
+        if depth == package_depth:
+            parents = parents[-1:]
+    for folder in ("reports", "other"):
+        (checkout / folder).mkdir()
+    ordinary = {
+        checkout / name
+        for name in (
+            "report.json",
+            "reports/new.txt",
+            "other/report",
+            "other/pyproject.toml",
+            "body/report",
+            "py.typed",
+            "conftest.py",
+            "sample_check.pth",
+        )
+    }
+    ordinary.add(roots[0].joinpath(*parts[:-1]) / "unrelated.py")
+    before = snapshot()
+    for path in sorted(ordinary | competing):
+        if path.is_dir() or not path.parent.is_dir():
+            continue
+        for command in (["metrics", "list"], ["objectives", "validate"]):
+            status = main([*command, str(checkout), "--output", str(path)])
+            result = capsys.readouterr()
+            if status == 0:
+                assert path.is_file() and snapshot() == before, path
+                assert path in ordinary, path
+                path.unlink()
+            else:
+                assert status == 2 and "--output" in result.err and path in competing, path
+    assert snapshot() == before
+
+
+def test_dangling_competitor_cannot_start_resolving_to_a_report(checkout, capsys):
+    (checkout / "checks.py").unlink()
+    (checkout / "src").mkdir()
+    (checkout / "src/checks.py").touch()
+    (checkout / "checks.py").symlink_to("report")
+    _refuses(checkout, checkout / "report", capsys)
+
+
+def test_lookup_error_cannot_expose_a_module_below_a_package(checkout, monkeypatch, capsys):
+    from importlib.machinery import PathFinder
+
+    original = PathFinder.find_spec
+
+    def fail(name, *args, **kwargs):
+        if name == "sample_space":
+            raise OSError("unavailable")
+        return original(name, *args, **kwargs)
+
+    (checkout / "pyproject.toml").write_text(
+        _CONFIG.replace("checks:run", "sample_space.inner.check:run")
+    )
+    module = checkout / "sample_space/inner/check.py"
+    module.parent.mkdir(parents=True)
+    module.write_text("raise AssertionError()")
+    monkeypatch.setattr(PathFinder, "find_spec", fail)
+    _refuses(checkout, module, capsys, inexact=True)
+    _refuses(checkout, checkout / "sample_space/inner/__init__.pyc", capsys, inexact=True)
+
+
+def test_file_blocking_a_package_stays_protected_through_other_names(checkout, capsys):
+    (checkout / "pyproject.toml").write_text(
+        _CONFIG.replace("checks:run", "sample_space.inner.check:run")
+    )
+    (checkout / "sample_space").mkdir()
+    blocking = checkout / "sample_space/inner"
+    blocking.write_text("original")
+    alias = checkout / "report"
+    alias.hardlink_to(blocking)
+    _refuses(checkout, alias, capsys)
+
+
+@pytest.mark.parametrize(
+    ("target", "provider", "destination"),
+    [
+        ("pk.check", "src/pk/check.py", "pk.py"),
+        ("pk.check", "src/pk/check.py", "pk/__init__.py"),
+        ("single", "src/single.py", "single.py"),
+        ("pk.check", "pk/check.py", "pk/check/__init__.py"),
+        ("ns.check", "src/ns/check.py", "ns/check.py"),
+    ],
+)
+def test_report_cannot_shadow_a_module_or_package(checkout, capsys, target, provider, destination):
+    (checkout / "pyproject.toml").write_text(_CONFIG.replace("checks:run", f"{target}:run"))
+    module = checkout / provider
+    module.parent.mkdir(parents=True)
+    module.touch()
+    if target.startswith("pk."):
+        (module.parent / "__init__.py").touch()
+    path = checkout / destination
+    path.parent.mkdir(exist_ok=True, parents=True)
+    _refuses(checkout, path, capsys)
+
+
+def test_missing_module_keeps_every_import_suffix_but_allows_json(checkout, capsys):
+    from importlib.machinery import all_suffixes
+
+    (checkout / "pyproject.toml").write_text(_CONFIG.replace("checks:run", "report:run"))
+    for suffix in ["", *all_suffixes()]:
+        _refuses(checkout, checkout / ("report" + suffix), capsys)
+    ordinary = checkout / "report.json"
+    assert main(["metrics", "list", str(checkout), "--json", "--output", str(ordinary)]) == 2
+    assert "report:run" in ordinary.read_text()
+
+
+@pytest.mark.parametrize("directory", ["private", "corpus", "bench/cases", "ordinary"])
+@pytest.mark.parametrize("broken", [False, True])
+def test_multiply_linked_reports_are_never_opened(checkout, directory, broken, capsys):
+    config = _CONFIG
+    if directory == "corpus":
+        config = config.replace("eval_targets =", 'corpora=["corpus"]\neval_targets =')
+    if directory == "bench/cases":
+        config = config.replace("eval_targets =", 'benchmark_packages=["bench"]\neval_targets =')
+    (checkout / "pyproject.toml").write_text(config + ("invalid=[\n" if broken else ""))
+    original = checkout / directory / "unlisted.json"
+    original.parent.mkdir(parents=True, exist_ok=True)
+    original.write_bytes(b"unchanged")
+    report = checkout / "body" / "report"
+    report.hardlink_to(original)
+    _refuses(checkout, report, capsys, inexact=broken)
+    assert original.read_bytes() == b"unchanged"
+
+
+@pytest.mark.parametrize("pointer", ["measures.toml", "prompt.txt", "score.py", "private/one"])
+def test_non_utf8_project_refuses_all_reports(checkout, pointer, capsys):
+    (checkout / "pyproject.toml").write_bytes(b"# \xe9\n" + _CONFIG.encode())
+    _refuses(checkout, checkout / pointer, capsys, inexact=True)
+    report = checkout / "report"
+    assert main(["metrics", "list", str(checkout), "--json", "--output", str(report)]) == 2
+    assert (
+        not report.exists() and _REFUSED in json.loads(capsys.readouterr().out)["error"]["message"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("pointer", "name"),
+    [
+        ('corpora = [[["nested.json"]]]', "nested.json"),
+        ('corpora = [{bad = ["nested.json"]}]', "nested.json"),
+        ('evaluator_only_paths = [["hidden"]]', "hidden/items"),
+        ('[[tool.cayu.improvement.host_scorers]]\nentry_point="nested:run"', "nested.py"),
+        ('[[tool.cayu.improvement.host_scorers]]\nwithheld=[["answers"]]', "answers"),
+        ('[[tool.cayu.improvement.held_out]]\nsplit="items.toml"', "items.toml"),
+    ],
+)
+@pytest.mark.parametrize("broken", [False, True])
+def test_malformed_containers_keep_nested_pointers(checkout, pointer, name, broken, capsys):
+    config = '[tool.cayu.improvement]\nobjectives="goals.toml"\n' + pointer + "\n"
+    (checkout / "pyproject.toml").write_text(config + ("invalid=[\n" if broken else ""))
+    target = checkout / name
+    target.parent.mkdir(exist_ok=True)
+    target.write_bytes(b"original")
+    _refuses(checkout, target, capsys, inexact=True)
+
+
+def test_failed_capture_stops_an_ordinary_report(checkout, monkeypatch, capsys):
+    import cayu.evals.objectives as objectives
+
+    def fail(self):
+        raise OSError("incomplete")
+
+    monkeypatch.setattr(objectives._ImprovementSource, "report_inputs", fail)
+    ordinary = checkout / "report"
+    ordinary.write_bytes(b"old")
+    assert main(["metrics", "list", str(checkout), "--output", str(ordinary)]) == 2
+    assert ordinary.read_bytes() == b"old"
+    assert _REFUSED in capsys.readouterr().err
+
+
+def test_uninspectable_package_prevents_output(checkout, monkeypatch, capsys):
+    from pathlib import Path
+
+    config = _CONFIG.replace("eval_targets =", 'benchmark_packages=["bench/file"]\neval_targets =')
+    (checkout / "pyproject.toml").write_text(config)
+    (checkout / "bench").mkdir()
+    original = Path.stat
+
+    def deny(path, *args, **kwargs):
+        if path == checkout / "bench/file":
+            raise PermissionError("unavailable")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", deny)
+    _refuses(checkout, checkout / "bench/unlisted", capsys, inexact=True)
+
+
+@pytest.mark.parametrize("by_name", [True, False])
+def test_directory_protection_checks_each_side_of_a_link(checkout, capsys, by_name):
+    other = checkout / "other"
+    other.mkdir()
+    if by_name:
+        (checkout / "private/link").symlink_to(other, target_is_directory=True)
+        destination = checkout / "private/link/report"
+    else:
+        (checkout / "alias").symlink_to(other, target_is_directory=True)
+        (checkout / "pyproject.toml").write_text(
+            _CONFIG.replace('["private"]', '["private", "alias"]')
+        )
+        destination = other / "report"
+    _refuses(checkout, destination, capsys)
+
+
+@pytest.mark.parametrize("header", ["[[tool.cayu]]", "[[tool]]"])
+def test_skipped_project_arrays_still_protect_readable_pointers(checkout, capsys, header):
+    prefix = "cayu." if header == "[[tool]]" else ""
+    (checkout / "pyproject.toml").write_text(
+        f'{header}\n{prefix}improvement.objectives = "goals.toml"\n'
+    )
+    _refuses(checkout, checkout / "goals.toml", capsys, inexact=True)
+    _refuses(checkout, checkout / "prompt.txt", capsys, inexact=True)
+    report = checkout / "report"
+    assert main(["objectives", "validate", str(checkout), "--output", str(report), "--json"]) == 2
+    assert (
+        not report.exists() and _REFUSED in json.loads(capsys.readouterr().out)["error"]["message"]
+    )
+
+
+def test_nested_lists_of_improvement_tables_keep_their_pointers(checkout, capsys):
+    (checkout / "pyproject.toml").write_text(
+        '[tool.cayu]\nimprovement = [[{objectives="goals.toml"}]]\n'
+    )
+    _refuses(checkout, checkout / "goals.toml", capsys, inexact=True)
+
+
+def test_missing_siblings_share_parent_resolution(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    missing = tmp_path / "missing"
+    missing.mkdir()
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.cayu.improvement]\ncorpora=" + json.dumps([f"missing/{i}" for i in range(100)])
+    )
+    original = Path.resolve
+    visits = []
+
+    def count(path, *args, **kwargs):
+        if path == missing or path.parent == missing:
+            visits.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", count)
+    report = tmp_path / "report"
+    assert main(["objectives", "validate", str(tmp_path), "--output", str(report)]) == 2
+    assert report.exists()
+    assert visits == [missing]
+
+
+@pytest.mark.parametrize("project_first", [False, True], ids=["first", "after-project"])
+@pytest.mark.parametrize(
+    "state",
+    [
+        "invalid",
+        "bom",
+        "stray-prefix",
+        "stray-suffix",
+        "missing-bracket",
+        "inside-bracket",
+        "before-comment",
+        "missing-opening",
+        "equals-prefix",
+        "bracket-in-array",
+        "zero-width",
+        "nested",
+        "integer",
+        "list-as-string",
+        "string-as-list",
+        "parent",
+        "dot",
+        "slash",
+        "absolute",
+        "loop",
+        "restricted",
+        "long",
+    ],
+)
+def test_all_project_errors_preserve_inputs(checkout, capsys, project_first, state):
+    import os
+
+    project = checkout / "pyproject.toml"
+    (checkout / "cases").write_text("original")
+    header = "[tool.cayu.improvement]"
+    pointer = {
+        "parent": "body/../cases",
+        "dot": "./cases",
+        "slash": "cases/",
+        "absolute": str(checkout / "cases"),
+    }.get(state, "cases")
+    corpora = [pointer]
+    if state == "loop":
+        (checkout / "loop").symlink_to("loop")
+        corpora.append("loop")
+    if state == "long":
+        corpora.append("x" * 5000)
+    locked = checkout / "restricted"
+    if state == "restricted":
+        if not hasattr(os, "geteuid") or os.geteuid() == 0:
+            pytest.skip("requires directory search permissions")
+        locked.mkdir()
+        (locked / "hidden").touch()
+        (checkout / "linked").symlink_to(locked / "hidden")
+        corpora.append("linked")
+    value = json.dumps(pointer if state == "string-as-list" else corpora)
+    config = _CONFIG.replace(header, f"{header}\ncorpora={value}")
+    if state == "list-as-string":
+        config = config.replace('"goals.toml"', '["goals.toml"]')
+    damaged = {
+        "stray-prefix": "!" + header,
+        "stray-suffix": header + "?",
+        "missing-bracket": header[:-1],
+        "inside-bracket": header[:-1] + "!]",
+        "before-comment": header[:-1] + " # settings",
+        "missing-opening": header[1:],
+        "equals-prefix": "=" + header,
+        "zero-width": "\u200b\u200c\u2060" + header,
+    }
+    config = config.replace(header, damaged.get(state, header))
+    if state == "bracket-in-array":
+        config = config.replace('corpora=["cases"]', 'corpora=[\n"cases", "[data]"\n]') + "bad=[\n"
+    if project_first:
+        config = '[project]\nname="example"\n' + config
+    if state == "bom":
+        config = "\ufeff" + config
+    if state == "nested":
+        config += "bad=" + "[" * 3000 + "]" * 3000 + "\n"
+    if state == "integer":
+        config += "bad=" + "9" * 5000 + "\n"
+    if state == "invalid":
+        config += "bad=[\n"
+    project.write_text(config)
+    if state == "restricted":
+        locked.chmod(0)
+    try:
+        for name in (
+            "pyproject.toml",
+            "goals.toml",
+            "measures.toml",
+            "prompt.txt",
+            "cases",
+            "checks.py",
+            "score.py",
+            "private/one",
+            "private/two",
+            "private/split.toml",
+        ):
+            _refuses(checkout, checkout / name, capsys, inexact=True)
+        report = checkout / "report"
+        assert main(["metrics", "list", str(checkout), "--json", "--output", str(report)]) == 2
+        assert not report.exists()
+        assert _REFUSED in json.loads(capsys.readouterr().out)["error"]["message"]
+    finally:
+        if state == "restricted":
+            locked.chmod(0o700)
+
+
+@pytest.mark.parametrize("state", ["valid", "missing", "broken", "objectives", "metrics"])
+def test_directory_destination_reports_a_directory_error(checkout, capsys, state):
+    import errno
+    import os
+
+    if state == "missing":
+        (checkout / "pyproject.toml").write_text("")
+    elif state == "broken":
+        (checkout / "pyproject.toml").write_text(_CONFIG + "bad=[\n")
+    elif state == "objectives":
+        (checkout / "goals.toml").write_text("bad=[")
+    elif state == "metrics":
+        (checkout / "measures.toml").write_text("bad=[")
+    destination = checkout / "reports"
+    (destination / "nested").mkdir(parents=True)
+    for command in (["metrics", "list"], ["objectives", "validate"]):
+        for flags in ([], ["--json"]):
+            assert main([*command, str(checkout), *flags, "--output", str(destination)]) == 2
+            result = capsys.readouterr()
+            if state in {"valid", "missing"}:
+                assert "could not write output" in result.err
+                assert os.strerror(errno.EISDIR) in result.err
+            else:
+                assert _REFUSED in result.out + result.err
+            assert "hard link" not in result.err + result.out
+
+
+@pytest.mark.parametrize("document", ["pyproject.toml", "goals.toml", "measures.toml"])
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be", "nul"])
+def test_ambiguous_encoding_refuses_file_output(checkout, capsys, document, encoding):
+    path = checkout / document
+    source = path.read_text()
+    path.write_bytes(
+        source.encode("utf-16-le") if encoding == "nul" else ("\ufeff" + source).encode(encoding)
+    )
+    report = checkout / "report"
+    report.write_bytes(b"old")
+    for command in (["metrics", "list"], ["objectives", "validate"]):
+        for flags in ([], ["--json"]):
+            assert main([*command, str(checkout), *flags, "--output", str(report)]) == 2
+            result = capsys.readouterr()
+            message = json.loads(result.out)["error"]["message"] if flags else result.err
+            assert _REFUSED in message
+            assert report.read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("scope", ["objectives", "metrics"])
+@pytest.mark.parametrize("defect", ["latin", "bom", "zero-width", "oversize"])
+def test_unreadable_documents_prevent_writes_to_nested_inputs(checkout, capsys, scope, defect):
+    if scope == "objectives":
+        path = checkout / "goals.toml"
+        raw = b'[mutable_surfaces]\nbody_paths=["only.txt"]\n'
+        target = checkout / "only.txt"
+    else:
+        path = checkout / "measures.toml"
+        raw = b'[[metrics]]\nsource.eval_target="only:run"\n'
+        target = checkout / "only.py"
+    target.write_bytes(b"original")
+    prefix = {
+        "latin": b"# \xe9\n",
+        "bom": b"\xef\xbb\xbf",
+        "zero-width": "\u200b".encode(),
+        "oversize": b"#\n" * (1 << 19),
+    }[defect]
+    path.write_bytes(prefix + raw)
+    _refuses(checkout, target, capsys, inexact=True)
+    _refuses(checkout, checkout / "unrelated", capsys, inexact=True)
+
+
+def test_nested_body_limit_refuses_an_ordinary_report(checkout, capsys):
+    paths = [f"body/{i}" for i in range(257)]
+    (checkout / "goals.toml").write_text("[mutable_surfaces]\nbody_paths=" + json.dumps(paths))
+    report = checkout / "report"
+    report.write_bytes(b"old")
+    for command in (["metrics", "list"], ["objectives", "validate"]):
+        for flags in ([], ["--json"]):
+            assert main([*command, str(checkout), *flags, "--output", str(report)]) == 2
+            result = capsys.readouterr()
+            assert report.read_bytes() == b"old"
+            message = json.loads(result.out)["error"]["message"] if flags else result.err
+            assert "256" in message and _REFUSED in message
+
+
+def test_missing_candidate_in_linked_source_directory(checkout, capsys):
+    source = checkout / "sources"
+    source.mkdir()
+    (checkout / "src").symlink_to(source, target_is_directory=True)
+    (checkout / "pyproject.toml").write_text(_CONFIG.replace('["checks:run"]', '["absent:run"]'))
+    _refuses(checkout, source / "absent.py", capsys)
+
+
+@pytest.mark.parametrize("linked_input", [False, True])
+def test_name_protection_when_parent_traversal_follows_a_link(
+    checkout, capsys, linked_input, monkeypatch
+):
+    # The normalized name is prompt.txt, but following jump before .. selects
+    # other/prompt.txt. File identity and resolved paths alone cannot match.
+    child = checkout / "other/child"
+    child.mkdir(parents=True)
+    (checkout / "jump").symlink_to(child, target_is_directory=True)
+    (checkout / "other/prompt.txt").write_bytes(b"other")
+    if linked_input:
+        from pathlib import Path
+
+        original = Path.lstat
+
+        def deny(path, *args, **kwargs):
+            if path == checkout / "prompt.txt":
+                raise PermissionError("use the destination name before probing aliases")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "lstat", deny)
+        report = checkout / "alias"
+        report.symlink_to(checkout / "prompt.txt")
+    else:
+        report = checkout / "jump/../prompt.txt"
+    _refuses(checkout, report, capsys)
+
+
+@pytest.mark.parametrize("contents", ["comments", "dependencies", "nearer-project"])
+@pytest.mark.parametrize("metrics", [True, False])
+@pytest.mark.parametrize("command", [["objectives", "validate"], ["metrics", "list"]])
+def test_large_project_file_allows_reports_and_keeps_inputs(
+    checkout, capsys, contents, metrics, command
+):
+    size = 6 * (1 << 20) // 5  # 1.2 MiB
+    metadata = '[project]\nname="example"\nversion="1"\n'
+    if contents == "dependencies":
+        dependencies = ",\n".join(f'"example-{i:05}-{"a" * 80}>=1"' for i in range(12000))
+        metadata += f"dependencies=[{dependencies}]\n"
+    config = _CONFIG if metrics else _CONFIG.replace('metrics = "measures.toml"\n', "")
+    start = checkout
+    if contents == "nearer-project":
+        # A nearer file without Cayu settings must not block the upward search.
+        (checkout / "pyproject.toml").write_text(config)
+        start = checkout / "subdir"
+        start.mkdir()
+        config = ""
+    project = start / "pyproject.toml"
+    padding = "#" * (size - len(metadata) - len(config) - 1)
+    project.write_bytes(f"{metadata}{padding}\n{config}".encode())
+    assert project.stat().st_size == size
+    args = [*command, str(start), "--json"]
+    assert main(args) == 0
+    terminal = capsys.readouterr().out
+    report = start / "report.json"
+    assert main([*args, "--output", str(report)]) == 0
+    assert report.read_text() == terminal
+    assert not capsys.readouterr().out
+
+    for path in (project, checkout / ("measures.toml" if metrics else "goals.toml")):
+        before = path.read_bytes()
+        assert main([*args, "--output", str(path)]) == 2
+        assert path.read_bytes() == before
+        assert "must not overwrite" in json.loads(capsys.readouterr().out)["error"]["message"]
+
+
+@pytest.mark.parametrize("name", ["benchmark.json", "custom.json"])
+def test_root_manifest_refuses_every_output(tmp_path, capsys, name):
+    from cayu.evals.benchmark_package import load_benchmark_package
+    from cayu.evals.benchmark_synthetic import write_synthetic_benchmark_package
+
+    root = tmp_path / "project"
+    manifest = write_synthetic_benchmark_package(root).rename(root / name)
+    data = root / load_benchmark_package(manifest).package.files[0].path
+    (root / "pyproject.toml").write_text(
+        f'[tool.cayu.improvement]\nobjectives="goals.toml"\nbenchmark_packages=["{name}"]\n'
+    )
+    (root / "goals.toml").write_text(_GOALS.split("[mutable_surfaces]")[0])
+    for target in (data, manifest, root / "report", tmp_path / "outside"):
+        _refuses(root, target, capsys, inexact=True)

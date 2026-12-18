@@ -852,6 +852,34 @@ from cayu.evals.memory_reporting import (
 from cayu.evals.memory_reporting import (
     render_memory_experiment_report_html as render_memory_experiment_report_html,
 )
+from cayu.evals.metric_catalog import BuiltinMetricRowV1 as BuiltinMetricRowV1
+from cayu.evals.metric_catalog import CustomMetricRowV1 as CustomMetricRowV1
+from cayu.evals.metric_catalog import MetricCatalogV1 as MetricCatalogV1
+from cayu.evals.metric_catalog import metric_objective_fingerprint as metric_objective_fingerprint
+from cayu.evals.metric_catalog import project_metric_catalog as project_metric_catalog
+from cayu.evals.metric_validation import MetricDeclarationError as MetricDeclarationError
+from cayu.evals.metric_validation import MetricDiagnosticV1 as MetricDiagnosticV1
+from cayu.evals.metric_validation import load_project_metrics as load_project_metrics
+from cayu.evals.metric_validation import project_metrics_from_toml as project_metrics_from_toml
+from cayu.evals.metrics import CustomMetricV1 as CustomMetricV1
+from cayu.evals.metrics import MetricBaselineV1 as MetricBaselineV1
+from cayu.evals.metrics import MetricConnectionV1 as MetricConnectionV1
+from cayu.evals.metrics import MetricDecisionV1 as MetricDecisionV1
+from cayu.evals.metrics import MetricDomainV1 as MetricDomainV1
+from cayu.evals.metrics import MetricHostScorerV1 as MetricHostScorerV1
+from cayu.evals.metrics import MetricMeanV1 as MetricMeanV1
+from cayu.evals.metrics import MetricNamedCheckV1 as MetricNamedCheckV1
+from cayu.evals.metrics import MetricPopulationV1 as MetricPopulationV1
+from cayu.evals.metrics import MetricRatioV1 as MetricRatioV1
+from cayu.evals.metrics import MetricReducerV1 as MetricReducerV1
+from cayu.evals.metrics import MetricSampleBaselineV1 as MetricSampleBaselineV1
+from cayu.evals.metrics import MetricSourceV1 as MetricSourceV1
+from cayu.evals.metrics import MetricSpendV1 as MetricSpendV1
+from cayu.evals.metrics import MetricStratumV1 as MetricStratumV1
+from cayu.evals.metrics import MetricWindowBaselineV1 as MetricWindowBaselineV1
+from cayu.evals.metrics import ProjectMetricsV1 as ProjectMetricsV1
+from cayu.evals.metrics import metric_measurement_fingerprint as metric_measurement_fingerprint
+from cayu.evals.metrics import project_metrics_fingerprint as project_metrics_fingerprint
 from cayu.evals.models import EVAL_SCHEMA_VERSION as EVAL_SCHEMA_VERSION
 from cayu.evals.models import TRAJECTORY_SCHEMA_VERSION as TRAJECTORY_SCHEMA_VERSION
 from cayu.evals.models import WORKSPACE_PROBE_MAX_BYTES as WORKSPACE_PROBE_MAX_BYTES

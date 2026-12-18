@@ -803,3 +803,58 @@ def test_validator_reports_missing_scorer_modules_withheld_files_and_splits(
         "host scorer for evals.questions:build_eval evals.answer_scorer:build_scorer cannot be "
         "found, so it cannot be protected.",
     )
+
+
+def test_unchanged_objective_target_bytes_and_project_identities(tmp_path: Path) -> None:
+    from cayu._validation import canonical_durable_json_bytes
+    from cayu.evals import ObjectiveTargetsV1
+
+    simple = load_project_improvement(_EXAMPLE)
+    scored = load_project_improvement(_scored_project(tmp_path))
+    assert project_objectives_fingerprint(project_objectives_from_toml(_MINIMAL)) == (
+        "sha256:51f1e8c2e0c7cd19a25d67b146971846f4ecd918f09f19475defcee429ce3afd"
+    )
+    assert (
+        simple.objectives_fingerprint
+        == scored.objectives_fingerprint
+        == ("sha256:ca035e2c7887593eb41706e382e388dd6b93e48751ffef9c47f787cbe92c4599")
+    )
+    assert scored.declaration_fingerprint == (
+        "sha256:a6b2cf07ef7fa37663ed6d2fc0994c70b94cc3ba6e1f6ae0a6a2971e4db15131"
+    )
+    for declaration in (simple, scored):
+        report = project_improvement_document(declaration)
+        assert "metrics" not in report["improvement"]
+        assert "metrics" not in report and "metrics_fingerprint" not in report
+    for targets, cost, seconds, attention in (
+        (ObjectiveTargetsV1(), "null", "null", "null"),
+        (ObjectiveTargetsV1(seconds_per_verified_completion=30), "null", "30", "null"),
+        (simple.objectives.targets, '{"amount":"0.25","currency":"USD"}', "90", '"0.2"'),
+    ):
+        first = '"cost_per_verified_completion":' + cost
+        second = '"seconds_per_verified_completion":' + seconds
+        third = '"human_attention_requests_per_verified_completion":' + attention
+        assert targets.model_dump_json().encode() == f"{{{first},{second},{third}}}".encode()
+        assert canonical_durable_json_bytes(targets.model_dump(mode="json"), "targets") == (
+            f"{{{first},{third},{second}}}".encode()
+        )
+
+
+def test_objectives_path_errors_keep_the_exact_message(tmp_path, monkeypatch):
+    root = _project(tmp_path)
+    path = root / "cayu-objectives.toml"
+    saved = path.rename(root / "saved.toml")
+
+    def check(expected):
+        with pytest.raises(ProjectImprovementError) as caught:
+            load_project_improvement(root)
+        assert str(caught.value) == expected
+
+    check(f"{root / 'pyproject.toml'}: objectives file cayu-objectives.toml does not exist.")
+    path.symlink_to(saved)
+    check("cayu-objectives.toml: project paths must not contain symbolic links.")
+    path.unlink()
+    saved.rename(path)
+    resolve = Path.resolve
+    monkeypatch.setattr(Path, "resolve", lambda self: tmp_path if self == path else resolve(self))
+    check("cayu-objectives.toml: path is outside the project.")

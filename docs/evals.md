@@ -593,10 +593,10 @@ Each part is usable on its own and exported from `cayu.evals`:
   declares no improvement table. Both return a `ProjectImprovementDeclaration` with
   the config, objectives, `objectives_fingerprint`, `declaration_fingerprint`, and
   `protected_paths`: `pyproject.toml`,
-  the objectives file, the declared corpora, benchmark package directories and
-  evaluator-only paths, and for each eval target the files importing it runs: the
-  `__init__.py` of every enclosing package and the module's own file. The module
-  is located with Python's path-based finder, which runs no code, searching the
+  the objectives and optional metrics files, declared corpora, benchmark package
+  directories and evaluator-only paths. Each eval target and scorer also
+  protects its module file and the `__init__.py` of every enclosing package.
+  Python's path-based finder locates the module without running code. It searches the
   project root first as `cayu eval run` does, then `src/`, then the interpreter's
   import path;
 - `validate_project_improvement(declaration)` checks the declaration against the
@@ -620,11 +620,66 @@ cayu objectives validate path/to/agent --json
 ```
 
 The command prints both fingerprints and exits `0` when the declaration is valid,
-and lists the problems and exits `2` otherwise. The report goes to standard output,
-or to the `--output` file, which every run rewrites after reading the project; an
-`--output` path that would replace a `pyproject.toml` or anything the declaration
-protects is refused. A declaration that cannot be loaded at all is reported on
-standard error. `--json` emits the whole
+and lists the problems and exits `2` otherwise. By default the report goes to
+the terminal. Both `cayu objectives validate` and `cayu metrics list` write
+an `--output` file only when they can identify every input. Even a declaration
+with schema errors can replace an old report if all its pointers are clear.
+
+If a file cannot be read and parsed in full or a pointer cannot be checked,
+writing a report could replace an input. The command leaves the destination
+untouched, prints the report and the reason on the terminal and exits `2`.
+In JSON the reason appears in `error.message`. Fix the declaration or run
+again without `--output`.
+
+Use UTF-8 TOML without a byte order mark. The commands read each
+`pyproject.toml` in full. The 1 MiB limit applies only to the objectives
+file and the optional metrics file. Each must be a regular file inside
+the project without symbolic links. Use normalized project-relative paths
+and `module:attribute` references with an ASCII identifier for each dotted
+part. A wrong pointer type, a NUL in a pointer
+or more than 256 entries in a pointer list or per-target table prevents
+file output. The commands never infer paths from fragments of broken TOML.
+
+An existing file with
+more than one hard link (`st_nlink > 1`) is always refused, even for an
+unrelated report. Another name could point inside a protected directory.
+Directory link counts do not trigger this rule. Choose a separate report
+file or omit `--output`.
+
+| Input | What the report must leave alone |
+| --- | --- |
+| Project discovery | Every `pyproject.toml` on the upward search from the starting directory. A project file in an unrelated subdirectory is outside that search. |
+| Objectives, metrics and corpora | The named files. A report alongside them is allowed. If a corpus path names a directory by mistake, the whole directory is protected. |
+| Evaluator-only paths, held-out splits and withheld files | The whole evaluator-only tree and each named input in its own right, even if the enclosing directory was omitted. A split names a single file. A directory given as a withheld path protects its contents. |
+| Benchmark packages | The entire package directory, including `benchmark.json` and the files the manifest names. Naming the manifest directly or leaving it missing keeps the directory protected. A manifest at the project root prevents all file output. Move the package into its own directory or omit `--output`. |
+| Mutable bodies | Each named file. The validator checks directories for symbolic links, but does not read ordinary files in them as declaration inputs. A separate report inside a mutable directory is allowed. |
+| Eval and scorer modules, including per-target keys and metric sources | Every module file and package initializer found, plus every import candidate at each step of the search described below. |
+
+For each part of a dotted name, the commands check all locations in that
+lookup, starting with the project root, `src/` and the Python search path.
+A package supplies the locations for the next part. A namespace may supply
+several. For a part named `check`, the guard reserves `check` itself so a file
+cannot take a package directory's place. It also reserves `check.py`,
+`check/__init__.py` and their equivalents for every suffix returned by
+`importlib.machinery.all_suffixes()`, including bytecode and extension modules.
+A failed lookup retains the files already found. If the finder cannot inspect
+an intermediate package, the guard protects the subtree at that component.
+
+For example, when `ns.check:run` comes from `src/ns/check.py`, writing a
+report to `ns/check.py` could select that report on the next lookup. Use
+`ns/report.json` or `reports/check.json` in an existing directory instead.
+The commands do not discover neighboring `py.typed`, `.pth` or `conftest.py`
+files unless another rule above covers them.
+
+A NUL byte in `--output` prevents writing. If the destination itself
+would replace or shadow an input, choose a different report path.
+
+The guard compares names using the platform's path rules and checks resolved
+paths and existing file identities. Alternate spellings on case-insensitive
+or Unicode-normalizing filesystems have not been verified. The check does
+not lock the filesystem against changes between the check and the write.
+
+A declaration that cannot be loaded at all is reported on standard error. `--json` emits the whole
 declaration, its fingerprints, protected paths and problems for clients outside
 Python; when the declaration cannot be loaded at all it emits an `error` object
 with code `OBJECTIVES_COMMAND_FAILED` and a message instead. The Runtime defines and validates this declaration but does not enforce
@@ -640,6 +695,226 @@ a message and a fix. The codes are `no_improvement_declaration`,
 `invalid_improvement_declaration`, `no_eval_target`, `no_host_scorer`,
 `no_held_out_split` and `held_out_split_missing`. Readiness never changes the
 exit status. `cayu guide improvable-agents` says how to add each item.
+
+### Declare and inspect metrics
+
+Use `cayu metrics list` to see what a project aims to achieve. It lists correctness,
+cost, time and attention, followed by custom metrics in ID order. A missing target
+appears as “no numeric target” or JSON `null`. The suite floor still applies. The
+last three built-ins read the existing objectives targets per verified completion.
+Attention includes mandatory requests. Neither command measures an outcome.
+
+| Built-in ID | Unit | Direction |
+| --- | --- | --- |
+| `correctness` | `fraction` | maximize |
+| `cost` | `money_per_verified_completion` | minimize |
+| `time` | `seconds_per_verified_completion` | minimize |
+| `attention` | `requests_per_verified_completion` | minimize |
+
+```bash
+cayu objectives validate path/to/agent
+cayu objectives validate path/to/agent --json
+cayu metrics list path/to/agent
+cayu metrics list path/to/agent --json
+```
+
+Both commands search upward from the working directory when the path is omitted.
+Both support `--output FILE`, exit 0 on local success and exit 2 on invalid input.
+The list JSON includes the declaration fingerprint and an ordered `metrics` array.
+Every row carries `id`, `direction`, `unit` and `target`. A time target is an integer.
+Other numeric targets are decimal strings. Money includes `currency` when specified.
+Correctness has `suite_floor = true`. Custom rows also include `display_name`,
+`meaning`, `minimum_gain`, `baseline`, a `source` summary, `measurement_fingerprint`,
+`objective_fingerprint` and `authority` set to `pending`. A failed list returns
+an `error` object instead of a catalog. Validation shows the full declaration. For custom metrics it also lists the
+`pending_host_checks`. Only a host can verify source authority, independence from
+the Agent and its delegates, equivalent trial and live observation, baseline
+evidence, scorer qualification and operator approval. A local readiness result
+cannot certify any of these. Validation reports independent errors together,
+with the field, fix and an example of the expected shape in `metric_diagnostics`.
+
+To add a numeric correctness target or custom metrics, add this line **inside**
+the existing `[tool.cayu.improvement]` table in `pyproject.toml`.
+
+```toml
+metrics = "cayu-metrics.toml"
+```
+
+The file must be a separate UTF-8 TOML document within the project. It has the
+same 1 MiB limit and path protections as the objectives file. Each array can
+contain at most 256 entries, including `metrics`, `decision.strata` and
+`source.evidence_fields`. The reader checks raw arrays before validating terms.
+It skips the contents of oversized arrays and reports their lengths first.
+Dotted keys have at most four components. The decoded document has at most
+64 levels of nesting. Before parsing, the reader allows up to 112,347 table
+prefixes. Outside strings and comments, each dot, line starting with `[`
+after indentation and assignment of an array or inline table counts once.
+This fits a file filled with repeated
+`[[metrics.decision.strata]]` headers.
+
+Keep the metrics file outside every mutable body path. The check covers parent
+directories, case and Unicode aliases and trailing dots and spaces. Symbolic links in the path and hard links
+to the metrics file are refused.
+Human approval cannot waive this rule. A candidate must never edit the measure
+used to judge it. Without the pointer, no file is discovered and the original
+declaration identity is unchanged.
+
+Here is a complete file for a project with `checks:run` in `eval_targets`. The
+numbers illustrate a proposed decision. Choose them from the actual requirement
+and budget. Omit `correctness_target` to keep just the suite floor for correctness.
+A file with only the version and a numeric correctness target is also valid.
+
+```toml
+schema_version = 1
+correctness_target = "0.95"
+
+[[metrics]]
+id = "custom.first_ready"
+display_name = "First answer ready"
+meaning = "Share of first answers that match the reference and requested format."
+unit = "fraction"
+domain = { min = 0, max = 1 }
+direction = "maximize"
+baseline = { kind = "sample", sample = "reviewed-panel" }
+target = "0.9"
+minimum_gain = "0.05"
+[metrics.population]
+eligible = "Questions with a reference and a requested format at intake."
+unit_id = "question"
+completion = "closed"
+failure = "Wrong, misformatted or verified absent first proposal."
+[metrics.reducer]
+kind = "ratio_of_sums"
+basis = "binary_per_unit"
+numerator = "ready"
+denominator = "eligible"
+[metrics.source]
+kind = "named_check"
+check = "answer-format"
+binding = "first-proposal"
+revision = "v1"
+reference_revision = "reference-v1"
+eval_target = "checks:run"
+trial_observer = "trial-observer"
+live_observer = "live-observer"
+evidence_fields = ["question", "closed", "proposal"]
+[metrics.decision]
+independent_unit = "question"
+strata = [{ id = "all", weight = "1" }]
+risk = "0.05"
+power = "0.8"
+max_correctness_loss = "0"
+max_spend = { amount = "50", currency = "USD" }
+missing_evidence = "require_complete"
+```
+
+Each custom entry must supply its complete terms. The parser does not fill in
+targets, decision settings or authority. Use each ID once. Custom IDs begin
+with `custom.`. Portable IDs start with a lowercase ASCII letter, use lowercase
+ASCII letters, digits and the separators `.`, `_`, `-`, and have at most 128
+characters including any prefix. End with a letter or digit. Empty segments are
+invalid. IDs in a set must remain distinct when all separators are read as dots.
+Use portable IDs for logical references. Write prose in NFC without control or
+zero-width characters. Never
+put credentials, connection URLs or executable callbacks in a declaration.
+
+- Give the metric a display name, a precise meaning and a unit. Choose
+  `maximize` or `minimize`. Use any portable lowercase ID for the unit, such as
+  `items_per_order`. Only `fraction` and `money` have special checks. Give at
+  least one inclusive domain bound. A fraction uses 0 and 1. For `money`,
+  give one explicit `currency` for the bounds, target
+  and minimum gain. Use exact integers or quoted canonical decimals such as
+  `"0.25"`. Floats, exponents and redundant zeros are refused. Targets must be
+  in range. Integers must be within ±(2⁵³ − 1). A quoted decimal allows 64
+  characters including the decimal point and excluding the optional minus sign.
+  The minimum gain is a positive, attainable absolute amount in the metric’s
+  unit and direction. For a fraction, `"0.05"` means five percentage points.
+  The lower bound on gain must strictly exceed the minimum. The upper bound
+  on correctness loss may equal the margin.
+- Name a frozen independent sample or use a closed Release window, for example
+  `baseline = { kind = "release_window", release = "example", start = "2025-01-01T00:00:00Z", end = "2025-02-01T00:00:00Z" }`.
+  Use an immutable sample ID or a Release ID and quoted UTC timestamps. The start
+  is inclusive and the end exclusive. The host resolves the reference to counts,
+  a value and an evidence digest matching the measurement fingerprint. A claimed
+  value alone cannot prove a baseline.
+- Describe eligibility at intake, the identity counted once, the closing event
+  and a witnessed failure. A missed answer counts as a miss even after a later
+  correction. Losing the recording leaves the evidence incomplete.
+- Use `mean` with one `contribution` field, or `ratio_of_sums` with distinct
+  `numerator` and `denominator` fields and a required `basis`. Choose
+  `binary_per_unit` for a 0 or 1 numerator and a denominator of 1 per eligible
+  unit. Choose `general` for other contributions. Divide the sums. A zero total
+  denominator means unmeasured. A raw `count` needs a fixed exposure rule and
+  is not supported yet.
+- Name the source binding, revision, reference revision, declared eval target,
+  independent trial and live observers and input fields. The immutable source
+  `revision` covers field schema, unit identity, eligibility, closure and stratum
+  assignment. Change it whenever a rule changes. The immutable `reference_revision`
+  pins the reference facts and grading rules. Include the counted
+  identity, closing event and independent unit in those fields. For a
+  `named_check`, name the registry check. For `host_scorer`, replace `check`
+  with `scorer`, the ID of a reviewed, isolated scorer with locked dependencies.
+  For `connection`, keep `check` and add `connection`, `resource`, `observed_field` and a
+  distinct immutable `event_id`. Include both field and event ID in the evidence
+  fields. The host must verify read scope, ownership, effective writers and
+  lineage. A read-only observer alone cannot establish independence.
+- Declare one comparison, grouping repeats by independent unit. Use unique
+  strata with positive weights summing to one, or `all` alone. With multiple
+  strata, set `decision.stratum_field` to the field assigning each unit to its
+  stratum. Whenever supplied, it must appear in `source.evidence_fields`. Risk and power
+  must lie strictly between zero and one. Allowed correctness loss is a fraction
+  from zero through one. Write maximum spend as a nonnegative integer or quoted decimal
+  with an explicit currency. Choose `require_complete` or, with both bounds,
+  `worst_case` for missing evidence. An operator must approve the comparison
+  and spend separately.
+
+From `cayu.evals`, use `project_metrics_from_toml` or `load_project_metrics` to
+read a `ProjectMetricsV1` and `project_metric_catalog(declaration)` to combine
+it with objectives. Its rows are `BuiltinMetricRowV1` and `CustomMetricRowV1`.
+Both metrics readers raise `MetricDeclarationError` with `diagnostics` on failure.
+The measurement fingerprint covers meaning, population,
+unit, domain, direction, reducer including basis and source rules. Rewording
+the meaning, eligibility or failure description starts a new measurement series.
+Each new digest includes its purpose and schema version. Absent optional terms
+are omitted from canonical declarations. The objective fingerprint
+adds the baseline, target, minimum gain, suite floor and decision. Editing a
+target preserves measurement history. Changing only a display name changes
+the file and declaration fingerprints. With a pointer, pass `metrics=document`
+to `project_improvement_fingerprint(config, objectives, metrics=document)`.
+The declaration includes the path and canonical metrics fingerprint. Actual
+grants, observed evidence and execution artifacts are outside these terms.
+
+#### Metric diagnostics
+
+Each diagnostic gives `code`, `metric_id` (null without a valid entry ID),
+`field`, `message`, `fix` and `example`. Examples show the required shape.
+No example supplies a missing value. Diagnostic field paths longer than 512
+characters show both ends with an ellipsis in between. An empty key appears as
+`""`. Line breaks in keys appear as `\n` or `\r`.
+
+After the file and array checks pass, text and JSON list invalid eval references
+and targets first, followed by missing required terms, other value errors and
+finally unknown keys. This order also determines which details fit in a capped
+report.
+
+| Codes | What to check |
+| --- | --- |
+| `metric_array_too_long` | Reduce the named array to at most 256 entries, then validate again. |
+| `metric_diagnostics_omitted` | Text and JSON return at most 256 metric diagnostics per file. On overflow the last row gives the exact number omitted after the first 255. Correct those terms and validate again. |
+| `metric_field_required`, `metric_field_invalid`, `metric_field_unknown` | Add, correct or remove the named term. |
+| `metric_id_reserved`, `metric_duplicate` | Pick a distinct custom ID outside the built-ins. |
+| `metric_terms`, `metric_target_out_of_domain`, `metric_gain_invalid` | Reconcile related terms, bounds and the proposed gain. |
+| `metric_eval_target_unknown` | Name a declared eval target. |
+| `trial_source_missing`, `live_source_missing` | Supply the missing observer ID. |
+| `metrics_file_missing`, `metrics_file_invalid` | Check file presence, readability, encoding, size and TOML syntax. |
+| `metric_path_invalid`, `metric_path_overlap` | Choose a separate project file outside mutable paths. |
+
+Host checks use `binding_authority` for binding and revision approval,
+`writer_independence` for who can change the evidence, `trial_live_parity` for
+equivalent observation and scoring, `baseline_verification` for the closed
+reference and `qualification_and_approval` for calibration and authorization.
+A host scorer also needs `scorer_isolation`. A connection needs
+`connection_authority` for its read scope, writers and event lineage.
 
 ## Author-first suite contracts
 

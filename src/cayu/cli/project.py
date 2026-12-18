@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import os
+import stat
 import sys
 import tomllib
 from collections.abc import Iterator
@@ -153,6 +154,7 @@ def discover_cayu_project_configuration(
     *,
     discovery_keys: tuple[str, ...],
     start: Path | None = None,
+    report_issues: list[str] | None = None,
 ) -> CayuProjectConfiguration | None:
     """Find the nearest applicable ``[tool.cayu]`` configuration.
 
@@ -166,8 +168,21 @@ def discover_cayu_project_configuration(
         directory = directory.parent
     for candidate in (directory, *directory.parents):
         pyproject = candidate / "pyproject.toml"
-        if not pyproject.is_file():
-            continue
+        if report_issues is None:
+            if not pyproject.is_file():
+                continue
+        else:
+            # is_file can hide a permission error. Only an absent project
+            # file is safe to skip when a report might replace its inputs.
+            try:
+                info = pyproject.stat()
+            except FileNotFoundError:
+                if pyproject.is_symlink():
+                    report_issues.append("a project file is a dangling link")
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                report_issues.append("a project file is not a regular file")
+                continue
         try:
             config = tomllib.loads(pyproject.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
@@ -176,6 +191,10 @@ def discover_cayu_project_configuration(
             raise ProjectError(f"{pyproject} exceeds the supported TOML nesting.") from exc
         tool_config = config.get("tool", {})
         cayu_config = tool_config.get("cayu", {}) if isinstance(tool_config, dict) else {}
+        if report_issues is not None and (
+            not isinstance(tool_config, dict) or not isinstance(cayu_config, dict)
+        ):
+            report_issues.append("the project tool settings must be tables")
         if not isinstance(cayu_config, dict):
             continue
         if not any(key in cayu_config for key in discovery_keys):

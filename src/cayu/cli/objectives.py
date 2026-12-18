@@ -5,16 +5,28 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from cayu.cli._output import add_output_options, output_destination
+from cayu.cli._output import add_output_options, output_destination, terminal_safe
 
 if TYPE_CHECKING:
-    from cayu.evals.objectives import ProjectImprovementDeclaration
+    from cayu.evals.objectives import (
+        ProjectImprovementDeclaration,
+        _ReportInputs,
+    )
+
+_REPORT_HELP = (
+    "Write a report only if all declarations parse and every input path and module reference "
+    "can be checked. Schema errors still go to the file when all inputs are known. "
+    "Otherwise the report stays on the terminal because writing it could replace an input."
+)
 
 _COMMAND_FAILED = "OBJECTIVES_COMMAND_FAILED"
+_AUTHORITY = "Only a host can perform these checks. Offline validation grants no authority."
 
 
 def add_objectives_parser(subparsers: Any) -> None:
@@ -44,13 +56,22 @@ def add_objectives_parser(subparsers: Any) -> None:
         metavar="PROJECT_DIR",
         help="Directory to search upward from (default: the working directory).",
     )
-    add_output_options(validate, formats=("json", "table"), default="table")
+    add_output_options(
+        validate, formats=("json", "table"), default="table", output_help=_REPORT_HELP
+    )
 
 
 def run_objectives(args: argparse.Namespace) -> int:
+    return run_declaration(args, listing=False)
+
+
+def run_declaration(args: argparse.Namespace, *, listing: bool) -> int:
+    from cayu.evals.metric_catalog import pending_host_checks
     from cayu.evals.objectives import (
         ProjectImprovementError,
-        discover_project_improvement,
+        _discover_improvement,
+        _InexactInputs,
+        _ReportInputs,
         validate_project_improvement,
     )
 
@@ -58,45 +79,117 @@ def run_objectives(args: argparse.Namespace) -> int:
     declaration: ProjectImprovementDeclaration | None = None
     # Why the declaration could not be read, as a readiness code, once the search starts.
     unloaded: str | None = None
+    inputs: _ReportInputs | None = None
+    issues: list[str] = []
     try:
         # Discovery walks upward, so a mistyped directory would silently validate
         # whichever project encloses it.
         if args.project is not None and not start.is_dir():
             raise ProjectImprovementError(f"{args.project} is not a directory.")
         unloaded = "invalid_improvement_declaration"
-        declaration = discover_project_improvement(start)
-        if declaration is None:
+        try:
+            source = _discover_improvement(
+                start, report_issues=issues if args.output is not None else None
+            )
+        except Exception as exc:
+            if args.output is None or isinstance(exc, (OSError, ValueError, RecursionError)):
+                raise
+            raise ProjectImprovementError("Could not inspect the project file.") from exc
+        if args.output is not None and not issues:
+            # None is the fail-closed state. A successful search with no
+            # declaration has an exact, empty set apart from project files.
+            try:
+                inputs = source.report_inputs() if source is not None else _ReportInputs({}, set())
+            except _InexactInputs as exc:
+                issues.append(str(exc))
+            except Exception:
+                issues.append("the declaration inputs could not all be checked")
+        if source is None:
             unloaded = "no_improvement_declaration"
             raise ProjectImprovementError(
                 "No Cayu project with [tool.cayu.improvement] found. Add "
                 'objectives = "cayu-objectives.toml" and the improvement evals under '
                 "[tool.cayu.improvement]."
             )
+        declaration = source.load()
         problems = validate_project_improvement(declaration)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         if args.output_format == "table":
-            print(f"error: {exc}", file=sys.stderr)
-        report = _error_report(args, str(exc), readiness=_unloaded_readiness(unloaded))
+            print(terminal_safe(f"error: {exc}", keep_lines=True), file=sys.stderr)
+        diagnostics = []
+        if isinstance(exc, ProjectImprovementError):
+            diagnostics = [d.model_dump(mode="json") for d in exc.diagnostics]
+        if diagnostics and args.output_format == "table":
+            print(_AUTHORITY, file=sys.stderr)
+            for item in pending_host_checks(None):
+                print(f"- {item['message']}", file=sys.stderr)
+        report = _error_report(
+            args,
+            str(exc),
+            readiness=_unloaded_readiness(unloaded, metrics=bool(diagnostics)),
+            diagnostics=diagnostics,
+        )
         status = 2
     else:
-        report = _report(args, declaration, problems)
+        if listing and not problems:
+            from cayu.cli.metrics import catalog_report
+
+            report = catalog_report(args, declaration)
+        elif listing and args.output_format == "json":
+            from cayu.evals.objectives import metric_project_diagnostics
+
+            report = _error_report(
+                args,
+                "\n".join(problems),
+                readiness=_readiness(declaration, problems),
+                diagnostics=[
+                    d.model_dump(mode="json") for d in metric_project_diagnostics(declaration)
+                ],
+            )
+        else:
+            report = _report(args, declaration, problems)
         status = 2 if problems else 0
-    # Everything is read before the report is written, and the report never replaces
-    # a file the declaration depends on.
-    if (overwritten := _overwritten_input(args.output, start, declaration)) is not None:
-        message = f"--output must not overwrite {overwritten}."
+    message = None
+    if args.output is not None:
+        try:
+            if inputs is None:
+                raise _InexactInputs(
+                    issues[0] if issues else "the project file could not be read and parsed"
+                )
+            message = _output_refusal(args.output, start, inputs)
+        except Exception as exc:
+            reason = (
+                str(exc)
+                if isinstance(exc, _InexactInputs)
+                else "an input or destination could not be checked"
+            )
+            message = (
+                f"The report was not written to {args.output} because {reason}. "
+                "Fix the declaration or run again without --output."
+            )
+            # Preserve the terminal report, including any structured diagnostics.
+            if args.output_format == "json":
+                document = json.loads(report)
+                error = document.setdefault("error", {"code": _COMMAND_FAILED})
+                original = error.get("message")
+                error["message"] = f"{original}\n{message}" if original else message
+                print(_json(document), end="")
+            else:
+                print(report, end="")
+                print(terminal_safe(f"error: {message}"), file=sys.stderr)
+            return 2
+    if message is not None:
         if args.output_format == "json":
             print(_error_report(args, message), end="")
         else:
-            print(f"error: {message}", file=sys.stderr)
+            print(terminal_safe(f"error: {message}"), file=sys.stderr)
         return 2
-    # Written on every run, like `cayu check`, so a report file never keeps the
-    # result of an earlier run.
+    # Once the destination is safe, refresh it even on a validation error.
     try:
         with output_destination(args.output) as stream:
             stream.write(report)
     except OSError as exc:
-        print(f"error: could not write output: {exc}", file=sys.stderr)
+        print(terminal_safe(f"error: could not write output: {exc}"), file=sys.stderr)
         return 2
     return status
 
@@ -106,26 +199,49 @@ def _report(
     declaration: ProjectImprovementDeclaration,
     problems: tuple[str, ...],
 ) -> str:
-    from cayu.evals.objectives import project_improvement_document
+    from cayu.evals.metric_catalog import pending_host_checks
+    from cayu.evals.objectives import metric_project_diagnostics, project_improvement_document
+
+    checks = pending_host_checks(declaration)
 
     readiness = _readiness(declaration, problems)
     if args.output_format == "json":
         document = project_improvement_document(declaration, problems)
+        if declaration.metrics:
+            document.update(
+                **({"authority": _AUTHORITY} if checks else {}),
+                pending_host_checks=checks,
+                metric_diagnostics=[
+                    d.model_dump(mode="json") for d in metric_project_diagnostics(declaration)
+                ],
+            )
         return _json({**document, "improvement_readiness": readiness})
     if problems:
-        report = f"Invalid improvement declaration in {declaration.pyproject}:\n" + "".join(
-            f"- {problem}\n" for problem in problems
+        report = (
+            f"Invalid improvement declaration in {terminal_safe(str(declaration.pyproject))}:\n"
+            + "".join(f"- {terminal_safe(problem, keep_lines=True)}\n" for problem in problems)
         )
     else:
         report = (
             f"Valid improvement declaration {declaration.declaration_fingerprint}\n"
-            f"Objectives {declaration.objectives_fingerprint} ({declaration.config.objectives})\n"
+            f"Objectives {declaration.objectives_fingerprint} ({terminal_safe(declaration.config.objectives)})\n"
         )
-    return report + _readiness_text(readiness)
+    if declaration.metrics:
+        report += f"Metrics {declaration.metrics_fingerprint} ({terminal_safe(declaration.config.metrics or '')})\n"
+        if checks:
+            report += _AUTHORITY + "\n"
+        report += "".join(
+            f"- {item['metric_id']} {item['code']}: {item['message']}\n" for item in checks
+        )
+    return terminal_safe(report + _readiness_text(readiness), keep_lines=True)
 
 
 def _error_report(
-    args: argparse.Namespace, message: str, *, readiness: dict[str, Any] | None = None
+    args: argparse.Namespace,
+    message: str,
+    *,
+    readiness: dict[str, Any] | None = None,
+    diagnostics: list[dict[str, Any]] | None = None,
 ) -> str:
     from cayu.evals.objectives import PROJECT_IMPROVEMENT_DOCUMENT_SCHEMA_VERSION
 
@@ -135,6 +251,14 @@ def _error_report(
         "schema_version": PROJECT_IMPROVEMENT_DOCUMENT_SCHEMA_VERSION,
         "error": {"code": _COMMAND_FAILED, "message": message},
     }
+    if diagnostics:
+        from cayu.evals.metric_catalog import pending_host_checks
+
+        document.update(
+            metric_diagnostics=diagnostics,
+            authority=_AUTHORITY,
+            pending_host_checks=pending_host_checks(None),
+        )
     if readiness is not None:
         document["improvement_readiness"] = readiness
     return _json(document)
@@ -150,10 +274,16 @@ def _missing(code: str, message: str, fix: str, eval_target: str | None = None) 
     return {"code": code, "eval_target": eval_target, "message": message, "fix": fix}
 
 
-def _unloaded_readiness(code: str | None) -> dict[str, Any] | None:
+def _unloaded_readiness(code: str | None, *, metrics: bool = False) -> dict[str, Any] | None:
     if code is None:
         return None
-    if code == "no_improvement_declaration":
+    if metrics:
+        missing = _missing(
+            code,
+            "The metrics declaration cannot be loaded.",
+            "Fix the metrics pointer or file, then run `cayu objectives validate` again.",
+        )
+    elif code == "no_improvement_declaration":
         missing = _missing(
             code,
             "The project declares no objectives or improvement evals.",
@@ -236,33 +366,75 @@ def _readiness_text(readiness: dict[str, Any]) -> str:
     lines = ["Not ready for improvement missions on Cayu Cloud:"]
     for item in readiness["missing"]:
         target = "" if item["eval_target"] is None else f" {item['eval_target']}"
-        lines.append(f"- {item['code']}{target}: {item['message']} Fix: {item['fix']}")
+        lines.append(
+            terminal_safe(f"- {item['code']}{target}: {item['message']} Fix: {item['fix']}")
+        )
     return "\n".join(lines) + "\n"
 
 
-def _overwritten_input(
-    output: str | None, start: Path, declaration: ProjectImprovementDeclaration | None
-) -> Path | None:
-    """The input an ``--output`` path would replace: a ``pyproject.toml`` discovery may
-    read, or a path the declaration protects, including anything inside a protected
-    directory."""
-
-    if output is None:
-        return None
-    destination = Path(output).resolve()
+def _output_refusal(output: str, start: Path, inputs: _ReportInputs) -> str | None:
+    """Compare the destination with an exact snapshot before the sole open."""
+    if "\x00" in output:
+        return "Remove the NUL byte from --output."
+    requested = Path(os.path.abspath(output))
+    try:
+        destination = Path(output).resolve(strict=True)
+        info = destination.stat()
+        if not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1:
+            return "--output must not overwrite a file with multiple hard links. Choose another report path."
+    except FileNotFoundError:
+        info = None
+        destination = Path(output).resolve()
     directory = start.resolve()
-    inputs = [candidate / "pyproject.toml" for candidate in (directory, *directory.parents)]
-    if declaration is not None:
-        inputs.extend(declaration.root / path for path in declaration.protected_paths)
-    for path in inputs:
-        if destination == path or (path.is_dir() and destination.is_relative_to(path)):
-            return path
-        try:
-            if destination.exists() and path.exists() and os.path.samefile(destination, path):
-                return path
-        except OSError:
-            continue
-    return None
+    project_files = ((p / "pyproject.toml", False) for p in (directory, *directory.parents))
+
+    def protected(snapshot: _ReportInputs) -> Iterable[tuple[Path, bool]]:
+        yield from snapshot.paths.items()
+        # Check every candidate name, including dangling links a new file
+        # could activate. A hard link can have an unrelated basename.
+        for path in snapshot.candidates():
+            if path.name not in (requested.name, destination.name):
+                try:
+                    mode = path.lstat().st_mode
+                except (FileNotFoundError, NotADirectoryError):
+                    continue  # An absent candidate cannot be an alias.
+                if not stat.S_ISLNK(mode):
+                    continue
+            yield path, False
+
+    parents: dict[Path, Path] = {}
+
+    def check(paths: Iterable[tuple[Path, bool]]) -> str | None:
+        for path, tree in paths:
+            lexical = Path(os.path.abspath(path))
+            conflict = requested == lexical or destination == lexical
+            if tree:
+                conflict |= requested.is_relative_to(lexical) or destination.is_relative_to(lexical)
+            if not conflict:
+                try:
+                    path.lstat()
+                except (FileNotFoundError, NotADirectoryError):
+                    # Resolve even a missing leaf through its real parent.
+                    parent = path.parent
+                    if parent not in parents:
+                        parents[parent] = parent.resolve()
+                    resolved = Path(os.path.abspath(parents[parent] / path.name))
+                else:
+                    resolved = path.resolve()
+                    if info is not None:
+                        try:
+                            conflict = os.path.samestat(info, path.stat())
+                        except FileNotFoundError:
+                            # A dangling link still reserves its resolved name.
+                            conflict = False
+                conflict |= destination == resolved or (
+                    tree and destination.is_relative_to(resolved)
+                )
+            if conflict:
+                return f"--output must not overwrite {path}. Choose another report path."
+        return None
+
+    return check(project_files) or check(protected(inputs))
 
 
 def _json(document: dict[str, Any]) -> str:

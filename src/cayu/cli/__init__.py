@@ -192,6 +192,12 @@ _COMMANDS: dict[str, _Command] = {
         "run_memberships",
         "List, add and remove the members of an application's organizations.",
     ),
+    "metrics": _Command(
+        "cayu.cli.metrics",
+        "add_metrics_parser",
+        "run_metrics",
+        "Inspect declared metrics and targets offline.",
+    ),
     "new": _Command(
         "cayu.cli.scaffold", "add_new_parser", "run_new", "Scaffold a new Cayu agent project."
     ),

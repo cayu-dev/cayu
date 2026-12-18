@@ -20,20 +20,34 @@ enforce it. Loading imports no project code, runs no eval and grants no authorit
 from __future__ import annotations
 
 import os
-import re
+import stat
 import sys
 import tomllib
 import unicodedata
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from importlib.machinery import PathFinder
+from importlib.machinery import PathFinder, all_suffixes
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
-from pydantic import Field, StrictBool, StrictInt, StrictStr, field_validator, model_validator
+from pydantic import (
+    Field,
+    StrictBool,
+    StrictInt,
+    StrictStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from cayu._validation import copy_durable_json_object
+from cayu.evals._objective_fields import (
+    _MAX_ENTRIES,
+    PROJECT_OBJECTIVES_MAX_BYTES,
+    _module_attribute,
+)
 from cayu.evals.benchmark_package import (
+    _BENCHMARK_MANIFEST_NAME,
     _benchmark_manifest_path,
     _contains_symlink,
     _is_normalized_relative_posix_path,
@@ -52,28 +66,36 @@ from cayu.evals.corpus import (
     load_eval_corpus,
 )
 from cayu.evals.execution_comparison import CorpusRegressionKind
+from cayu.evals.metric_validation import (
+    MetricDeclarationError,
+    MetricDiagnosticV1,
+    _check_table_limits,
+    load_project_metrics,
+)
+from cayu.evals.metrics import ProjectMetricsV1, project_metrics_fingerprint
 
 PROJECT_OBJECTIVES_SCHEMA_VERSION = 1
 PROJECT_IMPROVEMENT_DOCUMENT_SCHEMA_VERSION = 1
-PROJECT_OBJECTIVES_MAX_BYTES = 1 << 20
 SAMPLED_REVIEW_RATE_MAX_BPS = 10_000
 
-_MAX_ENTRIES = 256
 _MAX_PATH_CHARS = 512
-_MAX_EVAL_TARGET_CHARS = 512
 _MAX_NAME_CHARS = 256
 _MAX_CURRENCY_CHARS = 16
 _MAX_SECONDS = 30 * 24 * 60 * 60
 _PYPROJECT = "pyproject.toml"
-_EVAL_TARGET_PATTERN = re.compile(
-    r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
-    r":[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\Z",
-    re.ASCII,
-)
 
 
 class ProjectImprovementError(ValueError):
-    """A project's improvement declaration or objectives file cannot be loaded."""
+    """A project declaration could not be loaded."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        diagnostics: tuple[MetricDiagnosticV1, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.diagnostics = diagnostics
 
 
 def _project_path(value: str, field_name: str) -> str:
@@ -116,15 +138,6 @@ def _path_within(path: str, directory: str) -> bool:
     inner = PurePosixPath(path).parts
     outer = PurePosixPath(directory).parts
     return inner[: len(outer)] == outer
-
-
-def _module_attribute(value: str, field_name: str) -> str:
-    _bounded_durable_text(
-        value, field_name, max_chars=_MAX_EVAL_TARGET_CHARS, nonblank=True, clean=True
-    )
-    if _EVAL_TARGET_PATTERN.fullmatch(value) is None:
-        raise ValueError(f"`{field_name}` must use module:attribute syntax.")
-    return value
 
 
 class CorrectnessFloorV1(_PortableModel):
@@ -418,6 +431,7 @@ class ProjectImprovementConfigV1(_PortableModel):
     """
 
     objectives: StrictStr
+    metrics: StrictStr | None = Field(default=None, exclude_if=lambda v: v is None)
     eval_targets: tuple[StrictStr, ...] = Field(default=(), max_length=_MAX_ENTRIES)
     corpora: tuple[StrictStr, ...] = Field(default=(), max_length=_MAX_ENTRIES)
     benchmark_packages: tuple[StrictStr, ...] = Field(default=(), max_length=_MAX_ENTRIES)
@@ -428,6 +442,11 @@ class ProjectImprovementConfigV1(_PortableModel):
     held_out: dict[StrictStr, HeldOutSplitV1] = Field(
         default_factory=dict, max_length=_MAX_ENTRIES, exclude_if=_empty
     )
+
+    @field_validator("metrics")
+    @classmethod
+    def validate_metrics(cls, value: str | None) -> str | None:
+        return None if value is None else _project_path(value, "metrics")
 
     @field_validator("objectives")
     @classmethod
@@ -464,6 +483,12 @@ class ProjectImprovementConfigV1(_PortableModel):
 
     @model_validator(mode="after")
     def validate_evals(self) -> ProjectImprovementConfigV1:
+        if self.metrics is not None and any(
+            _paths_overlap(self.metrics, p) for p in (self.objectives, _PYPROJECT)
+        ):
+            raise ValueError(
+                "Name a separate metrics file outside the objectives and project files."
+            )
         if not (self.eval_targets or self.corpora or self.benchmark_packages):
             raise ValueError(
                 "[tool.cayu.improvement] must name at least one of eval_targets, corpora, "
@@ -501,11 +526,14 @@ class ProjectImprovementConfigV1(_PortableModel):
 
 
 def project_improvement_fingerprint(
-    config: ProjectImprovementConfigV1, objectives: ProjectObjectivesV1
+    config: ProjectImprovementConfigV1,
+    objectives: ProjectObjectivesV1,
+    *,
+    metrics: ProjectMetricsV1 | None = None,
 ) -> str:
     """Return the ``sha256:`` content revision of the whole improvement declaration.
 
-    It covers the ``[tool.cayu.improvement]`` table and the objectives fingerprint,
+    It covers the ``[tool.cayu.improvement]`` table and fingerprints of both declared documents,
     so changing which evals are declared or which paths stay evaluator-only changes
     it even when the objectives file does not. Entry order does not change it. It
     identifies the declaration, not the content of the files it names: corpora and
@@ -514,15 +542,22 @@ def project_improvement_fingerprint(
 
     if type(config) is not ProjectImprovementConfigV1:
         raise TypeError("config must be a ProjectImprovementConfigV1.")
-    return _declaration_fingerprint(config, project_objectives_fingerprint(objectives))
+    return _declaration_fingerprint(
+        config,
+        project_objectives_fingerprint(objectives),
+        project_metrics_fingerprint(metrics) if metrics is not None else None,
+    )
 
 
 def _declaration_fingerprint(
-    config: ProjectImprovementConfigV1, objectives_fingerprint: str
+    config: ProjectImprovementConfigV1, objectives_fingerprint: str, metrics_fingerprint: str | None
 ) -> str:
     validated = ProjectImprovementConfigV1.model_validate(config.model_dump(mode="json"))
+    if (validated.metrics is None) != (metrics_fingerprint is None):
+        raise ValueError("Supply a metrics document exactly when the improvement table names one.")
     return _content_revision(
         {
+            **({"metrics_fingerprint": metrics_fingerprint} if metrics_fingerprint else {}),
             "improvement": validated.model_dump(mode="json"),
             "objectives_fingerprint": objectives_fingerprint,
         },
@@ -530,29 +565,47 @@ def _declaration_fingerprint(
     )
 
 
-def _eval_target_files(root: Path, target: str) -> tuple[Path, ...]:
-    """The files importing an eval target's module runs, or ``()`` if it cannot be found.
+@dataclass(frozen=True)
+class _ModuleResolution:
+    files: tuple[Path, ...]
+    complete: bool
 
-    Python's path-based finder locates the module without running any code. It
-    searches the project root first, as ``cayu eval run`` does, then ``src/``, then
-    this interpreter's import path, so a regular package elsewhere wins over a
-    namespace directory in the project just as it would at import time. The result
-    is the ``__init__.py`` of every enclosing regular package, which an import runs
-    first, then the module's own file.
-    """
 
-    names = target.split(":", 1)[0].split(".")
-    search: list[str] | None = [str(root), str(root / "src"), *sys.path]
+def _resolve_module(
+    root: Path, target: str, *, lookups: set[Path] | None = None
+) -> _ModuleResolution:
+    """Locate an import without running it. Keep its inputs even if lookup stops early."""
+    names = target.partition(":")[0].split(".")
+    search = [str(root), str(root / "src"), *sys.path]
     files: list[Path] = []
-    for depth in range(1, len(names) + 1):
-        spec = None if search is None else PathFinder.find_spec(".".join(names[:depth]), search)
-        if spec is None:
-            return ()
-        if spec.has_location and spec.origin is not None:
+    for index, name in enumerate(names):
+        # Record the search before asking for the winner. Even a successful
+        # lookup can be displaced by a new module in a different location.
+        if lookups is not None:
+            lookups.update(Path(parent) / name for parent in search if isinstance(parent, str))
+        # Search a single component within its parent's locations. A dotted
+        # namespace lookup would require the parent to be in sys.modules.
+        try:
+            spec = PathFinder.find_spec(name, search)
+        except (OSError, ValueError):
+            if lookups is not None:
+                # A failed search cannot establish all the report exclusions.
+                raise
+            spec = None
+        if spec is not None and spec.has_location and spec.origin is not None:
             files.append(Path(spec.origin))
-        locations = spec.submodule_search_locations
-        search = None if locations is None else list(locations)
-    return tuple(files)
+        locations = spec.submodule_search_locations if spec is not None else None
+        if spec is None or (locations is None and index + 1 < len(names)):
+            if lookups is not None and index + 1 < len(names):
+                # An unavailable package can hide the rest of the lookup.
+                # Protect its subtree without expanding a long missing suffix.
+                files.extend(Path(parent) / name for parent in search if isinstance(parent, str))
+            return _ModuleResolution(tuple(files), False)
+        if locations is not None:
+            search = list(locations)
+            if not spec.has_location and index + 1 == len(names):
+                return _ModuleResolution(tuple(files), False)
+    return _ModuleResolution(tuple(files), True)
 
 
 def _symbolic_links(root: Path, relative: str) -> Iterator[str]:
@@ -582,39 +635,98 @@ def _benchmark_package_directory(root: Path, relative: str) -> str:
 
 
 def _benchmark_package_protected_path(root: Path, relative: str) -> str:
-    # A package at the project root would protect everything; the validator reports
-    # it, and only its declared manifest is protected.
+    # Keep the serialized mutation boundary project-relative. A root manifest
+    # is a placement error and prevents file output in report_inputs().
     directory = _benchmark_package_directory(root, relative)
+    path = root / relative
+    if path.name == _BENCHMARK_MANIFEST_NAME and not path.exists():
+        directory = str(PurePosixPath(relative).parent)
     return relative if directory == "." else directory
 
 
+# Declaration inputs and their expansion for report protection. [] visits
+# array elements, * visits per-target records and @key visits their keys.
+# Every partial lookup keeps the inputs already identified, even on load failure.
+#
+# - pyproject.toml is implicit at each discovery level. objectives and metrics
+#   name individual files and lead to the pointers in those documents.
+# - path and private protect a file by name and identity, or a directory and
+#   every descendant. Private files count independently of evaluator-only roots.
+# - package covers the manifest and the whole package directory, whether
+#   named directly or through its manifest. A root manifest prevents file
+#   output because the loader can read inputs anywhere in the project.
+# - module protects the files found so far and all import candidates in
+#   each prefix search. Only the concrete files enter the mutation boundary.
+# - mutable protects a named body file. Mutable directories permit reports.
+_INPUT_POINTERS = {
+    "improvement": {
+        "objectives": "objectives",
+        "metrics": "metrics",
+        "corpora[]": "path",
+        "benchmark_packages[]": "package",
+        "evaluator_only_paths[]": "path",
+        "eval_targets[]": "module",
+        "host_scorers.*.entry_point": "module",
+        "host_scorers.@key": "module",
+        "held_out.@key": "module",
+        "host_scorers.*.withheld[]": "private",
+        "held_out.*.split": "private",
+    },
+    "objectives": {"mutable_surfaces.body_paths[]": "mutable"},
+    "metrics": {"metrics[].source.eval_target": "module"},
+}
+
+
+class _InexactInputs(Exception):
+    """A report cannot safely be written. Only include fixed, public reasons."""
+
+
+def _pointer_values(value: Any, parts: list[str], field: str) -> Iterator[str]:
+    # Only the schema path recurses, never an arbitrary container from the file.
+    if not parts:
+        if not isinstance(value, str) or "\x00" in value:
+            raise _InexactInputs(f"{field} must name an input with a string without NUL")
+        yield value
+    elif parts[0] == "[]":
+        if not isinstance(value, (list, tuple)) or len(value) > _MAX_ENTRIES:
+            raise _InexactInputs(f"{field} must be an array of at most {_MAX_ENTRIES} entries")
+        for item in value:
+            yield from _pointer_values(item, parts[1:], field)
+    elif not isinstance(value, Mapping):
+        raise _InexactInputs(f"the table containing {field} is invalid")
+    elif parts[0] in {"*", "@key"}:
+        if len(value) > _MAX_ENTRIES:
+            raise _InexactInputs(f"{field} has more than {_MAX_ENTRIES} targets")
+        for key, item in value.items():
+            if parts[0] == "@key":
+                yield from _pointer_values(key, [], field)
+            else:
+                yield from _pointer_values(item, parts[1:], field)
+    elif parts[0] in value:
+        # Absence is a schema question. A present pointer must be understood.
+        yield from _pointer_values(value[parts[0]], parts[1:], field)
+
+
+def _pointers(scope: str, table: object) -> Iterator[tuple[str, str]]:
+    for field, kind in _INPUT_POINTERS[scope].items():
+        parts = field.replace("[]", ".[]").split(".")
+        for value in _pointer_values(table, parts, field.replace("[]", "")):
+            yield kind, value
+
+
 def _protected_paths(root: Path, config: ProjectImprovementConfigV1) -> tuple[str, ...]:
-    return tuple(
-        dict.fromkeys(
-            (
-                _PYPROJECT,
-                config.objectives,
-                *config.corpora,
-                *(
-                    _benchmark_package_protected_path(root, relative)
-                    for relative in config.benchmark_packages
-                ),
-                *config.evaluator_only_paths,
-                *(
-                    path.relative_to(root).as_posix()
-                    for target in _python_targets(config)
-                    for path in _eval_target_files(root, target)
-                    if path.is_relative_to(root)
-                ),
-            )
-        )
-    )
-
-
-def _python_targets(config: ProjectImprovementConfigV1) -> tuple[str, ...]:
-    """Eval targets, then host scorer entry points: the modules the evaluator imports."""
-
-    return (*config.eval_targets, *(scorer.entry_point for scorer in config.host_scorers.values()))
+    """Compact mutation boundary, preserving the order and bytes of earlier declarations."""
+    paths = {_PYPROJECT: None}
+    for kind, value in _pointers("improvement", config.model_dump()):
+        if kind == "module":
+            for path in _resolve_module(root, value).files:
+                if path.is_relative_to(root):
+                    paths[path.relative_to(root).as_posix()] = None
+        elif kind == "package":
+            paths[_benchmark_package_protected_path(root, value)] = None
+        elif kind != "private":  # Already covered by validated evaluator-only roots.
+            paths[value] = None
+    return tuple(paths)
 
 
 @dataclass(frozen=True)
@@ -623,8 +735,9 @@ class ProjectImprovementDeclaration:
 
     ``objectives_fingerprint`` identifies the objectives file alone;
     ``declaration_fingerprint`` also covers the declared evals and evaluator-only paths.
+    ``metrics`` and its fingerprint are present only for an explicit metrics file.
     ``protected_paths`` are the project-relative paths that must stay outside every
-    mutable surface: ``pyproject.toml``, the objectives file, every declared corpus,
+    mutable surface: ``pyproject.toml``, objectives and metrics files, every declared corpus,
     benchmark package directory and evaluator-only path, and the module file of each
     eval target and host scorer found in the checkout. Modules a target imports are
     not traced. Withheld files and held-out splits lie under an evaluator-only path.
@@ -637,6 +750,8 @@ class ProjectImprovementDeclaration:
     objectives_fingerprint: str
     declaration_fingerprint: str
     protected_paths: tuple[str, ...]
+    metrics: ProjectMetricsV1 | None = None
+    metrics_fingerprint: str | None = None
 
 
 def _contained(root: Path, relative: str) -> Path:
@@ -648,13 +763,131 @@ def _contained(root: Path, relative: str) -> Path:
     return path
 
 
+def _metrics_path_issue(message: str, code: str = "metric_path_invalid") -> MetricDiagnosticV1:
+    return MetricDiagnosticV1(
+        code=code,
+        field="tool.cayu.improvement.metrics",
+        message=message,
+        fix="Name a separate regular file within the project, using a relative path without links.",
+        example='metrics = "cayu-metrics.toml"',
+    )
+
+
+@dataclass(frozen=True)
+class _ReportInputs:
+    paths: dict[Path, bool]
+    lookups: set[Path]
+
+    def candidates(self) -> Iterator[Path]:
+        """Expand the recorded searches lazily, including package precedence."""
+        suffixes = all_suffixes()
+        for stem in self.lookups:
+            yield stem
+            for suffix in suffixes:
+                yield stem.with_suffix(suffix)
+                yield stem / ("__init__" + suffix)
+
+
+def _input_document(root: Path, name: str, scope: str) -> dict[str, Any]:
+    """Only a complete document can establish its inputs, even on schema errors."""
+    try:
+        path = _contained(root, name)
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise _InexactInputs(f"the {scope} file is not a regular file")
+        with path.open("rb") as stream:
+            raw = stream.read(PROJECT_OBJECTIVES_MAX_BYTES + 1)
+        if len(raw) > PROJECT_OBJECTIVES_MAX_BYTES:
+            raise _InexactInputs(f"the {scope} file exceeds 1 MiB")
+        text = raw.decode("utf-8")
+        if scope == "metrics":
+            _check_table_limits(text)
+        return tomllib.loads(text)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise _InexactInputs(f"the {scope} file could not be read and parsed in full") from exc
+
+
+@dataclass(frozen=True)
+class _ImprovementSource:
+    pyproject: Path
+    improvement: object
+
+    def report_inputs(self) -> _ReportInputs:
+        """Publish a snapshot only after every named document and pointer succeeded."""
+        root = self.pyproject.parent
+        paths: dict[Path, bool] = {}
+        lookups: set[Path] = set()
+        modules: set[str] = set()
+        documents = [("improvement", self.improvement)]
+        while documents:
+            scope, table = documents.pop()
+            for kind, value in _pointers(scope, table):
+                if kind == "module":
+                    try:
+                        modules.add(_module_attribute(value, "eval target"))
+                    except ValueError as exc:
+                        raise _InexactInputs(
+                            "a module reference must use module:attribute syntax"
+                        ) from exc
+                else:
+                    try:
+                        path = root / _project_path(value, "input")
+                    except ValueError as exc:
+                        raise _InexactInputs(
+                            "an input is not a normalized project-relative path"
+                        ) from exc
+                    tree = kind in {"path", "private", "package"}
+                    paths[path] = paths.get(path, False) or tree
+                    if kind in {"objectives", "metrics"}:
+                        documents.append((kind, _input_document(root, value, kind)))
+                    else:
+                        # A missing input still has a definite name. A link loop or
+                        # unreadable parent invalidates the entire snapshot.
+                        try:
+                            path.stat()
+                        except (FileNotFoundError, NotADirectoryError):
+                            present = False
+                        else:
+                            present = True
+                        if kind == "package":
+                            # Match the loader for every existing file or directory.
+                            # An absent benchmark.json still reserves its parent.
+                            manifest = (
+                                _benchmark_manifest_path(path)
+                                if present or path.name == _BENCHMARK_MANIFEST_NAME
+                                else path / _BENCHMARK_MANIFEST_NAME
+                            )
+                            if manifest.parent == root:
+                                raise _InexactInputs(
+                                    "a benchmark manifest at the project root needs its own directory"
+                                )
+                            paths[manifest.parent] = True
+                            paths.setdefault(manifest, False)
+        for target in modules:
+            for path in _resolve_module(root, target, lookups=lookups).files:
+                paths[path] = True
+        return _ReportInputs(paths, lookups)
+
+    def load(self) -> ProjectImprovementDeclaration:
+        return _declaration(self.pyproject.parent, self.pyproject, self.improvement)
+
+
 def _declaration(root: Path, pyproject: Path, improvement: object) -> ProjectImprovementDeclaration:
     if not isinstance(improvement, Mapping):
         raise ProjectImprovementError(f"{pyproject}: [tool.cayu.improvement] must be a table.")
+    raw = dict(improvement)
     try:
-        config = ProjectImprovementConfigV1.model_validate(dict(improvement))
-    except ValueError as exc:
-        raise ProjectImprovementError(f"{pyproject}: [tool.cayu.improvement]: {exc}") from exc
+        config = ProjectImprovementConfigV1.model_validate(raw)
+    except ValidationError as exc:
+        diagnostics = ()
+        if "metrics" in raw and any(
+            e["loc"] == ("metrics",) or (not e["loc"] and "separate metrics file" in e["msg"])
+            for e in exc.errors(include_input=False)
+        ):
+            diagnostics = (_metrics_path_issue("Invalid metrics path."),)
+        raise ProjectImprovementError(
+            f"{pyproject}: [tool.cayu.improvement]: {exc}", diagnostics=diagnostics
+        ) from exc
+    protected = _protected_paths(root, config)
     objectives_path = _contained(root, config.objectives)
     if not objectives_path.is_file():
         raise ProjectImprovementError(
@@ -664,6 +897,34 @@ def _declaration(root: Path, pyproject: Path, improvement: object) -> ProjectImp
         objectives = load_project_objectives(objectives_path)
     except (OSError, ValueError) as exc:
         raise ProjectImprovementError(f"{config.objectives}: {exc}") from exc
+    metrics = None
+    if config.metrics:
+        try:
+            path = _contained(root, config.metrics)
+            if not path.is_file():
+                raise MetricDeclarationError(
+                    (
+                        _metrics_path_issue(
+                            "Provide a regular metrics file at the declared path.",
+                            "metrics_file_missing",
+                        ),
+                    )
+                )
+            if path.stat().st_nlink > 1:
+                raise MetricDeclarationError(
+                    (_metrics_path_issue("Remove hard links to the metrics file."),)
+                )
+            metrics = load_project_metrics(path, eval_targets=config.eval_targets)
+        except (OSError, ValueError) as exc:
+            diagnostics = (
+                exc.diagnostics
+                if isinstance(exc, MetricDeclarationError)
+                else (_metrics_path_issue(str(exc)),)
+            )
+            raise ProjectImprovementError(
+                f"{config.metrics}: {exc}", diagnostics=diagnostics
+            ) from exc
+    metrics_fingerprint = project_metrics_fingerprint(metrics) if metrics else None
     objectives_fingerprint = project_objectives_fingerprint(objectives)
     return ProjectImprovementDeclaration(
         root=root,
@@ -671,8 +932,12 @@ def _declaration(root: Path, pyproject: Path, improvement: object) -> ProjectImp
         config=config,
         objectives=objectives,
         objectives_fingerprint=objectives_fingerprint,
-        declaration_fingerprint=_declaration_fingerprint(config, objectives_fingerprint),
-        protected_paths=_protected_paths(root, config),
+        declaration_fingerprint=_declaration_fingerprint(
+            config, objectives_fingerprint, metrics_fingerprint
+        ),
+        protected_paths=protected,
+        metrics=metrics,
+        metrics_fingerprint=metrics_fingerprint,
     )
 
 
@@ -705,20 +970,52 @@ def discover_project_improvement(
     one declares no improvement table.
     """
 
+    source = _discover_improvement(start)
+    return source.load() if source is not None else None
+
+
+def _discover_improvement(
+    start: str | Path | None, *, report_issues: list[str] | None = None
+) -> _ImprovementSource | None:
     from cayu.cli.project import ProjectError, discover_cayu_project_configuration
 
     try:
         discovered = discover_cayu_project_configuration(
             discovery_keys=("factory", "eval_target", "improvement"),
             start=None if start is None else Path(start),
+            report_issues=report_issues,
         )
     except ProjectError as exc:
         raise ProjectImprovementError(str(exc)) from exc
     if discovered is None or "improvement" not in discovered.config:
         return None
-    return _declaration(
-        discovered.root.resolve(), discovered.pyproject, discovered.config["improvement"]
-    )
+    return _ImprovementSource(discovered.pyproject, discovered.config["improvement"])
+
+
+def _problem_path(path: str) -> str:
+    # A diagnostic can span lines, but a filename cannot start a new diagnostic.
+    return path.replace("\n", r"\x0a")
+
+
+def metric_project_diagnostics(
+    declaration: ProjectImprovementDeclaration,
+) -> tuple[MetricDiagnosticV1, ...]:
+    if declaration.metrics is None:
+        return ()
+    diagnostics = []
+    for body in declaration.objectives.mutable_surfaces.body_paths:
+        path = declaration.config.metrics
+        if path and _paths_overlap(body, path):
+            diagnostics.append(
+                MetricDiagnosticV1(
+                    code="metric_path_overlap",
+                    field="mutable_surfaces.body_paths",
+                    message=f"body path {_problem_path(body)} overlaps protected path {_problem_path(path)}.",
+                    fix="Move the metrics file or narrow the mutable paths.",
+                    example='body_paths = ["prompts"]',
+                )
+            )
+    return tuple(diagnostics)
 
 
 def validate_project_improvement(declaration: ProjectImprovementDeclaration) -> tuple[str, ...]:
@@ -737,47 +1034,49 @@ def validate_project_improvement(declaration: ProjectImprovementDeclaration) -> 
 
     root = declaration.root
     config = declaration.config
-    problems: list[str] = []
+    problems = [str(d) for d in metric_project_diagnostics(declaration)]
     suite_ids: set[str] = set()
 
     def existing(relative: str, label: str) -> Path | None:
         try:
             path = _contained(root, relative)
         except ProjectImprovementError as exc:
-            problems.append(f"{label} {exc}")
+            problems.append(f"{label} {_problem_path(str(exc))}")
             return None
         if not path.exists():
-            problems.append(f"{label} {relative} does not exist.")
+            problems.append(f"{label} {_problem_path(relative)} does not exist.")
             return None
         return path
 
     for relative in config.corpora:
         if (path := existing(relative, "corpus")) is not None:
             if not path.is_file():
-                problems.append(f"corpus {relative} is not a file.")
+                problems.append(f"corpus {_problem_path(relative)} is not a file.")
                 continue
             try:
                 suite_ids.update(suite.id for suite in load_eval_corpus(path).suites)
             except (OSError, ValueError) as exc:
-                problems.append(f"corpus {relative} is invalid: {exc}")
+                problems.append(f"corpus {_problem_path(relative)} is invalid: {exc}")
     manifests: dict[str, str] = {}
     for relative in config.benchmark_packages:
         if (path := existing(relative, "benchmark package")) is not None:
             if _benchmark_package_directory(root, relative) == ".":
                 problems.append(
-                    f"benchmark package {relative} is at the project root; give it its own "
+                    f"benchmark package {_problem_path(relative)} is at the project root; give it its own "
                     "directory so its inputs can be protected."
                 )
             manifest = _benchmark_manifest_path(path).relative_to(root).as_posix()
             if (first := manifests.setdefault(_path_key(manifest), relative)) != relative:
-                problems.append(f"benchmark packages {first} and {relative} are the same package.")
+                problems.append(
+                    f"benchmark packages {_problem_path(first)} and {_problem_path(relative)} are the same package."
+                )
                 continue
             if existing(manifest, "benchmark package") is None:
                 continue
             try:
                 suite_ids.add(load_benchmark_package(path).package.suite.suite.id)
             except (OSError, ValueError) as exc:
-                problems.append(f"benchmark package {relative} is invalid: {exc}")
+                problems.append(f"benchmark package {_problem_path(relative)} is invalid: {exc}")
     for relative in config.evaluator_only_paths:
         existing(relative, "evaluator-only path")
     for scorer in config.host_scorers.values():
@@ -785,20 +1084,20 @@ def validate_project_improvement(declaration: ProjectImprovementDeclaration) -> 
             existing(relative, "withheld file")
     for entry in config.held_out.values():
         if (path := existing(entry.split, "held-out split")) is not None and not path.is_file():
-            problems.append(f"held-out split {entry.split} is not a file.")
+            problems.append(f"held-out split {_problem_path(entry.split)} is not a file.")
     labels = {target: "eval target" for target in config.eval_targets}
     for owner, scorer in config.host_scorers.items():
         labels.setdefault(scorer.entry_point, f"host scorer for {owner}")
     for target, label in labels.items():
-        files = _eval_target_files(root, target)
-        if not files:
+        resolution = _resolve_module(root, target)
+        if not resolution.complete:
             problems.append(f"{label} {target} cannot be found, so it cannot be protected.")
-        for path in files:
+        for path in resolution.files:
             if path.is_relative_to(root):
                 existing(path.relative_to(root).as_posix(), f"{label} {target} module")
             else:
                 problems.append(
-                    f"{label} {target} imports {path}, which is outside the project, "
+                    f"{label} {target} imports {_problem_path(str(path))}, which is outside the project, "
                     "so it cannot be protected."
                 )
     existing(_PYPROJECT, "project file")
@@ -807,9 +1106,9 @@ def validate_project_improvement(declaration: ProjectImprovementDeclaration) -> 
     for relative in body_paths:
         existing(relative, "body path")
         problems.extend(
-            f"body path {relative} overlaps protected path {other}."
+            f"body path {_problem_path(relative)} overlaps protected path {_problem_path(other)}."
             for other in protected
-            if _paths_overlap(relative, other)
+            if other != config.metrics and _paths_overlap(relative, other)
         )
     # A link inside a body or protected directory would cross the boundary between
     # what a candidate may change and what only the evaluator may see.
@@ -818,7 +1117,7 @@ def validate_project_improvement(declaration: ProjectImprovementDeclaration) -> 
         *(("protected path", path) for path in protected),
     ):
         problems.extend(
-            f"{label} {relative} contains a symbolic link at {link}."
+            f"{label} {_problem_path(relative)} contains a symbolic link at {_problem_path(link)}."
             for link in _symbolic_links(root, relative)
         )
     if not config.eval_targets:
@@ -843,6 +1142,14 @@ def project_improvement_document(
         "pyproject": str(declaration.pyproject),
         "improvement": declaration.config.model_dump(mode="json"),
         "objectives": declaration.objectives.model_dump(mode="json"),
+        **(
+            {
+                "metrics": declaration.metrics.model_dump(mode="json"),
+                "metrics_fingerprint": declaration.metrics_fingerprint,
+            }
+            if declaration.metrics
+            else {}
+        ),
         "objectives_fingerprint": declaration.objectives_fingerprint,
         "declaration_fingerprint": declaration.declaration_fingerprint,
         "protected_paths": list(declaration.protected_paths),

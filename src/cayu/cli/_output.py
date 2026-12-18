@@ -18,6 +18,7 @@ def add_output_options(
     *,
     formats: Sequence[str] = ("json", "table"),
     default: str = "json",
+    output_help: str = "Write output to FILE instead of stdout.",
 ) -> None:
     """Add the shared format/destination contract for structured CLI output."""
 
@@ -68,7 +69,7 @@ def add_output_options(
         "--output",
         "-o",
         metavar="FILE",
-        help="Write output to FILE instead of stdout.",
+        help=output_help,
     )
 
 

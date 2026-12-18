@@ -102,6 +102,62 @@ def test_objectives_validate_rewrites_the_output_file_when_invalid(tmp_path: Pat
     )
 
 
+def test_multiline_problems_keep_line_breaks_and_escape_controls(tmp_path: Path, capsys) -> None:
+    root = tmp_path / "project"
+    shutil.copytree(_EXAMPLE, root)
+    corpus = root / "evals" / "improvement.json"
+    version = json.loads(corpus.read_text(encoding="utf-8"))["schema_version"]
+    corpus.write_text(json.dumps({"schema_version": version}), encoding="utf-8")
+    commands = ["objectives", "validate", str(root)]
+    assert main([*commands, "--json"]) == 2
+    problem = json.loads(capsys.readouterr().out)["problems"][0]
+    assert "\n" in problem
+    assert main(commands) == 2
+    assert f"- {problem}\n" in capsys.readouterr().out
+
+    link = root / "prompts" / "bad\nINJECTED\x1b\x07"
+    link.symlink_to(corpus)
+    assert main(commands) == 2
+    output = capsys.readouterr().out
+    assert r"bad\x0aINJECTED\x1b\x07" in output
+    assert "\nINJECTED" not in output and "\x1b" not in output
+
+
+def test_unloaded_project_only_replaces_reports_when_inputs_are_known(
+    tmp_path: Path, capsys
+) -> None:
+    report = tmp_path / "report.toml"
+    (tmp_path / "loop").symlink_to("loop")
+    for config in (
+        '[tool.cayu.improvement]\nobjectives = "loop"\ntypo = true\n',
+        '[tool.cayu.improvement]\nobjectives = "' + "a" * 700 + '"\ntypo = true\n',
+        '[tool.cayu]\nfactory = "app:create"\n',
+        "bad = [\n",
+        '[tool.cayu.improvement]\nobjectives = "."\n',
+        '[tool.cayu.improvement]\nobjectives = "goals.toml"\nbad = [\n[other]\nmetrics = "report.toml"\n',
+    ):
+        (tmp_path / "pyproject.toml").write_text(config, encoding="utf-8")
+        for command in (["objectives", "validate"], ["metrics", "list"]):
+            for flags in ([], ["--json"]):
+                args = [*command, str(tmp_path), *flags]
+                assert main(args) == 2
+                expected = capsys.readouterr()
+                report.write_text("stale success", encoding="utf-8")
+                assert main([*args, "--output", str(report)]) == 2
+                actual = capsys.readouterr()
+                if "factory" in config:
+                    assert actual.out == "" and actual.err == expected.err
+                    assert report.read_text(encoding="utf-8") == expected.out
+                else:
+                    assert report.read_text() == "stale success"
+                    assert "without --output" in actual.out + actual.err
+                    if flags:
+                        message = json.loads(actual.out)["error"]["message"]
+                        assert message.startswith(json.loads(expected.out)["error"]["message"])
+                    else:
+                        assert actual.err.startswith(expected.err)
+
+
 def test_objectives_validate_refuses_to_overwrite_an_input(tmp_path: Path, capsys) -> None:
     root = tmp_path / "project"
     shutil.copytree(_EXAMPLE, root)
