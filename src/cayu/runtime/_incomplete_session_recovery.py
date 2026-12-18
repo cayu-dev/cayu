@@ -119,6 +119,7 @@ from cayu.runtime._event_writer import (
 )
 from cayu.runtime._execution_profile_continuation import ExecutionProfileContinuation
 from cayu.runtime._foreground_subagent_recovery import ForegroundSubagentRecoveryRequired
+from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
 from cayu.runtime._invocation_lifecycle import (
     InvocationContext,
     reconstruct_invocation_context,
@@ -489,6 +490,19 @@ class _OrphanedDisposition:
 if TYPE_CHECKING:
     from cayu._application_environment_maintenance import SessionEnvironments
     from cayu.runtime._external_execution_to_wait import _ExternalExecutionToWait
+
+
+def _require_undecided_orphan(
+    _session: Session, checkpoint: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """Leave an elected terminal outcome to the invocation's own recovery path."""
+
+    if invocation_terminal_decision_from_checkpoint(checkpoint) is not None:
+        raise SessionStatusConflict(
+            "A terminal outcome has already been elected; recover the session with its "
+            "environment and provider registered."
+        )
+    return checkpoint
 
 
 def _retain_abandoned_unreplayable_tool_round(
@@ -6430,6 +6444,7 @@ class IncompleteSessionRecovery:
                 f"{session.status.value}."
             )
         checkpoint = await self._session_store.load_checkpoint(session.id)
+        _require_undecided_orphan(session, checkpoint)
         if ABANDONED_SESSION_CHECKPOINT_KEY in (checkpoint or {}):
             raise SessionStatusConflict("Session was already abandoned.")
         if any(
@@ -6457,6 +6472,8 @@ class IncompleteSessionRecovery:
             execution_profile_snapshot=active_invocation_execution_profile_from_checkpoint(
                 checkpoint
             ),
+            # Recheck before advancing the epoch or settling any model or tool work.
+            checkpoint_transform=_require_undecided_orphan,
             required_run_epoch=session.run_epoch,
         )
         if claim is None:
@@ -6870,6 +6887,9 @@ class IncompleteSessionRecovery:
                     )
                     or {}
                 )
+            # Only an interruption without an elected outcome can be abandoned.
+            _require_undecided_orphan(current_session, checkpoint)
+            copied.pop(_PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY, None)
             copied[ABANDONED_SESSION_CHECKPOINT_KEY] = abandoned_session_record(
                 reason=reason,
                 metadata=metadata,

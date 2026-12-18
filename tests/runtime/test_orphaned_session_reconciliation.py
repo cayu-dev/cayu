@@ -55,6 +55,7 @@ from cayu.server import ServerConfig, ServerLifecycleConfig, create_server
 from cayu.sessions import IncompleteSessionRecoveryAction
 from cayu.sessions._model_completion_publication import ModelCompletionStageDisposition
 from cayu.sessions.records import SessionIdentity, SessionStatusConflict
+from cayu.sessions.requests import InterruptSessionRequest
 from cayu.storage import SQLiteSessionStore, open_application_stores
 from cayu.tasks import TaskCreate
 from cayu.tasks.memory import InMemoryTaskStore
@@ -790,6 +791,56 @@ def test_a_model_call_the_lost_run_never_dispatched_is_settled_without_an_effect
         assert await reader.reconcile_orphaned_sessions(inactive_for_seconds=0) == ()
         await reader.aclose()
         await stores.close()
+
+    asyncio.run(scenario())
+
+
+def test_reconciliation_leaves_an_elected_interruption_for_registered_recovery(
+    tmp_path, sqlite_resources
+) -> None:
+    path = tmp_path / "sessions.sqlite"
+    _orphan(path, "scan", crash="prepared")
+
+    async def scenario() -> None:
+        async with sqlite_resources as resources:
+            store = resources.own(SQLiteSessionStore(path))
+            registered = _application(store, environment=_slot())
+            reader = _application(store)
+            try:
+                # Before dispatch, the stop elects the terminal outcome even though the
+                # lost worker cannot finish it.
+                stop = InterruptSessionRequest(session_id="scan", reason="Stop the job")
+                with pytest.raises(TimeoutError):
+                    async for _ in registered.interrupt_session(stop):
+                        pass
+                checkpoint = await store.load_checkpoint("scan")
+                marker = checkpoint["pending_session_interrupt"]
+                decision = checkpoint["invocation_terminal_decision"]
+                assert decision["outcome"] == "interrupted"
+
+                [deferred] = await reader.reconcile_orphaned_sessions(inactive_for_seconds=0)
+                assert deferred.status is SessionStatus.INTERRUPTING
+                assert (await store.inspect_session_execution("scan")).state == "owner_lost"
+                retained = await store.load_checkpoint("scan")
+                assert retained["invocation_terminal_decision"] == decision
+                assert retained["pending_session_interrupt"] == marker
+                assert "abandoned_session" not in retained
+
+                await registered.reconcile_orphaned_sessions(inactive_for_seconds=0)
+                assert (await store.load("scan")).status is SessionStatus.INTERRUPTED
+                events = await store.load_events("scan")
+                assert not any(event.type is EventType.SESSION_FAILED for event in events)
+                assert [e.id for e in events if e.type is EventType.SESSION_INTERRUPTED] == [
+                    decision["terminal_event_id"]
+                ]
+                assert [e.id for e in events if e.type is EventType.INTERACTION_INTERRUPTED] == [
+                    decision["interaction_event_id"]
+                ]
+                assert await store.load_active_model_completion_stage("scan") is None
+                assert await registered.reconcile_orphaned_sessions(inactive_for_seconds=0) == ()
+            finally:
+                await reader.aclose()
+                await registered.aclose()
 
     asyncio.run(scenario())
 

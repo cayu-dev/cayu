@@ -6930,14 +6930,8 @@ class RecoveryCoordinator:
             raise
         except BaseExceptionGroup as exc:
             authoritative_failure = exc
-            grouped_abandonment = (
-                _recovery_abandonment_signal(
-                    exc,
-                    cancellation_baseline=cancellation_baseline,
-                )
-                is not None
-            )
-            if publication.persisted and not grouped_abandonment:
+            signal = _recovery_abandonment_signal(exc, cancellation_baseline=cancellation_baseline)
+            if publication.persisted and signal is None:
                 async for event in self._session_finalization.interrupt_recovery(
                     RecoveryInterruptionRequest(
                         session=session,
@@ -7382,14 +7376,8 @@ class RecoveryCoordinator:
             raise
         except BaseExceptionGroup as exc:
             authoritative_failure = exc
-            grouped_abandonment = (
-                _recovery_abandonment_signal(
-                    exc,
-                    cancellation_baseline=cancellation_baseline,
-                )
-                is not None
-            )
-            if publication.persisted and not grouped_abandonment:
+            signal = _recovery_abandonment_signal(exc, cancellation_baseline=cancellation_baseline)
+            if publication.persisted and signal is None:
                 async for event in self._session_finalization.interrupt_recovery(
                     RecoveryInterruptionRequest(
                         session=session,
