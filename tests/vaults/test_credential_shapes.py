@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import subprocess
 
 import pytest
@@ -147,3 +148,41 @@ def test_quoted_and_wrapped_bearer_credentials_are_masked(text: str) -> None:
 )
 def test_docker_diagnostics_mask_suffixed_names_and_quoted_credentials(stderr: str) -> None:
     assert "dXNlcjpzZWNyZXQ" not in docker_setup_failure(["run"], 1, stderr)
+
+
+def test_inspection_masks_both_copies_of_a_json_tool_answer() -> None:
+    from cayu.connectors._common import answer_result
+
+    marker = 'placeholder "with quotes"'
+    result = answer_result({"items": [{"password": marker, "label": "雪"}]})
+    shown = redact_inspection_value(result.model_dump(mode="json"))
+    expected = {"items": [{"password": "[REDACTED]", "label": "雪"}]}
+    assert shown["structured"] == expected
+    assert json.loads(shown["content"]) == expected
+
+
+def test_inspection_redacts_json_keys_without_reformatting_ordinary_messages() -> None:
+    encoded = r'[{"pass\u0077ord":"placeholder","count":12}]'
+    assert json.loads(redact_inspection_value(encoded)) == [{"password": "[REDACTED]", "count": 12}]
+    for message in (' { "text" : "雪" } ', "[a plain message]", "[REDACTED]"):
+        assert redact_inspection_value(message) == message
+
+
+def test_inspection_preserves_literal_unicode_in_nested_json_text() -> None:
+    label = "雪" * 1024
+    answer = json.dumps({"password": "placeholder", "label": label}, ensure_ascii=False)
+    for _ in range(4):
+        answer = json.dumps([answer], ensure_ascii=False)
+    shown = redact_inspection_value(answer)
+    assert label in shown
+    for _ in range(4):
+        (shown,) = json.loads(shown)
+    assert json.loads(shown) == {"password": "[REDACTED]", "label": label}
+
+
+def test_inspection_hides_ambiguous_json_and_handles_unpaired_surrogates() -> None:
+    duplicate = '{"password":"placeholder","password":"[REDACTED]"}'
+    assert redact_inspection_value(duplicate) == "[REDACTED]"
+    encoded = r'{"password":"placeholder","other":"\ud800"}'
+    shown = redact_inspection_value(encoded)
+    assert json.loads(shown.encode("utf-8")) == {"password": "[REDACTED]", "other": "\ud800"}

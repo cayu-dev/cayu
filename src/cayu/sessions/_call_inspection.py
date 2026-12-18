@@ -19,9 +19,10 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+from functools import partial
 from typing import Any, Protocol, cast
 
-from cayu._validation import compact_json_utf8_size
+from cayu._validation import compact_json_utf8_size, durable_json_object_from_pairs
 from cayu.budgets.aggregates import (
     aggregate_hosted_tool_usage_metrics_from_event_payload,
     summary_usage_metrics_from_event_payload,
@@ -1623,6 +1624,32 @@ def redact_inspection_value(value: Any, *, key: str | None = None) -> Any:
     if isinstance(value, list | tuple):
         return [redact_inspection_value(item) for item in value]
     if isinstance(value, str):
+        # A tool can return the same answer as both a structured value and JSON
+        # text. Apply the same key rules to both, including escaped JSON keys.
+        if value.lstrip().startswith(("{", "[")):
+            try:
+                parsed = json.loads(
+                    value,
+                    object_pairs_hook=partial(
+                        durable_json_object_from_pairs, field_name="inspection"
+                    ),
+                )
+            except json.JSONDecodeError:
+                pass  # Ordinary prose, or a partial preview, still gets text redaction.
+            except (RecursionError, ValueError):
+                return "[REDACTED]"
+            else:
+                try:
+                    safe = redact_inspection_value(parsed)
+                    if safe != parsed:
+                        # Keep Unicode literal. Each enclosing JSON string otherwise
+                        # doubles the backslashes added by ASCII escaping.
+                        value = json.dumps(
+                            safe, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                        )
+                        value = value.encode("utf-8", "backslashreplace").decode("utf-8")
+                except (RecursionError, ValueError):
+                    return "[REDACTED]"
         redacted = _PEM_PRIVATE_KEY_PATTERN.sub("[REDACTED PRIVATE KEY]", value)
         # Shapes first: an Authorization value is masked whole (scheme and
         # credential), before the assignment pattern sees only its first word.
