@@ -561,11 +561,13 @@ _REPORTED_API_REFUSALS = frozenset(
         (504, "changes_timeout"),
         # `cayu cloud gateway`: the Gateway's management refusals, in its own `error` envelope;
         # each message says what to do (`_cloud_gateway`).
+        (400, "lifetime_limit_required"),
         (400, "unsupported_request"),
         (401, "invalid_key"),
         (401, "unauthenticated"),
         (403, "forbidden"),
         (403, "model_not_allowed"),
+        (403, "personal_key_limit"),
         (403, "personal_keys_unavailable"),
         (409, "alert_conflict"),
         (409, "delegation_conflict"),

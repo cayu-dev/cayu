@@ -7,6 +7,8 @@ serves when its operator turns it on (with WorkOS or OIDC sign-in):
 - `keys` creates, lists, shows, audits, rotates, narrows and revokes keys
   (`/v1/gateway/keys`). A key's token is shown once, when it is created or rotated: printed in
   the result, or written to `--key-file`, a new file only its owner can read.
+- `delegations` shows, grants and revokes the allowance an admin gives a member for personal
+  keys (`/v1/gateway/delegations/{member_id}`, `_cloud_gateway_delegations`).
 - `models` reads the catalog (`/v1/gateway/catalog`), the models an Organization, Agent or key
   may use, and the Runtime's model status for an Agent; `models set` changes the
   Organization's or an Agent's model policy (`/v1/gateway/policies/{read,edit}`). An
@@ -24,18 +26,20 @@ serves when its operator turns it on (with WorkOS or OIDC sign-in):
   per model (`/v1/gateway/agents/{id}/usage/summary`).
 
 Organization admins manage everything. Personal keys (a developer's own, within an admin's
-allowance) exist only where the install offers them (`/v1/me`'s
-`gateway_personal_keys_available`): none do until the Gateway can check a person's membership
-when serving, and OIDC installs never do. Every change takes a fresh read first, so it starts
-from the current revision.
+allowance) exist only where the install's operator turns them on (`/v1/me`'s
+`gateway_personal_keys_available`). `/v1/me`'s `gateway_public_base_url` says where a key calls
+models from outside the install (`public_gateway`). Every change takes a fresh read first, so it
+starts from the current revision.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
 import sys
+import tempfile
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -44,9 +48,31 @@ from typing import Any
 from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
-from cayu.cli._cloud_api_keys import new_private_file, write_private_file
+from cayu.cli._cloud_api_keys import ApiKeyFileError
+from cayu.cli._cloud_auth import CloudAuthError
 from cayu.cli._cloud_compass import _invalid_here
 from cayu.cli._cloud_compass_probes import _positive_whole_number
+from cayu.cli._cloud_gateway_amounts import (
+    capped_amount,
+    lifetime_cap,
+    nano_to_dollars,
+    nano_to_usd,
+)
+from cayu.cli._cloud_gateway_delegations import (
+    ACTIVE_KEYS,
+    KEY_SCOPES,
+    LIMITS_FLAG,
+    MAXIMUM,
+    MAXIMUM_USD,
+    PERSONAL_FLAG,
+    CloudIdentity,
+    DelegationError,
+    add_delegations_parser,
+    bare_forbidden,
+    cloud_refused,
+    delegations_command,
+    without_null_limits,
+)
 from cayu.cli._cloud_gateway_month import add_month_parser, month_argument, month_usage
 from cayu.cli._cloud_gateway_timezone import (
     TimezoneRefused,
@@ -69,15 +95,15 @@ _ALERTS_EDIT = "/v1/gateway/alerts/configurations"
 _REQUESTS = "/v1/gateway/requests"
 _AGENTS = "/v1/gateway/agents"
 
-KEY_SCOPES = ("inference", "receipts")
 #: The periods an admin caps or budgets; a key's `lifetime` cap is set once (`limits set
 #: --lifetime-cap`) and never changed or removed by an edit.
 PERIODS = ("daily", "weekly", "monthly")
 _LIFETIME = "lifetime"
+# A key's lifetime cap, set as Cloud issues the key (and named in its answer, by some releases).
+_LIFETIME_LIMIT = "lifetime_limit_nano_usd"
+# The caller's active personal keys, as Cloud counts them beside their allowance.
+_ACTIVE_COUNT = "active_keys"
 _DEFAULT_THRESHOLDS_BASIS_POINTS = (5000, 8000, 10000)
-_NANO_PER_USD = 1_000_000_000
-# Any whole number of dollars, to the nano-dollar the request counts in; Cloud judges the rest.
-_USD = re.compile(r"(0|[1-9][0-9]*)(\.[0-9]{1,9})?")
 # Any whole number of days or hours; a key's expiry past the latest time Python's datetime
 # holds is refused here, and Cloud judges the rest.
 _DURATION = re.compile(r"([1-9][0-9]*)([dh])")
@@ -88,12 +114,21 @@ _KEYS_FLAG = "gateway_keys_available"
 _POLICY_FLAG = "gateway_policy_available"
 _USAGE_FLAG = "gateway_usage_available"
 _CATALOG_FLAG = "gateway_catalog_available"
-_PERSONAL_FLAG = "gateway_personal_keys_available"
+# Where a Gateway key calls models from outside the install: absent from an older Cloud's
+# answer, null where the install has no public address, else an HTTPS origin.
+_PUBLIC_URL = "gateway_public_base_url"
+# An HTTPS origin: a lowercase host of dot-separated labels, without port, path or credentials.
+_PUBLIC_ORIGIN = re.compile(
+    r"https://[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*"
+)
+# The longest host Cloud takes, as DNS allows.
+_MAX_PUBLIC_HOST = 253
 _PARTS = {
     _KEYS_FLAG: "keys",
     _POLICY_FLAG: "model policy and limits",
     _USAGE_FLAG: "usage",
     _CATALOG_FLAG: "model catalog",
+    PERSONAL_FLAG: "personal keys or their delegations",
 }
 
 MANAGEMENT_OFF = (
@@ -143,7 +178,54 @@ NO_MODELS_NEXT = "Choose them with `cayu cloud gateway models set --model MODEL`
 # What to do next after a Gateway refusal whose own message stays as it is.
 _NEXT_STEPS = {
     "model_not_allowed": "See the models allowed with `cayu cloud gateway models show`.",
+    "personal_key_limit": (
+        "Nothing was created; `cayu cloud gateway keys allowance` shows your allowance's limits "
+        "and the personal keys you hold active."
+    ),
+    "lifetime_limit_required": (
+        "Give the key --lifetime-cap USD, which Cloud sets as it issues the key; nothing was "
+        "created."
+    ),
 }
+
+
+def public_gateway(identity: Mapping[str, Any]) -> dict[str, Any]:
+    """Where a Gateway key calls models from outside the install, and whether personal keys
+    and their limits are offered, as Cloud's `/v1/me` ``identity`` says (never guessed)."""
+
+    origin = identity.get(_PUBLIC_URL)
+    if _PUBLIC_URL not in identity:
+        state = "unavailable"
+    elif origin is None:
+        state = "disabled"
+    elif (
+        isinstance(origin, str)
+        and _PUBLIC_ORIGIN.fullmatch(origin) is not None
+        and len(origin.removeprefix("https://")) <= _MAX_PUBLIC_HOST
+    ):
+        state = "configured"
+    else:
+        state = "invalid"
+    offered = identity.get(PERSONAL_FLAG)
+    if identity.get("authentication") == "api_key":
+        personal = "needs_sign_in"
+    elif type(offered) is bool:
+        personal = "available" if offered else "unavailable"
+    else:
+        personal = "unknown"
+    configured = state == "configured"
+    # Whether Cloud enforces personal-key limits (an admin maximum per key and active-key
+    # limit, a lifetime cap on every personal key); an older Cloud doesn't say, and doesn't.
+    limits = identity.get(LIMITS_FLAG) is True
+    return {
+        "public_base_url_state": state,
+        # Claude Code appends /v1/messages to its base; Codex and OpenAI clients append
+        # /responses or /chat/completions to theirs.
+        "public_base_url": origin if configured else None,
+        "openai_base_url": f"{origin}/v1" if configured else None,
+        "personal_keys": personal,
+        "personal_key_limits": limits,
+    }
 
 
 def _error(category: str, message: str) -> Exception:
@@ -167,6 +249,7 @@ def add_gateway_parser(commands: argparse._SubParsersAction[argparse.ArgumentPar
     )
     areas = gateway.add_subparsers(dest="gateway_command", required=True)
     _add_keys_parser(areas)
+    add_delegations_parser(areas)
     _add_models_parser(areas)
     _add_limits_parser(areas)
     add_timezone_parser(areas)
@@ -203,17 +286,28 @@ def _add_keys_parser(areas: argparse._SubParsersAction[argparse.ArgumentParser])
         "--personal",
         action="store_true",
         help="Make it your own personal key, within your allowance, where the install offers "
-        "personal keys (none do yet; never on OIDC). Without it, a service key (admins).",
+        "personal keys (`cayu cloud whoami` says). Without it, a service key (admins).",
     )
     _add_scope_argument(create)
+    create.add_argument(
+        "--lifetime-cap",
+        type=lifetime_cap,
+        metavar="USD",
+        help="A spending cap for the key's whole life, in USD, which Cloud sets as it issues "
+        "the key, so the key never works without it. Required for --personal, at most your "
+        "allowance's maximum per key. Cloud refuses a cap it can't enforce; a key issued with "
+        "another cap or a later expiry is revoked and its token withheld.",
+    )
     create.add_argument(
         "--cap",
         action="append",
         type=period_amount,
         default=[],
         metavar="PERIOD=USD",
-        help="A spending cap on the key, such as monthly=25; repeat per period. Needs "
-        "--key-file, so a cap Cloud refuses never loses the token.",
+        help="A periodic spending cap on a service key, such as monthly=25; repeat per period. "
+        "Needs --key-file. Cloud sets these once the key exists: the token is withheld until "
+        "they are set, and the key revoked if they aren't. Not for --personal keys (use "
+        "--lifetime-cap).",
     )
     _add_key_file_argument(create)
 
@@ -399,7 +493,7 @@ def _add_limits_parser(areas: argparse._SubParsersAction[argparse.ArgumentParser
     _add_period_arguments(change, "cap", "A spending cap, such as monthly=100 (USD).")
     change.add_argument(
         "--lifetime-cap",
-        type=dollars_to_nano,
+        type=capped_amount,
         metavar="USD",
         help="A key's first lifetime cap, in USD, counting what the key has spent so far. "
         "Only with --key, once: a lifetime cap can't be changed or removed afterwards.",
@@ -577,13 +671,11 @@ def expiry(value: str) -> str:
 def instant(value: str) -> datetime:
     try:
         parsed = datetime.fromisoformat(value)
-    except ValueError:
-        parsed = None
-    if parsed is None or parsed.tzinfo is None:
-        raise argparse.ArgumentTypeError(
-            "must be a time with its offset, such as 2027-01-31T00:00:00Z"
-        )
-    return parsed.astimezone(UTC)
+        if parsed.tzinfo is not None:
+            return parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
+        pass
+    raise argparse.ArgumentTypeError("must be a time with its offset, such as 2027-01-31T00:00:00Z")
 
 
 def period_amount(value: str) -> tuple[str, int]:
@@ -594,23 +686,7 @@ def period_amount(value: str) -> tuple[str, int]:
         raise argparse.ArgumentTypeError(
             "must be PERIOD=USD with a period of daily, weekly or monthly, such as monthly=100"
         )
-    return match.group(1), dollars_to_nano(match.group(2))
-
-
-def dollars_to_nano(value: str) -> int:
-    if _USD.fullmatch(value) is None:
-        raise argparse.ArgumentTypeError(
-            "must be a USD amount with at most nine decimal places, such as 25 or 0.50"
-        )
-    whole, _, fraction = value.partition(".")
-    return int(whole) * _NANO_PER_USD + int(fraction.ljust(9, "0") or "0")
-
-
-def nano_to_dollars(value: object) -> str:
-    if type(value) is not int or value < 0:
-        return "-"
-    whole, fraction = divmod(value, _NANO_PER_USD)
-    return f"${whole:,}.{str(fraction).rjust(9, '0').rstrip('0').ljust(2, '0')}"
+    return match.group(1), capped_amount(match.group(2))
 
 
 def thresholds(value: str) -> tuple[int, ...]:
@@ -635,6 +711,9 @@ def gateway_command(
     run, flag = _ACTIONS[(area, action)]
     try:
         result = run(arguments, client, application_id)
+    except DelegationError:
+        # Already in the delegation's own words, with what it read.
+        raise
     except CloudApiError as exc:
         raise _explained(
             exc,
@@ -653,18 +732,20 @@ def _explained(
     *,
     key_id: str | None = None,
     rotating: bool = False,
+    identity: CloudIdentity | None = None,
 ) -> Exception:
-    """``exc`` in words: management turned off, a scope not enrolled yet, or who may act."""
+    """``exc`` in words: management turned off, a scope not enrolled yet, or who may act.
+    ``identity``: the command's own read of `/v1/me`, where it has one."""
 
     if _route_missing(exc):
         try:
-            identity = client.request("GET", "/v1/me")
+            answer = (identity or CloudIdentity(client)).answer()
         except CloudApiError:
             return _error("gateway_management_unknown", MANAGEMENT_UNCHECKED)
-        served = identity.get(_KEYS_FLAG)
+        served = answer.get(_KEYS_FLAG)
         if served is False:
             return _error("gateway_management_off", MANAGEMENT_OFF)
-        if identity.get(flag) is False:
+        if answer.get(flag) is False:
             return _error(
                 "gateway_management_off",
                 f"This Cayu Cloud serves Gateway keys, but not its {_PARTS[flag]}.",
@@ -684,7 +765,7 @@ def _explained(
         if rotating and key_id is not None:
             message += f" Key {key_id}'s old token may already have stopped working."
         return _with_message(exc, message)
-    if exc.status_code == 403 and exc.code in {None, "forbidden"}:
+    if bare_forbidden(exc):
         return _with_message(exc, _forbidden(exc, detail, key_id))
     if exc.code in _NEXT_STEPS:
         # Another refusal keeps the Gateway's own code and message, with what to do next.
@@ -705,11 +786,13 @@ def _explained(
 
 
 def _forbidden(exc: CloudApiError, detail: Mapping[str, Any], key_id: str | None) -> str:
-    """Why a 403: the Gateway's own reason where it gives one, else neutral about a key."""
+    """Why a 403: the guidance for the check the Gateway names, or neutral about a key. A
+    `forbidden` carries no reason of Cloud's own; a personal key's limits refuse with
+    `personal_key_limit`, which keeps its message (`_NEXT_STEPS`)."""
 
-    reason = detail.get("request_id") if exc.code == "forbidden" else None
-    if isinstance(reason, str) and reason in _FORBIDDEN:
-        return _FORBIDDEN[reason]
+    named = detail.get("request_id") if exc.code == "forbidden" else None
+    if isinstance(named, str) and named in _FORBIDDEN:
+        return _FORBIDDEN[named]
     if exc.code == "forbidden" and key_id is not None:
         # The Gateway refuses a key that doesn't exist and one you may not manage alike.
         return KEY_NOT_ALLOWED.format(key_id=key_id)
@@ -752,14 +835,30 @@ def _create_key(
     arguments: argparse.Namespace, client: CloudApiClient, agent: str | None
 ) -> dict[str, Any]:
     caps = _period_amounts(arguments.cap)
+    lifetime = arguments.lifetime_cap
+    if caps and arguments.personal:
+        raise _error(
+            "invalid_input",
+            "--cap is set only after a key exists, so a personal key would work without it for "
+            "a while; give a personal key --lifetime-cap USD, which Cloud sets as it issues it.",
+        )
     if caps and arguments.key_file is None:
         raise _error(
             "invalid_input",
             "--cap needs --key-file: the key is created before its caps are set, so its "
             "token is written to a file first.",
         )
+    if arguments.personal and lifetime is None:
+        raise _error(
+            "invalid_input",
+            "A personal key needs --lifetime-cap USD, the most it may ever spend, at most the "
+            "maximum per key your allowance names (`cayu cloud gateway keys allowance`). There "
+            "is no default.",
+        )
+    identity = CloudIdentity(client)
     if arguments.personal:
-        _require_personal_keys(client)
+        _require_personal_keys(identity)
+        _require_within_allowance(client, identity, lifetime)
     payload: dict[str, object] = {
         "name": arguments.name,
         "owner_kind": "personal" if arguments.personal else "service",
@@ -768,39 +867,102 @@ def _create_key(
         "allowed_models": _distinct(arguments.models),
         "scopes": _distinct(arguments.scope or ["inference"]),
     }
+    if lifetime is not None:
+        payload[_LIFETIME_LIMIT] = lifetime
+    listing = "keys list --mine" if arguments.personal else "keys list"
     lost = (
         f"Cloud may have created the key {arguments.name!r}, but its token is lost: find it "
-        "with `cayu cloud gateway keys list` and revoke it."
+        f"with `cayu cloud gateway {listing}` and revoke it by its id."
     )
-    result = _issue(client, "POST", _KEYS, payload, arguments.key_file, lost=lost)
-    if caps:
-        from cayu.cli.cloud import CloudCommandError
 
-        key_id = result["key"]["key_id"]
-        try:
-            result["limits"] = _set_caps(
-                client, _organization_id(client), "key", key_id, caps, (), policy_id=None
-            )
-        except (CloudApiError, CloudCommandError) as failure:
-            exc = (
-                _explained(failure, client, _POLICY_FLAG, key_id=key_id)
-                if isinstance(failure, CloudApiError)
-                else failure
-            )
-            raise _error(
-                "gateway_key_caps_not_set",
-                f"Created key {key_id}, with its token in {result['key_file']}, but its caps "
-                f"weren't set: {exc} Set them with `cayu cloud gateway limits set --key "
-                f"{key_id} --cap PERIOD=USD`, or revoke the key.",
-            ) from None
-    return result
+    def accept(key: dict[str, Any], issued: Mapping[str, Any]) -> dict[str, Any]:
+        if lifetime is not None:
+            _confirm_lifetime_cap(key, issued, lifetime, arguments.expires)
+        if not caps:
+            return {}
+        return {"limits": _cap_new_key(client, identity, key, caps)}
+
+    return _issue(client, "POST", _KEYS, payload, arguments.key_file, lost=lost, accept=accept)
+
+
+def _confirm_lifetime_cap(
+    key: Mapping[str, Any],
+    issued: Mapping[str, Any],
+    lifetime: int,
+    expires: str,
+) -> None:
+    """Refuse a key Cloud issued with another lifetime cap than ``lifetime``, or expiring after
+    ``expires`` (`_issue` revokes it and never delivers its token)."""
+
+    # Cloud refuses a create whose cap it can't hold, so only an answer naming another cap counts.
+    echoed = issued.get(_LIFETIME_LIMIT, lifetime)
+    same_cap = type(echoed) is int and echoed == lifetime
+    if same_cap and _no_later(key.get("expires_at"), expires):
+        return
+    said = (
+        f"issued it to expire at {key.get('expires_at')}, after {expires}"
+        if same_cap
+        else f"answered a lifetime cap of {nano_to_dollars(echoed)}, not "
+        f"{nano_to_dollars(lifetime)}"
+    )
+    raise _error(
+        "gateway_key_cap_unconfirmed",
+        f"Cloud {terminal_safe(said)}, so key {key['key_id']} isn't used and its token wasn't "
+        "kept.",
+    )
+
+
+def _cap_new_key(
+    client: CloudApiClient, identity: CloudIdentity, key: Mapping[str, Any], caps: Mapping[str, int]
+) -> dict[str, Any]:
+    """Set ``caps`` on a key just issued, whose token isn't delivered yet; a key whose caps
+    aren't set is refused, and `_issue` revokes it, so no one ever holds it uncapped."""
+
+    from cayu.cli.cloud import CloudCommandError
+
+    key_id = key["key_id"]
+    try:
+        return _set_caps(
+            client, _organization_id(client, identity), "key", key_id, caps, (), policy_id=None
+        )
+    except (CloudApiError, CloudAuthError, CloudCommandError) as failure:
+        exc: Exception = failure
+        if isinstance(failure, CloudApiError):
+            exc = _explained(failure, client, _POLICY_FLAG, key_id=key_id, identity=identity)
+        raise _error(
+            "gateway_key_caps_not_set",
+            f"Created key {key_id}, but its caps weren't set: {exc} Its token wasn't kept.",
+        ) from None
+
+
+def _withdrawn(client: CloudApiClient, key: Mapping[str, Any]) -> str:
+    """Revoke a key whose token was never delivered, by its exact id; say how that went."""
+
+    key_id = key["key_id"]
+    try:
+        revision = key.get("revision")
+        if type(revision) is not int or revision < 1:
+            # Cloud's answer gave no usable revision: revoking takes one, so read the key's own.
+            revision = _key(client, key_id)["revision"]
+        client.request(
+            "POST",
+            f"{_key_path(key_id)}/revoke",
+            payload={"expected_revision": revision},
+        )
+    except (CloudApiError, CloudAuthError) as exc:
+        # Unconfirmed, whatever the reason (an ended sign-in included): name the key to revoke.
+        return (
+            f"Revoking it failed too ({exc}); revoke it with `cayu cloud gateway keys revoke "
+            f"{key_id}`, signing in again first if Cloud asked. No one holds its token."
+        )
+    return f"Key {key_id} was revoked."
 
 
 def _list_keys(
     arguments: argparse.Namespace, client: CloudApiClient, agent: str | None
 ) -> dict[str, Any]:
     if arguments.mine:
-        _require_personal_keys(client)
+        _require_personal_keys(CloudIdentity(client))
     query = _page_query(arguments, cursor="after")
     if agent is not None:
         query["agent"] = agent
@@ -834,6 +996,7 @@ def _rotate_key(arguments: argparse.Namespace, client: CloudApiClient, _: str | 
         {"expected_revision": key["revision"]},
         arguments.key_file,
         lost=lost,
+        new_key=False,
     )
     return {**result, "replaced_key_id": arguments.key_id}
 
@@ -886,24 +1049,87 @@ def _revoke_key(arguments: argparse.Namespace, client: CloudApiClient, _: str | 
 def _allowance(_arguments: argparse.Namespace, client: CloudApiClient, _: str | None) -> Any:
     # Refused rather than hidden while the install offers no personal keys, so a script learns
     # why it has no allowance.
-    _require_personal_keys(client)
+    _require_personal_keys(CloudIdentity(client))
     try:
-        return client.request("GET", _ALLOWANCE)
+        answer, delegation = _read_allowance(client)
     except CloudApiError as exc:
         if _route_missing(exc):
             # An install without delegations (OIDC) has no personal keys to allow.
             raise _error("personal_keys_unavailable", PERSONAL_KEYS_UNAVAILABLE) from None
         raise
+    maximum = None if delegation is None else delegation.get(MAXIMUM)
+    # The most one key may carry, as a plain USD amount: null with no allowance, or one
+    # without a maximum; and how many personal keys the caller holds active now, where Cloud
+    # counts them.
+    return {
+        **answer,
+        "delegation": delegation,
+        # As `--lifetime-cap` and a policy file take it back, such as 1000.00.
+        MAXIMUM_USD: nano_to_usd(maximum),
+        _ACTIVE_COUNT: _counted(answer),
+    }
 
 
-def _require_personal_keys(client: CloudApiClient) -> None:
-    """Refuse before asking when Cloud says this install offers no personal keys."""
+def _require_within_allowance(
+    client: CloudApiClient, identity: CloudIdentity, lifetime: int
+) -> None:
+    """Refuse a lifetime cap above the maximum per key the caller's allowance names, before
+    asking for the key. Cloud decides everything else, and whatever this read can't say."""
 
+    if identity.flag_state(LIMITS_FLAG) != "on":
+        # Limits apply only where Cloud says it enforces them; elsewhere Cloud decides.
+        return
     try:
-        offered = client.request("GET", "/v1/me").get(_PERSONAL_FLAG)
+        answer, delegation = _read_allowance(client)
     except CloudApiError:
         return
-    if offered is False:
+    if delegation is None:
+        return
+    maximum = delegation.get(MAXIMUM)
+    if type(maximum) is int and lifetime > maximum:
+        raise _error(
+            "gateway_key_cap_above_maximum",
+            f"--lifetime-cap {nano_to_dollars(lifetime)} is more than the "
+            f"{nano_to_dollars(maximum)} your allowance lets one personal key carry; nothing "
+            "was created. Give a cap no more than that, or ask an admin to raise it.",
+        )
+    limit = delegation.get(ACTIVE_KEYS)
+    active = _counted(answer)
+    if type(limit) is int and active is not None and active >= limit:
+        raise _error(
+            "gateway_active_keys_at_limit",
+            f"You hold {active} active personal keys, and your allowance lets you hold "
+            f"{limit} at once; nothing was created. To get a new token for a key you hold, "
+            "rotate it (`cayu cloud gateway keys rotate KEY_ID`), which keeps its place. "
+            "Otherwise revoke one you no longer use (`keys list --mine`, then `keys revoke "
+            "KEY_ID`); on a company (OIDC) sign-in, revoking your last key can disconnect that "
+            "sign-in, so rotate there instead. Or ask an admin to raise the limit.",
+        )
+
+
+def _read_allowance(client: CloudApiClient) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """The caller's allowance answer, and its delegation without null limits when there is one."""
+
+    answer = client.request("GET", _ALLOWANCE)
+    delegation = answer.get("delegation")
+    return answer, without_null_limits(delegation) if isinstance(delegation, dict) else None
+
+
+def _counted(answer: Mapping[str, Any]) -> int | None:
+    """How many active personal keys Cloud says the caller holds, or None where it doesn't."""
+
+    count = answer.get(_ACTIVE_COUNT)
+    return count if type(count) is int and count >= 0 else None
+
+
+def _delegations(arguments: argparse.Namespace, client: CloudApiClient, _: str | None) -> Any:
+    return delegations_command(arguments, client)
+
+
+def _require_personal_keys(identity: CloudIdentity) -> None:
+    """Refuse before asking when Cloud says this install offers no personal keys."""
+
+    if identity.flag_state(PERSONAL_FLAG) == "off":
         raise _error("personal_keys_unavailable", PERSONAL_KEYS_UNAVAILABLE)
 
 
@@ -930,6 +1156,15 @@ def _later(candidate: str, current: object) -> bool:
         return False
 
 
+def _no_later(candidate: object, limit: str) -> bool:
+    """Whether ``candidate`` is a time no later than ``limit``; False for anything else."""
+
+    try:
+        return datetime.fromisoformat(str(candidate)) <= datetime.fromisoformat(limit)
+    except (TypeError, ValueError):
+        return False
+
+
 def _key(client: CloudApiClient, key_id: str) -> dict[str, Any]:
     key = client.request("GET", _key_path(key_id))
     if key.get("key_id") != key_id or type(key.get("revision")) is not int:
@@ -949,57 +1184,183 @@ def _issue(
     key_file: Path | None,
     *,
     lost: str,
+    accept: Callable[[dict[str, Any], Mapping[str, Any]], dict[str, Any]] | None = None,
+    new_key: bool = True,
 ) -> dict[str, Any]:
     """Ask Cloud for a key and deliver its token once: in the result, or to ``key_file``.
 
-    The file is created before Cloud is asked, so a path that can't be written refuses
-    before any key exists; it is removed again when no token comes back.
+    The file is reserved before Cloud is asked, so a path that exists or can't be written
+    refuses before any key exists, and appears only once it holds the whole token. ``accept``
+    checks the issued key before its token is delivered, answering what to add to the result;
+    a new key whose checks fail, or whose token can't be delivered, is revoked by its id. A
+    rotated key (not ``new_key``) is never revoked here: it says to rotate it again, and where
+    only the link into place failed, which private file holds its new token.
     """
 
-    path_on_disk = None if key_file is None else key_file.expanduser()
-    descriptor = None if path_on_disk is None else new_private_file(path_on_disk)
+    pending = None if key_file is None else PendingPrivateFile.reserve(key_file.expanduser())
     try:
         issued = client.request(method, path, payload=payload)
     except CloudApiError as exc:
-        _discard(descriptor, path_on_disk)
+        _discard(pending)
         if _refused(exc):
             raise
         raise _with_message(exc, f"{exc} {lost}") from None
-    except KeyboardInterrupt:
-        _discard(descriptor, path_on_disk)
-        print(lost, file=sys.stderr)
+    except BaseException as failure:
+        _discard(pending)
+        if isinstance(failure, KeyboardInterrupt):
+            print(lost, file=sys.stderr)
         raise
     key, token = issued.get("key"), issued.get("secret")
-    if not isinstance(key, dict) or not isinstance(token, str) or not token:
-        _discard(descriptor, path_on_disk)
+    if not isinstance(key, dict) or not isinstance(key.get("key_id"), str):
+        _discard(pending)
         raise CloudApiError("api_response_invalid", f"Cayu Cloud's answer was invalid. {lost}")
-    if descriptor is None or path_on_disk is None:
-        return {"key": key, "token": token}
+    kept = False
     try:
-        write_private_file(descriptor, path_on_disk, token)
-    except OSError as exc:
-        raise _error(
-            "local_state_unavailable",
-            f"Cloud issued key {key.get('key_id')}, but its token couldn't be written to "
-            f"{path_on_disk} ({exc.strerror}); rotate the key to get a new token.",
-        ) from None
-    return {"key": key, "key_file": str(path_on_disk)}
+        if not isinstance(token, str) or not token:
+            raise CloudApiError("api_response_invalid", "Cayu Cloud's answer held no token.")
+        added = {} if accept is None else accept(key, issued)
+        if pending is not None:
+            try:
+                pending.publish(token)
+            except OSError as exc:
+                if not new_key and pending.partial.exists():
+                    # The old token already stopped working: keep the new one where it is.
+                    kept = True
+                    raise _error(
+                        "local_state_unavailable",
+                        f"Cloud rotated key {key['key_id']}, but its new token couldn't be put "
+                        f"at {pending.path} ({exc.strerror}): the new token is in "
+                        f"{pending.partial}; move it into place or rotate again.",
+                    ) from None
+                raise _error(
+                    "local_state_unavailable",
+                    f"Cloud issued key {key['key_id']}, but its token couldn't be written to "
+                    f"{pending.path} ({exc.strerror}) and wasn't kept.",
+                ) from None
+    except BaseException as failure:
+        # Whatever kept the token from being delivered: a new key is revoked by its id, named
+        # first so an interrupt during the revoke can't hide it; a rotated one is rotated again.
+        # Neither the cleanup nor the notice can stop the revoke.
+        if not kept:
+            with contextlib.suppress(OSError):
+                _discard(pending)
+        key_id = key["key_id"]
+        if new_key:
+            with contextlib.suppress(OSError):
+                print(
+                    f"cayu cloud: key {key_id} was issued but its token wasn't kept; revoking it "
+                    f"(if that fails: `cayu cloud gateway keys revoke {key_id}`).",
+                    file=sys.stderr,
+                )
+            outcome = _withdrawn(client, key)
+        else:
+            outcome = (
+                f"Rotate key {key_id} again to get a new token (`cayu cloud gateway keys rotate "
+                f"{key_id}`)."
+            )
+        category = getattr(failure, "category", None)
+        if isinstance(failure, Exception) and isinstance(category, str):
+            raise _error(category, f"{failure} {outcome}") from None
+        print(f"cayu cloud: {outcome}", file=sys.stderr)
+        raise
+    if pending is None:
+        return {"key": key, "token": token, **added}
+    return {"key": key, "key_file": str(pending.path), **added}
 
 
-def _discard(descriptor: int | None, path: Path | None) -> None:
-    if descriptor is not None and path is not None:
-        os.close(descriptor)
-        path.unlink(missing_ok=True)
+class PendingPrivateFile:
+    """A new file only its owner can read, at ``path``, that appears whole or not at all.
+
+    `reserve` refuses an existing ``path`` and opens a private file beside it, checking that the
+    folder takes hard links, so a destination that can't be written refuses before a key is
+    issued. `publish` writes the value there, flushes it to disk and links it at ``path``, which
+    never replaces a file that appeared meanwhile. `discard` removes it.
+    """
+
+    def __init__(self, path: Path, partial: Path, descriptor: int) -> None:
+        self.path, self.partial, self._descriptor = path, partial, descriptor
+
+    @classmethod
+    def reserve(cls, path: Path) -> PendingPrivateFile:
+        if os.path.lexists(path):
+            raise ApiKeyFileError(f"The key file {path} already exists; choose a new path.")
+        try:
+            descriptor, partial = tempfile.mkstemp(
+                dir=path.parent, prefix=".cayu-key-", suffix=".partial"
+            )
+        except OSError as exc:
+            raise ApiKeyFileError(
+                f"Could not create the key file {path}: {exc.strerror}."
+            ) from None
+        reserved = cls(path, Path(partial), descriptor)
+        # `publish` links the file into place; a filesystem that can't (some shared or
+        # removable volumes) is refused now, before a key is issued or rotated, never after. The
+        # probe links a closed file of its own: Windows can't remove a link to an open one.
+        source = probe = None
+        try:
+            probe_descriptor, name = tempfile.mkstemp(
+                dir=path.parent, prefix=".cayu-key-", suffix=".probe"
+            )
+            source = Path(name)
+            os.close(probe_descriptor)
+            os.link(source, f"{name}.link")
+            probe = Path(f"{name}.link")
+            probe.unlink()
+            source.unlink()
+        except BaseException as exc:
+            for leftover in (probe, source):
+                if leftover is not None:
+                    with contextlib.suppress(OSError):
+                        leftover.unlink(missing_ok=True)
+            reserved.discard()
+            if not isinstance(exc, OSError):
+                raise
+            raise ApiKeyFileError(
+                f"Can't write the key file {path}: its folder doesn't allow the hard link that "
+                f"puts the whole file in place at once ({exc.strerror}). Choose a path on "
+                "another filesystem."
+            ) from None
+        return reserved
+
+    def publish(self, value: str) -> None:
+        """Write ``value`` and link it at ``path``. If only the link fails, the whole value stays
+        in `partial` (the caller decides whether to `discard` it)."""
+
+        try:
+            data = (value + "\n").encode()
+            while data:
+                data = data[os.write(self._descriptor, data) :]
+            os.fsync(self._descriptor)
+            os.close(self._descriptor)
+            self._descriptor = -1
+        except BaseException:
+            self.discard()
+            raise
+        os.link(self.partial, self.path)
+        # The token is at ``path`` now: removing the partial name is best effort.
+        with contextlib.suppress(OSError):
+            self.partial.unlink(missing_ok=True)
+
+    def discard(self) -> None:
+        if self._descriptor >= 0:
+            os.close(self._descriptor)
+            self._descriptor = -1
+        self.partial.unlink(missing_ok=True)
+
+
+def _discard(pending: PendingPrivateFile | None) -> None:
+    if pending is not None:
+        pending.discard()
 
 
 def _refused(exc: CloudApiError) -> bool:
-    """Whether Cloud answered that it refused, so it made no key."""
+    """Whether Cloud answered that it refused, so it made no key: a refusal (`cloud_refused`),
+    or a scope not enrolled yet, which Cloud refuses before writing anything."""
 
-    status = exc.status_code
-    return (
+    return cloud_refused(exc) or (
         exc.category == "api_request_rejected"
-        and status is not None
-        and (status < 500 or exc.code == "not_enrolled")
+        and exc.status_code == 503
+        and exc.code == "not_enrolled"
     )
 
 
@@ -1628,8 +1989,8 @@ def _target(arguments: argparse.Namespace, organization: str, agent: str | None)
     return "organization", organization
 
 
-def _organization_id(client: CloudApiClient) -> str:
-    organization = client.request("GET", "/v1/me").get("organization_id")
+def _organization_id(client: CloudApiClient, identity: CloudIdentity | None = None) -> str:
+    organization = (identity or CloudIdentity(client)).answer().get("organization_id")
     if not isinstance(organization, str) or not organization:
         raise CloudApiError(
             "api_response_invalid", "Cayu Cloud didn't say which Organization this acts in."
@@ -1832,6 +2193,10 @@ _ACTIONS: dict[tuple[str, str], tuple[_Action, str]] = {
     ("keys", "restrict"): (_restrict_key, _KEYS_FLAG),
     ("keys", "revoke"): (_revoke_key, _KEYS_FLAG),
     ("keys", "allowance"): (_allowance, _KEYS_FLAG),
+    **{
+        ("delegations", action): (_delegations, PERSONAL_FLAG)
+        for action in ("show", "grant", "revoke")
+    },
     ("models", "catalog"): (_catalog, _CATALOG_FLAG),
     ("models", "show"): (_show_models, _POLICY_FLAG),
     ("models", "set"): (_set_models, _POLICY_FLAG),

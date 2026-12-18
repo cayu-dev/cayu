@@ -3491,12 +3491,39 @@ and people sign in through WorkOS or OIDC). Every command needs a signed-in pers
 | Keys for the Organization and its Agents: create, list, show, audit, rotate, restrict, revoke | yes | no | no |
 | Organization, Agent and key models and limits; alert budgets; the policy timezone | yes | no | no |
 | Catalog, usage, requests, Runtime model status | yes | no | no |
+| Members' personal-key delegations: show, grant, revoke | yes | no | no |
 | Personal keys, within an admin's allowance, where the install offers them | yes | yes | no |
 
-Personal keys aren't offered yet: no install turns them on until the Gateway can check a
-person's membership when it serves their requests, and OIDC installs never offer them. Until
-then `keys create --personal`, `keys list --mine` and `keys allowance` are refused with
-`personal_keys_unavailable`, and an admin creates a key for an Agent or a service key instead.
+Personal keys are offered only where the install's operator turns them on; `cayu cloud whoami`
+says whether this one does (below). Where it doesn't, `keys create --personal`, `keys list
+--mine` and `keys allowance` are refused with `personal_keys_unavailable`, and an admin creates
+a key for an Agent or a service key instead.
+
+### The public address
+
+```console
+cayu cloud whoami
+```
+
+`whoami` prints Cloud's answer about you as `result`, and beside it `gateway`: where a Gateway
+key calls models from outside the install, and whether you can make a personal key there. Both
+come from Cloud's own settings; the CLI never guesses an address, and it sends your Cayu Cloud
+sign-in only to Cayu Cloud, never to the Gateway's address.
+
+| `gateway` field | Values |
+|---|---|
+| `public_base_url_state` | `configured`; `disabled` (the install has no public address: only Agents inside it reach the Gateway); `unavailable` (a Cayu Cloud older than public addresses, which doesn't say); `invalid` (Cloud's answer isn't an HTTPS origin, so it isn't used) |
+| `public_base_url` | the origin, such as `https://gateway.example.com`, when `configured`, else null: the base Claude Code and Anthropic clients take |
+| `openai_base_url` | the base Codex and OpenAI clients take (the origin with `/v1`) |
+| `personal_keys` | `available`, `unavailable`, `unknown` (an older Cayu Cloud) or `needs_sign_in` (you used an Organization API key, which holds no personal keys) |
+| `personal_key_limits` | `true` when the install enforces personal-key limits (`gateway_personal_key_limits` in Cloud's answer); `false` when it doesn't, or is a Cayu Cloud older than them |
+
+The two are separate: an install can have a public address and no personal keys (an admin's
+service key then works from outside), or personal keys without a public address (they work only
+inside the install). If Cloud refuses your sign-in, `whoami` (with or without `--organization`)
+fails with `login_required` and discovers nothing; if it refuses an Organization API key
+(revoked, expired, or made for another Cayu Cloud, so check the API URL), the error keeps
+`api_request_rejected` and says to make a new key.
 
 ### Keys
 
@@ -3514,24 +3541,51 @@ cayu cloud gateway keys allowance
 
 `create` makes a service key for the Organization, or for one Agent with `--application`;
 `--personal` makes your own key instead, where the install offers personal keys, which must
-fit the allowance an admin gave you (`keys allowance` shows it). `--model` (repeat it) names the models the key may call and
+fit the allowance an admin gave you (`keys allowance` shows it, with its maximum per key as
+`max_key_lifetime_limit_usd`, a plain USD amount such as `1000.00` that `--lifetime-cap`
+takes back, and, where Cloud counts them, the personal keys you hold active as
+`active_keys`). Where the install enforces personal-key limits (`whoami`'s
+`personal_key_limits`), the command checks them before Cloud is asked: when you already hold
+as many active keys as the allowance's `max_active_keys`, it refuses
+(`gateway_active_keys_at_limit`). To get a new token for a key you hold, rotate it (`keys
+rotate KEY_ID`), which keeps its place; otherwise revoke one you no longer use (`keys list
+--mine`, then `keys revoke KEY_ID`), but on a company (OIDC) sign-in revoking your last key
+can disconnect that sign-in, so rotate there instead; or ask an admin to raise the limit. `--lifetime-cap USD` caps what the key may ever spend; Cloud sets
+it as it issues the key, so the key never works without it. The command requires it for a
+personal key, with no default, whether or not the install does, and at most the allowance's
+maximum per key where the install enforces it: a larger one is refused before Cloud is
+asked (`gateway_key_cap_above_maximum`), and an install that enforces the limits refuses it
+too (`personal_key_limit`, in Cloud's words). The cap is the key's own:
+each key a person makes has its own cap, within the Agent and Organization caps. `--model` (repeat it) names the models the key may call and
 `--expires` when it stops working, as a duration (`30d`, `12h`) or a time with its offset.
 `--scope inference|receipts` (repeat it) says what it may do; the default is `inference`.
 
 A key's token is shown once: `create` and `rotate` print it in the result as `token`, or, with
 `--key-file` (as for `api-keys create`), write it to a new file only you can read and report its
-path as `key_file` instead. The file is created before Cloud is asked, so an existing or unwritable path is refused
-before any key exists, and it is removed when Cloud refuses. No command takes a token as an
-argument or prints one again. If the answer to `create` or `rotate` is lost, Cloud may have
-made the key without the token reaching you; the error says so, and `keys list` or `keys audit`
-finds the key to revoke. If Cloud answers `key_publication_unknown`, it couldn't confirm whether
+path as `key_file` instead. An existing path, or a link, is refused before Cloud is asked, and
+so is a directory the command can't write in or that doesn't take hard links (some shared or
+removable volumes). The token is written to a hidden private file beside the path
+(`.cayu-key-….partial`), flushed to disk and only then linked at the path, which it never
+replaces: an interrupted or failed write leaves no file there. A new key whose token isn't
+written is revoked, and the error says so. A rotation has already stopped the old token, so if
+only the last step fails (a name the folder doesn't take, say) the new token stays in that
+private file and the error gives its path: move it into place, or rotate again. A process killed while writing can leave that hidden partial
+file, readable only by you and holding the token: delete it, and revoke that key (`keys list`
+or `keys list --mine` finds it). No command takes a token as an argument or prints one again. If
+the answer to `create` or `rotate` is lost, Cloud may have made the key without the token
+reaching you; the error says so, and `keys list` (`keys list --mine` for a personal key) or
+`keys audit` finds the key to revoke by its id. If Cloud answers `key_publication_unknown`, it couldn't confirm whether
 the key was published: the error names the key to check with `keys audit` and revoke before
 making a replacement, and after a rotation the old token may already have stopped working.
 
-`--cap PERIOD=USD` on `create` (repeat it per period) also caps the new key's spend. Cloud sets
-caps once the key exists, so `--cap` needs `--key-file`: if the caps are refused, the key and
-its token file stay, and the error names the `limits set --key` command to finish or the key to
-revoke. `restrict` only narrows a key (fewer models or scopes, an earlier expiry); what it isn't
+If Cloud's answer to a key made with `--lifetime-cap` names another cap, or an expiry later than `--expires`, the key is
+revoked by its id at once and its token is never written or printed
+(`gateway_key_cap_unconfirmed`). The command never falls back to a key without the cap.
+
+`--cap PERIOD=USD` on `create` (repeat it per period) also caps a new service key's spend per
+period, and needs `--key-file`. Cloud sets those caps once the key exists, so the command
+keeps the token back until they are set: if they are refused, the key is revoked by its id and no token is delivered
+(`gateway_key_caps_not_set`). A personal key can't take `--cap`; give it `--lifetime-cap`. `restrict` only narrows a key (fewer models or scopes, an earlier expiry); what it isn't
 given is kept. A model or scope the key doesn't have, or a later expiry, is refused before
 asking Cloud with `gateway_key_widening`: create a new key instead. `rotate` issues a new key
 with the same models, scopes, expiry and limits, and the old token stops working. `revoke` stops
@@ -3542,6 +3596,221 @@ refused with `key_conflict`: run the command again.
 
 Cloud keeps some keys for itself (an Agent's own Gateway key, an evaluation's, Console's). They
 are listed and can be revoked, but not made, rotated or restricted here.
+
+### Delegations
+
+```console
+cayu cloud gateway delegations show --user dev@example.com
+cayu cloud gateway delegations grant --user dev@example.com --file policy.json --expected-revision 0
+cayu cloud gateway delegations revoke --user dev@example.com --expected-revision 1
+```
+
+A delegation is what an Organization admin allows one member to make personal keys for: the
+models, the Agents (or keys bound to no Agent), the scopes and the latest expiry. It carries no
+money; each key's own `--lifetime-cap` and the Agent and Organization caps bound its spend.
+`--user` is the member's user id or email as `cayu cloud team members` lists them; the command
+reads every page of the members and refuses a selector no one, or more than one member, answers
+to.
+
+`show` prints the member, their membership, the delegation and its revision (0 when they have
+none), its limits ("no admin maximum" and "no admin limit" when it names none), and its state
+(`--json` prints the envelope). A delegation that stores limits also says whether the install
+enforces them (`limits_enforced`: true, false, or null when that couldn't be read); limits an
+operator has turned off stay stored but bind nothing, and the text says so beside each one.
+
+- `active`: in force;
+- `none`, `disabled` or `expired`;
+- `member_absent`: the member has no active membership;
+- `stale`: it names an earlier membership (the member left and joined again), which no key can
+  use until it is granted again;
+- `role_ineligible`: the member's role holds no personal keys;
+- `no_maximum`: it names no limits, and the install enforces them (below), so no new personal
+  key is issued under it; where the install doesn't enforce them it is `active`;
+- `limits_unknown`: it names no limits, and whether the install enforces them couldn't be read.
+
+`grant` publishes the next revision from a JSON policy file:
+
+```json
+{
+  "allowed_models": ["claude-sonnet", "claude-haiku"],
+  "allowed_agents": [],
+  "allow_unbound": true,
+  "scopes": ["inference"],
+  "expires_at": "2027-01-31T00:00:00Z",
+  "max_key_lifetime_limit_usd": "20",
+  "max_active_keys": 3
+}
+```
+
+`allowed_agents` (Agent ids) defaults to none and `scopes` to `inference`; with no Agents,
+`allow_unbound` must be true. Two limits on the member's personal keys go together, both or
+neither, with no default:
+
+- the maximum per key, the most one personal key under the delegation may carry as its
+  lifetime cap, as `max_key_lifetime_limit_usd` (a USD string, converted exactly) or
+  `max_key_lifetime_limit_nano_usd` (whole nano-USD), one of the two;
+- `max_active_keys`, from 1 to 256: how many personal keys the member may hold active (not
+  revoked and not expired) at once.
+
+Both are issuance limits, not a spend cap: they bound how many live keys a member may have and
+how large each new key's cap may be, not what a member spends. Revoking a key frees its place at once,
+while requests it already started run on and keep their holds, so a replacement can spend
+beside them; a new key gets a fresh cap of its own; and lowering the maximum per key doesn't
+change the caps of keys already issued. A revoked key's held and settled spend stays counted
+where it was. Set the Agent and Organization caps for the total you accept: they are what
+bounds a member's spending.
+
+Whether an install enforces them is its operator's choice, and `cayu cloud whoami` reports it
+as `personal_key_limits`:
+
+- **Limits on.** Every personal key needs a lifetime cap, and Cloud issues one only under a
+  delegation with both limits, within them. `grant` refuses a policy file without them before
+  anything is sent (`delegation_limits_required`). A delegation without them (written before)
+  still reads and revokes and its keys keep their own caps, but no new personal key is issued
+  under it until you grant it again with both. Cloud refuses a key past a limit with
+  `personal_key_limit` and says which.
+- **Limits off** (as before they existed), or a Cayu Cloud older than them. A lifetime cap is
+  optional for Cloud, and nothing checks a maximum or counts active keys. A grant that names
+  the limits is refused before anything is sent (`delegation_limits_not_kept`): grant it
+  without them. The command then
+  warns that nothing an admin set limits the member's personal keys; each key's own cap, where
+  it has one, and the Agent and Organization caps bound their spend.
+
+Without limits, `grant` reads whether the install enforces them first: if that read fails it
+changes nothing and says to run it again, and on a Cayu Cloud that doesn't report them its
+warning says so. The file gives nothing else: the command binds the delegation to
+the member's current membership and sets it on. A file Cloud would refuse is refused before
+anything is sent. `revoke` publishes the current delegation again, turned off, with its
+models, Agents, scopes and expiry kept and without its limits, which Cloud doesn't keep on a
+delegation turned off. Cloud retires the member's personal keys of
+that membership in the same change, so their next request is refused. A member who has left can still be revoked by user
+id. Revoking a delegation that is already off, or that doesn't exist, changes nothing
+(`changed` is false).
+
+Both name the revision they replace with `--expected-revision`, as `show` printed it: 0 for a
+member's first delegation. When the delegation is at another revision, nothing is sent, or
+Cloud refuses it (`delegation_conflict`), and the error gives the revision it is at and which
+fields differ, so that you decide again. `grant --membership-id` (from `team members`) also
+refuses when the member's membership has changed since you listed it. Before sending, each
+command says on standard error where it acts and what it publishes; afterwards it reads the
+delegation back and reports `verified` only when the read shows the revision and restrictions
+it sent (otherwise `delegation_changed`). If Cloud's answer is lost (a timeout or a server
+error), the command reads the delegation back: it reports success, with `answer_lost`, only when
+the read shows exactly what it sent, and otherwise `delegation_outcome_unknown`. It never sends
+the change again on its own. Cloud refuses a grant with one answer whether you aren't an admin,
+the membership changed, the member's role holds no personal keys or an Agent or the expiry is
+refused; the command reads the member again and says which it finds (`delegation_refused`).
+
+### Use the Gateway from Claude Code or Codex
+
+An admin grants a member a delegation; the member makes a capped, expiring personal key into a
+private file and points their client at the public address `whoami` printed. The examples use
+`https://gateway.example.com`; use your install's own.
+
+```console
+cayu cloud whoami
+cayu cloud gateway keys allowance
+cayu cloud gateway keys create --personal --name laptop --model MODEL_ID \
+  --expires 30d --lifetime-cap 20 --key-file ~/.config/cayu/gateway-key
+```
+
+`GET https://gateway.example.com/v1/models` with the key lists the models it may call, and
+each model's `wire_apis` says which clients' APIs serve it.
+
+Keep a client's own sign-in out of the profile you use with the Gateway (a saved login can take
+precedence over the key, and then another account pays). Every answer carries
+`X-Cayu-Request-Id`; an Organization admin reads its key, cost and settlement with `cayu cloud
+gateway usage request REQUEST_ID`. Revoking the delegation, or the key, refuses the next request,
+also from a client session already open.
+
+#### What the server enforces
+
+Whatever the client does, the Gateway:
+
+- refuses a request with no key, a revoked or expired key, a model the key doesn't allow, or a
+  charge past a cap, before anything is sent to a supplier;
+- holds a key with a lifetime cap to it from its first request, and every key to the Agent and
+  Organization caps above it;
+- where the install enforces personal-key limits (`personal_key_limits` in `whoami`), issues a
+  personal key only with a lifetime cap of at most the admin's maximum per key, and only while
+  the member has fewer than `max_active_keys` active keys (see Delegations above for what these
+  limits don't bound), and refuses requests with a personal key that has no lifetime cap;
+- for clients that send an `Idempotency-Key`, runs a request that ran once: a resend under the
+  same key and body gets the first one's outcome instead of running again. A request refused
+  before it ran (over a cap, say) holds nothing, so a resend under the same key is checked
+  afresh and runs, and is charged, once it fits.
+
+It doesn't recognize a resend without an `Idempotency-Key`, and it never matches requests by
+their prompt or body: every POST is a new request, admitted, sent to the supplier and charged
+on its own. A request whose connection drops after the supplier accepted it has run and is
+charged. Neither Claude Code nor Codex sends an `Idempotency-Key`, so **with their default
+retries, each resend after a dropped connection or an unknown outcome is a separately charged
+execution.**
+
+#### Tested client configurations
+
+These are settings you apply in the client; the Gateway can't apply them for you. They were
+measured with Claude Code 2.1.284 and Codex 0.177.4 against a Gateway whose answers were cut
+before their headers, mid-stream or before their last event, replaced by `409 outcome_unknown`,
+or failed by the supplier, counting each interrupted request's POSTs, admissions, supplier
+calls and settlements. Measure other versions again before relying on them.
+
+Claude Code takes `public_base_url` from `whoami` (the origin, without `/v1`) as its base, and
+the key from the environment:
+
+```bash
+export ANTHROPIC_BASE_URL=https://gateway.example.com
+export ANTHROPIC_API_KEY="$(cat ~/.config/cayu/gateway-key)"
+export ANTHROPIC_MODEL=MODEL_ID               # one the key may call that serves anthropic_messages
+export CLAUDE_CODE_MAX_OUTPUT_TOKENS=N        # at most the route's max_output_tokens (/v1/models)
+export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1
+export CLAUDE_CODE_MAX_RETRIES=0
+export CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1
+export CLAUDE_CODE_NO_MODEL_FALLBACK=1
+```
+
+`CLAUDE_CODE_MAX_OUTPUT_TOKENS` must be at most the route's `max_output_tokens`; Claude Code
+otherwise asks for more than the route serves and every request is refused.
+
+Codex takes an explicit provider whose base ends in `/v1`, speaking Responses, with the key read
+from an environment variable it names:
+
+```toml
+model = "MODEL_ID"                # one the key may call that serves openai_responses
+model_provider = "cayu"
+web_search = "disabled"           # a hosted tool, which the Gateway refuses
+
+[model_providers.cayu]
+name = "Cayu Gateway"
+base_url = "https://gateway.example.com/v1"
+env_key = "CAYU_GATEWAY_API_KEY"
+wire_api = "responses"
+request_max_retries = 0
+stream_max_retries = 0
+```
+
+```bash
+export CAYU_GATEWAY_API_KEY="$(cat ~/.config/cayu/gateway-key)"
+```
+
+Supplier executions per interrupted request, as measured:
+
+| Client | Configuration | Executions per interrupted request | Funded use |
+|---|---|---|---|
+| Claude Code 2.1.284 | `CLAUDE_CODE_MAX_RETRIES=0`, `CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1` and `CLAUDE_CODE_NO_MODEL_FALLBACK=1` (above) | at most 1 | tested |
+| Claude Code 2.1.284 | `CLAUDE_CODE_MAX_RETRIES=0` only | 2 after a mid-stream drop (it asks again without streaming) | avoid |
+| Claude Code 2.1.284 | defaults | 2 after a dropped connection; 9 in two minutes while it kept dropping | avoid |
+| Codex 0.177.4 | `request_max_retries = 0` and `stream_max_retries = 0` (above) | at most 1 | tested |
+| Codex 0.177.4 | only one of the two at zero | 2, and 5 or 6 while failures repeat | avoid |
+| Codex 0.177.4 | defaults | 2; 6 on a repeated `409` (it ignores `x-should-retry: false`); 30 while connections kept dropping | avoid |
+
+A tested configuration doesn't resend. An interrupted turn may end with an error, or, when
+only the stream's final event was lost, Claude Code can report success with the answer cut
+short. Run it again yourself if you want, knowing it is a new, separately charged request. Don't set a
+fixed `Idempotency-Key` in `ANTHROPIC_CUSTOM_HEADERS` or a Codex provider's headers: the Gateway
+refuses every later, different request under it (`idempotency_conflict`). A stream cut short is
+charged for what the supplier ran; a supplier failure the Gateway can't settle keeps its hold
+until it is reconciled.
 
 ### Models
 
@@ -3593,7 +3862,8 @@ cayu cloud gateway limits set --key KEY_ID --lifetime-cap 200
 cayu cloud gateway limits alerts --budget monthly=400 --thresholds 50,80,100
 ```
 
-Caps (`--cap PERIOD=USD`, daily, weekly or monthly) refuse requests past them; zero forbids
+Caps (`--cap PERIOD=USD`, daily, weekly or monthly, at most 9007199.254740991, the largest
+amount Cloud takes) refuse requests past them; zero forbids
 spend, and `--remove-cap PERIOD` removes one. Other periods' caps are kept. Organization caps
 apply to everything in the Organization, an Agent's to the Agent and a key's to the key.
 `limits alerts` sets alert budgets (`--budget PERIOD=USD`, `--remove-budget PERIOD`): admins

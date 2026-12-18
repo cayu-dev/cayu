@@ -126,7 +126,8 @@ from cayu.cli._cloud_evals import CloudEvalError, add_eval_parser, eval_command
 from cayu.cli._cloud_evidence import EvidenceRecorder
 from cayu.cli._cloud_features import WRITES as FEATURE_WRITES
 from cayu.cli._cloud_features import _reworded, add_features_parser, features_command
-from cayu.cli._cloud_gateway import add_gateway_parser, gateway_command
+from cayu.cli._cloud_gateway import add_gateway_parser, gateway_command, public_gateway
+from cayu.cli._cloud_gateway_delegations import DelegationError
 from cayu.cli._cloud_hosts import add_hosts_parser, hosts_command
 from cayu.cli._cloud_inbox import DECISIONS as INBOX_DECISIONS
 from cayu.cli._cloud_inbox import add_inbox_parser, inbox_command
@@ -332,6 +333,7 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
     ("gateway", "limits", "set"): "agent",
     ("gateway", "limits", "alerts"): "agent",
     ("gateway", "timezone", "set"): "organization",
+    **{("gateway", "delegations", action): "organization" for action in ("grant", "revoke")},
     **{
         ("connections", action): "organization"
         for action in (
@@ -1148,6 +1150,7 @@ def _cloud_failure(
             AgentOrganizationError,
             CompassWriteError,
             CloudWriteError,
+            DelegationError,
             ConsoleError,
             CloudSettingsError,
             CloudEvalError,
@@ -3005,7 +3008,10 @@ def _require_acting_organization(
     """Say which Organization ``client`` acts in, and refuse when the command named another:
     an Organization API key acts only in its own, and a login's token is checked too."""
 
-    acting = _acting_organization(client)
+    try:
+        acting = _acting_organization(client)
+    except CloudApiError as exc:
+        raise _sign_in_refused(exc, arguments.command, client) from None
     print(f"cayu cloud: acting in {terminal_safe(acting.describe())}", file=sys.stderr)
     require_intended_organization(arguments._cloud_organization, acting)
     return acting
@@ -3102,10 +3108,8 @@ def _client_command(
             )
         return {"operation": "organizations", "result": _organizations(client)}
     if arguments.command == "whoami":
-        return {
-            "operation": "whoami",
-            "result": client.request("GET", "/v1/me"),
-        }
+        identity = _whoami(client)
+        return {"operation": "whoami", "result": identity, "gateway": public_gateway(identity)}
     if arguments.command == "applications":
         return _applications(arguments, client=client)
     if arguments.command == "deploy":
@@ -3590,6 +3594,45 @@ def _confirm_login_identity(
             "login_failed",
             "Cayu Cloud rejected the WorkOS login identity.",
         )
+
+
+def _whoami(client: CloudApiClient) -> dict[str, Any]:
+    """Cloud's answer about the credential; a refused one discovers nothing, the Gateway's
+    public address included."""
+
+    try:
+        return client.request("GET", "/v1/me")
+    except CloudApiError as exc:
+        raise _sign_in_refused(exc, "whoami", client) from None
+
+
+def _sign_in_refused(exc: CloudApiError, command: str, client: CloudApiClient) -> CloudApiError:
+    """``exc`` in words when it is Cloud refusing the credential (HTTP 401) as it reads who the
+    command acts as: a saved login's as `login_required`, to sign in again; an Organization API
+    key's keeps its category and says to replace the key. Any other error as it is."""
+
+    if exc.status_code != 401:
+        return exc
+    found = (
+        "nothing about it was discovered, the Gateway's public address included"
+        if command == "whoami"
+        else "nothing was done"
+    )
+    if client.login is None:
+        # An Organization API key (`--api-key-file`, a context's key or CAYU_CLOUD_API_KEY):
+        # signing in again doesn't replace it, so scripts keep its category.
+        return _reworded(
+            exc,
+            f"{exc} Cayu Cloud refused this Organization API key: revoked, expired, or for "
+            f"another Cayu Cloud (check the API URL), so {found}. An Organization admin makes a "
+            "new one with `cayu cloud api-keys create`.",
+        )
+    return _reworded(
+        exc,
+        f"{exc} Cayu Cloud didn't accept this sign-in, so {found}. Sign in again with "
+        f"`{_login_command(client.api_url)}`.",
+        category="login_required",
+    )
 
 
 def _organizations(client: CloudApiClient) -> dict[str, Any]:

@@ -33,6 +33,29 @@ _IDENTITY = {
     "gateway_usage_available": True,
     "gateway_catalog_available": True,
 }
+_MAXIMUM = "max_key_lifetime_limit_nano_usd"
+_ALLOWED = {
+    "organization_id": "org_1",
+    "member_id": "user_1",
+    "revision": 1,
+    "membership_generation": "om_1",
+    "enabled": True,
+    "allowed_models": ["claude-sonnet", "claude-haiku"],
+    "allowed_agents": [],
+    "allow_unbound": True,
+    "scopes": ["inference"],
+    "expires_at": "2030-01-01T00:00:00Z",
+    _MAXIMUM: 25_000_000_000,
+    "max_active_keys": 2,
+}
+# An install offering personal keys and enforcing their limits, and the caller's allowance
+# there, at most $25 per key.
+_PERSONAL_ROUTES = {
+    ("GET", _ME): httpx.Response(
+        200, json={**_IDENTITY, _PERSONAL: True, "gateway_personal_key_limits": True}
+    ),
+    ("GET", _ALLOWANCE): httpx.Response(200, json={"delegation": _ALLOWED}),
+}
 
 
 def _key(**changes: object) -> dict[str, Any]:
@@ -203,8 +226,11 @@ def test_create_writes_the_token_to_a_new_private_file(
 ) -> None:
     cloud(
         {
-            ("GET", _ME): httpx.Response(200, json={**_IDENTITY, _PERSONAL: True}),
-            ("POST", _KEYS): httpx.Response(201, json={"key": _key(), "secret": _TOKEN}),
+            **_PERSONAL_ROUTES,
+            ("POST", _KEYS): httpx.Response(
+                201,
+                json={"key": _key(), "secret": _TOKEN, "lifetime_limit_nano_usd": 1_000_000_000},
+            ),
         }
     )
     key_file = tmp_path / "gateway-token"
@@ -218,8 +244,10 @@ def test_create_writes_the_token_to_a_new_private_file(
             "--model",
             "claude-sonnet",
             "--expires",
-            "30d",
+            "2027-01-31T00:00:00Z",
             "--personal",
+            "--lifetime-cap",
+            "1",
             "--key-file",
             str(key_file),
         ],
@@ -270,6 +298,7 @@ def test_a_refused_personal_key_removes_the_key_file_and_says_personal_keys_are_
     cloud(
         {
             ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("GET", _ALLOWANCE): httpx.Response(404, json={"detail": "Not Found"}),
             ("POST", _KEYS): _refusal(
                 403,
                 "personal_keys_unavailable",
@@ -290,6 +319,8 @@ def test_a_refused_personal_key_removes_the_key_file_and_says_personal_keys_are_
             "--expires",
             "1d",
             "--personal",
+            "--lifetime-cap",
+            "1",
             "--key-file",
             str(key_file),
         ],
@@ -307,7 +338,19 @@ def test_a_refused_personal_key_removes_the_key_file_and_says_personal_keys_are_
 @pytest.mark.parametrize(
     "arguments",
     [
-        ["keys", "create", "--name", "n", "--model", "m", "--expires", "1d", "--personal"],
+        [
+            "keys",
+            "create",
+            "--name",
+            "n",
+            "--model",
+            "m",
+            "--expires",
+            "1d",
+            "--personal",
+            "--lifetime-cap",
+            "1",
+        ],
         ["keys", "list", "--mine", "--json"],
         ["keys", "allowance"],
     ],
@@ -329,7 +372,7 @@ def test_allowance_on_an_install_without_delegations_says_personal_keys_are_not_
 ) -> None:
     cloud(
         {
-            ("GET", _ME): httpx.Response(200, json={**_IDENTITY, _PERSONAL: True}),
+            **_PERSONAL_ROUTES,
             ("GET", _ALLOWANCE): httpx.Response(404, json={"detail": "Not Found"}),
         }
     )
@@ -461,7 +504,9 @@ def test_a_lost_create_answer_says_the_key_may_exist(
     assert "keys list" in output["error"]["message"]
 
 
-def test_create_with_caps_needs_a_key_file(cloud, capsys: pytest.CaptureFixture[str]) -> None:
+def test_create_refuses_periodic_caps_on_a_personal_key_before_asking_cloud(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
     fake = cloud({})
 
     code, output = _run(
@@ -474,6 +519,7 @@ def test_create_with_caps_needs_a_key_file(cloud, capsys: pytest.CaptureFixture[
             "m",
             "--expires",
             "1d",
+            "--personal",
             "--cap",
             "monthly=25",
         ],
@@ -481,7 +527,7 @@ def test_create_with_caps_needs_a_key_file(cloud, capsys: pytest.CaptureFixture[
     )
 
     assert code == 2
-    assert "--key-file" in output["error"]["message"]
+    assert "--lifetime-cap" in output["error"]["message"]
     assert fake.requests == []
 
 
@@ -550,7 +596,7 @@ def test_list_shows_a_table_or_the_page_and_reads_an_agents_keys(
         {
             ("GET", _APPS): httpx.Response(200, json=_AGENTS),
             ("GET", f"{_KEYS}?limit=1&after=key0&agent=my-agent"): httpx.Response(200, json=page),
-            ("GET", _ME): httpx.Response(200, json={**_IDENTITY, _PERSONAL: True}),
+            **_PERSONAL_ROUTES,
             ("GET", f"{_KEYS}/mine"): httpx.Response(200, json={"items": [], "next_cursor": None}),
         }
     )
@@ -659,7 +705,7 @@ def test_audit_pages_by_revision_and_allowance_reads_your_own(
             ("GET", f"{_KEYS}/key1/audit?after=4"): httpx.Response(
                 200, json={"items": [], "next_cursor": None}
             ),
-            ("GET", _ME): httpx.Response(200, json={**_IDENTITY, _PERSONAL: True}),
+            **_PERSONAL_ROUTES,
             ("GET", _ALLOWANCE): httpx.Response(200, json={"delegation": None}),
         }
     )
@@ -667,7 +713,11 @@ def test_audit_pages_by_revision_and_allowance_reads_your_own(
     assert _run(["keys", "audit", "key1", "--cursor", "4"], capsys)[0] == 0
     code, output = _run(["keys", "allowance"], capsys)
     assert code == 0
-    assert output["result"] == {"delegation": None}
+    assert output["result"] == {
+        "delegation": None,
+        "max_key_lifetime_limit_usd": None,
+        "active_keys": None,
+    }
     assert len(fake.requests) == 3
 
 
@@ -764,20 +814,22 @@ def test_an_unknown_rotation_outcome_names_the_key_and_the_old_token(
     assert not key_file.exists()
 
 
-def test_a_key_file_that_cannot_be_written_says_to_rotate(
+def test_a_key_file_that_cannot_be_written_says_to_revoke_the_key_by_its_id(
     cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cayu.cli import _cloud_api_keys
+    from cayu.cli import _cloud_gateway
 
-    cloud({("POST", _KEYS): httpx.Response(201, json={"key": _key(), "secret": _TOKEN})})
+    fake = cloud(
+        {
+            ("POST", _KEYS): httpx.Response(201, json={"key": _key(), "secret": _TOKEN}),
+            ("POST", f"{_KEYS}/key1/revoke"): httpx.Response(200, json=_key(revoked=True)),
+        }
+    )
 
-    def full(descriptor: int, mode: str) -> Any:
-        import os
-
-        os.close(descriptor)
+    def full(_descriptor: int) -> None:
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(_cloud_api_keys.os, "fdopen", full)
+    monkeypatch.setattr(_cloud_gateway.os, "fsync", full)
     key_file = tmp_path / "token"
 
     code, output = _run(
@@ -798,9 +850,10 @@ def test_a_key_file_that_cannot_be_written_says_to_rotate(
 
     assert code == 2
     assert output["error"]["category"] == "local_state_unavailable"
-    assert "rotate the key" in output["error"]["message"]
+    assert "Key key1 was revoked" in output["error"]["message"]
+    assert fake.requests[-1].url.path == f"{_KEYS}/key1/revoke"
     assert _TOKEN not in json.dumps(output)
-    assert not key_file.exists()
+    assert _key_files(tmp_path) == []
 
 
 def test_an_interrupted_create_removes_the_key_file_and_says_the_key_may_exist(
@@ -832,6 +885,925 @@ def test_an_interrupted_create_removes_the_key_file_and_says_the_key_may_exist(
 
     assert "may have created the key 'n'" in capsys.readouterr().err
     assert not key_file.exists()
+
+
+def _key_files(directory: Path) -> list[str]:
+    """The token files and partial writes in ``directory``."""
+
+    return sorted(
+        path.name
+        for path in directory.iterdir()
+        if "token" in path.name or path.name.startswith(".cayu-key-")
+    )
+
+
+def _personal_create(*extra: str) -> list[str]:
+    cap = [] if "--lifetime-cap" in extra else ["--lifetime-cap", "1"]
+    return [
+        "keys",
+        "create",
+        "--name",
+        "laptop",
+        "--model",
+        "claude-sonnet",
+        "--expires",
+        "2027-01-31T00:00:00Z",
+        "--personal",
+        *cap,
+        *extra,
+    ]
+
+
+def _issued(**answer: object) -> httpx.Response:
+    owned = _key(owner_kind="personal", owner_id="user_1", membership_generation="om_1")
+    return httpx.Response(201, json={"key": owned, "secret": _TOKEN, **answer})
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [{}, {"lifetime_limit_nano_usd": 25_000_000_000}],
+    ids=["cloud names no cap", "cloud names the same cap"],
+)
+def test_create_sends_the_lifetime_cap_with_the_key_and_writes_the_token(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path, answer: dict[str, object]
+) -> None:
+    # Cloud refuses a cap it can't enforce, so a key it issued for the request carries it.
+    fake = cloud({**_PERSONAL_ROUTES, ("POST", _KEYS): _issued(**answer)})
+    key_file = tmp_path / "gateway-token"
+
+    code, output = _run(
+        _personal_create("--lifetime-cap", "25", "--key-file", str(key_file)), capsys
+    )
+
+    assert code == 0
+    # One request issues the key with its cap; nothing caps it afterwards.
+    (create,) = [request for request in fake.requests if request.method == "POST"]
+    assert _body(create)["lifetime_limit_nano_usd"] == 25_000_000_000
+    assert _body(create)["owner_kind"] == "personal"
+    assert key_file.read_text() == _TOKEN + "\n"
+    assert key_file.stat().st_mode & 0o777 == 0o600
+    assert _key_files(tmp_path) == ["gateway-token"]
+    assert _TOKEN not in json.dumps(output) + capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("answer", "said"),
+    [
+        ({"lifetime_limit_nano_usd": 50_000_000_000}, "answered a lifetime cap of $50.00"),
+        ({"lifetime_limit_nano_usd": None}, "answered a lifetime cap of -"),
+    ],
+)
+def test_a_key_issued_with_another_lifetime_cap_is_revoked_and_keeps_no_token(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    answer: dict[str, object],
+    said: str,
+) -> None:
+    fake = cloud(
+        {
+            **_PERSONAL_ROUTES,
+            ("POST", _KEYS): _issued(**answer),
+            ("POST", f"{_KEYS}/key1/revoke"): httpx.Response(200, json=_key(revoked=True)),
+        }
+    )
+    key_file = tmp_path / "gateway-token"
+
+    code, output = _run(
+        _personal_create("--lifetime-cap", "25", "--key-file", str(key_file)), capsys
+    )
+
+    assert code == 2
+    assert output["error"]["category"] == "gateway_key_cap_unconfirmed"
+    assert said in output["error"]["message"]
+    assert "Key key1 was revoked" in output["error"]["message"]
+    revoke = fake.requests[-1]
+    assert (revoke.url.path, _body(revoke)) == (f"{_KEYS}/key1/revoke", {"expected_revision": 3})
+    assert _key_files(tmp_path) == []
+    assert _TOKEN not in json.dumps(output) + capsys.readouterr().err
+
+
+def test_a_key_issued_with_a_later_expiry_than_asked_is_revoked(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    later = _key(expires_at="2027-03-01T00:00:00Z")
+    fake = cloud(
+        {
+            **_PERSONAL_ROUTES,
+            ("POST", _KEYS): httpx.Response(201, json={"key": later, "secret": _TOKEN}),
+            ("POST", f"{_KEYS}/key1/revoke"): httpx.Response(200, json=_key(revoked=True)),
+        }
+    )
+
+    code, output = _run(_personal_create("--lifetime-cap", "1"), capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == "gateway_key_cap_unconfirmed"
+    assert "to expire at 2027-03-01T00:00:00Z" in output["error"]["message"]
+    assert fake.requests[-1].url.path == f"{_KEYS}/key1/revoke"
+    assert _TOKEN not in json.dumps(output)
+
+
+def test_an_unconfirmed_cap_whose_revocation_fails_names_the_key_to_revoke(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud(
+        {
+            **_PERSONAL_ROUTES,
+            ("POST", _KEYS): _issued(lifetime_limit_nano_usd=2),
+            ("POST", f"{_KEYS}/key1/revoke"): httpx.Response(503, json={"detail": "down"}),
+        }
+    )
+
+    code, output = _run(_personal_create("--lifetime-cap", "1"), capsys)
+
+    assert code == 2
+    message = output["error"]["message"]
+    assert "Revoking it failed too" in message
+    assert "keys revoke key1" in message
+    assert "No one holds its token" in message
+    assert _TOKEN not in json.dumps(output)
+
+
+def test_a_cloud_that_refuses_the_lifetime_cap_issues_no_key_and_nothing_uncapped(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    # An older Cloud refuses the unknown field; one without native issuance refuses it too.
+    fake = cloud(
+        {
+            **_PERSONAL_ROUTES,
+            ("POST", _KEYS): _refusal(400, "unsupported_request", "Unsupported request."),
+        }
+    )
+    key_file = tmp_path / "gateway-token"
+
+    code, output = _run(
+        _personal_create("--lifetime-cap", "1", "--key-file", str(key_file)), capsys
+    )
+
+    assert code == 2
+    assert output["error"]["code"] == "unsupported_request"
+    # Asked once, with the cap; never again without it.
+    (create,) = [request for request in fake.requests if request.method == "POST"]
+    assert _body(create)["lifetime_limit_nano_usd"] == 1_000_000_000
+    assert _key_files(tmp_path) == []
+
+
+def test_a_cloud_that_requires_a_lifetime_cap_says_to_give_one(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    fake = cloud(
+        {
+            **_PERSONAL_ROUTES,
+            ("POST", _KEYS): _refusal(
+                400,
+                "lifetime_limit_required",
+                "A personal key needs lifetime_limit_nano_usd: its spend limit for its whole life.",
+            ),
+        }
+    )
+    key_file = tmp_path / "gateway-token"
+
+    code, output = _run(_personal_create("--key-file", str(key_file)), capsys)
+
+    assert code == 2
+    assert output["error"]["code"] == "lifetime_limit_required"
+    assert "--lifetime-cap USD" in output["error"]["message"]
+    assert "nothing was created" in output["error"]["message"]
+    assert [request.method for request in fake.requests].count("POST") == 1
+    assert _key_files(tmp_path) == []
+
+
+def test_a_personal_key_needs_a_lifetime_cap_and_there_is_no_default(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({})
+
+    without_cap = ["keys", "create", "--name", "n", "--model", "m", "--expires", "1d"]
+
+    code, output = _run([*without_cap, "--personal"], capsys)
+
+    assert code == 2
+    assert "needs --lifetime-cap" in output["error"]["message"]
+    assert "no default" in output["error"]["message"]
+    assert fake.requests == []
+
+
+def test_a_lifetime_cap_above_the_allowance_maximum_is_refused_before_any_key(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud(dict(_PERSONAL_ROUTES))
+
+    code, output = _run(_personal_create("--lifetime-cap", "25.000000001"), capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == "gateway_key_cap_above_maximum"
+    assert "$25.00" in output["error"]["message"]
+    assert [request.method for request in fake.requests] == ["GET", "GET"]
+
+
+@pytest.mark.parametrize(
+    "allowance",
+    [
+        httpx.Response(
+            200, json={"delegation": {k: v for k, v in _ALLOWED.items() if k != _MAXIMUM}}
+        ),
+        httpx.Response(404, json={"detail": "Not Found"}),
+        httpx.Response(503, json={"detail": "down"}),
+    ],
+)
+def test_a_cap_cloud_alone_can_judge_is_sent_and_its_refusal_explained(
+    cloud, capsys: pytest.CaptureFixture[str], allowance: httpx.Response
+) -> None:
+    # No maximum known here (an allowance from before maximums, an older Cloud, a failed read):
+    # Cloud decides, and its one refusal names the maximum among what it checks.
+    fake = cloud(
+        {
+            **_PERSONAL_ROUTES,
+            ("GET", _ALLOWANCE): allowance,
+            ("POST", _KEYS): _refusal(
+                403, "forbidden", "Not permitted.", request_id="key-delegation"
+            ),
+        }
+    )
+
+    code, output = _run(_personal_create("--lifetime-cap", "100"), capsys)
+
+    assert code == 2
+    message = output["error"]["message"]
+    assert "Your allowance doesn't cover this personal key" in message
+    (create,) = [request for request in fake.requests if request.method == "POST"]
+    assert _body(create)["lifetime_limit_nano_usd"] == 100_000_000_000
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "lifetime_limit_nano_usd must be from 1 to your delegation's maximum, 1000000000 "
+        "(max_key_lifetime_limit_nano_usd: an Organization admin sets it)",
+        "you have 2 active personal keys, the most your delegation allows; revoke one or let "
+        "one expire (max_active_keys: an Organization admin sets it)",
+        "your delegation sets no max_key_lifetime_limit_nano_usd or no max_active_keys; an "
+        "Organization admin must set both before you make a personal key",
+    ],
+)
+def test_a_personal_key_cloud_refuses_for_its_limits_keeps_clouds_words(
+    cloud, capsys: pytest.CaptureFixture[str], said: str
+) -> None:
+    cloud(
+        {
+            **_PERSONAL_ROUTES,
+            ("GET", _ALLOWANCE): httpx.Response(404, json={"detail": "Not Found"}),
+            ("POST", _KEYS): _refusal(403, "personal_key_limit", said),
+        }
+    )
+
+    code, output = _run(_personal_create("--lifetime-cap", "2"), capsys)
+
+    assert code == 2
+    error = output["error"]
+    assert error["code"] == "personal_key_limit"
+    assert said in error["message"]
+    assert "Nothing was created" in error["message"]
+    assert "keys allowance" in error["message"]
+    assert "Only an Organization admin manages" not in error["message"]
+
+
+def _allowance_with(active_keys: object) -> httpx.Response:
+    return httpx.Response(200, json={"delegation": _ALLOWED, "active_keys": active_keys})
+
+
+def test_a_personal_key_past_the_active_key_limit_cloud_counts_is_refused_before_any_key(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({**_PERSONAL_ROUTES, ("GET", _ALLOWANCE): _allowance_with(2)})
+
+    code, output = _run(_personal_create("--lifetime-cap", "1"), capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == "gateway_active_keys_at_limit"
+    message = output["error"]["message"]
+    assert "hold 2 active personal keys" in message
+    # Rotating keeps the key's place, so it comes before revoking one.
+    assert 0 <= message.index("keys rotate KEY_ID") < message.index("keys revoke KEY_ID")
+    assert "company (OIDC) sign-in" in message
+    assert [request.method for request in fake.requests] == ["GET", "GET"]
+
+
+@pytest.mark.parametrize("active_keys", [1, None, "2", -1])
+def test_a_personal_key_below_or_without_a_count_is_asked_for(
+    cloud, capsys: pytest.CaptureFixture[str], active_keys: object
+) -> None:
+    fake = cloud(
+        {
+            **_PERSONAL_ROUTES,
+            ("GET", _ALLOWANCE): _allowance_with(active_keys),
+            ("POST", _KEYS): _issued(lifetime_limit_nano_usd=1_000_000_000),
+        }
+    )
+
+    code, _ = _run(_personal_create("--lifetime-cap", "1"), capsys)
+
+    assert code == 0
+    assert [request.method for request in fake.requests].count("POST") == 1
+
+
+def test_allowance_shows_the_active_keys_cloud_counts(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud({**_PERSONAL_ROUTES, ("GET", _ALLOWANCE): _allowance_with(1)})
+
+    code, output = _run(["keys", "allowance"], capsys)
+
+    assert code == 0
+    assert output["result"]["active_keys"] == 1
+    assert output["result"]["delegation"]["max_active_keys"] == 2
+
+
+def _ended_sign_in(_request: httpx.Request) -> httpx.Response:
+    from cayu.cli._cloud_auth import CloudAuthError
+
+    raise CloudAuthError("login_expired", "The Cayu Cloud sign-in ended; sign in again.")
+
+
+def _capped_create(tmp_path: Path) -> list[str]:
+    """`keys create` with a daily cap, its token to a key file in ``tmp_path``."""
+
+    create = ["keys", "create", "--name", "n", "--model", "m", "--expires", "1d"]
+    return [*create, "--cap", "daily=1", "--key-file", str(tmp_path / "gateway-token")]
+
+
+def test_an_ended_sign_in_while_capping_a_new_key_still_revokes_it(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    fake = cloud(
+        {
+            ("POST", _KEYS): httpx.Response(201, json={"key": _key(), "secret": _TOKEN}),
+            ("GET", _ME): _ended_sign_in,
+            ("POST", f"{_KEYS}/key1/revoke"): httpx.Response(200, json=_key(revoked=True)),
+        }
+    )
+
+    code, output = _run(
+        _capped_create(tmp_path),
+        capsys,
+    )
+
+    assert code == 2
+    message = output["error"]["message"]
+    assert output["error"]["category"] == "gateway_key_caps_not_set"
+    assert "sign-in ended" in message
+    assert "Key key1 was revoked" in message
+    assert fake.requests[-1].url.path == f"{_KEYS}/key1/revoke"
+    assert _TOKEN not in json.dumps(output)
+
+
+def test_an_ended_sign_in_while_revoking_names_the_key_to_revoke(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud(
+        {
+            **_PERSONAL_ROUTES,
+            ("POST", _KEYS): _issued(lifetime_limit_nano_usd=2),
+            ("POST", f"{_KEYS}/key1/revoke"): _ended_sign_in,
+        }
+    )
+
+    code, output = _run(_personal_create("--lifetime-cap", "1"), capsys)
+
+    assert code == 2
+    message = output["error"]["message"]
+    assert output["error"]["category"] == "gateway_key_cap_unconfirmed"
+    assert "keys revoke key1" in message
+    assert "signing in again" in message
+    assert _TOKEN not in json.dumps(output)
+
+
+def test_an_unexpected_failure_checking_an_issued_key_revokes_it(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    def unexpected(_request: httpx.Request) -> httpx.Response:
+        raise KeyError("rules")
+
+    fake = cloud(
+        {
+            ("POST", _KEYS): httpx.Response(201, json={"key": _key(), "secret": _TOKEN}),
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): unexpected,
+            ("POST", f"{_KEYS}/key1/revoke"): httpx.Response(200, json=_key(revoked=True)),
+        }
+    )
+    code = main(["cloud", "gateway", *_capped_create(tmp_path)])
+
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "Key key1 was revoked" in captured.err
+    assert [r.url.path for r in fake.requests].count(f"{_KEYS}/key1/revoke") == 1
+    assert _TOKEN not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("command", ["create", "rotate"])
+def test_a_key_file_folder_without_hard_links_is_refused_before_any_key(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    from cayu.cli import _cloud_gateway
+
+    sources: list[str] = []
+
+    def unsupported(source: object, _target: object) -> None:
+        sources.append(str(source))
+        raise OSError(45, "Operation not supported")
+
+    monkeypatch.setattr(_cloud_gateway.os, "link", unsupported)
+    fake = cloud({})
+    key_file = tmp_path / "gateway-token"
+    arguments = (
+        ["keys", "create", "--name", "n", "--model", "m", "--expires", "1d"]
+        if command == "create"
+        else ["keys", "rotate", "key1"]
+    )
+    if command == "rotate":
+        fake.routes[("GET", f"{_KEYS}/key1")] = httpx.Response(200, json=_key())
+
+    code, output = _run([*arguments, "--key-file", str(key_file)], capsys)
+
+    assert code == 2
+    assert "hard link" in output["error"]["message"]
+    assert [request.method for request in fake.requests if request.method == "POST"] == []
+    # The probe links a closed file of its own, never the open partial file, and leaves none.
+    assert [Path(source).suffix for source in sources] == [".probe"]
+    assert list(tmp_path.iterdir()) == []
+
+
+def _signed_in(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The command's client signs in with a saved login, not an Organization API key."""
+
+    from cayu.cli import cloud as cloud_cli
+    from cayu.cli._cloud_api import CloudApiClient, CloudLogin
+
+    login = CloudLogin(path=tmp_path / "auth.json", user_id="user_1", organization_id="org_1")
+    monkeypatch.setattr(
+        cloud_cli,
+        "_cloud_client",
+        lambda *_args, **_kwargs: CloudApiClient(
+            api_url="https://cloud.example", api_key="login-token", login=login
+        ),
+    )
+
+
+@pytest.mark.parametrize("chosen", [[], ["--organization", "org_test"]])
+def test_whoami_with_a_refused_login_is_login_required(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    chosen: list[str],
+) -> None:
+    cloud({("GET", _ME): _refusal(401, "unauthenticated", "Sign in again.")})
+    _signed_in(monkeypatch, tmp_path)
+
+    assert main(["cloud", *chosen, "whoami"]) == 2
+
+    output = json.loads(capsys.readouterr().out)
+    assert output["error"]["category"] == "login_required"
+    assert "Gateway's public address" in output["error"]["message"]
+    assert "cayu cloud login --api-url https://cloud.example" in output["error"]["message"]
+    assert "gateway" not in output
+
+
+@pytest.mark.parametrize("chosen", [[], ["--organization", "org_test"]])
+def test_whoami_with_a_refused_api_key_says_to_replace_the_key(
+    cloud, capsys: pytest.CaptureFixture[str], chosen: list[str]
+) -> None:
+    # The fixture's client holds a credential without a saved login: an Organization API key.
+    cloud({("GET", _ME): _refusal(401, "unauthenticated", "Sign in again.")})
+
+    assert main(["cloud", *chosen, "whoami"]) == 2
+
+    output = json.loads(capsys.readouterr().out)
+    assert output["error"]["category"] == "api_request_rejected"
+    message = output["error"]["message"]
+    assert "refused this Organization API key" in message
+    assert "check the API URL" in message
+    assert "api-keys create" in message
+    assert "cayu cloud login" not in message
+
+
+@pytest.mark.parametrize(
+    ("lookup", "said"),
+    [
+        (httpx.Response(200, json=_key()), "Key key1 was revoked"),
+        (httpx.Response(503, json={"detail": "down"}), "keys revoke key1"),
+    ],
+)
+def test_an_issued_key_without_a_revision_is_still_revoked_or_named(
+    cloud, capsys: pytest.CaptureFixture[str], lookup: httpx.Response, said: str
+) -> None:
+    owned = _key(owner_kind="personal", owner_id="user_1", membership_generation="om_1")
+    del owned["revision"]
+    fake = cloud(
+        {
+            **_PERSONAL_ROUTES,
+            ("POST", _KEYS): httpx.Response(
+                201, json={"key": owned, "secret": _TOKEN, "lifetime_limit_nano_usd": 2}
+            ),
+            ("GET", f"{_KEYS}/key1"): lookup,
+            ("POST", f"{_KEYS}/key1/revoke"): httpx.Response(200, json=_key(revoked=True)),
+        }
+    )
+
+    code, output = _run(_personal_create("--lifetime-cap", "1"), capsys)
+
+    assert code == 2
+    assert said in output["error"]["message"]
+    revokes = [r for r in fake.requests if r.url.path.endswith("/revoke")]
+    assert [_body(r) for r in revokes] == (
+        [{"expected_revision": 3}] if lookup.status_code == 200 else []
+    )
+    assert _TOKEN not in json.dumps(output)
+
+
+def test_a_platform_key_refusal_keeps_its_own_guidance(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud(
+        {
+            ("GET", f"{_KEYS}/key1"): httpx.Response(200, json=_key()),
+            ("POST", f"{_KEYS}/key1/rotate"): _refusal(
+                403, "forbidden", "Not permitted.", request_id="platform-key"
+            ),
+        }
+    )
+
+    code, output = _run(["keys", "rotate", "key1"], capsys)
+
+    assert code == 2
+    message = output["error"]["message"]
+    assert "Cayu Cloud keeps this key for an Agent" in message
+    assert "keys allowance" not in message
+
+
+@pytest.mark.parametrize("cap", ["9007199.254740992", "0"])
+def test_a_lifetime_cap_outside_what_cloud_takes_is_refused_locally(
+    cloud, capsys: pytest.CaptureFixture[str], cap: str
+) -> None:
+    fake = cloud({})
+
+    code, output = _run(_personal_create("--lifetime-cap", cap), capsys)
+
+    assert code == 2
+    assert "more than zero and at most 9007199.254740991" in output["error"]["message"]
+    assert fake.requests == []
+
+
+def test_a_failed_cap_is_revoked_even_when_explaining_it_fails(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    from cayu.cli._cloud_auth import CloudAuthError
+
+    reads = iter([httpx.Response(200, json=_IDENTITY)])
+
+    def identity(_request: httpx.Request) -> httpx.Response:
+        # The first read names the Organization; explaining the failure then meets an ended
+        # sign-in.
+        for answer in reads:
+            return answer
+        raise CloudAuthError("login_expired", "The Cayu Cloud sign-in ended; sign in again.")
+
+    fake = cloud(
+        {
+            ("POST", _KEYS): httpx.Response(201, json={"key": _key(), "secret": _TOKEN}),
+            ("GET", _ME): identity,
+            ("POST", _READ): httpx.Response(404, json={"detail": "Not Found"}),
+            ("POST", f"{_KEYS}/key1/revoke"): httpx.Response(200, json=_key(revoked=True)),
+        }
+    )
+
+    code, output = _run(
+        _capped_create(tmp_path),
+        capsys,
+    )
+
+    assert code == 2
+    assert output["error"]["category"] == "gateway_key_caps_not_set"
+    assert "Key key1 was revoked" in output["error"]["message"]
+    assert [r.url.path for r in fake.requests].count(f"{_KEYS}/key1/revoke") == 1
+
+
+def test_a_refusal_naming_no_text_check_is_explained_without_failing(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud(
+        {
+            ("GET", f"{_KEYS}/key1"): httpx.Response(200, json=_key()),
+            ("POST", f"{_KEYS}/key1/rotate"): _refusal(
+                403, "forbidden", "Not permitted.", request_id={"check": "odd"}
+            ),
+        }
+    )
+
+    code, output = _run(["keys", "rotate", "key1"], capsys)
+
+    assert code == 2
+    assert output["error"]["code"] == "forbidden"
+
+
+def test_an_interrupted_reservation_leaves_no_hidden_file(
+    cloud, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cayu.cli import _cloud_gateway
+
+    def interrupted(_source: object, _target: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(_cloud_gateway.os, "link", interrupted)
+    fake = cloud({})
+
+    with pytest.raises(KeyboardInterrupt):
+        create = ["keys", "create", "--name", "n", "--model", "m", "--expires", "1d"]
+        main(["cloud", "gateway", *create, "--key-file", str(tmp_path / "gateway-token")])
+
+    assert _key_files(tmp_path) == []
+    assert fake.requests == []
+
+
+def test_allowance_takes_a_maximum_answered_as_null_as_none(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    allowed = {**_ALLOWED, _MAXIMUM: None, "max_active_keys": None}
+    fake = cloud(
+        {
+            **_PERSONAL_ROUTES,
+            ("GET", _ALLOWANCE): httpx.Response(
+                200, json={"delegation": allowed, "active_keys": 5}
+            ),
+            ("POST", _KEYS): _issued(),
+        }
+    )
+
+    code, output = _run(["keys", "allowance"], capsys)
+    assert (code, output["result"]["max_key_lifetime_limit_usd"]) == (0, None)
+    # The delegation shown names no null limit either.
+    assert _MAXIMUM not in output["result"]["delegation"]
+    assert "max_active_keys" not in output["result"]["delegation"]
+
+    # Null limits limit nothing here: Cloud decides the key.
+    code, _ = _run(_personal_create("--lifetime-cap", "100"), capsys)
+    assert code == 0
+    assert [request.method for request in fake.requests].count("POST") == 1
+
+
+@pytest.mark.parametrize("identity", [{"gateway_personal_key_limits": False}, {}])
+def test_limits_cloud_does_not_enforce_are_not_checked_here(
+    cloud, capsys: pytest.CaptureFixture[str], identity: dict[str, object]
+) -> None:
+    fake = cloud(
+        {
+            **_PERSONAL_ROUTES,
+            ("GET", _ME): httpx.Response(200, json={**_IDENTITY, _PERSONAL: True, **identity}),
+            ("GET", _ALLOWANCE): _allowance_with(5),
+            ("POST", _KEYS): _issued(),
+        }
+    )
+
+    # Above the allowance's maximum and past its active-key limit: Cloud decides.
+    code, _ = _run(_personal_create("--lifetime-cap", "100"), capsys)
+
+    assert code == 0
+    assert [r.url.path for r in fake.requests].count(_ALLOWANCE) == 0
+
+
+def test_a_personal_key_reads_who_it_acts_as_once(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({**_PERSONAL_ROUTES, ("POST", _KEYS): _issued()})
+
+    code, _ = _run(_personal_create("--lifetime-cap", "1"), capsys)
+
+    assert code == 0
+    assert [r.url.path for r in fake.requests].count(_ME) == 1
+
+
+def test_a_probe_that_cannot_be_removed_is_refused_as_a_key_file_error(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unlink = Path.unlink
+
+    def stuck(self: Path, missing_ok: bool = False) -> None:
+        if self.name.endswith(".probe") and not missing_ok:
+            raise OSError(1, "Operation not permitted")
+        unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", stuck)
+    fake = cloud({})
+    create = ["keys", "create", "--name", "n", "--model", "m", "--expires", "1d"]
+
+    code, output = _run([*create, "--key-file", str(tmp_path / "gateway-token")], capsys)
+
+    assert code == 2
+    assert "Can't write the key file" in output["error"]["message"]
+    assert fake.requests == []
+    assert _key_files(tmp_path) == []
+
+
+def test_a_cap_without_a_key_file_is_refused_before_any_request(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud({})
+
+    code, output = _run(
+        ["keys", "create", "--name", "n", "--model", "m", "--expires", "1d", "--cap", "daily=1"],
+        capsys,
+    )
+
+    assert code == 2
+    assert output["error"]["category"] == "invalid_input"
+    assert "--cap needs --key-file" in output["error"]["message"]
+    assert fake.requests == []
+
+
+def test_capping_a_service_key_reads_who_it_acts_as_once(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    fake = cloud(
+        {
+            ("POST", _KEYS): httpx.Response(201, json={"key": _key(), "secret": _TOKEN}),
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(404, json={"detail": "Not Found"}),
+            ("POST", f"{_KEYS}/key1/revoke"): httpx.Response(200, json=_key(revoked=True)),
+        }
+    )
+
+    code, output = _run(
+        _capped_create(tmp_path),
+        capsys,
+    )
+
+    assert code == 2
+    assert output["error"]["category"] == "gateway_key_caps_not_set"
+    # The Organization's id and the explanation of the refusal share one read.
+    assert [r.url.path for r in fake.requests].count(_ME) == 1
+
+
+def test_allowance_shows_the_maximum_per_key(cloud, capsys: pytest.CaptureFixture[str]) -> None:
+    cloud(dict(_PERSONAL_ROUTES))
+
+    code, output = _run(["keys", "allowance"], capsys)
+
+    assert code == 0
+    assert output["result"]["delegation"][_MAXIMUM] == 25_000_000_000
+    # As --lifetime-cap takes it back.
+    assert output["result"]["max_key_lifetime_limit_usd"] == "25.00"
+
+
+def test_periodic_caps_cloud_refuses_revoke_the_new_key_and_keep_no_token(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    configuration = _configuration(_row("key", "key1"), _row("organization", "org_1", _ORG_POLICY))
+    fake = cloud(
+        {
+            ("POST", _KEYS): httpx.Response(201, json={"key": _key(), "secret": _TOKEN}),
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(200, json=configuration),
+            ("POST", _EDIT): _refusal(403, "forbidden", "Not permitted."),
+            ("POST", f"{_KEYS}/key1/revoke"): httpx.Response(200, json=_key(revoked=True)),
+        }
+    )
+    key_file = tmp_path / "token"
+
+    code, output = _run(
+        [
+            "keys",
+            "create",
+            "--name",
+            "ci-evals",
+            "--model",
+            "claude-sonnet",
+            "--expires",
+            "1d",
+            "--cap",
+            "monthly=25",
+            "--key-file",
+            str(key_file),
+        ],
+        capsys,
+    )
+
+    assert code == 2
+    assert output["error"]["category"] == "gateway_key_caps_not_set"
+    assert "Key key1 was revoked" in output["error"]["message"]
+    assert fake.requests[-1].url.path == f"{_KEYS}/key1/revoke"
+    assert _key_files(tmp_path) == []
+    assert _TOKEN not in json.dumps(output)
+
+
+@pytest.mark.parametrize("kind", ["file", "symlink"])
+def test_create_never_writes_over_or_through_an_existing_path(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path, kind: str
+) -> None:
+    fake = cloud({})
+    target = tmp_path / "elsewhere"
+    key_file = tmp_path / "gateway-token"
+    if kind == "file":
+        key_file.write_text("keep me\n")
+    else:
+        key_file.symlink_to(target)
+
+    fake.routes.update(_PERSONAL_ROUTES)
+
+    code, output = _run(_personal_create("--key-file", str(key_file)), capsys)
+
+    assert code == 2
+    assert "already exists" in output["error"]["message"]
+    assert [request.method for request in fake.requests] == ["GET", "GET"]
+    assert not target.exists()
+
+
+def test_a_key_file_made_while_cloud_issued_the_key_is_kept_and_the_key_named(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    key_file = tmp_path / "gateway-token"
+
+    def issue(_request: httpx.Request) -> httpx.Response:
+        key_file.write_text("someone else's\n")
+        return _issued(lifetime_limit_nano_usd=1_000_000_000)
+
+    cloud(
+        {
+            **_PERSONAL_ROUTES,
+            ("POST", _KEYS): issue,
+            ("POST", f"{_KEYS}/key1/revoke"): httpx.Response(200, json=_key(revoked=True)),
+        }
+    )
+
+    code, output = _run(
+        _personal_create("--lifetime-cap", "1", "--key-file", str(key_file)), capsys
+    )
+
+    assert code == 2
+    assert "Key key1 was revoked" in output["error"]["message"]
+    assert key_file.read_text() == "someone else's\n"
+    assert _key_files(tmp_path) == ["gateway-token"]
+    assert _TOKEN not in json.dumps(output)
+
+
+def test_an_interrupted_token_write_leaves_no_file_and_names_the_key(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cayu.cli import _cloud_gateway
+
+    cloud(
+        {
+            **_PERSONAL_ROUTES,
+            ("POST", _KEYS): _issued(lifetime_limit_nano_usd=1_000_000_000),
+            ("POST", f"{_KEYS}/key1/revoke"): httpx.Response(200, json=_key(revoked=True)),
+        }
+    )
+
+    def interrupted(_descriptor: int) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(_cloud_gateway.os, "fsync", interrupted)
+    key_file = tmp_path / "gateway-token"
+
+    with pytest.raises(KeyboardInterrupt):
+        main(
+            [
+                "cloud",
+                "gateway",
+                *_personal_create("--lifetime-cap", "1", "--key-file", str(key_file)),
+            ]
+        )
+
+    captured = capsys.readouterr()
+    assert "Key key1 was revoked" in captured.err
+    assert _TOKEN not in captured.out + captured.err
+    assert _key_files(tmp_path) == []
+
+
+def test_a_lost_personal_key_answer_says_where_to_find_the_key(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    cloud(
+        {
+            **_PERSONAL_ROUTES,
+            ("POST", _KEYS): httpx.Response(502, json={"detail": "lost"}),
+        }
+    )
+    key_file = tmp_path / "gateway-token"
+
+    code, output = _run(
+        _personal_create("--lifetime-cap", "1", "--key-file", str(key_file)), capsys
+    )
+
+    assert code == 2
+    assert "keys list --mine" in output["error"]["message"]
+    assert "revoke it by its id" in output["error"]["message"]
+    assert _key_files(tmp_path) == []
 
 
 def test_a_change_says_where_it_acts_and_refuses_another_organization(
@@ -1509,12 +2481,43 @@ def test_limits_set_sends_a_large_cap_and_shows_clouds_refusal_in_its_words(
         }
     )
 
-    code, output = _run(["limits", "set", "--cap", "monthly=123456789012"], capsys)
+    code, output = _run(["limits", "set", "--cap", "monthly=9007199.254740991"], capsys)
 
     assert code == 2
     assert output["error"]["message"].endswith("(changes): Too large")
     (change,) = _body(fake.requests[-1])["changes"]
-    assert change["rules"]["hard_limits"][0]["ceiling_nano_usd"] == 123456789012 * 10**9
+    assert change["rules"]["hard_limits"][0]["ceiling_nano_usd"] == 2**53 - 1
+
+
+@pytest.mark.parametrize(
+    ("arguments", "sent"),
+    [
+        (["--cap", "daily=0"], True),
+        (["--cap", "daily=9007199.254740992"], False),
+        (["--key", "key1", "--lifetime-cap", "9007199.254740992"], False),
+    ],
+)
+def test_a_cap_cloud_can_take_is_sent_and_one_past_it_refused_here(
+    cloud, capsys: pytest.CaptureFixture[str], arguments: list[str], sent: bool
+) -> None:
+    fake = cloud(
+        {
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(
+                200, json=_configuration(_row("organization", "org_1", _ORG_POLICY))
+            ),
+            ("POST", _EDIT): httpx.Response(200, json={"schema_version": 1}),
+        }
+    )
+
+    code, output = _run(["limits", "set", *arguments], capsys)
+
+    if sent:
+        assert code == 0, output
+    else:
+        assert code == 2
+        assert "at most 9007199.254740991" in output["error"]["message"]
+        assert fake.requests == []
 
 
 def test_limits_set_removes_a_cap_and_keeps_a_held_lifetime_cap(
@@ -1577,6 +2580,31 @@ def test_limits_set_gives_a_key_its_first_lifetime_cap(
     code, output = _run(["limits", "set", "--lifetime-cap", "5"], capsys)
     assert code == 2
     assert "--key" in output["error"]["message"]
+
+
+@pytest.mark.parametrize(("cap", "ceiling"), [("0", 0), ("9007199.254740991", 2**53 - 1)])
+def test_limits_set_takes_a_lifetime_cap_from_zero_to_what_cloud_takes(
+    cloud, capsys: pytest.CaptureFixture[str], cap: str, ceiling: int
+) -> None:
+    fake = cloud(
+        {
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(
+                200,
+                json=_configuration(
+                    _row("key", "key1", _policy("key", "key1", "k", models=["m"])),
+                    _row("organization", "org_1"),
+                ),
+            ),
+            ("POST", _EDIT): httpx.Response(200, json={"schema_version": 1}),
+        }
+    )
+
+    code, output = _run(["limits", "set", "--key", "key1", "--lifetime-cap", cap], capsys)
+
+    assert code == 0, output
+    (change,) = _body(fake.requests[-1])["changes"]
+    assert change["rules"]["hard_limits"][-1]["ceiling_nano_usd"] == ceiling
 
 
 def test_an_unknown_policy_outcome_names_the_operation(
@@ -2294,7 +3322,7 @@ def test_usage_agent_month_keeps_clouds_refusal_for_an_agent_it_wont_show(
 
 
 def test_an_amount_has_no_ceiling_of_the_clis_own() -> None:
-    from cayu.cli._cloud_gateway import dollars_to_nano
+    from cayu.cli._cloud_gateway_amounts import dollars_to_nano
 
     assert dollars_to_nano("123456789012.5") == 123456789012_500_000_000
     for amount in ("abc", "-1", "1.0000000001", "01"):
@@ -2308,14 +3336,26 @@ def test_create_sends_many_models_and_a_long_expiry_and_shows_clouds_refusal(
     refusal = {"detail": [{"loc": ["body", "allowed_models"], "msg": "Too many", "type": "x"}]}
     fake = cloud(
         {
-            ("GET", _ME): httpx.Response(200, json={**_IDENTITY, _PERSONAL: True}),
+            **_PERSONAL_ROUTES,
             ("POST", _KEYS): httpx.Response(422, json=refusal),
         }
     )
     models = [item for index in range(300) for item in ("--model", f"model-{index}")]
 
     code, output = _run(
-        ["keys", "create", "--name", "n", *models, "--expires", "999999d", "--personal"], capsys
+        [
+            "keys",
+            "create",
+            "--name",
+            "n",
+            *models,
+            "--expires",
+            "999999d",
+            "--personal",
+            "--lifetime-cap",
+            "1",
+        ],
+        capsys,
     )
 
     assert code == 2
@@ -2350,3 +3390,277 @@ def test_page_size_is_sent_as_given_and_help_states_no_bound(
     help_text = " ".join(capsys.readouterr().out.split())
     assert "Cayu Cloud decides when it is left out" in help_text
     assert "1 to 100" not in help_text
+
+
+# Discovery
+
+
+_PUBLIC = "gateway_public_base_url"
+
+
+_HOST_250 = ".".join(["a" * 49] * 5) + "b"
+
+
+@pytest.mark.parametrize(
+    ("answer", "state", "origin"),
+    [
+        ({}, "unavailable", None),
+        ({_PUBLIC: None}, "disabled", None),
+        ({_PUBLIC: "https://gateway.example.com"}, "configured", "https://gateway.example.com"),
+        ({_PUBLIC: "http://gateway.example.com"}, "invalid", None),
+        ({_PUBLIC: "https://gateway.example.com/v1"}, "invalid", None),
+        ({_PUBLIC: "https://gateway.example.com:8443"}, "invalid", None),
+        ({_PUBLIC: "https://Gateway.Example.com"}, "invalid", None),
+        ({_PUBLIC: "https://user@gateway.example.com"}, "invalid", None),
+        ({_PUBLIC: 7}, "invalid", None),
+        # The host is at most 253 characters, whatever the scheme adds.
+        ({_PUBLIC: f"https://{_HOST_250}"}, "configured", f"https://{_HOST_250}"),
+        ({_PUBLIC: f"https://{_HOST_250}abcd"}, "invalid", None),
+    ],
+)
+def test_whoami_says_where_the_gateway_is_called_from_outside_without_guessing(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    answer: dict[str, object],
+    state: str,
+    origin: str | None,
+) -> None:
+    identity = {**_IDENTITY, "authentication": "workos", _PERSONAL: True, **answer}
+    fake = cloud({("GET", _ME): httpx.Response(200, json=identity)})
+
+    assert main(["cloud", "whoami"]) == 0
+
+    output = json.loads(capsys.readouterr().out)
+    # Cloud's own answer is printed as it was.
+    assert output["result"] == identity
+    assert output["gateway"] == {
+        "public_base_url_state": state,
+        "public_base_url": origin,
+        "openai_base_url": None if origin is None else f"{origin}/v1",
+        "personal_keys": "available",
+        "personal_key_limits": False,
+    }
+    # Discovery reads Cloud only; the login's token goes nowhere else.
+    assert [str(request.url) for request in fake.requests] == ["https://cloud.example/v1/me"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "limits"),
+    [
+        ({}, False),
+        ({"gateway_personal_key_limits": False}, False),
+        ({"gateway_personal_key_limits": True}, True),
+    ],
+    ids=["older cloud", "limits off", "limits on"],
+)
+def test_whoami_says_whether_cloud_enforces_personal_key_limits(
+    cloud, capsys: pytest.CaptureFixture[str], answer: dict[str, object], limits: bool
+) -> None:
+    cloud({("GET", _ME): httpx.Response(200, json={**_IDENTITY, _PERSONAL: True, **answer})})
+
+    assert main(["cloud", "whoami"]) == 0
+
+    assert json.loads(capsys.readouterr().out)["gateway"]["personal_key_limits"] is limits
+
+
+@pytest.mark.parametrize(
+    ("answer", "personal"),
+    [
+        ({"authentication": "workos", _PERSONAL: False}, "unavailable"),
+        ({"authentication": "workos"}, "unknown"),
+        ({"authentication": "api_key", _PERSONAL: True}, "needs_sign_in"),
+    ],
+)
+def test_whoami_keeps_personal_keys_apart_from_the_public_address(
+    cloud, capsys: pytest.CaptureFixture[str], answer: dict[str, object], personal: str
+) -> None:
+    identity = {**_IDENTITY, **answer, _PUBLIC: "https://gateway.example.com"}
+    cloud({("GET", _ME): httpx.Response(200, json=identity)})
+
+    assert main(["cloud", "whoami"]) == 0
+
+    gateway = json.loads(capsys.readouterr().out)["gateway"]
+    assert (gateway["public_base_url_state"], gateway["personal_keys"]) == (
+        "configured",
+        personal,
+    )
+
+
+def test_an_unexpected_failure_asking_for_a_key_leaves_no_key_file(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    def unexpected(_request: httpx.Request) -> httpx.Response:
+        raise RuntimeError("unexpected")
+
+    cloud({("POST", _KEYS): unexpected})
+    create = ["keys", "create", "--name", "n", "--model", "m", "--expires", "1d"]
+
+    with pytest.raises(RuntimeError):
+        main(["cloud", "gateway", *create, "--key-file", str(tmp_path / "gateway-token")])
+
+    assert _key_files(tmp_path) == []
+
+
+def test_an_issued_key_without_its_token_is_revoked(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud(
+        {
+            ("POST", _KEYS): httpx.Response(201, json={"key": _key(), "secret": ""}),
+            ("POST", f"{_KEYS}/key1/revoke"): httpx.Response(200, json=_key(revoked=True)),
+        }
+    )
+
+    code, output = _run(
+        ["keys", "create", "--name", "n", "--model", "m", "--expires", "1d"], capsys
+    )
+
+    assert code == 2
+    assert output["error"]["category"] == "api_response_invalid"
+    assert "Key key1 was revoked" in output["error"]["message"]
+    assert fake.requests[-1].url.path == f"{_KEYS}/key1/revoke"
+
+
+def test_a_rotated_key_whose_token_cannot_be_written_is_not_revoked(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cayu.cli import _cloud_gateway
+
+    def full(_descriptor: int) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(_cloud_gateway.os, "fsync", full)
+    fake = cloud(
+        {
+            ("GET", f"{_KEYS}/key1"): httpx.Response(200, json=_key()),
+            ("POST", f"{_KEYS}/key1/rotate"): httpx.Response(
+                200, json={"key": _key(key_id="key2"), "secret": _TOKEN}
+            ),
+        }
+    )
+
+    code, output = _run(
+        ["keys", "rotate", "key1", "--key-file", str(tmp_path / "gateway-token")], capsys
+    )
+
+    assert code == 2
+    assert "Rotate key key2 again" in output["error"]["message"]
+    assert all(not r.url.path.endswith("/revoke") for r in fake.requests)
+
+
+def test_a_key_file_name_its_folder_refuses_revokes_a_new_key(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    fake = cloud(
+        {
+            ("POST", _KEYS): httpx.Response(201, json={"key": _key(), "secret": _TOKEN}),
+            ("POST", f"{_KEYS}/key1/revoke"): httpx.Response(200, json=_key(revoked=True)),
+        }
+    )
+    create = ["keys", "create", "--name", "n", "--model", "m", "--expires", "1d"]
+
+    code, output = _run([*create, "--key-file", str(tmp_path / ("t" * 300))], capsys)
+
+    assert code == 2
+    assert "Key key1 was revoked" in output["error"]["message"]
+    assert [r.url.path for r in fake.requests].count(f"{_KEYS}/key1/revoke") == 1
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_rotated_key_whose_file_name_is_refused_keeps_its_token_in_the_partial_file(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    fake = cloud(
+        {
+            ("GET", f"{_KEYS}/key1"): httpx.Response(200, json=_key()),
+            ("POST", f"{_KEYS}/key1/rotate"): httpx.Response(
+                200, json={"key": _key(key_id="key2"), "secret": _TOKEN}
+            ),
+        }
+    )
+
+    code, output = _run(
+        ["keys", "rotate", "key1", "--key-file", str(tmp_path / ("t" * 300))], capsys
+    )
+
+    assert code == 2
+    (partial,) = tmp_path.iterdir()
+    assert partial.name.endswith(".partial")
+    assert partial.read_text() == _TOKEN + "\n"
+    assert partial.stat().st_mode & 0o777 == 0o600
+    assert f"the new token is in {partial}" in output["error"]["message"]
+    assert all(not r.url.path.endswith("/revoke") for r in fake.requests)
+
+
+def test_a_cleanup_that_fails_still_revokes_the_new_key(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cayu.cli._cloud_gateway import PendingPrivateFile
+
+    def stuck(_self: PendingPrivateFile) -> None:
+        raise OSError(1, "Operation not permitted")
+
+    monkeypatch.setattr(PendingPrivateFile, "discard", stuck)
+    fake = cloud(
+        {
+            ("POST", _KEYS): httpx.Response(201, json={"key": _key(), "secret": ""}),
+            ("POST", f"{_KEYS}/key1/revoke"): httpx.Response(200, json=_key(revoked=True)),
+        }
+    )
+    create = ["keys", "create", "--name", "n", "--model", "m", "--expires", "1d"]
+
+    code, output = _run([*create, "--key-file", str(tmp_path / "gateway-token")], capsys)
+
+    assert code == 2
+    assert "Key key1 was revoked" in output["error"]["message"]
+    assert [r.url.path for r in fake.requests].count(f"{_KEYS}/key1/revoke") == 1
+
+
+def test_an_interrupted_revoke_still_names_the_issued_key(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def interrupted(_request: httpx.Request) -> httpx.Response:
+        raise KeyboardInterrupt
+
+    cloud(
+        {
+            ("POST", _KEYS): httpx.Response(201, json={"key": _key(), "secret": ""}),
+            ("POST", f"{_KEYS}/key1/revoke"): interrupted,
+        }
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        main(
+            ["cloud", "gateway", "keys", "create", "--name", "n", "--model", "m", "--expires", "1d"]
+        )
+
+    assert "keys revoke key1" in capsys.readouterr().err
+
+
+def test_a_partial_key_file_that_cannot_be_removed_still_delivers_the_token(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unlink = Path.unlink
+
+    def stuck(self: Path, missing_ok: bool = False) -> None:
+        if self.name.endswith(".partial"):
+            raise OSError(1, "Operation not permitted")
+        unlink(self, missing_ok=missing_ok)
+
+    fake = cloud({("POST", _KEYS): httpx.Response(201, json={"key": _key(), "secret": _TOKEN})})
+    key_file = tmp_path / "gateway-token"
+    create = ["keys", "create", "--name", "n", "--model", "m", "--expires", "1d"]
+    monkeypatch.setattr(Path, "unlink", stuck)
+
+    code, output = _run([*create, "--key-file", str(key_file)], capsys)
+
+    assert code == 0, output
+    assert key_file.read_text() == _TOKEN + "\n"
+    assert all(not r.url.path.endswith("/revoke") for r in fake.requests)
+
+
+def test_a_time_past_what_utc_holds_is_refused_as_an_argument() -> None:
+    from cayu.cli._cloud_gateway import instant
+
+    with pytest.raises(argparse.ArgumentTypeError, match="with its offset"):
+        instant("9999-12-31T23:59:59-01:00")
