@@ -279,6 +279,7 @@ class UserInputRecoveryEvidence:
         session: Session,
         input_id: str,
         receipt: RuntimePublicationReceipt,
+        expected_answer_request_digest: str | None = None,
         expected_resolution_request_digest: str | None = None,
     ) -> Event:
         """Authenticate an exact answered receipt and return its durable close event."""
@@ -337,6 +338,10 @@ class UserInputRecoveryEvidence:
             or intent.get("event_ids") != list(receipt.appended_event_ids)
             or intent.get("referenced_event_ids") != referenced_ids
             or len(receipt.appended_event_ids) != 1
+            or (
+                expected_answer_request_digest is not None
+                and intent.get("answer_request_digest") != expected_answer_request_digest
+            )
             or (
                 expected_resolution_request_digest is not None
                 and intent.get("resolution_request_digest") != expected_resolution_request_digest

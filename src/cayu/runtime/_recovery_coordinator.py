@@ -3315,13 +3315,13 @@ class RecoveryCoordinator:
                 response = request.user_input_response
                 if response is None or response.input_id != record.intent.pause_id:
                     raise ToolEffectConflict("Receipt replay lacks its exact user-input response.")
+                # Reconciliation already binds the exact response. Manual recovery of a
+                # sibling can close the pause with the same answer but a different operation.
                 await self._user_input_evidence.exact_user_input_close_event(
                     session=session,
                     input_id=record.intent.pause_id,
                     receipt=consumption,
-                    expected_resolution_request_digest=user_input_resolution_request_digest(
-                        response
-                    ),
+                    expected_answer_request_digest=user_input_answer_request_digest(response),
                 )
             call_ids = consumption.intent.get("tool_call_ids")
             if (
