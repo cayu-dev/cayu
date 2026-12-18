@@ -1,5 +1,176 @@
 # Release notes
 
+## v0.29.0
+
+Upgrade: No storage migration is needed when moving from 0.28.0: storage
+stays at revision 169 with compatibility floor 161, so a deploy can be rolled
+back to 0.28.0 by redeploying it. Server contract stays 94 and app manifest
+schema stays 19; no CLI JSON `schema_version` changed. Read Breaking changes
+if you build `VirtualCredentialSpec`, grants or credential kind descriptors
+directly, read `egress.grant.*` events or egress error codes, script
+`cayu check`, `cayu cloud api-keys list` or `cayu cloud` limits and windows,
+or keep a project generated before this release.
+
+### Breaking changes
+
+- `VirtualCredentialSpec(destination=...)` is now
+  `VirtualCredentialSpec(destinations=[...])`, and
+  `VirtualCredentialRegistry.mint(destination=...)` is now
+  `mint(destinations=[...])`; `VirtualCredentialGrant.destination` is now
+  `destinations`, a set of exact hosts. The `egress.grant.minted` and
+  `egress.grant.revoked` events carry `destinations`, a sorted list, instead
+  of `destination`. Replace `destination="api.example.com"` with
+  `destinations=["api.example.com"]`. Read `destinations` from new grant
+  events; events stored before the upgrade keep `destination`, so a reader
+  replaying them treats it as a one-item list. A single-host credential keeps
+  its egress authority fingerprint, so sessions resume without authority
+  adoption.
+- A virtual credential kind now applies its credential in one request-level
+  step: `CredentialKindDescriptor` takes `apply` (and an optional `refuse`) in
+  place of `header_rewriter`, and `rewrite_headers` is removed. The set of
+  kinds is closed, so only code that built or called descriptors directly is
+  affected. A credential resolution failure now answers 502 with
+  `X-Cayu-Egress-Error: credential_resolution_failed` instead of
+  `request_denied`; a request shape a kind cannot broker answers 400
+  `unsupported_credential_use` before the vault is called, and a failure to
+  apply the resolved value answers 502 `credential_application_failed`.
+- `cayu check` prints its readable report by default. A script that reads its
+  stdout as JSON passes `--json` (or `--format json`); with `--output FILE`,
+  add `--json` to keep writing JSON. Without `--json`, an error before the
+  check runs is printed to stderr as `error: ...`. Exit codes and the JSON
+  report (`schema_version` 2) are unchanged.
+- `cayu cloud api-keys list` prints a table of each key's id, name, scopes,
+  issuer, creation, expiry, last use and state; scripts that read its JSON
+  pass `--json`, which keeps the previous envelope.
+- `cayu cloud` inbox, team, gateway, connection, database health, case-writing,
+  deploy, activity, Compass, Release, deployment and sandbox commands no
+  longer enforce copied service bounds or state service defaults: limits and
+  windows are checked for form only and sent as given, and the service's
+  refusal is shown in its own words. `team members --limit`, `sandboxes logs
+  --limit` and `service database --window` send nothing when left out.
+  `compass findings dismiss --rule` tries one bulk request and splits it when
+  Cloud refuses that many findings at once. Listings that page automatically
+  use the service's page size and fail on a repeated cursor, but still respect
+  their result limits: `team members` returns one page (pass its
+  `next_cursor` as `--cursor`), and `compass passes list` needs `--all` for
+  every pass.
+
+### Deprecations
+
+- `cayu.managed_settings.model_setting()`, deprecated in 0.19.0, and fencing
+  a claimed task mutation with only `lease_expires_at`, deprecated in 0.18.0,
+  remain deprecated and are due for removal in a future minor release. Use
+  `CayuApp.require_model()` with `register_agent(..., model_slot=...)`, and
+  pass the claim's `claim_generation`.
+
+### Added
+
+- `credential_kind="aws_sigv4"` lets unmodified AWS SDKs in a virtual-egress
+  sandbox call AWS with a stand-in access key id: the broker signs each
+  request as sent with the real credential at its own clock, scrubs the key
+  id, secret and session token from responses, and refuses SigV4A, streaming
+  payloads, presigned URLs and other shapes it cannot sign with 400
+  `unsupported_credential_use`. `cayu.egress.AWS_SANDBOX_ENVIRONMENT` and
+  `AWS_PLACEHOLDER_SECRET` give the sandbox its placeholder secret and
+  settings, and the agent privilege probe admits only the stand-in and the
+  placeholder among AWS credential variables.
+- `egress.request.authorized` and `egress.request.denied` events carry the
+  request body's size (`request_bytes`), the scrubbed response body's size
+  handed on (`response_bytes`, at a streamed response's end), the grant's
+  secret name (`credential`), and for an `aws_sigv4` request the AWS
+  `aws_service`, `aws_region` and `aws_operation`, each only when known.
+  `cayu.egress.aws_endpoint_hosts(services, regions, *, s3_buckets=())`
+  (needs `cayu[aws]`) derives the hosts an `aws_sigv4` credential binds from
+  the AWS SDK's endpoint rules, with no network call.
+- `cayu.vaults.AwsRoleSessionVault` and `AwsRoleSession` turn a base AWS key
+  into cached STS role sessions (one call shared by concurrent callers,
+  refreshed before the signature window runs out, failing closed without
+  exposing values), and `cayu.vaults.sign_aws_request` signs an
+  application's own AWS calls with the same standard-library SigV4 signer.
+- `VirtualEgressEnvironmentFactory(environment=...)` sets fixed, non-secret
+  variables in every sandbox, refusing names that collide with credentials or
+  the adapter's binding, values in the virtual credential namespace, and AWS
+  credential variables other than the placeholder.
+- `HttpEgressPolicy(allowed_path_prefixes=...)` admits `(method, prefix)`
+  pairs on path-segment boundaries, with denied prefixes still winning,
+  projected into the egress authority as prefix operations.
+- `KnowledgeChecks(ask_wait=...)` withholds a revision while its can't-tell
+  question to a person is open, for at most that long, and the
+  `KnowledgeReviewWaitTool` (`await_knowledge_review`) lets the agent sleep
+  until the person answers, waking as soon as every question it waits on
+  settles. A wake tool may define `may_wake_early` for the same.
+- `cayu.connectors.slack.SlackClient` posts to Slack from an Agent's own code
+  through its slot, `connections_from_environment()` reads `SLACK_BOT_TOKEN`
+  off Cayu Cloud, and `cayu.connectors.slack.testing.FakeSlack` answers tests.
+- GitHub connector: `read_pull` and `list_pulls` take `checks=False`,
+  `list_pulls` asks again at half the size for a page GitHub gives up on, and
+  `pull_facts_fragment` with `pull_facts_from_graphql` read pull request facts
+  from a caller's own query; a non-JSON success body raises
+  `GitHubUnavailable`.
+- `cayu cloud agent call --file FIELD=PATH` and `--form NAME=VALUE` send a
+  multipart form to an Agent route.
+- `cayu cloud api-keys create --expires-at` sets when a new Organization API
+  key stops working.
+- `cayu cloud compound at-a-glance` lists each mission's status, kept and
+  pending changes, evaluation cost and eval scores, and `cayu inbox
+  acknowledge --idempotency-key` sends a Cloud Agent's acknowledgement under a
+  caller-chosen key.
+
+### Changed
+
+- The documented `egress.request.*` payload gains the optional
+  `request_bytes`, `response_bytes`, `credential`, `aws_service`,
+  `aws_region` and `aws_operation` keys; existing keys are unchanged, and
+  0.28.0 reads events that carry them.
+- A virtual credential binds to a set of exact hosts, with no suffix or
+  wildcard form, and the durable egress authority records one binding per
+  host.
+- A credential kind sees the request as it will be sent: the path and query
+  as encoded on the wire, and the `Host` of a routed upstream.
+- `S3ArtifactStore` listings by session leave an empty index entry beside
+  each artifact they read and skip artifacts an entry proves belong to
+  another session; metadata stays authoritative. Releases without this ignore
+  the entries.
+- An idle task worker logs a lost task store connection once, retries at its
+  poll interval and claims again when the store answers, instead of stopping.
+- `cayu check` reports `SCAFFOLD_CONTRACT_NEWER_CAYU` with both versions and
+  the update command when a project's scaffold plan needs a newer Cayu than
+  the CLI, and `cayu check` and `cayu generate preset` read a project's
+  recorded coding options through one reader that validates them.
+- `cayu cloud cases list` and `confirm` label confirmed cases as stored in
+  development or held-out and show the mission coverage Cayu Cloud reports.
+- The virtual egress and execution guides name a Cayu Cloud sandbox with agent
+  broker egress as the hosted path, and Lambda MicroVM as the option in your
+  own AWS account.
+
+### Fixed
+
+- Tool-call recovery: manual recovery of a sibling keeps an external
+  receipt's replay; a conflicting approval retry keeps the session's execution
+  deadline; a refused manual effect recovery keeps the accepted answer; an
+  approval closed by a session limit replays its approved effects; staged tool
+  calls no longer count as another dispatch when an approval is retried;
+  manual recovery refuses a call whose result is already staged; resuming a
+  pending user-input round checks its task first; incomplete-session recovery
+  retries a failed workspace copy-back for an interrupted session that still
+  holds pending work; and approval resolution checks the attached task before
+  it records the decision.
+- A task worker keeps its completed-continuation count across task store
+  retries, so it doesn't run past `max_tasks`.
+- The egress proxy mints leaf certificates for hostnames over 64 bytes,
+  keeping the host in the subject alternative name.
+- The egress proxy reads origin-form request targets that start with `//` as
+  paths instead of dropping their first segment.
+- Responses to `HEAD` carry the origin's `Content-Length`, except under a
+  content coding or a browser policy.
+- Editing or retiring a knowledge entry, or keeping a correction, settles an
+  open can't-tell question about the revision it leaves.
+- A project generated without a model provider answers a new conversation with
+  503 and the setup step instead of 500. In an existing project, import
+  `ProviderNotConfigured` from `cayu.providers` and raise it in
+  `_ScaffoldPlaceholderProvider.preflight_model_target` in
+  `configuration/providers.py`.
+
 ## v0.28.0
 
 Upgrade: No storage migration is needed when moving from 0.27.0: storage
