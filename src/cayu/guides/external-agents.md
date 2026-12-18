@@ -16,9 +16,9 @@ Cayu agent instead (`cayu guide authoring`). These adapters are separate from
 Required:
 
 - The vendor SDK, `cayu[claude-agent-sdk]` or `cayu[codex]`, and the vendor's CLI.
-  `cayu[claude-agent-sdk]` accepts `claude-agent-sdk>=0.2.168,<0.3`, and Cayu's
+  `cayu[claude-agent-sdk]` accepts `claude-agent-sdk>=0.2.199,<0.3`, and Cayu's
   package CI installs the newest version in that range and runs the adapter
-  against it. `cayu[codex]` pins `openai-codex==0.163.0` exactly, because the
+  against it. `cayu[codex]` pins `openai-codex==0.179.0` exactly, because the
   Codex adapter's bounded transport depends on that SDK's internals. To hold
   `claude-agent-sdk` at one version, pin it in your own requirements, inside the
   range.
@@ -822,12 +822,12 @@ What to know about this route:
   1 ms. Expect roughly one endpoint round trip per chunk. The gateway itself buffers each model
   response until it ends, so it can commit usage before the CLI sees a finished
   response; the CLI receives the whole stream then.
-- **Claude Code** (2.1.306, the CLI bundled with `claude-agent-sdk` 0.2.170)
+- **Claude Code** (observed with 2.1.306, the CLI bundled with `claude-agent-sdk` 0.2.170)
   uses `ANTHROPIC_BASE_URL` with `ANTHROPIC_AUTH_TOKEN` and sends the token as
   `Authorization: Bearer`, which the gateway accepts. It may substitute a newer
   model for a retired name (for example it sent `claude-opus-5-5` when asked for
   `claude-opus-4-1`), so grant the model name the CLI actually sends.
-- **Codex** (0.163.0, the version the pinned `openai-codex` uses) reads the token
+- **Codex** (observed with 0.163.0, the version `openai-codex` was then pinned to) reads the token
   from `CAYU_MODEL_PROXY_TOKEN`, as `codex_proxy_overrides` configures, and sends it
   as `Authorization: Bearer` to the overridden `base_url`. Leave `CODEX_HOME` unset
   or point it at an existing directory; Codex exits if it is missing.
@@ -835,8 +835,8 @@ What to know about this route:
   `guest_host` to `NO_PROXY` in `environment` so the CLI connects to it directly.
 
 To check this on real AWS, build a MicroVM image from this release's sidecar with
-the CLIs at the versions above, for example by adding
-`RUN python3.11 -m pip install claude-agent-sdk==0.2.170 openai-codex-cli-bin==0.163.0`
+the CLIs at the versions this release's extras pin, for example by adding
+`RUN python3.11 -m pip install claude-agent-sdk==0.2.199 openai-codex-cli-bin==0.179.0`
 to the exported Dockerfile and linking the bundled `claude` and `codex` binaries
 into `/usr/local/bin`. Then run the quick start with the launches above, a small
 prompt and `BudgetLimit.usd(0.05)`, and confirm that:
