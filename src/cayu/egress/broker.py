@@ -202,6 +202,11 @@ class CapturedResponse(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
     set_cookie_headers: tuple[str, ...] = Field(default_factory=tuple, repr=False)
     body: bytes = b""
+    #: For a HEAD response, the origin's ``Content-Length``: the size of the
+    #: representation a GET would return (RFC 9110, section 8.6), not of this
+    #: response's empty body. ``headers`` never carries ``Content-Length``,
+    #: because the proxy frames bodies itself; this is passed on separately.
+    representation_length: int | None = Field(default=None, ge=0)
 
     @field_validator("set_cookie_headers", mode="before")
     @classmethod
@@ -1346,6 +1351,13 @@ class HttpxUpstream:
             response.headers.encoding = "latin-1"
             head = CapturedResponse(
                 status_code=response.status_code,
+                # A decoded GET returns more bytes than the encoded length the
+                # origin states, so a HEAD under a content coding states none.
+                representation_length=(
+                    _representation_length(content_length)
+                    if request.method == "HEAD" and decoder is None
+                    else None
+                ),
                 headers=_identity_response_headers(
                     {key: value for key, value in response.headers.items() if key != "set-cookie"}
                 ),
@@ -2599,6 +2611,14 @@ class TransparentEgressBroker:
                 authorization_kind=authorization.authorization_kind,
                 error_code="oversized_response",
             )
+        if response.representation_length is not None and (
+            # Browser and public-web pages weigh a declared length against their
+            # page budget, so a HEAD for a large file would close the page; and an
+            # encoded length is not the size of the decoded bytes a GET returns.
+            authorization.require_identity_encoding
+            or (content_encoding is not None and content_encoding.strip().lower() != "identity")
+        ):
+            response = response.model_copy(update={"representation_length": None})
         try:
             scrubbed_response = _scrub_response(
                 response,
@@ -3117,6 +3137,18 @@ def _approved_destination_map(
         destination.authority: destination
         for destination in validate_approved_destinations(destinations)
     }
+
+
+def _representation_length(value: str | None) -> int | None:
+    """An origin's ``Content-Length`` as a number, or ``None`` when it isn't one."""
+
+    if value is None:
+        return None
+    value = value.strip()
+    # Digits only (RFC 9110, section 8.6): no sign, space or list of values.
+    if not value.isascii() or not value.isdigit():
+        return None
+    return int(value)
 
 
 def _response_has_no_body(method: str, status_code: int) -> bool:

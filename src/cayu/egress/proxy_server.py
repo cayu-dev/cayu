@@ -962,7 +962,10 @@ class TransparentEgressProxyServer:
             try:
                 response_head = _serialize_response_head(response, is_head=is_head)
                 _send_all(tls, response_head, stop=self._stop)
-                _send_all(tls, response.body, stop=self._stop)
+                if not is_head:
+                    # A HEAD response ends with its head (RFC 9110, section 9.3.2),
+                    # including a broker denial that carries a JSON body.
+                    _send_all(tls, response.body, stop=self._stop)
             finally:
                 # The buffered body counted against the egress budget until here,
                 # including when the write fails or times out.
@@ -1594,9 +1597,11 @@ def _serialize_response_head(
     if chunked:
         headers["Transfer-Encoding"] = "chunked"
     elif not is_head:
-        # HEAD's empty body does not reveal the corresponding GET representation
-        # size. The broker strips the upstream length, so omit it for HEAD.
         headers["Content-Length"] = str(len(response.body))
+    elif type(response.representation_length) is int and response.representation_length >= 0:
+        # A HEAD response has no body; its Content-Length is the size of the
+        # representation a GET would return, which SDKs read (an object's size).
+        headers["Content-Length"] = str(response.representation_length)
     headers["Connection"] = "close"
     for key, value in headers.items():
         lines.append(f"{key}: {value}")
