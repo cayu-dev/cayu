@@ -1,7 +1,8 @@
 name: Nightly full-store tests
 
-# Pull requests run SQLite store variants only. This runs the same jobs with
-# every store (memory, SQLite and Postgres) on main each night.
+# Pull requests run SQLite store variants on Python 3.14 only. This runs the
+# same jobs with every store (memory, SQLite and Postgres) on Python 3.14 and
+# the full general unit suite with SQLite store variants on Python 3.11 each night.
 on:
   schedule:
     - cron: "41 3 * * *"
@@ -20,6 +21,46 @@ jobs:
     uses: ./.github/workflows/python-tests.yml
     with:
       stores: all
+
+  # Runs the full sharded general unit suite on the lowest supported Python
+  # floor (3.11) with SQLite store variants, keeping pull requests fast while
+  # catching 3.11 runtime divergences nightly and on manual dispatch. Does not
+  # upload test-durations-* artifacts so Python 3.14 full-store timings stay
+  # authoritative for scripts/merge_test_durations.py.
+  python-311-unit-tests:
+    name: Test shard ${{ matrix.shard }} (Python 3.11, sqlite stores)
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_GENERAL || '["ubuntu-latest"]') }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Shard count must match scripts/ci_shard_plan.py FAMILIES["general"].shards["sqlite"].
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43]
+    env:
+      CAYU_TEST_STORES: sqlite
+      CAYU_REQUIRE_POSTGRES_TESTS: "1"
+      CAYU_REQUIRE_DOCKER_RUNNER: "1"
+      CAYU_REQUIRE_DOCKER_EGRESS: "1"
+      # Workers are single-use VMs, so testcontainers' Ryuk reaper has nothing to
+      # clean up, and pulling its image from Docker Hub can fail the shard.
+      TESTCONTAINERS_RYUK_DISABLED: "true"
+      CAYU_REQUIRE_CURRENT_TEST_DURATIONS: "1"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - name: Install test system dependencies
+        timeout-minutes: 5
+        uses: ./.github/actions/install-system-packages
+        with:
+          packages: ripgrep ffmpeg
+          commands: rg ffmpeg
+      - name: Test duration-balanced shard on Python 3.11
+        env:
+          # Keep private lock directories separate from other runner users on the host.
+          TMPDIR: ${{ runner.temp }}
+        run: >-
+          python3 scripts/run_ci.py --lane general --shard "${{ matrix.shard }}"
+          --python-version 3.11
 
   # Builds a freshly scaffolded `cayu new --preset coding --execution docker`
   # Dockerfile.coding with a wheel of this commit and runs the generated-project

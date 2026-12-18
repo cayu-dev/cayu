@@ -149,6 +149,54 @@ def test_general_and_specialist_lane_plans_own_the_pytest_topology() -> None:
         LocalCiRunner(root=_ROOT, dry_run=True, keep_going=False, stores="memory")
 
 
+def test_general_lane_supports_python_version_override(capsys) -> None:
+    sync = _RUNNER["_sync_python_test_environment"]
+    runner = _dry_runner()
+    sync(runner, browser=False, python_version="3.11")
+    _run_general_shard(runner, 4, python_version="3.11")
+    assert runner.evidence[0].command == "uv python install 3.11"
+    assert "--python 3.11" in runner.evidence[1].command
+    assert "Python 3.11 general shard 4/43" in runner.evidence[-1].label
+    assert "-p scripts.ci_test_shards --ci-shard general-4" in runner.evidence[-1].command
+    assert "CAYU_TEST_STORES=sqlite" in runner.evidence[-1].command
+
+    with pytest.raises(ValueError, match="unsupported Python version"):
+        sync(_dry_runner(), browser=False, python_version="3.10")
+
+    for stores, expected_shard in (("sqlite", "4/43"), ("all", "4/32")):
+        capsys.readouterr()
+        args = _RUNNER["_parse_args"](
+            [
+                "--lane",
+                "general",
+                "--shard",
+                "4",
+                "--stores",
+                stores,
+                "--python-version",
+                "3.11",
+                "--dry-run",
+            ]
+        )
+        assert _RUNNER["_run_ci_lane"](args) == 0
+        output = capsys.readouterr().out
+        assert "uv python install 3.11" in output
+        assert "--python 3.11" in output
+        assert f"Python 3.11 general shard {expected_shard}" in output
+        assert f"CAYU_TEST_STORES={stores}" in output
+        assert "Python 3.14" not in output
+
+    capsys.readouterr()
+    default_args = _RUNNER["_parse_args"](
+        ["--lane", "general", "--shard", "4", "--stores", "sqlite", "--dry-run"]
+    )
+    assert _RUNNER["_run_ci_lane"](default_args) == 0
+    default_output = capsys.readouterr().out
+    assert "uv python install 3.14" in default_output
+    assert "Python 3.14 general shard 4/43" in default_output
+    assert "Python 3.11" not in default_output
+
+
 def test_shards_select_their_own_files_with_required_environment(tmp_path):
     for lane, workers, distribution in (
         ("general-4", 4, "worksteal"),

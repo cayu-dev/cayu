@@ -628,21 +628,26 @@ def _run_docker_prerequisite(runner: LocalCiRunner) -> None:
     )
 
 
-def _sync_python_test_environment(runner: LocalCiRunner, *, browser: bool) -> None:
-    runner.run("Install Python 3.14", ("uv", "python", "install", "3.14"))
+def _sync_python_test_environment(
+    runner: LocalCiRunner, *, browser: bool, python_version: str = "3.14"
+) -> None:
+    if python_version not in _SQLITE_PYTHON_VERSIONS:
+        raise ValueError(f"unsupported Python version: {python_version}")
+    runner.run(f"Install Python {python_version}", ("uv", "python", "install", python_version))
     # General example contract tests import Playwright without launching a browser.
     # The aws extra lets lifecycle and client-token tests drive real botocore
     # signing, retry, and event hooks against a simulated HTTP transport.
     extras = ["--extra", "dev", "--extra", "server", "--extra", "browser", "--extra", "aws"]
     runner.run(
-        "Sync Python 3.14 test environment" + (" with browser support" if browser else ""),
+        f"Sync Python {python_version} test environment"
+        + (" with browser support" if browser else ""),
         (
             "uv",
             "sync",
             "--frozen",
             *extras,
             "--python",
-            "3.14",
+            python_version,
         ),
     )
 
@@ -713,14 +718,14 @@ def _test_execution_options(runner: LocalCiRunner, lane: str) -> tuple[str, ...]
     return options
 
 
-def _run_general_shard(runner: LocalCiRunner, shard: int) -> None:
+def _run_general_shard(runner: LocalCiRunner, shard: int, *, python_version: str = "3.14") -> None:
     shards = _general_shards(runner.stores)
     if shard not in range(1, shards + 1):
         raise ValueError(f"general shard must be between 1 and {shards}")
     lane = f"general-{shard}"
     runner.run("Verify recording encoder prerequisite", ("ffmpeg", "-version"))
     runner.run(
-        f"Python 3.14 general shard {shard}/{shards}",
+        f"Python {python_version} general shard {shard}/{shards}",
         (
             "uv",
             "run",
@@ -1353,7 +1358,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--python-version",
         choices=_SQLITE_PYTHON_VERSIONS,
-        help="SQLite cancellation lane Python version",
+        help="Python version for the sqlite-cancellation or general lane (default 3.14 for general)",
     )
     parser.add_argument(
         "--exhaustive-fault-injection",
@@ -1434,9 +1439,10 @@ def _run_ci_lane(args: argparse.Namespace) -> int:
         elif args.lane == "general":
             if args.shard is None:
                 raise ValueError("--lane general requires --shard")
+            python_version = args.python_version or "3.14"
             _run_docker_prerequisite(runner)
-            _sync_python_test_environment(runner, browser=False)
-            _run_general_shard(runner, args.shard)
+            _sync_python_test_environment(runner, browser=False, python_version=python_version)
+            _run_general_shard(runner, args.shard, python_version=python_version)
         elif args.lane == "specialist":
             if args.specialist_lane is None:
                 raise ValueError("--lane specialist requires --specialist-lane")

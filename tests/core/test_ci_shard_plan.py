@@ -244,6 +244,9 @@ def test_lane_names_match_run_ci_and_workflow_matrices():
     qualification = (_ROOT / ".github/workflows/qualification.yml").read_text()
     count = family("qualification").shards["all"]
     assert f"shard: {list(range(1, count + 1))}" in qualification
+    nightly = (_ROOT / ".github/workflows/nightly.yml").read_text()
+    sqlite_general_count = family("general").shards["sqlite"]
+    assert f"shard: {list(range(1, sqlite_general_count + 1))}" in nightly
     assert lane_family("host-journey-2") == (family("host-journey"), 2)
     assert family("host-journey").marker == "host_journey and not (stress or qualification)"
 

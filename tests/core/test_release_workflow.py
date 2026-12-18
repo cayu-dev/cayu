@@ -184,16 +184,33 @@ def test_core_ci_uses_balanced_required_shards_without_coverage() -> None:
     assert "schedule:" in nightly and "workflow_dispatch:" in nightly
     assert "uses: ./.github/workflows/python-tests.yml" in nightly
     assert "stores: all" in nightly
+    nightly_py311 = _job_block(nightly, "python-311-unit-tests")
+    assert "continue-on-error" not in nightly_py311
+    assert "vars.CI_RUNNER_GENERAL" in nightly_py311
+    assert "vars.CI_RUNNER_SHARED" not in nightly_py311
+    assert "timeout-minutes: 30" in nightly_py311
+    assert "CAYU_TEST_STORES: sqlite" in nightly_py311
+    assert "packages: ripgrep ffmpeg\n          commands: rg ffmpeg" in nightly_py311
+    assert nightly_py311.index("packages: ripgrep ffmpeg") < nightly_py311.index(
+        "scripts/run_ci.py"
+    )
+    assert 'scripts/run_ci.py --lane general --shard "${{ matrix.shard }}"' in nightly_py311
+    assert "--python-version 3.11" in nightly_py311
+    # Nightly Python 3.11 shards must not upload test-durations-* artifacts that would
+    # collide with Python 3.14's full-store duration artifacts in the same workflow run.
+    assert "actions/upload-artifact@" not in nightly_py311
 
 
 def test_every_apt_install_uses_the_bounded_shared_mirror_step() -> None:
     step = "        timeout-minutes: 5\n        uses: ./.github/actions/install-system-packages\n"
     ci = _CI_WORKFLOW.read_text()
     tests = _PYTHON_TESTS_WORKFLOW.read_text()
+    nightly = _NIGHTLY_WORKFLOW.read_text()
     qualification = (_REPOSITORY_ROOT / ".github/workflows/qualification.yml").read_text()
     for workflow, job in (
         (tests, "test_shards"),
         (tests, "test_specialists"),
+        (nightly, "python-311-unit-tests"),
         (ci, "package-build"),
         (ci, "package"),
         (qualification, "qualification"),

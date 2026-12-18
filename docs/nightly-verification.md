@@ -138,17 +138,32 @@ tests.
 
 ### Interpreter coverage
 
-CI runs the full test suite on Python 3.14 only. The static-check leg runs
-on Python 3.11, with ruff `target-version = "py311"` and ty
-`python-version = "3.11"`, so statically detectable compatibility problems in
-their checked paths still fail at PR time. These checks do not prove runtime
-compatibility with the `requires-python = ">=3.11"` floor.
+The package declares `requires-python = ">=3.11"`. Automated CI coverage is
+split across supported Python versions as follows:
 
-The full test suite is not automated on Python 3.11, 3.12, or 3.13. The release
-artifact job performs package and CLI smoke checks on Python 3.11, but it does
-not replace full-suite coverage. With Docker available for the disposable
-Postgres tier (or `CAYU_TEST_POSTGRES_DSN` set), run omitted interpreters
-manually with the same loud Postgres requirement as CI:
+- **Python 3.14:** Ordinary pull requests and `main` pushes run the general,
+  Postgres conformance, host-journey, and browser-docker shards with SQLite
+  store variants (`CAYU_TEST_STORES=sqlite`). Nightly runs
+  (`.github/workflows/nightly.yml`), release tags, and release-candidate pull
+  requests run those shards with every store variant (`CAYU_TEST_STORES=all`).
+  The separate PostgreSQL 18 store and migration job always runs with
+  `CAYU_TEST_STORES=all`.
+- **Python 3.11 (lowest supported floor):** Pull requests and `main` pushes run
+  the static-check lane (ruff `target-version = "py311"` and ty
+  `python-version = "3.11"`), dashboard checks, release-artifact package and CLI
+  smoke checks (when selected), and the SQLite cancellation lane (when
+  selected). The nightly workflow (`.github/workflows/nightly.yml`, also
+  runnable manually via `workflow_dispatch`) runs the full sharded `general`
+  unit test suite with SQLite store variants (`CAYU_TEST_STORES=sqlite`) on
+  Python 3.11. Specialist lanes (`postgres-conformance`, `host-journey`,
+  `browser-docker`, and PostgreSQL 18 store tests) are not automated on 3.11.
+- **Python 3.12 and 3.13:** Covered in CI by the SQLite cancellation lane (when
+  selected on pull requests, and on every `main` push and tag). The full test
+  suite is not automated on Python 3.12 or 3.13.
+
+With Docker available for the disposable Postgres tier (or
+`CAYU_TEST_POSTGRES_DSN` set), run omitted interpreters or full-store checks
+locally with the same loud Postgres requirement as CI:
 
 ```console
 $ CAYU_REQUIRE_POSTGRES_TESTS=1 uv run --frozen --extra dev --extra server --python 3.11 pytest -q
