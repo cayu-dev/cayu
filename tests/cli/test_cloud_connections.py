@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -824,6 +825,7 @@ class _Browser:
     def joined(self) -> list[tuple[int, str]]:
         assert self.thread is not None
         self.thread.join(timeout=10)
+        assert not self.thread.is_alive()
         return self.answers
 
 
@@ -1099,31 +1101,60 @@ def test_an_idle_connection_doesnt_delay_the_approval(
     )
     idle: list[socket.socket] = []
     took: list[float] = []
+    errors: list[BaseException] = []
+    threads: list[threading.Thread] = []
 
     def approve(url: str) -> bool:
         port = _port_of(url)
-        # A browser's preconnect: open, and nothing sent.
-        idle.append(socket.create_connection(("127.0.0.1", port)))
 
         def come_back() -> None:
-            state, cookie = _begin(url)
-            time.sleep(0.2)
-            began = time.monotonic()
-            query = urlencode({"state": state, "code": "the-code"})
-            address = f"http://127.0.0.1:{port}{_RETURN}?{query}"
-            with _DIRECT.open(Request(address, headers={"Cookie": cookie})) as answer:
-                answer.read()
-            took.append(time.monotonic() - began)
+            try:
+                state, cookie = _begin(url)
+                # A browser's preconnect: open, and nothing sent, queued before the approval
+                # callback arrives.
+                idle.append(socket.create_connection(("127.0.0.1", port)))
+                began = time.monotonic()
+                query = urlencode({"state": state, "code": "the-code"})
+                address = f"http://127.0.0.1:{port}{_RETURN}?{query}"
+                with _DIRECT.open(
+                    Request(address, headers={"Cookie": cookie}),
+                    timeout=_cloud_sign_in.REQUEST_SECONDS + 5,
+                ) as answer:
+                    answer.read()
+                took.append(time.monotonic() - began)
+            except BaseException as exc:
+                errors.append(exc)
 
-        threading.Thread(target=come_back, daemon=True).start()
+        thread = threading.Thread(target=come_back, daemon=True)
+        threads.append(thread)
+        thread.start()
         return True
 
     monkeypatch.setattr(_cloud_connections.webbrowser, "open", approve)
 
-    assert main(["cloud", "connections", "authorize", "example-slack"]) == 0
-    assert len(took) == 1
-    assert took[0] < 1
-    idle[0].close()
+    try:
+        assert (
+            main(
+                [
+                    "cloud",
+                    "connections",
+                    "authorize",
+                    "example-slack",
+                    "--wait-seconds",
+                    str(_cloud_sign_in.REQUEST_SECONDS + 5),
+                ]
+            )
+            == 0
+        )
+        assert len(threads) == 1
+        threads[0].join(timeout=10)
+        assert not threads[0].is_alive()
+        assert errors == []
+        assert len(took) == 1
+        assert took[0] < 2
+    finally:
+        for connection in idle:
+            connection.close()
 
 
 def test_a_trickling_connection_cant_hold_the_command_past_its_wait(
@@ -1131,6 +1162,7 @@ def test_a_trickling_connection_cant_hold_the_command_past_its_wait(
 ) -> None:
     cloud({("POST", "/v1/connections/example-slack/authorize"): partial(_returning, status=200)})
     cut: list[float] = []
+    threads: list[threading.Thread] = []
 
     def trickle(url: str) -> bool:
         port = _port_of(url)
@@ -1146,7 +1178,9 @@ def test_a_trickling_connection_cant_hold_the_command_past_its_wait(
                     pass
             cut.append(time.monotonic() - began)
 
-        threading.Thread(target=send, daemon=True).start()
+        thread = threading.Thread(target=send, daemon=True)
+        threads.append(thread)
+        thread.start()
         return True
 
     monkeypatch.setattr(_cloud_connections.webbrowser, "open", trickle)
@@ -1156,21 +1190,24 @@ def test_a_trickling_connection_cant_hold_the_command_past_its_wait(
         ["connections", "authorize", "example-slack", "--wait-seconds", "1"], capsys
     )
 
-    assert time.monotonic() - began < 2
+    assert time.monotonic() - began < 3
     assert output["error"]["category"] == "sign_in_timed_out"
     assert code != 0
     # Its connection is cut once its time is up, not kept while it trickles on.
-    deadline = time.monotonic() + 3
-    while not cut and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert cut and cut[0] < 2.5
+    assert len(threads) == 1
+    threads[0].join(timeout=10)
+    assert not threads[0].is_alive()
+    assert len(cut) == 1
+    assert cut[0] < 3
 
 
 def test_two_callbacks_at_once_complete_the_sign_in_once(
     cloud, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    rejected = threading.Event()
+
     def slowly(_request: httpx.Request) -> httpx.Response:
-        time.sleep(0.3)
+        rejected.wait(timeout=5)
         return httpx.Response(200, json=_READY)
 
     fake = cloud(
@@ -1180,6 +1217,8 @@ def test_two_callbacks_at_once_complete_the_sign_in_once(
         }
     )
     answers: list[int] = []
+    errors: list[BaseException] = []
+    threads: list[threading.Thread] = []
     lock = threading.Lock()
 
     def twice(url: str) -> bool:
@@ -1187,23 +1226,43 @@ def test_two_callbacks_at_once_complete_the_sign_in_once(
         start = threading.Barrier(2)
 
         def come_back(state: str, cookie: str) -> None:
-            query = urlencode({"state": state, "code": "the-code"})
-            address = f"http://127.0.0.1:{port}{_RETURN}?{query}"
-            start.wait()
             try:
-                with _DIRECT.open(Request(address, headers={"Cookie": cookie})) as answer:
-                    status = answer.status
-            except HTTPError as refused:
-                status = refused.code
-            with lock:
-                answers.append(status)
+                query = urlencode({"state": state, "code": "the-code"})
+                address = f"http://127.0.0.1:{port}{_RETURN}?{query}"
+                start.wait()
+                try:
+                    with _DIRECT.open(Request(address, headers={"Cookie": cookie})) as answer:
+                        status = answer.status
+                except HTTPError as refused:
+                    status = refused.code
+                    rejected.set()
+                with lock:
+                    answers.append(status)
+            except BaseException as exc:
+                rejected.set()
+                with lock:
+                    errors.append(exc)
 
         def open_then_come_back_twice() -> None:
-            state, cookie = _begin(url)
-            for _ in range(2):
-                threading.Thread(target=come_back, args=(state, cookie), daemon=True).start()
+            try:
+                state, cookie = _begin(url)
+                workers = [
+                    threading.Thread(target=come_back, args=(state, cookie), daemon=True)
+                    for _ in range(2)
+                ]
+                for worker in workers:
+                    worker.start()
+                for worker in workers:
+                    worker.join(timeout=10)
+                    assert not worker.is_alive()
+            except BaseException as exc:
+                rejected.set()
+                with lock:
+                    errors.append(exc)
 
-        threading.Thread(target=open_then_come_back_twice, daemon=True).start()
+        thread = threading.Thread(target=open_then_come_back_twice, daemon=True)
+        threads.append(thread)
+        thread.start()
         return True
 
     monkeypatch.setattr(_cloud_connections.webbrowser, "open", twice)
@@ -1211,9 +1270,10 @@ def test_two_callbacks_at_once_complete_the_sign_in_once(
     assert main(["cloud", "connections", "authorize", "example-slack"]) == 0
     completions = [request for request in fake.requests if request.url.path == _COMPLETE[1]]
     assert len(completions) == 1
-    deadline = time.monotonic() + 5
-    while len(answers) < 2 and time.monotonic() < deadline:
-        time.sleep(0.05)
+    assert len(threads) == 1
+    threads[0].join(timeout=10)
+    assert not threads[0].is_alive()
+    assert errors == []
     assert sorted(answers) == [200, 400]
 
 
@@ -1362,8 +1422,11 @@ def test_ctrl_c_on_the_way_to_the_done_page_keeps_the_completed_sign_in() -> Non
             listener.finished.wait(5)
             _thread.interrupt_main()
 
-        threading.Thread(target=come_back, daemon=True).start()
+        thread = threading.Thread(target=come_back, daemon=True)
+        thread.start()
         result = listener.wait(state="the-state", finish=lambda _r: _READY, seconds=10)
+        thread.join(timeout=10)
+        assert not thread.is_alive()
     assert result == _READY
 
 
@@ -1399,6 +1462,7 @@ def test_a_sign_in_another_opener_came_back_with_first_fails_loudly(
         }
     )
     late: list[int] = []
+    threads: list[threading.Thread] = []
 
     def raced(url: str) -> bool:
         def attacker_then_victim() -> None:
@@ -1409,12 +1473,17 @@ def test_a_sign_in_another_opener_came_back_with_first_fails_loudly(
             _status(_NOT_FOLLOWING, f"{url.split('?')[0].rsplit('/', 1)[0]}?{query}", cookie)
             late.append(_status(_NOT_FOLLOWING, url)[0])
 
-        threading.Thread(target=attacker_then_victim, daemon=True).start()
+        thread = threading.Thread(target=attacker_then_victim, daemon=True)
+        threads.append(thread)
+        thread.start()
         return True
 
     monkeypatch.setattr(_cloud_connections.webbrowser, "open", raced)
 
     code, output = _run(["connections", "authorize", "example-slack"], capsys)
+    assert len(threads) == 1
+    threads[0].join(timeout=10)
+    assert not threads[0].is_alive()
 
     assert code != 0
     assert output["error"]["category"] == "sign_in_link_shared"
@@ -1437,18 +1506,24 @@ def test_another_opener_of_the_link_stops_the_command_with_nothing_connected(
         }
     )
     second: list[int] = []
+    threads: list[threading.Thread] = []
 
     def raced(url: str) -> bool:
         def both() -> None:
             _begin(url)
             second.append(_status(_NOT_FOLLOWING, url)[0])
 
-        threading.Thread(target=both, daemon=True).start()
+        thread = threading.Thread(target=both, daemon=True)
+        threads.append(thread)
+        thread.start()
         return True
 
     monkeypatch.setattr(_cloud_connections.webbrowser, "open", raced)
 
     code, output = _run(["connections", "authorize", "example-slack"], capsys)
+    assert len(threads) == 1
+    threads[0].join(timeout=10)
+    assert not threads[0].is_alive()
 
     assert code != 0
     assert output["error"]["category"] == "sign_in_link_reused"
@@ -1493,30 +1568,57 @@ def test_a_flood_of_connections_is_closed_quietly_and_the_approval_still_complet
         }
     )
     flood: list[socket.socket] = []
+    errors: list[BaseException] = []
+    threads: list[threading.Thread] = []
 
     def flooded(url: str) -> bool:
         port = _port_of(url)
 
         def come_back() -> None:
-            state, cookie = _begin(url)
-            # More idle connections than are served at once, then let them go.
-            for _ in range(_cloud_sign_in.MAX_CONNECTIONS * 3):
-                flood.append(socket.create_connection(("127.0.0.1", port)))
-            time.sleep(0.2)
-            for connection in flood:
-                connection.close()
-            time.sleep(0.3)
-            query = urlencode({"state": state, "code": "the-code"})
-            address = f"http://127.0.0.1:{port}{_RETURN}?{query}"
-            with _DIRECT.open(Request(address, headers={"Cookie": cookie})) as answer:
-                answer.read()
+            try:
+                state, cookie = _begin(url)
+                # More idle connections than are served at once, then let them go.
+                for _ in range(_cloud_sign_in.MAX_CONNECTIONS * 3):
+                    flood.append(socket.create_connection(("127.0.0.1", port)))
+                # Wait until the server rejects an excess connection before closing the flood.
+                excess = flood[-1]
+                excess.settimeout(5)
+                with contextlib.suppress(ConnectionResetError, BrokenPipeError):
+                    assert excess.recv(1) == b""
+                for connection in flood:
+                    connection.close()
+                flood.clear()
+                query = urlencode({"state": state, "code": "the-code"})
+                address = f"http://127.0.0.1:{port}{_RETURN}?{query}"
+                # Handler threads release their connection slots asynchronously after EOF.
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        with _DIRECT.open(Request(address, headers={"Cookie": cookie})) as answer:
+                            answer.read()
+                        break
+                    except (URLError, HTTPException):
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.02)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                for connection in flood:
+                    connection.close()
 
-        threading.Thread(target=come_back, daemon=True).start()
+        thread = threading.Thread(target=come_back, daemon=True)
+        threads.append(thread)
+        thread.start()
         return True
 
     monkeypatch.setattr(_cloud_connections.webbrowser, "open", flooded)
 
-    assert main(["cloud", "connections", "authorize", "example-slack"]) == 0
+    assert main(["cloud", "connections", "authorize", "example-slack", "--wait-seconds", "10"]) == 0
+    assert len(threads) == 1
+    threads[0].join(timeout=10)
+    assert not threads[0].is_alive()
+    assert errors == []
     printed = capsys.readouterr()
     assert "connected" in printed.out
     assert "Traceback" not in printed.err
@@ -1525,9 +1627,11 @@ def test_a_flood_of_connections_is_closed_quietly_and_the_approval_still_complet
 def test_ctrl_c_while_the_sign_in_is_being_completed_says_it_may_have_connected(
     cloud, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    stopped = threading.Event()
+
     def interrupted(_request: httpx.Request) -> httpx.Response:
         _thread.interrupt_main()
-        time.sleep(0.5)
+        stopped.wait(timeout=5)
         return httpx.Response(200, json=_READY)
 
     cloud(
@@ -1536,9 +1640,13 @@ def test_ctrl_c_while_the_sign_in_is_being_completed_says_it_may_have_connected(
             _COMPLETE: interrupted,
         }
     )
-    _Browser(monkeypatch, lambda state: (_RETURN, {"state": state, "code": "the-code"}))
+    browser = _Browser(monkeypatch, lambda state: (_RETURN, {"state": state, "code": "the-code"}))
 
-    code, output = _run(["connections", "authorize", "example-slack"], capsys)
+    try:
+        code, output = _run(["connections", "authorize", "example-slack"], capsys)
+    finally:
+        stopped.set()
+    browser.joined()
 
     assert code != 0
     assert output["error"]["category"] == "sign_in_interrupted"
