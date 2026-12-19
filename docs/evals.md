@@ -1066,6 +1066,19 @@ cost = measure(
 assert ready.value.decimal == "1" and cost.value.decimal == "0.3"
 ```
 
+##### Sample purposes
+
+Set `manifest.purpose` when collecting the sample. A pinned sample keeps
+its original purpose. If it does not match the stage, collect a new sample
+instead of relabeling the closed one.
+
+| Sample | `purpose` |
+| --- | --- |
+| Standalone measurement, as in the example above | `measurement` |
+| Qualification baseline | `baseline` |
+| Reference and stronger calibration profiles, including a pinned reference | `qualification` |
+| Every sealed objective and correctness guard, and both live windows, including a pinned previous window | `comparison` |
+
 ##### Intake and replay rules
 
 Each index belongs to one admitted subject, scope, metric measurement and
@@ -1227,7 +1240,7 @@ that share a unit ID. Neither list appears in the printable diagnosis.
 | `partition_overlap` | Collect disjoint baseline, calibration and sealed trial partitions. |
 | `pilot_commitment` | Provide the pilot digest and close time for trials and null for both in live comparisons. |
 | `protocol_mismatch` | Match the named term to the intended declaration or guard. |
-| `purpose_mismatch` | Use a sample collected for this stage. |
+| `purpose_mismatch` | Use 'baseline' for the baseline, 'qualification' for the calibration panel or 'comparison' for sealed arms and live windows. [Sample purposes](#sample-purposes) |
 | `repeat_count_mismatch` | Supply every planned grade for every recorded panel output. |
 | `repeat_index_mismatch` | Number each output's grades from zero through repeats minus one. |
 | `repeat_policy` | Set a disagreement limit for stochastic grading and null for deterministic grading. |
@@ -1324,6 +1337,24 @@ field except the grant revision. A grant can rotate without changing the
 measurement. An explicit sample digest still pins the entire document,
 including its original grant.
 
+**Size the sample before collecting data.** Check the calculation budget
+for each arm or live window separately. Let nᵢ be the number of independent
+groups in stratum i. Square each count, add the squares and multiply by the number
+of decimal places. The protocol must satisfy
+`places × Σ(nᵢ²) ≤ work_limit ≤ 8,388,608`.
+
+These limits apply to one stratum at the maximum `work_limit`.
+
+| Decimal places | Most groups that fit | First group count over budget |
+| ---: | ---: | ---: |
+| 12 | 836 | 837 |
+| 1 | 2,896 | 2,897 |
+
+A smaller `work_limit` can reduce these maxima. Plan validation does not
+check the roster against this budget. At replay, affected claims abstain
+with `calculation_budget`. Choose a smaller sample or fewer decimal places
+before freezing the design.
+
 **Qualify the measurement.** Before freezing the design, close the declared
 baseline and pin its sample digest. Choose the reference and stronger
 profiles, reviewer, label policy (`label_policy_digest`), split and blind
@@ -1352,8 +1383,13 @@ is in hits, replay cannot detect a target the author meant as a percentage.
 
 Give `expected_gain` and `required_gain` as positive amounts in the
 objective's units. Expected must exceed required and fit the attainable
-span. For ten fixed trials these might be eight and five hits. Fractional
-hit thresholds are valid. Convert a rate to hits by multiplying by exposure.
+span. For 10 independent pairs at exposure 10, set `expected_gain = 8`
+and `required_gain = 2` hits. At 5% risk in one stratum with 12 decimal
+places, 10 wins give [2.90390024296, 10] hits. The lower bound clears
+two hits, so quality passes. Requiring 5 hits leaves quality inconclusive
+even with all 10 wins.
+
+Fractional hit thresholds are valid. Convert a rate to hits by multiplying by exposure.
 At exposure ten a gain of 0.5 hits means a rate gain of 0.05. A rate gain of
 0.5 requires five hits. Every count roster, including the calibration panel,
 must have the declared exposure. Both reports give the unit for the
@@ -1536,8 +1572,7 @@ Under `require_complete`, any missing grade blocks its claim. Under
 `worst_case`, replay takes the outer bounds over all binary completions.
 Every completion fits the required domain. A settled claim has a null
 point estimate. A claim that still depends on the missing grades is
-blocked with `missing_grades`. The work limit per arm bounds the sum of
-squared group counts across cells times the number of decimal places.
+blocked with `missing_grades`.
 
 | Finding | How to read it or proceed |
 | --- | --- |

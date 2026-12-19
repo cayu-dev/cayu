@@ -915,6 +915,8 @@ def test_guide_has_an_action_for_each_replay_finding():
     from cayu.evals import metric_evidence
 
     guide = (Path(__file__).parents[2] / "docs/evals.md").read_text(encoding="utf-8")
+    remedy = metric_evidence._REFUSALS["purpose_mismatch"][1]
+    assert f"| `purpose_mismatch` | {remedy} [Sample purposes](#sample-purposes) |" in guide
     for code, (_, fix) in metric_evidence._REFUSALS.items():
         if code in (
             "arm_mismatch",
@@ -973,6 +975,46 @@ def test_guide_has_an_action_for_each_replay_finding():
         "outside_metric_domain",
     ]:
         assert f"`{code}`" in guide
+
+
+def test_guide_work_limits_and_count_example():
+    import re
+    from fractions import Fraction
+    from math import isqrt
+    from pathlib import Path
+
+    import test_metric_timeline as h
+
+    guide = " ".join(
+        (Path(__file__).parents[2] / "docs/evals.md").read_text(encoding="utf-8").split()
+    )
+    cap = ev.MetricProtocolV1.model_json_schema()["properties"]["work_limit"]["maximum"]
+    assert f"places \N{MULTIPLICATION SIGN} Σ(nᵢ²) ≤ work_limit ≤ {cap:,}" in guide
+    for places in (12, 1):
+        groups = isqrt(cap // places)
+        assert f"| {places} | {groups:,} | {groups + 1:,} |" in guide
+
+    example = re.search(
+        r"For (\d+) independent pairs at exposure (\d+), set `expected_gain = (\d+)` "
+        r"and `required_gain = (\d+)` hits",
+        guide,
+    )
+    assert example
+    pairs, exposure, expected, required = example.groups()
+    assert (pairs, exposure, expected, required) == ("10", "10", "8", "2")
+    plan, evidence = h.history(int(pairs), kind="count", expected=expected, required=required)
+    result = ev.qualify_metric(plan, evidence)
+    assert (result.result, result.quality.status) == ("qualified", "pass")
+    interval = result.quality.interval
+    risk = 100 * Fraction(plan.protocol.decision.risk)
+    assert (
+        f"At {risk}% risk in one stratum with {plan.protocol.places} decimal places, "
+        f"{pairs} wins give [{interval.lower.decimal}, {interval.upper.decimal}] hits"
+    ) in guide
+    strict = change(plan.protocol, required_gain="5")
+    other = ev.qualify_metric(*h.cite(plan, evidence, protocol=strict))
+    assert (other.result, other.quality.status) == ("diagnostic_only", "inconclusive")
+    assert f"Requiring {strict.required_gain} hits leaves quality {other.quality.status}" in guide
 
 
 def test_both_outputs_must_match_their_own_label():

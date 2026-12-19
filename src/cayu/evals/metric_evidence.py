@@ -265,7 +265,7 @@ _REFUSALS = {
     ),
     "purpose_mismatch": (
         "The sample was collected for another purpose.",
-        "Use a sample collected for this stage.",
+        "Use 'baseline' for the baseline, 'qualification' for the calibration panel or 'comparison' for sealed arms and live windows.",
     ),
     "repeat_count_mismatch": (
         "The number of repeat grades differs from the plan.",
