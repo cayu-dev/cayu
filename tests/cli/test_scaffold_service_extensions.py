@@ -199,6 +199,8 @@ def test_explicit_service_extension_strict_cli(tmp_path, monkeypatch, capsys, ca
         assert (project / name).read_bytes() == source
     # Exercise the generated authentication and tenant-isolation suite against
     # the extended source, using this checkout's exact Runtime implementation.
+    # Each of its 18 tests initializes fresh SQLite schemas and mounts the full
+    # service router serially, taking ~115-130s uncontended on ext4 disks.
     env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[2] / "src"))
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "tests/test_public_service_security.py"],
@@ -206,7 +208,7 @@ def test_explicit_service_extension_strict_cli(tmp_path, monkeypatch, capsys, ca
         env=env,
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=300,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     # Removing one tool from a declared family remains actual drift.
