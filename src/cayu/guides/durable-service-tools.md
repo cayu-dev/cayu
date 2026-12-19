@@ -181,6 +181,43 @@ before a protected effect or provider request; an opaque undeclared tool must
 remain incompatible across reconstruction. For a real service, also test
 unknown external outcomes and reconciliation using `cayu guide tool-effects`.
 
+## Write to GitHub once
+
+Application code that comments on an issue or files one from work that can
+restart doesn't need a table of what it already posted. `cayu.connectors.github`
+ends the body with a hidden marker and looks for that marker before it writes:
+
+```python
+from cayu.connectors import github
+
+
+async def post_digest(gh: github.GitHubClient, repository, number, day, text, *, known=None):
+    marker = github.Marker(f"docs-app/digest/{day}")
+    login = await gh.login()
+    written = await github.comment_once(
+        gh, repository, number, text, marker, login=login, known=known)
+    return {"id": written.id, "outcome": written.outcome.value, "url": written.url}
+```
+
+`comment_once(gh, repository, number, body, marker, login=...)` looks among the
+comments `login` wrote on that thread for one whose marker has `marker.key`. It
+returns a `WrittenOnce` whose `outcome` is `found` when one is there (`updated`
+with `update=True` and a changed body), `created` when it posted, and `refused`
+from a read-only client. `file_issue_once(gh, repository, title, body, marker,
+login=..., labels=..., assignees=...)` does the same among the issues `login`
+opened, open or closed. A write whose answer was lost is looked for again, never
+resent. Take `login` from `await gh.login()`, never by hand. GitHub lists a new write a few
+seconds late, so work that may repeat the same write right after a restart keeps
+the `id` (an issue's `number`) it was answered, for example as a `task_steps`
+result, and passes it as `known=`.
+
+For a dry run, pass `gh.read_only_view()` to the same code. It reads as usual,
+refuses every write before it leaves, and lists each one in the view's `refused`.
+
+The marker on GitHub is the record that the write happened. Do not keep
+"sending" or "sent" rows for a comment or an issue. See
+[write once](https://github.com/cayu-dev/cayu/blob/main/docs/connector-toolkits.md#write-once).
+
 ## Reading admission errors
 
 `app.run` creates a new session. For an ordinary next conversational turn:

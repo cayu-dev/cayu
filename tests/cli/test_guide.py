@@ -1110,10 +1110,23 @@ def test_long_running_guide_snippets_run_together(capsys, tmp_path: Path) -> Non
     assert main(["guide", "long-running"]) == 0
     guide = capsys.readouterr().out
     snippets = re.findall(r"```python\n(.*?)```", guide, re.DOTALL)
-    assert len(snippets) == 10
+    assert len(snippets) == 11
     namespace: dict[str, Any] = {}
     for snippet in snippets:
         exec(compile(snippet, "long-running", "exec"), namespace)
+
+    # Recurring series: saving the guide's series twice queues one first occurrence.
+    async def save_series_twice() -> tuple[str | None, str | None]:
+        from cayu.tasks import InMemoryTaskStore
+
+        store = InMemoryTaskStore()
+        first = await store.save_task_series(namespace["weekly_report"])
+        again = await store.save_task_series(namespace["weekly_report"])
+        return first.next_task_id, again.next_task_id
+
+    first_task, again_task = asyncio.run(save_series_twice())
+    assert first_task is not None and first_task.startswith("weekly-report@")
+    assert again_task == first_task
 
     # Approval and restart: the guide's own restart test.
     namespace["test_payment_survives_restart"](tmp_path / "approval")

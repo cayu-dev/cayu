@@ -290,6 +290,53 @@ adaptive policy, the one it works out from the model's context window); when it
 doesn't, the session is compacted first, and when it still doesn't, the rollover
 is refused with `SuccessorContextTooLarge` naming the bound. Deep guide: [session forks](https://github.com/cayu-dev/cayu/blob/main/docs/session-forks.md).
 
+## Recurring work on a schedule
+
+For work that repeats on a cron or an interval, such as a weekly report a person
+set up, use a `TaskSeries` instead of a loop or a "last run" table:
+
+```python
+from datetime import UTC, datetime
+
+from cayu.tasks import (
+    TaskCreate, TaskQuery, TaskRecurrence, TaskSeries, run_task_worker, series_task_handler,
+)
+
+weekly_report = TaskSeries(
+    series_id="weekly-report",
+    recurrence=TaskRecurrence(
+        cron="0 9 * * MON", timezone="America/New_York", start_at=datetime.now(UTC)),
+    task=TaskCreate(type="weekly-report", input={"team": "orders"}),
+)
+
+
+async def run_reports(app, report_handler, stop=None):
+    await app.task_store.save_task_series(weekly_report)  # Saving again keeps what is queued.
+    await run_task_worker(app, app.task_store, series_task_handler(app.task_store, report_handler),
+                          worker_id="reports", query=TaskQuery(type="weekly-report"), stop=stop)
+```
+
+`save_task_series` keeps the series in the task store and queues its first
+occurrence as an ordinary scheduled task with the id `<series_id>@<UTC time>`.
+The `query` keeps this worker to its own task type; without one it claims any
+task in the store. The transaction that ends an occurrence (completed, failed or
+cancelled) queues the next one. An occurrence whose worker died stays claimed
+until abandoned-task recovery settles it, and the series waits for that; see
+`cayu guide lost-worker`. `series_task_handler` completes an occurrence of a
+paused or deleted series without running the handler. With
+`misfire_policy=SKIP` (the default), an occurrence a worker first picks up more
+than `misfire_grace_seconds` late completes without running it. `FIRE_ONCE` runs
+an occurrence already queued however late it is, then queues the latest of any
+further missed ones instead of each.
+`set_task_series_paused(series_id, True)` pauses it, and `cayu task series list`,
+`show`, `pause`, `resume` and `delete` manage series from the command line. Each
+occurrence's metadata names its series (`task_occurrence(task)` reads it), so
+`cayu task list --metadata cayu_series_id=weekly-report` lists the runs.
+
+The task store records each run's status and result and the next one queued. Do
+not keep a "last ran at" or run-history table of your own. Deep guide:
+[recurring series](https://github.com/cayu-dev/cayu/blob/main/docs/task-scheduling.md#recurring-series).
+
 ## Event retry policy
 
 Choose the event's completion contract before setting timeouts. A service that

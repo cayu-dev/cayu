@@ -600,6 +600,61 @@ domain-specific test for the downstream idempotency or reconciliation contract.
 `cayu check` remains structural and never invokes this verifier or application
 tools.
 
+## Fetch public pages with `WebFetchTool`
+
+The public HTTP read in the table above ships as a tool. Register
+`WebFetchTool` (`web_fetch`, effect `NONE`) instead of writing a fetch tool:
+
+```python
+from cayu import AgentSpec
+from cayu.tools import WebFetchTool
+
+app.register_agent(AgentSpec(name="researcher", model="your-model"), tools=[WebFetchTool()])
+```
+
+It does the address admission a hand-written `httpx` tool usually skips. It
+takes only `https` URLs, resolves the host and refuses the fetch
+(`destination_denied`) when an answer is not a globally reachable address
+(loopback, private, link-local and the like), connects to the address it
+checked instead of resolving again, and checks every redirect the same way, up
+to `max_redirects` (`redirect_denied` past that). It bounds the response
+(`max_response_bytes`), the text it returns (`max_content_bytes`) and the time
+(`timeout_seconds`), and returns plain text with the page's title and the
+redirects it followed. Fetched content is marked untrusted. Failures are results
+with a stable `error` code, such as `invalid_url`, `dns_failure` or `timeout`,
+that the model can act on. When the fetch must not run in the Cayu process,
+`WebBridge` (`cayu.tools`) builds the same `web_fetch` over a sandboxed browser
+or a hosted adapter; see
+[web fetch profiles](https://github.com/cayu-dev/cayu/blob/main/docs/web-fetch.md).
+
+Do not write a second fetch tool beside it; one without admission lets a model
+read the deployment's own network.
+
+## Keep a tool's result inside its bound
+
+A tool's result is stored whole in its terminal event, so a result larger than
+the tool's `max_terminal_payload_bytes` fails the call (`tool_output_too_large`).
+Read the bound the runtime enforces instead of copying a number:
+
+```python
+from cayu.tools import fit_items, terminal_payload_limit
+
+
+def order_lines(ctx, spec, orders):
+    # The runtime sets the bound; a direct call in a test has none, so compute the same value.
+    bound = ctx.max_terminal_payload_bytes or terminal_payload_limit(spec.max_terminal_payload_bytes)
+    lines = [f"{order['id']}: {order['status']}" for order in orders]
+    return fit_items(lines, max_bytes=bound, header="Orders:\n")
+```
+
+`terminal_payload_limit(declared)` returns the largest result a tool declaring
+`declared` may return: the declaration as the runtime enforces it, never more
+than the durable record allows. Inside a run, `ctx.max_terminal_payload_bytes`
+holds the same value. `fit_items` keeps the longest leading run of whole items
+that fits, says how many it left out, and adds `items_omitted` to `structured`;
+`tool_result_payload_bytes(result)` measures a result the way the runtime does.
+Do not truncate results by a character count of your own.
+
 ## Keep other controls separate
 
 `ToolEffect` does not authorize execution. Authorization and approval belong in

@@ -267,6 +267,32 @@ automatic memory need `CAYU_MEMORY_EVIDENCE_KEY`, because the local
 `data/memory-evidence.key` is git-ignored and never reaches a deployment. Cayu Cloud
 sets it for each deployed Agent; any other deployment must set it to a stable secret.
 
+## What the application database should not copy
+
+Cayu already records how approvals, tasks, steps, deliveries, knowledge reviews
+and model calls went. An application column that copies one of them is a second
+record, and the two disagree whenever a worker dies between their writes: the
+effect happened and Cayu recorded it, while the row still says `pending`, so a
+retry has to guess. Before adding such a column, ask: if the worker dies after
+the effect and before the next database write, which Cayu record says what
+happened? When there is one, read it instead.
+
+| Don't copy | Read instead |
+| --- | --- |
+| An approval's outcome | `app.read_tool_call_proposal(session_id)` for a proposed call; the session's `tool.call.approved` and `tool.call.approval_denied` events, which an `EventWatcher` reacts to; `app.get_human_attention_state(reference)` for one pending action |
+| Task or run status | `app.task_store.load_task(task_id)` (`status`, `result`, `error`, `restart_history`); `app.session_store.load(session_id)` for a session's `status`; `run_once(app, request)` for a finished session's outcome |
+| A step's result | `task_steps(step_store, task)`: `run(name, fn)` and `load(name)` |
+| Delivery state, such as sending or sent | the claim and result of `steps.act_once(...)`; the marker `comment_once` or `file_issue_once` wrote; a tool call's terminal event and its receipt. `app.inspect_tool_effect(...)` names an uncertain call for reconciliation; it does not say how the call went |
+| A knowledge entry's review status | the entry's `status` (`pending`, `active`, `archived`) from `store.get_entry(entry_id)` or `store.list_entries(KnowledgeListQuery(statuses=[...]))` |
+| Spend and token counts | `app.get_session_usage(session_id)`, `app.get_session_cost(session_id, pricing)` and `app.get_sessions_cost(query, pricing)` |
+
+Keep in the application database what only the application knows: its own
+records (orders, customers, choices a person made) and the ids that link them
+to Cayu's records. A link names a record without saying how the work went, so
+it can't go stale. Derive the id from the application's own key, such as
+`task_id=f"order-{order_id}"`, and the link needs no column either.
+`cayu guide lost-worker` shows these records carrying a rerun.
+
 ## Console contract
 
 `cayu console` constructs one console-local app and binds it as `app`. That name
@@ -293,6 +319,46 @@ and refuses to start without them. Interactive console support
 is an explicit development extra such as `cayu[console]`; a production process
 does not need to install REPL tooling merely because the project declares a
 factory.
+
+## Settings a person changes without a deploy
+
+Declare the application's own settings with `ManagedSetting` instead of keeping
+a settings table. The code's value is the default; on Cayu Cloud a person sets a
+value from the portal, the API or the `cayu cloud` CLI, and it overrides the
+default:
+
+```python
+from cayu.managed_settings import ManagedSetting
+
+
+def declare_order_settings(app):
+    app.declare_settings([
+        ManagedSetting(key="sync_on_start", type="bool", label="Sync the catalog at startup",
+                       default=True, applies="restart"),
+        ManagedSetting(key="reply_tone", type="enum", label="Reply tone", default="plain",
+                       choices=[{"value": "plain", "label": "Plain"},
+                                {"value": "friendly", "label": "Friendly"}]),
+        ManagedSetting(key="paused", type="bool", label="Pause new orders", default=False,
+                       applies="live", env="ORDERS_PAUSED"),
+    ])
+```
+
+Read a value with `app.managed_setting_value("app.paused")`, and where it came
+from with `app.read_managed_setting(key)`: Cloud's value, then the `env`
+variable's, then the default. `applies` says when a change takes effect:
+
+- `restart`: read when the application is built; Cloud republishes the service
+  when one changes.
+- `next_session` (the default): read it when a session starts. The readers
+  above return the latest value, not the one a session started with, so save
+  the value with the session when it has to survive a pause and resume.
+- `live`: read whenever the code asks. Use it only for a value that is safe to
+  change while a session runs.
+
+Agents, providers and environment factories declare theirs with `settings=` when
+they are registered. Do not keep a settings table or a config file the
+application reloads; the declaration and Cloud's value are the record. See
+[managed settings](https://github.com/cayu-dev/cayu/blob/main/docs/managed-settings.md).
 
 ## Usage and cost
 

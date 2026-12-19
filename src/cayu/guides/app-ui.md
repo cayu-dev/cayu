@@ -527,6 +527,58 @@ session in the Developer dashboard. A settled item shows its
 `settlement.decision`, `decided_by.subject` and `decided_at`. Render every text field
 as escaped text.
 
+### Use the dashboard's Inbox parts
+
+A React app can show the Developer dashboard's own Inbox cards instead of
+writing them. `cayu dashboard parts` writes `@cayu-tech/dashboard-parts` at the
+installed Cayu's version into `web/vendor/`; install it with npm. Its parts
+render with the app's `@kit` components. They import `Icon` and `KitIcon` from
+`@kit/icons`, which the generated kit doesn't export under those names: point
+`@kit/icons` in Vite and tsconfig at a file that re-exports the kit's icons and
+exports `HugeiconsIcon as Icon` and `type IconSvgElement as KitIcon` from
+`@hugeicons/react`. Then:
+
+```tsx
+import { type PartsHost, PartsHostProvider } from "@cayu-tech/dashboard-parts"
+import { InboxCard, inboxApiFromCayuClient, useInbox } from "@cayu-tech/dashboard-parts/inbox"
+import { connect } from "/cayu/client.js"
+
+const host: PartsHost = {
+  now: () => Date.now(),
+  Link: ({ to, className, children }) => (
+    <a className={className} href={"session" in to ? `/sessions/${to.session}` : `/tasks/${to.task}`}>
+      {children}
+    </a>
+  ),
+  inbox: {
+    // The person's own credential, as above, so decisions record who made them.
+    api: inboxApiFromCayuClient(
+      await connect({ headers: { Authorization: `Bearer ${await signInToken()}` } }),
+    ),
+    enabled: true, decide: true, reviewKnowledge: true, fullAccess: false,
+  },
+}
+
+function Waiting() {
+  const { data } = useInbox({ kind: "approval" })
+  return data?.items.map((item) => <InboxCard key={item.id} item={item} />)
+}
+// Render <Waiting /> inside <PartsHostProvider value={host}>, under the app's QueryClientProvider.
+```
+
+`InboxPart` is the whole page, and `InboxFilters`, `InboxList` and `InboxCard`
+work on their own. `useInbox(query)` reads one page through the host's client
+and refreshes it while it shows, backing off while nothing changes. Set
+`decide`, `reviewKnowledge` and `fullAccess` from what the signed-in person may
+do. A card settles through the same inbox routes, so the decision is recorded
+with the person, and the item shows as settled everywhere. `cayu check` warns
+when `web/package-lock.json` resolves the package to another version than the
+installed Cayu. See
+[use the dashboard's pages in your own app](https://github.com/cayu-dev/cayu/blob/main/docs/control-plane.md#use-the-dashboards-pages-in-your-own-app).
+
+The inbox is the record of what waits and how it was settled. Do not keep a
+"waiting on" list or decision rows of your own.
+
 ## Show tasks
 
 A page built on tasks (the latest results of a scheduled job, a list of runs, a

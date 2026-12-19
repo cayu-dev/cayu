@@ -273,6 +273,46 @@ changes another system has to tolerate running twice:
   operation, or a lookup that finds the earlier result, before another attempt
   repeats it. See `cayu guide tool-effects` and `cayu guide durable-operations`.
 
+## Claim an effect with `act_once`
+
+`steps.run` saves a result after the step returns, so a worker lost between the
+effect and the save runs the effect again. When the other system takes no
+idempotency key, claim the step before acting with `steps.act_once`:
+
+```python
+from cayu.tasks import TASK_STEP_NOT_DONE
+
+
+async def send_invoice(steps, mail, invoice_id, message):
+    async def send(claim):
+        return {"id": await mail.send(message, client_ref=claim.token)}
+
+    async def find_sent(claim):
+        sent = await mail.find_by_client_ref(claim.token)
+        return TASK_STEP_NOT_DONE if sent is None else {"id": sent.id}
+
+    return await steps.act_once(f"send:{invoice_id}", send, reconcile=find_sent)
+```
+
+`steps.act_once(name, act, reconcile=probe, data=...)` returns the saved result
+when the step finished. Otherwise it saves a claim with a unique `token` (and
+the optional JSON `data`), calls `act(claim)` and saves what it returns. A rerun
+that finds the claim without a result never calls `act` on its own: it calls
+`probe(claim)`. A JSON value means the effect happened and becomes the step's
+result; `TASK_STEP_NOT_DONE` means it provably did not, so the claim is released
+and the step acts again. Without a probe, or when the probe raises, `act_once`
+raises `TaskStepUnresolved` carrying the claim, for a person to settle. Hand
+`claim.token` to the other system wherever it keeps a client reference, so the
+probe can find the effect. Return `TASK_STEP_NOT_DONE` only when no earlier run
+of the task can still be acting; the task's lease keeps one worker on it.
+
+Choose by the step: `run_once` for an agent session, `steps.run` for work that
+is safe to repeat or carries its own idempotency key, and `steps.act_once` for
+an effect that is neither. The claim and the result are kept in the step store,
+which is the record of whether the effect happened. Do not keep a "sending" or
+"sent" row of your own beside it. See
+[claiming a step before its effect](https://github.com/cayu-dev/cayu/blob/main/docs/triggering-runs.md#claiming-a-step-before-its-effect).
+
 ## Putting it together
 
 ```python

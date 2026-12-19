@@ -463,6 +463,34 @@ configure the identical limit, price book included, because the ledger counts
 spend per limit definition. Without a reservation, or with the default
 in-memory ledger, an app-scope limit is not a hard cap across processes.
 
+Price a model call Cayu didn't run, such as a direct provider call or usage
+another service reports, with the same book rather than a price table of your
+own:
+
+```python
+from datetime import UTC, datetime
+
+from cayu.budgets import UsageMetrics, default_price_book, estimate_model_step_cost
+
+
+def price_call(provider, model, input_tokens, output_tokens):
+    estimate = estimate_model_step_cost(
+        metrics=UsageMetrics(
+            provider_name=provider, model=model, input_tokens=input_tokens,
+            output_tokens=output_tokens, total_tokens=input_tokens + output_tokens,
+        ),
+        pricing=default_price_book(),
+        effective_on=datetime.now(UTC).date(),
+    )
+    return estimate.total_cost if estimate.priced else None  # Unpriced is not zero.
+```
+
+`estimate_model_step_cost` prices one step's `UsageMetrics` (cache and
+reasoning counters included) at the price in effect on `effective_on`, in the
+book's currency. A model the book doesn't price comes back with `priced=False`
+and an `unpriced_reason`. For sessions Cayu ran, read `get_session_cost` instead
+of pricing their events again.
+
 ## observability
 
 `cayu inspect` and `cayu check` are structural and credential-free. The console

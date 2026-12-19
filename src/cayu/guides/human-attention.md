@@ -324,6 +324,46 @@ When human review is configured, pass the current review reference; notification
 cannot replace that authorization/content binding. The CLI demo treats its local
 operator as trusted. It is not an internet-facing authentication handler.
 
+## Tell a person without pausing a session
+
+Everything above starts from a session paused on a person. When the application
+only needs someone to know something (its nightly scan keeps failing, a quota is
+nearly used up), raise a notice. It shows in the same inbox, and nothing waits
+on it:
+
+```python
+from cayu import CayuApp
+from cayu.storage.notices_sqlite import SQLiteNoticeStore
+
+app = CayuApp(notice_store=SQLiteNoticeStore("app.db"))
+
+
+async def nightly_scan_finished(app, error):
+    if error is None:
+        await app.resolve_notice("nightly-scan")
+    else:
+        await app.raise_notice(
+            "nightly-scan", "Nightly scans are failing", text=str(error).strip() or None)
+```
+
+Both calls are idempotent by key. Raising a notice that is open, or that a
+person acknowledged, updates its title, text and severity (`info`, `warning` or
+`error`) and keeps it one inbox item; raising one that was resolved, or never
+raised, opens a new occurrence. Resolving a resolved or unknown notice changes
+nothing. A person acknowledges an occurrence from the inbox (`cayu inbox
+acknowledge`), which takes it out of the inbox until the application resolves it
+and raises it again; `reopen=` with the acknowledged occurrence asks again at
+once. Title and text pass through the application's secret redactor first. When
+the attention receiver takes notices, the handoff hands it the open ones.
+`PostgresNoticeStore` (`cayu.storage.notices_postgres`) shares notices between
+workers. See [notices](https://github.com/cayu-dev/cayu/blob/main/docs/inbox.md#notices).
+
+The notice store keeps the latest occurrence under your key, with its status
+and who acknowledged it. A newer occurrence replaces it, and the older inbox
+item reads as `superseded`, so the store is not a history of acknowledgements.
+Do not keep an alerts table or a "notified" flag of your own for the current
+alert.
+
 ## SDK and optional-server recovery
 
 SDK-only deployments must own a scheduled loop that invokes bounded
