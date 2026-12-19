@@ -1648,11 +1648,16 @@ async def test_public_question_uses_real_assistant_export(
                     raise ConnectionError("peer append committed but acknowledgement was lost")
 
                 with monkeypatch.context() as patch:
+                    patch.setattr(current._request_coordinator._owners, "observation_timeout", 60.0)
                     patch.setattr(
                         current._session_engine, "append_peer_content", commit_then_lose_ack
                     )
-                    with pytest.raises(CollaborationUnavailable):
+                    with pytest.raises(CollaborationUnavailable) as delivery_ack_lost:
                         await current.deliver_clarification(delivery, context=context)
+                    assert isinstance(delivery_ack_lost.value.__cause__, ConnectionError)
+                    assert "peer append committed but acknowledgement was lost" in str(
+                        delivery_ack_lost.value.__cause__
+                    )
                     receiving_attempt = await store.read_peer_content_attempt(peer)
                     assert receiving_attempt.status == "appended", (
                         receiving_attempt.model_dump_json()
@@ -2445,9 +2450,14 @@ async def test_public_question_uses_real_assistant_export(
                     raise OSError("reply acknowledgement lost after durable election")
 
                 with monkeypatch.context() as patch:
+                    patch.setattr(current._request_coordinator._owners, "observation_timeout", 60.0)
                     patch.setattr(reply_api, "accept_reply", commit_then_lose_reply_ack)
-                    with pytest.raises(CollaborationUnavailable):
+                    with pytest.raises(CollaborationUnavailable) as reply_ack_lost:
                         await current.reply_to_clarification(reply_request, context=service_context)
+                assert isinstance(reply_ack_lost.value.__cause__, OSError)
+                assert "reply acknowledgement lost after durable election" in str(
+                    reply_ack_lost.value.__cause__
+                )
                 assert len(acknowledgements_lost) == 1
                 accepted_reply = await current.reply_to_clarification(
                     reply_request, context=service_context
