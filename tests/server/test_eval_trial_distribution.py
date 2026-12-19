@@ -768,34 +768,45 @@ def test_a_trial_whose_worker_changed_its_target_meanwhile_is_not_retained(
 def test_a_trial_survives_a_store_error_while_its_claim_is_renewed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from cayu.server import _eval_trial_claims
+
     async def run() -> None:
         trials = _Trials(open_at=1)
         held = asyncio.Event()
+        settled = asyncio.Event()
         declared = _declared(_HeldEchoProvider("owner", trials, held))
         store = SQLiteEvalStore(tmp_path / "evals.db")
-        # Renewed every half second, so a held trial sees several renewals.
-        runtime = replace(_runtime(store, declared, worker_processes=1), lease_seconds=2)
+        # Keep leases long enough not to expire under load while renewing promptly.
+        monkeypatch.setattr(_eval_trial_claims, "MAX_TRIAL_HEARTBEAT_INTERVAL_SECONDS", 0.2)
+        runtime = replace(_runtime(store, declared, worker_processes=1), lease_seconds=30)
         await _admit(runtime, store, declared, "renewal-error-run")
         heartbeat = store.heartbeat_run_trial
         claim = store.claim_run_trial
         heartbeats: dict[str, int] = {}
+        failed_claim_id: str | None = None
         failed = 0
         claimed = 0
 
         async def failing_first_renewal(trial_claim, **kwargs):
-            nonlocal failed
+            nonlocal failed, failed_claim_id
             # A claim's first heartbeat confirms it before its start; the second
             # is its first renewal while the trial runs.
             heartbeats[trial_claim.claim_id] = heartbeats.get(trial_claim.claim_id, 0) + 1
             if heartbeats[trial_claim.claim_id] == 2 and not failed:
                 failed += 1
+                failed_claim_id = trial_claim.claim_id
                 raise sqlite3.OperationalError("disk I/O error")
-            return await heartbeat(trial_claim, **kwargs)
+            observation = await heartbeat(trial_claim, **kwargs)
+            if trial_claim.claim_id == failed_claim_id and heartbeats[trial_claim.claim_id] >= 3:
+                settled.set()
+            return observation
 
         async def counted_claim(*args, **kwargs):
             nonlocal claimed
             lease = await claim(*args, **kwargs)
             claimed += lease is not None
+            if not held.is_set() and claimed > _MAX_CONCURRENCY:
+                settled.set()
             return lease
 
         monkeypatch.setattr(store, "heartbeat_run_trial", failing_first_renewal)
@@ -803,11 +814,7 @@ def test_a_trial_survives_a_store_error_while_its_claim_is_renewed(
         owner = EvalRunCoordinator(runtime)
         try:
             owner.start()
-            for _ in range(500):
-                if failed:
-                    break
-                await asyncio.sleep(0.01)
-            await asyncio.sleep(0.6)
+            await asyncio.wait_for(settled.wait(), timeout=30)
             held.set()
             record = await store.wait_for_run_terminal("renewal-error-run", timeout_seconds=60)
         finally:
