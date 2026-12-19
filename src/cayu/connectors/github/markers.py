@@ -115,8 +115,9 @@ class MarkedComment:
 @dataclass(frozen=True)
 class WrittenOnce:
     """What a write-once call did. ``id`` and ``url`` are the comment's or issue's (None when
-    ``REFUSED``); ``number`` is the issue's. ``duplicates`` are later writes with the same
-    marker by the same login, from writers that raced: comments' ids, issues' numbers. They
+    ``REFUSED``, or when GitHub's answer carried none); ``number`` is the issue's. An issue's
+    ``id``, not its number, links it as a sub-issue. ``duplicates`` are later writes with the
+    same marker by the same login, from writers that raced: comments' ids, issues' numbers. They
     are reported, never deleted: that would be a second write, which a read-only or narrowly
     bound caller can't make. ``labelled`` is false when the issue lacks one of the ``labels``
     asked for, and ``assigned`` when it lacks one of the ``assignees``: GitHub drops labels the
@@ -369,7 +370,9 @@ async def file_issue_once(
 
     def kept_all(issue: Mapping[str, Any]) -> _Kept:
         return {
-            "labelled": _named(issue.get("labels"), "name").issuperset(labels),
+            "labelled": _named(issue.get("labels"), "name").issuperset(
+                label.casefold() for label in labels
+            ),
             "assigned": _named(issue.get("assignees"), "login").issuperset(
                 login.casefold() for login in assignees
             ),
@@ -589,11 +592,12 @@ def _written(
 
 
 def _named(items: object, key: str) -> set[str]:
-    """The ``key`` of each object in a listing of labels or users; logins ignoring case."""
+    """The ``key`` of each object in a listing of labels or users, in lower case: GitHub
+    matches label names and logins ignoring case."""
 
     found: list[Any] = items if isinstance(items, list) else []
     names = {item.get(key) for item in found if isinstance(item, dict)}
-    return {name.casefold() if key == "login" else name for name in names if isinstance(name, str)}
+    return {name.casefold() for name in names if isinstance(name, str)}
 
 
 def _ids(items: Iterable[Mapping[str, Any]], name: str) -> tuple[int, ...]:

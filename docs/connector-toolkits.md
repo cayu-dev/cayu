@@ -646,7 +646,8 @@ attempts; `PullRequestList.complete` is false when `max_pages` (10) stopped it.
 request once however often a task restarts, and `file_issue_once(gh, repository, title, body,
 marker, login=...)` files an issue once. Each looks first for an earlier write with the same
 `Marker(key, data)` and answers a `WrittenOnce` whose `outcome` is `created`, `found`,
-`updated` or `refused`:
+`updated` or `refused`, with the comment's or issue's `id` (an issue's links it as a
+sub-issue) and `url`, and an issue's `number`:
 
 ```python
 gh = github.GitHubClient(github.connections_from_environment(permissions={"issues": "write"}))
@@ -721,7 +722,7 @@ read-only mode, without GitHub or the network:
 from cayu.connectors.github import GitHubClient
 from cayu.connectors.github.testing import (
     Branch, Call, ChangedFile, CheckRun, Comment, Commit, CommitStatus, FakeGitHub, Issue,
-    IssueEvent, PullRequest, Release, Repository, Review, Tag, WorkflowRun, reply,
+    IssueEvent, Label, PullRequest, Release, Repository, Review, Tag, WorkflowRun, reply,
 )
 
 fake = FakeGitHub(login="my-agent[bot]")
@@ -736,18 +737,26 @@ assert not fake.unanswered
 
 - **Data.** `add_repository`, `add_pull`, `add_issue`, `add_comment`, `add_review`,
   `add_workflow_run`, `add_check_run`, `add_status`, `add_release`, `add_commit`, `add_branch`,
-  `add_tag`, `add_blob`, `add_event`, `set_file` and `set_log` answer plain objects
+  `add_tag`, `add_blob`, `add_label`, `add_event`, `set_file` and `set_log` answer plain objects
   (`Repository`, `PullRequest`, `Issue`, `Commit`, `Branch`, ...) a test may change, such as a
   pull's `head_sha` after a push or a branch's `commits`. Pulls and issues share their numbers;
   owner and name match ignoring case. `add_workflow_run` and `add_check_run` take an `id`
-  (no object's id is given twice; `new_id()` makes one). A pull answers `mergeable: null` on its
+  (no object's id is given twice; `new_id()` makes one); so do `add_issue` and `add_pull`, whose
+  `id` and a `node_id` every issue answer carries (a simplification: a pull's id is its
+  issue's; GitHub's differ). A label given to an
+  issue is added to the repository's `labels` (`Label`) unless it has one of that name,
+  ignoring case. An issue's `sub_issues` are its children's ids, in link order. A pull answers `mergeable: null` on its
   first `mergeable_unknown_reads` reads, and `mergeable_state: "behind"` only with
   `requires_up_to_date=True`, as under branch protection, when its compare with its base
   branch counts it behind. Its payload carries `base.sha` (its
   `base_sha`, else the base branch's head), the repository's `default_branch`, `private` and
   `visibility` (`internal=True` reads as a private `internal` one), and the head's repository:
   `head_repository` names a fork, null with `head_repository_deleted=True` as once a fork is
-  deleted. Its `files` are its `ChangedFile`s. Logins ending in `[bot]` are bots.
+  deleted. Its `files` are its `ChangedFile`s; without them, what its head's tree changes since
+  its merge base with its base branch's head (none without one, and a merge then lands none of
+  the head's), kept when it merges; a `base_sha` other than that head is refused there, as the
+  fake diffs and merges against the base branch only, as is a fork's pull without `files`; a closed pull's are read from its kept head, so none once that head is
+  on its base. Logins ending in `[bot]` are bots.
 - **History.** Each commit has its parents (a merge has two), and history is walked from a
   commit by them, newest first by commit date, as `git log` lists it. A `Branch`'s list of
   commits, newest first, is its first-parent history: on one, a commit's first parent is the
@@ -766,17 +775,40 @@ assert not fake.unanswered
   pull's `behind_by` and `ahead_by`. Every route counts a pull this one way: its compare, its
   `mergeable_state`, its merge and update-branch, and `read_pull`. A known commit's sha reads
   as that commit on every route, even after its branch moves elsewhere; only a branch's or
-  tag's name reads as the commit it is at. Tags list newest added first. A file is read at the ref `set_file` gave, raw
-  with `RAW_MEDIA_TYPE` or as base64 JSON, as a blob is (`add_blob` answers git's sha).
-- **Routes.** The repository itself, pulls (list, read, edit, files, merge, update-branch,
-  reviews), compare, commits (a branch's, one with its files, its git object, its pull
+  tag's name reads as the commit it is at. Tags list newest added first. A file is read from
+  the tree of the commit its ref names, raw with `RAW_MEDIA_TYPE` or as base64 JSON, as a blob
+  is (`add_blob` answers git's sha).
+- **Trees.** `Repository.trees` holds each tree by its sha (the fake's own, not git's). Every
+  commit has a tree: a Git Data API commit's or a merge's own (`Commit.tree`; a merge's is the
+  base's files now with each path the head changed since their merge base set to the head's or
+  removed, the head winning where both changed it; an update-branch's the same tree), any other's its first parent's, with the files `set_file` gave at the
+  commit put on it (mode `100644`). `set_file` gives a file to the commit its ref names when it
+  is called (a branch's head then, a tag's commit or a commit's sha), so the branch, tag or
+  commit must exist first: any other ref is a `ValueError`. A branch the test gave no commits
+  names a made-up commit, which its later commits descend from only while it heads an open
+  pull, so give a branch its commits before its files. A branch only names a commit, so moving it changes no
+  commit's files. A commit with its own tree keeps it: a file given to its history afterwards
+  reads to it, and to a merge of it, as deleted.
+
+  Contents, `git/trees`, the `tree.sha` of `git/commits/{sha}` and `commits/{sha}`, merges and
+  the files a commit or pull changes all read these trees; a commit without `files` lists what
+  its tree changes from its first parent's (no patches), so a merge commit lists only what it
+  changes on the base, not a path the base already had as the head has it.
+
+  Directories' and symlinks' contents, submodules, refs other than branches, a protected branch's ref update,
+  commit signatures, an author date other than the committer's and sub-issues from another
+  repository aren't modelled.
+- **Routes.** The repository itself, pulls (open from a branch, list, read, edit, files, merge,
+  update-branch, reviews), compare, commits (a branch's, one with its files, its git object, its pull
   requests, its check runs and combined status), branches, a branch's ref and its deletion,
-  tags, file contents, blobs, check runs (created by the fake's App), workflow runs (listed or
+  tags, file contents, the Git Data API (blobs, trees, commits, a branch's ref created or
+  moved), check runs (created by the fake's App), workflow runs (listed or
   read one by one) and their reruns, a job's log (a 302 to a download the fake serves through
   `download_transport`, which `GitHubClient` takes from it), issues (list, create, read, edit,
-  events, assign and unassign), comments (list an issue's with `since`, or a repository's
-  sorted newest or oldest first, create, read, edit), labels, releases and a collaborator's
-  permission. Listings page with GitHub's next-page links, `page_size` items a
+  events, assign and unassign, sub-issues and the parent), comments (list an
+  issue's with `since`, or a repository's sorted newest or oldest first, create, read, edit),
+  labels (an issue's, and the repository's listed, read and created), releases and a
+  collaborator's permission. Listings page with GitHub's next-page links, `page_size` items a
   page at most. `listing_lag` leaves a new issue or comment out of listings until it is that
   old by `clock`, as GitHub's listings show one seconds late; a direct read finds it at once.
 - **Nothing guessed.** A route, query filter, write body field or GraphQL operation the fake
@@ -796,12 +828,22 @@ assert not fake.unanswered
   as GitHub later does: a merge commit by `login`, the old head its first parent and the base's
   head its second, becomes the pull's head and its branch's; a rerun bumps `run_attempt` and queues new
   check runs for the jobs it reruns (those it replaced are listed only with `filter=all`), which
-  `finish_run` completes. Refusals answer GitHub's status, text and order, as checked against
+  `finish_run` completes; a tree puts each entry on its `base_tree`'s files in turn (`sha: null`
+  deletes a path and everything under it); a ref moves only by fast-forward unless `force` is
+  set; `replace_parent` moves a sub-issue from its old parent. Refusals answer GitHub's status, text and order, as checked against
   GitHub, with its `documentation_url` and `status` in the body: a merge of a draft, a closed pull
   or one with conflicts (405), and one behind under `requires_up_to_date` (405; its text is
   unverified), then at a stale `sha` (409); an update-branch at a stale `expected_head_sha`, then
   of a closed or conflicting pull, then of one that isn't behind (422); a rerun of a run still
-  going, or of failed jobs when none failed (403). A collaborator's permission is set on the
+  going, or of failed jobs when none failed (403); a label whose name is taken (422
+  `already_exists`); a pull of an unknown branch (422 `invalid`), or with an open pull already,
+  no commits ahead or no common history (422 `custom`); and, each 422 without `errors`, a tree
+  with no entries, an unknown `base_tree` or entry `sha`, both `sha` and `content`, a path under
+  a file or a deletion of a path its base lacks; a commit of an unknown tree or parent; a ref
+  that exists or names an unknown commit, or a move that isn't a fast-forward; a sub-issue
+  under a pull, itself or its own sub-issue, linked already or with another parent; and a body
+  missing a required field (other than a blob's `content`). A `sub_issue_id` of no issue or of
+  a pull is 404, as is the parent of an issue without one. A collaborator's permission is set on the
   repository; anyone else's is `read` on a public repository and `none` on a private one, and a
   login that isn't a user (in `users`, a collaborator or an author) is 404. A closed pull's
   `mergeable` reads null.

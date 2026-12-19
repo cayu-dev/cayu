@@ -5760,6 +5760,7 @@
           "FakeGitHub",
           "Issue",
           "IssueEvent",
+          "Label",
           "PullRequest",
           "Release",
           "Repository",

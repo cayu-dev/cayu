@@ -1096,6 +1096,7 @@ def test_tags_are_listed_newest_added_first() -> None:
 def test_files_and_blobs_read_as_raw_bytes_or_base64() -> None:
     fake = _fake()
     blob = fake.add_blob(REPO, b"\x89PNG\x00")
+    fake.add_commit(REPO, "c1" * 20)
     fake.set_file(REPO, "docs/a.md", b"# A\n", ref="main")
     fake.set_file(REPO, "docs/a.md", b"# Old\n", ref="c1" * 20)
     gh = fake.client()
@@ -1700,3 +1701,601 @@ def test_a_call_names_the_permissions_it_was_narrowed_to() -> None:
     run(gh.get(f"/repos/{REPO}/pulls/7"))
 
     assert [call.permissions for call in fake.requests] == [{"checks": "write"}, None]
+
+
+def _file(path: str, content: str, mode: str = "100644") -> dict[str, Any]:
+    return {"path": path, "mode": mode, "content": content}
+
+
+def _post_tree(fake: FakeGitHub, entries: list[dict[str, Any]], base: str | None = None) -> Any:
+    body: dict[str, Any] = {"tree": entries}
+    if base is not None:
+        body["base_tree"] = base
+    return fake.client().post(f"/repos/{REPO}/git/trees", json=body)
+
+
+def _tree(fake: FakeGitHub, entries: list[dict[str, Any]], base: str | None = None) -> Any:
+    return run(_post_tree(fake, entries, base))
+
+
+def _refused(call: Any) -> github.GitHubError:
+    with pytest.raises(github.GitHubError) as refused:
+        run(call)
+    return refused.value
+
+
+def _read(gh: github.GitHubClient, path: str, ref: str | None = None) -> bytes:
+    query = {"ref": ref} if ref is not None else None
+    found = run(gh.get(f"/repos/{REPO}/contents/{path}", query=query))
+    return base64.b64decode(found["content"])
+
+
+def test_a_tree_overlays_its_base_and_a_null_sha_deletes_a_directory() -> None:
+    fake = _fake()
+    base = _tree(
+        fake, [_file("README.md", "hi"), _file("src/app.py", "app"), _file("src/lib/u.py", "u")]
+    )["sha"]
+    run_sh = fake.add_blob(REPO, b"#!/bin/sh")
+    overlaid = _tree(
+        fake,
+        [
+            {"path": "src", "mode": "100644", "type": "blob", "sha": None},
+            {"path": "run.sh", "mode": "100755", "type": "blob", "sha": run_sh},
+        ],
+        base,
+    )
+
+    assert [(item["path"], item["mode"]) for item in overlaid["tree"]] == [
+        ("README.md", "100644"),
+        ("run.sh", "100755"),
+    ]
+    assert _tree(fake, [_file("README.md", "hi")], base)["sha"] == base
+    both = {"path": "x", "mode": "100644", "sha": run_sh, "content": "x"}
+    absent = {"path": "src/absent.py", "mode": "100644", "sha": None}
+    for entries, on in (
+        ([both], base),
+        ([absent], base),
+        ([_file("README.md/x", "x")], base),
+        ([], base),
+        ([_file("x", "x")], "f" * 40),
+    ):
+        assert _refused(_post_tree(fake, entries, on)).status == 422
+    as_object = {"tree": [_file("x", "x")], "base_tree": {"sha": base}}
+    assert _refused(fake.client().post(f"/repos/{REPO}/git/trees", json=as_object)).status == 422
+    assert not fake.unanswered
+
+
+def test_a_tree_lists_its_top_level_or_everything_in_gits_order() -> None:
+    fake = _fake()
+    tree = _tree(
+        fake, [_file("a.txt", "1"), _file("a/b.txt", "22"), _file("link", "a.txt", "120000")]
+    )
+    gh = fake.client()
+
+    top = run(gh.get(f"/repos/{REPO}/git/trees/{tree['sha']}"))
+    every = run(gh.get(f"/repos/{REPO}/git/trees/{tree['sha']}", query={"recursive": "0"}))
+    directory = every["tree"][1]
+
+    assert [(item["path"], item["type"]) for item in top["tree"]] == [
+        ("a.txt", "blob"),
+        ("a", "tree"),
+        ("link", "blob"),
+    ]
+    assert [(item["path"], item["mode"], item.get("size")) for item in every["tree"]] == [
+        ("a.txt", "100644", 1),
+        ("a", "040000", None),
+        ("a/b.txt", "100644", 2),
+        ("link", "120000", 5),
+    ]
+    assert [
+        item["path"] for item in run(gh.get(f"/repos/{REPO}/git/trees/{directory['sha']}"))["tree"]
+    ] == ["b.txt"]
+    with pytest.raises(github.GitHubNotFound):
+        run(gh.get(f"/repos/{REPO}/git/trees/{'0' * 40}"))
+
+
+def test_a_commit_needs_a_tree_and_parents_the_fake_has() -> None:
+    fake = _fake()
+    tree = _tree(fake, [_file("a", "a")])["sha"]
+    gh = fake.client()
+
+    def commit(**body: Any) -> Any:
+        return gh.post(f"/repos/{REPO}/git/commits", json={"message": "m", **body})
+
+    assert _refused(commit(tree="0" * 40)).status == 422
+    assert _refused(commit(tree=tree, parents=["0" * 40])).status == 422
+    assert _refused(commit(tree=tree, parents=[tree])).status == 422
+    with pytest.raises(NotImplementedError, match="signature"):
+        run(commit(tree=tree, signature="-----BEGIN PGP SIGNATURE-----"))
+    made = run(commit(tree=tree, author={"name": "Ana", "email": "ana@example.com"}))
+    read = run(gh.get(f"/repos/{REPO}/git/commits/{made['sha']}"))
+
+    assert (read["tree"]["sha"], read["parents"]) == (tree, [])
+    assert (read["author"]["name"], read["committer"]["name"]) == ("Ana", "Ana")
+    assert len(fake.unanswered) == 1
+
+
+def test_a_ref_is_created_once_and_moves_only_by_fast_forward_unless_forced() -> None:
+    fake = _fake()
+    fake.add_branch(REPO, "main", ["c2", "c1"])
+    fake.add_commit(REPO, "c3", parents=["c1"])
+    gh = fake.client()
+
+    def create(ref: str, sha: str) -> Any:
+        return gh.post(f"/repos/{REPO}/git/refs", json={"ref": ref, "sha": sha})
+
+    def move(branch: str, sha: str, **body: Any) -> Any:
+        return gh.patch(f"/repos/{REPO}/git/refs/heads/{branch}", json={"sha": sha, **body})
+
+    run(create("refs/heads/fix", "c1"))
+    for refused in (("refs/heads/fix", "c1"), ("refs/heads/other", "0" * 40), ("heads/y", "c1")):
+        assert _refused(create(*refused)).status == 422
+    assert run(gh.get(f"/repos/{REPO}/git/ref/heads/fix"))["object"]["sha"] == "c1"
+    run(move("fix", "c3"))
+    assert fake.repository(REPO).branches["fix"].commits == ["c3", "c1"]
+    assert _refused(move("fix", "c2")).status == 422
+    assert _refused(move("absent", "c2")).status == 422
+    run(move("fix", "c2", force=True))
+
+    assert fake.repository(REPO).branches["fix"].commits == ["c2"]
+    assert run(gh.get(f"/repos/{REPO}/compare/main...fix"))["status"] == "identical"
+
+
+def test_a_pull_is_refused_when_one_exists_or_it_has_no_commits() -> None:
+    fake = _fake()
+    fake.add_branch(REPO, "main", ["c1"])
+    fake.add_branch(REPO, "fix", ["c2", "c1"])
+    fake.add_branch(REPO, "level", ["c1"])
+    gh = fake.client()
+
+    def open_pull(head: str, base: str = "main") -> Any:
+        return gh.post(f"/repos/{REPO}/pulls", json={"title": "t", "head": head, "base": base})
+
+    opened = run(open_pull("acme:fix"))
+    duplicate = _refused(open_pull("fix"))
+    empty = _refused(open_pull("level"))
+    unknown = _refused(open_pull("absent"))
+
+    assert (opened["head"]["ref"], opened["head"]["sha"], opened["user"]["login"]) == (
+        "fix",
+        "c2",
+        BOT,
+    )
+    assert (duplicate.status, duplicate.codes) == (422, ("custom",))
+    assert (empty.status, empty.codes) == (422, ("custom",))
+    assert (unknown.status, unknown.codes) == (422, ("invalid",))
+    with pytest.raises(NotImplementedError, match="fork"):
+        run(open_pull("someone:fix"))
+    fake.add_pull(REPO, 9, head_ref="pushed", head_sha="c3", base="other")
+    fake.add_commit(REPO, "c3", parents=["c1"])
+    assert run(open_pull("pushed"))["head"]["sha"] == "c3"
+
+
+def test_a_label_is_read_created_once_and_matched_ignoring_case() -> None:
+    fake = _fake()
+    gh = fake.client()
+
+    with pytest.raises(github.GitHubNotFound):
+        run(gh.get(f"/repos/{REPO}/labels/bug"))
+    created = run(gh.post(f"/repos/{REPO}/labels", json={"name": "bug", "color": "d73a4a"}))
+    taken = _refused(gh.post(f"/repos/{REPO}/labels", json={"name": "BUG"}))
+    fake.add_issue(REPO, 1, labels=["Bug", "triage"])
+
+    assert run(gh.get(f"/repos/{REPO}/labels/BUG")) == created
+    assert (taken.status, taken.codes) == (422, ("already_exists",))
+    assert [label["name"] for label in run(gh.get(f"/repos/{REPO}/labels"))] == ["bug", "triage"]
+    assert run(gh.get(f"/repos/{REPO}/issues/1"))["labels"][0] == created
+    with pytest.raises(ValueError, match="already"):
+        fake.add_label(REPO, "Triage")
+    bad = _refused(gh.post(f"/repos/{REPO}/labels", json={"name": "x", "color": "#zz"}))
+    assert (bad.status, bad.codes) == (422, ("invalid",))
+    run(gh.delete(f"/repos/{REPO}/issues/1/labels/BUG"))
+    assert fake.repository(REPO).issues[1].labels == ["triage"]
+    filed = run(
+        github.file_issue_once(gh, REPO, "t", "b", github.Marker("m"), login=BOT, labels=["BUG"])
+    )
+    assert filed.labelled
+    listed = run(gh.list(f"/repos/{REPO}/issues", query={"labels": "BUG"})).items
+    assert [issue["number"] for issue in listed] == [filed.number]
+
+
+def _main_with_files() -> tuple[FakeGitHub, github.GitHubClient]:
+    fake = _fake()
+    fake.add_branch(REPO, "main", ["c1"])
+    fake.add_commit(REPO, "c1", message="Initial")
+    for path, content in (("README.md", b"hello"), ("old.txt", b"old"), ("keep.txt", b"keep")):
+        fake.set_file(REPO, path, content, ref="main")
+    return fake, fake.client()
+
+
+def _change_pull(
+    fake: FakeGitHub, gh: github.GitHubClient, entries: list[dict[str, Any]], base: str
+) -> tuple[Any, Any]:
+    """A commit on ``c1`` of ``entries`` put on ``base``, its branch ``change``, and its pull."""
+
+    tree = _tree(fake, entries, base)["sha"]
+    commit = run(
+        gh.post(
+            f"/repos/{REPO}/git/commits",
+            json={"message": "Change", "tree": tree, "parents": ["c1"]},
+        )
+    )
+    run(gh.post(f"/repos/{REPO}/git/refs", json={"ref": "refs/heads/change", "sha": commit["sha"]}))
+    pull = run(
+        gh.post(f"/repos/{REPO}/pulls", json={"title": "Change", "head": "change", "base": "main"})
+    )
+    return commit, pull
+
+
+def test_a_change_set_becomes_a_pull_through_the_git_data_api() -> None:
+    fake, gh = _main_with_files()
+
+    base = run(gh.get(f"/repos/{REPO}/git/commits/c1"))["tree"]["sha"]
+    encoded = base64.b64encode(b"\x00binary").decode()
+    blob = run(gh.post(f"/repos/{REPO}/git/blobs", json={"content": encoded, "encoding": "base64"}))
+    commit, pull = _change_pull(
+        fake,
+        gh,
+        [
+            _file("README.md", "hello, world"),
+            {"path": "data.bin", "mode": "100644", "sha": blob["sha"]},
+            {"path": "old.txt", "mode": "100644", "sha": None},
+        ],
+        base,
+    )
+
+    assert [_read(gh, path, "change") for path in ("README.md", "keep.txt", "data.bin")] == [
+        b"hello, world",
+        b"keep",
+        b"\x00binary",
+    ]
+    with pytest.raises(github.GitHubNotFound):
+        _read(gh, "old.txt", "change")
+    compared = run(gh.get(f"/repos/{REPO}/compare/main...change"))
+    assert (compared["ahead_by"], [c["sha"] for c in compared["commits"]]) == (1, [commit["sha"]])
+    assert pull["head"]["sha"] == commit["sha"]
+    assert _read(gh, "old.txt") == b"old"
+    run(gh.patch(f"/repos/{REPO}/git/refs/heads/main", json={"sha": commit["sha"]}))
+    assert run(gh.get(f"/repos/{REPO}/git/commits/c1"))["tree"]["sha"] == base
+    assert not fake.unanswered
+
+
+def test_a_merged_git_data_pull_lands_its_files_on_a_base_that_moved() -> None:
+    fake, gh = _main_with_files()
+
+    base = run(gh.get(f"/repos/{REPO}/commits/main"))["commit"]["tree"]["sha"]
+    deleted = {"path": "old.txt", "mode": "100644", "sha": None}
+    _, pull = _change_pull(fake, gh, [_file("README.md", "hello, world"), deleted], base)
+    fake.add_commit(REPO, "c2", parents=["c1"], branch="main")
+    fake.set_file(REPO, "new.txt", b"new", ref="main")
+    run(gh.put(f"/repos/{REPO}/pulls/{pull['number']}/merge", json={}))
+
+    listed = run(gh.get(f"/repos/{REPO}/git/trees/main"))
+    assert [item["path"] for item in listed["tree"]] == ["README.md", "keep.txt", "new.txt"]
+    assert _read(gh, "README.md") == b"hello, world"
+    fake.add_commit(REPO, "c3", branch="main")
+    fake.set_file(REPO, "later.txt", b"later", ref="main")
+    listed = run(gh.get(f"/repos/{REPO}/git/trees/c3"))
+    assert [item["path"] for item in listed["tree"]] == [
+        "README.md",
+        "keep.txt",
+        "later.txt",
+        "new.txt",
+    ]
+    for ref in ("c3", "main"):
+        assert _read(gh, "README.md", ref) == b"hello, world"
+    with pytest.raises(ValueError, match="no tree"):
+        fake.add_commit(REPO, "c4", tree="0" * 40)
+    assert not fake.unanswered
+
+
+def _changed(gh: github.GitHubClient, path: str) -> list[tuple[str, str]]:
+    found = run(gh.list(path, item_key="files" if "/commits/" in path else None)).items
+    return [(item["filename"], item["status"]) for item in found]
+
+
+def test_a_git_data_pull_lists_what_its_head_changes_after_a_push() -> None:
+    fake, gh = _main_with_files()
+
+    base = run(gh.get(f"/repos/{REPO}/git/commits/c1"))["tree"]["sha"]
+    deleted = {"path": "old.txt", "mode": "100644", "sha": None}
+    entries = [_file("README.md", "hello, world"), _file("new.txt", "new"), deleted]
+    commit, pull = _change_pull(fake, gh, entries, base)
+    made = [("README.md", "modified"), ("new.txt", "added"), ("old.txt", "removed")]
+    assert _changed(gh, f"/repos/{REPO}/commits/{commit['sha']}") == made
+    removed = run(gh.list(f"/repos/{REPO}/pulls/{pull['number']}/files")).items[2]
+    assert removed["sha"] == fake.add_blob(REPO, b"old")
+
+    fake.add_commit(REPO, "c2", branch="change")
+    fake.set_file(REPO, "pushed.txt", b"pushed", ref="change")
+
+    assert _changed(gh, f"/repos/{REPO}/commits/c2") == [("pushed.txt", "added")]
+    assert _changed(gh, f"/repos/{REPO}/pulls/{pull['number']}/files") == sorted(
+        [*made, ("pushed.txt", "added")]
+    )
+    run(gh.put(f"/repos/{REPO}/pulls/{pull['number']}/merge", json={}))
+    assert [_read(gh, path) for path in ("README.md", "new.txt", "pushed.txt")] == [
+        b"hello, world",
+        b"new",
+        b"pushed",
+    ]
+    with pytest.raises(github.GitHubNotFound):
+        _read(gh, "old.txt")
+    assert len(_changed(gh, f"/repos/{REPO}/pulls/{pull['number']}/files")) == 4
+    assert not fake.unanswered
+
+
+def test_a_branch_moved_between_seeded_commits_reads_its_new_commits_files() -> None:
+    fake = _fake()
+    fake.add_branch(REPO, "main", ["a" * 40])
+    fake.add_commit(REPO, "a" * 40)
+    fake.add_commit(REPO, "b" * 40, parents=["a" * 40])
+    fake.set_file(REPO, "x.txt", b"old", ref="main")
+    fake.set_file(REPO, "y.txt", b"kept", ref="main")
+    fake.set_file(REPO, "x.txt", b"new", ref="b" * 40)
+    gh = fake.client()
+
+    run(gh.patch(f"/repos/{REPO}/git/refs/heads/main", json={"sha": "b" * 40}))
+
+    assert [_read(gh, "x.txt", ref) for ref in ("main", "b" * 40, "a" * 40)] == [
+        b"new",
+        b"new",
+        b"old",
+    ]
+    assert _read(gh, "y.txt") == b"kept"
+    listed = run(gh.get(f"/repos/{REPO}/git/trees/{'a' * 40}"))["tree"]
+    assert [(item["path"], item["sha"]) for item in listed] == [
+        ("x.txt", fake.add_blob(REPO, b"old")),
+        ("y.txt", fake.add_blob(REPO, b"kept")),
+    ]
+    run(gh.patch(f"/repos/{REPO}/git/refs/heads/main", json={"sha": "a" * 40, "force": True}))
+    assert _read(gh, "x.txt") == b"old"
+
+
+def test_set_file_needs_a_branch_tag_or_commit_that_exists() -> None:
+    fake = _fake()
+    for ref in ("feature", "v1", "c1" * 20):
+        with pytest.raises(ValueError, match=f"no branch, tag or commit {ref} to set a.txt at"):
+            fake.set_file(REPO, "a.txt", b"early", ref=ref)
+    assert fake.repository(REPO).contents == {}
+
+
+def test_files_given_at_a_branch_tag_or_commit_stay_with_that_commit() -> None:
+    fake = _fake()
+    gh = fake.client()
+    fake.add_branch(REPO, "feature", ["c1"])
+    fake.add_commit(REPO, "c1")
+    fake.add_commit(REPO, "c2", parents=["c1"])
+    fake.add_tag(REPO, "v1", "c2")
+    fake.set_file(REPO, "a.txt", b"feature", ref="feature")
+    fake.set_file(REPO, "b.txt", b"tagged", ref="v1")
+
+    fake.add_commit(REPO, "c3", branch="feature")
+    fake.add_branch(REPO, "feature", ["c2", "c1"])
+
+    assert [_read(gh, "a.txt", ref) for ref in ("c1", "c3", "feature")] == [b"feature"] * 3
+    assert _read(gh, "b.txt", "v1") == b"tagged"
+    with pytest.raises(github.GitHubNotFound):
+        _read(gh, "b.txt", "c3")
+
+
+def test_an_updated_git_data_pull_holds_both_sides_and_merges_them() -> None:
+
+    fake, gh = _main_with_files()
+
+    base = run(gh.get(f"/repos/{REPO}/git/commits/c1"))["tree"]["sha"]
+    entries = [_file("feature.txt", "feature"), _file("README.md", "head")]
+    _, pull = _change_pull(fake, gh, entries, base)
+    fake.add_commit(REPO, "c2", branch="main")
+    fake.set_file(REPO, "base.txt", b"base", ref="main")
+    fake.set_file(REPO, "README.md", b"base", ref="main")
+    run(gh.put(f"/repos/{REPO}/pulls/{pull['number']}/update-branch", json={}))
+    updated = fake.finish_update(REPO, pull["number"]).sha
+    assert _read(gh, "README.md", updated) == b"head"
+
+    listed = run(gh.get(f"/repos/{REPO}/git/trees/{updated}"))["tree"]
+    assert {"base.txt", "feature.txt"} <= {item["path"] for item in listed}
+    assert _changed(gh, f"/repos/{REPO}/commits/{updated}") == [("base.txt", "added")]
+    run(gh.put(f"/repos/{REPO}/pulls/{pull['number']}/merge", json={}))
+    assert [_read(gh, path) for path in ("base.txt", "feature.txt")] == [b"base", b"feature"]
+    assert not fake.unanswered
+
+
+def test_a_merge_commit_lists_only_what_it_changes_on_the_base() -> None:
+    fake, gh = _main_with_files()
+
+    base = run(gh.get(f"/repos/{REPO}/git/commits/c1"))["tree"]["sha"]
+    entries = [_file("shared.txt", "same"), _file("feature.txt", "f"), _file("README.md", "head")]
+    _, pull = _change_pull(fake, gh, entries, base)
+    fake.add_commit(REPO, "c2", branch="main")
+    fake.set_file(REPO, "shared.txt", b"same", ref="main")
+    fake.set_file(REPO, "README.md", b"base", ref="main")
+    pulled = f"/repos/{REPO}/pulls/{pull['number']}/files"
+    listed = [("README.md", "modified"), ("feature.txt", "added"), ("shared.txt", "added")]
+    assert _changed(gh, pulled) == listed
+
+    merged = run(gh.put(f"/repos/{REPO}/pulls/{pull['number']}/merge", json={}))["sha"]
+
+    landed = [("README.md", "modified"), ("feature.txt", "added")]
+    assert _changed(gh, f"/repos/{REPO}/commits/{merged}") == landed
+    assert [_read(gh, path) for path in ("README.md", "feature.txt", "shared.txt")] == [
+        b"head",
+        b"f",
+        b"same",
+    ]
+    assert _changed(gh, pulled) == listed
+    assert not fake.unanswered
+
+
+def test_files_given_at_a_pulls_branches_before_they_have_commits_stay_readable() -> None:
+    fake = _fake()
+    fake.add_pull(REPO, 7, head_ref="feature", head_sha="c1", base="dev")
+    fake.set_file(REPO, "x.txt", b"head", ref="feature")
+    fake.set_file(REPO, "y.txt", b"base", ref="dev")
+    gh = fake.client()
+
+    assert [_read(gh, "x.txt", ref) for ref in ("feature", "c1")] == [b"head", b"head"]
+    assert _read(gh, "y.txt", "dev") == b"base"
+    listed = run(gh.get(f"/repos/{REPO}/git/trees/c1"))["tree"]
+    assert [item["path"] for item in listed] == ["x.txt"]
+
+
+def test_creating_a_ref_never_moves_files_given_elsewhere_onto_its_commit() -> None:
+    fake, gh = _main_with_files()
+    pull = fake.add_pull(REPO, 7, head_ref="topic")
+    fake.set_file(REPO, "abandoned.txt", b"gone", ref=pull.head_sha)
+    run(gh.patch(f"/repos/{REPO}/pulls/7", json={"state": "closed"}))
+    run(gh.delete(f"/repos/{REPO}/git/refs/heads/topic"))
+
+    run(gh.post(f"/repos/{REPO}/git/refs", json={"ref": "refs/heads/topic", "sha": "c1"}))
+    fake.add_branch(REPO, "topic", ["c1"])
+
+    listed = run(gh.get(f"/repos/{REPO}/git/trees/c1"))["tree"]
+    assert [item["path"] for item in listed] == ["README.md", "keep.txt", "old.txt"]
+    assert _read(gh, "abandoned.txt", pull.head_sha) == b"gone"
+
+
+def test_files_given_at_an_open_pulls_branch_reach_the_commits_pushed_on_it() -> None:
+    fake, gh = _main_with_files()
+    fake.add_pull(REPO, 7, head_ref="topic", state="closed")
+    fake.add_pull(REPO, 8, head_ref="topic")
+    fake.add_tag(REPO, "topic", "c1")
+    fake.set_file(REPO, "a.txt", b"topic", ref="topic")
+    assert _read(gh, "a.txt", "topic") == b"topic"
+
+    fake.add_commit(REPO, "t1", branch="topic")
+
+    assert _read(gh, "a.txt", "t1") == b"topic"
+    assert "a.txt" not in {
+        item["path"] for item in run(gh.get(f"/repos/{REPO}/git/trees/c1"))["tree"]
+    }
+
+
+def test_reads_hash_no_file_given_by_set_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake, gh = _main_with_files()
+    fake.add_commit(REPO, "c2", branch="main")
+    hashed: list[bytes] = []
+    blob_sha = testing._blob_sha
+    monkeypatch.setattr(
+        testing, "_blob_sha", lambda content: hashed.append(content) or blob_sha(content)
+    )
+
+    assert [_read(gh, "README.md", ref) for ref in ("c1", "c2")] == [b"hello", b"hello"]
+    assert hashed == []
+
+
+def test_a_pull_is_diffed_and_merged_against_its_base_branch_only() -> None:
+    fake = _fake()
+    fake.add_commit(REPO, "a" * 40)
+    fake.add_commit(REPO, "b" * 40, parents=["a" * 40])
+    fake.set_file(REPO, "new.txt", b"new", ref="b" * 40)
+    fake.add_pull(REPO, 7, base_sha="a" * 40, head_sha="b" * 40)
+    gh = fake.client()
+
+    with pytest.raises(NotImplementedError, match="add_branch"):
+        run(gh.list(f"/repos/{REPO}/pulls/7/files"))
+    with pytest.raises(NotImplementedError, match="add_branch"):
+        run(gh.put(f"/repos/{REPO}/pulls/7/merge", json={}))
+
+    fake.add_pull(REPO, 8, head_repository="ana/widgets")
+    with pytest.raises(NotImplementedError, match="fork"):
+        run(gh.list(f"/repos/{REPO}/pulls/8/files"))
+
+    fake.add_branch(REPO, "main", ["a" * 40])
+    assert _changed(gh, f"/repos/{REPO}/pulls/7/files") == [("new.txt", "added")]
+    merged = run(gh.put(f"/repos/{REPO}/pulls/7/merge", json={}))["sha"]
+    assert _changed(gh, f"/repos/{REPO}/commits/{merged}") == [("new.txt", "added")]
+    assert _read(gh, "new.txt") == b"new"
+
+
+def test_an_issue_is_filed_and_linked_under_a_tracker_then_moved() -> None:
+
+    fake = _fake()
+    first, second = fake.add_issue(REPO, 1, title="A"), fake.add_issue(REPO, 2, title="B")
+    gh = fake.client()
+
+    written = run(
+        github.file_issue_once(gh, REPO, "Child", "Found.", github.Marker("child"), login=BOT)
+    )
+    filed = run(gh.get(f"/repos/{REPO}/issues/{written.number}"))
+    assert written.id == filed["id"]
+    link = {"sub_issue_id": written.id}
+    linked = run(gh.post(f"/repos/{REPO}/issues/1/sub_issues", json=link))
+    parent = run(gh.get(f"/repos/{REPO}/issues/{filed['number']}/parent"))
+    children = run(gh.get(f"/repos/{REPO}/issues/1/sub_issues"))
+    refused = _refused(gh.post(f"/repos/{REPO}/issues/2/sub_issues", json=link))
+    run(gh.post(f"/repos/{REPO}/issues/2/sub_issues", json={**link, "replace_parent": True}))
+
+    assert (linked["number"], linked["sub_issues_summary"]["total"]) == (1, 1)
+    assert parent["id"] == first.id
+    assert [child["number"] for child in children] == [filed["number"]]
+    assert refused.status == 422
+    assert (first.sub_issues, second.sub_issues) == ([], [filed["id"]])
+    assert run(gh.get(f"/repos/{REPO}/issues/1/sub_issues")) == []
+    with pytest.raises(github.GitHubNotFound):
+        run(gh.get(f"/repos/{REPO}/issues/1/parent"))
+    assert not fake.unanswered
+
+
+def test_an_issue_answers_its_ids_and_a_sub_issue_link_is_refused_as_github_refuses_it() -> None:
+    fake = _fake()
+    tracker, child = fake.add_issue(REPO, 1), fake.add_issue(REPO, 2)
+    tracker.sub_issues.append(child.id)
+    pull = fake.add_pull(REPO, 3)
+    gh = fake.client()
+
+    def link(parent: int, wanted: int) -> Any:
+        return gh.post(f"/repos/{REPO}/issues/{parent}/sub_issues", json={"sub_issue_id": wanted})
+
+    read, pulled = run(gh.get(f"/repos/{REPO}/issues/1")), run(gh.get(f"/repos/{REPO}/pulls/3"))
+    assert (read["id"], read["sub_issues_summary"]["total"]) == (tracker.id, 1)
+    assert pulled["id"] == pull.id != tracker.id
+    assert read["node_id"].startswith("I_") and pulled["node_id"].startswith("PR_")
+    with pytest.raises(ValueError, match="taken"):
+        fake.add_issue(REPO, 4, id=tracker.id)
+    for parent, wanted in ((1, tracker.id), (1, child.id), (2, tracker.id), (3, child.id)):
+        refused = _refused(link(parent, wanted))
+        assert (refused.status, refused.codes) == (422, ())
+    for parent, wanted in ((1, pull.id), (1, 1)):
+        with pytest.raises(github.GitHubNotFound):
+            run(link(parent, wanted))
+    with pytest.raises(github.GitHubNotFound, match="No parent issue found"):
+        run(gh.get(f"/repos/{REPO}/issues/1/parent"))
+    assert (tracker.sub_issues, child.sub_issues) == ([child.id], [])
+
+
+def test_git_data_writes_the_fake_doesnt_model_are_unanswered() -> None:
+    fake = _fake()
+    fake.add_branch(REPO, "main", ["c1"], protected=True)
+    fake.add_repository("acme/other")
+    elsewhere = fake.add_issue("acme/other", 1)
+    fake.add_issue(REPO, 1)
+    tree = _tree(fake, [_file("src/a.py", "a")])["sha"]
+    gh = fake.client()
+    commit = run(
+        gh.post(f"/repos/{REPO}/git/commits", json={"message": "m", "tree": tree, "parents": []})
+    )
+    run(gh.post(f"/repos/{REPO}/git/refs", json={"ref": "refs/heads/x", "sha": commit["sha"]}))
+    late = {"name": "a", "email": "a@x", "date": "2026-01-01T00:00:00Z"}
+    calls = [
+        gh.patch(f"/repos/{REPO}/git/refs/heads/main", json={"sha": "c1"}),
+        gh.post(f"/repos/{REPO}/git/refs", json={"ref": "refs/notes/x", "sha": "c1"}),
+        gh.post(
+            f"/repos/{REPO}/git/commits",
+            json={
+                "message": "m",
+                "tree": tree,
+                "author": late,
+                "committer": {**late, "date": "2026-02-01T00:00:00Z"},
+            },
+        ),
+        gh.get(f"/repos/{REPO}/contents/src", query={"ref": "x"}),
+        gh.post(f"/repos/{REPO}/issues/1/sub_issues", json={"sub_issue_id": elsewhere.id}),
+        gh.post(f"/repos/{REPO}/git/blobs", json={"content": "x", "encoding": "latin-1"}),
+    ]
+
+    for call in calls:
+        with pytest.raises(NotImplementedError):
+            run(call)
+
+    assert len(fake.unanswered) == len(calls)
