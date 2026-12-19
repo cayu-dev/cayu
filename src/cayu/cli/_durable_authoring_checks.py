@@ -7,6 +7,7 @@ import re
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
+from cayu.cli._python_source import source_recursion_diagnostic
 from cayu.cli._task_retry_checks import imported_names, module_names
 from cayu.cli._task_retry_checks import qualified_name as _qualified
 from cayu.runtime.checks import DiagnosticSeverity, ProjectDiagnostic
@@ -34,36 +35,42 @@ def durable_authoring_diagnostics(
             continue
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, SyntaxError, RecursionError):
-            continue
-        location = path.relative_to(root).as_posix()
-        imports, bindings = module_names(tree)
-        findings.extend(
-            _self_approval(f"{location}:{line}") for line in _self_approving_actors(tree, bindings)
-        )
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, (ast.With, ast.AsyncWith))
-                and any(
-                    isinstance(item.context_expr, ast.Call)
-                    and _qualified(item.context_expr.func, imports) in _TIMEOUTS
-                    for item in node.items
-                )
-                and any(_is_run_call(call, imports) for call in _calls(node.body))
-            ):
-                findings.append(_run_timeout(f"{location}:{node.lineno}"))
-            if not isinstance(node, ast.Call):
-                continue
-            name = _qualified(node.func, imports)
-            keywords = {item.arg: item.value for item in node.keywords}
-            if name == "asyncio.wait_for":
-                awaited = node.args[0] if node.args else keywords.get("fut")
-                if awaited is not None and any(
-                    _is_run_call(call, imports) for call in _calls([awaited])
+            location = path.relative_to(root).as_posix()
+            file_findings: list[ProjectDiagnostic] = []
+            imports, bindings = module_names(tree)
+            file_findings.extend(
+                _self_approval(f"{location}:{line}")
+                for line in _self_approving_actors(tree, bindings)
+            )
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, (ast.With, ast.AsyncWith))
+                    and any(
+                        isinstance(item.context_expr, ast.Call)
+                        and _qualified(item.context_expr.func, imports) in _TIMEOUTS
+                        for item in node.items
+                    )
+                    and any(_is_run_call(call, imports) for call in _calls(node.body))
                 ):
-                    findings.append(_run_timeout(f"{location}:{node.lineno}"))
-            elif name.startswith("cayu.") and _is_true(keywords.get("allow_unpriced")):
-                findings.append(_unpriced(f"{location}:{node.lineno}"))
+                    file_findings.append(_run_timeout(f"{location}:{node.lineno}"))
+                if not isinstance(node, ast.Call):
+                    continue
+                name = _qualified(node.func, imports)
+                keywords = {item.arg: item.value for item in node.keywords}
+                if name == "asyncio.wait_for":
+                    awaited = node.args[0] if node.args else keywords.get("fut")
+                    if awaited is not None and any(
+                        _is_run_call(call, imports) for call in _calls([awaited])
+                    ):
+                        file_findings.append(_run_timeout(f"{location}:{node.lineno}"))
+                elif name.startswith("cayu.") and _is_true(keywords.get("allow_unpriced")):
+                    file_findings.append(_unpriced(f"{location}:{node.lineno}"))
+        except (OSError, UnicodeError, SyntaxError):
+            continue
+        except RecursionError:
+            findings.append(source_recursion_diagnostic(path.relative_to(root).as_posix()))
+            continue
+        findings.extend(file_findings)
     return tuple(findings)
 
 

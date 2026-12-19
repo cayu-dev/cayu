@@ -109,10 +109,12 @@ def lent_memory_key_diagnostic(*, deploy: bool, command: str = "cayu check") -> 
     )
 
 
-def uses_tool_argument_review(root: Path) -> str | None:
-    """The first project module that imports ToolArgumentReview, as a relative path."""
+def tool_argument_review_check(root: Path) -> tuple[str | None, tuple[str, ...]]:
+    """Scan project source for ToolArgumentReview imports, naming files that hit RecursionError."""
 
     scanned = 0
+    found: str | None = None
+    unreadable: list[str] = []
     for path in sorted(root.rglob("*.py")):
         relative = path.relative_to(root)
         if any(
@@ -121,7 +123,7 @@ def uses_tool_argument_review(root: Path) -> str | None:
             continue
         scanned += 1
         if scanned > _MAX_SCANNED_FILES:
-            return None
+            break
         try:
             source = path.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
@@ -132,14 +134,25 @@ def uses_tool_argument_review(root: Path) -> str | None:
             tree = ast.parse(source)
         except SyntaxError:
             continue
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.ImportFrom)
-                and (node.module or "").split(".")[0] == "cayu"
-                and any(alias.name == "ToolArgumentReview" for alias in node.names)
-            ):
-                return relative.as_posix()
-    return None
+        except RecursionError:
+            unreadable.append(relative.as_posix())
+            continue
+        if found is None:
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.ImportFrom)
+                    and (node.module or "").split(".")[0] == "cayu"
+                    and any(alias.name == "ToolArgumentReview" for alias in node.names)
+                ):
+                    found = relative.as_posix()
+                    break
+    return found, tuple(unreadable)
+
+
+def uses_tool_argument_review(root: Path) -> str | None:
+    """The first project module that imports ToolArgumentReview, as a relative path."""
+
+    return tool_argument_review_check(root)[0]
 
 
 def review_without_keyring_diagnostic(module: str) -> ProjectDiagnostic:

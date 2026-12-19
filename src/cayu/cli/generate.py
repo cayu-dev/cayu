@@ -37,6 +37,7 @@ from cayu.cli._generator_transaction import (
     validate_generator_transaction_collection_bounds,
 )
 from cayu.cli._output import output_destination
+from cayu.cli._python_source import source_recursion_message
 from cayu.cli.project import ProjectError, resolve_project
 from cayu.cli.scaffold import (
     GENERATED_AGENT_CONFIG_END,
@@ -268,7 +269,12 @@ def plan_service_context() -> ServiceContextMigrationPlan:
     source = service_path.read_text(encoding="utf-8")
     try:
         updated = _service_context_migration_source(source)
-    except (SyntaxError, ValueError) as exc:
+    except (SyntaxError, ValueError, RecursionError) as exc:
+        reason = (
+            source_recursion_message("service.py", command="cayu generate")
+            if isinstance(exc, RecursionError)
+            else str(exc)
+        )
         return ServiceContextMigrationPlan(
             status="manual_action_required",
             edits=(),
@@ -277,7 +283,7 @@ def plan_service_context() -> ServiceContextMigrationPlan:
                 {
                     "path": "service.py",
                     "operation": "update_region",
-                    "reason": str(exc),
+                    "reason": reason,
                 },
             ),
             verification_commands=verification,
@@ -411,7 +417,7 @@ def _service_context_migration_source(source: str) -> str:
 def _service_context_contract_present(source: str) -> bool:
     try:
         tree = ast.parse(source, filename="service.py")
-    except SyntaxError:
+    except (SyntaxError, RecursionError):
         return False
     imported = any(
         isinstance(node, ast.ImportFrom)
@@ -1005,6 +1011,18 @@ def _inspect_registered_agents(
     """Inspect registered specialist identities without importing or executing project code."""
 
     try:
+        return _inspect_registered_agents_parsed(root, app_source, source_path=source_path)
+    except RecursionError as exc:
+        raise ValueError(source_recursion_message(source_path, command="cayu generate")) from exc
+
+
+def _inspect_registered_agents_parsed(
+    root: Path,
+    app_source: str,
+    *,
+    source_path: str = "app.py",
+) -> _AgentRegistrationInspection:
+    try:
         app_tree = ast.parse(app_source, filename=source_path)
     except SyntaxError as exc:
         raise ValueError(
@@ -1141,29 +1159,30 @@ def _coding_app_wiring_precondition(root: Path) -> GeneratorPrecondition | None:
         return None
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=relative)
+        expected_imports = {
+            "AGENT": ("agents.agent", "AGENT"),
+            "build_coding_app": ("operations.coding", "build_coding_app"),
+            PROVIDER_OVERRIDE_AGENT_HELPER: (
+                "agents.registration",
+                PROVIDER_OVERRIDE_AGENT_HELPER,
+            ),
+            "REVIEWER": ("agents.reviewer", "REVIEWER"),
+        }
+        for local_name, (module, symbol) in expected_imports.items():
+            if _module_binding_count(tree, local_name) != 1 or not any(
+                isinstance(node, ast.ImportFrom)
+                and node.module == module
+                and any(
+                    imported.name == symbol and (imported.asname or imported.name) == local_name
+                    for imported in node.names
+                )
+                for node in tree.body
+            ):
+                return None
     except (OSError, UnicodeError, SyntaxError):
         return None
-
-    expected_imports = {
-        "AGENT": ("agents.agent", "AGENT"),
-        "build_coding_app": ("operations.coding", "build_coding_app"),
-        PROVIDER_OVERRIDE_AGENT_HELPER: (
-            "agents.registration",
-            PROVIDER_OVERRIDE_AGENT_HELPER,
-        ),
-        "REVIEWER": ("agents.reviewer", "REVIEWER"),
-    }
-    for local_name, (module, symbol) in expected_imports.items():
-        if _module_binding_count(tree, local_name) != 1 or not any(
-            isinstance(node, ast.ImportFrom)
-            and node.module == module
-            and any(
-                imported.name == symbol and (imported.asname or imported.name) == local_name
-                for imported in node.names
-            )
-            for node in tree.body
-        ):
-            return None
+    except RecursionError as exc:
+        raise ValueError(source_recursion_message(relative, command="cayu generate")) from exc
     factories = [
         node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "build_app"
     ]
@@ -1214,15 +1233,17 @@ def _coding_registration_helper_is_canonical(root: Path) -> bool:
         return False
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=relative)
+        helpers = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == PROVIDER_OVERRIDE_AGENT_HELPER
+        ]
+        if len(helpers) != 1 or _module_binding_count(tree, PROVIDER_OVERRIDE_AGENT_HELPER) != 1:
+            return False
     except (OSError, UnicodeError, SyntaxError):
         return False
-    helpers = [
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == PROVIDER_OVERRIDE_AGENT_HELPER
-    ]
-    if len(helpers) != 1 or _module_binding_count(tree, PROVIDER_OVERRIDE_AGENT_HELPER) != 1:
-        return False
+    except RecursionError as exc:
+        raise ValueError(source_recursion_message(relative, command="cayu generate")) from exc
     helper = helpers[0]
     arguments = helper.args
     if (
@@ -1418,6 +1439,10 @@ def _literal_agent_name(
                     raise ValueError(
                         f"Cannot inspect registered specialist identity in {relative}: {exc.msg}."
                     ) from exc
+                except RecursionError as exc:
+                    raise ValueError(
+                        source_recursion_message(relative, command="cayu generate")
+                    ) from exc
                 module_snapshots[module] = _AgentModuleSnapshot(
                     tree=tree,
                     precondition=GeneratorPrecondition(
@@ -1428,11 +1453,14 @@ def _literal_agent_name(
     snapshot = module_snapshots[module]
     if snapshot is None:
         return None, None
-    value = _assigned_expression(snapshot.tree, symbol)
-    return (
-        _literal_agent_spec_name(value, _literal_string_bindings(snapshot.tree)),
-        snapshot.precondition,
-    )
+    try:
+        value = _assigned_expression(snapshot.tree, symbol)
+        name = _literal_agent_spec_name(value, _literal_string_bindings(snapshot.tree))
+    except RecursionError as exc:
+        raise ValueError(
+            source_recursion_message(snapshot.precondition.path, command="cayu generate")
+        ) from exc
+    return name, snapshot.precondition
 
 
 def _assigned_expression(tree: ast.Module, symbol: str) -> ast.expr | None:
@@ -2272,6 +2300,10 @@ def _parse_region_statements(
         tree = ast.parse(dedented or "\n")
     except SyntaxError as exc:
         raise ValueError(f"Cannot parse generated region: {exc.msg}.") from exc
+    except RecursionError as exc:
+        raise ValueError(
+            source_recursion_message("generated region", command="cayu generate")
+        ) from exc
     lines = dedented.splitlines(keepends=True)
     statements: list[_RegionStatement] = []
     cursor = 0
@@ -2281,9 +2313,15 @@ def _parse_region_statements(
         if start_line < cursor or end_line <= start_line:
             raise ValueError("Cannot determine generated statement boundaries.")
         statement_source = "".join(lines[cursor:end_line])
+        try:
+            key = ast.dump(node, include_attributes=False)
+        except RecursionError as exc:
+            raise ValueError(
+                source_recursion_message("generated region", command="cayu generate")
+            ) from exc
         statements.append(
             _RegionStatement(
-                key=ast.dump(node, include_attributes=False),
+                key=key,
                 source=statement_source,
             )
         )
@@ -2296,9 +2334,18 @@ def _statement_key(source: str) -> str:
         tree = ast.parse(source)
     except SyntaxError as exc:
         raise ValueError(f"Cannot parse generated statement: {exc.msg}.") from exc
+    except RecursionError as exc:
+        raise ValueError(
+            source_recursion_message("generated statement", command="cayu generate")
+        ) from exc
     if len(tree.body) != 1:
         raise ValueError("Generated region additions must contain exactly one statement.")
-    return ast.dump(tree.body[0], include_attributes=False)
+    try:
+        return ast.dump(tree.body[0], include_attributes=False)
+    except RecursionError as exc:
+        raise ValueError(
+            source_recursion_message("generated statement", command="cayu generate")
+        ) from exc
 
 
 def _identifier(value: str, label: str) -> str:

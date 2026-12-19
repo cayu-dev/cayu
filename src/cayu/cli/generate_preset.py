@@ -186,7 +186,15 @@ def plan_preset_conversion(
         return _manual(f"[project].name {name!r} is not a project name `cayu new` accepts")
     # The source is rebuilt with the name the project has; an override renames
     # only the target.
-    declared_agent_name = _declared_agent_name(root) or name
+    from cayu.cli._python_source import source_recursion_message
+
+    try:
+        declared_agent_name = _declared_agent_name(root) or name
+    except RecursionError:
+        return _manual(
+            source_recursion_message("agents/agent.py", command="cayu generate preset"),
+            path="agents/agent.py",
+        )
     if agent_name is None:
         agent_name = declared_agent_name
     if not _NAME_RE.fullmatch(agent_name):

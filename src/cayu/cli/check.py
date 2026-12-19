@@ -302,10 +302,14 @@ def _cloud_manifest_findings(root: Path) -> tuple[ProjectDiagnostic, ...]:
     # Cayu Cloud builds every Agent from uv.lock, whatever its processes are.
     findings: tuple[ProjectDiagnostic, ...] = lock_out_of_date_findings(root)
     if manifest.worker is not None:
-        findings += worker_command_findings(
+        command_findings = worker_command_findings(
             root, manifest.worker.command, manifest.runtime_environment or {}
         )
-        findings += worker_wake_findings(root, manifest.worker.command)
+        wake_findings = worker_wake_findings(root, manifest.worker.command)
+        seen = {(item.code, item.path) for item in command_findings}
+        findings += command_findings + tuple(
+            item for item in wake_findings if (item.code, item.path) not in seen
+        )
     if manifest.web is None or not is_cayu_serve_command(manifest.web.command):
         return findings
     serve_findings, reason = check_serve_can_start(
@@ -460,18 +464,18 @@ def _key_findings(
         lent_memory_key_diagnostic,
         review_without_keyring_diagnostic,
         review_without_purpose_diagnostic,
-        uses_tool_argument_review,
+        tool_argument_review_check,
     )
+    from cayu.cli._python_source import source_recursion_diagnostic
 
     findings: list[ProjectDiagnostic] = []
     if lent_memory_key:
         findings.append(lent_memory_key_diagnostic(deploy=deploy))
-    if (
-        app._public_authority_alias_codec is None
-        and not app.human_review_configured
-        and (module := uses_tool_argument_review(root)) is not None
-    ):
-        findings.append(review_without_keyring_diagnostic(module))
+    if app._public_authority_alias_codec is None and not app.human_review_configured:
+        module, unreadable = tool_argument_review_check(root)
+        if module is not None:
+            findings.append(review_without_keyring_diagnostic(module))
+        findings.extend(source_recursion_diagnostic(path) for path in unreadable)
     if app.human_review_configured and app.human_review_purpose is None:
         findings.append(review_without_purpose_diagnostic())
     return tuple(findings)

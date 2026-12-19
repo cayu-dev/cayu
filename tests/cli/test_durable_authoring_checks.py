@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 
 import pytest
@@ -222,10 +223,32 @@ def test_long_helper_chains_and_attribute_chains_do_not_exhaust_recursion(tmp_pa
     chain = "".join(f"def helper{n}():\n    return helper{n + 1}()\n" for n in range(1500))
     chain += 'def helper1500():\n    return ResolutionActor(subject="jobs")\n'
     chain += "def first(event):\n    return helper0()\n"
-    chain += "DEEP = asyncio" + ".x" * 3000 + "\n"
+    chain += "DEEP = asyncio" + ".x" * 2000 + "\n"
     source = "import asyncio\n" + _RECURSIVE.format(helpers=chain)
     line = _line(source, 'ResolutionActor(subject="jobs")')
     assert _check(tmp_path, source) == [("APPROVAL_SELF_RESOLVED", f"jobs.py:{line}")]
+
+
+def test_attribute_chain_above_parser_ceiling_reports_blocking_refusal(tmp_path):
+    depth = 3000
+    while True:
+        try:
+            ast.parse("DEEP = asyncio" + ".x" * depth + "\n")
+        except RecursionError:
+            break
+        depth *= 2
+    source = "import asyncio\nDEEP = asyncio" + ".x" * depth + "\n"
+    path = tmp_path / "jobs.py"
+    path.write_text(source, encoding="utf-8")
+    diagnostics = check_declared_scaffold_source(tmp_path)
+    assert len(diagnostics) == 1
+    finding = diagnostics[0]
+    assert finding.code == "SCAFFOLD_MODULE_SOURCE_INVALID"
+    assert finding.path == "jobs.py"
+    assert finding.severity.value == "error"
+    assert finding.parameters == {"reason": "ast_too_deep", "error_type": "RecursionError"}
+    assert "could not analyze jobs.py" in finding.message
+    assert "(RecursionError)" in finding.message
 
 
 def _line(source: str, text: str) -> int:

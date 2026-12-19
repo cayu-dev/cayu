@@ -26,6 +26,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypeGuard
 
+from cayu.cli._python_source import (
+    SourceRecursionError,
+    source_recursion_hint,
+    source_recursion_message,
+)
 from cayu.cli.project import ProjectError
 from cayu.cli.worker import (
     WORKER_PROCESSES_ENV,
@@ -93,7 +98,25 @@ def worker_command_findings(
         )
     if plan.count == 1:
         return ()
-    module = _passes_single_process_option(project.root, project.worker_target)
+    try:
+        module = _passes_single_process_option(project.root, project.worker_target)
+    except RecursionError:
+        source = _module_source(project.root, project.worker_target.partition(":")[0].strip())
+        relative = (
+            source.relative_to(project.root).as_posix()
+            if source is not None and source.is_relative_to(project.root)
+            else path
+        )
+        return (
+            _finding(
+                "SCAFFOLD_MODULE_SOURCE_INVALID",
+                path=relative,
+                message=source_recursion_message(relative),
+                hint=source_recursion_hint(relative),
+                anchor="scaffold-module-source-invalid",
+                parameters={"reason": "ast_too_deep", "error_type": "RecursionError"},
+            ),
+        )
     if module is None:
         return ()
     started = (
@@ -139,7 +162,28 @@ def worker_wake_findings(
     except (ProjectError, WorkerError):
         return ()
     target = project.worker_target
-    fit = until_idle_fit(project.root, project.factory_target, target)
+    try:
+        fit = until_idle_fit(project.root, project.factory_target, target)
+    except (RecursionError, SourceRecursionError) as exc:
+        if isinstance(exc, SourceRecursionError):
+            relative = exc.path
+        else:
+            source = _module_source(project.root, target.partition(":")[0].strip())
+            relative = (
+                source.relative_to(project.root).as_posix()
+                if source is not None and source.is_relative_to(project.root)
+                else path
+            )
+        return (
+            _finding(
+                "SCAFFOLD_MODULE_SOURCE_INVALID",
+                path=relative,
+                message=source_recursion_message(relative),
+                hint=source_recursion_hint(relative),
+                anchor="scaffold-module-source-invalid",
+                parameters={"reason": "ast_too_deep", "error_type": "RecursionError"},
+            ),
+        )
     worker = f"worker {args.name!r} ({target})"
     if not args.until_idle:
         if fit != "fits":
@@ -248,6 +292,7 @@ def _finding(
     hint: str,
     anchor: str,
     severity: DiagnosticSeverity = DiagnosticSeverity.ERROR,
+    parameters: Mapping[str, object] | None = None,
 ) -> ProjectDiagnostic:
     return ProjectDiagnostic(
         code=code,
@@ -256,6 +301,7 @@ def _finding(
         path=path,
         message=message,
         hint=hint,
+        parameters=parameters or {},
         tags=("deploy",),
         documentation_anchor=f"cayu guide diagnostics#{anchor}",
         verification_command="cayu check --deploy",
@@ -366,7 +412,15 @@ class _Sources:
     def module(self, name: str) -> _Source | None:
         if name not in self._read:
             path = _module_source(self._root, name)
-            tree = None if path is None else _parse(path)
+            try:
+                tree = None if path is None else _parse(path)
+            except RecursionError as exc:
+                relative = (
+                    path.relative_to(self._root).as_posix()
+                    if path is not None and path.is_relative_to(self._root)
+                    else name
+                )
+                raise SourceRecursionError(relative) from exc
             parts = tuple(name.split("."))
             package = parts if path is not None and path.name == "__init__.py" else parts[:-1]
             self._read[name] = (
@@ -492,7 +546,16 @@ def _task_type(sources: _Sources, source: _Source, call: ast.Call) -> str | None
             value = found[1]
     if isinstance(value, ast.Constant):
         return f"={value.value!r}"
-    return ast.unparse(value)
+    try:
+        return ast.unparse(value)
+    except RecursionError as exc:
+        path = _module_source(sources._root, source.name)
+        relative = (
+            path.relative_to(sources._root).as_posix()
+            if path is not None and path.is_relative_to(sources._root)
+            else source.name
+        )
+        raise SourceRecursionError(relative) from exc
 
 
 def _pause_task_types(sources: _Sources, factory_target: str | None) -> set[str] | None:

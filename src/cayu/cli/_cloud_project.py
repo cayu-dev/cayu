@@ -1255,17 +1255,28 @@ def initialize_project(
     if worker_names:
         # Without a worker process, the runs a web process queues for a declared
         # worker are never executed. Cloud runs one worker table per Agent.
+        from cayu.cli._python_source import (
+            SourceRecursionError,
+            source_recursion_message,
+        )
         from cayu.cli._worker_process_check import until_idle_fit
 
         target = workers[worker_names[0]]
         factory = cayu.get("factory")
         # Cloud starts a worker run until idle only when work is due, so an idle Agent
         # costs nothing; any other worker runs all the time.
-        fit = (
-            until_idle_fit(root, factory if isinstance(factory, str) else None, target)
-            if isinstance(target, str)
-            else "unsupported"
-        )
+        try:
+            fit = (
+                until_idle_fit(root, factory if isinstance(factory, str) else None, target)
+                if isinstance(target, str)
+                else "unsupported"
+            )
+        except (RecursionError, SourceRecursionError) as exc:
+            bad = exc.path if isinstance(exc, SourceRecursionError) else str(target)
+            raise CloudApiError(
+                "source_invalid",
+                source_recursion_message(bad, command="cayu cloud init"),
+            ) from exc
         until_idle = fit == "fits"
         worker_command = shlex.join(
             ("cayu", "worker", worker_names[0], *(("--until-idle",) if until_idle else ()))

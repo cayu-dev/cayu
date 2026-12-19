@@ -64,18 +64,24 @@ def simplify_constant_branches(source: str) -> str:
     """
 
     original = source
-    _parse(source, "the rendered template is not valid Python")
-    # Judge which names are local by the template as written: removing a dead
-    # assignment must not turn an unbound local read into a global one.
-    original_locals = _scope_locals(ast.parse(original))
-    source = _apply(source, partial(_next_edit, original_locals=original_locals))
-    if source == original:
+    try:
+        _parse(source, "the rendered template is not valid Python")
+        # Judge which names are local by the template as written: removing a dead
+        # assignment must not turn an unbound local read into a global one.
+        original_locals = _scope_locals(ast.parse(original))
+        source = _apply(source, partial(_next_edit, original_locals=original_locals))
+        if source == original:
+            return source
+        source = _apply(source, _unreachable_edit)
+        source = _without_newly_unused_imports(original, source, original_locals)
+        # A simplifier bug must never write a broken project file.
+        _parse(source, "simplification produced invalid Python")
         return source
-    source = _apply(source, _unreachable_edit)
-    source = _without_newly_unused_imports(original, source, original_locals)
-    # A simplifier bug must never write a broken project file.
-    _parse(source, "simplification produced invalid Python")
-    return source
+    except RecursionError as exc:
+        raise ConstantBranchError(
+            "Constant branch simplification could not analyze the template: "
+            "it ran out of recursion depth (RecursionError)."
+        ) from exc
 
 
 def _parse(source: str, problem: str) -> ast.Module:

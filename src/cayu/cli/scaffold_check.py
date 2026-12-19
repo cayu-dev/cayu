@@ -17,6 +17,10 @@ from cayu.cli._import_helper_calls import (
     HelperCallProver,
     HelperObstacle,
 )
+from cayu.cli._python_source import (
+    source_recursion_hint,
+    source_recursion_message,
+)
 from cayu.cli._release_check import (
     installed_release,
     project_requires_newer_cayu,
@@ -145,12 +149,18 @@ def check_declared_scaffold_source(
     """
 
     diagnostics, _ = _source_diagnostics(root, entry_targets)
-    modules = _application_module_paths(root, entry_targets)
-    diagnostics = (
-        *diagnostics,
-        *task_retry_policy_diagnostics(root, modules),
-        *durable_authoring_diagnostics(root, modules),
+    too_deep = set(_too_deep_paths(diagnostics))
+    all_modules = _application_module_paths(root, entry_targets)
+    retry_findings = task_retry_policy_diagnostics(
+        root,
+        tuple(path for path in all_modules if path.relative_to(root).as_posix() not in too_deep),
     )
+    too_deep.update(_too_deep_paths(retry_findings))
+    durable_findings = durable_authoring_diagnostics(
+        root,
+        tuple(path for path in all_modules if path.relative_to(root).as_posix() not in too_deep),
+    )
+    diagnostics = (*diagnostics, *retry_findings, *durable_findings)
     return _filter(diagnostics, tags=tags, deploy_only=deploy_only)
 
 
@@ -273,9 +283,19 @@ def check_declared_scaffold(
 
     source_diagnostics, declared = _source_diagnostics(root, entry_targets)
     diagnostics = list(source_diagnostics)
-    modules = _application_module_paths(root, entry_targets)
-    diagnostics.extend(task_retry_policy_diagnostics(root, modules))
-    diagnostics.extend(durable_authoring_diagnostics(root, modules))
+    too_deep = set(_too_deep_paths(source_diagnostics))
+    all_modules = _application_module_paths(root, entry_targets)
+    retry_findings = task_retry_policy_diagnostics(
+        root,
+        tuple(path for path in all_modules if path.relative_to(root).as_posix() not in too_deep),
+    )
+    too_deep.update(_too_deep_paths(retry_findings))
+    durable_findings = durable_authoring_diagnostics(
+        root,
+        tuple(path for path in all_modules if path.relative_to(root).as_posix() not in too_deep),
+    )
+    diagnostics.extend(retry_findings)
+    diagnostics.extend(durable_findings)
     if declared:
         diagnostics.extend(_check_registration_provenance(manifest))
         diagnostics.extend(check_scaffold_capabilities(root, manifest))
@@ -449,7 +469,7 @@ def _starter_agent_name(root: Path) -> str | None:
     """Read the maintained starter declaration without importing or executing it."""
     try:
         tree = ast.parse((root / "agents/agent.py").read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, SyntaxError):
+    except (OSError, UnicodeError, SyntaxError, RecursionError):
         return None
     declarations = []
     for node in tree.body:
@@ -550,10 +570,20 @@ def _source_diagnostics(
                 )
             )
 
-    diagnostics.extend(_check_selected_plan_source(root, document, plan))
-    diagnostics.extend(_check_composition_root(root))
+    inertness = _check_import_inertness(root, entry_targets)
+    too_deep = _too_deep_paths(inertness)
+    plan_diagnostics = _check_selected_plan_source(root, document, plan)
+    if too_deep:
+        plan_diagnostics = tuple(
+            item
+            for item in plan_diagnostics
+            if not (item.code == "SCAFFOLD_PLAN_DRIFT" and item.path in too_deep)
+        )
+    diagnostics.extend(plan_diagnostics)
+    if "app.py" not in too_deep:
+        diagnostics.extend(_check_composition_root(root))
     diagnostics.extend(_check_test_tool_layout(document))
-    diagnostics.extend(_check_import_inertness(root, entry_targets))
+    diagnostics.extend(inertness)
     return tuple(diagnostics), True
 
 
@@ -796,7 +826,7 @@ def _path_state(path: Path) -> str:
 def _parsed_module(path: Path) -> ast.Module | None:
     try:
         return ast.parse(path.read_text(encoding="utf-8"), filename=path.as_posix())
-    except (OSError, UnicodeError, SyntaxError):
+    except (OSError, UnicodeError, SyntaxError, RecursionError):
         return None
 
 
@@ -819,7 +849,7 @@ def _static_assignment(path: Path, name: str) -> object:
             continue
         try:
             return ast.literal_eval(value)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             return None
     return None
 
@@ -892,7 +922,7 @@ def _check_composition_root(root: Path) -> tuple[ProjectDiagnostic, ...]:
         return ()
     try:
         tree = ast.parse(app_path.read_text(encoding="utf-8"), filename="app.py")
-    except (OSError, UnicodeError, SyntaxError):
+    except (OSError, UnicodeError, SyntaxError, RecursionError):
         return ()
 
     diagnostics: list[ProjectDiagnostic] = []
@@ -974,6 +1004,33 @@ def _check_test_tool_layout(document: Mapping[str, object]) -> tuple[ProjectDiag
     )
 
 
+def _too_deep_paths(diagnostics: Iterable[ProjectDiagnostic]) -> frozenset[str]:
+    return frozenset(
+        item.path
+        for item in diagnostics
+        if item.code == "SCAFFOLD_MODULE_SOURCE_INVALID"
+        and item.parameters.get("reason") == "ast_too_deep"
+    )
+
+
+def _source_too_deep_diagnostic(relative: str, lineno: int | None) -> ProjectDiagnostic:
+    parameters: dict[str, object] = {
+        "reason": "ast_too_deep",
+        "error_type": "RecursionError",
+    }
+    if lineno is not None:
+        parameters["line"] = lineno
+    return _diagnostic(
+        code="SCAFFOLD_MODULE_SOURCE_INVALID",
+        path=relative,
+        message=source_recursion_message(relative, lineno=lineno),
+        hint=source_recursion_hint(relative, lineno=lineno),
+        parameters=parameters,
+        severity=DiagnosticSeverity.ERROR,
+        tags=_IMPORT_SAFETY_TAGS,
+    )
+
+
 def _check_import_inertness(
     root: Path, entry_targets: tuple[str, ...] = ()
 ) -> tuple[ProjectDiagnostic, ...]:
@@ -1037,6 +1094,12 @@ def _check_import_inertness(
             continue
         if path in declaration_proofs.modules:
             continue
+        if path in declaration_proofs.too_deep:
+            diagnostics.append(
+                _source_too_deep_diagnostic(relative, declaration_proofs.too_deep[path])
+            )
+            reported.add(path)
+            continue
         try:
             ast.parse(path.read_text(encoding="utf-8"), filename=relative)
         except (OSError, UnicodeError, SyntaxError) as exc:
@@ -1052,8 +1115,20 @@ def _check_import_inertness(
                 )
             )
             reported.add(path)
+        except RecursionError:
+            diagnostics.append(_source_too_deep_diagnostic(relative, None))
+            reported.add(path)
     for path in sorted(declaration_proofs.blockers.keys() - declaration_proofs.modules):
         if path in reported:
+            continue
+        if path in declaration_proofs.too_deep:
+            diagnostics.append(
+                _source_too_deep_diagnostic(
+                    path.relative_to(root).as_posix(),
+                    declaration_proofs.too_deep[path],
+                )
+            )
+            reported.add(path)
             continue
         diagnostics.append(
             _diagnostic(
@@ -1086,13 +1161,27 @@ def _check_import_inertness(
         if path in declaration_proofs.migrations:
             continue
         relative = path.relative_to(root).as_posix()
-        for statement, unsafe_node in declaration_proofs.causes.get(path, ()):
-            report(
-                path,
-                _import_side_effect_diagnostic(relative, statement, unsafe_node, context, path),
-            )
-        for base, obstacle, dependents in declaration_proofs.base_obstacles.get(path, ()):
-            report(path, _unproven_base_diagnostic(relative, base, obstacle, len(dependents)))
+        file_findings: list[ProjectDiagnostic] = []
+        file_dependents: list[tuple[Path, ...]] = []
+        current_line: int | None = None
+        try:
+            for statement, unsafe_node in declaration_proofs.causes.get(path, ()):
+                current_line = getattr(statement, "lineno", None)
+                file_findings.append(
+                    _import_side_effect_diagnostic(relative, statement, unsafe_node, context, path)
+                )
+            for base, obstacle, dependents in declaration_proofs.base_obstacles.get(path, ()):
+                current_line = getattr(base, "lineno", None)
+                file_findings.append(
+                    _unproven_base_diagnostic(relative, base, obstacle, len(dependents))
+                )
+                file_dependents.append(dependents)
+        except RecursionError:
+            report(path, _source_too_deep_diagnostic(relative, current_line))
+            continue
+        for finding in file_findings:
+            report(path, finding)
+        for dependents in file_dependents:
             # The subclasses' modules are explained by this finding.
             reported.update(dependents)
     # Never let an unexplained failure pass silently: a module whose failures
@@ -1103,11 +1192,19 @@ def _check_import_inertness(
         if declaration_proofs.blockers.get(path, frozenset()) & reported:
             continue
         relative = path.relative_to(root).as_posix()
-        for statement, unsafe_node in failures:
-            report(
-                path,
-                _import_side_effect_diagnostic(relative, statement, unsafe_node, context, path),
-            )
+        file_findings = []
+        current_line = None
+        try:
+            for statement, unsafe_node in failures:
+                current_line = getattr(statement, "lineno", None)
+                file_findings.append(
+                    _import_side_effect_diagnostic(relative, statement, unsafe_node, context, path)
+                )
+        except RecursionError:
+            report(path, _source_too_deep_diagnostic(relative, current_line))
+            continue
+        for finding in file_findings:
+            report(path, finding)
     return tuple(diagnostics)
 
 
@@ -4311,6 +4408,8 @@ class _DeclarationGraph:
     migrations: dict[Path, tuple[ProjectDiagnostic, ...]]
     # The prover that accepted application helper calls, for explaining findings.
     helper_calls: HelperCallProver
+    # Modules that exhausted recursion during parsing or walking, mapped to line if known.
+    too_deep: Mapping[Path, int | None]
 
 
 def _augments_at_import(trees: Iterable[ast.Module]) -> bool:
@@ -4344,6 +4443,7 @@ def _project_declaration_proofs(
     dependencies: dict[Path, set[Path]] = {}
     invalid: set[Path] = set()
     invalid_imports: dict[Path, list[ast.stmt]] = {}
+    too_deep: dict[Path, int | None] = {}
     pending = list(_application_module_paths(root, entry_targets))
     while pending:
         path = pending.pop()
@@ -4354,54 +4454,130 @@ def _project_declaration_proofs(
         if any(part.is_symlink() for part in (path, *path.parents) if part != root):
             invalid.add(path)
             continue
-        # A namespace directory contributes no executable source, but its
-        # explicit children and regular parent initializers still enter the graph.
-        tree = ast.Module(body=[], type_ignores=[]) if path.is_dir() else _parsed_module(path)
-        if tree is not None:
-            tree = _without_postponed_annotations(_without_type_checking_blocks(tree))
-        if tree is None:
+        active_line: list[int | None] = [None]
+        try:
+            loaded = _load_declaration_module(root, path, active_line)
+        except RecursionError:
+            too_deep.setdefault(path, active_line[0])
             invalid.add(path)
             continue
+        if loaded is None:
+            invalid.add(path)
+            continue
+        tree, edges, file_invalid_imports = loaded
         trees[path] = tree
-        edges = dependencies[path] = set()
-        for parent in path.parents:
-            if parent == root:
-                break
-            initializer = parent / "__init__.py"
-            if initializer.exists() or initializer.is_symlink():
-                edges.add(initializer)
-        for statement in tree.body:
-            for imported in _import_time_import_nodes(statement):
-                modules = (
-                    [(alias.name, 0) for alias in imported.names]
-                    if isinstance(imported, ast.Import)
-                    else [(imported.module, imported.level)]
-                )
-                for module, level in modules:
-                    local, target = _project_local_import_module_path(
-                        root, importing_path=path, module=module, level=level
-                    )
-                    if target is not None:
-                        edges.add(target)
-                    elif local:
-                        invalid.add(path)
-                        invalid_imports.setdefault(path, []).append(imported)
-                    if isinstance(imported, ast.ImportFrom):
-                        for alias in imported.names:
-                            child_module = f"{module}.{alias.name}" if module else alias.name
-                            _local, child = _project_local_import_module_path(
-                                root, importing_path=path, module=child_module, level=level
-                            )
-                            if child is not None:
-                                edges.add(child)
+        dependencies[path] = edges
+        if file_invalid_imports:
+            invalid.add(path)
+            invalid_imports.setdefault(path, []).extend(file_invalid_imports)
         pending.extend(edges - trees.keys() - invalid)
 
-    imports = {path: _import_bindings(tree) for path, tree in trees.items()}
-    rebounds = {path: _module_rebound_names(tree) for path, tree in trees.items()}
+    while True:
+        active: list[tuple[Path | None, int | None]] = [(None, None)]
+        try:
+            return _finalize_declaration_proofs(
+                root,
+                trees,
+                dependencies,
+                set(invalid),
+                dict(invalid_imports),
+                too_deep,
+                active,
+            )
+        except RecursionError:
+            bad_path, bad_line = active[0]
+            if bad_path is None:
+                raise
+            too_deep.setdefault(bad_path, bad_line)
+            invalid.add(bad_path)
+            if bad_path not in trees:
+                return _DeclarationGraph(
+                    frozenset(trees),
+                    {},
+                    {},
+                    {},
+                    {item: frozenset({item}) for item in invalid},
+                    {},
+                    _helper_call_prover(root, mutable_constants_are_data=False),
+                    too_deep,
+                )
+            trees.pop(bad_path)
+            dependencies.pop(bad_path, None)
+            invalid_imports.pop(bad_path, None)
+
+
+def _load_declaration_module(
+    root: Path,
+    path: Path,
+    active_line: list[int | None],
+) -> tuple[ast.Module, set[Path], list[ast.stmt]] | None:
+    # A namespace directory contributes no executable source, but its
+    # explicit children and regular parent initializers still enter the graph.
+    if path.is_dir():
+        tree: ast.Module | None = ast.Module(body=[], type_ignores=[])
+    else:
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=path.as_posix())
+        except (OSError, UnicodeError, SyntaxError):
+            tree = None
+    if tree is not None:
+        tree = _without_postponed_annotations(_without_type_checking_blocks(tree))
+    if tree is None:
+        return None
+    edges: set[Path] = set()
+    for parent in path.parents:
+        if parent == root:
+            break
+        initializer = parent / "__init__.py"
+        if initializer.exists() or initializer.is_symlink():
+            edges.add(initializer)
+    file_invalid_imports: list[ast.stmt] = []
+    for statement in tree.body:
+        active_line[0] = getattr(statement, "lineno", None)
+        for imported in _import_time_import_nodes(statement):
+            modules = (
+                [(alias.name, 0) for alias in imported.names]
+                if isinstance(imported, ast.Import)
+                else [(imported.module, imported.level)]
+            )
+            for module, level in modules:
+                local, target = _project_local_import_module_path(
+                    root, importing_path=path, module=module, level=level
+                )
+                if target is not None:
+                    edges.add(target)
+                elif local:
+                    file_invalid_imports.append(imported)
+                if isinstance(imported, ast.ImportFrom):
+                    for alias in imported.names:
+                        child_module = f"{module}.{alias.name}" if module else alias.name
+                        _local, child = _project_local_import_module_path(
+                            root, importing_path=path, module=child_module, level=level
+                        )
+                        if child is not None:
+                            edges.add(child)
+    return tree, edges, file_invalid_imports
+
+
+def _finalize_declaration_proofs(
+    root: Path,
+    trees: dict[Path, ast.Module],
+    dependencies: dict[Path, set[Path]],
+    invalid: set[Path],
+    invalid_imports: dict[Path, list[ast.stmt]],
+    too_deep: Mapping[Path, int | None],
+    active: list[tuple[Path | None, int | None]],
+) -> _DeclarationGraph:
+    imports: dict[Path, dict[str, tuple[str, str | None]]] = {}
+    rebounds: dict[Path, frozenset[str]] = {}
     unique: dict[Path, set[str]] = {}
     for path, tree in trees.items():
+        active[0] = (path, None)
+        imports[path] = _import_bindings(tree)
+        rebounds[path] = _module_rebound_names(tree)
         counts: dict[str, int] = {}
         for statement in tree.body:
+            active[0] = (path, getattr(statement, "lineno", None))
             names = set(_scope_rebound_names([statement], include_imports=True))
             for expression, _scope in _import_time_expression_uses(statement):
                 names.update(
@@ -4426,7 +4602,16 @@ def _project_declaration_proofs(
 
     # A list, dict or set constant holds what it was written with only while nothing
     # changes one in place at import (`CONFIG |= {...}`, even from another module).
-    mutable_constants_are_data = not _augments_at_import(trees.values())
+    found_augment = False
+    for path, tree in trees.items():
+        if found_augment:
+            break
+        for statement in tree.body:
+            active[0] = (path, getattr(statement, "lineno", None))
+            if _augments_at_import((ast.Module(body=[statement], type_ignores=[]),)):
+                found_augment = True
+                break
+    mutable_constants_are_data = not found_augment
 
     def prove(
         assumed: Mapping[Path, frozenset[ast.stmt]] | None = None,
@@ -4453,6 +4638,7 @@ def _project_declaration_proofs(
                 proven: dict[str, _DeclarativeBinding] = {}
                 assumed_here = assumed.get(path, frozenset())
                 for node in tree.body:
+                    active[0] = (path, getattr(node, "lineno", None))
                     if isinstance(node, ast.ImportFrom):
                         _local, target = _project_local_import_module_path(
                             root, importing_path=path, module=node.module, level=node.level
@@ -4589,15 +4775,13 @@ def _project_declaration_proofs(
 
     proofs = prove()
     prover = _helper_call_prover(root, mutable_constants_are_data=mutable_constants_are_data)
-    unproven = {
-        path: failed
-        for path, tree in trees.items()
-        if (
-            failed := _module_declaration_failures(
-                root, path, tree, proofs[path], helper_calls=prover
-            )
-        )
-    }
+    unproven: dict[Path, tuple[tuple[ast.stmt, ast.expr | ast.stmt], ...]] = {}
+    for path, tree in trees.items():
+        active[0] = (path, None)
+        if failed := _module_declaration_failures(
+            root, path, tree, proofs[path], helper_calls=prover, active=active
+        ):
+            unproven[path] = failed
     # Report each failure that remains when every failing definition is assumed
     # to be what it declares. The others only depend on those definitions, so
     # one finding at the cause replaces a finding at every dependent use.
@@ -4613,6 +4797,7 @@ def _project_declaration_proofs(
     causes: dict[Path, tuple[tuple[ast.stmt, ast.expr | ast.stmt], ...]] = {}
     base_obstacles: dict[ast.ClassDef, tuple[Path, ast.expr | ast.stmt, list[Path]]] = {}
     for path, failed in unproven.items():
+        active[0] = (path, None)
         remaining: list[tuple[ast.stmt, ast.expr | ast.stmt]] = []
         for statement, unsafe in _module_declaration_failures(
             root,
@@ -4621,6 +4806,7 @@ def _project_declaration_proofs(
             assumed_proofs[path],
             statements=frozenset(statement for statement, _ in failed),
             helper_calls=prover,
+            active=active,
         ):
             base_name = (
                 unsafe.id
@@ -4634,6 +4820,8 @@ def _project_declaration_proofs(
                 if base_name is not None
                 else None
             )
+            if definition is not None:
+                active[0] = (definition[1], getattr(definition[2], "lineno", None))
             obstacle = (
                 _class_base_obstacle(
                     root,
@@ -4653,6 +4841,7 @@ def _project_declaration_proofs(
             # its base were proven.
             line, base_path, base = definition
             base_obstacles.setdefault(base, (base_path, obstacle, []))[2].append(path)
+            active[0] = (base_path, getattr(base, "lineno", None))
             with_base = {
                 **assumed_proofs[path],
                 base_name: replace(
@@ -4666,6 +4855,7 @@ def _project_declaration_proofs(
                     line=line,
                 ),
             }
+            active[0] = (path, getattr(statement, "lineno", None))
             remaining.extend(
                 _module_declaration_failures(
                     root,
@@ -4674,6 +4864,7 @@ def _project_declaration_proofs(
                     with_base,
                     statements=frozenset({statement}),
                     helper_calls=prover,
+                    active=active,
                 )
             )
         if remaining:
@@ -4683,11 +4874,11 @@ def _project_declaration_proofs(
         pairs = tuple((item, item) for item in imported)
         failures[path] = tuple(dict.fromkeys((*failures.get(path, ()), *pairs)))
         causes[path] = tuple(dict.fromkeys((*causes.get(path, ()), *pairs)))
-    migrations = {
-        path: findings
-        for path, tree in trees.items()
-        if (findings := _removed_import_diagnostics(root, path, tree))
-    }
+    migrations: dict[Path, tuple[ProjectDiagnostic, ...]] = {}
+    for path, tree in trees.items():
+        active[0] = (path, None)
+        if findings := _removed_import_diagnostics(root, path, tree):
+            migrations[path] = findings
     invalid.update(failures)
     invalid.update(migrations)
     blockers = {path: {path} if path in invalid else set() for path in trees.keys() | invalid}
@@ -4711,6 +4902,7 @@ def _project_declaration_proofs(
         {path: frozenset(found) for path, found in blockers.items() if found},
         migrations,
         prover,
+        too_deep,
     )
 
 
@@ -4923,6 +5115,7 @@ def _module_declaration_failures(
     *,
     statements: frozenset[ast.stmt] | None = None,
     helper_calls: HelperCallProver | None = None,
+    active: list[tuple[Path | None, int | None]] | None = None,
 ) -> tuple[tuple[ast.stmt, ast.expr | ast.stmt], ...]:
     """Return each unproven top-level statement with the expression to report.
 
@@ -4947,6 +5140,8 @@ def _module_declaration_failures(
     for statement in tree.body:
         if statements is not None and statement not in statements:
             continue
+        if active is not None:
+            active[0] = (path, getattr(statement, "lineno", None))
         if _import_time_statement_may_bind_name(statement, "__getattr__"):
             failures.append((statement, statement))
             continue
@@ -5195,7 +5390,7 @@ def _imported_literal_collection_export(
         return False
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    except (OSError, UnicodeError, SyntaxError):
+    except (OSError, UnicodeError, SyntaxError, RecursionError):
         return False
     symbol = binding[1]
     definitions: list[ast.expr | None] = []
@@ -5213,7 +5408,10 @@ def _imported_literal_collection_export(
             for imported in node.names:
                 if (imported.asname or imported.name.split(".")[0]) == symbol:
                     definitions.append(None)
-    return len(definitions) == 1 and _literal_collection_is_data_only(definitions[0])
+    try:
+        return len(definitions) == 1 and _literal_collection_is_data_only(definitions[0])
+    except RecursionError:
+        return False
 
 
 def _literal_collection_is_data_only(expression: ast.expr | None) -> bool:
