@@ -303,6 +303,181 @@ def test_schema_statement_iteration_accepts_empty_script(script):
     assert list(_sqlite_catalog._iter_statements(script)) == []
 
 
+def _reference_iter_statements(script: str) -> list[str]:
+    import sqlite3
+
+    pending: list[str] = []
+    statements: list[str] = []
+    for line in script.splitlines(keepends=True):
+        pending.append(line)
+        statement = "".join(pending).strip()
+        if statement and sqlite3.complete_statement(statement):
+            statements.append(statement.removesuffix(";").rstrip())
+            pending.clear()
+    trailing = "".join(pending).strip()
+    if trailing:
+        raise ValueError("SQLite migration DDL ended with an incomplete statement")
+    return statements
+
+
+def test_schema_statement_iteration_matches_reference_across_all_migration_scripts():
+    from cayu.storage import _sqlite_catalog, _sqlite_schema_history
+
+    _sqlite_catalog._split_statements_cached.cache_clear()
+    scripts = [("baseline", _sqlite_schema_history._BASELINE_DDL)] + [
+        (f"revision-{revision}", ddl)
+        for revision, ddl in sorted(_sqlite_schema_history._MIGRATION_STEPS.items())
+        if ddl
+    ]
+    for label, script in scripts:
+        expected = _reference_iter_statements(script)
+        assert list(_sqlite_catalog._scan_statements(script)) == expected, label
+        assert list(_sqlite_catalog._iter_statements(script)) == expected, label
+        # Second call hits cache and yields an identical independent iterator.
+        assert list(_sqlite_catalog._iter_statements(script)) == expected, label
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "",
+        " \n\t",
+        "-- comment only\n",
+        "/* block comment only */\n",
+        "SELECT 1; /* open\nclose */\n",
+        "SELECT 1; /* open\nstill open\nclose */\nSELECT 2;\n",
+        "SELECT 1; -- trailing comment; with semicolon\nSELECT 2;\n",
+        "SELECT 'a;b'\nFROM sample;\n",
+        "SELECT 'line1;\nline2'\nFROM sample;\n",
+        (
+            "CREATE TRIGGER record_value AFTER INSERT ON source\n"
+            "BEGIN\n"
+            "    INSERT INTO audit VALUES ('semi;colon');\n"
+            "    -- comment; inside trigger\n"
+            "    UPDATE audit SET value = NEW.value;\n"
+            "END;\n"
+            "CREATE INDEX idx_audit ON audit(value);\n"
+        ),
+        "CREATE TABLE without_semicolon(value TEXT)\n",
+        "CREATE TABLE first_one(value TEXT);\nCREATE TABLE trailing_one(value TEXT)\n",
+        "SELECT 1;\n-- trailing comment after complete statement\n",
+        "SELECT 1;\n/* unclosed block comment\n",
+        "\x00",
+        " \x00 \n",
+        "SELECT 1\n\x00\n",
+        "SELECT 1;\n\x00\n",
+    ],
+)
+def test_schema_statement_iteration_matches_reference_on_adversarial_inputs(script: str):
+    import re
+
+    from cayu.storage import _sqlite_catalog
+
+    _sqlite_catalog._split_statements_cached.cache_clear()
+    try:
+        expected = _reference_iter_statements(script)
+    except ValueError as expected_error:
+        with pytest.raises(ValueError, match=re.escape(str(expected_error))):
+            list(_sqlite_catalog._iter_statements(script))
+        assert _sqlite_catalog._split_statements_cached.cache_info().currsize == 0
+    else:
+        assert list(_sqlite_catalog._iter_statements(script)) == expected
+        assert list(_sqlite_catalog._iter_statements(script)) == expected
+
+
+def test_schema_statement_iteration_raises_embedded_null_at_the_null_line(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import sqlite3
+
+    from cayu.storage import _sqlite_catalog
+
+    seen: list[str] = []
+    real_complete = sqlite3.complete_statement
+
+    def recording_complete(statement: str) -> bool:
+        seen.append(statement)
+        return real_complete(statement)
+
+    monkeypatch.setattr(_sqlite_catalog.sqlite3, "complete_statement", recording_complete)
+    _sqlite_catalog._split_statements_cached.cache_clear()
+    iterator = _sqlite_catalog._iter_statements("SELECT 1;\n\x00\nSELECT 2;\n")
+    assert next(iterator) == "SELECT 1"
+    with pytest.raises(ValueError, match="embedded null character"):
+        next(iterator)
+    # Raised immediately on the NUL line, before accumulating 'SELECT 2;'.
+    assert seen[-1] == "\x00"
+    assert _sqlite_catalog._split_statements_cached.cache_info().currsize == 0
+
+
+def test_schema_statement_iteration_cache_keys_on_full_text_not_hash():
+    from cayu.storage import _sqlite_catalog
+
+    class _CollidingScript(str):
+        def __hash__(self) -> int:
+            return 42
+
+    first = _CollidingScript("CREATE TABLE first_tbl (id INTEGER PRIMARY KEY);\n")
+    second = _CollidingScript("CREATE TABLE second_tbl (id INTEGER PRIMARY KEY);\n")
+    assert hash(first) == hash(second)
+    assert first != second
+
+    _sqlite_catalog._split_statements_cached.cache_clear()
+    assert list(_sqlite_catalog._iter_statements(first)) == [
+        "CREATE TABLE first_tbl (id INTEGER PRIMARY KEY)"
+    ]
+    assert list(_sqlite_catalog._iter_statements(second)) == [
+        "CREATE TABLE second_tbl (id INTEGER PRIMARY KEY)"
+    ]
+
+
+def test_schema_statement_iteration_skips_complete_statement_on_non_terminating_lines(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import sqlite3
+
+    from cayu.storage import _sqlite_catalog
+
+    calls: list[str] = []
+    real_complete = sqlite3.complete_statement
+
+    def counting_complete(statement: str) -> bool:
+        calls.append(statement)
+        return real_complete(statement)
+
+    monkeypatch.setattr(_sqlite_catalog.sqlite3, "complete_statement", counting_complete)
+    _sqlite_catalog._split_statements_cached.cache_clear()
+    script = (
+        "CREATE TABLE sample (\n"
+        "    id INTEGER PRIMARY KEY,\n"
+        "    name TEXT NOT NULL,\n"
+        "    notes TEXT\n"
+        ");\n"
+        "CREATE TRIGGER tr AFTER INSERT ON sample\n"
+        "BEGIN\n"
+        "    SELECT\n"
+        "        NEW.id,\n"
+        "        NEW.name;\n"
+        "END;\n"
+    )
+    first = list(_sqlite_catalog._iter_statements(script))
+    assert len(first) == 2
+    # Only the three lines containing ';' were checked (never the 8 other lines).
+    assert len(calls) == 3
+
+    # A second call with identical text serves from the cache with zero scans.
+    second = list(_sqlite_catalog._iter_statements(script))
+    assert second == first
+    assert len(calls) == 3
+
+    # A different script text never receives the cached statements of the first.
+    other = "CREATE TABLE other (\n    id INTEGER PRIMARY KEY\n);\n"
+    assert list(_sqlite_catalog._iter_statements(other)) == [
+        "CREATE TABLE other (\n    id INTEGER PRIMARY KEY\n)"
+    ]
+    assert len(calls) == 4
+
+
 def test_schema_definition_comparison_preserves_structural_tokens():
     from cayu.storage import _sqlite_catalog
 

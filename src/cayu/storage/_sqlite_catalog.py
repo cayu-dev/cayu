@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import re
 import sqlite3
 from collections.abc import Iterator
@@ -68,11 +69,18 @@ def _normalize_sqlite_schema_definition(definition: str) -> str:
     return normalized.replace("ifnotexists", "")
 
 
-def _iter_statements(script: str) -> Iterator[str]:
+def _scan_statements(script: str) -> Iterator[str]:
     """Yield complete statements while preserving trigger bodies and literals."""
     pending: list[str] = []
     for line in script.splitlines(keepends=True):
         pending.append(line)
+        # In SQLite's completion grammar, a statement can transition to complete
+        # only on a semicolon or on the closing delimiter of a block comment
+        # that followed a semicolon on an earlier line; lines containing a NUL
+        # byte are also checked so sqlite3.complete_statement raises its
+        # embedded-null error at the exact same line as a full scan.
+        if ";" not in line and "*/" not in line and "\x00" not in line:
+            continue
         statement = "".join(pending).strip()
         if statement and sqlite3.complete_statement(statement):
             yield statement.removesuffix(";").rstrip()
@@ -80,3 +88,23 @@ def _iter_statements(script: str) -> Iterator[str]:
     trailing = "".join(pending).strip()
     if trailing:
         raise ValueError("SQLite migration DDL ended with an incomplete statement")
+
+
+@functools.lru_cache(maxsize=512)
+def _split_statements_cached(script: str) -> tuple[str, ...]:
+    """Cache split statements keyed by exact script text.
+
+    Because the cache key is the full ``str`` content of ``script``, two
+    distinct revision scripts can never collide or share cached statements, and
+    incomplete scripts raise before returning so they are never cached.
+    """
+    return tuple(_scan_statements(script))
+
+
+def _iter_statements(script: str) -> Iterator[str]:
+    """Yield complete statements while preserving trigger bodies and literals."""
+    try:
+        cached = _split_statements_cached(script)
+    except ValueError:
+        return _scan_statements(script)
+    return iter(cached)
