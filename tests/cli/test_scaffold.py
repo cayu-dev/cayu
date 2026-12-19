@@ -3397,6 +3397,45 @@ def test_agents_md_maps_user_requests_to_cayu_features(tmp_path: Path, capsys) -
     assert "--effect external" in table
     assert "StructuredOutputSpec" in table
     assert "client.js" in table
+    # Each part a row names is importable from where the row says, or is a CayuApp method.
+    from cayu import CayuApp
+
+    for module_name, name in (
+        ("cayu.tools", "WebFetchTool"),
+        ("cayu.tools", "WebFetchHttpTransport"),
+        ("cayu.tools", "terminal_payload_limit"),
+        ("cayu.connectors.github", "comment_once"),
+        ("cayu.connectors.github", "file_issue_once"),
+        ("cayu.connectors.github", "Marker"),
+        ("cayu.connectors.github", "GitHubClient"),
+        ("cayu.tasks", "task_steps"),
+        ("cayu.tasks", "TaskSeries"),
+        ("cayu.tasks", "series_task_handler"),
+        ("cayu.tasks", "TaskQuery"),
+        ("cayu.sessions", "run_once"),
+        ("cayu.sessions", "EventQuery"),
+        ("cayu.managed_settings", "ManagedSetting"),
+        ("cayu.budgets", "BudgetLimit"),
+        ("cayu.budgets", "BudgetWindow"),
+        ("cayu.budgets", "default_price_book"),
+        ("cayu.artifacts", "ArtifactStore"),
+        ("cayu.vaults", "SecretRedactor"),
+    ):
+        assert name in table, name
+        assert name in importlib.import_module(module_name).__all__, (module_name, name)
+    for method in (
+        "propose_tool_call",
+        "read_tool_call_proposal",
+        "raise_notice",
+        "resolve_notice",
+        "register_task_type",
+        "declare_settings",
+        "managed_setting_value",
+        "get_sessions_cost",
+        "redact_json",
+    ):
+        assert f"app.{method}(" in table, method
+        assert callable(getattr(CayuApp, method)), method
     for reference in sorted(set(re.findall(r"`cayu guide ([a-z0-9-]+(?:#[a-z0-9-]+)?)`", table))):
         assert main(["guide", reference]) == 0, reference
         capsys.readouterr()

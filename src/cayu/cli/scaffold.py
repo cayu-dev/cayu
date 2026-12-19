@@ -1068,24 +1068,40 @@ each pattern and the restart test that proves it.
 
 ## When the user asks for...
 
-Users describe product behavior, not Cayu concepts. Before building one of these
-yourself, use the Cayu feature that already does it:
+Users describe product behavior, not Cayu concepts. Before writing a tool, a
+client or a table, look for an existing Cayu part in this table,
+`uv run --no-sync cayu guide references` and the `cayu` package's exports.
+Before adding a status column, a retry loop or a delivery marker, ask: if the
+worker dies after the effect and before the next database write, which Cayu
+record says what happened? If the answer is a column of your own, use the part
+that keeps that record instead.
 
 | The user asks for | Use | Read |
 | --- | --- | --- |
 | A chat, follow-up questions, "remember what I said" | Keep `outcome.session_id`, then `run_to_completion(app, ResumeRequest(session_id=..., messages=[...]))`. A new `RunRequest` always starts an empty conversation. | `cayu guide references#sessions` |
 | Approval before the agent acts, "let me confirm first" | __EXTERNAL_APPROVAL_GENERATOR__. Listed external tools pause for approval under `policies/tools.py`; resolve pauses on the Developer dashboard's Pending page. Do not build a separate approve button or approval table. | `cayu guide durable-operations` |
+| Approval for a call your own code decides on, and where it stands | Set the agent's tool policy to require approval for the tool first: `app.propose_tool_call(...)` raises the call without a model turn, and a call the policy allows runs at once. `app.read_tool_call_proposal(session_id)` reads where it stands. Do not keep a pending or approved column of your own. | `cayu guide long-running#approval-without-a-model-turn` |
+| Telling a person something needs attention, with nothing to approve | `app.raise_notice(key, title, ...)` puts it in Cayu's Inbox, once per key; `app.resolve_notice(key)` takes it out. Do not build a warnings table or banner state. | `cayu guide human-attention` |
 | The agent asking the user a question mid-task | The `ask_user` tool, a durable user-input pause | `cayu guide references#approvals` |
 | Structured data back (JSON, fields, a list) | `RunRequest(structured_output=StructuredOutputSpec(...))`, then `outcome.structured_output.output`. Do not parse JSON out of `final_text`. | `cayu guide structured-output` |
-| A new capability: call an API, read data, compute | A typed tool with a declared `ToolEffect` | `cayu guide references#domain-tool` |
+| A new capability: call an API, read data, compute | A Cayu part when one exists (the rows here, `cayu.tools`, `cayu.connectors`); otherwise a typed tool with a declared `ToolEffect` | `cayu guide references#domain-tool` |
+| Reading a web page | `cayu.tools.WebFetchTool`: public HTTPS only, each redirect hop admitted, a bounded result, HTML turned into text and marked untrusted. Pass a `WebFetchHttpTransport` to change how it fetches. Do not put an HTTP client in a tool of your own. | `cayu guide tool-effects` |
+| Posting to GitHub once (a comment, an issue), with a dry run | `comment_once` and `file_issue_once` from `cayu.connectors.github` look for a hidden `Marker` before they write. GitHub lists a new write a few seconds late, so keep the comment id or issue number a call returns and pass it as `known=` when another process may retry at once. `GitHubClient.read_only_view()` refuses writes for a dry run and lists them in `refused`. Do not keep sent flags, scan comments by hand, or branch around each write. | `cayu guide durable-service-tools` |
+| A side effect that must happen once even if the worker dies (a message, a payment, any outside call) | `task_steps(step_store, task).act_once(step, act, reconcile=...)` from `cayu.tasks` claims the step before the effect and asks `reconcile` after a lost worker; for a model run, `run_once(app, RunRequest(session_id=...))` from `cayu.sessions` with a session id built from the task, not a random one. Do not add status rows or resume flags. | `cayu guide lost-worker` |
 | A web UI that shows progress or live results | `mount_cayu(...)` and `connect()` from the served `client.js`. Do not poll on a fixed timer. | `cayu guide app-ui` |
 | Work that runs in the background or later | `TaskStore`, dispatcher and worker, run as a `[tool.cayu.workers]` entry (`cayu worker NAME`), not only inside the web server | `cayu guide references#background-work` |
 | Reminders, chasing, or expiry ("remind after 24 hours", "expire after a week") | A one-shot task with `available_at` and `TaskSchedulePolicy`, run by `run_task_worker`. Do not write a polling loop over timestamps. | `cayu guide long-running#timers` |
+| A job on a timetable ("every morning", "every hour") that people can also start now | `TaskSeries` with `series_task_handler` from `cayu.tasks`, or a `[[schedules]]` entry on Cayu Cloud (`cayu cloud schedule run NAME --application AGENT` starts one now). Declare the job with `app.register_task_type(...)` so `cayu task create TYPE --operation-id ID` queues it on a running agent; repeat the same id and input to retry that request. Do not parse cron or write a sleep loop. | `cayu guide long-running` |
+| Run history, the last run, "did it fail?" | The task record: `task_store.latest_tasks(TaskQuery(...), by="input.KEY")`, `cayu task list`, `cayu task latest`, and the web app's Task runs page where the preset has one. Do not keep a runs table that copies status, times and errors. | `cayu guide references#background-work` |
+| Settings an operator changes without a deploy | `ManagedSetting` from `cayu.managed_settings`, declared with `app.declare_settings(...)` and read with `app.managed_setting_value(key)`. Choose `applies=` per setting (`restart`, `next_session` or `live`); use `live` only when the next session or a restart is too late. Do not build a settings table. | `cayu guide application-anatomy` |
 | Remembering facts across conversations | The knowledge tools (remember, search) | `cayu guide references#knowledge` |
 | Knowledge that stays true, notes that go stale, "is this still right?" | Say what each entry rests on and register checks with `app.knowledge_checks.register(...)`; people find flagged entries with `cayu knowledge flags list`. Do not build a staleness job or an "outdated" column. | `cayu guide knowledge-upkeep#register-a-check` |
 | Running a fixed command or parsing files in isolation | `cayu new NAME --execution docker` on the agent preset: a hardened per-session sandbox your tools reach with `require_sandbox_runner(ctx)`. Don't switch to the coding preset for this. | `cayu guide references#environments` |
 __CODING_CONVERSION_ROW__| Another agent for a sub-task | Subagent tools | `cayu guide references#subagents` |
 | Spending or usage limits | Budgets and run limits | `cayu guide references#cost-control` |
+| Showing what the agent spent, a daily or monthly cap | `app.get_sessions_cost(EventQuery(...), pricing)`, priced by `default_price_book()` from `cayu.budgets`, or by `await GatewayPrices(provider).priced()` from `cayu.providers` when the model runs through Cayu Gateway. For a cap across the agent's sessions, put `BudgetLimit.usd(amount, scope="agent", key=agent_name, pricing=pricing, window=BudgetWindow.calendar(period="day"))` in the app's `BudgetPolicy` (`"month"` for a monthly cap); the default scope caps each session on its own. Do not keep your own price list or spend table. | `cayu guide references#cost-control` |
+| Large files, transcripts, generated reports | An `ArtifactStore` from `cayu.artifacts`; keep the artifact id in your own rows. For a tool's result, `cayu.tools.terminal_payload_limit(spec.max_terminal_payload_bytes)` is the largest Cayu keeps. Do not store blobs in the application database or copy a size number. | `cayu guide references#artifacts` |
+| Keeping secrets out of logs, notes or captured command output | `cayu.vaults.SecretRedactor(secrets).redact_text(...)`, or `app.redact_json(...)` with the app's own secrets. Do not write your own masking. | `cayu guide references#secrets-egress` |
 | Separate organizations (client firms, households) sharing one deployment, each with several people who sign in and see only their own organization's data; not your own customers or users, who are each one person | `cayu new NAME --preset b2b`: the web app with organizations and member sign-in | `cayu guide b2b` |
 | A product whose own frontend or other systems call the agent over an authenticated API for their end users | `cayu new NAME --preset service` | `cayu guide references#server` |
 
