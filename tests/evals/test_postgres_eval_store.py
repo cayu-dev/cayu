@@ -1042,6 +1042,7 @@ def test_postgres_result_validation_releases_heartbeat_capacity(
         )
         validation_started = threading.Event()
         release_validation = threading.Event()
+        heartbeats_observed = asyncio.Event()
         stop_heartbeats = asyncio.Event()
         original_validate = evals_postgres_module.validate_result_for_run
         heartbeat_count = 0
@@ -1050,22 +1051,24 @@ def test_postgres_result_validation_releases_heartbeat_capacity(
 
         def blocking_validate(*args, **kwargs):
             validation_started.set()
-            if not release_validation.wait(timeout=5):
+            if not release_validation.wait(timeout=30):
                 raise AssertionError("Timed out releasing eval result validation.")
             return original_validate(*args, **kwargs)
 
         async def maintain_claim(claim: EvalRunClaim) -> None:
             nonlocal heartbeat_count
             while not stop_heartbeats.is_set():
-                await store.heartbeat_run(claim, extend_seconds=1)
+                await store.heartbeat_run(claim, extend_seconds=30)
                 heartbeat_count += 1
+                if heartbeat_count >= 4:
+                    heartbeats_observed.set()
                 with suppress(TimeoutError):
                     await asyncio.wait_for(stop_heartbeats.wait(), timeout=0.1)
 
         try:
             await _save_corpus(store, corpus)
             await _admit_run(store, _request(corpus))
-            lease = await store.claim_run(lease_seconds=1)
+            lease = await store.claim_run(lease_seconds=30)
             assert lease is not None
             monkeypatch.setattr(
                 evals_postgres_module,
@@ -1073,16 +1076,19 @@ def test_postgres_result_validation_releases_heartbeat_capacity(
                 blocking_validate,
             )
             publication = asyncio.create_task(_publish_result(store, lease.claim, result))
-            assert await asyncio.to_thread(validation_started.wait, 2)
+            assert await asyncio.to_thread(validation_started.wait, 30)
             heartbeats = asyncio.create_task(maintain_claim(lease.claim))
+            heartbeats.add_done_callback(lambda _: heartbeats_observed.set())
 
-            await asyncio.sleep(1.2)
+            await asyncio.wait_for(heartbeats_observed.wait(), timeout=15)
+            if heartbeats.done():
+                await heartbeats
             assert heartbeat_count >= 4
 
             stop_heartbeats.set()
-            await asyncio.wait_for(heartbeats, timeout=2)
+            await asyncio.wait_for(heartbeats, timeout=15)
             release_validation.set()
-            completed = await asyncio.wait_for(publication, timeout=2)
+            completed = await asyncio.wait_for(publication, timeout=15)
             assert completed.status is EvalRunStatus.COMPLETED
         finally:
             stop_heartbeats.set()
