@@ -3000,6 +3000,10 @@ def create_agent_service(
         _system_diagnostics_snapshot_sink=service._attach_system_diagnostics_snapshot,
     )
     _include_external_wait_delivery(server, app, (product_api_path, control_plane_path))
+    webhooks = app._cloud_webhook_router(allow_insecure_loopback=mode is ServiceMode.DEVELOPMENT)
+    if webhooks is not None:
+        # Cloud's signed token authenticates each delivery, so no access policy wraps it.
+        server.include_router(webhooks)
     server.state.cayu_public_service = service
     server.state.cayu_public_service_manifest = manifest
     _materialize_asgi_middleware_stacks(server, seen=set())

@@ -348,6 +348,14 @@ def _build_serve_app(
                 "doesn't serve: call app.host_external_waits(...) before "
                 "create_agent_service(...), which then mounts the delivery route."
             )
+        receiver = getattr(service.cayu_app, "_cloud_webhook_receiver", None)
+        if receiver is not None and not service.cayu_app._cloud_webhooks_closed:
+            raise ServeError(
+                "The service_factory's app receives Cayu Cloud webhooks that its service "
+                "doesn't serve: call app.on_webhook_endpoint(...) and "
+                "app.on_connection_event(...) before create_agent_service(...), which then "
+                "mounts their route."
+            )
         # A service's app is a CayuApp, which always has the attribute; reading it with a
         # default keeps serve working for a service built around anything else.
         if getattr(service.cayu_app, "_tool_call_preauthorization_hosting", None) is not None:
@@ -475,6 +483,11 @@ def _build_serve_app(
         hosting = app._external_wait_hosting
         if hosting is not None and hosting.delivery_path is not None:
             print(f"External-wait delivery: POST {hosting.delivery_path}/{{source}}")
+        receiver = app._cloud_webhook_receiver
+        if receiver is not None and receiver.mounted:
+            from cayu.server.cloud_webhooks import CLOUD_WEBHOOK_PATH
+
+            print(f"Cayu Cloud webhooks: POST {CLOUD_WEBHOOK_PATH}/... ({receiver.describe()})")
         if grant_server is not None:
             print(f"Tool authorization grants: {config.api.path}/tool-authorization-grants")
         elif grant_hosting is not None:
@@ -654,6 +667,7 @@ def _include_project_routers(
         _include_router(
             server, hosting.delivery_router(), reserved, None, label="External-wait delivery"
         )
+    built: list[tuple[str, APIRouter]] = []
     for target in targets:
         try:
             build = load_target(target, label="Serve router target", normalize_errors=True)
@@ -671,6 +685,19 @@ def _include_project_routers(
         router = build(app, **options)
         if not isinstance(router, APIRouter):
             raise ServeError(f"Serve router target {target} must return a fastapi.APIRouter.")
+        built.append((target, router))
+    # After the router targets, which may subscribe to Cayu Cloud webhooks; none can after.
+    from cayu.server.cloud_webhooks import CLOUD_WEBHOOK_PATH
+
+    try:
+        webhooks = app._cloud_webhook_router(allow_insecure_loopback=development)
+    except ValueError as exc:
+        raise ServeError(str(exc)) from None
+    if webhooks is not None:
+        _include_router(server, webhooks, reserved, None, label="Cayu Cloud webhooks")
+    # Cayu's prefix stays its own even while the route isn't served.
+    reserved.add("/" + CLOUD_WEBHOOK_PATH.split("/")[1])
+    for target, router in built:
         _include_router(
             server, router, reserved, delivery_path, label=f"Serve router target {target}"
         )

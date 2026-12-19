@@ -1,9 +1,11 @@
 """Inbound-webhook helpers: verify a provider signature, and derive an idempotent
 task id from a delivery id.
 
-Cayu does not receive webhooks for you (that is your HTTP layer's job — a route in
-your ASGI app or ``cayu.server``). These two provider-agnostic helpers cover the
-parts that are easy to get subtly wrong:
+A delivery Cayu Cloud verified and signs for the Agent is received for you:
+``app.on_webhook_endpoint(...)`` and ``app.on_connection_event(...)``
+(:mod:`cayu.server.cloud_webhooks`). Any other sender's webhook is your HTTP
+layer's job — a route in your ASGI app or ``cayu.server``. These two
+provider-agnostic helpers cover the parts that are easy to get subtly wrong:
 
 - :func:`verify_webhook_signature` — constant-time HMAC verification. Defaults
   match GitHub's ``X-Hub-Signature-256``; override ``algorithm``/``prefix`` for

@@ -812,6 +812,8 @@ RegisteredEnvironment = runtime_records.RegisteredEnvironment
 _WorkerStepResult = TypeVar("_WorkerStepResult")
 
 if TYPE_CHECKING:
+    from fastapi import APIRouter
+
     from cayu.approvals.authorization_grant_hosting import ToolAuthorizationGrantHosting
     from cayu.approvals.tool_call_preauthorization_hosting import (
         ToolCallPreauthorizationHosting,
@@ -872,6 +874,7 @@ if TYPE_CHECKING:
         SessionSteeringReceipt,
         StopAfterCurrentToolRoundRequest,
     )
+    from cayu.server.cloud_webhooks import CloudWebhookDelivery, CloudWebhookReceiver
     from cayu.sessions._participant_discovery import (
         ParticipantSessionCursor,
         ParticipantSessionReference,
@@ -1335,6 +1338,8 @@ class CayuApp(
         # And when one may wake a call early (``may_wake_early``): its notices and sweep.
         self._early_wakes: Any = None
         self._external_wait_hosting: ExternalWaitHosting | None = None
+        self._cloud_webhook_receiver: CloudWebhookReceiver | None = None
+        self._cloud_webhooks_closed = False
         self._tool_authorization_grant_hosting: ToolAuthorizationGrantHosting | None = None
         self._tool_call_preauthorization_hosting: ToolCallPreauthorizationHosting | None = None
         self._recovery_task_store = task_store
@@ -6154,6 +6159,61 @@ class CayuApp(
     tool_authorization_grant_hosting = property(_tool_authorization_grant_hosting)
     host_tool_call_preauthorizations = _host_tool_call_preauthorizations
     tool_call_preauthorization_hosting = property(_tool_call_preauthorization_hosting)
+
+    def on_webhook_endpoint(
+        self, name: str, *, task: TaskCreate | Callable[[CloudWebhookDelivery], TaskCreate]
+    ) -> None:
+        """Make each delivery Cayu Cloud sends from webhook endpoint ``name`` one task.
+
+        ``task`` is a ``TaskCreate`` template without ``task_id`` or ``input``, whose input
+        each delivery fills, or a function building one from the
+        :class:`~cayu.server.cloud_webhooks.CloudWebhookDelivery`. ``name`` is the
+        endpoint's name on Cayu Cloud. ``cayu serve`` and ``create_agent_service`` (not a
+        bare ``create_server``) serve ``POST /.cayu/webhooks/...`` outside their auth, as
+        Cloud's signed token authenticates each delivery. Call it before
+        ``create_agent_service``.
+        """
+
+        self._cloud_webhooks().add_endpoint(name, task=task)
+
+    def on_connection_event(
+        self,
+        slot: str,
+        *,
+        events: Iterable[str],
+        task: TaskCreate | Callable[[CloudWebhookDelivery], TaskCreate],
+    ) -> None:
+        """Make each of ``events`` Cayu Cloud sends through connection slot ``slot`` one task.
+
+        ``events`` are the sender's: ``app_mention`` for a Slack mention, or an event and
+        action such as ``pull_request.opened``, where ``pull_request`` takes every action.
+        The slot must be declared (``require_connection`` or an agent's connector tools) by
+        the time the service is built. ``task`` and the route are as
+        :meth:`on_webhook_endpoint`'s; one slot may send different events to different tasks.
+        """
+
+        self._cloud_webhooks().add_connection_event(slot, events=events, task=task)
+
+    def _cloud_webhooks(self) -> CloudWebhookReceiver:
+        from cayu.server.cloud_webhooks import CloudWebhookReceiver
+
+        if self._cloud_webhooks_closed:
+            raise ValueError(
+                "Subscribe to Cayu Cloud webhooks before create_agent_service(...) or "
+                "cayu serve builds the service."
+            )
+        if self._cloud_webhook_receiver is None:
+            self._cloud_webhook_receiver = CloudWebhookReceiver(self)
+        return self._cloud_webhook_receiver
+
+    def _cloud_webhook_router(self, *, allow_insecure_loopback: bool) -> APIRouter | None:
+        """Close webhook subscriptions, subscribed or not, and build their route, if any."""
+
+        self._cloud_webhooks_closed = True
+        receiver = self._cloud_webhook_receiver
+        if receiver is None:
+            return None
+        return receiver.router(allow_insecure_loopback=allow_insecure_loopback)
 
     def register_task_type(self, spec: TaskTypeSpec) -> TaskTypeSpec:
         """Declare a public task type without starting or scheduling work."""

@@ -817,14 +817,16 @@ def _delivery_path(path: str) -> str:
     if (
         len(segments) < 2
         or segments[0]
+        # Cayu's own reserved prefix, where Cayu Cloud's webhooks arrive.
+        or segments[1] == ".cayu"
         or any(
             not segment or segment in {".", ".."} or not set(segment) <= _PATH_SEGMENT_CHARACTERS
             for segment in segments[1:]
         )
     ):
         raise ValueError(
-            "delivery_path must be a fixed path such as /webhooks/waits: segments of "
-            "letters, digits, '-', '.', '_' or '~', without a trailing slash."
+            "delivery_path must be a fixed path such as /webhooks/waits, outside /.cayu: "
+            "segments of letters, digits, '-', '.', '_' or '~', without a trailing slash."
         )
     return path
 

@@ -6181,6 +6181,76 @@ Cloud reads it from the deployment root's uploaded `cayu-cloud.toml`. A custom
 keep webhooks yet ignores the table. `cayu cloud init` writes no `[webhooks]`, because it
 cannot know which paths receive them.
 
+## Webhooks Cayu Cloud verifies
+
+An Organization admin can give the Agent a webhook endpoint on Cayu Cloud (a GitHub webhook, or
+any sender that signs its body with HMAC-SHA256), and a connection slot can hear events through
+the install's own app (a Slack mention in a channel the slot's binding claims). Cloud checks the
+sender's signature itself, deduplicates and keeps each delivery, and sends it to the Agent at
+`POST /.cayu/webhooks/...` with the sender's headers and body and an `X-Cayu-Cloud-Delivery`
+token it signs for that send. No `cayu-cloud.toml` entry is needed. The Agent subscribes to each
+source once, naming the task its deliveries become:
+
+```python
+from cayu.tasks.creation import TaskCreate
+
+app.require_connection("slack", connectors=("slack",))
+app.on_connection_event(
+    "slack", events=["app_mention"], task=TaskCreate(type="reply", assigned_agent_name="helper")
+)
+app.on_webhook_endpoint(
+    "github-issues", task=TaskCreate(type="triage", assigned_agent_name="triager")
+)
+```
+
+`events` are the sender's: `app_mention` is the Slack event Cloud delivers. A slot may send
+different events to different tasks, each event to one; an event may name an action
+(`pull_request.opened`), and an event without one takes every action. The slot must be declared,
+with `require_connection` or an agent's connector tools, by the time the service is built: one
+that isn't stops `cayu serve` and `create_agent_service` with an error naming it. Subscribe
+before `create_agent_service(...)`, which mounts the route.
+
+`cayu serve` then serves `POST /.cayu/webhooks/{path}` outside `--auth`, since the token is
+the authentication; every other route keeps its auth. Cloud sets
+`CAYU_WEBHOOK_DELIVERY_ISSUER`, `CAYU_WEBHOOK_DELIVERY_AUDIENCE` and
+`CAYU_WEBHOOK_DELIVERY_JWKS_URL` on every Agent. Without them, as on a laptop, the route isn't
+served and one warning says so; `cayu serve --dev` also accepts a plain-HTTP loopback JWKS.
+For each delivery the route:
+
+- checks the token: ES256 with a key from the JWKS at `CAYU_WEBHOOK_DELIVERY_JWKS_URL`, `typ`
+  `cayu-webhook-delivery+jwt`, `iss`, `aud` and live (it lasts five minutes);
+- checks, before reading the body, that the Agent subscribes to the token's `endpoint_name` or
+  `slot`, routing on the token and never the path;
+- reads the body up to 5 MiB, the most Cloud keeps, and checks the token's `body_sha256` is
+  its hash; then, for a connection, that the slot takes the body's event;
+- creates one task per delivery (the token's `jti`, the same on every send of it), so a
+  delivery Cloud sends again, or two sends racing, make one task.
+
+Cloud sends a delivery again after a `5xx`, `408`, `425` or `429`, holding the Agent's later
+deliveries behind it, and drops it after any other `4xx`. So the route answers `202` with
+`{"task_id", "duplicate"}`, also for a delivery already taken; `401` for a missing, forged or
+invalid token, or a body it doesn't name; `404` for an endpoint, slot, kind or event the Agent
+doesn't take, since sending it again can't change that; `413` for a body over 5 MiB; `422` for
+a delivery that can't become a task; and `503`, so Cloud sends it again with a new token, while
+Cloud's keys can't be fetched, for a key the Agent hasn't fetched yet, or for a token Cloud
+signed that is expired or not yet valid by the Agent's clock. No answer but `202` creates a
+task.
+
+A template's task gets `input` with `delivery_id`, `organization`, `kind` (`endpoint` or
+`connector`), `endpoint` and `endpoint_name` or `connection`, `slot` and `event`, `sender`
+(`github`, `hmac` or `slack`), `sender_delivery_id`, `received_at`, the sender's `headers`
+(lower-case, without `Authorization`, `Cookie` or Cloud's token) and the `body` as text, or
+`body_base64` for a body that isn't UTF-8 text. The sender's query string isn't in the token,
+so it isn't kept. Pass a function instead of a template to build each task from the
+`CloudWebhookDelivery` yourself, for example to pick its type or a `concurrency_key` per Slack
+thread; the receiver still sets its `task_id`. A Slack mention's body is Slack's
+`event_callback` JSON without Slack's verification `token`: `event` holds the `type`
+(`app_mention`), the `channel`, the person's `user`, the `text`, `ts`, and `thread_ts` for a
+mention in a thread.
+
+To check a provider's signature yourself on a route of your own, without Cloud, use
+`cayu.webhooks.verify_webhook_signature`.
+
 ## Operator check
 
 `cayu cloud service status` says whether the Agent's processes are up, not whether the Agent
