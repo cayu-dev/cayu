@@ -821,3 +821,128 @@ def test_uninspectable_destination_on_valid_project_exact_text(tmp_path, capsys)
         assert res.err == ""
         doc = json.loads(res.out)
         assert doc["error"]["message"] == expected
+
+
+@pytest.mark.parametrize("state", ["valid", "with_problems"])
+@pytest.mark.parametrize("destination_kind", ["under_file", "symlink_loop"])
+@pytest.mark.parametrize("command", [run_objectives, run_metrics])
+def test_loaded_declaration_refusal_prints_nonempty_text_report(
+    tmp_path, capsys, state, destination_kind, command
+):
+    import shutil
+    from pathlib import Path
+
+    example = Path(__file__).resolve().parents[2] / "examples" / "improvement_objectives"
+    project = tmp_path / "project"
+    shutil.copytree(example, project)
+    expected_baseline_rc = 0
+    if state == "with_problems":
+        (project / "evals" / "improvement.json").unlink()
+        expected_baseline_rc = 2
+
+    if destination_kind == "under_file":
+        blocker = tmp_path / "blocker"
+        blocker.write_text("not a directory")
+        dest = blocker / "report.txt"
+        expected_refusal = (
+            f"The report was not written to {dest} because "
+            "the report destination could not be checked. "
+            "Choose another report path or run again without --output."
+        )
+    else:
+        loop_a = tmp_path / "loop_a"
+        loop_b = tmp_path / "loop_b"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        dest = loop_a
+        expected_refusal = (
+            f"The report was not written to {dest} because "
+            "the report destination could not be checked. "
+            "Choose another report path or run again without --output. "
+            f"{_older_notice(str(dest))}"
+        )
+
+    assert command(_args(project, mode="table")) == expected_baseline_rc
+    terminal = capsys.readouterr()
+    assert terminal.out != ""
+    if state == "with_problems":
+        assert terminal.out.startswith(
+            f"Invalid improvement declaration in {project / 'pyproject.toml'}:\n"
+        )
+    elif command is run_objectives:
+        assert terminal.out.startswith("Valid improvement declaration ")
+    else:
+        assert terminal.out.startswith("Declared metrics\n")
+
+    assert command(_args(project, dest, "table")) == 2
+    res = capsys.readouterr()
+    assert res.out == terminal.out
+    assert res.out != ""
+    assert res.err == f"{terminal.err}error: {expected_refusal}\n"
+
+
+@pytest.mark.parametrize(
+    ("table_name", "entry", "expected_field"),
+    [
+        ("host_scorers", '{entry_point = "score:grade"}', "host_scorers.*.entry_point"),
+        ("held_out", '{split = "split"}', "held_out.@key"),
+    ],
+)
+def test_per_target_tables_above_limit_refuse_output_exact_text(
+    tmp_path, capsys, table_name, entry, expected_field
+):
+    from cayu.evals._objective_fields import _MAX_ENTRIES
+
+    assert _MAX_ENTRIES == 256
+    _prepare(tmp_path)
+    header = (
+        "[tool.cayu.improvement]\n"
+        'objectives = "goals.toml"\n'
+        'metrics = "m.toml"\n'
+        'eval_targets = ["checks:run"]\n'
+        f"[tool.cayu.improvement.{table_name}]\n"
+    )
+    entries_over = "".join(f'"t{i}:r" = {entry}\n' for i in range(_MAX_ENTRIES + 1))
+    (tmp_path / "pyproject.toml").write_text(header + entries_over)
+
+    existing = tmp_path / "report"
+    absent = tmp_path / "new"
+    _assert_inexact(tmp_path, [tmp_path / "prompt.txt", existing, absent], capsys)
+
+    for command in (run_objectives, run_metrics):
+        assert command(_args(tmp_path, mode="table")) == 2
+        terminal_table = capsys.readouterr()
+        assert command(_args(tmp_path, mode="json")) == 2
+        baseline_json = json.loads(capsys.readouterr().out)
+
+        for dest, has_older in ((absent, False), (existing, True)):
+            before = _snapshot(dest)
+            expected = (
+                f"The report was not written to {dest} because "
+                f"{expected_field} has more than 256 targets. {_REFUSED}"
+            )
+            if has_older:
+                expected = f"{expected} {_older_notice(str(dest))}"
+
+            assert command(_args(tmp_path, dest, "table")) == 2
+            res = capsys.readouterr()
+            assert _snapshot(dest) == before
+            assert res.out == terminal_table.out
+            assert res.err == f"{terminal_table.err}error: {expected}\n"
+
+            assert command(_args(tmp_path, dest, "json")) == 2
+            res = capsys.readouterr()
+            assert _snapshot(dest) == before
+            assert res.err == ""
+            doc = json.loads(res.out)
+            assert doc["error"]["message"] == f"{baseline_json['error']['message']}\n{expected}"
+
+    # Exactly 256 entries stays within the per-target mapping limit and writes the report.
+    entries_at_limit = "".join(f'"t{i}:r" = {entry}\n' for i in range(_MAX_ENTRIES))
+    (tmp_path / "pyproject.toml").write_text(header + entries_at_limit)
+    for idx, command in enumerate((run_objectives, run_metrics)):
+        at_limit = tmp_path / f"at_limit_{idx}.txt"
+        assert command(_args(tmp_path, at_limit, "table")) == 2
+        res = capsys.readouterr()
+        assert at_limit.exists()
+        assert "has more than 256 targets" not in res.err
