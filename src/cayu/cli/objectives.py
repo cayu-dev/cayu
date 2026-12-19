@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
 import stat
 import sys
 from collections.abc import Iterable
@@ -424,7 +425,10 @@ def _output_refusal(output: str, start: Path, inputs: _ReportInputs) -> str | No
     """Compare the destination with an exact snapshot before the sole open."""
     if "\x00" in output:
         return "Remove the NUL byte from --output."
-    requested = Path(os.path.abspath(output))
+    abspath = os.path.abspath
+    sep = os.sep
+    posix_fast_path = os.name == "posix" and sep == "/" and abspath is posixpath.abspath
+    requested = Path(abspath(output))
     try:
         try:
             destination = Path(output).resolve(strict=True)
@@ -436,10 +440,23 @@ def _output_refusal(output: str, start: Path, inputs: _ReportInputs) -> str | No
             destination = Path(output).resolve()
     except Exception as exc:
         raise _DestinationCheckError() from exc
+    req_key: str | Path = str(requested) if posix_fast_path else requested
+    dest_key: str | Path = str(destination) if posix_fast_path else destination
+    exact_keys: tuple[str | Path, str | Path] = (req_key, dest_key)
+    req_ancestors: set[str | Path] = (
+        {str(p) for p in (requested, *requested.parents)}
+        if posix_fast_path
+        else {requested, *requested.parents}
+    )
+    dest_ancestors: set[str | Path] = (
+        {str(p) for p in (destination, *destination.parents)}
+        if posix_fast_path
+        else {destination, *destination.parents}
+    )
     directory = start.resolve()
     project_files = ((p / "pyproject.toml", False) for p in (directory, *directory.parents))
 
-    def protected(snapshot: _ReportInputs) -> Iterable[tuple[Path, bool]]:
+    def candidates(snapshot: _ReportInputs) -> Iterable[tuple[Path, bool]]:
         yield from snapshot.paths.items()
         # Check every candidate name, including dangling links a new file
         # could activate. A hard link can have an unrelated basename.
@@ -453,39 +470,125 @@ def _output_refusal(output: str, start: Path, inputs: _ReportInputs) -> str | No
                     continue
             yield path, False
 
-    parents: dict[Path, Path] = {}
+    parents: dict[Path, str] = {}
 
-    def check(paths: Iterable[tuple[Path, bool]]) -> str | None:
+    def resolve_parent(parent: Path) -> str:
+        resolved = parents.get(parent)
+        if resolved is None:
+            resolved = str(parent.resolve())
+            parents[parent] = resolved
+        return resolved
+
+    def join_abs(parent_abs: str, name: str) -> str:
+        return f"{parent_abs}{sep}{name}" if not parent_abs.endswith(sep) else f"{parent_abs}{name}"
+
+    def check_one(path: Path, tree: bool) -> str | None:
+        lex_key: str | Path = abspath(str(path)) if posix_fast_path else Path(abspath(path))
+        conflict = (
+            (lex_key in req_ancestors or lex_key in dest_ancestors)
+            if tree
+            else (lex_key in exact_keys)
+        )
+        if not conflict:
+            try:
+                path.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                # Resolve even a missing leaf through its real parent.
+                joined = join_abs(resolve_parent(path.parent), path.name)
+                res_key: str | Path = abspath(joined) if posix_fast_path else Path(abspath(joined))
+            else:
+                resolved_path = path.resolve()
+                res_key = str(resolved_path) if posix_fast_path else resolved_path
+                if info is not None:
+                    try:
+                        conflict = os.path.samestat(info, path.stat())
+                    except FileNotFoundError:
+                        # A dangling link still reserves its resolved name.
+                        conflict = False
+            conflict |= (res_key in dest_ancestors) if tree else (res_key == dest_key)
+        if conflict:
+            return f"--output must not overwrite {path}. Choose another report path."
+        return None
+
+    def check_paths(paths: Iterable[tuple[Path, bool]]) -> str | None:
         for path, tree in paths:
-            lexical = Path(os.path.abspath(path))
-            conflict = requested == lexical or destination == lexical
-            if tree:
-                conflict |= requested.is_relative_to(lexical) or destination.is_relative_to(lexical)
-            if not conflict:
-                try:
-                    path.lstat()
-                except (FileNotFoundError, NotADirectoryError):
-                    # Resolve even a missing leaf through its real parent.
-                    parent = path.parent
-                    if parent not in parents:
-                        parents[parent] = parent.resolve()
-                    resolved = Path(os.path.abspath(parents[parent] / path.name))
-                else:
-                    resolved = path.resolve()
-                    if info is not None:
-                        try:
-                            conflict = os.path.samestat(info, path.stat())
-                        except FileNotFoundError:
-                            # A dangling link still reserves its resolved name.
-                            conflict = False
-                conflict |= destination == resolved or (
-                    tree and destination.is_relative_to(resolved)
-                )
+            refusal = check_one(path, tree)
+            if refusal is not None:
+                return refusal
+        return None
+
+    def check_relative(root: Path, relative_paths: dict[str, bool]) -> str | None:
+        root_str = str(root)
+        prefix = root_str if root_str.endswith(sep) else root_str + sep
+        root_abs = abspath(root_str)
+        parent_abs_cache: dict[str, str] = {"": root_abs}
+        rel_parents: dict[str, str] = {}
+
+        def get_parent_abs(dir_rel: str) -> str:
+            cached = parent_abs_cache.get(dir_rel)
+            if cached is None:
+                up_rel, _, leaf = dir_rel.rpartition("/")
+                cached = join_abs(get_parent_abs(up_rel), leaf)
+                parent_abs_cache[dir_rel] = cached
+            return cached
+
+        for rel, tree in relative_paths.items():
+            parent_rel, _, name = rel.rpartition("/")
+            if posix_fast_path:
+                lex_key: str | Path = join_abs(get_parent_abs(parent_rel), name)
+                path = None
+            else:
+                path = root / rel
+                lex_key = Path(abspath(path))
+            conflict = (
+                (lex_key in req_ancestors or lex_key in dest_ancestors)
+                if tree
+                else (lex_key in exact_keys)
+            )
+            if conflict:
+                if path is None:
+                    path = Path(prefix + rel)
+                return f"--output must not overwrite {path}. Choose another report path."
+            if path is None:
+                path = Path(prefix + rel)
+            try:
+                path.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                res_parent = rel_parents.get(parent_rel)
+                if res_parent is None:
+                    if parent_rel:
+                        parent_path = (
+                            Path(prefix + parent_rel) if posix_fast_path else root / parent_rel
+                        )
+                    else:
+                        parent_path = root
+                    res_parent = resolve_parent(parent_path)
+                    rel_parents[parent_rel] = res_parent
+                joined = join_abs(res_parent, name)
+                res_key: str | Path = joined if posix_fast_path else Path(abspath(joined))
+            else:
+                resolved_path = path.resolve()
+                res_key = str(resolved_path) if posix_fast_path else resolved_path
+                if info is not None:
+                    try:
+                        conflict = os.path.samestat(info, path.stat())
+                    except FileNotFoundError:
+                        # A dangling link still reserves its resolved name.
+                        conflict = False
+            conflict |= (res_key in dest_ancestors) if tree else (res_key == dest_key)
             if conflict:
                 return f"--output must not overwrite {path}. Choose another report path."
         return None
 
-    return check(project_files) or check(protected(inputs))
+    return (
+        check_paths(project_files)
+        or (
+            check_relative(inputs.root, inputs.relative_paths)
+            if inputs.root is not None and inputs.relative_paths
+            else None
+        )
+        or check_paths(candidates(inputs))
+    )
 
 
 def _json(document: dict[str, Any]) -> str:

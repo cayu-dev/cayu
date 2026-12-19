@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -1282,3 +1285,923 @@ def test_root_manifest_refuses_every_output(tmp_path, capsys, name):
     (root / "goals.toml").write_text(_GOALS.split("[mutable_surfaces]")[0])
     for target in (data, manifest, root / "report", tmp_path / "outside"):
         _refuses(root, target, capsys, inexact=True)
+
+
+def _reference_is_normalized_relative_posix_path(value: str) -> bool:
+    from pathlib import PurePosixPath
+
+    path = PurePosixPath(value)
+    return not (
+        path.is_absolute()
+        or "\\" in value
+        or ":" in value
+        or any(part in {"", ".", ".."} for part in value.split("/"))
+        or path.as_posix() != value
+    )
+
+
+def _reference_report_inputs(source):
+    from cayu.evals.benchmark_package import _BENCHMARK_MANIFEST_NAME, _benchmark_manifest_path
+    from cayu.evals.objectives import (
+        _InexactInputs,
+        _input_document,
+        _module_attribute,
+        _pointers,
+        _project_path,
+        _ReportInputs,
+        _resolve_module,
+    )
+
+    root = source.pyproject.parent
+    paths: dict[Path, bool] = {}
+    lookups: set[Path] = set()
+    modules: set[str] = set()
+    documents = [("improvement", source.improvement)]
+    while documents:
+        scope, table = documents.pop()
+        for kind, value in _pointers(scope, table):
+            if kind == "module":
+                try:
+                    modules.add(_module_attribute(value, "eval target"))
+                except ValueError as exc:
+                    raise _InexactInputs(
+                        "a module reference must use module:attribute syntax"
+                    ) from exc
+            else:
+                try:
+                    path = root / _project_path(value, "input")
+                except ValueError as exc:
+                    raise _InexactInputs(
+                        "an input is not a normalized project-relative path"
+                    ) from exc
+                tree = kind in {"path", "private", "package"}
+                paths[path] = paths.get(path, False) or tree
+                if kind in {"objectives", "metrics"}:
+                    documents.append((kind, _input_document(root, value, kind)))
+                else:
+                    try:
+                        path.stat()
+                    except (FileNotFoundError, NotADirectoryError):
+                        present = False
+                    else:
+                        present = True
+                    if kind == "package":
+                        manifest = (
+                            _benchmark_manifest_path(path)
+                            if present or path.name == _BENCHMARK_MANIFEST_NAME
+                            else path / _BENCHMARK_MANIFEST_NAME
+                        )
+                        if manifest.parent == root:
+                            raise _InexactInputs(
+                                "a benchmark manifest at the project root needs its own directory"
+                            )
+                        paths[manifest.parent] = True
+                        paths.setdefault(manifest, False)
+    for target in modules:
+        for path in _resolve_module(root, target, lookups=lookups).files:
+            paths[path] = True
+    return _ReportInputs(paths, lookups)
+
+
+def _reference_output_refusal(output: str, start: Path, inputs) -> str | None:
+    import stat
+
+    from cayu.cli.objectives import _DestinationCheckError
+
+    if "\x00" in output:
+        return "Remove the NUL byte from --output."
+    requested = Path(os.path.abspath(output))
+    try:
+        try:
+            destination = Path(output).resolve(strict=True)
+            info = destination.stat()
+            if not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1:
+                return "--output must not overwrite a file with multiple hard links. Choose another report path."
+        except FileNotFoundError:
+            info = None
+            destination = Path(output).resolve()
+    except Exception as exc:
+        raise _DestinationCheckError() from exc
+    directory = start.resolve()
+    project_files = ((p / "pyproject.toml", False) for p in (directory, *directory.parents))
+
+    def protected(snapshot):
+        yield from snapshot.paths.items()
+        for path in snapshot.candidates():
+            if path.name not in (requested.name, destination.name):
+                try:
+                    mode = path.lstat().st_mode
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                if not stat.S_ISLNK(mode):
+                    continue
+            yield path, False
+
+    parents: dict[Path, Path] = {}
+
+    def check(paths):
+        for path, tree in paths:
+            lexical = Path(os.path.abspath(path))
+            conflict = requested == lexical or destination == lexical
+            if tree:
+                conflict |= requested.is_relative_to(lexical) or destination.is_relative_to(lexical)
+            if not conflict:
+                try:
+                    path.lstat()
+                except (FileNotFoundError, NotADirectoryError):
+                    parent = path.parent
+                    if parent not in parents:
+                        parents[parent] = parent.resolve()
+                    resolved = Path(os.path.abspath(parents[parent] / path.name))
+                else:
+                    resolved = path.resolve()
+                    if info is not None:
+                        try:
+                            conflict = os.path.samestat(info, path.stat())
+                        except FileNotFoundError:
+                            conflict = False
+                conflict |= destination == resolved or (
+                    tree and destination.is_relative_to(resolved)
+                )
+            if conflict:
+                return f"--output must not overwrite {path}. Choose another report path."
+        return None
+
+    return check(project_files) or check(protected(inputs))
+
+
+def _trace_filesystem_calls(monkeypatch, fn, *fn_args):
+    """Run ``fn(*fn_args)`` while recording filesystem inspection calls and arguments in order."""
+    trace: list[tuple[object, ...]] = []
+    orig_stat = os.stat
+    orig_lstat = os.lstat
+    orig_readlink = os.readlink
+    orig_realpath = os.path.realpath
+    orig_resolve = Path.resolve
+    orig_samestat = os.path.samestat
+    orig_scandir = os.scandir
+    orig_listdir = os.listdir
+
+    def fmt_arg(value):
+        return os.fspath(value) if isinstance(value, (str, bytes, os.PathLike)) else value
+
+    def wrapped_stat(path, *args, **kwargs):
+        trace.append(("os.stat", fmt_arg(path), kwargs.get("follow_symlinks", True)))
+        return orig_stat(path, *args, **kwargs)
+
+    def wrapped_lstat(path, *args, **kwargs):
+        trace.append(("os.lstat", fmt_arg(path)))
+        return orig_lstat(path, *args, **kwargs)
+
+    def wrapped_readlink(path, *args, **kwargs):
+        trace.append(("os.readlink", fmt_arg(path)))
+        return orig_readlink(path, *args, **kwargs)
+
+    def wrapped_realpath(path, *args, **kwargs):
+        trace.append(("os.path.realpath", fmt_arg(path), kwargs.get("strict", False)))
+        return orig_realpath(path, *args, **kwargs)
+
+    def wrapped_resolve(self, strict=False):
+        trace.append(("Path.resolve", str(self), strict))
+        return orig_resolve(self, strict=strict)
+
+    def wrapped_samestat(s1, s2):
+        trace.append(("os.path.samestat", (s1.st_dev, s1.st_ino), (s2.st_dev, s2.st_ino)))
+        return orig_samestat(s1, s2)
+
+    def wrapped_scandir(path="."):
+        trace.append(("os.scandir", fmt_arg(path)))
+        return orig_scandir(path)
+
+    def wrapped_listdir(path="."):
+        trace.append(("os.listdir", fmt_arg(path)))
+        return orig_listdir(path)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "stat", wrapped_stat)
+        mp.setattr(os, "lstat", wrapped_lstat)
+        mp.setattr(os, "readlink", wrapped_readlink)
+        mp.setattr(os.path, "realpath", wrapped_realpath)
+        mp.setattr(Path, "resolve", wrapped_resolve)
+        mp.setattr(os.path, "samestat", wrapped_samestat)
+        mp.setattr(os, "scandir", wrapped_scandir)
+        mp.setattr(os, "listdir", wrapped_listdir)
+        try:
+            outcome = ("ok", fn(*fn_args))
+        except Exception as exc:
+            outcome = ("exc", type(exc), str(exc))
+    return outcome, trace
+
+
+def test_output_guard_matches_reference_filesystem_call_trace(tmp_path, monkeypatch):
+    import random
+
+    from cayu.cli.objectives import _output_refusal
+    from cayu.evals.objectives import _discover_improvement
+
+    rng = random.Random(17)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("external", encoding="utf-8")
+    outside_hard = tmp_path / "hard_a.txt"
+    outside_hard.write_text("two links", encoding="utf-8")
+    outside_hard_b = tmp_path / "hard_b.txt"
+    os.link(outside_hard, outside_hard_b)
+
+    comparisons = 0
+    for tree_index in range(4):
+        root = tmp_path / f"tree_{tree_index}"
+        root.mkdir()
+        (root / "goals.toml").write_text(_GOALS, encoding="utf-8")
+        (root / "metrics.toml").write_text(
+            "schema_version = 1\n"
+            "[[metrics]]\n"
+            'id = "m1"\n'
+            'kind = "pass_rate"\n'
+            'source = { kind = "eval_target", eval_target = "pkg.mod:fn" }\n',
+            encoding="utf-8",
+        )
+        (root / "pkg").mkdir()
+        (root / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+        (root / "pkg" / "mod.py").write_text("fn = None\n", encoding="utf-8")
+        (root / "data").mkdir()
+        (root / "data-old").mkdir()
+        (root / "data.old").mkdir()
+        (root / "dataX").mkdir()
+        (root / "corpus.json").write_text("{}", encoding="utf-8")
+        (root / "bench").mkdir()
+        (root / "bench" / "benchmark.json").write_text("{}", encoding="utf-8")
+
+        withheld: list[str] = []
+        for idx in range(12):
+            sub = rng.choice(["data", "data/sub", "data/deep/nested"])
+            rel = f"{sub}/item_{idx}.txt"
+            withheld.append(rel)
+            target = root / rel
+            kind = rng.choice(["missing", "file", "symlink_file", "dangling", "hardlink"])
+            if kind == "file":
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(f"val-{idx}", encoding="utf-8")
+            elif kind == "symlink_file" and sys.platform != "win32":
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.symlink_to(outside)
+            elif kind == "dangling" and sys.platform != "win32":
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.symlink_to(tmp_path / f"dangling_{tree_index}_{idx}.txt")
+            elif kind == "hardlink":
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src = tmp_path / f"linked_src_{tree_index}_{idx}.txt"
+                src.write_text("shared", encoding="utf-8")
+                os.link(src, target)
+        # Repeat an entry across scorers and overlap a module path with a corpus/body path.
+        withheld_dup = [withheld[0], withheld[-1]]
+
+        body_paths = ["pkg/mod.py"] if tree_index % 2 == 0 else []
+        if body_paths:
+            (root / "goals.toml").write_text(
+                _GOALS.replace(
+                    'body_paths = ["prompt.txt", "body"]', 'body_paths = ["pkg/mod.py"]'
+                ),
+                encoding="utf-8",
+            )
+
+        (root / "pyproject.toml").write_text(
+            "[tool.cayu.improvement]\n"
+            'objectives = "goals.toml"\n'
+            'metrics = "metrics.toml"\n'
+            'corpora = ["corpus.json"]\n'
+            'benchmark_packages = ["bench", "missing_bench"]\n'
+            'evaluator_only_paths = ["data"]\n'
+            'eval_targets = ["pkg.mod:fn"]\n'
+            '[tool.cayu.improvement.host_scorers."pkg.mod:fn"]\n'
+            'entry_point = "pkg.mod:fn"\n'
+            f"withheld = {json.dumps(withheld)}\n"
+            '[tool.cayu.improvement.host_scorers."other.mod:fn"]\n'
+            'entry_point = "other.mod:fn"\n'
+            f"withheld = {json.dumps(withheld_dup)}\n"
+            '[tool.cayu.improvement.held_out."pkg.mod:fn"]\n'
+            f'split = "{withheld[0]}"\n',
+            encoding="utf-8",
+        )
+
+        source = _discover_improvement(root, report_issues=[])
+        assert source is not None
+
+        # Warm PathFinder cache so module discovery does not differ between first and second run.
+        _ = source.report_inputs()
+
+        ref_in_outcome, ref_in_trace = _trace_filesystem_calls(
+            monkeypatch, _reference_report_inputs, source
+        )
+        act_in_outcome, act_in_trace = _trace_filesystem_calls(monkeypatch, source.report_inputs)
+        assert ref_in_outcome[0] == "ok" and act_in_outcome[0] == "ok"
+        assert act_in_trace == ref_in_trace
+        assert not any(call[0] in {"os.scandir", "os.listdir"} for call in act_in_trace)
+
+        ref_inputs = ref_in_outcome[1]
+        act_inputs = act_in_outcome[1]
+
+        outputs = [
+            str(tmp_path / f"report_{tree_index}.json"),
+            str(outside),
+            str(outside_hard),
+            str(root / "data-old" / "report.json"),
+            str(root / "data.old" / "report.json"),
+            str(root / "dataX" / "report.json"),
+            str(root / "data" / "new_report.json"),
+            str(root / withheld[0]),
+            str(root / withheld[-1]),
+            str(root / "pyproject.toml"),
+            str(root / "pkg" / "mod.py"),
+            str(root / "bench" / "nested.json"),
+            str(root / "missing_bench" / "benchmark.json"),
+            str(root / "data" / ".." / "data-old" / "ok.json"),
+            str(root / "data" / ".." / "data" / "blocked.json"),
+            str(root),
+            "bad\x00out.json",
+        ]
+        if sys.platform != "win32":
+            outputs.append(str(tmp_path / f"dangling_{tree_index}_0.txt"))
+
+        for output in outputs:
+            ref_out, ref_trace = _trace_filesystem_calls(
+                monkeypatch, _reference_output_refusal, output, root, ref_inputs
+            )
+            act_out, act_trace = _trace_filesystem_calls(
+                monkeypatch, _output_refusal, output, root, act_inputs
+            )
+            assert act_out == ref_out, f"decision mismatch for {output!r}"
+            assert act_trace == ref_trace, f"trace mismatch for {output!r}"
+            assert not any(call[0] in {"os.scandir", "os.listdir"} for call in act_trace)
+            comparisons += 1
+
+    if sys.platform != "win32":
+        loop_root = tmp_path / "loop_tree"
+        loop_root.mkdir()
+        (loop_root / "goals.toml").write_text(_GOALS, encoding="utf-8")
+        (loop_root / "data").mkdir()
+        loop = loop_root / "data" / "loop.txt"
+        loop.symlink_to(loop)
+        (loop_root / "pyproject.toml").write_text(
+            "[tool.cayu.improvement]\n"
+            'objectives = "goals.toml"\n'
+            'evaluator_only_paths = ["data"]\n'
+            '[tool.cayu.improvement.host_scorers."s:run"]\n'
+            'entry_point = "s:run"\n'
+            'withheld = ["data/loop.txt"]\n',
+            encoding="utf-8",
+        )
+        loop_source = _discover_improvement(loop_root, report_issues=[])
+        assert loop_source is not None
+        ref_err, ref_err_trace = _trace_filesystem_calls(
+            monkeypatch, _reference_report_inputs, loop_source
+        )
+        act_err, act_err_trace = _trace_filesystem_calls(monkeypatch, loop_source.report_inputs)
+        assert act_err[0] == "exc" and act_err == ref_err
+        assert act_err_trace == ref_err_trace
+        assert not any(call[0] in {"os.scandir", "os.listdir"} for call in act_err_trace)
+
+    assert comparisons >= 68
+
+
+def test_path_logic_matches_reference_over_generated_cases(tmp_path):
+    import random
+    import unicodedata
+
+    from cayu.cli.objectives import _output_refusal
+    from cayu.evals.benchmark_package import _is_normalized_relative_posix_path
+    from cayu.evals.objectives import _ReportInputs
+
+    rng = random.Random(2026)
+
+    # 1. Normalized relative POSIX path oracle (explicit edge cases + 2,500 seeded random strings).
+    deep_valid = "/".join(f"d{i}" for i in range(45))
+    deep_dot = "/".join([*(f"d{i}" for i in range(40)), ".", "leaf"])
+    deep_dotdot = "/".join([*(f"d{i}" for i in range(40)), "..", "leaf"])
+    deep_empty = "/".join([*(f"d{i}" for i in range(40)), "", "leaf"])
+    nfc = unicodedata.normalize("NFC", "caf\u00e9")
+    nfd = unicodedata.normalize("NFD", "caf\u00e9")
+    raw_bytes_name = os.fsdecode(b"bad\xffname")
+    raw_bytes_dir = os.fsdecode(b"dir\xfe/leaf\xff")
+
+    explicit_paths = [
+        "",
+        "/",
+        "//",
+        "///",
+        ".",
+        "..",
+        "...",
+        "./a",
+        "a/.",
+        "a/./b",
+        "a/..",
+        "a/../b",
+        "a//b",
+        "a/",
+        "/a",
+        "a\\b",
+        "c:a",
+        ".hidden",
+        "a/.hidden",
+        "a/..b",
+        "a/b..",
+        "data",
+        "data-old",
+        "data.old",
+        "dataX",
+        "Data/File.txt",
+        "data/file.txt",
+        "DATA/FILE.TXT",
+        f"{nfc}/file.txt",
+        f"{nfd}/file.txt",
+        raw_bytes_name,
+        raw_bytes_dir,
+        deep_valid,
+        deep_dot,
+        deep_dotdot,
+        deep_empty,
+    ]
+    alphabet = [
+        "data",
+        "data-old",
+        "data.old",
+        "dataX",
+        "Data",
+        "DATA",
+        "/",
+        ".",
+        "..",
+        "\\",
+        ":",
+        "",
+        " ",
+        "\x00",
+        nfc,
+        nfd,
+        raw_bytes_name,
+    ]
+    generated_paths = ["".join(rng.choices(alphabet, k=rng.randint(0, 8))) for _ in range(2500)]
+    path_samples = [*explicit_paths, *generated_paths]
+    for value in path_samples:
+        assert _is_normalized_relative_posix_path(value) == (
+            _reference_is_normalized_relative_posix_path(value)
+        ), repr(value)
+
+    # 2. _output_refusal lexical, ancestor, normcase, symlink, deep-path, NFC/NFD, non-UTF-8 oracle.
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "pyproject.toml").write_text("", encoding="utf-8")
+    deep_rel = "/".join(f"p{i}" for i in range(42))
+    (root / deep_rel).parent.mkdir(parents=True, exist_ok=True)
+    (root / deep_rel).write_text("deep", encoding="utf-8")
+
+    protected_rels: dict[str, bool] = {
+        "data": True,
+        "data/secret.txt": False,
+        "Data/upper.txt": True,
+        f"{nfc}/a.txt": True,
+        f"{nfd}/b.txt": False,
+        deep_rel: False,
+        "/".join(f"p{i}" for i in range(30)): True,
+    }
+    for rel in ("data", "data-old", "data.old", "dataX", "Data", "DATA"):
+        (root / rel).mkdir(exist_ok=True)
+    (root / "data" / "secret.txt").write_text("s", encoding="utf-8")
+    if sys.platform != "win32":
+        raw_dir = os.fsdecode(b"dir\xfe")
+        protected_rels[raw_dir] = True
+        protected_rels[raw_bytes_dir] = False
+        try:
+            raw_parent = root / raw_dir
+            raw_parent.mkdir(exist_ok=True)
+            (raw_parent / os.fsdecode(b"leaf\xff")).write_text("raw", encoding="utf-8")
+        except OSError:
+            pass
+
+    ref_inputs = _ReportInputs({root / rel: tree for rel, tree in protected_rels.items()}, set())
+    act_inputs = _ReportInputs({}, set(), root=root, relative_paths=dict(protected_rels))
+
+    candidate_outputs: list[str] = [
+        str(root),
+        str(Path(root.anchor)),
+        f"{root}/",
+        f"{root}//data//secret.txt",
+        f"{root}/./data/secret.txt",
+        f"{root}/data/sub/../secret.txt",
+        f"{root}/data/sub/report.json",
+        f"{root}/data-old/report.json",
+        f"{root}/data.old/report.json",
+        f"{root}/dataX/report.json",
+        f"{root}/Data/upper.txt",
+        f"{root}/Data/upper.txt/child",
+        f"{root}/data/upper.txt",
+        f"{root}/DATA/upper.txt",
+        f"{root}/{nfc}/a.txt",
+        f"{root}/{nfc}/a.txt/child",
+        f"{root}/{nfd}/a.txt",
+        f"{root}/{nfd}/b.txt",
+        f"{root}/{nfc}/b.txt",
+        f"{root}/{deep_rel}",
+        f"{root}/" + "/".join(f"p{i}" for i in range(30)) + "/extra.json",
+        f"{root}/" + "/".join(f"p{i}" for i in range(29)) + "/p30-old/extra.json",
+        f"{root}/data/..",
+        f"{root}/data//",
+        f"{root}/data-old/../data/secret.txt",
+    ]
+    if sys.platform != "win32":
+        raw_other = os.fsdecode(b"dir\xfe/other\xfd")
+        raw_lookalike = os.fsdecode(b"dir\xfe-old/report.json")
+        candidate_outputs.extend(
+            [
+                f"{root}/{raw_bytes_dir}",
+                f"{root}/{raw_bytes_dir}/nested",
+                f"{root}/{raw_other}",
+                f"{root}/{raw_lookalike}",
+                f"{root}/{raw_bytes_name}",
+            ]
+        )
+
+    # Generate 200 seeded path combinations with look-alike prefixes, dots, slashes, and case variants.
+    segments = [
+        "data",
+        "data-old",
+        "data.old",
+        "dataX",
+        "Data",
+        "DATA",
+        "secret.txt",
+        "upper.txt",
+        nfc,
+        nfd,
+        "a.txt",
+        "b.txt",
+        ".",
+        "..",
+        "",
+        "p0",
+    ]
+    for _ in range(200):
+        parts = rng.choices(segments, k=rng.randint(1, 5))
+        joined = "/".join(parts)
+        if rng.random() < 0.25:
+            joined += "/"
+        candidate_outputs.append(f"{root}/{joined}")
+
+    def refusal_outcome(fn):
+        try:
+            return ("ok", fn())
+        except Exception as exc:
+            return ("exc", type(exc), str(exc))
+
+    for output in candidate_outputs:
+        assert refusal_outcome(
+            lambda output=output: _output_refusal(output, root, act_inputs)
+        ) == refusal_outcome(
+            lambda output=output: _reference_output_refusal(output, root, ref_inputs)
+        ), repr(output)
+
+
+def test_cli_refusals_and_filesystem_errors_match_reference_byte_for_byte(
+    tmp_path, capsys, monkeypatch
+):
+    from cayu.cli import objectives as cli_objectives
+    from cayu.evals.objectives import _ImprovementSource
+
+    def run_pair(
+        argv: list[str],
+        out_path: Path,
+        older_bytes: bytes | None = None,
+        *,
+        reset_file: bool = True,
+    ):
+        results = []
+        for use_reference in (False, True):
+            if reset_file:
+                if out_path.exists() or out_path.is_symlink():
+                    out_path.unlink()
+                if older_bytes is not None:
+                    out_path.write_bytes(older_bytes)
+            with monkeypatch.context() as mp:
+                if use_reference:
+                    mp.setattr(_ImprovementSource, "report_inputs", _reference_report_inputs)
+                    mp.setattr(cli_objectives, "_output_refusal", _reference_output_refusal)
+                code = main(argv)
+            captured = capsys.readouterr()
+            after_bytes = out_path.read_bytes() if out_path.exists() else None
+            results.append((code, captured.out, captured.err, after_bytes))
+        actual, reference = results
+        assert actual == reference, f"CLI mismatch for {argv!r}"
+        return actual
+
+    # 1. Direct and tree refusals, plus symlink loop (ELOOP) and over-limit component (ENAMETOOLONG).
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "goals.toml").write_text(_GOALS, encoding="utf-8")
+    (root / "metrics.toml").write_text("schema_version = 1\nmetrics = []\n", encoding="utf-8")
+    (root / "private").mkdir()
+    (root / "private" / "secret.txt").write_text("sealed", encoding="utf-8")
+
+    def write_pyproject(withheld: list[str]):
+        (root / "pyproject.toml").write_text(
+            "[tool.cayu.improvement]\n"
+            'objectives = "goals.toml"\n'
+            'metrics = "metrics.toml"\n'
+            'evaluator_only_paths = ["private"]\n'
+            '[tool.cayu.improvement.host_scorers."s:run"]\n'
+            'entry_point = "s:run"\n'
+            f"withheld = {json.dumps(withheld)}\n",
+            encoding="utf-8",
+        )
+
+    write_pyproject(["private/secret.txt"])
+    for cmd in (["objectives", "validate"], ["metrics", "list"]):
+        for fmt_args in ([], ["--json"]):
+            # Direct refusal on existing withheld file.
+            out_secret = root / "private" / "secret.txt"
+            res = run_pair(
+                [*cmd, str(root), *fmt_args, "--output", str(out_secret)], out_secret, b"sealed"
+            )
+            assert res[0] == 2 and res[3] == b"sealed"
+            # Tree refusal inside evaluator_only_paths (new file + older file).
+            out_tree = root / "private" / "report.out"
+            res = run_pair(
+                [*cmd, str(root), *fmt_args, "--output", str(out_tree)], out_tree, b"older"
+            )
+            assert res[0] == 2 and res[3] == b"older"
+            res = run_pair([*cmd, str(root), *fmt_args, "--output", str(out_tree)], out_tree, None)
+            assert res[0] == 2 and res[3] is None
+
+    # Over-limit component name (ENAMETOOLONG).
+    write_pyproject([f"private/{'a' * 300}.txt"])
+    out_ok = tmp_path / "report_enametoolong.out"
+    for cmd in (["objectives", "validate"], ["metrics", "list"]):
+        for fmt_args in ([], ["--json"]):
+            res = run_pair([*cmd, str(root), *fmt_args, "--output", str(out_ok)], out_ok, b"older")
+            assert res[0] == 2 and res[3] == b"older"
+
+    # Symlink loop (ELOOP).
+    if sys.platform != "win32":
+        loop = root / "private" / "loop.txt"
+        loop.symlink_to(loop)
+        write_pyproject(["private/loop.txt"])
+        out_loop = tmp_path / "report_eloop.out"
+        try:
+            for cmd in (["objectives", "validate"], ["metrics", "list"]):
+                for fmt_args in ([], ["--json"]):
+                    res = run_pair(
+                        [*cmd, str(root), *fmt_args, "--output", str(out_loop)], out_loop, b"older"
+                    )
+                    assert res[0] == 2 and res[3] == b"older"
+        finally:
+            loop.unlink()
+
+    # 2. POSIX directory modes: 0444 (readable, non-searchable), 0000 (unreadable), 0111 (execute-only).
+    if sys.platform != "win32" and getattr(os, "geteuid", lambda: 1)() != 0:
+        guarded = root / "guarded"
+        guarded.mkdir()
+        (guarded / "item.txt").write_text("sealed", encoding="utf-8")
+        write_pyproject(["guarded/item.txt"])
+        out_dir_mode = tmp_path / "report_dir_mode.out"
+        try:
+            for mode, expect_written in ((0o444, False), (0o000, False), (0o111, True)):
+                os.chmod(guarded, mode)
+                for cmd in (["objectives", "validate"], ["metrics", "list"]):
+                    for fmt_args in ([], ["--json"]):
+                        res = run_pair(
+                            [*cmd, str(root), *fmt_args, "--output", str(out_dir_mode)],
+                            out_dir_mode,
+                            b"older",
+                        )
+                        assert res[0] == 2
+                        if expect_written:
+                            assert res[3] is not None and res[3] != b"older"
+                        else:
+                            assert res[3] == b"older"
+            # Under 0111 (execute-only), writing to the withheld file itself is still refused.
+            os.chmod(guarded, 0o111)
+            for cmd in (["objectives", "validate"], ["metrics", "list"]):
+                for fmt_args in ([], ["--json"]):
+                    res = run_pair(
+                        [*cmd, str(root), *fmt_args, "--output", str(guarded / "item.txt")],
+                        guarded / "item.txt",
+                        reset_file=False,
+                    )
+                    assert res[0] == 2 and res[3] == b"sealed"
+        finally:
+            os.chmod(guarded, 0o755)
+
+
+def test_max_withheld_paths_guard_protects_and_allows(tmp_path):
+    from cayu.cli.objectives import _output_refusal
+    from cayu.evals.objectives import _discover_improvement
+
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "goals.toml").write_text(_GOALS)
+    (root / "private").mkdir()
+    lines = [
+        "[tool.cayu.improvement]",
+        'objectives = "goals.toml"',
+        'evaluator_only_paths = ["private"]',
+    ]
+    for scorer in range(256):
+        entries = [f"private/w_{scorer}_{i}.txt" for i in range(256)]
+        lines.append(f'[tool.cayu.improvement.host_scorers."s{scorer}:run"]')
+        lines.append(f'entry_point = "s{scorer}:run"')
+        lines.append("withheld = " + json.dumps(entries))
+    (root / "pyproject.toml").write_text("\n".join(lines) + "\n")
+
+    source = _discover_improvement(root, report_issues=[])
+    assert source is not None
+    inputs = source.report_inputs()
+    assert len(inputs.relative_paths) == 256 * 256 + 4
+    assert _output_refusal(str(tmp_path / "report.json"), root, inputs) is None
+    assert "must not overwrite" in (
+        _output_refusal(str(root / "private" / "w_255_255.txt"), root, inputs) or ""
+    )
+
+
+def test_output_guard_matches_reference_with_windows_path_normalization(monkeypatch):
+    import ntpath
+    from pathlib import PureWindowsPath
+
+    from cayu.cli import objectives as cli_objectives
+    from cayu.evals.objectives import _ReportInputs
+
+    cwd = r"C:\proj"
+    link_map = {
+        ntpath.normcase(r"C:\proj\link"): r"C:\real_private",
+        ntpath.normcase(r"C:\proj\dir.\link"): r"C:\real_dir",
+    }
+
+    def win_abspath(value: str | os.PathLike[str]) -> str:
+        raw = os.fspath(value)
+        drive, rest = ntpath.splitdrive(raw)
+        if not drive:
+            joined = ntpath.join(cwd, raw)
+        elif not rest.startswith(("\\", "/")):
+            # Drive-relative form like "C:private\\answers." resolves against cwd on that drive.
+            base = cwd if drive.lower() == "c:" else f"{drive}\\"
+            joined = ntpath.join(base, rest)
+        else:
+            joined = raw
+        norm = ntpath.normpath(joined)
+        head, tail = ntpath.split(norm)
+        # Windows GetFullPathNameW strips trailing dots and spaces from the final component.
+        stripped = tail.rstrip(" .")
+        if stripped and stripped != tail:
+            return ntpath.join(head, stripped)
+        return norm
+
+    class _WinPath(PureWindowsPath):
+        def lstat(self):
+            raise FileNotFoundError(str(self))
+
+        def stat(self):
+            raise FileNotFoundError(str(self))
+
+        def resolve(self, strict: bool = False):
+            if strict:
+                raise FileNotFoundError(str(self))
+            full = win_abspath(str(self))
+            key = ntpath.normcase(full)
+            for src, dst in link_map.items():
+                if key == src:
+                    return _WinPath(dst)
+                if key.startswith(src + "\\"):
+                    return _WinPath(dst + full[len(src) :])
+            return _WinPath(full)
+
+    protected_rels: dict[str, bool] = {
+        "private/answers.": False,
+        "private/spaced ": False,
+        "link/answers.": False,
+        "dir./answers.": False,
+        "dir./link/leaf ": False,
+        "dir": True,
+        "dir.": True,
+        "Data/Tree": True,
+    }
+    outputs = [
+        r"private\answers",
+        r"private\answers.",
+        r"C:\proj\private\answers",
+        r"C:/proj/private\answers",
+        r"C:\PROJ\PRIVATE\ANSWERS",
+        r"private\spaced",
+        r"private\spaced ",
+        r"C:\real_private\answers",
+        r"C:\real_private\answers.",
+        r"C:\proj\dir.\answers",
+        r"C:\proj\dir.\answers.",
+        r"C:\real_dir\leaf",
+        r"C:\proj\dir.\report.json",
+        r"C:\proj\dir\report.json",
+        r"C:\proj\dir-old\report.json",
+        r"C:/proj/data/tree/nested.json",
+        r"C:private\answers",
+        r"C:private\answers.",
+        r"C:dir.\answers",
+        r"D:\other\report.json",
+    ]
+
+    this_module = sys.modules[__name__]
+    with monkeypatch.context() as mp:
+        mp.setattr(os.path, "abspath", win_abspath)
+        mp.setattr(os.path, "normcase", ntpath.normcase)
+        mp.setattr(os, "sep", "\\")
+        mp.setattr(cli_objectives, "Path", _WinPath)
+        mp.setattr(this_module, "Path", _WinPath)
+
+        for root in (_WinPath(r"C:\proj"), _WinPath("C:")):
+            start = _WinPath(r"C:\proj")
+            ref_inputs = _ReportInputs(
+                {root / rel: tree for rel, tree in protected_rels.items()}, set()
+            )
+            rel_inputs = _ReportInputs({}, set(), root=root, relative_paths=dict(protected_rels))
+            paths_inputs = _ReportInputs(
+                {root / rel: tree for rel, tree in protected_rels.items()}, set()
+            )
+            for output in outputs:
+                ref = _reference_output_refusal(output, start, ref_inputs)
+                act_rel = cli_objectives._output_refusal(output, start, rel_inputs)
+                act_one = cli_objectives._output_refusal(output, start, paths_inputs)
+                assert act_rel == ref, (
+                    f"check_relative mismatch for root={root!r}, output={output!r}"
+                )
+                assert act_one == ref, f"check_one mismatch for root={root!r}, output={output!r}"
+
+            # Explicitly confirm the key Windows trailing-dot/space and middle-dot decisions
+            # through both check_relative and check_one.
+            for act_inputs in (rel_inputs, paths_inputs):
+                assert "must not overwrite" in (
+                    cli_objectives._output_refusal(r"private\answers", start, act_inputs) or ""
+                )
+                assert "must not overwrite" in (
+                    cli_objectives._output_refusal(r"C:\real_private\answers", start, act_inputs)
+                    or ""
+                )
+                assert "must not overwrite" in (
+                    cli_objectives._output_refusal(r"C:\proj\dir.\answers", start, act_inputs) or ""
+                )
+                assert "must not overwrite" in (
+                    cli_objectives._output_refusal(r"C:private\answers", start, act_inputs) or ""
+                )
+                assert (
+                    cli_objectives._output_refusal(r"C:\proj\dir.\report.json", start, act_inputs)
+                    is None
+                )
+
+
+def test_report_inputs_preserves_tree_protection_across_overlapping_pointers(tmp_path):
+    from cayu.cli.objectives import _output_refusal
+    from cayu.evals.objectives import _discover_improvement
+
+    # Overlap every way a tree=True pointer meets a tree=False pointer in report_inputs():
+    # - body_paths=["pkg"] (tree=False) + eval_targets=["pkg.sub:run"] (missing pkg -> tree=True)
+    # - evaluator_only_paths=["shared"] (tree=True) + body_paths=["shared"] (tree=False)
+    # - body_paths=["bench"] (tree=False) + benchmark_packages=["bench/benchmark.json"] (parent tree=True)
+    # - corpora=["bench2/benchmark.json"] (tree=True, visited before benchmark_packages)
+    #   + benchmark_packages=["bench2"] (setdefault False must preserve True)
+    root = tmp_path / "overlap_module"
+    root.mkdir()
+    (root / "goals.toml").write_text(
+        _GOALS.replace(
+            'body_paths = ["prompt.txt", "body"]',
+            'body_paths = ["pkg", "shared", "bench"]',
+        ),
+        encoding="utf-8",
+    )
+    (root / "shared").mkdir()
+    (root / "bench").mkdir()
+    (root / "bench" / "benchmark.json").write_text("{}", encoding="utf-8")
+    (root / "pyproject.toml").write_text(
+        "[tool.cayu.improvement]\n"
+        'objectives = "goals.toml"\n'
+        'corpora = ["bench2/benchmark.json"]\n'
+        'eval_targets = ["pkg.sub:run"]\n'
+        'evaluator_only_paths = ["shared"]\n'
+        'benchmark_packages = ["bench/benchmark.json", "bench2"]\n',
+        encoding="utf-8",
+    )
+
+    source = _discover_improvement(root, report_issues=[])
+    assert source is not None
+    ref_inputs = _reference_report_inputs(source)
+    act_inputs = source.report_inputs()
+
+    assert act_inputs.relative_paths["pkg"] is True
+    assert act_inputs.relative_paths["shared"] is True
+    assert act_inputs.relative_paths["bench"] is True
+    assert act_inputs.relative_paths["bench2"] is True
+    assert act_inputs.relative_paths["bench2/benchmark.json"] is True
+
+    for target in (
+        root / "pkg" / "other.json",
+        root / "shared" / "other.json",
+        root / "bench" / "other.json",
+        root / "bench2" / "benchmark.json" / "child.json",
+    ):
+        ref = _reference_output_refusal(str(target), root, ref_inputs)
+        act = _output_refusal(str(target), root, act_inputs)
+        assert act == ref and act is not None and "must not overwrite" in act

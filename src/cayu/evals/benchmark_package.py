@@ -51,15 +51,22 @@ BENCHMARK_FILES_MAX_BYTES = 64 * 1024 * 1024
 _BENCHMARK_MANIFEST_NAME = "benchmark.json"
 
 
+_INVALID_PATH_PARTS = frozenset({"", ".", ".."})
+
+
 def _is_normalized_relative_posix_path(value: str) -> bool:
-    path = PurePosixPath(value)
-    return not (
-        path.is_absolute()
+    if (
+        not value
+        or value[0] == "/"
+        or value[-1] == "/"
         or "\\" in value
         or ":" in value
-        or any(part in {"", ".", ".."} for part in value.split("/"))
-        or path.as_posix() != value
-    )
+        or "//" in value
+    ):
+        return False
+    if "." in value:
+        return not any(part in _INVALID_PATH_PARTS for part in value.split("/"))
+    return True
 
 
 def _benchmark_manifest_path(path: Path) -> Path:

@@ -26,6 +26,7 @@ import tomllib
 import unicodedata
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from importlib.machinery import PathFinder, all_suffixes
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -777,6 +778,8 @@ def _metrics_path_issue(message: str, code: str = "metric_path_invalid") -> Metr
 class _ReportInputs:
     paths: dict[Path, bool]
     lookups: set[Path]
+    root: Path | None = None
+    relative_paths: dict[str, bool] = dataclass_field(default_factory=dict)
 
     def candidates(self) -> Iterator[Path]:
         """Expand the recorded searches lazily, including package precedence."""
@@ -814,9 +817,15 @@ class _ImprovementSource:
     def report_inputs(self) -> _ReportInputs:
         """Publish a snapshot only after every named document and pointer succeeded."""
         root = self.pyproject.parent
+        root_str = str(root)
+        sep = os.sep
+        posix_fast_path = os.name == "posix" and sep == "/"
+        prefix = root_str if root_str.endswith(sep) else root_str + sep
         paths: dict[Path, bool] = {}
+        relative_paths: dict[str, bool] = {}
         lookups: set[Path] = set()
         modules: set[str] = set()
+        validated: set[str] = set()
         documents = [("improvement", self.improvement)]
         while documents:
             scope, table = documents.pop()
@@ -829,17 +838,20 @@ class _ImprovementSource:
                             "a module reference must use module:attribute syntax"
                         ) from exc
                 else:
-                    try:
-                        path = root / _project_path(value, "input")
-                    except ValueError as exc:
-                        raise _InexactInputs(
-                            "an input is not a normalized project-relative path"
-                        ) from exc
+                    if value not in validated:
+                        try:
+                            _project_path(value, "input")
+                        except ValueError as exc:
+                            raise _InexactInputs(
+                                "an input is not a normalized project-relative path"
+                            ) from exc
+                        validated.add(value)
                     tree = kind in {"path", "private", "package"}
-                    paths[path] = paths.get(path, False) or tree
+                    relative_paths[value] = relative_paths.get(value, False) or tree
                     if kind in {"objectives", "metrics"}:
                         documents.append((kind, _input_document(root, value, kind)))
                     else:
+                        path = Path(prefix + value) if posix_fast_path else root / value
                         # A missing input still has a definite name. A link loop or
                         # unreadable parent invalidates the entire snapshot.
                         try:
@@ -860,12 +872,19 @@ class _ImprovementSource:
                                 raise _InexactInputs(
                                     "a benchmark manifest at the project root needs its own directory"
                                 )
-                            paths[manifest.parent] = True
-                            paths.setdefault(manifest, False)
+                            manifest_parent_rel = manifest.parent.relative_to(root).as_posix()
+                            manifest_rel = manifest.relative_to(root).as_posix()
+                            relative_paths[manifest_parent_rel] = True
+                            relative_paths.setdefault(manifest_rel, False)
         for target in modules:
             for path in _resolve_module(root, target, lookups=lookups).files:
+                if path.is_relative_to(root):
+                    rel = path.relative_to(root).as_posix()
+                    if rel in relative_paths:
+                        relative_paths[rel] = True
+                        continue
                 paths[path] = True
-        return _ReportInputs(paths, lookups)
+        return _ReportInputs(paths, lookups, root=root, relative_paths=relative_paths)
 
     def load(self) -> ProjectImprovementDeclaration:
         return _declaration(self.pyproject.parent, self.pyproject, self.improvement)
