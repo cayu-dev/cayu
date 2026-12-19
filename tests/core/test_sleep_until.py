@@ -2408,6 +2408,19 @@ def test_a_subagent_that_asks_after_the_wake_continues_the_parent_once(
             )
             assert len(provider.requests) == 2
             assert not await session_wakes._delivered(app, session_id, "another-wake")
+            from tests.core.test_session_wait_refusals import assert_checkpoint_wait_refused
+
+            from cayu.sessions import SessionWakeCheckpointPending
+
+            await assert_checkpoint_wait_refused(
+                app,
+                sessions,
+                session_id,
+                "sleeper",
+                SessionWakeCheckpointPending,
+                action_kinds=(PendingActionKind.DELEGATED_ACTION,),
+                calls=provider.requests,
+            )
             [child] = (
                 await sessions.list_sessions(SessionQuery(parent_session_id=session_id))
             ).sessions
@@ -2546,6 +2559,19 @@ def test_a_woken_sibling_left_without_a_result_needs_manual_recovery_not_retries
             assert action.kind is PendingActionKind.MANUAL_RECOVERY
             assert action.tool_call_id == "call_charge"
             assert action.input_id == wake_id
+            from tests.core.test_session_wait_refusals import assert_checkpoint_wait_refused
+
+            from cayu.sessions import SessionWakeCheckpointPending
+
+            await assert_checkpoint_wait_refused(
+                app,
+                sessions,
+                session_id,
+                "sleeper",
+                SessionWakeCheckpointPending,
+                action_kinds=(PendingActionKind.MANUAL_RECOVERY,),
+            )
+            assert charge.runs == 1
             activity = await read_cloud_activity(app)
             [run] = [run for run in activity.runs if run.session_id == session_id]
             assert [item.kind for item in run.waiting_for] == ["manual_recovery"]

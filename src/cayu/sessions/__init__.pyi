@@ -443,11 +443,16 @@ from cayu.sessions.records import PendingActionKind as PendingActionKind
 from cayu.sessions.records import PendingActionSession as PendingActionSession
 from cayu.sessions.records import RunnerObservedEventIdentity as RunnerObservedEventIdentity
 from cayu.sessions.records import Session as Session
+from cayu.sessions.records import (
+    SessionApprovalCheckpointPending as SessionApprovalCheckpointPending,
+)
 from cayu.sessions.records import SessionIdentity as SessionIdentity
+from cayu.sessions.records import SessionInputCheckpointPending as SessionInputCheckpointPending
 from cayu.sessions.records import SessionInvocationSnapshot as SessionInvocationSnapshot
 from cayu.sessions.records import SessionStateSnapshot as SessionStateSnapshot
 from cayu.sessions.records import SessionStatus as SessionStatus
 from cayu.sessions.records import SessionStatusConflict as SessionStatusConflict
+from cayu.sessions.records import SessionWakeCheckpointPending as SessionWakeCheckpointPending
 from cayu.sessions.records import StoreTimeCheckpointTransform as StoreTimeCheckpointTransform
 from cayu.sessions.records import TranscriptRecord as TranscriptRecord
 from cayu.sessions.records import copy_session_user_metadata as copy_session_user_metadata
@@ -850,6 +855,7 @@ __all__ = [
     "SessionAccessScope",
     "SessionAccessSelector",
     "SessionAggregateFilter",
+    "SessionApprovalCheckpointPending",
     "SessionBudgetInspection",
     "SessionDebugState",
     "SessionExecutionConfig",
@@ -865,6 +871,7 @@ __all__ = [
     "SessionForkProfileRelationship",
     "SessionForkRow",
     "SessionIdentity",
+    "SessionInputCheckpointPending",
     "SessionInspectionIdentity",
     "SessionInspectionSummary",
     "SessionInspectionUsageSummary",
@@ -907,6 +914,7 @@ __all__ = [
     "SessionTopologyNode",
     "SessionTopologyQuery",
     "SessionTopologyStoreResult",
+    "SessionWakeCheckpointPending",
     "SettleInvocationCommand",
     "StaleRecoveryPlanError",
     "StartupRecoveryBlockedSession",

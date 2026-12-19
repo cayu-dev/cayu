@@ -123,12 +123,16 @@ def early_waker(resolve_agent: Any, agent_name: str, tool_name: str | None) -> A
     return waker if callable(waker) else None
 
 
-def require_no_pending_wake(checkpoint: dict[str, Any] | None) -> None:
+def require_no_pending_wake(
+    checkpoint: dict[str, Any] | None,
+    *,
+    error_type: type[RuntimeError] = RuntimeError,
+) -> None:
     """Refuse work that would bypass a sleeping tool call."""
 
     raw = None if checkpoint is None else checkpoint.get(PENDING_WAKE_CHECKPOINT_KEY)
     if raw is not None:
-        raise RuntimeError(
+        raise error_type(
             "Session is asleep in sleep_until; it continues when its wake task runs. "
             "Interrupt it to stop waiting."
         )

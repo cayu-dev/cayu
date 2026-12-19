@@ -704,6 +704,42 @@ class SessionStatusConflict(ValueError):
     """
 
 
+class SessionApprovalCheckpointPending(RuntimeError):
+    """Admission was blocked by a retained ``pending_tool_approval`` checkpoint.
+
+    This identifies only the blocking checkpoint, including a retained
+    continuation after a decision was already supplied. It does not establish
+    that approval is still outstanding or authorize any operation; an
+    authorized caller should inspect ``query_pending_actions`` for the
+    session's current wait and treat missing, changed, or ambiguous evidence
+    as unresolved.
+    """
+
+
+class SessionInputCheckpointPending(RuntimeError):
+    """Admission was blocked by a retained ``pending_user_input`` checkpoint.
+
+    This identifies only the blocking checkpoint for a non-wake input pause,
+    including a retained continuation after an answer was already supplied. It
+    does not establish that an answer is still outstanding or authorize any
+    operation; an authorized caller should inspect ``query_pending_actions``
+    for the session's current wait and treat missing, changed, or ambiguous
+    evidence as unresolved.
+    """
+
+
+class SessionWakeCheckpointPending(RuntimeError):
+    """Admission was blocked by a retained ``sleep_until`` wake checkpoint.
+
+    This identifies only the blocking checkpoint (either ``pending_wake`` or a
+    handed-over ``pending_user_input`` carrying a wake record), including a
+    retained continuation after delivery. It does not establish that a timer
+    will run again or authorize any operation; an authorized caller should
+    inspect ``query_pending_actions`` for the session's current wait and treat
+    missing, changed, or ambiguous evidence as unresolved.
+    """
+
+
 CheckpointTransform = Callable[
     [Session, dict[str, Any] | None],
     dict[str, Any] | None,

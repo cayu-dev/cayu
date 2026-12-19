@@ -191,6 +191,19 @@ def test_dynamic_scope_manual_recovery_keeps_the_notice():
         request = await _pause(app, "edit-dynamic-recovery")
         await _drain(app.resolve_tool_approval(request))
         assert store.failed_terminal_once and tool.calls == [{"to": "finance"}]
+        from tests.core.test_session_wait_refusals import assert_checkpoint_wait_refused
+
+        from cayu.sessions import SessionApprovalCheckpointPending
+
+        await assert_checkpoint_wait_refused(
+            app,
+            store,
+            request.session_id,
+            "assistant",
+            SessionApprovalCheckpointPending,
+            action_kinds=(),
+        )
+        assert tool.calls == [{"to": "finance"}]
         events = await _drain(
             app.recover_tool_approval(
                 ToolApprovalRecoveryRequest(

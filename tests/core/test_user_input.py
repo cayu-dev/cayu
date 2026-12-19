@@ -2918,6 +2918,21 @@ def test_retry_after_crashed_sibling_flags_manual_recovery_not_re_execute() -> N
     assert counting.calls == 0  # guard fired before execution — no double-run
     reloaded = asyncio.run(store.load("s_crash"))
     assert reloaded is not None and reloaded.status == SessionStatus.INTERRUPTED
+    from tests.core.test_session_wait_refusals import assert_checkpoint_wait_refused
+
+    from cayu.sessions import PendingActionKind, SessionInputCheckpointPending
+
+    asyncio.run(
+        assert_checkpoint_wait_refused(
+            app,
+            store,
+            "s_crash",
+            "assistant",
+            SessionInputCheckpointPending,
+            action_kinds=(PendingActionKind.MANUAL_RECOVERY,),
+        )
+    )
+    assert counting.calls == 0
 
 
 def test_recover_user_input_rejects_native_structured_output_for_unsupported_provider() -> None:

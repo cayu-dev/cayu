@@ -20,7 +20,10 @@ from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions._checkpoint_publication import _initial_transcript_pending_interaction_id
 from cayu.sessions.records import (
     Session,
+    SessionApprovalCheckpointPending,
+    SessionInputCheckpointPending,
     SessionStatus,
+    SessionWakeCheckpointPending,
 )
 from cayu.vaults.redaction import SecretRedactor
 
@@ -76,8 +79,8 @@ def _reject_unresumable_session_checkpoint(
         )
         is not None
     ):
-        raise RuntimeError("Session has a pending tool approval.")
-    require_no_pending_wake(checkpoint)
+        raise SessionApprovalCheckpointPending("Session has a pending tool approval.")
+    require_no_pending_wake(checkpoint, error_type=SessionWakeCheckpointPending)
     pending_user_input, _ = user_input_lifecycle_authority_from_checkpoint(
         checkpoint,
         redactor=redactor,
@@ -86,7 +89,12 @@ def _reject_unresumable_session_checkpoint(
         runtime_session=session,
     )
     if pending_user_input is not None:
-        raise RuntimeError("Session is awaiting user input.")
+        error_type = (
+            SessionWakeCheckpointPending
+            if pending_user_input.wake is not None
+            else SessionInputCheckpointPending
+        )
+        raise error_type("Session is awaiting user input.")
     if not allow_pending_tool_round and (
         pending_round_reader.pending_tool_round_from_checkpoint(
             checkpoint,

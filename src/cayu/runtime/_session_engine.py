@@ -583,9 +583,12 @@ from cayu.sessions.messaging import (
 )
 from cayu.sessions.records import (
     Session,
+    SessionApprovalCheckpointPending,
+    SessionInputCheckpointPending,
     SessionRuntimeIdentity,
     SessionStatus,
     SessionStatusConflict,
+    SessionWakeCheckpointPending,
     _queued_dispatch_session_instance_fingerprint,
     copy_session_runtime_identity,
 )
@@ -4319,11 +4322,14 @@ class SessionEngine(BeforeStopPolicies):
                 )
                 is not None
             ):
-                raise RuntimeError(
+                raise SessionApprovalCheckpointPending(
                     "Session has a pending tool approval. Resolve it with "
                     "resolve_tool_approval(...) before resuming with new messages."
                 )
-            require_no_pending_wake(updated_checkpoint)
+            require_no_pending_wake(
+                updated_checkpoint,
+                error_type=SessionWakeCheckpointPending,
+            )
             pending_user_input, _ = user_input_lifecycle_authority_from_checkpoint(
                 updated_checkpoint,
                 redactor=self._secret_redactor,
@@ -4332,7 +4338,12 @@ class SessionEngine(BeforeStopPolicies):
                 runtime_session=current_session,
             )
             if pending_user_input is not None:
-                raise RuntimeError(
+                error_type = (
+                    SessionWakeCheckpointPending
+                    if pending_user_input.wake is not None
+                    else SessionInputCheckpointPending
+                )
+                raise error_type(
                     "Session is awaiting user input. Answer it with "
                     "resolve_user_input(...) before resuming with new messages."
                 )
