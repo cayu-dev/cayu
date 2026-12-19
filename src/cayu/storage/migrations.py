@@ -986,6 +986,12 @@ def observe_migration_progress(callback: MigrationProgressCallback) -> Iterator[
         _progress_callback.reset(token)
 
 
+def _has_progress_observer() -> bool:
+    """Return whether a migration progress observer is active in this context."""
+
+    return _progress_callback.get() is not None
+
+
 def report_revision_committed(rev: Revision) -> None:
     """Tell the active progress observer, if any, that ``rev`` has committed.
 

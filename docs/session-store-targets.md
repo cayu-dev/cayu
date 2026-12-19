@@ -251,6 +251,23 @@ which calls `callback` with a `RevisionCommitted` (`revision`, `kind`,
 variable, so it follows `asyncio.run` and `asyncio.to_thread`. An exception
 from the callback stops the migration after the revision it reported.
 
+On every supported Python, opening a fresh empty SQLite database in
+`SchemaMode.CREATE` with WAL mode (or an in-memory database using `MEMORY`
+journaling) initializes the schema in a single `BEGIN IMMEDIATE` transaction,
+so concurrent first openers wait up to the 5-second `busy_timeout` instead of
+seeing a half-created schema (if a contender waits longer than 5 seconds it
+raises `database is locked`), and an interrupted creation leaves the database
+either empty or complete. A store created this way may differ from one made
+step by step in physical page allocation and SQLite's internal schema version
+counter only (nothing the library reads). Opens under
+`observe_migration_progress`, existing or non-empty files, non-WAL files,
+unnamed temporary or `OFF`-journal databases, diagnostic inspection, and direct
+`reconcile_schema` callers already in a transaction, using non-legacy
+`autocommit` transaction control, or with non-default `foreign_keys` or
+`legacy_alter_table` settings keep step-by-step per-revision commits and do not
+serialize concurrent openers; initialize or migrate first when using progress
+observation alongside concurrent workers.
+
 A platform can ask first whether a release needs the step:
 
 ```console
