@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import os
+import random
 import sqlite3
+import time
 from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import Executor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, TypeVar, cast
@@ -20,6 +22,56 @@ from cayu.storage._diagnostic_inspection import (
 )
 
 _T = TypeVar("_T")
+_SQLITE_BUSY_TIMEOUT_MS = 5000
+_WAL_RETRY_INITIAL_DELAY_SECONDS = 0.005
+_WAL_RETRY_MAX_DELAY_SECONDS = 0.05
+
+
+def _is_sqlite_busy_error(error: sqlite3.OperationalError) -> bool:
+    code = getattr(error, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return (code & 0xFF) == sqlite3.SQLITE_BUSY
+    return "database is locked" in str(error).lower()
+
+
+def _enable_wal_mode(connection: sqlite3.Connection) -> None:
+    """Enable WAL mode, retrying SQLITE_BUSY within the connection busy timeout.
+
+    Switching a new file into WAL mode upgrades a shared lock to exclusive.
+    When two openers attempt that upgrade at the same time, SQLite returns
+    SQLITE_BUSY immediately without invoking ``PRAGMA busy_timeout`` to avoid
+    a lock-upgrade deadlock. Retry only that pragma on ``SQLITE_BUSY`` with
+    short jittered backoff, clamping ``PRAGMA busy_timeout`` to the remaining
+    budget on retry attempts so total wait stays within the existing timeout.
+    """
+    deadline = time.monotonic() + (_SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+    delay = _WAL_RETRY_INITIAL_DELAY_SECONDS
+    timeout_clamped = False
+    try:
+        while True:
+            try:
+                connection.execute("PRAGMA journal_mode = WAL")
+                if timeout_clamped:
+                    connection.execute(f"PRAGMA busy_timeout = {_SQLITE_BUSY_TIMEOUT_MS}")
+                return
+            except sqlite3.OperationalError as error:
+                if not _is_sqlite_busy_error(error):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(remaining, delay * random.uniform(0.5, 1.5)))
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                if remaining_ms <= 0:
+                    raise
+                connection.execute(f"PRAGMA busy_timeout = {remaining_ms}")
+                timeout_clamped = True
+                delay = min(delay * 2.0, _WAL_RETRY_MAX_DELAY_SECONDS)
+    except BaseException:
+        if timeout_clamped:
+            with suppress(Exception):
+                connection.execute(f"PRAGMA busy_timeout = {_SQLITE_BUSY_TIMEOUT_MS}")
+        raise
 
 
 class SQLiteOperationRunner(Protocol):
@@ -133,19 +185,29 @@ def connect(
         immutable_query = "&immutable=1" if immutable else ""
         uri = f"file:{quote(str(path.resolve()), safe='/')}?mode=ro{immutable_query}"
         connection = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute(f"PRAGMA busy_timeout = {_SQLITE_BUSY_TIMEOUT_MS}")
+            connection.execute("PRAGMA query_only = ON")
+            _register_sqlite_functions(connection)
+            return timed_sqlite_connection(connection)
+        except BaseException:
+            with suppress(Exception):
+                connection.close()
+            raise
+    connection = sqlite3.connect(path, check_same_thread=False)
+    try:
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 5000")
-        connection.execute("PRAGMA query_only = ON")
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute(f"PRAGMA busy_timeout = {_SQLITE_BUSY_TIMEOUT_MS}")
+        if str(path) != ":memory:":
+            _enable_wal_mode(connection)
         _register_sqlite_functions(connection)
         return timed_sqlite_connection(connection)
-    connection = sqlite3.connect(path, check_same_thread=False)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute("PRAGMA busy_timeout = 5000")
-    if str(path) != ":memory:":
-        connection.execute("PRAGMA journal_mode = WAL")
-    _register_sqlite_functions(connection)
-    return timed_sqlite_connection(connection)
+    except BaseException:
+        with suppress(Exception):
+            connection.close()
+        raise
 
 
 def _is_in_memory(connection: sqlite3.Connection) -> bool:
