@@ -80,6 +80,21 @@ def test_a_command_imports_only_its_own_parser() -> None:
     assert not loaded & HEAVY_MODULES
 
 
+def test_the_application_leaves_out_what_only_its_method_annotations_name() -> None:
+    # `cayu serve` and `cayu worker` import the application before they listen. These
+    # modules hold models its methods only name in annotations; each method that
+    # needs one at runtime imports it when called.
+    loaded = _modules_loaded_by("import cayu.applications")
+
+    assert "cayu.applications" in loaded
+    assert not loaded & {
+        "cayu.collaboration._clarification_recovery_types",
+        "cayu.collaboration._clarification_reply_api",
+        "cayu.collaboration._planning_records",
+        "cayu.collaboration._wait_discovery",
+    }
+
+
 def test_top_level_help_lists_each_command_as_its_own_parser_does() -> None:
     full = _build_parser()
     subparsers = next(

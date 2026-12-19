@@ -148,20 +148,6 @@ from cayu.collaboration._clarification_deliveries import (
     ClarificationDeliveryIntent,
     ClarificationDeliveryReceipt,
 )
-from cayu.collaboration._clarification_recovery_types import (
-    ClarificationDeliveryRecovery,
-    ClarificationDueQuestionPage,
-    ClarificationExpiryReceipt,
-    ClarificationExpiryRequest,
-    ClarificationPendingDeliveryPage,
-    ClarificationPendingServicePage,
-    ClarificationServiceInspectionPage,
-    ClarificationServiceRecovery,
-)
-from cayu.collaboration._clarification_reply_api import (
-    ClarificationReplyAcceptance,
-    ClarificationReplyRequest,
-)
 from cayu.collaboration._clarification_service_api import (
     ClarificationServiceReceipt,
     ClarificationServiceRequest,
@@ -186,19 +172,9 @@ from cayu.collaboration._permits import (
     PermitSettlementReader,
     ReceivingSettlementReceipt,
 )
-from cayu.collaboration._planning_records import (
-    RequestPlanningCursor,
-    RequestPlanningPage,
-    RequestPlanningRecord,
-)
 from cayu.collaboration._request_coordinator import RequestCoordinator
 from cayu.collaboration._session_export_coordinator import SessionExportCoordinator
 from cayu.collaboration._wait_coordinator import WaitCoordinator
-from cayu.collaboration._wait_discovery import (
-    WaitDiscoveryCursor,
-    WaitDiscoveryPage,
-    WaitRecovery,
-)
 from cayu.collaboration.access import (
     CollaborationAccessContext,
     CollaborationRegistration,
@@ -600,10 +576,6 @@ from cayu.runtime.session_closure import (
     SessionClosureStore,
     TaskSessionClosureStore,
 )
-from cayu.runtime.session_steering import (
-    SessionSteeringReceipt,
-    StopAfterCurrentToolRoundRequest,
-)
 from cayu.runtime.tool_effects import (
     ToolEffectConflict,
     ToolEffectReceipt,
@@ -844,7 +816,26 @@ if TYPE_CHECKING:
     from cayu.approvals.tool_call_preauthorization_hosting import (
         ToolCallPreauthorizationHosting,
     )
+    from cayu.collaboration._clarification_recovery_types import (
+        ClarificationDeliveryRecovery,
+        ClarificationDueQuestionPage,
+        ClarificationExpiryReceipt,
+        ClarificationExpiryRequest,
+        ClarificationPendingDeliveryPage,
+        ClarificationPendingServicePage,
+        ClarificationServiceInspectionPage,
+        ClarificationServiceRecovery,
+    )
+    from cayu.collaboration._clarification_reply_api import (
+        ClarificationReplyAcceptance,
+        ClarificationReplyRequest,
+    )
     from cayu.collaboration._contracts import OperationRef
+    from cayu.collaboration._planning_records import (
+        RequestPlanningCursor,
+        RequestPlanningPage,
+        RequestPlanningRecord,
+    )
     from cayu.collaboration._producer_cleanup_finalization import ProducerCleanupFinalized
     from cayu.collaboration._producer_contracts import (
         ProducerCompletionRecord,
@@ -863,6 +854,11 @@ if TYPE_CHECKING:
     from cayu.collaboration._producer_inspection import ProducerOutputInspection
     from cayu.collaboration._producer_progress_contracts import ProducerProgressOccurrence
     from cayu.collaboration._producer_recovery import ProducerOutputRecovery, ProducerPendingPage
+    from cayu.collaboration._wait_discovery import (
+        WaitDiscoveryCursor,
+        WaitDiscoveryPage,
+        WaitRecovery,
+    )
     from cayu.evals.runtime_replay import RuntimeReplayReport, RuntimeReplayRequest
     from cayu.external_wait_hosting import ExternalWaitHosting
     from cayu.runtime import CostAccountingSnapshot
@@ -872,6 +868,10 @@ if TYPE_CHECKING:
     )
     from cayu.runtime._producer_retirement import ProducerCleanupReclamation
     from cayu.runtime._session_continuation_resume import _ResumeAdmissionHandoff
+    from cayu.runtime.session_steering import (
+        SessionSteeringReceipt,
+        StopAfterCurrentToolRoundRequest,
+    )
     from cayu.sessions._participant_discovery import (
         ParticipantSessionCursor,
         ParticipantSessionReference,
