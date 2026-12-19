@@ -119,6 +119,10 @@ _REFUSALS = {
         "Use reduce_metric with validated contributions and their manifest.",
     ),
     "sample_file_invalid": ("The record could not be read.", "Choose a readable regular file."),
+    "comparison_mismatch": (
+        "The saved report differs from the replayed comparison.",
+        "Recover the saved report and its original plan and evidence from the same comparison.",
+    ),
     "digest_mismatch": (
         "The record differs from its digest.",
         "Recover the original record from the trusted capture.",

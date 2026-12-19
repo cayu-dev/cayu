@@ -12,6 +12,7 @@ import test_metric_comparison as c
 import test_metric_qualification as q
 import test_metric_replay_inputs as inputs
 import test_metric_timeline as timeline
+import test_metric_verification as verification
 
 from cayu import evals as ev
 from cayu.evals import metric_exact
@@ -626,11 +627,11 @@ def test_source_derived_ledger(monkeypatch):
     monkeypatch.setattr(ev.MetricEvidenceError, "__init__", observe)
     for name in ("qualify_metric", "compare_metrics"):
         monkeypatch.setattr(ev, name, record(getattr(ev, name)))
-    for mod in (b, c, q, timeline, inputs):
+    for mod in (b, c, q, timeline, inputs, verification):
         monkeypatch.setattr(mod, "check_error", witness)
     # Replay the same independently specified witnesses even if this is the
     # only test collected. A missing witness cannot be supplied by a sibling shard.
-    for mod in (b, c, q, timeline, inputs):
+    for mod in (b, c, q, timeline, inputs, verification):
         for name, fn in inspect.getmembers(mod, inspect.isfunction):
             if (
                 name.startswith("test_")

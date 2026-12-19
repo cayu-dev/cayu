@@ -1205,6 +1205,7 @@ that share a unit ID. Neither list appears in the printable diagnosis.
 | `sample_too_large` | Use reduce_metric with validated contributions and their manifest. |
 | `sample_file_invalid` | Choose a readable regular file. |
 | `digest_mismatch` | Recover the original record from the trusted capture. |
+| `comparison_mismatch` | Recover the saved report and its original plan and evidence from the same comparison. |
 | `closure_mismatch` | Check the independent count, exposure and roster digest. |
 | `arm_mismatch` | Use one subject and scope for both endpoints of an arm. |
 | `baseline_mismatch` | Supply the named sample or the declared release and window. |
@@ -1291,6 +1292,19 @@ to the source, independence, completeness, timing and custody of those bytes.
 Use schema version 1 and method `exact_binary_v1`. Replay reduces the
 original samples. An aggregate alone cannot establish pairing or coverage.
 A mismatched roster, context or revision raises `MetricEvidenceError`.
+
+**Verify a saved comparison.** Pass the original JSON for all three
+documents to `verify_metric_comparison_v1(saved, plan, evidence)`. It reads
+each document with its strict V1 reader and reruns `compare_metrics`. It
+returns the regenerated `local_unverified` report only if the complete
+canonical reports match. An edited finding or reordered `host_checks`
+raises `MetricEvidenceError` with code `comparison_mismatch` and field
+`saved`, even when the input proof still matches.
+
+Whitespace, object key order and omission of a field whose default is null
+can leave canonical bytes unchanged. Keep the original bytes separately.
+A match shows that these inputs reproduce the report. It neither authenticates
+the inputs nor decides whether to keep a change.
 
 **Freeze the design, then the admissions.** Record times as whole UTC
 seconds. Equal timestamps are allowed. The host must establish the order

@@ -875,6 +875,7 @@ from cayu.evals.metric_comparison import MetricComparisonEvidenceV1 as MetricCom
 from cayu.evals.metric_comparison import MetricComparisonPlanV1 as MetricComparisonPlanV1
 from cayu.evals.metric_comparison import MetricComparisonV1 as MetricComparisonV1
 from cayu.evals.metric_comparison import compare_metrics as compare_metrics
+from cayu.evals.metric_comparison import verify_metric_comparison_v1 as verify_metric_comparison_v1
 from cayu.evals.metric_evidence import MetricAmountV1 as MetricAmountV1
 from cayu.evals.metric_evidence import MetricAttemptV1 as MetricAttemptV1
 from cayu.evals.metric_evidence import MetricBuiltinV1 as MetricBuiltinV1

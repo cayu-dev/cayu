@@ -19,6 +19,10 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "MetricComparisonEvidenceV1": ("cayu.evals.metric_comparison", "MetricComparisonEvidenceV1"),
     "MetricComparisonV1": ("cayu.evals.metric_comparison", "MetricComparisonV1"),
     "compare_metrics": ("cayu.evals.metric_comparison", "compare_metrics"),
+    "verify_metric_comparison_v1": (
+        "cayu.evals.metric_comparison",
+        "verify_metric_comparison_v1",
+    ),
     "MetricRepeatGradeV1": ("cayu.evals.metric_qualification", "MetricRepeatGradeV1"),
     "MetricLabelV1": ("cayu.evals.metric_qualification", "MetricLabelV1"),
     "MetricQualificationPlanV1": ("cayu.evals.metric_qualification", "MetricQualificationPlanV1"),
@@ -2009,6 +2013,7 @@ PUBLIC_NAMES = [
     "MetricComparisonEvidenceV1",
     "MetricComparisonV1",
     "compare_metrics",
+    "verify_metric_comparison_v1",
     "MetricRepeatGradeV1",
     "MetricLabelV1",
     "MetricQualificationPlanV1",

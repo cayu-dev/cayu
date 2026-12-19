@@ -43,6 +43,7 @@ from cayu.evals.metric_evidence import (
     MetricSampleV1,
     MetricScalarV1,
     MetricUnavailableV1,
+    _at,
     _batch_digest,
     _Currency,
     _Digest,
@@ -598,3 +599,26 @@ def compare_metrics(
         checks=tuple(checks),
         spend=_value(spend),
     )
+
+
+def verify_metric_comparison_v1(
+    saved: bytes | str | bytearray,
+    plan: bytes | str | bytearray,
+    evidence: bytes | str | bytearray,
+) -> MetricComparisonV1:
+    """Replay three V1 JSON documents and require the complete canonical report.
+
+    Return the regenerated local report. Equality cannot authenticate the inputs,
+    establish custody of the original bytes or authorize a decision.
+    """
+    with _at("saved"):
+        report = MetricComparisonV1.model_validate_json(saved)
+    with _at("plan"):
+        design = MetricComparisonPlanV1.model_validate_json(plan)
+    with _at("evidence"):
+        records = MetricComparisonEvidenceV1.model_validate_json(evidence)
+    replay = compare_metrics(design, records)
+    actual = report.to_json()
+    expected = replay.to_json()
+    _require(actual == expected, "comparison_mismatch", "saved")
+    return replay
