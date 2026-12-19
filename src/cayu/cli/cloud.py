@@ -1099,6 +1099,8 @@ def _run_cloud(arguments: argparse.Namespace) -> int:
             print(text)
         return exit_status
     note_output_kind("json")
+    # What only the text says (an approval's grant as reviewed) never reaches the JSON.
+    result.pop("_text_only", None)
     print(json.dumps({"ok": True, **result}, sort_keys=True))
     return exit_status
 
@@ -2982,6 +2984,8 @@ def _execute(arguments: argparse.Namespace) -> dict[str, Any]:
     # A change says where it happens before it happens, and an Agent's is refused anywhere
     # but the Cloud and Organization the Agent deploys to.
     acting = _require_acting_organization(arguments, client)
+    # Where the change acts, for a refusal that asks an admin to act there instead.
+    arguments._cloud_acting = acting
     agent = _changed_agent(arguments, project, client=client, acting=acting)
     if agent is not None and arguments._cloud_change == "agent":
         # The command acts on the Agent just checked, even if another one has since taken

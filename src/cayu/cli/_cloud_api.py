@@ -350,6 +350,29 @@ _REPORTED_API_REFUSALS = frozenset(
         (422, "repository_invalid"),
         (429, "too_many_calls"),
         (502, "upstream_failed"),
+        # `bind --resource` and `approve`: why Cloud refused a binding's resources by kind, or
+        # a Slack binding's channel claims; each message names the kind, channel or Agent.
+        (409, "channel_changed_since_request"),
+        (409, "channel_claimed"),
+        (409, "channels_unchecked"),
+        (409, "resource_changed_since_request"),
+        (422, "channel_archived"),
+        (422, "channel_invalid"),
+        (422, "channel_not_found"),
+        (422, "channel_not_joined"),
+        (422, "channel_private_shared"),
+        (422, "channel_private_unchecked"),
+        (422, "channel_refused_by_slack"),
+        (422, "channel_requests_held"),
+        (422, "channels_not_allowed"),
+        (422, "channels_too_many"),
+        (422, "channels_unavailable"),
+        (422, "connection_not_ready"),
+        (422, "connection_scopes"),
+        (422, "private_channels_held"),
+        (422, "resource_kind_unknown"),
+        (422, "resources_conflict"),
+        (502, "slack_unavailable"),
         # `connectors tools` and `connections run-tool`: why Cloud refused a connector package's
         # catalog or one of its tools; each message names the toolset, tool or slot.
         (404, "connection_unbound"),
@@ -668,6 +691,7 @@ class CloudApiError(RuntimeError):
         retry_after: int | None = None,
         validation_messages: tuple[str, ...] = (),
         starting: bool = False,
+        structured: bool = False,
     ) -> None:
         super().__init__(message)
         self.category = category
@@ -696,6 +720,9 @@ class CloudApiError(RuntimeError):
         # Cloud's starting answer (`_STARTING_PRODUCTS`, with its `Retry-After`) was the last one:
         # the product it names is starting, so that call reached nothing behind Cloud.
         self.starting = starting
+        # Cloud's answer was a structured refusal with a code of its own, registered or not:
+        # a route Cloud serves refused the request, so it never reads as a missing route.
+        self.structured = structured
 
 
 # Most specific first: httpx's timeouts are transport errors too.
@@ -1267,6 +1294,7 @@ def _rejection(response: httpx.Response) -> CloudApiError:
         body=None if code is None or structured is None else structured[1],
         retry_after=_retry_after(response),
         validation_messages=_validation_messages(response),
+        structured=structured is not None,
     )
 
 
@@ -1285,6 +1313,7 @@ def _still_starting(response: httpx.Response, product: str, waited: float) -> Cl
         body=rejection.body,
         retry_after=rejection.retry_after,
         starting=True,
+        structured=rejection.structured,
     )
 
 

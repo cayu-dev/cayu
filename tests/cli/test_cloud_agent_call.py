@@ -97,6 +97,7 @@ def test_the_envelope_says_the_status_and_the_persons_role(
         "json": {"ok": True},
     }
     assert _SESSION not in json.dumps(output)
+    assert not [key for key in output if key.startswith("_")]
 
 
 def test_a_refusal_from_the_agent_exits_1_and_still_ends_the_session(

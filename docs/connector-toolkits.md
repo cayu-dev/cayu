@@ -554,7 +554,8 @@ cayu cloud connections bind github my-github-app --application my-agent \
 ```
 
 `--repository` takes `OWNER/NAME`, or `OWNER/*` for every repository of an owner the App is
-installed on; a GitHub App binding needs at least one. Each call carries an installation token
+installed on (`--resource repository=OWNER/NAME` is the same); a GitHub App binding needs at
+least one. Each call carries an installation token
 minted for its one repository with exactly the binding's scopes, so the binding, not
 `connections_from_environment(permissions=...)`, decides what the slot may do; a call to a
 repository the binding doesn't name is refused (`path_not_allowed`) before it is sent.

@@ -4506,9 +4506,9 @@ A GitHub App comes as `github-app`: its plain `app_id` (or client id, `Iv...`) a
 unencrypted `private_key` from a file, the `.pem` GitHub generated. Cloud reads the App with
 the key when it is added, and its scopes are the App's repository permissions
 (`issues:write`, `contents:read`, ...). A binding names the repositories the slot may call with
-`--repository OWNER/NAME`, or `OWNER/*` for every repository of an owner the App is installed
-on; it needs at least one, and no other connector takes them. `check` reads the App with the
-kept key again.
+`--repository OWNER/NAME` (the same as `--resource repository=OWNER/NAME`), or `OWNER/*` for
+every repository of an owner the App is installed on; it needs at least one, and no other
+connector takes them. `check` reads the App with the kept key again.
 
 ```console
 cayu cloud connections add github-app --name my-github-app \
@@ -4653,6 +4653,63 @@ any command-line sign-in that opens one (`gh auth login`, `gcloud auth login`), 
 On a shared host use `--no-browser`, or `--no-wait` and finish in the portal, where only your
 own session completes it.
 
+A binding names what its slot reaches of each kind of resource its connector has, with `bind
+--resource KIND=VALUE`, repeated. Cayu Cloud's catalog describes each connector's kinds:
+`cayu cloud connectors` lists them as each connector's `resource_kinds`, with a title, the rule
+and pattern for one, the most a binding names, examples, whether one is required and whether
+"All" is a choice. Two kinds come with Cayu Cloud: a GitHub App's `repository`
+(`repository=OWNER/NAME`, the same as `--repository`) and Slack's `channel`. A kind left out
+grants none of it. `KIND=*`, given alone, names every resource of a kind, and only where the
+catalog says the kind allows it; those two never take it, and a GitHub App binding names every
+repository of an owner as `OWNER/*` instead. Binding the slot again replaces what it names.
+
+The command sends `repository` and `channel` as `repositories` and `channels`, which every Cayu
+Cloud that has those kinds takes. Any other kind it sends as `resources`, once it has read the
+connection's entry in the catalog; `KIND=*` where the kind has no "All", or beside other
+values, is refused first (`resource_all_not_allowed`), sending nothing. Cloud checks every
+value against the kind's rule and limit, and refuses a kind the connector doesn't have with
+`resource_kind_unknown`. A Cayu Cloud whose catalog doesn't describe kinds, or that refuses
+`resources`, predates resources of other kinds, and the command fails with
+`resources_unavailable`; one from before channel claims refuses `channels`, and the command
+fails with `channel_claims_unavailable`. `--repository` and `--resource repository=...` add to
+one list.
+
+A Slack binding claims the channels whose mentions of the app its Agent hears with `--resource
+channel='#name'` or the channel's ID (in Slack, the channel's details show it); a Slack binding
+that claims none hears no mentions, though its scopes still govern which Slack calls its Agent
+makes. Within an Organization each channel belongs to one Agent's slot. Cloud checks each
+channel with Slack: the app must be in it (`/invite` it first). For now only public channels are
+claimed, and only by an admin's own binding, which is kept at once: Cloud refuses a private
+channel, or `groups:read` in the binding's scopes, with `private_channels_held`
+(`channel_private_unchecked` from a Cloud before that hold), and a binding that would wait for
+an admin's approval with `channel_requests_held`, keeping nothing; leave the channels out to ask
+for one that claims none, or ask an admin to bind the slot with them directly; the error names,
+in words, the Organization and Cloud the command acted in, the Agent, slot and connection, and
+every scope and resource asked for, for the admin to bind with `cayu cloud connections bind`.
+Once Cloud takes them, a request keeps its channels as given, and Slack names them only as an
+admin approves it. Unbinding the slot frees its channels.
+
+```console
+cayu cloud connections bind slack example-slack --application my-agent \
+  --scope chat:write --scope channels:read \
+  --resource channel='#support' --resource channel=C0123456789
+```
+
+A channel another Agent or slot of the Organization claims is refused with `channel_claimed`
+(HTTP 409), whose message names the Agent and slot that hold it: unclaim it there first. Cloud's
+other refusals say what to fix: `channel_not_found`, `channel_not_joined`, `channel_archived`,
+`channel_private_unchecked`, `channel_private_shared`, `channel_refused_by_slack`,
+`channel_invalid`, `channels_too_many` for more than 20, `channels_not_allowed` for a connection
+that isn't Slack, `channels_unavailable` for an install that can't check channels,
+`connection_scopes` and `connection_not_ready` for a connection that can't read channels,
+`channels_unchecked` (HTTP 409) for a connection that stopped needing approval as you bound
+(run it again), and `slack_unavailable` when Slack can't be reached.
+
+`bound` and `requests` show what each binding names in a RESOURCES column, `KIND: values` for
+each kind (a Slack binding's channels by name, a request's as asked for, unchecked). `--json` prints
+Cloud's answer as it came, with `resources` beside `repositories` and `channels` from a Cloud
+that has them.
+
 `connections activity NAME` (developers and admins) lists the calls the Organization's Agents
 made through the connection, newest first: the time, the Agent (its name, its id for one Cayu
 Cloud no longer has, or `connection check` for a call a check made), the slot, the method and
@@ -4712,7 +4769,7 @@ cayu cloud connections bind warehouse --asker --connector snowflake --applicatio
 ```
 
 `--asker --connector CONNECTOR` binds SLOT to each asking person's own connection to CONNECTOR,
-with `--scope` for fewer of its scopes; it takes no CONNECTION or `--repository`. `bound` shows
+with `--scope` for fewer of its scopes; it takes no CONNECTION, `--repository` or `--resource`. `bound` shows
 such a slot's connection as `each person's own snowflake`, and its `--json` item has `"owner":
 "asker"` with `connection` null.
 
@@ -4790,23 +4847,39 @@ $ cayu cloud connections decline breq_...
 
 `connections requests` lists the Organization's bindings that wait, newest first: each one's
 request id, Agent, slot, connection (or `each person's own CONNECTOR`), the scopes and
-repositories it would grant (only a GitHub App's binding names repositories; `-` for any
-other), who asked (`an API key` for a key's;
+resources it would grant by kind, as asked for, unchecked (a RESOURCES column; `-` for none),
+who asked (`an API key` for a key's;
 members don't see who), when, and the earlier request it replaced. `--application AGENT` lists
 one Agent's, `--state approved|declined|withdrawn|all` other states, and `--json` the envelope.
 
 `approve REQUEST_ID` reads the request, shows its exact grant and asks; on yes it sends that
 grant, and Cayu Cloud binds only it, checking the binding again (a GitHub App's repositories
-with GitHub too). `--yes` approves without asking, still sending the grant it read; without a
-terminal and without `--yes` the command approves nothing (`confirmation_required`). A request
-that changed answers `binding_request_changed`, and one already decided, withdrawn or replaced
+with GitHub too). A request's resources are first reviewed as the service names them now
+(`GET .../resources`): a Slack channel `#name (ID)`, private ones said to be, a repository as
+asked for, another kind `name (id)`, with any asked for by another name. The approval shows and
+sends exactly those: repositories and channels as `repositories` and `channels`, any other kind
+as `resources`, and Cloud refuses one whose values aren't the request's
+(`binding_request_changed`). A review that names no resources of a kind the request asks for
+approves nothing (`resource_review_unavailable`: decline it, or review it in the portal).
+`--yes` approves without asking, still sending the grant it read
+and the resources as reviewed; without a terminal and without `--yes` the command approves
+nothing (`confirmation_required`). A request that changed answers `binding_request_changed`; a
+resource the service names otherwise by the time Cloud binds it (a channel's other name,
+privacy or channel) answers `channel_changed_since_request` for a channel and
+`resource_changed_since_request` for another kind, and the command prints Cloud's message, which
+names them as the service does now, binds nothing and doesn't retry: run `approve` again to
+review them. One already decided, withdrawn or replaced
 by a newer request answers `binding_request_decided`; the command fails with exit status 2 in
-both cases and nothing is bound. `decline REQUEST_ID` leaves the slot as it was. Only an admin
+each case and nothing is bound. `decline REQUEST_ID` leaves the slot as it was. Only an admin
 signed in as a person decides: the command refuses an Organization API key with
 `person_required` before it reads or shows anything, as Cloud does, and Cloud refuses a
 developer with `admin_required`. A Cayu Cloud from before binding approvals answers
 these commands with a bare 404, which the command reports as `binding_approvals_unavailable`,
-and refuses `--binding` and `--asker-binding` (`binding_rules_unavailable`).
+and refuses `--binding` and `--asker-binding` (`binding_rules_unavailable`). A request without
+resources approves as before on any Cayu Cloud. A Cayu Cloud from before `.../resources` reviews
+a request's repositories as asked for and its channels through `GET .../channels`; one that
+can't name its channels fails with `channel_review_unavailable`, approving nothing: approve it
+in the portal.
 
 ### Connection slots
 
@@ -4941,8 +5014,8 @@ broker, so a slot uses its default, recorded as `default`.
 ### An Agent's slots
 
 This is what `connections bound` prints. `connections bound --application AGENT` prints a
-table of the Agent's bound slots (the connection, scopes and, for a GitHub App, repositories of
-each), the bindings that wait for an admin's approval, as "Waiting for an admin's approval
+table of the Agent's bound slots (the connection, scopes and the resources of each by kind, such
+as a GitHub App's repositories), the bindings that wait for an admin's approval, as "Waiting for an admin's approval
 (not bound yet)" with each one's request, then the connection slots its serving Release
 declares that nobody bound or asked to bind yet, with the connectors each expects and the
 scopes it needs. A long list in a cell shows its first items
@@ -4956,8 +5029,8 @@ When Cloud doesn't know which Release serves the Agent (none runs, or it can't b
 
 ```console
 $ cayu cloud connections bound --application example-agent
-SLOT    CONNECTION   SCOPES        REPOSITORIES
-github  example-app  issues:write  acme/widgets, acme-labs/*
+SLOT    CONNECTION   SCOPES        RESOURCES
+github  example-app  issues:write  repository: acme/widgets, acme-labs/*
 
 Declared by release dep_example1 but not bound:
 SLOT       EXPECTS    NEEDS  DESCRIPTION

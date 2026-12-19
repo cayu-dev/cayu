@@ -469,7 +469,7 @@ def test_bound_shows_a_slot_bound_to_the_asker_as_each_persons_own(
 
     printed = capsys.readouterr().out
     header, primary, warehouse = printed.splitlines()
-    assert header.split() == ["SLOT", "CONNECTION", "SCOPES", "REPOSITORIES"]
+    assert header.split() == ["SLOT", "CONNECTION", "SCOPES", "RESOURCES"]
     assert primary.split() == ["primary", "team-anthropic", "-", "-"]
     assert warehouse.split() == ["warehouse", "each", "person's", "own", "snowflake", "read", "-"]
     assert "None" not in printed

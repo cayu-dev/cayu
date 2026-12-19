@@ -60,6 +60,21 @@ _APPROVED: dict[str, Any] = {
     },
 }
 _DECLINED = {**_REQUEST, "state": "declined", "decided_by": "user-grace", "message": None}
+#: Cloud's review of the request's resources (`GET .../resources`): its repositories as asked.
+_REVIEW = (
+    ("GET", f"{_REQUESTS}/{_REQUEST_ID}/resources"),
+    httpx.Response(
+        200,
+        json={
+            "resources": {
+                "repository": [
+                    {"requested": name, "id": name, "name": name, "details": {}}
+                    for name in _REQUEST["repositories"]
+                ]
+            }
+        },
+    ),
+)
 
 
 def _refusal(status: int, code: str, message: str) -> httpx.Response:
@@ -161,11 +176,11 @@ def test_requests_lists_the_grant_each_asks_for(cloud, capsys: pytest.CaptureFix
 
     assert capsys.readouterr().out.splitlines() == [
         "REQUEST        AGENT     SLOT       CONNECTION                   SCOPES        "
-        "REPOSITORIES               ASKED BY    ASKED AT                   REPLACES",
+        "RESOURCES                              ASKED BY    ASKED AT                   REPLACES",
         "breq_example1  my-agent  github     my-github-app                issues:write  "
-        "acme/widgets, acme-labs/*  user-ada    2026-12-01T09:00:00+00:00  -",
+        "repository: acme/widgets, acme-labs/*  user-ada    2026-12-01T09:00:00+00:00  -",
         "breq_example2  my-agent  warehouse  each person's own snowflake  read          "
-        "-                          an API key  2026-12-01T09:00:00+00:00  breq_example0",
+        "-                                      an API key  2026-12-01T09:00:00+00:00  breq_example0",
         "",
         "2 binding requests.",
         "An admin approves one with `cayu cloud connections approve REQUEST` or declines it "
@@ -201,6 +216,7 @@ def test_approve_shows_the_grant_and_sends_exactly_what_it_read(
     fake = cloud(
         {
             ("GET", f"{_REQUESTS}/{_REQUEST_ID}"): httpx.Response(200, json=_REQUEST),
+            _REVIEW[0]: _REVIEW[1],
             ("POST", f"{_REQUESTS}/{_REQUEST_ID}/approve"): httpx.Response(200, json=_APPROVED),
         }
     )
@@ -251,7 +267,12 @@ def test_approve_with_yes_still_sends_the_grant_it_read(
 def test_approve_without_a_terminal_or_yes_approves_nothing(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    fake = cloud({("GET", f"{_REQUESTS}/{_REQUEST_ID}"): httpx.Response(200, json=_REQUEST)})
+    fake = cloud(
+        {
+            ("GET", f"{_REQUESTS}/{_REQUEST_ID}"): httpx.Response(200, json=_REQUEST),
+            _REVIEW[0]: _REVIEW[1],
+        }
+    )
 
     code, output = _run(["connections", "approve", _REQUEST_ID], capsys)
 
@@ -277,6 +298,7 @@ def test_approve_refused_as_changed_or_decided_fails(
     cloud(
         {
             ("GET", f"{_REQUESTS}/{_REQUEST_ID}"): httpx.Response(200, json=_REQUEST),
+            _REVIEW[0]: _REVIEW[1],
             ("POST", f"{_REQUESTS}/{_REQUEST_ID}/approve"): _refusal(409, code, message),
         }
     )
@@ -325,6 +347,7 @@ def test_a_key_deciding_is_told_to_sign_in_as_a_person(
     cloud(
         {
             ("GET", f"{_REQUESTS}/{_REQUEST_ID}"): httpx.Response(200, json=_REQUEST),
+            _REVIEW[0]: _REVIEW[1],
             ("POST", f"{_REQUESTS}/{_REQUEST_ID}/{action}"): _refusal(
                 403,
                 "person_required",
@@ -501,8 +524,8 @@ def test_bound_shows_the_slots_that_wait_for_approval(
         "No slots bound.",
         "",
         "Waiting for an admin's approval (not bound yet):",
-        "SLOT    CONNECTION     SCOPES        REPOSITORIES               REQUEST",
-        "github  my-github-app  issues:write  acme/widgets, acme-labs/*  breq_example1",
+        "SLOT    CONNECTION     SCOPES        RESOURCES                              REQUEST",
+        "github  my-github-app  issues:write  repository: acme/widgets, acme-labs/*  breq_example1",
         "An admin approves one with `cayu cloud connections approve REQUEST`.",
     ]
 
@@ -589,6 +612,7 @@ def test_approve_warns_when_the_repositories_werent_checked(
     cloud(
         {
             ("GET", f"{_REQUESTS}/{_REQUEST_ID}"): httpx.Response(200, json=_REQUEST),
+            _REVIEW[0]: _REVIEW[1],
             ("POST", f"{_REQUESTS}/{_REQUEST_ID}/approve"): httpx.Response(200, json=unchecked),
         }
     )

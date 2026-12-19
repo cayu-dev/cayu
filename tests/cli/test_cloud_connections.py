@@ -3465,8 +3465,8 @@ def test_bound_prints_the_bound_slots_then_the_declared_ones_nobody_bound(
     assert main(["cloud", "connections", "bound", "--application", "my-agent"]) == 0
 
     assert capsys.readouterr().out.splitlines() == [
-        "SLOT     CONNECTION      SCOPES                       REPOSITORIES",
-        "github   my-github-app   issues:write, contents:read  acme/widgets, acme-labs/*",
+        "SLOT     CONNECTION      SCOPES                       RESOURCES",
+        "github   my-github-app   issues:write, contents:read  repository: acme/widgets, acme-labs/*",
         "primary  team-anthropic  -                            -",
         "",
         "Declared by release dep_8k2m but not bound:",
@@ -3484,7 +3484,7 @@ def test_bound_on_a_cloud_without_declared_slots_prints_the_bound_ones(
     assert main(["cloud", "connections", "bound", "--application", "my-agent"]) == 0
 
     assert capsys.readouterr().out.splitlines() == [
-        "SLOT     CONNECTION      SCOPES  REPOSITORIES",
+        "SLOT     CONNECTION      SCOPES  RESOURCES",
         "primary  team-anthropic  -       -",
     ]
 
@@ -3557,7 +3557,7 @@ def test_bound_shortens_long_lists_and_descriptions_and_json_keeps_them(
     assert all(len(line) <= 200 for line in lines)
     assert lines[1] == (
         "github  my-github-app  issues:write, pull_requests:write, ... (+7 more)  "
-        "acme/widgets-0, acme/widgets-1, ... (+38 more)"
+        "repository: acme/widgets-0, acme/widgets-1, ... (+38 more)"
     )
     assert lines[5] == (
         "warehouse  snowflake  schema_0.read, schema_1.read, schema_2.read, ... (+27 more)  "

@@ -17,8 +17,11 @@ and the add or rotate it runs, even when it failed: a command whose answer leave
 `not_checked`, until Cloud's Gateway checks it), succeeds with a warning. A GitHub App's
 binding names the repositories its slot may call with `bind --repository OWNER/NAME` (or
 `OWNER/*`), which Cloud checks with GitHub; `connections repositories NAME` lists those the App
-reaches. `connections bound` prints an Agent's bound slots and the ones its serving Release
-declares but nobody bound.
+reaches. `bind --resource KIND=VALUE` names any kind of resource a binding reaches
+(`_cloud_resources`): `repository=OWNER/NAME` is the same as `--repository`, and a Slack
+binding claims the channels whose mentions its Agent hears with `channel='#NAME'`.
+`connections bound` prints an Agent's bound slots and the ones its serving Release declares
+but nobody bound.
 
 A connector that signs in (Slack) takes no credential: an admin adds it without one, or starts
 its sign-in again with `connections authorize`, and Cloud answers the link where the person
@@ -89,6 +92,19 @@ from cayu.cli._cloud_connector_tools import (
 )
 from cayu.cli._cloud_diagnostics import safe_text
 from cayu.cli._cloud_reference import APPLICATION_HELP
+from cayu.cli._cloud_resources import (
+    add_resource_argument,
+    approval_fields,
+    asked,
+    asked_in_words,
+    bind_fields,
+    bind_refused,
+    grant_words,
+    renamed,
+    resources_cell,
+    reviewed,
+    route_missing,
+)
 from cayu.cli._cloud_settings import _cell, _table, _value_cell
 from cayu.cli._cloud_sign_in import (
     DEFAULT_SIGN_IN_WAIT_SECONDS,
@@ -572,8 +588,10 @@ def add_connections_parsers(
         "bind",
         help="Bind one of an Agent's slots to a connection, or its model slot to a model.",
         description=(
-            "Bind the Agent's SLOT to CONNECTION, optionally to fewer of its scopes, and for a "
-            "GitHub App to the repositories it may call; with --asker --connector CONNECTOR, "
+            "Bind the Agent's SLOT to CONNECTION, optionally to fewer of its scopes and to the "
+            "resources it reaches by kind (a GitHub App's repositories, the Slack channels whose "
+            "mentions the Agent hears, or another kind its connector names); with --asker "
+            "--connector CONNECTOR, "
             "to the asking person's own connection to CONNECTOR, which each call uses for "
             "whoever is asking and refuses when nobody is; or, with --model, bind its model "
             "slot SLOT to an approved model, which new sessions use. A binding that waits for "
@@ -591,9 +609,11 @@ def add_connections_parsers(
         metavar="OWNER/NAME",
         help=(
             "A repository a GitHub App binding may call, or OWNER/* for every one of an owner "
-            "the App is installed on; repeat. A GitHub App binding needs at least one."
+            "the App is installed on; repeat. A GitHub App binding needs at least one. The same "
+            "as --resource repository=OWNER/NAME."
         ),
     )
+    add_resource_argument(bind)
     bind.add_argument(
         "--asker",
         action="store_true",
@@ -1010,13 +1030,13 @@ def render_bound(outcome: Mapping[str, Any]) -> str:
     items = result.get("items") or []
     lines = (
         _table(
-            ("SLOT", "CONNECTION", "SCOPES", "REPOSITORIES"),
+            ("SLOT", "CONNECTION", "SCOPES", "RESOURCES"),
             [
                 (
                     str(item.get("slot")),
                     _bound_connection(item),
                     _listed(item.get("scopes")),
-                    _listed(item.get("repositories")),
+                    resources_cell(item),
                 )
                 for item in items
             ],
@@ -1029,13 +1049,13 @@ def render_bound(outcome: Mapping[str, Any]) -> str:
         lines.extend(["", "Waiting for an admin's approval (not bound yet):"])
         lines.extend(
             _table(
-                ("SLOT", "CONNECTION", "SCOPES", "REPOSITORIES", "REQUEST"),
+                ("SLOT", "CONNECTION", "SCOPES", "RESOURCES", "REQUEST"),
                 [
                     (
                         str(item.get("slot")),
                         _requested_connection(item),
                         _listed(item.get("scopes")),
-                        _listed(item.get("repositories")),
+                        resources_cell(item),
                         str(item.get("id")),
                     )
                     for item in pending
@@ -1174,7 +1194,7 @@ def render_requests(outcome: Mapping[str, Any]) -> str:
             "SLOT",
             "CONNECTION",
             "SCOPES",
-            "REPOSITORIES",
+            "RESOURCES",
             "ASKED BY",
             "ASKED AT",
             "REPLACES",
@@ -1187,7 +1207,7 @@ def render_requests(outcome: Mapping[str, Any]) -> str:
                 str(item.get("slot")),
                 _requested_connection(item),
                 _listed(item.get("scopes")),
-                _listed(item.get("repositories")),
+                resources_cell(item),
                 _asked_by(item),
                 str(item.get("requested_at")),
                 str(item.get("replaces") or "-"),
@@ -1212,9 +1232,11 @@ def render_decided(outcome: Mapping[str, Any]) -> str:
     result = outcome["result"]
     slot = f"{result.get('slot')} of {result.get('application_id')}"
     if outcome["operation"] == "connections.approve":
+        found = outcome.get("_text_only", {}).get("reviewed")
+        granted = {**result, "reviewed": found} if found else result
         return (
             f"Approved {result.get('id')}: {slot} is bound to {_requested_connection(result)}, "
-            f"{_grant(result)}."
+            f"{_grant(granted)}."
         )
     return f"Declined {result.get('id')}: {slot} stays as it was."
 
@@ -1241,13 +1263,12 @@ def _request_state(item: Mapping[str, Any]) -> str:
 
 
 def _grant(request: Mapping[str, Any]) -> str:
-    """The scopes and repositories a request grants, in words, every one named. Only a
-    connector whose bindings name repositories (a GitHub App, which needs at least one) has
-    any, so a request without them grants scopes alone."""
+    """The scopes and resources a request grants, in words, every one named by kind. Only a
+    connector whose bindings name resources has any (a GitHub App's repositories, which it needs
+    at least one of, or Slack's channels), so a request without them grants scopes alone."""
 
     scopes = ", ".join(str(scope) for scope in request.get("scopes") or ()) or "no scopes"
-    repositories = ", ".join(str(name) for name in request.get("repositories") or ())
-    return f"scopes: {scopes}" + (f"; repositories: {repositories}" if repositories else "")
+    return f"scopes: {scopes}{grant_words(request)}"
 
 
 def _listed(value: object) -> str:
@@ -1374,7 +1395,7 @@ def _connections_served(
     try:
         return request()
     except CloudApiError as exc:
-        if not _route_missing(exc):
+        if not route_missing(exc):
             raise
         enabled = _connections_enabled(client)
         if predates is not None and enabled is not False:
@@ -1386,19 +1407,13 @@ def _connections_served(
         raise
 
 
-def _route_missing(exc: CloudApiError) -> bool:
-    return exc.status_code == 405 or (
-        exc.status_code == 404 and exc.code is None and exc.detail in {None, "Not Found"}
-    )
-
-
 def _connections_enabled(client: CloudApiClient) -> bool | None:
     """Whether this Cloud has connections on, or None when it doesn't say (an older one)."""
 
     try:
         status = client.request("GET", CONNECTIONS_STATUS)
     except CloudApiError as exc:
-        if _route_missing(exc):
+        if route_missing(exc):
             return None
         raise
     enabled = status.get("enabled") if isinstance(status, dict) else None
@@ -1565,6 +1580,7 @@ def _decide(arguments: argparse.Namespace, client: CloudApiClient) -> dict[str, 
         raise CloudApiError("person_required", _KEY_DECIDING, code="person_required")
     path = f"{_BINDING_REQUESTS}/{quote(arguments.request_id, safe='')}"
     payload: dict[str, object] | None = None
+    found: dict[str, list[Any]] = {}
     if action == "approve":
         request = client.request("GET", path)
         if request.get("state") != "pending":
@@ -1573,7 +1589,11 @@ def _decide(arguments: argparse.Namespace, client: CloudApiClient) -> dict[str, 
                 _no_longer_pending(request),
                 code="binding_request_decided",
             )
-        payload = {"scopes": list(request["scopes"]), "repositories": list(request["repositories"])}
+        # Cloud binds only the resources the approval names, as the review named them here.
+        found = reviewed(client, path, request)
+        payload = {"scopes": list(request["scopes"]), **approval_fields(request, found)}
+        if found:
+            request = {**request, "reviewed": found}
         if not arguments.yes and not _confirmed(request):
             raise _command_error("not_confirmed", "Nothing was approved.")
     try:
@@ -1590,7 +1610,11 @@ def _decide(arguments: argparse.Namespace, client: CloudApiClient) -> dict[str, 
         print(
             f"Warning: {said or 'Bound, but the repositories were not checked.'}", file=sys.stderr
         )
-    return {"operation": f"connections.{action}", "result": result}
+    outcome: dict[str, Any] = {"operation": f"connections.{action}", "result": result}
+    if found:
+        # Cloud bound exactly what the review named, so the text names it as reviewed.
+        outcome["_text_only"] = {"reviewed": found}
+    return outcome
 
 
 _KEY_DECIDING = (
@@ -1605,6 +1629,12 @@ _DECISION_HINTS = {
     ),
     "binding_request_changed": (
         "Nothing was bound. Read it again with `cayu cloud connections requests` before deciding."
+    ),
+    "channel_changed_since_request": (
+        "Nothing was bound. Approve it again to review the channels as Slack names them now."
+    ),
+    "resource_changed_since_request": (
+        "Nothing was bound. Approve it again to review them as the service names them now."
     ),
     "binding_request_decided": (
         "Nothing was changed. `cayu cloud connections requests --state all` shows how it ended."
@@ -1637,11 +1667,13 @@ def _confirmed(request: Mapping[str, Any]) -> bool:
             "approved.",
         )
     asked = _asked_by(request)
+    other_names = renamed(request)
     print(
         f"Binding request {request.get('id')} binds {request.get('slot')} of "
         f"{request.get('application_id')} to {_requested_connection(request)}, "
         f"{_grant(request)}.\nAsked by {asked} at {request.get('requested_at')}"
-        + (", replacing an earlier request." if request.get("replaces") else "."),
+        + (", replacing an earlier request." if request.get("replaces") else ".")
+        + (f"\nAsked for by another name: {'; '.join(other_names)}." if other_names else ""),
         file=sys.stderr,
     )
     print("Approve it? [y/N] ", end="", file=sys.stderr, flush=True)
@@ -1784,7 +1816,7 @@ def _repositories(client: CloudApiClient, name: str, path: str) -> dict[str, Any
                 "An admin replaces its key with `cayu cloud connections rotate "
                 f"{name} --credential app_id=APP_ID --credential private_key=@PATH`.",
             ) from None
-        if not _route_missing(exc):
+        if not route_missing(exc):
             raise
         if _connections_enabled(client) is False:
             raise _command_error(CONNECTIONS_DISABLED, CONNECTIONS_DISABLED_MESSAGE) from None
@@ -2105,11 +2137,16 @@ def _agent_action(
         payload: dict[str, object] = {"connection": arguments.connection}
         if arguments.scope is not None:
             payload["scopes"] = arguments.scope
-        if arguments.repository is not None:
-            payload["repositories"] = arguments.repository
+        fields = bind_fields(client, arguments.connection, arguments.repository, arguments.resource)
+        payload.update(fields)
         try:
             bound = client.request("PUT", slot, payload=payload)
         except CloudApiError as exc:
+            refused = bind_refused(exc, fields)
+            if refused is not None:
+                raise refused from None
+            if exc.code == "channel_requests_held":
+                raise _hinted(exc, _held_request_hint(arguments, application_id)) from None
             if exc.code != "repositories_not_installed":
                 raise
             raise _hinted(
@@ -2130,6 +2167,25 @@ def _agent_action(
     return {"application_id": application_id, "slot": arguments.slot, "unbound": True}
 
 
+def _held_request_hint(arguments: argparse.Namespace, application_id: str) -> str:
+    """What an admin binds instead of the request Cloud held, in words: the Organization and
+    Cloud that Cayu Cloud said this command acts in, and the slot, connection, scopes and
+    resources asked for. Its reader is not the admin, who signs in elsewhere, so it names no
+    command to copy."""
+
+    restrictions = [
+        *([f"scopes {', '.join(arguments.scope)}"] if arguments.scope else []),
+        *asked_in_words(asked(arguments.repository, arguments.resource)),
+    ]
+    restricted = f", with {'; '.join(restrictions)}" if restrictions else ""
+    return (
+        f"Nothing was asked for. Ask an admin of {arguments._cloud_acting.describe()} to bind "
+        f"slot {arguments.slot} of Agent {application_id} to connection {arguments.connection} "
+        f"directly{restricted}. `cayu cloud connections bind --help` and the Cayu Cloud docs "
+        "give the command."
+    )
+
+
 def _bind_asker(arguments: argparse.Namespace, client: CloudApiClient, slot: str) -> dict[str, Any]:
     """Bind the slot to the asking person's own connection to ``--connector``."""
 
@@ -2137,10 +2193,14 @@ def _bind_asker(arguments: argparse.Namespace, client: CloudApiClient, slot: str
         raise ValueError(
             "Bind SLOT to the asking person's own connection with --asker --connector."
         )
-    if arguments.connection is not None or arguments.repository is not None:
+    if (
+        arguments.connection is not None
+        or arguments.repository is not None
+        or arguments.resource is not None
+    ):
         raise ValueError(
             "A slot bound to the asking person's own connection names its --connector alone: "
-            "no CONNECTION or --repository."
+            "no CONNECTION, --repository or --resource."
         )
     payload: dict[str, object] = {"owner": "asker", "connector": arguments.connector}
     if arguments.scope is not None:
@@ -2174,9 +2234,11 @@ def _model_slot_action(
             arguments.connection is not None
             or arguments.scope is not None
             or arguments.repository is not None
+            or arguments.resource is not None
         ):
             raise ValueError(
-                "A model slot binds to --model MODEL alone: no CONNECTION, --scope or --repository."
+                "A model slot binds to --model MODEL alone: no CONNECTION, --scope, --repository "
+                "or --resource."
             )
         return client.request("PUT", slot, payload={"model": arguments.model})
     client.request("DELETE", slot)
