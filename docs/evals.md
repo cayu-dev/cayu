@@ -1091,6 +1091,11 @@ updated manifest and the original contributions.
 The sample digest covers the full manifest. Source ownership, scorer and
 judgment checks still apply.
 
+The sample reader uses the keys below for one sample. Qualification and
+comparison also check every citation across all observations and reserved
+inputs, including different schedules in one sample. Give each run its
+own event and receipt IDs.
+
 | Identity within the index | Trial | Live |
 | --- | --- | --- |
 | Named check, host scorer or built-in unit | Scheduled ID and unit ID | Work ID and unit ID |
@@ -1188,6 +1193,57 @@ that share a unit ID. Neither list appears in the printable diagnosis.
 | `sample_file_invalid` | Choose a readable regular file. |
 | `digest_mismatch` | Recover the original record from the trusted capture. |
 | `closure_mismatch` | Check the independent count, exposure and roster digest. |
+| `arm_mismatch` | Use one subject and scope for both endpoints of an arm. |
+| `baseline_mismatch` | Supply the named sample or the declared release and window. |
+| `binary_scale` | Set unit = "fraction" and domain = { min = 0, max = 1 } and express targets and gains as fractions. |
+| `cell_mismatch` | Use the objective intake assignment for every matched position. |
+| `check_set_mismatch` | Supply every planned check exactly once, using null for missing evidence. |
+| `cohort_mismatch` | Use calibration trials for the panel and sealed trials for comparison. |
+| `conditions_mismatch` | Pair only records captured under the same conditions. |
+| `context_mismatch` | Supply the sample captured for this roster. |
+| `correctness_scale` | Use a correctness target from 0 to 1 or null and a minimum gain strictly between 0 and 1. |
+| `count_scale` | Set domain = { min = 0, max = N } and give the target and gains in hits of N. |
+| `currency_mismatch` | Record prices and charges in the currency of the relevant cap. |
+| `duplicate_alias` | Use one assignment per case and two unique aliases in each. |
+| `exposure_mismatch` | Freeze the declared number of admissions. |
+| `grade_id_reused` | Give each repeat a new ID distinct from attempt and request IDs. |
+| `group_mismatch` | Use the same intake group on both sides of each pair. |
+| `guard_metric` | Use built-in correctness for a trial guard. Custom guards require separate qualification and are unsupported. |
+| `identical_profile` | Use a distinct stronger profile chosen before calibration. |
+| `incomplete_exclusions` | Include all committed cases, groups, units and events, including receipts. |
+| `admission_order` | Admit every fresh trial and freeze the full roster before running the first trial. |
+| `future_input` | Check occurrence and close times, then freeze with only inputs already in hand. |
+| `invalid_gain` | Use positive gains in metric units with required below expected and expected within the attainable span. |
+| `label_set_mismatch` | Use each recorded output digest at most once. |
+| `late_plan` | Freeze the design before starting fresh collection. |
+| `position_mismatch` | Assign unit IDs in the case list before admission and match every planned position. |
+| `live_assignment_mismatch` | For equal windows list distinct previous and new releases in order, otherwise use null. |
+| `live_assignment_required` | Freeze both release roles explicitly before comparing equal windows. |
+| `ordinary_grade_mismatch` | Restore the original sample grade at index zero. |
+| `owner_mismatch` | Use one organization and agent throughout. |
+| `pair_set_mismatch` | Match every case, repeat and unit across all paired endpoints. |
+| `panel_case_mismatch` | Reveal exactly the cases on the calibration roster. |
+| `parity_binding_mismatch` | Bind the fixture to the declared trial and live observers. |
+| `partition_overlap` | Collect disjoint baseline, calibration and sealed trial partitions. |
+| `pilot_commitment` | Provide the pilot digest and close time for trials and null for both in live comparisons. |
+| `protocol_mismatch` | Match the named term to the intended declaration or guard. |
+| `purpose_mismatch` | Use a sample collected for this stage. |
+| `repeat_count_mismatch` | Supply every planned grade for every recorded panel output. |
+| `repeat_index_mismatch` | Number each output's grades from zero through repeats minus one. |
+| `repeat_policy` | Set a disagreement limit for stochastic grading and null for deterministic grading. |
+| `risk_allocation` | Give every planned stratum a positive risk and match the total exactly. |
+| `role_mismatch` | Use the planned incumbent, candidate and optional seed roles in order. |
+| `roster_mismatch` | Supply the sample from the exact committed intake. |
+| `sample_set_mismatch` | Supply one sample per planned context and remove extras. |
+| `schedule_mismatch` | Use the same scheduled trial for both endpoints within that arm. |
+| `scope_mismatch` | Match trial scopes or use one live serving scope. |
+| `seed_mismatch` | Supply a third arm only for a distinct seed and use null for live comparisons. |
+| `shared_group` | Preassign disjoint groups before capture or wait for a matched method. |
+| `shared_unit` | Set eligibility so each unit enters one sample and capture again, or wait for a matched method. |
+| `unknown_output` | Grade only the original panel evidence digests. |
+| `unqualified_measurement` | Resolve the qualification findings and commit a qualified result. |
+| `unsupported_qualification` | Use descriptive reduction for cost, time and attention. |
+| `window_order` | Put the previous window first with its end no later than the new start, or explicitly assign identical windows. |
 | `assignment_mismatch` | Check scope, dates, schedule, group and stratum against the roster. |
 | `duplicate_admission` | Restore the original admission for this unit. |
 | `unknown_stratum` | Use a stratum from the metric decision. |
@@ -1203,6 +1259,332 @@ that share a unit ID. Neither list appears in the printable diagnosis.
 | `outside_metric_domain` | Check the contribution against the declared bounds. |
 | `scorer_failed` | Repair the scorer and grade the same observation again. |
 | `inconsistent_aggregate` | Reduce the original sample again. |
+
+#### Replay a binary metric analysis
+
+Use the Python functions in `cayu.evals` with closed samples. They replay
+recorded evidence locally and return `local_unverified` reports. They never
+run a judge, spend money, change an objective or authorize a release. Keep
+inputs private. Read original bytes with the appropriate record's
+`model_validate_json` at each boundary and use `to_json()` for canonical
+documents. A digest binds the document's contents. Only the host can attest
+to the source, independence, completeness, timing and custody of those bytes.
+
+| Call | Inputs | Result |
+| --- | --- | --- |
+| `qualify_metric(plan, evidence)` | `MetricQualificationPlanV1` and `MetricQualificationEvidenceV1` | `MetricQualificationV1` with baseline, diagnostics, price and spend |
+| `compare_metrics(plan, evidence)` | `MetricComparisonPlanV1` and `MetricComparisonEvidenceV1` | `MetricComparisonV1` with a separate finding for each claim |
+
+Use schema version 1 and method `exact_binary_v1`. Replay reduces the
+original samples. An aggregate alone cannot establish pairing or coverage.
+A mismatched roster, context or revision raises `MetricEvidenceError`.
+
+**Freeze the design, then the admissions.** Record times as whole UTC
+seconds. Equal timestamps are allowed. The host must establish the order
+within a second. Keep each frozen document and its digest independently.
+
+| Stage | What the host records |
+| --- | --- |
+| Design | At `prepared_at`, freeze the protocol, profiles, scope and assignments. For trials supply `MetricTrialPositionV1` rows with case, repeat, unit ID, conditions, group and stratum. Assign unit IDs in the case list. Live plans have no positions. |
+| Admission | Supply the store generation, grant, work IDs, intake times, schedules and proofs. Use `MetricRosterV1.freeze(context, rows)` and put the design digest in `plan_digest`. Store a `MetricQualificationAdmissionV1` or `MetricComparisonAdmissionV1`. For trials, finish **every** fresh admission and seal the rosters at `frozen_at` before running the first trial. |
+| Evidence | Include the original `admission`, the design's `plan_digest` and closed samples. Set `completed_at` once the admission and all evidence, including any labels, are in hand. The result's `as_of` is that completion time. |
+
+Use `MetricDesignContextV1` with a `MetricProfileV1` for planned subjects.
+To project an existing context, call `MetricDesignContextV1.from_context`.
+A store provisioned on first use is fine. Only admission needs its generation,
+which then stays fixed through replay. Use `MetricArmDesignV1` for a
+comparison arm and `MetricArmV1` for its admitted rosters.
+
+**Bind the measurement.** Put the intended context, a single
+`MetricProtocolV1` and the two adapter bindings in the qualification plan.
+The protocol uses the intended custom declaration's direction, minimum,
+target and whole decision, including power, risk and missing-data policy.
+Supply these terms explicitly for built-in correctness. Declare the guard
+direction, cell risks summing exactly to the risk, precision in decimal
+places and calculation budget. The same protocol carries grading mode,
+repeat count, agreement minimum, disagreement maximum, expected and required
+calibration gains, qualification cap and private check names. Both reports
+show the thresholds. Only the private documents carry the check names.
+
+Use one organization and agent. Each endpoint has one measurement
+fingerprint, input schema, scorer, judgment and reducer revision. A trial
+adapter can read a sandbox while the live adapter reads production.
+`MetricParityV1` pins one shared fixture and both `MetricAdapterV1` records.
+Each fixes its observer and revision, source namespace, mapping, dependencies
+and dataset revision for that scope kind. Record the result digest from
+each adapter in the evidence. Equal hashes alone cannot establish that
+either adapter actually ran. A changed binding within one scope kind needs
+fresh evidence. The independent unit and stratum field stay fixed for each
+custom endpoint, including its history. The candidate or new release must
+also name the qualified baseline.
+
+Across roles, work IDs, admission times and proofs are local. Against a
+sample's own frozen roster, match every intake field and every context
+field except the grant revision. A grant can rotate without changing the
+measurement. An explicit sample digest still pins the entire document,
+including its original grant.
+
+**Qualify the measurement.** Before freezing the design, close the declared
+baseline and pin its sample digest. Choose the reference and stronger
+profiles, reviewer, label policy (`label_policy_digest`), split and blind
+order. Use a separate panel with challenge cases. Commit the digest of a
+`MetricPanelV1` with randomized order, unique blind aliases, case keys
+and search and protected exclusions. To reuse an already closed reference,
+pin its exact sample digest in `reference_reuse` and include its original
+roster at admission. Otherwise use null and collect both arms afresh.
+
+Reveal the panel with the matched samples and split proof. Put labels in
+the evidence. Each `MetricLabelV1` cites one output's `evidence_digest`,
+its boolean label and `labeled_at` no earlier than both design and output.
+A missing label makes the case missing (`missing_label`). Cost, time and
+attention support descriptive reduction only. Qualification refuses those
+plans before grading.
+
+Qualification and comparison plans require a single scale for each claim.
+For a binary ratio use `unit = "fraction"` and `domain = { min = 0, max = 1 }`.
+For built-in correctness set the protocol target to null or a fraction from
+zero to one and the minimum gain strictly between zero and one.
+For a count with exposure N, set the domain from zero to N inclusive.
+The unit name can describe what you count, such as `orders` or `errors`.
+The comparison's `unit` and both reports' thresholds and intervals use
+the computed scale. Replay never converts a percentage. When the domain
+is in hits, replay cannot detect a target the author meant as a percentage.
+
+Give `expected_gain` and `required_gain` as positive amounts in the
+objective's units. Expected must exceed required and fit the attainable
+span. For ten fixed trials these might be eight and five hits. Fractional
+hit thresholds are valid. Convert a rate to hits by multiplying by exposure.
+At exposure ten a gain of 0.5 hits means a rate gain of 0.05. A rate gain of
+0.5 requires five hits. Every count roster, including the calibration panel,
+must have the declared exposure. Both reports give the unit for the
+objective's gains and targets in `protocol.gain_unit` and on each interval,
+for example `hits, of exposure 10`. Agreement, disagreement and correctness
+loss thresholds use fractions (`protocol.rate_unit`).
+
+Each replay checks independence within each roster and across samples.
+Within a source namespace, a connection's immutable unit ID identifies
+the origin. Other live sources use the work ID and unit ID together.
+Other trials use the raw unit ID. Trial work IDs serve only for audit.
+An origin keeps one group and stratum. A proven contradiction raises
+`assignment_mismatch`. Gaps and confirmed absences claim no event.
+
+Pair the question across arms. Give each run its own evidence. Each source
+event, attempt receipt and request receipt belongs to one observation in
+its source namespace. Only the objective and guard of that observation can
+share a citation. The owner includes the arm or panel profile and scheduled
+run, even when two arms use the same schedule name. Repeating a judgment
+about one captured output does not create another observation.
+
+For a connection, the unit identifies the source record and the event
+identifies the run's write. Connections and live sources use fixed event
+IDs. If two observations cite the same fixed event, replay refuses with
+`event_reused`. Other trial adapters may use local names. When either
+citation could be local, replay abstains with `ambiguous_origin`. This
+happens when both arms call their event `first-answer`.
+Pass the distinct event IDs recorded by each run and capture again.
+A second owner of an attempt or request receipt always raises
+`evidence_conflict`, even if the event name is ambiguous. Attempts and
+requests share an ID space separate from events.
+
+Independent positions and samples must share no origin, group or event.
+Reserve baseline, panel and pilot cases and groups, including live groups.
+Include the commitment's `units` and `events` in `excluded_units` and
+`excluded_events`. Add the pilot roster's `source_units` and
+`MetricRosterV1.source_events(pilot)`. Event exclusions include attempt
+and request receipts in both scopes. These restricted pairs contain a
+namespaced digest and whether the ID may be local to a trial case.
+A confirmed overlap between independent samples raises `shared_unit`
+even without a grade. A trial name like `first-answer` used across
+independent cases can be local. Replay then abstains with
+`ambiguous_origin`. A new release, grant or store cannot make a copy
+independent. A separate comparison starts fresh with its own exclusions.
+
+Paired arms share positions by design. The same question on two
+schedules in one group contributes two repeats, each with its own evidence.
+Multiple positions in one blinded case or group cannot count as several
+independent observations. Quality, agreement and disagreement then abstain
+with `grouped_method_required`.
+
+For every recorded panel output supply one `MetricRepeatGradeV1` per index
+from zero through `repeats - 1`, with at least two grades. The key is the
+evidence digest, scorer revision, judgment revision and index. Match both
+revisions to the panel context and index zero to the ordinary score digest.
+Each grade needs a distinct ID separate from attempt and request IDs.
+The reducer reads only the ordinary sample.
+
+A case agrees if both index-zero results match their labels. It disagrees
+on replay if either output's repeats differ. An unavailable repeat makes
+the case missing. Deterministic grades must match exactly. For stochastic
+grades the upper disagreement bound must meet its maximum. Both modes
+require the lower agreement bound to meet its minimum and the stronger
+profile's gain to clear the required gain. Descriptive variances separate
+average sample variance within an output from sample variance across case
+means. For m pairs the qualification quote covers workload and observation
+for 2m runs, or m with the exact reference sample committed for reuse, plus
+grading both outputs at every index. Include additional charges once in
+`extra_spend`. Quote and actual spend must each fit the qualification cap.
+
+**Replay the comparison.** Call `result.commitment(plan, evidence)` on
+the qualification result with its original documents. This reruns qualification
+and checks the claimed result and proof. Put the returned record in
+`qualification` and its `proof_digest` in `qualification_digest`. The record
+commits the intended measurement, protocol, adapters, input digest, result
+and reserved cases, groups, origins and events. Only `qualified` can enter comparison.
+The report says “qualification committed, not replayed”. A host must verify
+the original qualification and the plan's timing. Freeze after qualification
+and, for trials, pilot closure. Pin `pilot_digest`, `pilot_closed_at` and
+the exclusions. The host verifies the pilot's actual close against its
+records (`pilot_precedence`). Replay enforces the supplied exclusions
+and their coverage of the qualification partitions. Checking the pilot's
+contents and the completeness of its exclusions requires the original pilot.
+The qualification baseline stays reserved. Use a separate sample for the
+previous live window, even when pinning a closed window by digest.
+
+Run every sealed arm afresh so the same design precedes every trial.
+This includes the incumbent and any distinct seed. Supply arms in
+incumbent, candidate and distinct seed order.
+When the seed is the incumbent, supply two arms and identify the same
+subject in the seed role. Match case, repeat, unit, conditions, group and
+objective stratum. All paired trials share a materialization, cohort and
+cohort revision. An arm's separate correctness endpoint must share its
+entire subject, scope and scheduled run. Schedules may differ between arms.
+Built-in correctness inherits the matched objective cells, even when its
+own intake says `all`. Use the frozen weights for every claim. Custom
+guards need their own qualification and are refused with `guard_metric`.
+The report gives `guard_metric_id`, `guard_measurement_fingerprint` and
+`guard_direction` even when correctness is the objective. Its
+`guard_status` is `built_in` for trials. Read `incumbent_loss` and
+`seed_loss` for the individual decisions. For live windows the status
+is `not_applicable` and the three identity fields are null.
+
+Read `baseline_status` and `baseline_coverage` (the scored fraction,
+or null without a known, nonempty denominator) first. Only a measured
+baseline has a pooled value. Incomplete inputs have no point estimate.
+Read `pooled_baseline` for observed traffic and `baseline` for the fixed
+mix where supported. The separate `baseline_level` finding carries the
+interval. A repeated group in an otherwise measured baseline withholds
+only that interval. The finding is `abstained` with
+`grouped_method_required`. For inference use independent groups or a
+validated grouped method. Missing cell support or a calculation limit
+also withholds that interval without changing the panel gates. An
+unmeasured baseline still prevents qualification.
+
+For live replay supply previous and new windows with disjoint groups in
+one serving scope. The previous end must be at or before the new start.
+For identical windows only, freeze `live_assignment` as the two distinct
+release names in previous and new order. Partial overlaps are refused.
+Freeze by the start of the earliest prospective window. For a previous
+window already ended and closed by design time, pin `previous_sample_digest`.
+Otherwise use null. Record admissions independently at intake. After both
+windows end, seal the intake exports at `frozen_at`. This live admission is
+a retrospective record, which may follow outcomes. The host verifies that
+selection followed the frozen design (`live_admission_record`).
+Live comparisons have no correctness guards. Account for shared charges
+once across samples. Report checks follow sorted check names, then budget.
+
+One independent binary observation per group permits exact binomial
+intervals. Fixed exposures use the full range of raw counts.
+Round bounds on the rate grid before scaling. With multiple strata the
+reported count is exposure times the fixed-weight rate, which can differ
+from the observed total. Repeated groups, means and general ratios abstain
+with `grouped_method_required`. For means and general ratios the reports
+say `no exact scale`. Read descriptive units from the declaration. Each
+Clopper–Pearson bound rounds outward on the declared grid before exact
+subtraction and weighting. For a lower bound with k positive outcomes,
+take the largest grid point whose probability of at least k is at most
+the tail risk, or zero for k = 0. Reflect the complementary count for the
+upper bound. Use half the cell risk per tail for a level and a quarter for
+each tail of two rates. At 5% risk in one stratum and twelve places, an
+independent increase from 80/100 to 84/100 gives a gain interval of
+[−0.141452368210, 0.218207501093] in fractions.
+
+A win improves in the metric's direction. Trial gain as a fraction is
+wins minus losses divided by all pairs, including ties. Ten improvements
+out of ten give [0.290390024296, 1] in fractions for either direction,
+or [2.90390024296, 10] hits at exposure ten. Correctness uses its own
+direction. Its net loss and margin are fractions.
+The upper bound on net loss is the upper loss bound minus the lower win
+bound. Ten wins give −0.290390024296 and pass a zero margin. Ten ties give
+0.354804987852. With all ties in one stratum the unrounded upper bound is
+`1 − q^(1/N)` for tail risk q. At the same settings, margins of 0.02, 0.05
+and 0.1 need 217, 86 and 42 pairs respectively. No finite all-tie size
+passes a zero margin. Wins can still
+make a tighter margin feasible.
+
+| Status | Meaning |
+| --- | --- |
+| `pass` | Gain's lower bound exceeds the minimum, a loss upper bound is at most the margin, or the stated check holds. |
+| `fail` | The opposite bound rules out success or the check failed. |
+| `inconclusive` | The interval still allows both outcomes. A further look needs a new plan. |
+| `abstained` | The method, support or calculation budget cannot establish this claim, or no target was set. |
+| `blocked` | Evidence is missing. A planned worst case can settle a claim only if every completion agrees. |
+
+A joint trial pass requires gain, incumbent loss, distinct seed loss when
+applicable, every floor and control, and budget all to pass. With
+`incumbent_only`, a null seed loss means the incumbent already represents
+the seed. Targets are separate inclusive claims against each release's
+own target. For built-in correctness put the historical threshold in the
+plan's required `previous_target` field, or use null for no historical
+claim. The protocol target applies only to the candidate or new release.
+For a custom objective set `previous_target` to null. Each declaration
+supplies its own target. Each necessary gate uses the full comparison risk. This bounds
+a false joint pass under the planned independent sampling assumptions.
+It gives no simultaneous coverage guarantee or correction for selection
+on the same data.
+
+Under `require_complete`, any missing grade blocks its claim. Under
+`worst_case`, replay takes the outer bounds over all binary completions.
+Every completion fits the required domain. A settled claim has a null
+point estimate. A claim that still depends on the missing grades is
+blocked with `missing_grades`. The work limit per arm bounds the sum of
+squared group counts across cells times the number of decimal places.
+
+| Finding | How to read it or proceed |
+| --- | --- |
+| `level_estimated` | Read the fixed-mix interval separately from panel qualification. |
+| `threshold_met` | The conservative bound clears the threshold. |
+| `threshold_missed` | Even the favorable bound misses the threshold. |
+| `threshold_overlap` | Both outcomes remain possible. Freeze a new plan for another look. |
+| `no_target` | No level claim was requested. Read gain separately. |
+| `unknown_coverage` | Supply independent closure evidence for the eligible roster. |
+| `incomplete` | Restore missing baseline grades or supply a complete baseline. |
+| `missing_grades` | Restore missing grades or collect a fresh sample. |
+| `missing_check` | Supply the result of the planned floor or control. |
+| `floor`, `control` | Inspect the corresponding check in the private plan. |
+| `budget` | Compare recorded spend with the inclusive comparison cap. |
+| `missing_stratum` | Collect every planned cell. Weights are never redistributed. |
+| `ambiguous_origin` | Independent units or separate runs share an id. Give each unit a stable id and pass each run's own event ids within the source namespace. Capture again. |
+| `grouped_method_required` | Repeated groups, means and general ratios need another method. |
+| `calculation_budget` | Choose a feasible roster and precision before collecting data. |
+| `baseline_unavailable` | Supply an independently closed, measured baseline. |
+| `no_challenge` | Include challenge cases in a fresh blinded panel. |
+| `parity_mismatch` | Reconcile both adapters on the same fixture and capture again. |
+| `missing_repeat` | Check both outputs for an unavailable or missing grade. |
+| `missing_label` | Restore the blind label for each recorded output. |
+| `deterministic_replay` | Check exact agreement across every repeat of each output. |
+| `quality` | Inspect the stronger profile's gain and required contrast. |
+| `agreement` | Check the lower agreement bound against the label requirement. |
+| `disagreement` | Check deterministic replay or the stochastic upper disagreement bound. |
+| `qualification_budget` | Inspect both quoted and recorded calibration charges. |
+
+**What the host must verify.** A report alone never justifies automatically
+keeping a change. Compare the reported `protocol` and, for trials,
+`guard_measurement_fingerprint` with the host's policy.
+
+| Host check | Evidence to verify |
+| --- | --- |
+| Qualification authenticity | Comparison accepts a self-consistent commitment. Replay qualification from the original documents and compare the commitment before relying on it. |
+| Seed identity | Check the declared seed against the actual incumbent because an equal profile skips the separate seed guard. |
+| `source_identity` | Verify that within a source namespace each unit keeps its ID and each event keeps its ID, including across case aliases. Replay cannot detect renamed copies. |
+| Pilot exclusions | Reconstruct all excluded cases, groups, source units, events and receipts from the independent pilot. |
+| Issue order | Use the original records to order captures sharing a timestamp and verify that the cited grades already existed at closure. |
+| `independent_capture` | For qualification and comparison, check that each observation came from its own run and that each sample closed independently. For custom metrics, verify each `confirmed_absence` against its run record because it can receive a passing grade without citing a source event. |
+| `panel_isolation` | Verify separation from search, baseline and protected cases and groups. |
+| `blind_order` | Verify assignment randomization and that labels stayed blind. |
+| `external_grade_reuse` | Check grade IDs against other samples outside the supplied records. |
+| `precommitment` | Verify the design preceded fresh intake and all fresh trials were admitted before the first ran. Check prior pins against the original closed samples. |
+| `pilot_precedence` | Verify the independent pilot closed before the comparison design. |
+| `live_admission_record` | Check the retrospective export against independent intake and the prospective assignment. |
 
 #### Metric diagnostics
 

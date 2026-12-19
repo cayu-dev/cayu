@@ -7,7 +7,7 @@ import json
 import os
 import stat
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
@@ -127,6 +127,210 @@ _REFUSALS = {
         "The closure does not match the roster.",
         "Check the independent count, exposure and roster digest.",
     ),
+    "arm_mismatch": (
+        "The endpoints describe different executions.",
+        "Use one subject and scope for both endpoints of an arm.",
+    ),
+    "baseline_mismatch": (
+        "The baseline differs from the declaration.",
+        "Supply the named sample or the declared release and window.",
+    ),
+    "cell_mismatch": (
+        "Paired strata differ.",
+        "Use the objective intake assignment for every matched position.",
+    ),
+    "check_set_mismatch": (
+        "The check set differs from the plan.",
+        "Supply every planned check exactly once, using null for missing evidence.",
+    ),
+    "cohort_mismatch": (
+        "This cohort cannot fill the role.",
+        "Use calibration trials for the panel and sealed trials for comparison.",
+    ),
+    "conditions_mismatch": (
+        "The trial conditions differ.",
+        "Pair only records captured under the same conditions.",
+    ),
+    "context_mismatch": (
+        "The sample context changed.",
+        "Supply the sample captured for this roster.",
+    ),
+    "currency_mismatch": (
+        "The charges use a different currency.",
+        "Record prices and charges in the currency of the relevant cap.",
+    ),
+    "duplicate_alias": (
+        "A case or blind alias is repeated.",
+        "Use one assignment per case and two unique aliases in each.",
+    ),
+    "exposure_mismatch": (
+        "The count exposure differs from intake.",
+        "Freeze the declared number of admissions.",
+    ),
+    "grade_id_reused": (
+        "A grade ID has already been used.",
+        "Give each repeat a new ID distinct from attempt and request IDs.",
+    ),
+    "group_mismatch": (
+        "Independent groups differ across a pair.",
+        "Use the same intake group on both sides of each pair.",
+    ),
+    "guard_metric": (
+        "The correctness endpoint does not fit the objective.",
+        "Use built-in correctness for a trial guard. Custom guards require separate qualification and are unsupported.",
+    ),
+    "identical_profile": (
+        "Both profiles have the same release and artifact.",
+        "Use a distinct stronger profile chosen before calibration.",
+    ),
+    "incomplete_exclusions": (
+        "The exclusion set omits committed inputs.",
+        "Include all committed cases, groups, units and events, including receipts.",
+    ),
+    "binary_scale": (
+        "Exact binary replay computes fractions.",
+        'Set unit = "fraction" and domain = { min = 0, max = 1 } and express targets and gains as fractions.',
+    ),
+    "count_scale": (
+        "Exact count replay needs the full range from zero through the exposure.",
+        "Set domain = { min = 0, max = N } and give the target and gains in hits of N.",
+    ),
+    "correctness_scale": (
+        "Correctness thresholds must fit the fraction scale.",
+        "Use a correctness target from 0 to 1 or null and a minimum gain strictly between 0 and 1.",
+    ),
+    "invalid_gain": (
+        "The requested calibration gains are out of order or beyond the metric span.",
+        "Use positive gains in metric units with required below expected and expected within the attainable span.",
+    ),
+    "label_set_mismatch": (
+        "A label repeats or identifies an unknown output.",
+        "Use each recorded output digest at most once.",
+    ),
+    "admission_order": (
+        "A fresh trial started before admission finished.",
+        "Admit every fresh trial and freeze the full roster before running the first trial.",
+    ),
+    "future_input": (
+        "The document cites an input that was not yet available.",
+        "Check occurrence and close times, then freeze with only inputs already in hand.",
+    ),
+    "position_mismatch": (
+        "Trial membership differs from the design.",
+        "Assign unit IDs in the case list before admission and match every planned position.",
+    ),
+    "late_plan": (
+        "An admission or prospective window predates the plan.",
+        "Freeze the design before starting fresh collection.",
+    ),
+    "live_assignment_mismatch": (
+        "The assignment disagrees with the windows or releases.",
+        "For equal windows list distinct previous and new releases in order, otherwise use null.",
+    ),
+    "live_assignment_required": (
+        "Concurrent windows lack an assignment.",
+        "Freeze both release roles explicitly before comparing equal windows.",
+    ),
+    "ordinary_grade_mismatch": (
+        "Repeat zero differs from the ordinary grade.",
+        "Restore the original sample grade at index zero.",
+    ),
+    "owner_mismatch": (
+        "The samples belong to different owners.",
+        "Use one organization and agent throughout.",
+    ),
+    "pair_set_mismatch": (
+        "The paired rosters differ.",
+        "Match every case, repeat and unit across all paired endpoints.",
+    ),
+    "panel_case_mismatch": (
+        "The revealed panel differs from intake.",
+        "Reveal exactly the cases on the calibration roster.",
+    ),
+    "parity_binding_mismatch": (
+        "An adapter differs from the declared observer.",
+        "Bind the fixture to the declared trial and live observers.",
+    ),
+    "partition_overlap": (
+        "A reserved case or group reappears.",
+        "Collect disjoint baseline, calibration and sealed trial partitions.",
+    ),
+    "pilot_commitment": (
+        "The pilot commitment does not fit the scope.",
+        "Provide the pilot digest and close time for trials and null for both in live comparisons.",
+    ),
+    "protocol_mismatch": (
+        "The protocol disagrees with the intended measurement.",
+        "Match the named term to the intended declaration or guard.",
+    ),
+    "purpose_mismatch": (
+        "The sample was collected for another purpose.",
+        "Use a sample collected for this stage.",
+    ),
+    "repeat_count_mismatch": (
+        "The number of repeat grades differs from the plan.",
+        "Supply every planned grade for every recorded panel output.",
+    ),
+    "repeat_index_mismatch": (
+        "A repeat index is duplicated or outside the plan.",
+        "Number each output's grades from zero through repeats minus one.",
+    ),
+    "repeat_policy": (
+        "The repeat policy and disagreement limit conflict.",
+        "Set a disagreement limit for stochastic grading and null for deterministic grading.",
+    ),
+    "risk_allocation": (
+        "Cell risks do not allocate the declared risk.",
+        "Give every planned stratum a positive risk and match the total exactly.",
+    ),
+    "role_mismatch": (
+        "The subject is in the wrong arm.",
+        "Use the planned incumbent, candidate and optional seed roles in order.",
+    ),
+    "roster_mismatch": (
+        "The sample differs from the frozen roster.",
+        "Supply the sample from the exact committed intake.",
+    ),
+    "sample_set_mismatch": (
+        "The samples do not match the planned endpoints.",
+        "Supply one sample per planned context and remove extras.",
+    ),
+    "schedule_mismatch": (
+        "Two endpoints of an arm cite different scheduled runs.",
+        "Use the same scheduled trial for both endpoints within that arm.",
+    ),
+    "scope_mismatch": (
+        "The samples describe incompatible scopes.",
+        "Match trial scopes or use one live serving scope.",
+    ),
+    "seed_mismatch": (
+        "The seed does not match the planned arms.",
+        "Supply a third arm only for a distinct seed and use null for live comparisons.",
+    ),
+    "shared_unit": (
+        "A source unit is admitted in both independent samples.",
+        "Set eligibility so each unit enters one sample and capture again, or wait for a matched method.",
+    ),
+    "shared_group": (
+        "The live windows share an independent group.",
+        "Preassign disjoint groups before capture or wait for a matched method.",
+    ),
+    "unknown_output": (
+        "A repeat cites an output outside the panel.",
+        "Grade only the original panel evidence digests.",
+    ),
+    "unqualified_measurement": (
+        "The measurement is diagnostic only.",
+        "Resolve the qualification findings and commit a qualified result.",
+    ),
+    "unsupported_qualification": (
+        "This burden metric has no binary calibration.",
+        "Use descriptive reduction for cost, time and attention.",
+    ),
+    "window_order": (
+        "The live windows overlap or run backwards.",
+        "Put the previous window first with its end no later than the new start, or explicitly assign identical windows.",
+    ),
     "assignment_mismatch": (
         "The assignment contradicts intake.",
         "Check scope, dates, schedule, group and stratum against the roster.",
@@ -202,30 +406,32 @@ class MetricEvidenceError(ValueError):
 
 
 @cache
-def _schema_names() -> set[str]:
+def _schema_names(root: type[_Record] | None = None) -> set[str]:
     from cayu.evals.metric_reduction import MetricAggregateV1
 
     names = set(MetricAggregateV1.model_fields)
-    schema = MetricSampleV1.model_json_schema()
-    for node in [schema, *schema["$defs"].values()]:
+    # Original evidence diagnostics share the sample vocabulary. Only an
+    # analysis reader may additionally expose names from its own schema.
+    schema = (root or MetricSampleV1).model_json_schema()
+    for node in [schema, *schema.get("$defs", {}).values()]:
         names.update(node.get("properties", {}))
     return names
 
 
-def _path(parts: Iterable[str | int]) -> str:
+def _path(parts: Iterable[str | int], root: type[_Record] | None = None) -> str:
     # Union labels, map keys and extra keys can contain restricted data.
     path = ""
     for part in parts:
         if isinstance(part, int):
             path += f"[{part}]"
-        elif part in _schema_names():
+        elif part in _schema_names(root):
             path = f"{path}.{part}" if path else part
-            if part in ("fields", "view", "missing"):
+            if part in ("fields", "view", "missing") or (root and part in ("checks", "cell_risk")):
                 break
     return path or "$"
 
 
-def _diagnose(exc: ValidationError) -> MetricEvidenceError:
+def _diagnose(exc: ValidationError, root: type[_Record] | None = None) -> MetricEvidenceError:
     issues = exc.errors(include_input=False, include_url=False)
     # Prefer the closest matching branch of the custom/built-in definition union.
     issue = issues[0]
@@ -242,7 +448,7 @@ def _diagnose(exc: ValidationError) -> MetricEvidenceError:
     kind = issue["type"]
     underlying = issue.get("ctx", {}).get("error")
     if isinstance(underlying, MetricEvidenceError):
-        prefix = _path(loc)
+        prefix = _path(loc, root)
         child = underlying.field
         path = child if prefix == "$" else prefix if child == "$" else f"{prefix}.{child}"
         return MetricEvidenceError(
@@ -270,9 +476,11 @@ def _diagnose(exc: ValidationError) -> MetricEvidenceError:
         "too_short": "invalid_range",
         "too_long": "invalid_range",
     }.get(kind, "invalid_field")
+    if root and len(loc) >= 3 and loc[-3] == "positions" and loc[-1] == "unit_id":
+        code = "position_mismatch"
     if "view" in loc and kind.endswith("_type"):
         code = "invalid_metric_view"
-    return MetricEvidenceError(code, _path(loc))
+    return MetricEvidenceError(code, _path(loc, root))
 
 
 def _public(fn: Callable[_P, _T]) -> Callable[_P, _T]:
@@ -283,7 +491,11 @@ def _public(fn: Callable[_P, _T]) -> Callable[_P, _T]:
         except MetricEvidenceError:
             raise
         except ValidationError as exc:
-            raise _diagnose(exc) from None
+            obj = args[0] if args else None
+            cls = obj if isinstance(obj, type) else type(obj)
+            raise _diagnose(
+                exc, cls._diagnostic_root() if issubclass(cls, _Record) else None
+            ) from None
         except (DurableValueError, UnicodeError, json.JSONDecodeError, RecursionError):
             raise MetricEvidenceError("invalid_json") from None
         except (ValueError, TypeError, OSError, OverflowError):
@@ -325,6 +537,10 @@ def _batch_digest(purpose: str, body: Any) -> str:
 class _Record(_PortableModel):
     model_config = ConfigDict(strict=True, hide_input_in_errors=True)
 
+    @classmethod
+    def _diagnostic_root(cls) -> type[_Record] | None:
+        return None
+
     # Wrap the normal constructor without replacing Pydantic's nested validation.
     __init__ = _public(_PortableModel.__init__)
 
@@ -344,7 +560,7 @@ class _Record(_PortableModel):
     @_public
     def model_validate_json(cls, json_data: str | bytes | bytearray, **kwargs: Any) -> Self:
         # Wire rules are fixed. No caller option may change the decoder or relax the schema.
-        record = cls.model_validate(_decode_record(json_data))
+        record = cls.model_validate(_decode_record(json_data, cls._diagnostic_root()))
         _wire(record)
         return record
 
@@ -423,6 +639,41 @@ class MetricBuiltinV1(_Record):
         return _BUILTIN_UNITS[self.id]
 
 
+def _check_context(
+    scope: MetricScopeV1,
+    artifact: str | None,
+    role: str | None,
+    definition: CustomMetricV1 | MetricBuiltinV1,
+    observer: str,
+    fields: Mapping[str, str],
+) -> None:
+    trial = scope.kind == "trial"
+    _require(
+        (artifact is not None) == trial and (role is not None) == trial,
+        "assignment_mismatch",
+        "subject.role",
+    )
+    metric = definition
+    if isinstance(metric, CustomMetricV1):
+        source = metric.source
+        _require(
+            observer == (source.trial_observer if trial else source.live_observer),
+            "measurement_mismatch",
+            "observer",
+        )
+        _require(set(fields) == set(source.evidence_fields), "invalid_metric_view", "fields")
+        for field in (
+            metric.population.unit_id,
+            metric.decision.independent_unit,
+            metric.decision.stratum_field,
+            source.event_id if isinstance(source, MetricConnectionV1) else None,
+        ):
+            if field is not None:
+                _require(fields[field] == "text", "invalid_metric_view", "fields")
+    else:
+        _require(not fields, "invalid_metric_view", "fields")
+
+
 class MetricContextV1(_Record):
     subject: MetricSubjectV1
     scope: MetricScopeV1
@@ -441,34 +692,14 @@ class MetricContextV1(_Record):
 
     @model_validator(mode="after")
     def resolved(self) -> Self:
-        trial = self.scope.kind == "trial"
-        _require(
-            (self.subject.artifact is not None) == trial
-            and (self.subject.role is not None) == trial,
-            "assignment_mismatch",
-            "subject.role",
+        _check_context(
+            self.scope,
+            self.subject.artifact,
+            self.subject.role,
+            self.definition,
+            self.observer,
+            self.fields,
         )
-        metric = self.definition
-        if isinstance(metric, CustomMetricV1):
-            source = metric.source
-            _require(
-                self.observer == (source.trial_observer if trial else source.live_observer),
-                "measurement_mismatch",
-                "observer",
-            )
-            _require(
-                set(self.fields) == set(source.evidence_fields), "invalid_metric_view", "fields"
-            )
-            for field in (
-                metric.population.unit_id,
-                metric.decision.independent_unit,
-                metric.decision.stratum_field,
-                source.event_id if isinstance(source, MetricConnectionV1) else None,
-            ):
-                if field is not None:
-                    _require(self.fields[field] == "text", "invalid_metric_view", "fields")
-        else:
-            _require(not self.fields, "invalid_metric_view", "fields")
         return self
 
     @property
@@ -563,6 +794,7 @@ class _Admission:
     key: str
     schedule: str | None
     fields: dict[str, str]
+    source_unit: str
     event_field: str | None
     pair: tuple[tuple[str, int, str], str] | None
 
@@ -645,10 +877,11 @@ class _IntakeIndex:
                 "assignment_mismatch",
                 f"{path}.trial",
             )
+            source_unit = (row.unit_id,) if connection or trial else (row.work_id, row.unit_id)
             if trial:
                 unit = (trial.scheduled_id, row.unit_id)
             else:
-                unit = (row.unit_id,) if connection else ("", row.work_id, row.unit_id)
+                unit = source_unit if connection else ("", *source_unit)
             if unit in units:
                 if units[unit].row != row:
                     raise MetricEvidenceError(
@@ -705,6 +938,9 @@ class _IntakeIndex:
                 key,
                 schedule,
                 fields,
+                # Partition identity survives release, store and schedule changes.
+                # The stored admission key above retains its original scope.
+                _digest("source_unit", [ctx.source_namespace, *source_unit]),
                 connection.event_id if connection else None,
                 pair,
             )
@@ -1286,7 +1522,7 @@ def metric_sample_to_json(sample: MetricSampleV1) -> bytes:
     return _wire(validate_metric_sample(sample))
 
 
-def _read_json(data: bytes) -> Any:
+def _read_json(data: bytes, root: type[_Record] | None) -> Any:
     # JSON token hooks have no position. Mark bad numbers and locate them
     # before validation so a bad token never becomes a valid field value.
     bad = object()
@@ -1302,7 +1538,7 @@ def _read_json(data: bytes) -> Any:
 
     def locate(node: Any, path: tuple[str | int, ...]) -> None:
         if node is bad:
-            raise MetricEvidenceError("invalid_number", _path(path))
+            raise MetricEvidenceError("invalid_number", _path(path, root))
         if isinstance(node, (dict, list)):
             for key, child in node.items() if isinstance(node, dict) else enumerate(node):
                 locate(child, (*path, key))
@@ -1319,13 +1555,13 @@ def _read_json(data: bytes) -> Any:
     return raw
 
 
-def _decode_record(data: bytes | str | bytearray) -> Any:
+def _decode_record(data: bytes | str | bytearray, root: type[_Record] | None) -> Any:
     _require(isinstance(data, (bytes, str, bytearray)), "invalid_json")
     _require(len(data) <= EVAL_CORPUS_MAX_BYTES, "sample_too_large")
     if isinstance(data, str):
         data = data.encode("utf-8")
     _require(len(data) <= EVAL_CORPUS_MAX_BYTES, "sample_too_large")
-    raw = _read_json(bytes(data))
+    raw = _read_json(bytes(data), root)
     # Every object is a fixed record or a map of declared evidence fields.
     # Arrays of work units are bounded by bytes, never by the declaration count.
     try:
@@ -1349,7 +1585,7 @@ def _decode_record(data: bytes | str | bytearray) -> Any:
             key = str(list(node)[pos]) if isinstance(node, dict) else pos
             parts.append(key)
             node = node[key]
-        raise MetricEvidenceError("invalid_text", _path(parts)) from None
+        raise MetricEvidenceError("invalid_text", _path(parts, root)) from None
     return raw
 
 

@@ -852,11 +852,29 @@ from cayu.evals.memory_reporting import (
 from cayu.evals.memory_reporting import (
     render_memory_experiment_report_html as render_memory_experiment_report_html,
 )
+from cayu.evals.metric_binding import MetricAdapterV1 as MetricAdapterV1
+from cayu.evals.metric_binding import MetricDesignContextV1 as MetricDesignContextV1
+from cayu.evals.metric_binding import MetricParityV1 as MetricParityV1
+from cayu.evals.metric_binding import MetricProfileV1 as MetricProfileV1
+from cayu.evals.metric_binding import MetricProtocolV1 as MetricProtocolV1
+from cayu.evals.metric_binding import (
+    MetricQualificationCommitmentV1 as MetricQualificationCommitmentV1,
+)
+from cayu.evals.metric_binding import MetricRosterV1 as MetricRosterV1
+from cayu.evals.metric_binding import MetricThresholdsV1 as MetricThresholdsV1
+from cayu.evals.metric_binding import MetricTrialPositionV1 as MetricTrialPositionV1
 from cayu.evals.metric_catalog import BuiltinMetricRowV1 as BuiltinMetricRowV1
 from cayu.evals.metric_catalog import CustomMetricRowV1 as CustomMetricRowV1
 from cayu.evals.metric_catalog import MetricCatalogV1 as MetricCatalogV1
 from cayu.evals.metric_catalog import metric_objective_fingerprint as metric_objective_fingerprint
 from cayu.evals.metric_catalog import project_metric_catalog as project_metric_catalog
+from cayu.evals.metric_comparison import MetricArmDesignV1 as MetricArmDesignV1
+from cayu.evals.metric_comparison import MetricArmV1 as MetricArmV1
+from cayu.evals.metric_comparison import MetricComparisonAdmissionV1 as MetricComparisonAdmissionV1
+from cayu.evals.metric_comparison import MetricComparisonEvidenceV1 as MetricComparisonEvidenceV1
+from cayu.evals.metric_comparison import MetricComparisonPlanV1 as MetricComparisonPlanV1
+from cayu.evals.metric_comparison import MetricComparisonV1 as MetricComparisonV1
+from cayu.evals.metric_comparison import compare_metrics as compare_metrics
 from cayu.evals.metric_evidence import MetricAmountV1 as MetricAmountV1
 from cayu.evals.metric_evidence import MetricAttemptV1 as MetricAttemptV1
 from cayu.evals.metric_evidence import MetricBuiltinV1 as MetricBuiltinV1
@@ -885,6 +903,21 @@ from cayu.evals.metric_evidence import metric_sample_from_json as metric_sample_
 from cayu.evals.metric_evidence import metric_sample_to_json as metric_sample_to_json
 from cayu.evals.metric_evidence import score_metric_unit as score_metric_unit
 from cayu.evals.metric_evidence import validate_metric_sample as validate_metric_sample
+from cayu.evals.metric_exact import MetricGateV1 as MetricGateV1
+from cayu.evals.metric_exact import MetricIntervalV1 as MetricIntervalV1
+from cayu.evals.metric_qualification import MetricBlindAssignmentV1 as MetricBlindAssignmentV1
+from cayu.evals.metric_qualification import MetricLabelV1 as MetricLabelV1
+from cayu.evals.metric_qualification import MetricPanelV1 as MetricPanelV1
+from cayu.evals.metric_qualification import (
+    MetricQualificationAdmissionV1 as MetricQualificationAdmissionV1,
+)
+from cayu.evals.metric_qualification import (
+    MetricQualificationEvidenceV1 as MetricQualificationEvidenceV1,
+)
+from cayu.evals.metric_qualification import MetricQualificationPlanV1 as MetricQualificationPlanV1
+from cayu.evals.metric_qualification import MetricQualificationV1 as MetricQualificationV1
+from cayu.evals.metric_qualification import MetricRepeatGradeV1 as MetricRepeatGradeV1
+from cayu.evals.metric_qualification import qualify_metric as qualify_metric
 from cayu.evals.metric_reduction import MetricAggregateV1 as MetricAggregateV1
 from cayu.evals.metric_reduction import MetricValueV1 as MetricValueV1
 from cayu.evals.metric_reduction import reduce_metric as reduce_metric
