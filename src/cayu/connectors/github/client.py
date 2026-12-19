@@ -61,8 +61,7 @@ REPOSITORY_HEADER = "x-cayu-github-repository"
 #: The permissions a call asks its token to be narrowed to (``GitHubClient.with_permissions``),
 #: as ``name:level`` pairs joined by commas. An App slot mints that call's token with only
 #: these, refusing any beyond its own; a token slot drops the header, as a token can't be
-#: narrowed. Cayu Cloud's broker doesn't narrow by it yet: a call there carries the binding's
-#: scopes.
+#: narrowed. Cayu Cloud's broker narrows by it too, refusing any beyond the binding's scopes.
 PERMISSIONS_HEADER = "x-cayu-github-permissions"
 API_VERSION = "2022-11-28"
 JSON_MEDIA_TYPE = "application/vnd.github+json"
@@ -312,8 +311,9 @@ class GitHubClient:
 
         An App slot (``app_connections``) mints such a call's token with exactly these, plus
         the ``metadata: read`` every installation token carries, and refuses one asking beyond
-        its own permissions (``scope_not_allowed``) before sending it. A token slot sends the call with its token as it is. Cayu Cloud's broker doesn't
-        narrow yet: the call carries the binding's scopes.
+        its own permissions (``scope_not_allowed``) before sending it; so does Cayu Cloud's
+        broker, against the binding's scopes. A token slot sends the call with its token as it
+        is.
 
         A view of a narrowed view narrows further: one asking for a permission, or a level,
         beyond this view's raises ``ValueError`` naming it."""
@@ -333,9 +333,8 @@ class GitHubClient:
 
     @property
     def permissions(self) -> Mapping[str, str] | None:
-        """The permissions this view's calls ask for; None: the slot's own. Only a local App
-        slot (``app_connections``) enforces them: a token slot and Cayu Cloud's broker don't
-        yet."""
+        """The permissions this view's calls ask for; None: the slot's own. A local App slot
+        (``app_connections``) and Cayu Cloud's broker enforce them; a token slot doesn't."""
 
         return None if self._permissions is None else _parsed_permissions(self._permissions)
 

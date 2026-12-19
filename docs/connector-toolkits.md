@@ -559,9 +559,9 @@ least one. Each call carries an installation token
 minted for its one repository with exactly the binding's scopes, so the binding, not
 `connections_from_environment(permissions=...)`, decides what the slot may do; a call to a
 repository the binding doesn't name is refused (`path_not_allowed`) before it is sent.
-Cayu Cloud's broker doesn't narrow by `x-cayu-github-permissions` yet: a call from
-`with_permissions` carries the binding's scopes there, so an installation missing one of them
-fails every call; bind such a call's permission on a slot of its own until it does.
+A call from `with_permissions` gets a token with only the permissions it names
+(`x-cayu-github-permissions`), plus `metadata: read`; one asking beyond the binding's scopes is
+refused (`scope_not_allowed`) before it is sent.
 `await gh.login()` reads the slot's account from the broker's listing, the App's
 `<slug>[bot]`; a Cayu Cloud that lists no account for the slot raises `ValueError`, and an
 unbound slot `GitHubConnectionRefused` (`connection_unbound`). A client reads its slot once:
@@ -711,6 +711,51 @@ written = await github.comment_once(gh, repo, 42, text, marker, login=await gh.l
   a zero-width space after each `@`, so it mentions no one (a mention can start a bot's
   command) while an address still reads as written, and removes the HTML comment delimiters
   `<!--` and `-->`, so a comment's text shows instead of hiding. Other HTML is left as it is.
+
+#### A pull request once
+
+`open_pull_request_once(gh, repository, branch=..., base=..., title=..., body=..., files=...)`
+opens a pull request of one commit once, its head `branch` the key: put the change's identity,
+such as a digest of what it fixes, in the branch name.
+
+```python
+opened = await github.open_pull_request_once(
+    gh, repo, branch=f"fixes/{digest}", base="main", title="Fix the flaky test", body=text,
+    files={"tests/test_sync.py": fixed, "scripts/check.sh": script, "old.cfg": None},
+    executable={"scripts/check.sh"},
+)
+```
+
+- **Files.** Each path's text, or None to delete it; paths in `executable` are executable
+  (`100755`), the rest `100644`. The commit's parent is `parent=`, else the base's head, and
+  its message `message=`, else the title. Binary files, labels, reviewers and drafts aren't
+  covered: add labels once it is opened.
+- **Lookup.** The branch's pull requests are listed first, open, closed and merged, even when
+  the branch was deleted. The open one, else the newest, is answered `found` with its
+  `number`, `url` and `state` (`PullState`), and the rest are `duplicates`. A closed or merged
+  one is never reopened or replaced: GitHub would open a second pull request on that branch,
+  so only this lookup stops one. A listing that reaches its page limit raises
+  `GitHubLookupIncomplete`.
+- **Writes.** Otherwise the Git Data API makes a tree and a commit on the parent, creates the
+  branch at that commit and opens the pull request (`created`). A change already in the parent
+  writes nothing and answers `unchanged`, with no `number`. The branch is never moved or
+  force-pushed. When the branch already exists, its pull requests are looked for again, into
+  any base: one a rival writer opened first is answered `found`. A branch that exists with no
+  pull request is opened as it is only when its
+  newest commit puts `files` on its one parent, as an interrupted run (or a rival writer)
+  leaves it, on this parent or an older one (what lies below that parent isn't checked, so key
+  the branch name on the change); any other branch raises `GitHubConflict` and nothing is
+  opened, as does deleting a path the parent lacks. When GitHub refuses the pull request
+  (422), it is looked for again for about 20 seconds: one another writer opened first is
+  answered `found`, and otherwise the refusal is raised.
+  A write whose answer was lost is never resent: the branch is read back, and the pull request
+  looked for again after 1, 2, 4, 8 and 5 seconds. A lost tree or commit is raised; rerun the
+  call, as nothing on GitHub names them yet.
+- **Permissions.** The writes ask for `contents: write` and `pull_requests: write` only, so an
+  App connection, or Cayu Cloud's broker, sends them with a token of just those. A client
+  already narrowed with `with_permissions` is used as it is: files under `.github/workflows/`
+  need `workflows: write` as well, and GitHub refuses them without it. A read-only client looks
+  up and answers `refused`, with the first write in `refused`.
 
 ### Testing with a fake GitHub
 

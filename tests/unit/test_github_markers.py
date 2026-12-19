@@ -817,3 +817,439 @@ def test_a_comment_answered_too_large_after_it_landed_is_looked_up_not_resent(
     assert (written.outcome, written.id) == (github.WriteOutcome.CREATED, _comments(fake)[0].id)
     assert len(fake.writes()) == 1
     assert waits == [1.0]
+
+
+# Open a pull request once.
+
+PULLS = f"/repos/{REPO}/pulls"
+GIT = f"/repos/{REPO}/git"
+BRANCH = "fixes/abc123"
+FIX = {"README.md": "new\n", "bin/check.sh": "#!/bin/sh\nexit 0\n", "old.cfg": None}
+NARROWED = {"contents": "write", "pull_requests": "write"}
+
+
+def _base(fake: FakeGitHub) -> list[str]:
+    """``main``'s commits, newest first: ``old.cfg`` added in the second, ``README.md`` in the
+    first."""
+
+    older = fake.add_commit(REPO, branch="main").sha
+    fake.add_commit(REPO, branch="main")
+    fake.set_file(REPO, "old.cfg", b"x = 1\n", ref="main")
+    fake.set_file(REPO, "README.md", b"old\n", ref="main")
+    return [_head(fake, "main"), older]
+
+
+def _head(fake: FakeGitHub, branch: str) -> str:
+    return fake.repository(REPO).branches[branch].commits[0]
+
+
+def _open(fake: FakeGitHub, **kwargs: Any) -> Any:
+    gh = kwargs.pop("gh", None) or fake.client(read_retries=0)
+    kwargs.setdefault("files", FIX)
+    kwargs.setdefault("executable", {"bin/check.sh"})
+    return run(
+        github.open_pull_request_once(
+            gh, REPO, branch=BRANCH, base="main", title="Fix it", body="Why.", **kwargs
+        )
+    )
+
+
+def _files(fake: FakeGitHub, ref: str) -> dict[str, tuple[str, str]]:
+    """The files at ``ref``: each path's mode and text."""
+
+    tree = run(fake.client().get(f"{GIT}/trees/{ref}", query={"recursive": "1"}))
+    blobs = fake.repository(REPO).blobs
+    return {
+        entry["path"]: (entry["mode"], blobs[entry["sha"]].decode())
+        for entry in tree["tree"]
+        if entry["type"] == "blob"
+    }
+
+
+def _commit(fake: FakeGitHub, sha: str) -> Any:
+    return fake.repository(REPO).commits[sha]
+
+
+def _written_paths(fake: FakeGitHub) -> list[str]:
+    return [call.path.removeprefix(f"/repos/{REPO}/") for call in fake.writes()]
+
+
+def _interrupted(fake: FakeGitHub, **kwargs: Any) -> None:
+    """A run that made the branch, then stopped before opening the pull request."""
+
+    fake.fail("POST", PULLS, status=403, body={"message": "Resource not accessible"})
+    with pytest.raises(github.GitHubPermissionDenied):
+        _open(fake, **kwargs)
+    assert not fake.repository(REPO).pulls
+
+
+def test_a_pull_request_is_opened_from_one_new_commit(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    head, _ = _base(fake)
+    opened = _open(fake)
+    [pull] = fake.repository(REPO).pulls
+    assert opened == github.WrittenOnce(
+        github.WriteOutcome.CREATED,
+        pull.id,
+        f"https://github.com/{REPO}/pull/{pull.number}",
+        number=pull.number,
+        state=github.PullState.OPEN,
+    )
+    assert (pull.title, pull.body, pull.head_ref, pull.base) == ("Fix it", "Why.", BRANCH, "main")
+    assert _files(fake, BRANCH) == {
+        "README.md": ("100644", "new\n"),
+        "bin/check.sh": ("100755", "#!/bin/sh\nexit 0\n"),
+    }
+    commit = _commit(fake, _head(fake, BRANCH))
+    assert (commit.parents, commit.message) == ([head], "Fix it")
+    assert _written_paths(fake) == ["git/trees", "git/commits", "git/refs", "pulls"]
+    assert _head(fake, "main") == head
+
+
+def test_a_pull_request_takes_its_parent_and_message_when_given(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    _, older = _base(fake)
+    opened = _open(fake, files={"notes.txt": "hi\n"}, executable=(), parent=older, message="m")
+    assert opened.outcome is github.WriteOutcome.CREATED
+    commit = _commit(fake, _head(fake, BRANCH))
+    assert (commit.parents, commit.message) == ([older], "m")
+    assert _files(fake, BRANCH) == {"notes.txt": ("100644", "hi\n")}
+    # Only the parent's head is read: the base's isn't.
+    assert not any(call.path.endswith("git/ref/heads/main") for call in fake.requests)
+
+
+@pytest.mark.parametrize(
+    ("settings", "state"),
+    [
+        ({"state": "open"}, github.PullState.OPEN),
+        ({"state": "closed"}, github.PullState.CLOSED),
+        (
+            {"state": "closed", "merged": True, "merged_at": datetime(2026, 11, 1, tzinfo=UTC)},
+            github.PullState.MERGED,
+        ),
+    ],
+)
+def test_the_branchs_pull_request_is_found_in_any_state_and_never_reopened(
+    fakes: Fakes, settings: dict[str, Any], state: github.PullState
+) -> None:
+    fake = fakes(BOT)
+    _base(fake)
+    fake.add_pull(REPO, 40, head_ref="other", author=BOT)
+    fake.add_pull(REPO, 42, head_ref=BRANCH, head_repository="mallory/widgets")
+    pull = fake.add_pull(REPO, 41, head_ref=BRANCH, author=BOT, **settings)
+    found = _open(fake)
+    assert (found.outcome, found.number, found.state) == (github.WriteOutcome.FOUND, 41, state)
+    assert (found.id, found.duplicates) == (pull.id, ())
+    assert fake.writes() == []
+    [lookup] = [call for call in fake.requests if call.path == PULLS]
+    assert lookup.query == {"head": f"acme:{BRANCH}", "state": "all", "per_page": "100"}
+
+
+def test_the_open_pull_request_else_the_newest_is_found_and_the_rest_reported(
+    fakes: Fakes,
+) -> None:
+    fake = fakes(BOT)
+    _base(fake)
+    for number, state in ((50, "closed"), (51, "open"), (52, "closed")):
+        fake.add_pull(REPO, number, head_ref=BRANCH, state=state)
+    found = _open(fake)
+    assert (found.outcome, found.number, found.duplicates) == (
+        github.WriteOutcome.FOUND,
+        51,
+        (52, 50),
+    )
+    fake.repository(REPO).issues[51].state = "closed"
+    newest = _open(fake)
+    assert (newest.number, newest.state, newest.duplicates) == (
+        52,
+        github.PullState.CLOSED,
+        (51, 50),
+    )
+    assert fake.writes() == []
+
+
+def test_a_change_already_in_the_parent_writes_nothing(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    _base(fake)
+    unchanged = _open(fake, files={"README.md": "old\n"}, executable=())
+    assert unchanged == github.WrittenOnce(github.WriteOutcome.UNCHANGED, None, None)
+    assert _written_paths(fake) == ["git/trees"]
+    assert BRANCH not in fake.repository(REPO).branches
+    assert not fake.repository(REPO).pulls
+
+
+def test_a_branch_an_interrupted_run_left_is_opened_as_it_is(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    _base(fake)
+    _interrupted(fake)
+    left = _head(fake, BRANCH)
+    opened = _open(fake)
+    assert opened.outcome is github.WriteOutcome.CREATED
+    [pull] = fake.repository(REPO).pulls
+    assert (pull.head_ref, _head(fake, BRANCH)) == (BRANCH, left)
+    assert not any(call.method == "PATCH" for call in fake.requests)
+
+
+def test_a_branch_left_on_an_older_parent_is_opened_as_it_is(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    head, _ = _base(fake)
+    _interrupted(fake)
+    left = _head(fake, BRANCH)
+    fake.add_commit(REPO, branch="main")
+    assert _head(fake, "main") != head
+    opened = _open(fake)
+    assert opened.outcome is github.WriteOutcome.CREATED
+    assert _head(fake, BRANCH) == left
+    assert _commit(fake, left).parents == [head]
+
+
+def _foreign_branch(fake: FakeGitHub, on: str) -> str:
+    fake.add_branch(REPO, BRANCH, [on])
+    sha = fake.add_commit(REPO, branch=BRANCH).sha
+    fake.set_file(REPO, "README.md", b"someone else's\n", ref=BRANCH)
+    return sha
+
+
+def test_a_branch_with_other_changes_raises_and_opens_nothing(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    head, _ = _base(fake)
+    foreign = _foreign_branch(fake, head)
+    with pytest.raises(github.GitHubConflict, match="other changes and no pull request"):
+        _open(fake)
+    assert not fake.repository(REPO).pulls
+    assert _head(fake, BRANCH) == foreign
+
+
+def test_a_branch_whose_parent_lacks_a_deleted_path_raises(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    _, older = _base(fake)
+    # ``older`` has no old.cfg, so putting the deletion on it is refused (BadObjectState).
+    _foreign_branch(fake, older)
+    with pytest.raises(github.GitHubConflict, match="other changes"):
+        _open(fake)
+    assert not fake.repository(REPO).pulls
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_a_rival_that_made_the_branch_first_is_opened_only_with_the_same_files(
+    fakes: Fakes, same: bool
+) -> None:
+    fake = fakes(BOT)
+    head, _ = _base(fake)
+    rival: list[str] = []
+
+    def rival_first(call: Call, groups: Any) -> ConnectionResponse:
+        ours = _commit(fake, call.json()["sha"])
+        tree = ours.tree if same else _commit(fake, head).tree
+        rival.append(fake.add_commit(REPO, parents=[head], tree=tree).sha)
+        fake.add_branch(REPO, BRANCH, rival)
+        return reply(422, {"message": "Reference already exists"})
+
+    fake.route("POST", r"git/refs$", rival_first)
+    if not same:
+        with pytest.raises(github.GitHubConflict, match="other changes"):
+            _open(fake)
+        assert not fake.repository(REPO).pulls
+        return
+    opened = _open(fake)
+    [pull] = fake.repository(REPO).pulls
+    assert (opened.outcome, opened.number) == (github.WriteOutcome.CREATED, pull.number)
+    assert _head(fake, BRANCH) == rival[0]
+
+
+@pytest.mark.parametrize(("base", "state"), [("release", "open"), ("main", "closed")])
+def test_a_rival_that_won_the_branch_and_opened_into_any_base_is_found(
+    fakes: Fakes, base: str, state: str
+) -> None:
+    fake = fakes(BOT)
+    head, _ = _base(fake)
+    fake.add_branch(REPO, "release", [head])
+    rival: list[int] = []
+
+    def rival_first(call: Call, groups: Any) -> ConnectionResponse:
+        # GitHub refuses only an open pull request for the same head and base, so ours
+        # would be opened beside this one.
+        fake.add_branch(REPO, BRANCH, [call.json()["sha"]])
+        rival.append(fake.add_pull(REPO, head_ref=BRANCH, base=base, state=state).number)
+        return reply(422, {"message": "Reference already exists"})
+
+    fake.route("POST", r"git/refs$", rival_first)
+    found = _open(fake)
+    assert (found.outcome, found.number) == (github.WriteOutcome.FOUND, rival[0])
+    assert [pull.number for pull in fake.repository(REPO).pulls] == rival
+    assert "pulls" not in _written_paths(fake)
+
+
+def test_a_rival_that_opened_the_pull_request_first_is_found(
+    fakes: Fakes, waits: list[float]
+) -> None:
+    fake = fakes(BOT)
+    _base(fake)
+    rival: list[int] = []
+
+    def rival_first(call: Call, groups: Any) -> ConnectionResponse:
+        rival.append(fake.add_pull(REPO, head_ref=BRANCH, author="someone").number)
+        errors = [{"resource": "PullRequest", "code": "custom", "message": "already exists"}]
+        return reply(422, {"message": "Validation Failed", "errors": errors})
+
+    fake.route("POST", r"pulls$", rival_first)
+    found = _open(fake)
+    assert (found.outcome, found.number) == (github.WriteOutcome.FOUND, rival[0])
+    assert _written_paths(fake).count("pulls") == 1
+    assert waits == [1.0]
+
+
+def test_a_pull_request_refused_and_never_found_raises_the_refusal(
+    fakes: Fakes, waits: list[float]
+) -> None:
+    fake = fakes(BOT)
+    _base(fake)
+    fake.fail("POST", PULLS, status=422, body={"message": "Validation Failed"})
+    with pytest.raises(github.GitHubConflict):
+        _open(fake)
+    assert sum(waits) == 20.0
+    assert _written_paths(fake).count("pulls") == 1
+
+
+def test_a_branch_whose_answer_was_lost_is_read_back_not_created_again(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    _base(fake)
+
+    def landed_then_lost(call: Call, groups: Any) -> ConnectionResponse:
+        fake.add_branch(REPO, BRANCH, [call.json()["sha"]])
+        return reply(502, {"message": "Server Error"})
+
+    fake.route("POST", r"git/refs$", landed_then_lost)
+    opened = _open(fake)
+    assert opened.outcome is github.WriteOutcome.CREATED
+    assert _written_paths(fake) == ["git/trees", "git/commits", "git/refs", "pulls"]
+
+
+def test_a_branch_lost_before_it_landed_raises_without_resending(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    _base(fake)
+    fake.fail("POST", f"{GIT}/refs", status=502)
+    with pytest.raises(github.GitHubUnavailable) as raised:
+        _open(fake)
+    assert raised.value.ambiguous is True
+    assert _written_paths(fake) == ["git/trees", "git/commits", "git/refs"]
+    assert BRANCH not in fake.repository(REPO).branches
+
+
+def test_a_pull_request_whose_answer_was_lost_is_looked_up_not_resent(
+    fakes: Fakes, waits: list[float]
+) -> None:
+    fake = fakes(BOT)
+    _base(fake)
+
+    def landed_then_lost(call: Call, groups: Any) -> ConnectionResponse:
+        document = call.json()
+        fake.add_pull(REPO, head_ref=document["head"], base=document["base"], author=BOT)
+        return reply(502, {"message": "Server Error"})
+
+    fake.route("POST", r"pulls$", landed_then_lost)
+    opened = _open(fake)
+    [pull] = fake.repository(REPO).pulls
+    assert (opened.outcome, opened.number) == (github.WriteOutcome.CREATED, pull.number)
+    assert _written_paths(fake).count("pulls") == 1
+    assert waits == [1.0]
+
+
+def test_a_read_only_client_looks_up_then_refuses_the_first_write(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    _base(fake)
+    gh = fake.client(read_retries=0).read_only_view()
+    refused = _open(fake, gh=gh)
+    assert refused == github.WrittenOnce(github.WriteOutcome.REFUSED, None, None)
+    assert fake.writes() == []
+    assert gh.refused == (github.RefusedWrite("POST", f"{GIT}/trees", REPO),)
+    fake.add_pull(REPO, 60, head_ref=BRANCH)
+    assert _open(fake, gh=gh).outcome is github.WriteOutcome.FOUND
+
+
+def test_the_writes_ask_for_contents_and_pull_requests_only(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    _base(fake)
+    _open(fake)
+    assert {call.method: call.permissions for call in fake.requests if not call.write} == {
+        "GET": None
+    }
+    assert [call.permissions for call in fake.writes()] == [NARROWED] * 4
+    # A client narrowed already, such as for workflow files, is used as it is.
+    wider = fakes(BOT)
+    _base(wider)
+    workflows = {**NARROWED, "workflows": "write"}
+    gh = wider.client(read_retries=0).with_permissions(workflows)
+    _open(wider, gh=gh, files={".github/workflows/ci.yml": "on: push\n"}, executable=())
+    assert [call.permissions for call in wider.writes()] == [workflows] * 4
+
+
+def test_a_pull_request_lookup_fails_closed_at_its_page_limit(fakes: Fakes) -> None:
+    fake = fakes(BOT, page_size=1)
+    _base(fake)
+    for _ in range(github.DEFAULT_MAX_PAGES + 1):
+        fake.add_pull(REPO, head_ref=BRANCH, state="closed")
+    with pytest.raises(github.GitHubLookupIncomplete, match="page limit"):
+        _open(fake)
+    assert fake.writes() == []
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        ({"files": {}}, "at least one path"),
+        ({"executable": {"old.cfg"}}, "Executable paths"),
+        ({"executable": {"missing.sh"}}, "Executable paths"),
+        ({"branch": " "}, "branch and base"),
+        ({"base": ""}, "branch and base"),
+        ({"title": " "}, "title"),
+    ],
+)
+def test_a_pull_request_that_cant_be_made_is_refused_before_any_call(
+    fakes: Fakes, settings: dict[str, Any], message: str
+) -> None:
+    fake = fakes(BOT)
+    branch = settings.pop("branch", BRANCH)
+    base = settings.pop("base", "main")
+    title = settings.pop("title", "t")
+    settings.setdefault("files", FIX)
+    settings.setdefault("executable", ())
+    with pytest.raises(ValueError, match=message):
+        run(
+            github.open_pull_request_once(
+                fake.client(), REPO, branch=branch, base=base, title=title, body="", **settings
+            )
+        )
+    assert fake.requests == []
+
+
+def test_deleting_a_path_the_parent_lacks_raises_and_opens_nothing(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    _base(fake)
+    with pytest.raises(github.GitHubConflict):
+        _open(fake, files={"missing.cfg": None}, executable=())
+    assert _written_paths(fake) == ["git/trees"]
+    assert BRANCH not in fake.repository(REPO).branches
+
+
+def test_one_clients_concurrent_calls_open_one_pull_request(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    _base(fake)
+    gh = fake.client(read_retries=0)
+
+    async def both() -> list[Any]:
+        calls = [
+            github.open_pull_request_once(
+                gh, REPO, branch=BRANCH, base="main", title="Fix it", body="Why.", files=FIX
+            )
+            for _ in range(2)
+        ]
+        return list(await asyncio.gather(*calls))
+
+    first, second = run(both())
+    [pull] = fake.repository(REPO).pulls
+    assert (first.outcome, second.outcome) == (
+        github.WriteOutcome.CREATED,
+        github.WriteOutcome.FOUND,
+    )
+    assert first.number == second.number == pull.number

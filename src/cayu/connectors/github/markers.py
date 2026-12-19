@@ -1,5 +1,6 @@
 """Writes that happen once however often a task restarts: a comment or an issue ending with a
-hidden marker, looked up first among what the caller's own login wrote."""
+hidden marker, looked up first among what the caller's own login wrote, and a pull request
+looked up by its head branch."""
 
 from __future__ import annotations
 
@@ -15,13 +16,14 @@ from enum import StrEnum
 from typing import Any, TypedDict
 
 from cayu.connectors.github._errors import (
+    GitHubConflict,
     GitHubError,
     GitHubLookupIncomplete,
     GitHubNotFound,
     GitHubWriteRefused,
 )
 from cayu.connectors.github.client import DEFAULT_MAX_PAGES, GitHubClient
-from cayu.connectors.github.pulls import PullComment, _rest_comment
+from cayu.connectors.github.pulls import PullComment, PullState, _rest_comment
 
 #: The longest body a marked write sends, in UTF-8 bytes: a little under the 262,144 GitHub
 #: takes (its refusal speaks of 65,536 characters, but it counts bytes).
@@ -56,6 +58,11 @@ _CUT_NOTE = "\n\n(cut short: too long for one comment)"
 _ELLIPSIS = "…"
 #: Follows each ``@`` of model text: GitHub links no mention through it, and it shows nothing.
 _ZERO_WIDTH_SPACE = "\u200b"
+#: What ``open_pull_request_once``'s writes ask their token for: the branch's commit, and the
+#: pull request.
+_PULL_PERMISSIONS = {"contents": "write", "pull_requests": "write"}
+_FILE_MODE = "100644"
+_EXECUTABLE_MODE = "100755"
 _sleep = asyncio.sleep
 
 
@@ -65,6 +72,8 @@ class WriteOutcome(StrEnum):
     UPDATED = "updated"
     #: A read-only client refused the write; it is in the client's ``refused``.
     REFUSED = "refused"
+    #: The change is in its parent already: nothing was written.
+    UNCHANGED = "unchanged"
 
 
 @dataclass(frozen=True)
@@ -124,7 +133,8 @@ class WrittenOnce:
     writer can't set and people who can't be assigned, and people remove them.
     ``assignment_error`` is the error that stopped a new issue's assignment, which leaves it
     filed but not ``assigned``: the issue and its ``number`` stand, to be kept for ``known=``,
-    and assigning it is left to the caller to retry."""
+    and assigning it is left to the caller to retry. ``state`` is a pull request's: open, closed
+    or merged."""
 
     outcome: WriteOutcome
     id: int | None
@@ -134,6 +144,7 @@ class WrittenOnce:
     labelled: bool = True
     assigned: bool = True
     assignment_error: GitHubError | None = None
+    state: PullState | None = None
 
 
 #: Reads an application's earlier marker format from a body, while it moves to this one.
@@ -416,6 +427,186 @@ async def file_issue_once(
     return _written(WriteOutcome.CREATED, written, (), **kept_all(written))
 
 
+async def open_pull_request_once(
+    gh: GitHubClient,
+    repository: str,
+    *,
+    branch: str,
+    base: str,
+    title: str,
+    body: str,
+    files: Mapping[str, str | None],
+    executable: Iterable[str] = (),
+    message: str | None = None,
+    parent: str | None = None,
+) -> WrittenOnce:
+    """Open a pull request from ``branch`` into ``base`` once: one commit on ``parent`` (the
+    base's head when None) setting ``files``, each path's text, or None to delete it, with the
+    paths in ``executable`` as executable files; its message is ``message``, else ``title``.
+
+    The branch is the key. Its pull requests are looked for first, open, closed or merged: the
+    open one, else the newest, is the answer (``FOUND``, with its ``state``), never reopened,
+    and the rest are ``duplicates``. Else the commit is made through the Git Data API, the
+    branch created at it and the pull request opened (``CREATED``). A change already in the
+    parent writes nothing (``UNCHANGED``). The branch is never moved: one left by an earlier
+    run, whose newest commit puts ``files`` on its one parent, is opened as it is (what lies
+    below that parent isn't checked), and any other raises ``GitHubConflict``, as does
+    deleting a path the parent lacks. A pull request another writer opened first, into any
+    base, is found again: the branch's pull requests are looked for again when its creation
+    is refused or lost, before the branch is judged, and a refused pull request is looked for
+    again for about 20 seconds before its error is raised. A listing that stopped at its page limit raises
+    ``GitHubLookupIncomplete``. A write whose answer was lost is never resent: the branch is
+    read back, the pull request looked for again for about 20 seconds; a lost tree or commit
+    is raised, and a rerun makes it again, as nothing on GitHub names it yet.
+
+    The writes ask for ``contents: write`` and ``pull_requests: write`` only; a client already
+    narrowed (``with_permissions``), such as one adding ``workflows: write`` for files under
+    ``.github/workflows/``, is used as it is. A read-only client looks up, and answers
+    ``REFUSED`` at the first write.
+    """
+
+    if not branch.strip() or not base.strip():
+        raise ValueError("branch and base name branches of the repository.")
+    if not title.strip():
+        raise ValueError("A pull request has a title.")
+    if not files:
+        raise ValueError("files holds at least one path to set or delete.")
+    executable = frozenset(executable)
+    stray = executable - {path for path, text in files.items() if text is not None}
+    if stray:
+        raise ValueError(f"Executable paths must be text files in files: {sorted(stray)}.")
+    writer = gh if gh.permissions is not None else gh.with_permissions(_PULL_PERMISSIONS)
+    path = f"/repos/{repository}/pulls"
+    git = f"/repos/{repository}/git"
+    owner = repository.partition("/")[0]
+    query = {"head": f"{owner}:{branch}", "state": "all"}
+    entries = [
+        {"path": name, "mode": _FILE_MODE, "type": "blob", "sha": None}
+        if text is None
+        else {
+            "path": name,
+            "mode": _EXECUTABLE_MODE if name in executable else _FILE_MODE,
+            "type": "blob",
+            "content": text,
+        }
+        for name, text in files.items()
+    ]
+
+    async def lookup() -> tuple[list[Mapping[str, Any]], bool]:
+        page = await gh.list(path, query=query)
+        # The head filter is checked again here: GitHub ignores one it can't read.
+        pulls = [item for item in page.items if _head(item) == (owner.casefold(), branch)]
+        return sorted(pulls, key=_open_then_newest), page.complete
+
+    async def tree_on(commit: str) -> tuple[str, str]:
+        """``commit``'s tree, and the tree ``files`` make on it."""
+
+        based = (await gh.get(f"{git}/commits/{commit}"))["tree"]["sha"]
+        made = await writer.post(f"{git}/trees", json={"base_tree": based, "tree": entries})
+        return based, made["sha"]
+
+    async def check_ours(head: str, tree: str) -> None:
+        """Raise unless the branch's ``head`` is one commit putting ``files`` on its parent:
+        ``tree`` on ours, or the tree they make on an older one."""
+
+        commit = await gh.get(f"{git}/commits/{head}")
+        parents = [item["sha"] for item in commit.get("parents") or []]
+        expected: str | None = tree
+        if len(parents) == 1 and parents[0] != parent:
+            try:
+                expected = (await tree_on(parents[0]))[1]
+            except GitHubConflict:
+                expected = None
+        if len(parents) != 1 or commit["tree"]["sha"] != expected:
+            raise GitHubConflict(
+                f"Branch {branch} of {repository} has other changes and no pull request; "
+                "nothing was opened.",
+                method="POST",
+                path=f"{git}/refs",
+            )
+
+    async def complete_lookup() -> list[Mapping[str, Any]]:
+        found, complete = await lookup()
+        if not complete:
+            raise GitHubLookupIncomplete(
+                f"The lookup for pull requests from {branch} read {path} up to its page "
+                "limit; no pull request was opened.",
+                method="GET",
+                path=path,
+            )
+        return found
+
+    async with _one_writer(gh, (repository.lower(), None, f"pull:{branch}")):
+        found = await complete_lookup()
+        if found:
+            return _pull_written(WriteOutcome.FOUND, found[0], found[1:])
+        if parent is None:
+            parent = (await gh.get(f"{git}/ref/heads/{base}"))["object"]["sha"]
+        try:
+            based, tree = await tree_on(parent)
+        except GitHubWriteRefused:
+            return WrittenOnce(WriteOutcome.REFUSED, None, None)
+        if tree == based:
+            return WrittenOnce(WriteOutcome.UNCHANGED, None, None)
+        commit = await writer.post(
+            f"{git}/commits",
+            json={"message": message or title, "tree": tree, "parents": [parent]},
+        )
+        ref = {"ref": f"refs/heads/{branch}", "sha": commit["sha"]}
+        try:
+            await writer.post(f"{git}/refs", json=ref)
+        except GitHubError as error:
+            if not isinstance(error, GitHubConflict) and not error.ambiguous:
+                raise
+            try:
+                head = (await gh.get(f"{git}/ref/heads/{branch}"))["object"]["sha"]
+            except GitHubNotFound:
+                raise error from None
+            # A rival may have opened its pull request from the branch, into another base.
+            found = await complete_lookup()
+            if found:
+                return _pull_written(WriteOutcome.FOUND, found[0], found[1:])
+            if head != commit["sha"]:
+                await check_ours(head, tree)
+        pull = {"title": title, "head": branch, "base": base, "body": body}
+        try:
+            written = await writer.post(path, json=pull)
+        except GitHubError as error:
+            # Lost, it may have opened; refused, a rival may have opened it first.
+            if not error.ambiguous and not isinstance(error, GitHubConflict):
+                raise
+            found = await _relooked(lookup, error)
+            outcome = WriteOutcome.CREATED if error.ambiguous else WriteOutcome.FOUND
+            return _pull_written(outcome, found[0], found[1:])
+    return _pull_written(WriteOutcome.CREATED, written, ())
+
+
+def _head(pull: Mapping[str, Any]) -> tuple[str, object] | None:
+    """A pull request's head: its repository's owner, in lower case, and its branch."""
+
+    head = pull.get("head")
+    if not isinstance(head, dict) or not isinstance(repository := head.get("repo"), dict):
+        return None
+    return str(repository.get("full_name") or "").partition("/")[0].casefold(), head.get("ref")
+
+
+def _open_then_newest(pull: Mapping[str, Any]) -> tuple[bool, int]:
+    return pull.get("state") != "open", -(pull.get("number") or 0)
+
+
+def _pull_written(
+    outcome: WriteOutcome, pull: Mapping[str, Any], others: Iterable[Mapping[str, Any]]
+) -> WrittenOnce:
+    state = (
+        PullState.MERGED
+        if pull.get("merged_at")
+        else PullState.OPEN
+        if pull.get("state") == "open"
+        else PullState.CLOSED
+    )
+    return _written(outcome, pull, _ids(others, "number"), state=state)
+
+
 async def _reread(gh: GitHubClient, path: str, error: GitHubError) -> Mapping[str, Any] | None:
     """The issue at ``path`` read again after ``error`` stopped a write to it that may have
     landed (``ambiguous``); None when it can't have, or the read fails too."""
@@ -513,15 +704,22 @@ async def _write(sending: Awaitable[Any], *, lookup: _Lookup | None) -> Mapping[
     except GitHubError as error:
         if not error.ambiguous or lookup is None:
             raise
-        for wait in _RELOOKUP_WAITS_SECONDS:
-            await _sleep(wait)
-            try:
-                found, _ = await lookup()
-            except GitHubError:
-                raise error from None
-            if found:
-                return found[0]
-        raise
+        return (await _relooked(lookup, error))[0]
+
+
+async def _relooked(lookup: _Lookup, error: GitHubError) -> list[Mapping[str, Any]]:
+    """What ``lookup`` finds after each of ``_RELOOKUP_WAITS_SECONDS``. A lookup that
+    fails, or finds nothing by then, raises ``error``, the write's own."""
+
+    for wait in _RELOOKUP_WAITS_SECONDS:
+        await _sleep(wait)
+        try:
+            found, _ = await lookup()
+        except GitHubError:
+            raise error from None
+        if found:
+            return found
+    raise error
 
 
 def _is_issue(item: Mapping[str, Any]) -> bool:
@@ -577,6 +775,7 @@ def _written(
     labelled: bool = True,
     assigned: bool = True,
     assignment_error: GitHubError | None = None,
+    state: PullState | None = None,
 ) -> WrittenOnce:
     number = item.get("number")
     return WrittenOnce(
@@ -588,6 +787,7 @@ def _written(
         labelled=labelled,
         assigned=assigned,
         assignment_error=assignment_error,
+        state=state,
     )
 
 

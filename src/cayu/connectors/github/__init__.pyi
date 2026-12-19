@@ -43,6 +43,7 @@ from cayu.connectors.github.markers import comment_once as comment_once
 from cayu.connectors.github.markers import file_issue_once as file_issue_once
 from cayu.connectors.github.markers import marker_of as marker_of
 from cayu.connectors.github.markers import markers_of as markers_of
+from cayu.connectors.github.markers import open_pull_request_once as open_pull_request_once
 from cayu.connectors.github.markers import plain_text as plain_text
 from cayu.connectors.github.markers import trusted_markers as trusted_markers
 from cayu.connectors.github.markers import with_marker as with_marker

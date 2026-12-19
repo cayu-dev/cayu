@@ -878,6 +878,7 @@
           "file_issue_once",
           "marker_of",
           "markers_of",
+          "open_pull_request_once",
           "plain_text",
           "trusted_markers",
           "with_marker"

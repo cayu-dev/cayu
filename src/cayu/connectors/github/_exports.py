@@ -59,6 +59,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "list_pulls": ("cayu.connectors.github.pulls", "list_pulls"),
     "marker_of": ("cayu.connectors.github.markers", "marker_of"),
     "markers_of": ("cayu.connectors.github.markers", "markers_of"),
+    "open_pull_request_once": ("cayu.connectors.github.markers", "open_pull_request_once"),
     "page_too_slow": ("cayu.connectors.github.pulls", "page_too_slow"),
     "plain_text": ("cayu.connectors.github.markers", "plain_text"),
     "pull_facts_fragment": ("cayu.connectors.github.pulls", "pull_facts_fragment"),
