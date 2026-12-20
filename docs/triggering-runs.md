@@ -222,6 +222,15 @@ app.resolve_tool_approval(ToolApprovalRequest(..., execution_deadline=ExecutionD
 app.resume(ResumeRequest(..., execution_deadline=ExecutionDeadline.after(3600)))
 ```
 
+A `HandlerTimeLimit` you enter yourself sets no default for the runs inside it: they keep
+the worker's default, or have none without `run_task_worker`. A run still in flight when the
+limit ends is cancelled with the block, and the block raises `ExecutionDeadlineExceeded`. A
+deadline that passes earlier, the worker's default included, instead ends the run
+`session.interrupted` without an exception, so check `outcome.ok` before you treat the work
+as done. Give the run `execution_deadline=limit.run_deadline()` to end it when the limit's
+grace period starts. Like any explicit deadline, that replaces the worker's default, even an
+earlier one.
+
 `UserInputResponse` takes `execution_deadline` the same way. A settle or resume
 after a deadline passed, without a new one, fails with `ExecutionDeadlineExceeded`
 (409 over HTTP), and its message names the deadline's expiry, origin and source.

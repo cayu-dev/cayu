@@ -1650,3 +1650,26 @@ def test_setup_interruption_preserves_concurrent_cancellation_and_cleanup_failur
             assert caught.value.__cause__ is failure
 
     asyncio.run(scenario())
+
+
+def test_a_handler_time_limit_sets_no_default_run_deadline():
+    """The docs say so: only ``run_task_worker`` binds its limit's ``run_deadline()``."""
+
+    from cayu.deadlines import HandlerTimeLimit, default_run_deadline, new_run_execution_deadline
+
+    async def scenario():
+        async with HandlerTimeLimit(60, grace_s=10):
+            assert new_run_execution_deadline().expires_at is None
+        async with HandlerTimeLimit(600, grace_s=10) as worker:
+            with default_run_deadline(worker.run_deadline()):
+                async with HandlerTimeLimit(60, grace_s=10) as own:
+                    run = new_run_execution_deadline()
+                    assert run.expires_at == worker.deadline.expires_at
+                    assert own.run_deadline().expires_at < run.expires_at
+                # Near the worker's own end, its default is the earlier one.
+                async with HandlerTimeLimit(6000, grace_s=10) as late:
+                    run = new_run_execution_deadline()
+                    assert run.expires_at == worker.deadline.expires_at
+                    assert run.expires_at < late.run_deadline().expires_at
+
+    asyncio.run(scenario())
