@@ -15,11 +15,15 @@ from tests.runtime.test_orphaned_session_reconciliation import database_url as d
 
 from cayu import EventType, SessionStatus
 from cayu.providers.base import ModelStreamEvent
+from cayu.sessions import SessionRunFenced
 from cayu.sessions.queries import SessionQuery
 from cayu.storage import open_application_stores
 from cayu.tasks import TaskCreate, TaskStatus
 from cayu.tasks.worker import _recover_expired_interrupted_task_handoffs
 from cayu.tools.base import ToolResult
+
+# Only stops a test that hangs; every wait below ends on a state, not on this.
+_HANG_GUARD_S = 120
 
 
 def _remote_child_worker():
@@ -31,8 +35,16 @@ def _remote_child_worker():
         app = _foreground_application(stores, register_environment=True)
 
         async def blocked_tool(*_args):
+            # The parent's lease runs out from here, with the child already inside its
+            # tool. Nothing renews it, so it expires however long the start took.
+            await stores.task_store.heartbeat(
+                "remote-child-job",
+                "remote-worker",
+                claim_generation=task.claim_generation,
+                extend_seconds=1,
+            )
             path.with_suffix(".entered").write_text("dispatched")
-            async with asyncio.timeout(45):
+            async with asyncio.timeout(_HANG_GUARD_S):
                 while not path.with_suffix(".release").exists():
                     await asyncio.sleep(0.02)
             return ToolResult(content="remote tool completed")
@@ -43,7 +55,8 @@ def _remote_child_worker():
         )
         try:
             await app.create_task(TaskCreate(task_id="remote-child-job", type="scan"))
-            task = await stores.task_store.claim_task("remote-worker", lease_seconds=1)
+            # Outlives any start: the tool shortens it once the child is running.
+            task = await stores.task_store.claim_task("remote-worker", lease_seconds=3600)
             await stores.task_store.mark_claimed_task_execution_started(
                 task.id,
                 "remote-worker",
@@ -57,13 +70,17 @@ def _remote_child_worker():
                     "task_lease_expires_at": task.lease_expires_at,
                 }
             )
+            failure = None
             try:
-                async for _ in app.run(request):
-                    pass
-            except Exception:
+                async for event in app.run(request):
+                    if event.type is EventType.SESSION_FAILED:
+                        failure = event.payload
+            except SessionRunFenced:
                 # The parent was fenced by the recovery process. Its child's
                 # separately owned completion must still be durably observable.
                 pass
+            if not path.with_suffix(".entered").exists():
+                raise RuntimeError(f"The child never reached its tool: {failure}")
             path.with_suffix(".finished").write_text("returned")
         finally:
             await app.aclose()
@@ -93,7 +110,7 @@ def test_expired_parent_preserves_child_on_another_process(tmp_path, database_ur
         )
 
         async def scenario():
-            async with asyncio.timeout(20):
+            async with asyncio.timeout(_HANG_GUARD_S):
                 while not path.with_suffix(".entered").exists():
                     assert worker.poll() is None
                     await asyncio.sleep(0.02)
@@ -111,7 +128,7 @@ def test_expired_parent_preserves_child_on_another_process(tmp_path, database_ur
                 child_before = await stores.session_store.load(child.id)
                 checkpoint_before = await stores.session_store.load_checkpoint(child.id)
                 events_before = await stores.session_store.load_events(child.id)
-                async with asyncio.timeout(10):
+                async with asyncio.timeout(_HANG_GUARD_S):
                     while (
                         await stores.task_store.load_expired_interrupted_task_handoff_candidate(
                             "remote-child-job"
@@ -139,7 +156,7 @@ def test_expired_parent_preserves_child_on_another_process(tmp_path, database_ur
                 assert held.status_reason == "cancellation_requested"
                 assert await stores.task_store.claim_task("competitor", lease_seconds=30) is None
                 path.with_suffix(".release").write_text("release remote tool")
-                async with asyncio.timeout(20):
+                async with asyncio.timeout(_HANG_GUARD_S):
                     while worker.poll() is None:
                         await asyncio.sleep(0.02)
                 assert worker.returncode == 0
