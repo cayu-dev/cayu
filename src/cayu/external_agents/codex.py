@@ -8,7 +8,8 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from collections.abc import AsyncGenerator, Callable
+from collections import deque
+from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import AbstractAsyncContextManager, suppress
 from importlib import import_module
 from typing import Any
@@ -25,6 +26,7 @@ from cayu.external_agents.base import (
     ExternalAgentError,
     ExternalAgentEvent,
     ExternalAgentLaunch,
+    failure_codes,
 )
 from cayu.external_agents.environment import (
     CODEX_RUN_OVERRIDES,
@@ -32,6 +34,19 @@ from cayu.external_agents.environment import (
     join_cleanup,
     scrub_external_environment,
 )
+
+
+def _turn_codes(turn: dict[str, Any]) -> dict[str, Any]:
+    """The turn's status, and Codex's error code with the HTTP status when it has one."""
+
+    info = (turn.get("error") or {}).get("codexErrorInfo")
+    status_code = None
+    if isinstance(info, dict) and len(info) == 1:
+        # `{"httpConnectionFailed": {"httpStatusCode": 502}}`
+        [(info, details)] = info.items()
+        if isinstance(details, dict):
+            status_code = details.get("httpStatusCode")
+    return {"status": turn["status"], "error_info": info, "http_status_code": status_code}
 
 
 class CodexAgentAdapter:
@@ -43,19 +58,25 @@ class CodexAgentAdapter:
     def __init__(
         self,
         *,
-        model: str,
+        model: str | None,
         launch: Callable[[ExternalAgentContext], AbstractAsyncContextManager[ExternalAgentLaunch]],
         base_url: str | None = None,
         effort: str | None = None,
         sandbox: str = "read-only",
         config_overrides: tuple[str, ...] = (),
         fail_on_nonzero_exit: bool = False,
+        raw_events: bool = False,
     ) -> None:
         """``base_url`` routes model calls through a Cayu gateway capability.
 
         Without it Codex uses its own provider configuration and credentials,
         for example an existing login with ``local_agent_launch``.
+
+        ``model=None`` runs the model Codex picks for its login and records it.
+        ``raw_events=True`` also records each app-server message as Codex wrote it,
+        except deltas.
         """
+        self.raw_events = raw_events
         self.fail_on_nonzero_exit = fail_on_nonzero_exit
         self.model = model
         self.launch = launch
@@ -114,6 +135,17 @@ class CodexAgentAdapter:
             client = None
             process = None
             exited = False
+            raw_frames: deque[dict[str, Any]] = deque()
+            raw_sequence = 0
+
+            def raw_observations() -> Iterator[ExternalAgentEvent]:
+                nonlocal raw_sequence
+                while raw_frames:
+                    raw_sequence += 1
+                    yield ExternalAgentEvent(
+                        "raw", {"event": raw_frames.popleft()}, f"raw:{raw_sequence}"
+                    )
+
             pending: asyncio.Task[Any] | None = None
             try:
                 launch.protect_secrets(context.protect_secret)
@@ -130,6 +162,8 @@ class CodexAgentAdapter:
                     ),
                     approval_handler=approval,
                 )
+                if self.raw_events:
+                    client.raw_frames = raw_frames
 
                 # start() only spawns the local stdio tunnel. Keep it on the owning
                 # thread so cancellation cannot race a later process creation.
@@ -143,7 +177,7 @@ class CodexAgentAdapter:
                 thread = await call(
                     client.thread_start,
                     {
-                        "model": self.model,
+                        **({} if self.model is None else {"model": self.model}),
                         "cwd": launch.cwd,
                         "ephemeral": True,
                         "approvalPolicy": "untrusted",
@@ -152,6 +186,12 @@ class CodexAgentAdapter:
                         else self.sandbox,
                     },
                 )
+                for raw in raw_observations():
+                    yield raw
+                model = self.model
+                if model is None:
+                    model = thread.model
+                    yield ExternalAgentEvent("model", {"model": model}, "thread:model", model)
                 parameters: dict[str, Any] = {}
                 if self.sandbox == "external":
                     # The launcher owns filesystem and network containment.
@@ -171,6 +211,11 @@ class CodexAgentAdapter:
                 sequence = 0
                 while True:
                     notification = await call(client.next_turn_notification, turn.turn.id)
+                    for raw in raw_observations():
+                        yield raw
+                    if not hasattr(notification.payload, "model_dump"):
+                        # A notification newer than the SDK; only its raw frame is known.
+                        continue
                     payload = notification.payload.model_dump(mode="json", by_alias=True)
                     method = notification.method
                     sequence += 1
@@ -208,7 +253,7 @@ class CodexAgentAdapter:
                                 },
                             },
                             f"usage:{sequence}",
-                            self.model,
+                            model,
                         )
                     elif method == "item/agentMessage/delta":
                         yield ExternalAgentEvent(
@@ -233,10 +278,13 @@ class CodexAgentAdapter:
                                 f"item:{sequence}",
                             )
                     elif method == "turn/completed":
-                        if not counters:
-                            yield ExternalAgentEvent("usage", {}, "final:missing-usage", self.model)
                         if payload["turn"]["status"] != "completed":
-                            raise ExternalAgentError("Codex turn did not complete.")
+                            raise ExternalAgentError(
+                                "Codex turn did not complete.",
+                                codes=failure_codes(context, _turn_codes(payload["turn"])),
+                            )
+                        if not counters:
+                            yield ExternalAgentEvent("usage", {}, "final:missing-usage", model)
                         output = final_text if final_text is not None else fallback_text
                         if output is None:
                             raise ExternalAgentError("Codex returned no final response.")
@@ -251,6 +299,11 @@ class CodexAgentAdapter:
                         process = client._proc
                         exited = await natural_exit(process, synchronous=True)
                         break
+            except Exception:
+                # What Codex said before the failure explains it.
+                for raw in raw_observations():
+                    yield raw
+                raise
             finally:
 
                 async def close() -> None:
@@ -277,6 +330,8 @@ class CodexAgentAdapter:
                                     await asyncio.gather(pending, return_exceptions=True)
 
                 await join_cleanup(close())
+            for raw in raw_observations():
+                yield raw
             observation = exit_observation(process, exited)
             yield observation
             require_successful_exit(observation, enabled=self.fail_on_nonzero_exit)

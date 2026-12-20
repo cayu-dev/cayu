@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections import deque
 from contextlib import suppress
 from typing import Any
 
@@ -12,6 +13,11 @@ from cayu.external_agents.base import ExternalAgentError
 _MAX_FRAME_BYTES = 8 * 1024 * 1024
 _MAX_TRANSPORT_BYTES = 64 * 1024 * 1024
 _MAX_TRANSPORT_MESSAGES = 100_000
+
+
+def _is_delta(message: dict[str, Any]) -> bool:
+    method = message.get("method")
+    return isinstance(method, str) and method.lower().endswith("delta")
 
 
 class BoundedCodexTransport:
@@ -26,6 +32,8 @@ class BoundedCodexTransport:
     _stderr_thread: threading.Thread | None
     _transport_bytes: int = 0
     _transport_messages: int = 0
+    # Frames kept for `raw_events`, filled by the reader thread. None keeps nothing.
+    raw_frames: deque[dict[str, Any]] | None = None
 
     def stop_transport(self) -> None:
         """Unblock SDK writes even when guest cleanup reported a failure."""
@@ -55,6 +63,10 @@ class BoundedCodexTransport:
             raise ExternalAgentError("Codex returned an invalid transport frame.") from None
         if not isinstance(message, dict):
             raise ExternalAgentError("Codex returned an invalid transport frame.")
+        # A delta is a piece of an item that `item/completed` carries whole. A secret
+        # split across two deltas couldn't be recognized in either.
+        if self.raw_frames is not None and not _is_delta(message):
+            self.raw_frames.append(message)
         return message
 
     def _start_stderr_drain_thread(self) -> None:

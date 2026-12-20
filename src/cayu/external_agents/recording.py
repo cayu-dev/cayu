@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import json
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, aclosing, suppress
+from dataclasses import replace
 from hashlib import sha256
 from typing import Any
 from uuid import uuid4
@@ -13,6 +15,7 @@ from uuid import uuid4
 from jsonschema import Draft202012Validator
 
 from cayu._resource_access_errors import ResourceAccessDenied
+from cayu._validation import extract_durable_value_error
 from cayu.applications import CayuApp
 from cayu.budgets.base import (
     budget_check_from_events,
@@ -55,6 +58,14 @@ from cayu.tasks.creation import TaskCreate
 from cayu.tasks.records import Task
 from cayu.tasks.worker import complete_managed_task, fail_managed_task
 
+# What a session names as its model when the CLI picks one: the session is created before
+# the CLI starts, and a session's model doesn't change afterwards.
+CLI_DEFAULT_MODEL = "cli-default"
+
+
+_MAX_OBSERVATIONS = 100_000
+_MAX_OBSERVED_BYTES = 64 * 1024 * 1024
+
 
 class ExternalAgentRecorder:
     """Persist bounded, redacted observations and check normal budget scopes."""
@@ -62,6 +73,7 @@ class ExternalAgentRecorder:
     def __init__(self, app: CayuApp, session: Session, request: RunRequest) -> None:
         self.app = app
         self.session = session
+        self.reported_model: str | None = None
         self.seen: dict[str, str] = {}
         self.usage_observed = False
         self.pending_usage: dict[str, Event] = {}
@@ -69,6 +81,10 @@ class ExternalAgentRecorder:
         self.gateway_usage_authoritative = False
         self.budget_exhausted = False
         self.observed_bytes = 0
+        # Raw events have the same bounds on counters of their own: recording what the
+        # CLI said must not end a run that would succeed without it.
+        self.raw_events = 0
+        self.raw_bytes = 0
         self.redactor = app._secret_redactor
         self.text_stream = self.redactor.stream_bytes(max_retained_bytes=1024 * 1024)
         self.text_decoder = codecs.getincrementaldecoder("utf-8")()
@@ -87,8 +103,14 @@ class ExternalAgentRecorder:
         if any(limit.reservation is not None for limit in self.limits):
             raise ValueError("External agents cannot reserve a model call they do not dispatch.")
 
+    @property
+    def model(self) -> str:
+        """The model this run uses: the one the CLI reported, else the session's."""
+
+        return self.reported_model or self.session.model
+
     def protect_secret(self, value: str) -> None:
-        if self.seen:
+        if self.seen or self.raw_events:
             raise ValueError("External secrets must be declared before the first SDK observation.")
         self.redactor = self.redactor.with_secret(value)
         self.text_stream = self.redactor.stream_bytes(max_retained_bytes=1024 * 1024)
@@ -107,7 +129,7 @@ class ExternalAgentRecorder:
                 payload=self.redactor.redact_json(
                     {
                         "provider_name": self.session.provider_name,
-                        "model": self.session.model,
+                        "model": self.model,
                         **payload,
                     }
                 ),
@@ -129,7 +151,7 @@ class ExternalAgentRecorder:
             await self.require_access()
             if self.pending_usage:
                 raise ExternalAgentError("External run accounting requires reconciliation.")
-            if len(self.seen) >= 100_000 or self.observed_bytes >= 64 * 1024 * 1024:
+            if len(self.seen) >= _MAX_OBSERVATIONS or self.observed_bytes >= _MAX_OBSERVED_BYTES:
                 raise ExternalAgentError("External observation limit reached.")
             current = await self.app.session_store.load(self.session.id)
             if (
@@ -155,7 +177,7 @@ class ExternalAgentRecorder:
                     limit=limit,
                     events=events,
                     provider_name=self.session.provider_name,
-                    model=self.session.model,
+                    model=self.model,
                     effective_at=budget_now,
                 )
                 await self.emit(EventType.BUDGET_CHECKED, budget_check_payload(check))
@@ -188,6 +210,32 @@ class ExternalAgentRecorder:
             raise ValueError("Model accounting requires a usage observation.")
         await self.record(observation, check_after=False, admitted_model_usage=True)
 
+    async def _record_raw(self, event: dict[str, Any]) -> None:
+        """Store one of the CLI's own events, or a note of the one that can't be stored."""
+
+        if self.raw_events > _MAX_OBSERVATIONS or self.raw_bytes > _MAX_OBSERVED_BYTES:
+            return
+        self.raw_events += 1
+        size = len(json.dumps(event, ensure_ascii=True))
+        self.raw_bytes += size
+        if self.raw_events > _MAX_OBSERVATIONS or self.raw_bytes > _MAX_OBSERVED_BYTES:
+            # Said once; the raw events after it are left out.
+            omitted = {"reason": "raw_event_limit_reached"}
+        else:
+            try:
+                # CLIs nest JSON in strings (a tool call's arguments), where a secret's
+                # quotes, backslashes and newlines are escaped.
+                safe = self.redactor.with_python_repr_forms().redact_json(event)
+                await self.emit("custom.external_agent.raw", {"event": safe})
+                return
+            except ValueError as exc:
+                # Larger than a stored event may be, or text no store keeps (a NUL byte).
+                refused = extract_durable_value_error(exc)
+                if refused is None:
+                    raise
+                omitted = {"reason": refused.code, "bytes": size}
+        await self.emit("custom.external_agent.raw", {"omitted": omitted})
+
     async def record(
         self,
         observation: ExternalAgentEvent,
@@ -197,6 +245,12 @@ class ExternalAgentRecorder:
     ) -> None:
         from cayu._validation import canonical_durable_json_bytes
 
+        if observation.kind == "raw":
+            await self._record_raw(observation.payload["event"])
+            return
+        if observation.model is not None:
+            # A guest names the model it reports.
+            observation = replace(observation, model=self.redactor.redact_text(observation.model))
         material = canonical_durable_json_bytes(
             {
                 "kind": observation.kind,
@@ -214,10 +268,10 @@ class ExternalAgentRecorder:
             if previous != digest:
                 raise ExternalAgentError("Conflicting external observation identity.")
             return
-        if not admitted_model_usage and len(self.seen) >= 100_000:
+        if not admitted_model_usage and len(self.seen) >= _MAX_OBSERVATIONS:
             raise ExternalAgentError("External observation limit reached.")
         self.observed_bytes += len(material)
-        if not admitted_model_usage and self.observed_bytes > 64 * 1024 * 1024:
+        if not admitted_model_usage and self.observed_bytes > _MAX_OBSERVED_BYTES:
             raise ExternalAgentError("External run exceeds its observation size limit.")
         if observation.kind == "usage":
             async with self.usage_lock:
@@ -230,13 +284,13 @@ class ExternalAgentRecorder:
                         "usage": self.redactor.redact_json(observation.payload),
                         "external_agent": True,
                         "provider_name": self.session.provider_name,
-                        "model": observation.model or self.session.model,
+                        "model": observation.model or self.model,
                         **(
                             {
                                 "usage_metrics": usage_metrics_payload(
                                     normalize_usage_metrics(
                                         provider_name=self.session.provider_name,
-                                        model=observation.model or self.session.model,
+                                        model=observation.model or self.model,
                                         raw_usage=observation.payload,
                                         usage_dialect=observation.usage_dialect,
                                     )
@@ -285,6 +339,10 @@ class ExternalAgentRecorder:
             if type(observation.payload.get("is_error")) is bool:
                 summary["is_error"] = observation.payload["is_error"]
             await self.emit(f"custom.external_agent.{observation.kind}", summary)
+        elif observation.kind == "model":
+            reported = self.redactor.redact_text(observation.payload["model"])
+            self.reported_model = reported
+            await self.emit("custom.external_agent.model", {"model": reported})
         else:
             await self.emit(f"custom.external_agent.{observation.kind}", observation.payload)
 
@@ -384,6 +442,12 @@ async def run_external_agent(
     )
     if any(limit.reservation is not None for limit in applicable_limits):
         raise ValueError("External agents do not support model spend reservations.")
+    if adapter.model is None and any(not limit.allow_unpriced for limit in applicable_limits):
+        # A cap checks the model's price before the first call, when nobody knows the model.
+        raise ValueError(
+            "A spend cap needs a model with a known price: name the adapter's model, or set "
+            "allow_unpriced on the limit."
+        )
     if output_schema is not None:
         Draft202012Validator.check_schema(output_schema)
     try:
@@ -506,7 +570,7 @@ async def _run_external_agent(
             persisted,
             identity=SessionIdentity(
                 provider_name=adapter.provider_name,
-                model=adapter.model,
+                model=adapter.model or CLI_DEFAULT_MODEL,
                 runtime_name="external_agent",
             ),
         )
@@ -547,7 +611,8 @@ async def _run_external_agent(
             launched = True
             async with aclosing(adapter.stream(context)) as stream:
                 async for observation in stream:
-                    if recorder.gateway_usage_authoritative:
+                    # A raw event repeats what the CLI already did; it admits no work.
+                    if recorder.gateway_usage_authoritative and observation.kind != "raw":
                         await recorder.check_budget()
                         if (
                             observation.kind == "usage"
@@ -621,10 +686,13 @@ async def _run_external_agent(
                 await recorder.settle_usage()
             assert app.task_store is not None
             expired = request.execution_deadline.expired
-            error = {
+            error: dict[str, Any] = {
                 "error": "ExecutionDeadlineExceeded" if expired else type(exc).__name__,
                 "external_agent": adapter.name,
             }
+            codes = exc.codes if isinstance(exc, ExternalAgentError) and not expired else {}
+            if codes:
+                error["codes"] = codes
             current = await app.session_store.load(session_id)
             operator_interrupted = (
                 not expired

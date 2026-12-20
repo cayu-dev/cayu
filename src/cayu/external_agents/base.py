@@ -12,9 +12,15 @@ from cayu.deadlines import ExecutionDeadline
 
 @dataclass(frozen=True)
 class ExternalAgentEvent:
-    """One SDK observation. Usage is incremental, never a cumulative total."""
+    """One SDK observation. Usage is incremental, never a cumulative total.
 
-    kind: Literal["text", "tool_call", "tool_result", "usage", "result", "process_exit"]
+    ``model`` names the model a CLI chose itself (``{"model": name}``). ``raw`` carries
+    one of the CLI's own events, unchanged, as ``{"event": event}``.
+    """
+
+    kind: Literal[
+        "text", "tool_call", "tool_result", "usage", "result", "process_exit", "model", "raw"
+    ]
     payload: dict[str, Any]
     id: str
     model: str | None = None
@@ -28,6 +34,8 @@ class ExternalAgentEvent:
             "usage",
             "result",
             "process_exit",
+            "model",
+            "raw",
         }:
             raise ValueError("Unknown external observation kind.")
         if not isinstance(self.id, str) or not self.id or len(self.id) > 4096:
@@ -72,7 +80,8 @@ class ExternalAgentAdapter(Protocol):
 
     name: str
     provider_name: str
-    model: str
+    # None runs the model the CLI picks; the adapter then yields a ``model`` observation.
+    model: str | None
 
     def stream(self, context: ExternalAgentContext) -> AsyncGenerator[ExternalAgentEvent]: ...
 
@@ -114,7 +123,30 @@ class ExternalAgentLaunch:
 
 
 class ExternalAgentError(RuntimeError):
-    """Content-free external harness failure; raw SDK exceptions stay private."""
+    """Content-free external harness failure; raw SDK exceptions stay private.
+
+    ``codes`` holds the CLI's own codes for why a run failed, such as Claude Code's
+    result ``subtype`` or Codex's turn ``status``. They are names and numbers, never
+    the CLI's error text, and are empty when the CLI gave none.
+    """
+
+    def __init__(self, *args: object, codes: Mapping[str, str | int] | None = None) -> None:
+        super().__init__(*args)
+        self.codes: dict[str, str | int] = dict(codes or {})
+
+
+def failure_codes(context: ExternalAgentContext, reported: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep the reported values that are codes: integers and identifier-shaped names.
+
+    A guest writes them, so prose and anything holding a protected secret is dropped.
+    """
+
+    return {
+        key: value
+        for key, value in reported.items()
+        if (type(value) is int or (type(value) is str and value.isidentifier()))
+        and not (context.contains_secret is not None and context.contains_secret(value))
+    }
 
 
 class ExternalAgentBudgetExceeded(ExternalAgentError):

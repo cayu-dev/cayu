@@ -567,6 +567,53 @@ admitting work; the run cannot complete successfully with unsettled accounting.
 Limits with
 `action="notify"` report the threshold without interrupting the run.
 
+## Record a CLI's own behaviour
+
+By default Cayu stores only what a session needs. To measure a CLI itself, for example
+which model it picks, what it searched for or how much of a quota window is used, set
+these options on either adapter:
+
+```python
+adapter = ClaudeAgentAdapter(model=None, launch=launch, raw_events=True)
+```
+
+- `model=None` passes no model, so the CLI uses its login's default. The model it
+  reports is recorded in a `custom.external_agent.model` event, and the run's later
+  events, usage and cost carry that name. The session itself is created before the CLI
+  starts, so its `model` reads `cli-default`. A spend cap checks the model's price before
+  the first call, so a run with a cap must name its model, unless the limit sets
+  `allow_unpriced`.
+- `raw_events=True` adds a `custom.external_agent.raw` event for each event the CLI
+  wrote, unchanged under `payload["event"]`: Claude Code's `system`/`init`,
+  `rate_limit_event`, `assistant`, `user` and `result` events, and Codex's app-server
+  messages, including those the SDK doesn't know. Partial messages and deltas are left
+  out: a complete event repeats their text, and a secret split across two pieces
+  couldn't be recognized in either.
+
+The secrets Cayu knows (the app's redactor, the launcher's and the gateway's) are scrubbed
+from each raw event, also where they are escaped inside JSON text. A credential only the
+CLI knows, such as its own login, is not known to Cayu, and neither is a secret a model
+spells out in pieces across separate events. Everything else is stored: commands, file contents, tool arguments and results, including those of native
+Cayu tools, without the tool's publication contract. Leave the option off when a tool's
+arguments are private.
+
+An event that can't be stored, because it is larger than a stored event may be or holds a
+NUL byte, is recorded as `payload["omitted"]` with the reason and its size, and the run
+goes on. Raw events have the observation limits below on a count of their own; at the
+limit one event says so and later ones are left out.
+
+When a run fails, `ExternalAgentError.codes` says why in the CLI's own codes, and the
+session's `session.failed` event and the task's error carry the same `codes`:
+
+| CLI | Codes |
+| --- | --- |
+| Claude Code | `subtype` (such as `error_max_turns`), `terminal_reason`, `api_error_status` |
+| Codex | `status` (such as `failed` or `interrupted`), `error_info` (such as `usageLimitExceeded`), `http_status_code` |
+
+`codes` is empty when the CLI gave none, for example because it crashed. The error text
+in the CLI's final event is content, so only `raw_events=True` keeps it. Text Claude Code
+writes as an answer is recorded as text either way, and that can be an error message.
+
 ## Sandbox and credential gateway
 
 To contain the CLI, run the whole CLI in a sandbox, because its built-in tools

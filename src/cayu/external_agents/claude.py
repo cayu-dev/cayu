@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, aclosing, suppress
+from dataclasses import dataclass
 from decimal import Decimal
 from importlib import import_module
 from typing import Any
@@ -25,6 +26,7 @@ from cayu.external_agents.base import (
     ExternalAgentError,
     ExternalAgentEvent,
     ExternalAgentLaunch,
+    failure_codes,
 )
 from cayu.external_agents.environment import join_cleanup, scrub_external_environment
 
@@ -36,7 +38,34 @@ _COUNTERS = (
 )
 
 
-async def _owned_messages(sdk, options, prompt):
+@dataclass(frozen=True)
+class _RawEvent:
+    event: dict[str, Any]
+
+
+def _raw_events_client(sdk):
+    """The SDK's client, also yielding each event as the CLI wrote it.
+
+    The SDK's typed messages drop fields, and it skips event types it doesn't know.
+    """
+
+    parse_message = import_module("claude_agent_sdk._internal.message_parser").parse_message
+
+    class Client(sdk.ClaudeSDKClient):
+        async def receive_messages(self):
+            async for event in self._query.receive_messages():
+                # Partial messages are pieces of an `assistant` event that follows. A
+                # secret split across two pieces couldn't be recognized in either.
+                if event.get("type") != "stream_event":
+                    yield _RawEvent(event)
+                message = parse_message(event)
+                if message is not None:
+                    yield message
+
+    return Client
+
+
+async def _owned_messages(client_type, options, prompt):
     """Keep SDK task-group ownership and disconnect in one explicitly joined task."""
     queue = asyncio.Queue(maxsize=1)
     accepted = asyncio.Event()
@@ -44,7 +73,7 @@ async def _owned_messages(sdk, options, prompt):
     async def receive() -> None:
         process = None
         exited = False
-        async with sdk.ClaudeSDKClient(options=options) as client:
+        async with client_type(options=options) as client:
             await client.query(prompt)
             async for message in client.receive_response():
                 await queue.put(message)
@@ -104,13 +133,20 @@ class ClaudeAgentAdapter:
     def __init__(
         self,
         *,
-        model: str,
+        model: str | None,
         launch: Callable[[ExternalAgentContext], AbstractAsyncContextManager[ExternalAgentLaunch]],
         effort: str | None = None,
         tools: tuple[str, ...] = ("Read", "Grep", "Glob"),
         mcp_servers: dict[str, Any] | None = None,
         fail_on_nonzero_exit: bool = False,
+        raw_events: bool = False,
     ) -> None:
+        """``model=None`` runs the model Claude Code picks for its login and records it.
+
+        ``raw_events=True`` also records each event as Claude Code wrote it, except
+        partial messages.
+        """
+        self.raw_events = raw_events
         self.fail_on_nonzero_exit = fail_on_nonzero_exit
         self.model = model
         self.launch = launch
@@ -207,11 +243,27 @@ class ClaudeAgentAdapter:
                     else {"type": "json_schema", "schema": context.output_schema},
                     extra_args={"no-session-persistence": None},
                 )
+                client_type = _raw_events_client(sdk) if self.raw_events else sdk.ClaudeSDKClient
+                model_reported = self.model is not None
                 sequence = 0
-                async with aclosing(_owned_messages(sdk, options, prompt())) as stream:
+                raw_sequence = 0
+                async with aclosing(_owned_messages(client_type, options, prompt())) as stream:
                     async for message in stream:
+                        if isinstance(message, _RawEvent):
+                            raw_sequence += 1
+                            yield ExternalAgentEvent(
+                                "raw", {"event": message.event}, f"raw:{raw_sequence}"
+                            )
+                            continue
                         sequence += 1
-                        if isinstance(message, ExternalAgentEvent):
+                        if not model_reported and isinstance(message, sdk.SystemMessage):
+                            chosen = message.data.get("model")
+                            if message.subtype == "init" and isinstance(chosen, str) and chosen:
+                                model_reported = True
+                                yield ExternalAgentEvent(
+                                    "model", {"model": chosen}, "init:model", chosen
+                                )
+                        elif isinstance(message, ExternalAgentEvent):
                             yield message
                             require_successful_exit(message, enabled=self.fail_on_nonzero_exit)
                         elif isinstance(message, sdk.AssistantMessage):
@@ -322,7 +374,7 @@ class ClaudeAgentAdapter:
                                                 yield ExternalAgentEvent(
                                                     "usage", delta, f"final:{model}", model
                                                 )
-                                    else:
+                                    elif not message.is_error:
                                         # Partial multi-model receipts with aliases
                                         # cannot be priced without guessing which
                                         # model incurred the missing calls.
@@ -333,7 +385,9 @@ class ClaudeAgentAdapter:
                                 yield ExternalAgentEvent(
                                     "usage", _usage(message.usage), "final:usage", self.model
                                 )
-                            elif not messages:
+                            elif not messages and not message.is_error:
+                                # A failed run settles its unknown usage with its
+                                # failure codes, which a budget stop here would hide.
                                 yield ExternalAgentEvent(
                                     "usage", {}, "final:missing-usage", self.model
                                 )
@@ -356,7 +410,17 @@ class ClaudeAgentAdapter:
                                     self.model,
                                 )
                             if message.is_error:
-                                raise ExternalAgentError("Claude harness returned an error result.")
+                                raise ExternalAgentError(
+                                    "Claude harness returned an error result.",
+                                    codes=failure_codes(
+                                        context,
+                                        {
+                                            "subtype": message.subtype,
+                                            "terminal_reason": message.terminal_reason,
+                                            "api_error_status": message.api_error_status,
+                                        },
+                                    ),
+                                )
                             if (
                                 context.output_schema is not None
                                 and message.structured_output is None
