@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 
+import cayu.knowledge.checks as knowledge_checks_module
+import cayu.knowledge.flag_maintenance as flag_maintenance_module
 from cayu.knowledge.at_use import knowledge_use_notes
 from cayu.knowledge.checks import (
     KnowledgeBasisRefresh,
@@ -723,9 +726,32 @@ async def test_a_pass_doesnt_confirm_what_two_checks_refresh_differently(stores)
     assert await knowledge.read_confirmation("returns", access_scope=SCOPE) is None
 
 
+class _ClockedLoop:
+    def __init__(self, loop: asyncio.AbstractEventLoop, now: Callable[[], float]) -> None:
+        self._loop = loop
+        self._now = now
+
+    def time(self) -> float:
+        return self._now()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._loop, name)
+
+
+class _ClockedAsyncio:
+    def __init__(self, now: Callable[[], float]) -> None:
+        self._now = now
+
+    def get_running_loop(self) -> Any:
+        return _ClockedLoop(asyncio.get_running_loop(), self._now)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(asyncio, name)
+
+
 @pytest.mark.parametrize("cut", ["max_entries", "deadline"])
 async def test_an_incomplete_pass_still_settles_flags_that_dont_depend_on_its_reach(
-    stores, cut: str
+    stores, cut: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     knowledge, notices = stores
     now = datetime.now(UTC)
@@ -771,6 +797,7 @@ async def test_an_incomplete_pass_still_settles_flags_that_dont_depend_on_its_re
 
     # The check now finds every entry it reaches correct, so a complete pass would resolve
     # every flag in alpha; this one stops after a few of the twelve active entries.
+    ran = 0
     if cut == "max_entries":
 
         async def correct(_subject):
@@ -785,9 +812,16 @@ async def test_an_incomplete_pass_still_settles_flags_that_dont_depend_on_its_re
         )
         options: dict[str, Any] = {"max_entries": 1}
     else:
+        clock = [0.0]
+        clocked = _ClockedAsyncio(lambda: clock[0])
+        monkeypatch.setattr(knowledge_checks_module, "asyncio", clocked)
+        monkeypatch.setattr(flag_maintenance_module, "asyncio", clocked)
 
         async def slow(_subject):
-            await asyncio.sleep(0.1)
+            nonlocal ran
+            ran += 1
+            if ran % 2 == 0:
+                clock[0] += 0.25
             return KnowledgeCheckVerdict.still_correct()
 
         checks = KnowledgeChecks(
@@ -798,7 +832,7 @@ async def test_an_incomplete_pass_still_settles_flags_that_dont_depend_on_its_re
             ],
             max_concurrency=2,  # one scheduled slot, so one entry at a time
         )
-        options = {"pass_deadline_seconds": 0.2}  # about two of twelve 0.1 s entries
+        options = {"pass_deadline_seconds": 0.2}
     incomplete = KnowledgeFlagMaintenance(
         knowledge,
         notices,
@@ -811,6 +845,8 @@ async def test_an_incomplete_pass_still_settles_flags_that_dont_depend_on_its_re
         ],
     )
     result = await incomplete.run()
+    if cut == "deadline":
+        assert ran == 2
     assert result.incomplete == ("cayu.knowledge-checks",)
     assert sorted((flag.ref.entry_id, flag.ref.revision) for flag in result.resolved) == [
         ("archived", 1),
