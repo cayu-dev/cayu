@@ -34,7 +34,7 @@ from cayu.egress.adapter import (
     SandboxEgressAdapter,
     UnsupportedEgressAdapter,
 )
-from cayu.egress.authority import EgressAuthorityCutoverStrategy
+from cayu.egress.authority import EGRESS_AUTHORITY_MAX_BINDINGS, EgressAuthorityCutoverStrategy
 from cayu.egress.broker import (
     MAX_EGRESS_UPSTREAM_MAX_RESPONSE_BYTES,
     CapturedRequest,
@@ -46,6 +46,7 @@ from cayu.egress.broker import (
 from cayu.egress.capabilities import EgressCapabilityClaim, EgressCapabilityEvidence
 from cayu.egress.destinations import ApprovedEgressDestination
 from cayu.egress.errors import (
+    EgressBindingLimitError,
     InvalidEgressReconnectMetadataError,
     UnsupportedEgressError,
     UnsupportedEgressReconnectError,
@@ -1475,6 +1476,58 @@ def test_multi_host_credential_binds_each_host_and_reports_them() -> None:
     minted = [event for event in events if event.type == EventType.EGRESS_GRANT_MINTED]
     assert minted and minted[0].payload["destinations"] == ["api.stripe.com", "files.stripe.com"]
     assert "destination" not in minted[0].payload
+
+
+def _factory_with_bindings(credential_hosts: int, approved: int) -> VirtualEgressEnvironmentFactory:
+    hosts = tuple(f"service-{index}.example.com" for index in range(credential_hosts))
+    approved_hosts = tuple(f"docs-{index}.example.com" for index in range(approved))
+    return _virtual_factory(
+        adapter=_RecordingAdapter("fake"),
+        policies={
+            POLICY_NAME: HttpEgressPolicy(
+                name=POLICY_NAME,
+                allowed_hosts=(*hosts, *approved_hosts),
+                allowed_endpoints=[("GET", "/v1/things")],
+            )
+        },
+        credentials=[dataclasses.replace(_credential_spec(), destinations=hosts)],
+        approved_destinations=[
+            ApprovedEgressDestination(destination=host, policy_name=POLICY_NAME)
+            for host in approved_hosts
+        ],
+    )
+
+
+def test_factory_past_the_binding_limit_names_what_it_needs_and_the_limit() -> None:
+    limit = EGRESS_AUTHORITY_MAX_BINDINGS
+    at_limit = _factory_with_bindings(limit - 2, 2)
+    assert len(at_limit.egress_authority_identity.bindings) == limit
+
+    with pytest.raises(EgressBindingLimitError) as caught:
+        _factory_with_bindings(limit - 2, 3)
+
+    error = caught.value
+    assert (error.credential_bindings, error.approved_destination_bindings) == (limit - 2, 3)
+    assert (error.needed, error.limit) == (limit + 1, limit)
+    assert f"needs {limit + 1} bindings" in str(error)
+    assert f"at most {limit}" in str(error)
+    assert isinstance(error, ValueError)
+
+
+def test_credentials_that_differ_only_in_name_share_their_bindings() -> None:
+    hosts = tuple(
+        f"service-{index}.example.com" for index in range(EGRESS_AUTHORITY_MAX_BINDINGS // 2 + 1)
+    )
+    policy = HttpEgressPolicy(
+        name=POLICY_NAME, allowed_hosts=hosts, allowed_endpoints=[("GET", "/v1/things")]
+    )
+    spec = dataclasses.replace(_credential_spec(), destinations=hosts)
+    factory = _virtual_factory(
+        adapter=_RecordingAdapter("fake"),
+        policies={POLICY_NAME: policy},
+        credentials=[spec, dataclasses.replace(spec, env_name="STRIPE_SECRET_KEY_ALIAS")],
+    )
+    assert len(factory.egress_authority_identity.bindings) == len(hosts)
 
 
 def test_egress_wrapped_runner_failure_preserves_backend_identity() -> None:

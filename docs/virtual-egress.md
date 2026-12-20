@@ -510,6 +510,13 @@ virtual-hosted name, and an endpoint override configured on the machine is
 ignored. If the sandbox's SDK resolves a host the list lacks, the broker denies it
 with "Destination not bound to grant.", so the mismatch shows.
 
+One egress authority holds at most 256 bindings: one per destination of each
+credential and one per approved destination. Credentials that differ only in their
+`env_name` share theirs. A broad service list over many regions
+can need more. The factory then raises `EgressBindingLimitError`, a `ValueError`
+whose `needed`, `credential_bindings`, `approved_destination_bindings` and `limit` say
+how far over it is; drop destinations, or split them between environments.
+
 Each request's `egress.request.authorized` or `egress.request.denied` event also
 names the AWS service and region from the credential scope (`aws_service`,
 `aws_region`) and, where the request names one, the operation (`aws_operation`:

@@ -42,6 +42,35 @@ def _bounded_denial_reason(reason: str) -> str:
     return normalized
 
 
+class EgressBindingLimitError(EgressError, ValueError):
+    """An egress configuration needs more bindings than one authority holds.
+
+    An authority holds one binding per destination of each credential and one per
+    approved destination; credentials that differ only in ``env_name`` share theirs. ``needed`` is how many the configuration has, split into
+    ``credential_bindings`` and ``approved_destination_bindings``, and ``limit`` is
+    how many an authority holds.
+    """
+
+    def __init__(
+        self,
+        *,
+        credential_bindings: int,
+        approved_destination_bindings: int,
+        limit: int,
+    ) -> None:
+        self.credential_bindings = credential_bindings
+        self.approved_destination_bindings = approved_destination_bindings
+        self.needed = credential_bindings + approved_destination_bindings
+        self.limit = limit
+        super().__init__(
+            f"Virtual egress needs {self.needed} bindings, but one egress authority holds at "
+            f"most {limit}. Each destination of each credential takes one "
+            f"({credential_bindings}) and so does each approved destination "
+            f"({approved_destination_bindings}); use fewer destinations or split them "
+            "between environments."
+        )
+
+
 class UnsupportedEgressError(EgressError):
     """A runner cannot enforce or capture egress for ``virtual_egress``.
 

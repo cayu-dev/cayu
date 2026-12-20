@@ -62,6 +62,7 @@ from cayu.egress import (
     EgressAuthorityRenewalRequest,
     EgressAuthorityTransitionState,
     EgressBinding,
+    EgressBindingLimitError,
     EgressCapabilityEvidence,
     EgressDecision,
     EgressPolicy,
@@ -85,7 +86,10 @@ from cayu.egress.adapter import (
     VirtualEgressAllocationReap,
     _await_bounded_cleanup_task,
 )
-from cayu.egress.authority import _copy_egress_authority_identity
+from cayu.egress.authority import (
+    EGRESS_AUTHORITY_MAX_BINDINGS,
+    _copy_egress_authority_identity,
+)
 from cayu.egress.aws import AWS_PLACEHOLDER_SECRET, is_aws_credential_variable
 from cayu.egress.broker import (
     DEFAULT_EGRESS_BROWSER_MAX_RESPONSE_BYTES,
@@ -820,6 +824,36 @@ class VirtualEgressEnvironmentFactory(EnvironmentFactory):
         self._execution_environment_authority = _virtual_egress_environment_authority(
             self._execution_profile_identity
         )
+        # One binding per host, so a single-host credential keeps the binding, and the
+        # fingerprint, it always had. Credentials that differ only in their variable's
+        # name are one authority, so the set is what the limit counts.
+        credential_bindings = {
+            EgressAuthorityBindingIdentity(
+                destination=destination,
+                policy_name=spec.policy_name,
+                credential_kind=spec.credential_kind,
+                credential_authority_fingerprint=(
+                    _egress_credential_authority_fingerprint(spec.secret)
+                ),
+            )
+            for spec in self._credentials
+            for destination in spec.destinations
+        }
+        approved_bindings = {
+            EgressAuthorityBindingIdentity(
+                destination=destination.destination,
+                policy_name=destination.policy_name,
+                credential_kind="credentialless",
+                credential_authority_fingerprint=_CREDENTIALLESS_EGRESS_AUTHORITY_FINGERPRINT,
+            )
+            for destination in self._approved_destinations
+        }
+        if len(credential_bindings) + len(approved_bindings) > EGRESS_AUTHORITY_MAX_BINDINGS:
+            raise EgressBindingLimitError(
+                credential_bindings=len(credential_bindings),
+                approved_destination_bindings=len(approved_bindings),
+                limit=EGRESS_AUTHORITY_MAX_BINDINGS,
+            )
         adapter_for_authority = self._adapter or self._resolve_adapter(None)
         authority_source = egress_authority_source
         policy_version = egress_policy_version
@@ -833,33 +867,7 @@ class VirtualEgressEnvironmentFactory(EnvironmentFactory):
             )
         self._egress_authority_identity = build_egress_authority_identity(
             policies=self._policies,
-            bindings=(
-                *(
-                    # One binding per host, so a single-host credential keeps
-                    # the binding, and the fingerprint, it always had.
-                    EgressAuthorityBindingIdentity(
-                        destination=destination,
-                        policy_name=spec.policy_name,
-                        credential_kind=spec.credential_kind,
-                        credential_authority_fingerprint=(
-                            _egress_credential_authority_fingerprint(spec.secret)
-                        ),
-                    )
-                    for spec in self._credentials
-                    for destination in spec.destinations
-                ),
-                *(
-                    EgressAuthorityBindingIdentity(
-                        destination=destination.destination,
-                        policy_name=destination.policy_name,
-                        credential_kind="credentialless",
-                        credential_authority_fingerprint=(
-                            _CREDENTIALLESS_EGRESS_AUTHORITY_FINGERPRINT
-                        ),
-                    )
-                    for destination in self._approved_destinations
-                ),
-            ),
+            bindings=(*credential_bindings, *approved_bindings),
             generation=egress_authority_generation,
             authority_source=authority_source or "cayu:virtual-egress-factory:v1",
             authority_scope=egress_authority_scope,

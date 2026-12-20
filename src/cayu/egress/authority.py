@@ -245,7 +245,10 @@ class EgressAuthorityIdentity(BaseModel):
     def validate_bindings(cls, value: Any) -> tuple[EgressAuthorityBindingIdentity, ...]:
         bindings = tuple(value)
         if len(bindings) > EGRESS_AUTHORITY_MAX_BINDINGS:
-            raise ValueError("Egress authority must contain a bounded non-empty binding set.")
+            raise ValueError(
+                f"Egress authority may have at most {EGRESS_AUTHORITY_MAX_BINDINGS} bindings, "
+                f"not {len(bindings)}."
+            )
         copied = tuple(
             item
             if type(item) is EgressAuthorityBindingIdentity
