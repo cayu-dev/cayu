@@ -156,6 +156,19 @@ async def _seed(knowledge) -> None:
         await knowledge.create_entry(_entry(entry_id, sku), access_scope=SCOPE)
 
 
+async def test_a_pass_takes_any_positive_number_of_entries() -> None:
+    knowledge, notices = InMemoryKnowledgeStore(), InMemoryNoticeStore()
+    await _seed(knowledge)
+    catalog = Catalog({"products/4411", "products/5000"})
+    # As an application derives it: a large budget divided by a small cost per check.
+    result = await _pass(knowledge, notices, catalog.checks(), max_entries=25_000_000).run()
+    assert catalog.calls == 2
+    assert result.incomplete == ()
+    for refused in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="max_entries must be a positive int"):
+            _pass(knowledge, notices, catalog.checks(), max_entries=refused)
+
+
 async def test_the_pass_flags_what_is_wrong_and_confirms_what_still_holds(stores) -> None:
     knowledge, notices = stores
     await _seed(knowledge)

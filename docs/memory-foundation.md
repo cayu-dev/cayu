@@ -2134,6 +2134,10 @@ passes for two namespaces can share one registry. Passes running at once on the 
 namespace raise and resolve idempotently; when their verdicts differ the last write
 stands until the next pass.
 
+Cayu sets no upper bound on `max_entries`: an application may derive it, for example from
+what is left of a budget divided by what one check costs. A pass holds that many entries in
+memory, and `pass_deadline_seconds` bounds how long it starts new ones.
+
 ### Exemptions
 
 An application keeps entries out of its checks on the registry, beside the triggers,

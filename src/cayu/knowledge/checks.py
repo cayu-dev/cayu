@@ -4263,6 +4263,9 @@ def knowledge_check_producer(
     run on a revision finds it still correct, and finds each wrong verdict as a
     ``contradiction`` with its evidence. A check that can't tell, or wasn't due, keeps the
     flags it raised on that revision; the pass resolves the others it no longer finds.
+    ``max_entries`` is any positive number the application derives, such as what is left of
+    a budget divided by one check's cost: nothing Cayu or a store imposes bounds it, the
+    pass holds that many entries in memory, and ``pass_deadline_seconds`` bounds its time.
     Past ``max_entries`` the scan is incomplete and resolves no flag on a current, active
     revision; flags on entries that are gone or on revisions no longer current or active
     still settle. Register the checks
@@ -4285,8 +4288,8 @@ def knowledge_check_producer(
         raise TypeError("checks must be KnowledgeChecks.")
     if not isinstance(notices, NoticeStore):
         raise TypeError("notices must be a NoticeStore.")
-    if type(max_entries) is not int or not 1 <= max_entries <= 100_000:
-        raise ValueError("max_entries must be an int between 1 and 100000.")
+    if type(max_entries) is not int or max_entries < 1:
+        raise ValueError("max_entries must be a positive int.")
     reasons = checks.reasons
     if not reasons:
         raise ValueError("Register at least one check before building its producer.")
