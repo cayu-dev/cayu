@@ -362,6 +362,55 @@ await run_task_worker(
   workers and run `cayu storage migrate --acknowledge-breaking 161` before starting
   this version.
 
+#### Series that follow the application's configuration
+
+When the schedule comes from configuration rather than from users, call
+`reconcile_task_series` each time a process starts, for example before
+`run_task_worker` in the worker's entrypoint:
+
+```python
+from cayu.tasks import reconcile_task_series
+
+done = await reconcile_task_series(
+    task_store,
+    [nightly_report_series, weekly_audit_series],  # everything turned on now
+    prefix="my-app.",
+)
+```
+
+It makes the stored series whose ids start with `prefix` exactly the ones given:
+
+- A missing series is created.
+- A changed one is saved and its queued occurrence moves: the one queued under the old
+  definition is cancelled and the first occurrence of the new one after now is queued,
+  in one transaction. `save_task_series(series, requeue=True)` does this for one series;
+  a plain `save_task_series` leaves the queued occurrence, so a new time would take
+  effect one run late.
+- A stored one that isn't given any more is retired: deleted, with its queued occurrence
+  cancelled (`delete_task_series(series_id, withdraw_queued=True)` for one series). To
+  turn a series off from configuration, leave it out.
+- One that changed nothing writes nothing. A series someone paused stays paused, and
+  resumes on the new timetable.
+
+An occurrence that is already due, claimed or running finishes as it is, and the series
+follows the new definition when it ends. One a person put on hold stays held. One a
+person rescheduled stays where they put it, unless its task changed, its time left the
+timetable or an earlier time joined it. A person's
+cancellation of one occurrence is kept too: that time isn't queued again.
+
+A cancelled occurrence keeps its task, with `error["code"]`
+`task_series_occurrence_withdrawn`, so its id is taken. When the same time is queued
+again, the new task's id gets a number: `my-app.report@20270104T170000Z-2`. Read the
+series and time with `task_occurrence(task)` rather than from the id.
+
+The whole call is one transaction, so a process lost halfway changes nothing. Several
+processes may reconcile at once: calls for one prefix take turns and settle on one queued
+occurrence per series. Two releases with different configuration, as in a rollout, don't
+merge: the last one to call decides. Give an `every_seconds` series a fixed `start_at`. It anchors the
+interval, so one taken from the current time moves the timetable at every start. For a
+`cron` series any past `start_at` gives the same times, and one still ahead holds the
+series back until then, the occurrence already queued included.
+
 ## Let an agent sleep and continue later
 
 Three kinds of waiting look alike but differ in what survives a crash:

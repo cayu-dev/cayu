@@ -16,18 +16,23 @@ from cayu._resource_store_surface import model_store_surface
 from cayu.tasks._series_store import (
     advance_series,
     advances_after,
+    as_withdrawn,
     finished_occurrence,
+    keeps_queued,
+    leftover_occurrence,
     needs_occurrence,
     paused_series_state,
     saved_series_state,
     series_page,
+    withdrawable,
+    withdrawal,
 )
 from cayu.tasks.continuation_claims import (
     TaskContinuationExpectation,
     prepare_continuation_expectation,
     require_expected_continuation,
 )
-from cayu.tasks.series import TaskSeries, TaskSeriesState
+from cayu.tasks.series import TaskSeries, TaskSeriesReconciliation, TaskSeriesState
 
 if TYPE_CHECKING:
     from cayu.tasks.graphs import (
@@ -2493,49 +2498,52 @@ class InMemoryTaskStore(TaskStore):
         if type(request) is not TaskScheduleCancelRequest:
             raise TypeError("A typed task schedule cancellation is required.")
         request = revalidate_model_input(request, TaskScheduleCancelRequest)
-        digest = schedule_mutation_digest(request)
         async with self._lock:
-            key = (request.task_id, request.operation_id)
-            retained = self._schedule_receipts.get(key)
-            if retained is not None:
-                if retained.request_sha256 != digest:
-                    raise TaskScheduleConflict("Schedule operation identity has different content.")
-                return retained.model_copy(deep=True)
-            current = self._require_task(request.task_id)
-            state = require_schedule_mutation(current, request.expected_revision)
-            now = self._ownership_clock()
-            updated, retry_settlement = self._prepare_finished_task(
-                current.id,
-                TaskStatus.CANCELLED,
-                result=None,
-                error=None,
-                now=now,
-                worker_id=None,
-                expected_lease_expires_at=None,
-                accepted_decision_id=None,
+            return self._cancel_scheduled_task(request, error=None)
+
+    def _cancel_scheduled_task(
+        self, request: TaskScheduleCancelRequest, *, error: dict[str, Any] | None
+    ) -> TaskScheduleReceipt:
+        digest = schedule_mutation_digest(request)
+        key = (request.task_id, request.operation_id)
+        retained = self._schedule_receipts.get(key)
+        if retained is not None:
+            if retained.request_sha256 != digest:
+                raise TaskScheduleConflict("Schedule operation identity has different content.")
+            return retained.model_copy(deep=True)
+        current = self._require_task(request.task_id)
+        state = require_schedule_mutation(current, request.expected_revision)
+        now = self._ownership_clock()
+        updated, retry_settlement = self._prepare_finished_task(
+            current.id,
+            TaskStatus.CANCELLED,
+            result=None,
+            error=error,
+            now=now,
+            worker_id=None,
+            expected_lease_expires_at=None,
+            accepted_decision_id=None,
+        )
+        updated = updated.model_copy(
+            update={
+                "schedule": state.model_copy(update={"revision": schedule_revision_after(state)})
+            }
+        )
+        kind = (
+            TaskScheduleEventType.CANCELLED
+            if updated.status is TaskStatus.CANCELLED
+            else TaskScheduleEventType.CANCELLATION_REQUESTED
+        )
+        receipt = schedule_receipt(updated, request, now=now, kind=kind)
+        if retry_settlement is not None:
+            retry_settlement = retry_settlement.model_copy(update={"task": updated}, deep=True)
+        self._store_task(updated, schedule_operation_id=request.operation_id)
+        if retry_settlement is not None:
+            self._retry_settlements[(updated.id, retry_settlement.idempotency_key)] = (
+                retry_settlement
             )
-            updated = updated.model_copy(
-                update={
-                    "schedule": state.model_copy(
-                        update={"revision": schedule_revision_after(state)}
-                    )
-                }
-            )
-            kind = (
-                TaskScheduleEventType.CANCELLED
-                if updated.status is TaskStatus.CANCELLED
-                else TaskScheduleEventType.CANCELLATION_REQUESTED
-            )
-            receipt = schedule_receipt(updated, request, now=now, kind=kind)
-            if retry_settlement is not None:
-                retry_settlement = retry_settlement.model_copy(update={"task": updated}, deep=True)
-            self._store_task(updated, schedule_operation_id=request.operation_id)
-            if retry_settlement is not None:
-                self._retry_settlements[(updated.id, retry_settlement.idempotency_key)] = (
-                    retry_settlement
-                )
-            self._schedule_receipts[key] = receipt
-            return receipt.model_copy(deep=True)
+        self._schedule_receipts[key] = receipt
+        return receipt.model_copy(deep=True)
 
     async def list_task_schedule_events(
         self, task_id: str, *, after_sequence: int = 0, limit: int = 100
@@ -5561,8 +5569,57 @@ class InMemoryTaskStore(TaskStore):
             state = self._advance_task_series(state, after=after)
         return state.model_copy(deep=True)
 
-    async def save_task_series(self, series: TaskSeries) -> TaskSeriesState:
+    def _requeue_task_series(
+        self, existing: TaskSeriesState, state: TaskSeriesState, queued: Task, now: datetime
+    ) -> TaskSeriesState:
+        """Move a saved series' queued occurrence, one nothing started, to its definition."""
+        planned, following = advance_series(state, after=now, now=now, load=self._tasks.get)
+        if keeps_queued(state, planned, following, queued, now=now):
+            if state.series == existing.series:
+                return existing
+        else:
+            created = None
+            if not state.paused:
+                state, created = advance_series(
+                    state,
+                    after=now,
+                    now=now,
+                    load=lambda task_id: (
+                        as_withdrawn(queued) if task_id == queued.id else self._tasks.get(task_id)
+                    ),
+                )
+            if created is not None:
+                self._publish_prepared_task_write(self._prepare_task_write(created), event_now=now)
+            # Stored first, so the cancellation finds the series already past ``queued``.
+            self._task_series[state.series.series_id] = state
+            request, error = withdrawal(queued)
+            self._cancel_scheduled_task(request, error=error)
+        self._task_series[state.series.series_id] = state
+        return state
+
+    def _save_task_series_requeued(self, series: TaskSeries, now: datetime) -> TaskSeriesState:
+        existing = self._task_series.get(series.series_id)
+        state = saved_series_state(existing, series, now=now)
+        if existing is None:
+            planned, created = advance_series(state, after=None, now=now, load=self._tasks.get)
+            found = self._tasks.get(planned.next_task_id or "")
+            if found is not None and leftover_occurrence(state, created, found, now=now):
+                return self._requeue_task_series(state, state, found, now)
+            return self._settle_task_series(state, after=None)
+        queued = self._tasks.get(existing.next_task_id or "")
+        if queued is not None and withdrawable(queued, now=now):
+            return self._requeue_task_series(existing, state, queued, now)
+        if state.series == existing.series and not needs_occurrence(existing, queued):
+            return existing
+        return self._settle_task_series(state, after=now)
+
+    async def save_task_series(
+        self, series: TaskSeries, *, requeue: bool = False
+    ) -> TaskSeriesState:
         async with self._lock:
+            if requeue:
+                state = self._save_task_series_requeued(series, self._clock())
+                return state.model_copy(deep=True)
             existing = self._task_series.get(series.series_id)
             state = saved_series_state(existing, series, now=self._clock())
             return self._settle_task_series(
@@ -5582,9 +5639,38 @@ class InMemoryTaskStore(TaskStore):
             state = paused_series_state(existing, paused=paused, now=self._clock())
             return self._settle_task_series(state, after=self._clock())
 
-    async def delete_task_series(self, series_id: str) -> bool:
+    def _delete_task_series(self, series_id: str, *, withdraw_queued: bool) -> bool:
+        state = self._task_series.pop(series_id, None)
+        if state is None:
+            return False
+        queued = self._tasks.get(state.next_task_id or "") if withdraw_queued else None
+        if queued is not None and withdrawable(queued, now=self._clock()):
+            request, error = withdrawal(queued)
+            self._cancel_scheduled_task(request, error=error)
+        return True
+
+    async def delete_task_series(self, series_id: str, *, withdraw_queued: bool = False) -> bool:
         async with self._lock:
-            return self._task_series.pop(series_id, None) is not None
+            return self._delete_task_series(series_id, withdraw_queued=withdraw_queued)
+
+    async def reconcile_task_series(
+        self, wanted: tuple[TaskSeries, ...], *, prefix: str
+    ) -> TaskSeriesReconciliation:
+        async with self._lock:
+            now = self._clock()
+            states = tuple(
+                self._save_task_series_requeued(series, now).model_copy(deep=True)
+                for series in wanted
+            )
+            kept = {series.series_id for series in wanted}
+            retired = tuple(
+                sorted(
+                    key for key in self._task_series if key.startswith(prefix) and key not in kept
+                )
+            )
+            for series_id in retired:
+                self._delete_task_series(series_id, withdraw_queued=True)
+            return TaskSeriesReconciliation(series=states, retired=retired)
 
     async def list_task_series(self, *, limit: int = 100, offset: int = 0) -> list[TaskSeriesState]:
         limit, offset = series_page(limit, offset)

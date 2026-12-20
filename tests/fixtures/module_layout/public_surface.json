@@ -4703,11 +4703,13 @@
         "cayu.tasks.series": [
           "TaskRecurrence",
           "TaskSeries",
+          "TaskSeriesReconciliation",
           "TaskSeriesState",
           "last_occurrence",
           "next_occurrence",
           "occurrence_task_id",
           "publish_next_occurrence",
+          "reconcile_task_series",
           "series_task_handler",
           "task_occurrence"
         ],

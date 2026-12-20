@@ -316,6 +316,10 @@ async def run_reports(app, report_handler, stop=None):
                           worker_id="reports", query=TaskQuery(type="weekly-report"), stop=stop)
 ```
 
+When the schedule comes from your own configuration, use `reconcile_task_series(app.task_store,
+[weekly_report], prefix="weekly-")` at start instead: it also moves the occurrence already
+queued when the timetable or the task changed, and retires series you no longer list.
+
 `save_task_series` keeps the series in the task store and queues its first
 occurrence as an ordinary scheduled task with the id `<series_id>@<UTC time>`.
 The `query` keeps this worker to its own task type; without one it claims any

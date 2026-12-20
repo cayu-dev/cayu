@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Sequence
 from contextlib import suppress
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, LiteralString, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, LiteralString, TypeVar, cast
 from uuid import uuid4
 from weakref import ReferenceType, ref
 
@@ -20,18 +20,23 @@ from cayu.storage._task_series_schema import TASK_SERIES_REVISION
 from cayu.tasks._series_store import (
     advance_series_async,
     advances_after,
+    as_withdrawn,
     finished_occurrence,
+    keeps_queued,
+    leftover_occurrence,
     needs_occurrence,
     paused_series_state,
     saved_series_state,
     series_page,
+    withdrawable,
+    withdrawal,
 )
 from cayu.tasks.continuation_claims import (
     TaskContinuationExpectation,
     prepare_continuation_expectation,
     require_expected_continuation,
 )
-from cayu.tasks.series import TaskSeries, TaskSeriesState
+from cayu.tasks.series import TaskSeries, TaskSeriesReconciliation, TaskSeriesState
 
 if TYPE_CHECKING:
     from cayu.tasks.groups import (
@@ -342,6 +347,13 @@ def _append_label_clauses(query: TaskQuery, clauses: list[str], params: list[obj
     if query.labels:
         clauses.append("COALESCE(invocation->'access_labels', '{}'::jsonb) @> %s::jsonb")
         params.append(json.dumps(query.labels))
+
+
+_SeriesT = TypeVar("_SeriesT")
+
+
+class _TaskSeriesMoved(Exception):
+    """A series changed between reading and locking it, or needs another task locked."""
 
 
 @model_store_surface("tasks")
@@ -1498,25 +1510,28 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
             load=lambda task_id: self._load_task(cur, task_id),
         )
         if created is not None:
-            # A caller publishing the same occurrence at once may insert it first.
-            await cur.execute(
-                f"""
-                INSERT INTO cayu_tasks ({pg_support.TASK_COLUMNS})
-                VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s
-                )
-                ON CONFLICT (id) DO NOTHING
-                """,
-                pg_support.task_insert_values(created),
-            )
-            if cur.rowcount == 1:
-                await self._record_task_transition(cur, None, created)
+            await self._insert_task_occurrence(cur, created)
         await self._save_task_series_row(cur, state)
         return state
+
+    async def _insert_task_occurrence(self, cur: Any, created: Task) -> None:
+        # A caller publishing the same occurrence at once may insert it first.
+        await cur.execute(
+            f"""
+            INSERT INTO cayu_tasks ({pg_support.TASK_COLUMNS})
+            VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s
+            )
+            ON CONFLICT (id) DO NOTHING
+            """,
+            pg_support.task_insert_values(created),
+        )
+        if cur.rowcount == 1:
+            await self._record_task_transition(cur, None, created)
 
     async def _settle_task_series(
         self, cur: Any, state: TaskSeriesState, *, after: datetime | None
@@ -1529,18 +1544,150 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         await self._save_task_series_row(cur, state)
         return state
 
-    async def save_task_series(self, series: TaskSeries) -> TaskSeriesState:
+    async def _requeue_task_series(
+        self,
+        cur: Any,
+        existing: TaskSeriesState,
+        state: TaskSeriesState,
+        queued: Task,
+        now: datetime,
+    ) -> TaskSeriesState:
+        """Move a saved series' queued occurrence, one nothing started, to its definition."""
+
+        async def load(task_id: str) -> Task | None:
+            return await self._load_task(cur, task_id)
+
+        async def load_withdrawn(task_id: str) -> Task | None:
+            return as_withdrawn(queued) if task_id == queued.id else await load(task_id)
+
+        planned, following = await advance_series_async(state, after=now, now=now, load=load)
+        if keeps_queued(state, planned, following, queued, now=now):
+            if state.series == existing.series:
+                return existing
+            await self._save_task_series_row(cur, state)
+            return state
+        created = None
+        if not state.paused:
+            state, created = await advance_series_async(
+                state, after=now, now=now, load=load_withdrawn
+            )
+        if created is not None:
+            await self._insert_task_occurrence(cur, created)
+        # Stored first, so the cancellation finds the series already past ``queued``.
+        await self._save_task_series_row(cur, state)
+        request, error = withdrawal(queued)
+        await self._cancel_scheduled_task(cur, request, error=error)
+        return state
+
+    async def _lock_task_series(
+        self, cur: Any, series_ids: Iterable[str], *, also_tasks: set[str]
+    ) -> tuple[dict[str, TaskSeriesState], dict[str, Task]]:
+        """Lock these series and the occurrences they queued last; return both.
+
+        A transition that ends an occurrence holds the task, then its event budget, and
+        takes the series last. Taking every task, then every budget, then every series,
+        each sorted, can't deadlock with it or with another caller of this method.
+        Raises ``_TaskSeriesMoved`` when a series changed before it was locked.
+        """
+        ids = sorted(set(series_ids))
+        seen = {}
+        for series_id in ids:
+            state = await self._load_task_series_row(cur, series_id)
+            if state is not None:
+                seen[series_id] = state
+        queued_ids = {state.next_task_id for state in seen.values()} - {None} | also_tasks
+        tasks: dict[str, Task] = {}
+        for task_id in sorted(cast("set[str]", queued_ids)):
+            await self._lock_verified_work_task(cur, task_id)
+            await cur.execute(
+                f"SELECT {pg_support.TASK_COLUMNS} FROM cayu_tasks WHERE id = %s FOR UPDATE",
+                (task_id,),
+            )
+            row = await cur.fetchone()
+            if row is not None:
+                tasks[task_id] = pg_support.task_from_row(row)
+        budgets = {task.invocation.event_retry_key for task in tasks.values()} - {None}
+        for key in sorted(cast("set[str]", budgets)):
+            await self._lock_verified_work_identity(cur, "retry-key", key)
+        states: dict[str, TaskSeriesState] = {}
+        for series_id in ids:
+            state = await self._load_task_series_row(cur, series_id, lock=True)
+            before = seen.get(series_id)
+            if (state is None) != (before is None) or (
+                state is not None
+                and before is not None
+                and state.next_task_id != before.next_task_id
+            ):
+                raise _TaskSeriesMoved
+            if state is not None:
+                states[series_id] = state
+        return states, tasks
+
+    async def _run_task_series_mutation(
+        self, operation: Callable[[Any, Any], Coroutine[Any, Any, _SeriesT]]
+    ) -> _SeriesT:
+        while True:
+            try:
+                return await self._run_owned_mutation(operation)
+            except _TaskSeriesMoved:
+                # Another transaction got in between; read and lock again.
+                continue
+
+    async def _save_task_series_requeued(
+        self,
+        cur: Any,
+        series: TaskSeries,
+        existing: TaskSeriesState | None,
+        tasks: dict[str, Task],
+        now: datetime,
+        also_tasks: set[str],
+    ) -> TaskSeriesState:
+        """Save a series locked by ``_lock_task_series``, moving its queued occurrence."""
+        state = saved_series_state(existing, series, now=now)
+        if existing is None:
+            planned, created = await advance_series_async(
+                state, after=None, now=now, load=lambda task_id: self._load_task(cur, task_id)
+            )
+            if created is None and planned.next_task_id is not None:
+                found = await self._load_task(cur, planned.next_task_id)
+                if found is not None and leftover_occurrence(state, created, found, now=now):
+                    if found.id not in tasks:
+                        # Start over with it locked before any series.
+                        also_tasks.add(found.id)
+                        raise _TaskSeriesMoved
+                    return await self._requeue_task_series(cur, state, state, found, now)
+            return await self._settle_task_series(cur, state, after=None)
+        queued = tasks.get(existing.next_task_id or "")
+        if queued is not None and withdrawable(queued, now=now):
+            return await self._requeue_task_series(cur, existing, state, queued, now)
+        if state.series == existing.series and not needs_occurrence(existing, queued):
+            return existing
+        return await self._settle_task_series(cur, state, after=now)
+
+    async def save_task_series(
+        self, series: TaskSeries, *, requeue: bool = False
+    ) -> TaskSeriesState:
         await self._ensure_ready()
+        series_id = series.series_id
+        also_tasks: set[str] = set()
 
         async def operation(_conn: Any, cur: Any) -> TaskSeriesState:
-            existing = await self._load_task_series_row(cur, series.series_id, lock=True)
+            if requeue:
+                states, tasks = await self._lock_task_series(
+                    cur, (series_id,), also_tasks=also_tasks
+                )
+                now = await self._verified_evidence_now(cur)
+                return await self._save_task_series_requeued(
+                    cur, series, states.get(series_id), tasks, now, also_tasks
+                )
+            existing = await self._load_task_series_row(cur, series_id, lock=True)
             now = await self._verified_evidence_now(cur)
             state = saved_series_state(existing, series, now=now)
             return await self._settle_task_series(
                 cur, state, after=None if existing is None else now
             )
 
-        return await self._run_owned_mutation(operation)
+        return await self._run_task_series_mutation(operation)
 
     async def load_task_series(self, series_id: str) -> TaskSeriesState | None:
         await self._ensure_ready()
@@ -1560,15 +1707,59 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
 
         return await self._run_owned_mutation(operation)
 
-    async def delete_task_series(self, series_id: str) -> bool:
+    async def _delete_task_series(self, cur: Any, series_id: str, queued: Task | None) -> bool:
+        """Delete a locked series and cancel ``queued`` (locked too) if nothing started it."""
+        await cur.execute("DELETE FROM cayu_task_series WHERE series_id = %s", (series_id,))
+        existed = cur.rowcount == 1
+        if queued is not None and withdrawable(queued, now=await self._verified_evidence_now(cur)):
+            request, error = withdrawal(queued)
+            await self._cancel_scheduled_task(cur, request, error=error)
+        return existed
+
+    async def delete_task_series(self, series_id: str, *, withdraw_queued: bool = False) -> bool:
         await self._ensure_ready()
 
         async def operation(_conn: Any, cur: Any) -> bool:
-            await self._lock_verified_work_identity(cur, "task-series", series_id)
-            await cur.execute("DELETE FROM cayu_task_series WHERE series_id = %s", (series_id,))
-            return cur.rowcount == 1
+            if not withdraw_queued:
+                await self._lock_verified_work_identity(cur, "task-series", series_id)
+                return await self._delete_task_series(cur, series_id, None)
+            states, tasks = await self._lock_task_series(cur, (series_id,), also_tasks=set())
+            state = states.get(series_id)
+            queued = None if state is None else tasks.get(state.next_task_id or "")
+            return await self._delete_task_series(cur, series_id, queued)
 
-        return await self._run_owned_mutation(operation)
+        return await self._run_task_series_mutation(operation)
+
+    async def reconcile_task_series(
+        self, wanted: tuple[TaskSeries, ...], *, prefix: str
+    ) -> TaskSeriesReconciliation:
+        await self._ensure_ready()
+        kept = {series.series_id for series in wanted}
+        also_tasks: set[str] = set()
+
+        async def operation(_conn: Any, cur: Any) -> TaskSeriesReconciliation:
+            # First, so calls for one prefix take turns and the last one decides.
+            await self._lock_verified_work_identity(cur, "task-series-prefix", prefix)
+            await cur.execute(
+                "SELECT series_id FROM cayu_task_series WHERE starts_with(series_id, %s)",
+                (prefix,),
+            )
+            stored = {row[0] for row in await cur.fetchall()}
+            states, tasks = await self._lock_task_series(cur, stored | kept, also_tasks=also_tasks)
+            now = await self._verified_evidence_now(cur)
+            saved = [
+                await self._save_task_series_requeued(
+                    cur, series, states.get(series.series_id), tasks, now, also_tasks
+                )
+                for series in wanted
+            ]
+            retired = tuple(sorted(states.keys() - kept))
+            for series_id in retired:
+                queued = tasks.get(states[series_id].next_task_id or "")
+                await self._delete_task_series(cur, series_id, queued)
+            return TaskSeriesReconciliation(series=tuple(saved), retired=retired)
+
+        return await self._run_task_series_mutation(operation)
 
     async def list_task_series(self, *, limit: int = 100, offset: int = 0) -> list[TaskSeriesState]:
         limit, offset = series_page(limit, offset)
@@ -1663,83 +1854,83 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         if type(request) is not TaskScheduleCancelRequest:
             raise TypeError("A typed task schedule cancellation is required.")
         request = revalidate_model_input(request, TaskScheduleCancelRequest)
-        digest = schedule_mutation_digest(request)
         await self._ensure_ready()
 
-        async def operation(conn: Any, cur: Any) -> TaskScheduleReceipt:
-            del conn
-            await self._lock_verified_work_task(cur, request.task_id)
-            await cur.execute(
-                "SELECT receipt_json FROM cayu_task_schedule_receipts "
-                "WHERE task_id = %s AND operation_id = %s",
-                (request.task_id, request.operation_id),
-            )
-            row = await cur.fetchone()
-            if row is not None:
-                retained = TaskScheduleReceipt.model_validate(
-                    json.loads(row[0]) if isinstance(row[0], str) else row[0]
-                )
-                if retained.request_sha256 != digest:
-                    raise TaskScheduleConflict("Schedule operation identity has different content.")
-                return retained
-            prior = await self._load_task_locked(cur, request.task_id)
-            state = require_schedule_mutation(prior, request.expected_revision)
-            updated = await self._finish_task_in_transaction(
-                cur, prior.id, TaskStatus.CANCELLED, result=None, error=None
-            )
-            updated = updated.model_copy(
-                update={
-                    "schedule": state.model_copy(
-                        update={"revision": schedule_revision_after(state)}
-                    )
-                }
-            )
-            await self._update_task_snapshot(cur, updated)
-            if updated.retry_series is not None and updated.status is TaskStatus.CANCELLED:
-                assert updated.status_payload is not None
-                settlement_key = updated.status_payload["settlement_idempotency_key"]
-                await cur.execute(
-                    "SELECT receipt_json FROM cayu_task_retry_settlements "
-                    "WHERE task_id = %s AND idempotency_key = %s",
-                    (updated.id, settlement_key),
-                )
-                row = await cur.fetchone()
-                if row is None:
-                    raise TaskScheduleConflict("Retry cancellation has no settlement evidence.")
-                settled = TaskRetrySettlementResult.model_validate(
-                    json.loads(row[0]) if isinstance(row[0], str) else row[0]
-                )
-                if settled.task.model_copy(update={"schedule": updated.schedule}) != updated:
-                    raise TaskScheduleConflict("Retry settlement has contradictory authority.")
-                settled = settled.model_copy(update={"task": updated})
-                await cur.execute(
-                    "UPDATE cayu_task_retry_settlements SET receipt_json = %s "
-                    "WHERE task_id = %s AND idempotency_key = %s",
-                    (json.dumps(settled.model_dump(mode="json")), updated.id, settlement_key),
-                )
-            receipt = schedule_receipt(
-                updated,
-                request,
-                now=updated.updated_at,
-                kind=TaskScheduleEventType.CANCELLED
-                if updated.status is TaskStatus.CANCELLED
-                else TaskScheduleEventType.CANCELLATION_REQUESTED,
-            )
-            await self._record_task_transition(
-                cur, prior, updated, operation_id=request.operation_id
-            )
-            await cur.execute(
-                "INSERT INTO cayu_task_schedule_receipts (task_id, operation_id, receipt_json) "
-                "VALUES (%s, %s, %s)",
-                (
-                    request.task_id,
-                    request.operation_id,
-                    json.dumps(receipt.model_dump(mode="json")),
-                ),
-            )
-            return receipt
+        async def operation(_conn: Any, cur: Any) -> TaskScheduleReceipt:
+            return await self._cancel_scheduled_task(cur, request, error=None)
 
         return await self._run_owned_mutation(operation)
+
+    async def _cancel_scheduled_task(
+        self, cur: Any, request: TaskScheduleCancelRequest, *, error: dict[str, Any] | None
+    ) -> TaskScheduleReceipt:
+        digest = schedule_mutation_digest(request)
+        await self._lock_verified_work_task(cur, request.task_id)
+        await cur.execute(
+            "SELECT receipt_json FROM cayu_task_schedule_receipts "
+            "WHERE task_id = %s AND operation_id = %s",
+            (request.task_id, request.operation_id),
+        )
+        row = await cur.fetchone()
+        if row is not None:
+            retained = TaskScheduleReceipt.model_validate(
+                json.loads(row[0]) if isinstance(row[0], str) else row[0]
+            )
+            if retained.request_sha256 != digest:
+                raise TaskScheduleConflict("Schedule operation identity has different content.")
+            return retained
+        prior = await self._load_task_locked(cur, request.task_id)
+        state = require_schedule_mutation(prior, request.expected_revision)
+        updated = await self._finish_task_in_transaction(
+            cur, prior.id, TaskStatus.CANCELLED, result=None, error=error
+        )
+        updated = updated.model_copy(
+            update={
+                "schedule": state.model_copy(update={"revision": schedule_revision_after(state)})
+            }
+        )
+        await self._update_task_snapshot(cur, updated)
+        if updated.retry_series is not None and updated.status is TaskStatus.CANCELLED:
+            assert updated.status_payload is not None
+            settlement_key = updated.status_payload["settlement_idempotency_key"]
+            await cur.execute(
+                "SELECT receipt_json FROM cayu_task_retry_settlements "
+                "WHERE task_id = %s AND idempotency_key = %s",
+                (updated.id, settlement_key),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                raise TaskScheduleConflict("Retry cancellation has no settlement evidence.")
+            settled = TaskRetrySettlementResult.model_validate(
+                json.loads(row[0]) if isinstance(row[0], str) else row[0]
+            )
+            if settled.task.model_copy(update={"schedule": updated.schedule}) != updated:
+                raise TaskScheduleConflict("Retry settlement has contradictory authority.")
+            settled = settled.model_copy(update={"task": updated})
+            await cur.execute(
+                "UPDATE cayu_task_retry_settlements SET receipt_json = %s "
+                "WHERE task_id = %s AND idempotency_key = %s",
+                (json.dumps(settled.model_dump(mode="json")), updated.id, settlement_key),
+            )
+        receipt = schedule_receipt(
+            updated,
+            request,
+            now=updated.updated_at,
+            kind=TaskScheduleEventType.CANCELLED
+            if updated.status is TaskStatus.CANCELLED
+            else TaskScheduleEventType.CANCELLATION_REQUESTED,
+        )
+        await self._record_task_transition(cur, prior, updated, operation_id=request.operation_id)
+        await cur.execute(
+            "INSERT INTO cayu_task_schedule_receipts (task_id, operation_id, receipt_json) "
+            "VALUES (%s, %s, %s)",
+            (
+                request.task_id,
+                request.operation_id,
+                json.dumps(receipt.model_dump(mode="json")),
+            ),
+        )
+        return receipt
 
     async def list_task_schedule_events(
         self, task_id: str, *, after_sequence: int = 0, limit: int = 100

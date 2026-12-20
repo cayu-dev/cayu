@@ -19,7 +19,7 @@ works on its own:
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -331,6 +331,13 @@ def task_occurrence(task: Task) -> tuple[str, datetime] | None:
     return series_id, datetime.fromisoformat(at)
 
 
+def _first_attempt_id(task: Task, occurrence: tuple[str, datetime]) -> str:
+    """The id of the task first queued for ``task``'s occurrence; a retry has its own."""
+
+    recorded = task.metadata[SERIES_METADATA_KEY].get("task_id")
+    return recorded if type(recorded) is str else occurrence_task_id(*occurrence)
+
+
 def planned_occurrence(
     series: TaskSeries,
     *,
@@ -412,20 +419,29 @@ def _cron_count(recurrence: TaskRecurrence, first: datetime, end: datetime) -> i
 
 
 def occurrence_request(
-    series: TaskSeries, at: datetime, *, missed: dict[str, Any] | None = None
+    series: TaskSeries,
+    at: datetime,
+    *,
+    missed: dict[str, Any] | None = None,
+    task_id: str | None = None,
 ) -> TaskCreate:
     """The task creation request of ``series``' occurrence at ``at``.
 
     ``missed`` (from :func:`planned_occurrence`) records the occurrences the series
     jumped over to reach this one, in ``metadata["cayu_series"]["missed"]``.
+    ``task_id`` is the occurrence's id when an earlier task for the same time was
+    withdrawn and holds the usual one; it is recorded beside the series id.
     """
 
+    usual_id = occurrence_task_id(series.series_id, at)
     recorded: dict[str, Any] = {"series_id": series.series_id, "occurrence_at": at.isoformat()}
     if missed is not None:
         recorded["missed"] = dict(missed)
+    if task_id is not None and task_id != usual_id:
+        recorded["task_id"] = task_id
     return series.task.model_copy(
         update={
-            "task_id": occurrence_task_id(series.series_id, at),
+            "task_id": usual_id if task_id is None else task_id,
             "available_at": at,
             "retry_policy": series.retry_policy,
             # The store always admits it, however late: series_task_handler applies
@@ -500,6 +516,46 @@ async def _publish_occurrence(
         return existing
 
 
+class TaskSeriesReconciliation(BaseModel):
+    """What :func:`reconcile_task_series` left stored, and the ids it retired."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    series: tuple[TaskSeriesState, ...]
+    retired: tuple[str, ...]
+
+
+async def reconcile_task_series(
+    task_store: TaskStore, wanted: Iterable[TaskSeries], *, prefix: str
+) -> TaskSeriesReconciliation:
+    """Make the stored series whose ids start with ``prefix`` exactly ``wanted``.
+
+    For an application whose schedule comes from its configuration: call it when a
+    process starts. A missing series is created. A changed one is saved, and a queued
+    occurrence that isn't due yet is replaced by the first occurrence of the new
+    definition after now (``TaskStore.save_task_series(requeue=True)``); one that
+    changed nothing writes nothing. A stored series that isn't wanted any more is
+    retired: deleted, with its queued occurrence cancelled. An occurrence that is due,
+    claimed or running always finishes as it is. A series someone paused stays
+    paused: leave a series out of ``wanted`` to turn it off from configuration.
+
+    It is one transaction (``TaskStore.reconcile_task_series``), so a process lost
+    halfway changes nothing. Several processes may call it at once: calls for one
+    prefix take turns, and with different ``wanted``, such as two releases during a
+    rollout, the last one decides. Give ``every_seconds`` series a fixed ``start_at``:
+    one taken from the current time moves the timetable at every call.
+    """
+
+    prefix = require_clean_nonblank(prefix, "prefix")
+    series = tuple(TaskSeries.model_validate(item.model_dump()) for item in wanted)
+    ids = {item.series_id for item in series}
+    if len(ids) != len(series):
+        raise ValueError("wanted has two series with one series_id.")
+    if not all(series_id.startswith(prefix) for series_id in ids):
+        raise ValueError(f"Every wanted series_id must start with the prefix {prefix!r}.")
+    return await task_store.reconcile_task_series(series, prefix=prefix)
+
+
 SeriesLookup = Callable[[Task], TaskSeries | None | Awaitable[TaskSeries | None]]
 
 
@@ -560,11 +616,8 @@ def series_task_handler(
         series = found
         # When the store first admitted this occurrence: a durable fact every attempt
         # and restart of it reads the same, unlike the time each one happens to run.
-        first = (
-            task
-            if task.id == occurrence_task_id(*occurrence)
-            else await task_store.load_task(occurrence_task_id(*occurrence))
-        )
+        first_id = _first_attempt_id(task, occurrence)
+        first = task if task.id == first_id else await task_store.load_task(first_id)
         admitted = None if first is None or first.schedule is None else first.schedule.admitted_at
         if admitted is None:
             admitted = datetime.now(UTC)
@@ -583,11 +636,13 @@ __all__ = [
     "SERIES_METADATA_KEY",
     "TaskRecurrence",
     "TaskSeries",
+    "TaskSeriesReconciliation",
     "TaskSeriesState",
     "last_occurrence",
     "next_occurrence",
     "occurrence_task_id",
     "publish_next_occurrence",
+    "reconcile_task_series",
     "series_task_handler",
     "task_occurrence",
 ]

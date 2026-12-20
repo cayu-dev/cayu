@@ -3586,7 +3586,7 @@
     "_task_from_create"
   ],
   "cayu.tasks.memory:schedule_receipt": [
-    "InMemoryTaskStore.cancel_scheduled_task",
+    "InMemoryTaskStore._cancel_scheduled_task",
     "InMemoryTaskStore.reschedule_task"
   ],
   "cayu.tasks.parked_continuation:OWNER_HANDOFF_WAIT": [
