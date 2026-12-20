@@ -65,6 +65,9 @@ def test_unsafe_numeric_metadata_fails_closed(tmp_path, value, placement):
     [
         ("from cayu import ToolSpec as Spec, ToolEffect as Effect", "Spec", "Effect.NONE"),
         ("import cayu as runtime", "runtime.ToolSpec", "runtime.ToolEffect.NONE"),
+        ("from cayu.tools import ToolEffect, ToolSpec", "ToolSpec", "ToolEffect.NONE"),
+        ("from cayu.tools import ToolSpec\nfrom cayu import ToolEffect", "ToolSpec", '"none"'),
+        ("import cayu.tools as tools", "tools.ToolSpec", "tools.ToolEffect.NONE"),
     ],
 )
 def test_trusted_aliases(tmp_path, imports, spec, effect):

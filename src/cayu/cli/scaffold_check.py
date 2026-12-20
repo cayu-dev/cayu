@@ -1415,6 +1415,9 @@ def _demonstrated_effect(node: ast.expr | ast.stmt) -> bool:
 
 
 _DECLARATION_CONSTRUCTORS = frozenset({"ExecutionProfileBehaviorIdentity", "ToolSpec"})
+# The root export and the owning package name the same class.
+_TOOL_SPEC_IMPORTS = frozenset({("cayu", "ToolSpec"), ("cayu.tools", "ToolSpec")})
+_TOOL_EFFECT_IMPORTS = frozenset({("cayu", "ToolEffect"), ("cayu.tools", "ToolEffect")})
 _EXECUTION_PROFILE_IDENTITY_IMPORTS = frozenset(
     {
         ("cayu.runtime", "ExecutionProfileBehaviorIdentity"),
@@ -3754,9 +3757,10 @@ def _unsafe_import_time_expression(
             ):
                 return subscript
         for call in _evaluated_calls(expression):
-            if _trusted_symbol(
-                call.func, import_bindings, expression_rebound_names, project_root
-            ) == ("cayu", "ToolSpec"):
+            if (
+                _trusted_symbol(call.func, import_bindings, expression_rebound_names, project_root)
+                in _TOOL_SPEC_IMPORTS
+            ):
                 if not _runtime_namespace_value_is_inert(
                     call,
                     import_bindings,
@@ -4339,10 +4343,9 @@ def _toolspec_metadata_is_inert(
             # A compiled pattern constant's source string.
             proof = proofs.get(value.value.id)
             return proof is not None and proof.kind == "pattern" and proof.line < value.lineno
-        return _trusted_symbol(value.value, imports, rebound, root) == (
-            "cayu",
-            "ToolEffect",
-        ) and value.attr in {"NONE", "IDEMPOTENT", "EXTERNAL"}
+        return _trusted_symbol(
+            value.value, imports, rebound, root
+        ) in _TOOL_EFFECT_IMPORTS and value.attr in {"NONE", "IDEMPOTENT", "EXTERNAL"}
     if isinstance(value, ast.UnaryOp):
         return _declaration_value_is_inert(value, proofs)
     if isinstance(value, ast.BinOp):
@@ -4385,9 +4388,9 @@ def _runtime_namespace_value_is_inert(
             "cayu.server",
             "ServiceIdentityStoreKind",
         ) and value.attr in {"DEVELOPMENT", "DURABLE"}
-    if isinstance(value, ast.Call) and _trusted_symbol(value.func, imports, rebound, root) == (
-        "cayu",
-        "ToolSpec",
+    if (
+        isinstance(value, ast.Call)
+        and _trusted_symbol(value.func, imports, rebound, root) in _TOOL_SPEC_IMPORTS
     ):
         return all(
             _toolspec_metadata_is_inert(arg, imports, rebound, root, proofs, identities)
