@@ -380,6 +380,80 @@ def test_replies_answer_the_parent_then_its_replies_oldest_first() -> None:
         run(fake.client().call("conversations.replies", query={"channel": channel, "ts": "9.9"}))
 
 
+def test_the_fake_says_who_its_posts_are_by() -> None:
+    fake = FakeSlack(bot_id="B0TEAM", user_id="U0TEAM")
+    channel = _general(fake)
+    client = fake.client()
+
+    me = run(client.call("auth.test"))
+    posted = run(client.post_message(channel, "hi"))
+
+    assert (me["bot_id"], me["user_id"]) == ("B0TEAM", "U0TEAM")
+    assert posted["message"]["bot_id"] == me["bot_id"]
+    assert run(client.call("auth.test", body={}))["user_id"] == "U0TEAM"
+
+
+def test_the_fake_edits_its_bots_message_in_place() -> None:
+    fake = FakeSlack()
+    channel = _general(fake)
+    client = fake.client()
+    metadata = {"event_type": "digest", "event_payload": {"day": "1"}}
+    ts = run(client.post_message(channel, "one", blocks=[{"type": "divider"}], metadata=metadata))[
+        "ts"
+    ]
+    message = fake.channel(channel).message(ts)
+    assert message is not None
+
+    edited = run(
+        client.call("chat.update", body={"channel": channel, "ts": ts, "text": "two &amp; more"})
+    )
+    assert (edited["channel"], edited["ts"], edited["text"]) == (channel, ts, "two &amp; more")
+    # Slack removes the blocks a text comes without, and keeps the metadata.
+    assert "blocks" not in message and message["metadata"] == metadata
+
+    blocks = [{"type": "divider"}]
+    changed = {"event_type": "digest", "event_payload": {"day": "2"}}
+    body = {"channel": channel, "ts": ts, "text": "3", "blocks": blocks, "metadata": changed}
+    run(client.call("chat.update", body=body))
+    assert (message["blocks"], message["metadata"]) == (blocks, changed)
+    cleared = {"channel": channel, "ts": ts, "text": "4", "blocks": [], "metadata": {}}
+    run(client.call("chat.update", body=cleared))
+    assert message["text"] == "4"
+    assert "blocks" not in message and "metadata" not in message
+    assert len(fake.posts) == 1 and len(fake.channel(channel).messages) == 1
+    assert not fake.unanswered
+
+
+def test_the_fake_refuses_the_edits_slack_refuses() -> None:
+    fake = FakeSlack()
+    channel = _general(fake)
+    client = fake.client()
+    theirs = fake.add_message(channel, "a person's")
+    other_app = fake.add_message(channel, "another app's", bot_id="B0OTHER")
+    ours = run(client.post_message(channel, "ours"))["ts"]
+
+    for changes, error in (
+        ({"ts": theirs["ts"]}, "cant_update_message"),
+        ({"ts": other_app["ts"]}, "cant_update_message"),
+        ({"ts": "9.000001"}, "message_not_found"),
+        ({"channel": "#general"}, "channel_not_found"),
+        ({"text": " "}, "no_text"),
+        ({"text": "x" * 4_001}, "msg_too_long"),
+    ):
+        body = {"channel": channel, "ts": ours, "text": "edited", **changes}
+        with pytest.raises(slack.SlackError) as refused:
+            run(client.call("chat.update", body=body))
+        assert refused.value.slack_error == error
+    texts = [message["text"] for message in fake.channel(channel).messages]
+    assert texts == ["a person's", "another app's", "ours"]
+    assert not fake.unanswered
+    for blocks in ([{"type": "divider"}], []):
+        with pytest.raises(NotImplementedError, match="edits blocks with their text"):
+            body = {"channel": channel, "ts": ours, "blocks": blocks}
+            run(client.call("chat.update", body=body))
+    assert len(fake.unanswered) == 2
+
+
 def test_the_fake_answers_slacks_refusals() -> None:
     fake = FakeSlack()
     channel = _general(fake)

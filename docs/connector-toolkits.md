@@ -305,6 +305,11 @@ assert not fake.unanswered
   ID or name, replying in a thread when given `thread_ts`, and answers `ok` with its `channel`,
   `ts` and `message`; it refuses an unknown channel (`channel_not_found`), a blank or missing
   text with no blocks (`no_text`) and a text over 40,000 characters (`msg_too_long`).
+  `auth.test` answers the fake's `user_id` and `bot_id`. `chat.update` edits a message the fake's
+  bot posted, named by its channel's ID and `ts`: `text` without `blocks` removes its blocks, and
+  its `metadata` stays unless given (`{}` removes it). It refuses another author's message
+  (`cant_update_message`), an unknown one (`message_not_found`) and a text over the 4,000
+  characters Slack's edit takes (`msg_too_long`).
   `conversations.history` answers a channel's top-level messages newest first and
   `conversations.replies` a thread's parent then its replies oldest first; both take a channel
   ID, `limit` (100 by default), `cursor`, `oldest`, `latest`, `inclusive` and

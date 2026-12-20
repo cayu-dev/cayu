@@ -6,7 +6,8 @@ fields, or ``ok: false`` with Slack's ``error``. Channels and their messages are
 test sets up and may change; every call is recorded in ``requests``, and every message posted in
 ``posts``.
 
-It answers ``chat.postMessage``, ``conversations.history`` and ``conversations.replies``. Any
+It answers ``auth.test``, ``chat.postMessage``, ``chat.update``, ``conversations.history`` and
+``conversations.replies``. Any
 other method, or an argument of these it doesn't know, raises ``NotImplementedError`` rather
 than being guessed or ignored, and is kept in ``unanswered``, which a test asserts is empty in
 case the application caught the error.
@@ -38,6 +39,8 @@ DEFAULT_AUTHOR = "U0TEAMMATE"
 #: Slack's page size for a history or a thread when the call names none, and the most it allows.
 DEFAULT_LIMIT = 100
 MAX_LIMIT = 999
+#: The longest text ``chat.update`` takes, by its ``msg_too_long`` error; a post takes more.
+MAX_UPDATE_CHARACTERS = 4_000
 _API = "/api/"
 _POST_ARGUMENTS = frozenset(
     {
@@ -51,6 +54,7 @@ _POST_ARGUMENTS = frozenset(
         "metadata",
     }
 )
+_UPDATE_ARGUMENTS = frozenset({"channel", "ts", "text", "blocks", "metadata"})
 _READ_ARGUMENTS = frozenset(
     {"channel", "limit", "cursor", "oldest", "latest", "inclusive", "include_all_metadata"}
 )
@@ -408,6 +412,47 @@ def _post_message(fake: FakeSlack, call: Call, arguments: Mapping[str, Any]) -> 
     return _ok(channel=channel.id, ts=message["ts"], message=message)
 
 
+def _auth_test(fake: FakeSlack, call: Call, arguments: Mapping[str, Any]) -> ConnectionResponse:
+    """Who the slot posts as: the fake's bot and its user."""
+
+    return _ok(user_id=fake.user_id, bot_id=fake.bot_id)
+
+
+def _update(fake: FakeSlack, call: Call, arguments: Mapping[str, Any]) -> ConnectionResponse:
+    """Edit a message the fake's bot posted, as Slack documents ``chat.update``: a ``text``
+    without ``blocks`` removes the message's blocks, and ``metadata`` left out is kept (an empty
+    object removes it)."""
+
+    channel = fake._resolve(arguments.get("channel"), names=False)
+    if channel is None:
+        return _refused("channel_not_found")
+    ts = arguments.get("ts")
+    message = channel.message(ts) if isinstance(ts, str) else None
+    if message is None:
+        return _refused("message_not_found")
+    if message.get("bot_id") != fake.bot_id:
+        return _refused("cant_update_message")
+    text, blocks, metadata = (arguments.get(name) for name in ("text", "blocks", "metadata"))
+    if text is None and blocks is not None:
+        raise fake.unanswerable(
+            call, "FakeSlack edits blocks with their text; Slack doesn't say what it keeps without."
+        )
+    if not isinstance(text, str) or not (text.strip() or blocks):
+        return _refused("no_text")
+    if len(text) > MAX_UPDATE_CHARACTERS:
+        return _refused("msg_too_long")
+    message["text"] = text
+    if blocks:
+        message["blocks"] = copy.deepcopy(blocks)
+    else:
+        message.pop("blocks", None)
+    if metadata:
+        message["metadata"] = copy.deepcopy(metadata)
+    elif metadata is not None:
+        message.pop("metadata", None)
+    return _ok(channel=channel.id, ts=ts, text=text, message=message)
+
+
 def _history(fake: FakeSlack, call: Call, arguments: Mapping[str, Any]) -> ConnectionResponse:
     channel = fake._resolve(arguments.get("channel"), names=False)
     if channel is None:
@@ -504,7 +549,9 @@ def _cursor_ts(cursor: Any) -> Decimal | None:
 
 _Handler = Callable[[FakeSlack, Call, Mapping[str, Any]], ConnectionResponse]
 _METHODS: dict[str, tuple[frozenset[str], _Handler]] = {
+    "auth.test": (frozenset(), _auth_test),
     "chat.postMessage": (_POST_ARGUMENTS, _post_message),
+    "chat.update": (_UPDATE_ARGUMENTS, _update),
     "conversations.history": (_READ_ARGUMENTS, _history),
     "conversations.replies": (_READ_ARGUMENTS | {"ts"}, _replies),
 }
