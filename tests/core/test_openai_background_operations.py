@@ -946,8 +946,11 @@ async def test_openai_background_real_cancellation_during_deadline_cleanup_wins(
     task = asyncio.create_task(
         adapter.start(ProviderOperationStartRequest(request=_request(), idempotency_key="start-id"))
     )
-    await asyncio.wait_for(close_started.wait(), timeout=10)
-    task.cancel("caller cancellation during stream cleanup")
+    # Not wait_for: on Python 3.11 it wakes two loop turns after the event, when the
+    # bounded cleanup handoff has already returned the deadline error.
+    async with asyncio.timeout(10):
+        await close_started.wait()
+    assert task.cancel("caller cancellation during stream cleanup")
 
     with pytest.raises(asyncio.CancelledError):
         await task

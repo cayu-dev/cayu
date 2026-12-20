@@ -160,6 +160,9 @@ def test_only_delivered_cancellation_with_cleanup_failures_is_the_callers() -> N
         # Not delivered: a child's own cancellation inside a failure.
         assert grouped_caller_cancellation(group(cancellation, cleanup)) is None
         task.cancel()
+        # Receive the request; before Python 3.13 uncancel() would leave it pending.
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.sleep(0)
         try:
             assert grouped_caller_cancellation(cancellation) is None
             assert grouped_caller_cancellation(group(cancellation, cleanup)) is cancellation

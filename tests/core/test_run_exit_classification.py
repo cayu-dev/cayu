@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
 import pytest
 
@@ -11,12 +12,24 @@ from cayu.runtime._session_finalization import _mark_interaction_transition_run_
 from cayu.sessions.authority import SessionRunFenced
 
 
+async def _receive_own_cancellation() -> None:
+    """Take the delivery of requests this task made on itself; their count stays.
+
+    Before Python 3.13 ``uncancel()`` leaves an undelivered request pending, and the task
+    would end cancelled instead of returning.
+    """
+
+    with contextlib.suppress(asyncio.CancelledError):
+        await asyncio.sleep(0)
+
+
 def _classify_in_task(error: BaseException | None, *, cancel_requests: int, baseline: int = 0):
     async def scenario():
         task = asyncio.current_task()
         assert task is not None
         for _ in range(cancel_requests):
             task.cancel()
+        await _receive_own_cancellation()
         try:
             return classify_run_exit(error, cancellation_baseline=baseline)
         finally:
@@ -80,6 +93,7 @@ def test_delivered_cancellation_respects_the_baseline():
         group = BaseExceptionGroup("g", [asyncio.CancelledError()])
         assert delivered_cancellation(group, cancellation_baseline=0) is None
         task.cancel()
+        await _receive_own_cancellation()
         try:
             assert delivered_cancellation(group, cancellation_baseline=0) is group.exceptions[0]
             assert delivered_cancellation(group, cancellation_baseline=1) is None
