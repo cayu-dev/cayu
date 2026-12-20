@@ -126,6 +126,20 @@ class _ExecutingIsolatedProbeRunner(Runner):
         )
 
 
+class _EnterThenLockProbeRunner(_ExecutingIsolatedProbeRunner):
+    """Enter the directory first, as a launcher does before it drops privileges."""
+
+    def __init__(self, workspace: Path, locked: Path) -> None:
+        super().__init__(workspace)
+        self._locked = locked
+
+    async def exec(self, command: ExecCommand, **options) -> ExecResult:
+        enter_then_lock = ExecCommand.process(
+            "sh", "-c", 'chmod 0 "$0" && exec "$@"', str(self._locked), *command.argv
+        )
+        return await super().exec(enter_then_lock, **options)
+
+
 class _RedactingLocalProbeRunner(Runner):
     isolation = "test"
 
@@ -1064,7 +1078,8 @@ def test_isolated_probe_checks_the_actual_guest_working_directory_auth_path() ->
     )
 
     script = runner.calls[0]["command"].argv[-1]
-    assert "pathlib.Path.cwd()/'.cayu'/'auth.json'" in script
+    assert "here=pathlib.Path('.')" in script
+    assert "workspace=here/'.cayu'/'auth.json'" in script
     assert "os.walk(root" in script
     assert "read_bytes" not in script
     assert "read_text" not in script
@@ -1203,6 +1218,131 @@ def test_isolated_probe_fails_closed_for_a_missing_configured_search_root(
                 guest_auth_search_paths={
                     "missing_mounted_workspace": str(tmp_path / "does-not-exist"),
                 },
+            )
+        )
+
+
+def test_isolated_probe_treats_a_path_the_guest_cannot_reach_as_absent(tmp_path: Path) -> None:
+    guest = tmp_path / "guest"
+    locked = tmp_path / "locked"
+    guest.mkdir()
+    locked.mkdir()
+
+    def verify(**options):
+        return asyncio.run(
+            verify_provider_credential_isolation(
+                _ExecutingIsolatedProbeRunner(tmp_path),
+                adapter="executing_unreachable_path_probe",
+                scope="isolated_guest",
+                provider_canaries=_canaries(),
+                operational_env={
+                    "HOME": str(guest),
+                    "CAYU_HOME": str(locked / "home"),
+                    "VISIBLE": "positive-control-0123456789",
+                },
+                guest_cwd="guest",
+                **options,
+            )
+        )
+
+    locked.chmod(0)
+    try:
+        assert verify().status == "verified"
+        # A root the caller declared is a claim about coverage, so it must be reachable.
+        with pytest.raises(RuntimeError, match="auth path scan was incomplete"):
+            verify(guest_auth_search_paths={"locked_root": str(locked / "root")})
+    finally:
+        locked.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    ("directory", "store"),
+    [("job", ".cayu/auth.json"), ("job", "nested/auth.json"), (".aws", "credentials")],
+)
+def test_isolated_probe_finds_a_store_in_a_working_directory_below_a_locked_one(
+    tmp_path: Path, directory: str, store: str
+) -> None:
+    guest = tmp_path / "guest"
+    locked = tmp_path / "locked"
+    auth_store = locked / directory / store
+    guest.mkdir()
+    auth_store.parent.mkdir(parents=True)
+    auth_store.write_text("working-directory-auth-canary-0123456789")
+
+    try:
+        with pytest.raises(RuntimeError, match="unexpected guest auth path"):
+            asyncio.run(
+                verify_provider_credential_isolation(
+                    _EnterThenLockProbeRunner(tmp_path, locked),
+                    adapter="executing_entered_directory_probe",
+                    scope="isolated_guest",
+                    provider_canaries=_canaries(),
+                    operational_env={
+                        "HOME": str(guest),
+                        "VISIBLE": "positive-control-0123456789",
+                    },
+                    guest_cwd=f"locked/{directory}",
+                )
+            )
+    finally:
+        locked.chmod(0o700)
+
+
+def test_isolated_probe_follows_links_in_a_working_directory_below_a_locked_one(
+    tmp_path: Path,
+) -> None:
+    guest = tmp_path / "guest"
+    locked = tmp_path / "locked"
+    library = locked / "job" / "lib"
+    guest.mkdir()
+    library.mkdir(parents=True)
+    (locked / "job" / "lib64").symlink_to("lib", target_is_directory=True)
+
+    def verify():
+        return asyncio.run(
+            verify_provider_credential_isolation(
+                _EnterThenLockProbeRunner(tmp_path, locked),
+                adapter="executing_entered_link_probe",
+                scope="isolated_guest",
+                provider_canaries=_canaries(),
+                operational_env={
+                    "HOME": str(guest),
+                    "VISIBLE": "positive-control-0123456789",
+                },
+                guest_cwd="locked/job",
+            )
+        )
+
+    try:
+        assert verify().status == "verified"
+        locked.chmod(0o700)
+        (library / "auth.json").write_text("linked-auth-canary-0123456789")
+        with pytest.raises(RuntimeError, match="unexpected guest auth path"):
+            verify()
+    finally:
+        locked.chmod(0o700)
+
+
+def test_isolated_probe_finds_a_store_linked_to_the_working_directory(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    (home / "project").mkdir(parents=True)
+    work.mkdir()
+    (work / "credentials").write_text("linked-cloud-auth-canary-0123456789")
+    (home / "project" / ".aws").symlink_to(work, target_is_directory=True)
+
+    with pytest.raises(RuntimeError, match="unexpected guest auth path"):
+        asyncio.run(
+            verify_provider_credential_isolation(
+                _ExecutingIsolatedProbeRunner(tmp_path),
+                adapter="executing_linked_store_probe",
+                scope="isolated_guest",
+                provider_canaries=_canaries(),
+                operational_env={
+                    "HOME": str(home),
+                    "VISIBLE": "positive-control-0123456789",
+                },
+                guest_cwd="work",
             )
         )
 

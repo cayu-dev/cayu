@@ -430,6 +430,13 @@ fails closed when its bounded filesystem scan is incomplete; use declared,
 focused guest auth-search roots rather than scanning a populated dependency
 tree.
 
+The probe checks what the guest's own user can reach. A well-known path inside a
+directory that user cannot enter, such as `/root` for a non-root guest, counts as
+absent, whatever Python version the guest has. The working directory is checked the
+way the guest reaches it, even below such a directory. A search root you declare must be
+reachable, or the scan is incomplete and verification fails. If the guest can gain
+another user's access, for example through `sudo`, also run the probe as that user.
+
 ## Registration
 
 A runner attaches to an `Environment` (which validates
