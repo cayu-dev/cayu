@@ -329,6 +329,7 @@ def check_project(
     """Check a production project, retaining source-only reports when it cannot load."""
 
     from cayu.cli._check_keys import lent_memory_evidence_key
+    from cayu.cli._knowledge_check_triggers import knowledge_check_trigger_findings
     from cayu.cli._local_alias_keys import keyring_required_diagnostic
     from cayu.cli.project_control_plane import (
         build_project_control_plane_context,
@@ -407,6 +408,7 @@ def check_project(
             key_findings = _key_findings(
                 project.root, app, lent_memory_key=lent_memory_key, deploy=deploy_only
             )
+            key_findings += knowledge_check_trigger_findings(project.root, app)
             check_evidence = ProjectControlPlaneCheckEvidence(
                 project_identity_configured=(control_plane_context.project_identity_configured),
                 eval_store_configured=control_plane_context.eval_store_configured,

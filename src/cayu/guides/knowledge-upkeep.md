@@ -232,6 +232,9 @@ of its own.
 
 ## When checks run
 
+A check needs at least one of the three triggers below. `cayu check` warns about a
+registered check that has none (`KNOWLEDGE_CHECK_NO_TRIGGER`).
+
 **At use.** Once a check is registered, it runs on the exact revisions about to be shown,
 on every path that shows kept knowledge, before the model sees them. Each check is bounded
 by a timeout and each result by a deadline. A plain check runs on every use, so a changed

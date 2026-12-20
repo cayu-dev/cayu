@@ -593,6 +593,27 @@ covers concrete environments and factories that report
 an app with no environment, is reported too. Cayu logs the same warning when
 the agent is registered and its environment is already registered.
 
+## knowledge-check-no-trigger
+
+`KNOWLEDGE_CHECK_NO_TRIGGER` means a check is registered on `app.knowledge_checks`
+but nothing found in the project runs it, so the entries it applies to stay
+unchecked. A plain check runs at use unless its registry has `at_use=False`; one
+built with `agent_knowledge_check` runs at use only when `at_use=` says who pays.
+Give it any one of three triggers:
+
+- at use: `agent_knowledge_check(at_use="budget")` or `at_use="session"`, or, for a
+  registry that turned it off, drop `KnowledgeChecks(at_use=False)`;
+- on a schedule: `knowledge_check_producer` in a `KnowledgeFlagMaintenance`
+  worker declared in `[tool.cayu.workers]`;
+- on a change: call `recheck_knowledge_on_change` where your application learns
+  that a source changed.
+
+`cayu guide knowledge-upkeep#when-checks-run` has the code for each. The last two
+are looked for in the project's source without running it, so the warning isn't
+given when a file can't be read, when a declared worker isn't a function the project
+defines, or when any code names one of those functions or runs `cayu knowledge changed`. It is a
+warning because a person can still report a change with that command.
+
 ## tool-proposal-only-exposed
 
 `TOOL_PROPOSAL_ONLY_EXPOSED` means a tool registered with
