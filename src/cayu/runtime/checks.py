@@ -15,6 +15,7 @@ from cayu.runtime.service_manifest import (
     RuntimeStoreDurability,
     ServiceMode,
 )
+from cayu.tools._terminal_bounds import UNBOUNDED_TOOL_ADVICE
 from cayu.tools.gateway import tool_input_schema_supported
 from cayu.tools.policy import ANY_TAINT_LABEL
 
@@ -571,13 +572,13 @@ def check_manifest(
                         message=(
                             f"Tool '{tool.name}' declares no max_terminal_payload_bytes, so "
                             "every call reserves the largest terminal result Cayu can store "
-                            "(1,984 KiB) from the terminal publication capacity shared by "
+                            "from the terminal publication capacity shared by "
                             "every session in the process."
                         ),
                         hint=(
                             "Declare ToolSpec(max_terminal_payload_bytes=...) as the largest "
-                            "result the tool returns, at most 1,984 KiB. A bound below 64 KiB "
-                            "reserves 64 KiB."
+                            "result the tool returns. A bound below 64 KiB reserves 64 KiB. "
+                            + UNBOUNDED_TOOL_ADVICE
                         ),
                         tags=("authoring", "deploy"),
                         parameters={"agent": agent.name, "tool": tool.name},

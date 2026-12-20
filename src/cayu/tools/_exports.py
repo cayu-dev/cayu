@@ -384,6 +384,10 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "ToolPolicyRouter": ("cayu.tools.policy_router", "ToolPolicyRouter"),
     "ToolResult": ("cayu.tools.base", "ToolResult"),
     "fit_items": ("cayu.tools._terminal_bounds", "fit_items"),
+    "MAX_TOOL_TERMINAL_PAYLOAD_BYTES": (
+        "cayu.tools._terminal_bounds",
+        "MAX_TOOL_TERMINAL_PAYLOAD_BYTES",
+    ),
     "terminal_payload_limit": ("cayu.tools._terminal_bounds", "terminal_payload_limit"),
     "tool_result_payload_bytes": ("cayu.tools._terminal_bounds", "tool_result_payload_bytes"),
     "ToolResultProjection": ("cayu.tools.result_projection", "ToolResultProjection"),
@@ -761,6 +765,7 @@ PUBLIC_NAMES = [
     "resolve_tool_exposure",
     "revoke_shared_artifact_grant",
     "taint_labels_from_metadata",
+    "MAX_TOOL_TERMINAL_PAYLOAD_BYTES",
     "terminal_payload_limit",
     "tool_result_payload_bytes",
     "fit_items",

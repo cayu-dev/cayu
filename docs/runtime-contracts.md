@@ -4135,6 +4135,11 @@ leaves the 4 KiB the runtime keeps for redaction placeholders free. With
 `records=`, one JSON value per item, it lists the kept items' records under
 `structured[records_field]`. `SaveItemsTool` builds its refusals this way.
 
+`cayu.tools.MAX_TOOL_TERMINAL_PAYLOAD_BYTES` is that ceiling as a declaration: a
+tool whose result can be as large as Cayu stores names it in its `ToolSpec`. It
+reserves what declaring nothing reserves, and `cayu check` accepts it in a class
+body.
+
 Every built-in tool declares a bound and keeps its results inside it, except
 `subagent` with a foreground child, which declares none unless the application
 sets one; see

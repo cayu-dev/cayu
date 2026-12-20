@@ -571,6 +571,11 @@ reserves 64 KiB. A result larger than the declaration fails as
 caps inside it. Cayu also logs a warning when the tool is registered. Built-in
 tools and MCP tools are not reported.
 
+A tool whose result really can be as large as Cayu stores declares
+`cayu.tools.MAX_TOOL_TERMINAL_PAYLOAD_BYTES` instead of a copied number. That
+reserves the same as no declaration, so it answers this finding honestly but
+frees no capacity; see `cayu guide tool-effects`.
+
 ## tool-knowledge-store-unavailable
 
 `TOOL_KNOWLEDGE_STORE_UNAVAILABLE` means an agent has `list_knowledge`,

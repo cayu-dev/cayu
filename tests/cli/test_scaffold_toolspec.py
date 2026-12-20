@@ -167,3 +167,83 @@ def test_shipped_domain_tool_declaration(tmp_path):
         node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom, ast.ClassDef))
     ]
     assert check(tmp_path, ast.unparse(tree)) == ()
+
+
+@pytest.mark.parametrize(
+    "imports, value",
+    [
+        (
+            "from cayu.tools import MAX_TOOL_TERMINAL_PAYLOAD_BYTES",
+            "MAX_TOOL_TERMINAL_PAYLOAD_BYTES",
+        ),
+        ("from cayu.tools import MAX_TOOL_TERMINAL_PAYLOAD_BYTES as LARGEST", "LARGEST"),
+        ("import cayu.tools as tools", "tools.MAX_TOOL_TERMINAL_PAYLOAD_BYTES"),
+        ("from cayu import tools", "tools.MAX_TOOL_TERMINAL_PAYLOAD_BYTES"),
+        ("import cayu.tools", "cayu.tools.MAX_TOOL_TERMINAL_PAYLOAD_BYTES"),
+    ],
+)
+@pytest.mark.parametrize("placement", ["module", "class"])
+def test_largest_terminal_payload_is_declared_by_name(tmp_path, imports, value, placement):
+    declaration = f'spec = ToolSpec(name="example", max_terminal_payload_bytes={value})\n'
+    if placement == "class":
+        declaration = "class Example(Tool):\n    " + declaration
+    assert check(tmp_path, f"from cayu import Tool, ToolSpec\n{imports}\n{declaration}") == ()
+
+
+@pytest.mark.parametrize(
+    "prefix, shadow",
+    [
+        ("from other import MAX_TOOL_TERMINAL_PAYLOAD_BYTES", "pass"),
+        (
+            "from cayu.tools import MAX_TOOL_TERMINAL_PAYLOAD_BYTES\n"
+            "MAX_TOOL_TERMINAL_PAYLOAD_BYTES = object()",
+            "pass",
+        ),
+        (
+            "from cayu.tools import MAX_TOOL_TERMINAL_PAYLOAD_BYTES",
+            "MAX_TOOL_TERMINAL_PAYLOAD_BYTES = object",
+        ),
+    ],
+)
+def test_a_shadowed_largest_terminal_payload_fails_closed(tmp_path, prefix, shadow):
+    assert check(
+        tmp_path,
+        f"""from cayu import Tool, ToolSpec
+{prefix}
+class Example(Tool):
+    {shadow}
+    spec = ToolSpec(name="example", max_terminal_payload_bytes=MAX_TOOL_TERMINAL_PAYLOAD_BYTES)
+""",
+    )
+
+
+@pytest.mark.parametrize(
+    "prefix, value",
+    [
+        ("import cayu.tools\ncayu = object()", "cayu.tools.MAX_TOOL_TERMINAL_PAYLOAD_BYTES"),
+        ("from cayu import tools\ntools = object()", "tools.MAX_TOOL_TERMINAL_PAYLOAD_BYTES"),
+        ("import other.tools", "other.tools.MAX_TOOL_TERMINAL_PAYLOAD_BYTES"),
+        ("from other import tools", "tools.MAX_TOOL_TERMINAL_PAYLOAD_BYTES"),
+        ("import cayu.tools", "cayu.other.MAX_TOOL_TERMINAL_PAYLOAD_BYTES"),
+        ("import cayu.tools", "cayu.tools.OTHER"),
+        # Importing only the root package does not make cayu.tools available.
+        ("import cayu as runtime", "runtime.tools.MAX_TOOL_TERMINAL_PAYLOAD_BYTES"),
+    ],
+)
+def test_an_unproven_module_path_to_the_largest_payload_fails_closed(tmp_path, prefix, value):
+    assert check(
+        tmp_path,
+        f"from cayu import ToolSpec\n{prefix}\n"
+        f'spec = ToolSpec(name="example", max_terminal_payload_bytes={value})\n',
+    )
+
+
+def test_a_project_module_named_cayu_does_not_prove_the_largest_payload(tmp_path):
+    (tmp_path / "cayu").mkdir()
+    (tmp_path / "cayu" / "tools.py").write_text("MAX_TOOL_TERMINAL_PAYLOAD_BYTES = 1\n")
+    assert check(
+        tmp_path,
+        "import cayu.tools\nfrom cayu import ToolSpec\n"
+        'spec = ToolSpec(name="example", '
+        "max_terminal_payload_bytes=cayu.tools.MAX_TOOL_TERMINAL_PAYLOAD_BYTES)\n",
+    )

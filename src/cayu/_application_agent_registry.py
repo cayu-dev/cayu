@@ -75,7 +75,7 @@ from cayu.sessions.fork_overlays import (
 from cayu.sessions.records import Session
 from cayu.sessions.store import SessionStore
 from cayu.tools._terminal_bounds import (
-    MAX_TOOL_TERMINAL_PAYLOAD_BYTES,
+    UNBOUNDED_TOOL_ADVICE,
     application_tool_declares_no_bound,
 )
 from cayu.tools.base import Tool, ToolEffect
@@ -701,13 +701,11 @@ class ApplicationAgentRegistry:
         self._unbounded_tools_reported.add(registered_tool.name)
         logger.warning(
             "Tool %s declares no max_terminal_payload_bytes, so every call reserves the "
-            "largest terminal result Cayu can store (%d bytes) from the terminal "
+            "largest terminal result Cayu can store from the terminal "
             "publication capacity shared by every session in this process. Declare "
             "ToolSpec(max_terminal_payload_bytes=...) as the largest result the tool "
-            "returns, at most %d bytes.",
+            "returns. " + UNBOUNDED_TOOL_ADVICE,
             registered_tool.name,
-            MAX_TOOL_TERMINAL_PAYLOAD_BYTES,
-            MAX_TOOL_TERMINAL_PAYLOAD_BYTES,
         )
 
     async def refresh_mcp_toolset(

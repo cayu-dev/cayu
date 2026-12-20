@@ -4274,6 +4274,40 @@ def _identity_call_is_inert(
     )
 
 
+def _names_largest_terminal_payload(
+    value: ast.expr,
+    imports: Mapping[str, tuple[str, str | None]],
+    rebound: frozenset[str],
+    root: Path,
+) -> bool:
+    """Whether ``value`` is Cayu's own integer for "as large as Cayu stores".
+
+    Every ordinary spelling counts: the imported name, ``tools.NAME`` after
+    ``import cayu.tools as tools`` or ``from cayu import tools``, and
+    ``cayu.tools.NAME`` after ``import cayu.tools``.
+    """
+
+    name = "MAX_TOOL_TERMINAL_PAYLOAD_BYTES"
+    if _trusted_symbol(value, imports, rebound, root) == ("cayu.tools", name):
+        return True
+    if not isinstance(value, ast.Attribute) or value.attr != name:
+        return False
+    package = value.value
+    if isinstance(package, ast.Name):
+        return _trusted_symbol(package, imports, rebound, root) == ("cayu", "tools")
+    if (
+        not isinstance(package, ast.Attribute)
+        or package.attr != "tools"
+        or not isinstance(package.value, ast.Name)
+        or package.value.id != "cayu"
+        or "cayu" in rebound
+    ):
+        return False
+    # ``import cayu.tools`` binds the name ``cayu`` and is recorded by its full path.
+    binding = imports.get("cayu")
+    return binding == ("cayu.tools", None) and not _import_binding_is_project_local(root, binding)
+
+
 def _toolspec_metadata_is_inert(
     value: ast.expr,
     imports: Mapping[str, tuple[str, str | None]],
@@ -4292,6 +4326,8 @@ def _toolspec_metadata_is_inert(
         return _toolspec_metadata_is_inert(item, imports, rebound, root, proofs, identities)
 
     if isinstance(value, ast.Constant):
+        return True
+    if _names_largest_terminal_payload(value, imports, rebound, root):
         return True
     if isinstance(value, ast.Name):
         if value.id in identities:

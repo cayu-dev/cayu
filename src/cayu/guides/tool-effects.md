@@ -655,6 +655,27 @@ that fits, says how many it left out, and adds `items_omitted` to `structured`;
 `tool_result_payload_bytes(result)` measures a result the way the runtime does.
 Do not truncate results by a character count of your own.
 
+Declare the largest result the tool really returns. When that is as large as Cayu
+stores, such as a file read from a repository, declare it by name:
+
+```python
+from cayu import Tool, ToolEffect, ToolSpec
+from cayu.tools import MAX_TOOL_TERMINAL_PAYLOAD_BYTES
+
+
+class ReadSourceFile(Tool):
+    spec = ToolSpec(
+        name="read_source_file",
+        description="Read one file from the repository.",
+        effect=ToolEffect.NONE,
+        max_terminal_payload_bytes=MAX_TOOL_TERMINAL_PAYLOAD_BYTES,
+    )
+```
+
+Every call then reserves exactly what a tool without a declaration reserves, so
+naming the maximum only to silence the registration warning gains nothing: rounds
+wait for capacity as before.
+
 ## Keep other controls separate
 
 `ToolEffect` does not authorize execution. Authorization and approval belong in

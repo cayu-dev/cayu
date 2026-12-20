@@ -287,7 +287,32 @@ def test_registration_warns_once_per_undeclared_application_tool(caplog):
     assert "Tool slow_report declares no max_terminal_payload_bytes" in messages[0]
     assert "every call reserves the largest terminal result" in messages[0]
     assert "ToolSpec(max_terminal_payload_bytes=...)" in messages[0]
-    assert "at most 2031616 bytes" in messages[0]
+    assert "cayu.tools.MAX_TOOL_TERMINAL_PAYLOAD_BYTES" in messages[0]
+    assert "cayu.tools.terminal_payload_limit" in messages[0]
+    # A printed figure gets copied into applications.
+    assert not any(character.isdigit() for character in messages[0])
+
+
+def test_declaring_the_largest_result_by_name_is_not_reported(caplog):
+    from cayu.runtime.checks import check_manifest
+    from cayu.tools import MAX_TOOL_TERMINAL_PAYLOAD_BYTES, terminal_payload_limit
+
+    tool = _UnboundedTool(asyncio.Event())
+    tool.spec = tool.spec.model_copy(
+        update={"max_terminal_payload_bytes": MAX_TOOL_TERMINAL_PAYLOAD_BYTES}
+    )
+    app = CayuApp(session_store=InMemorySessionStore(), enable_logging=False)
+    with caplog.at_level(logging.WARNING, logger=_REGISTRY_LOGGER):
+        app.register_agent(AgentSpec(name="first", model="scripted-model"), tools=[tool])
+
+    assert not caplog.records
+    assert not [
+        item
+        for item in check_manifest(app.describe()).diagnostics
+        if item.code == "TOOL_TERMINAL_PAYLOAD_UNBOUNDED"
+    ]
+    # It reserves what no declaration reserves.
+    assert terminal_payload_limit(None) == MAX_TOOL_TERMINAL_PAYLOAD_BYTES
 
 
 def test_application_config_sizes_the_staged_capacity_domain():

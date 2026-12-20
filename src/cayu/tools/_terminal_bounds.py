@@ -37,7 +37,16 @@ MIB = 1024 * KIB
 MIN_TOOL_TERMINAL_PAYLOAD_BYTES = MIN_ENFORCED_TERMINAL_PAYLOAD_BYTES
 # The terminal event carries the whole result beside up to 64 KiB of runtime
 # envelope, and Cayu stores no event larger than the durable event limit.
+# Public, so a tool whose result really can be that large declares it by name.
 MAX_TOOL_TERMINAL_PAYLOAD_BYTES = DURABLE_EVENT_LIMITS.max_bytes - 64 * KIB
+
+# What the registration warning and ``cayu check`` add for a tool without a bound.
+UNBOUNDED_TOOL_ADVICE = (
+    "If its result really can be as large as Cayu stores, declare "
+    "cayu.tools.MAX_TOOL_TERMINAL_PAYLOAD_BYTES, which reserves the same as declaring "
+    "nothing. In-process tools can read ctx.max_terminal_payload_bytes. To compute the "
+    "bound from a declaration, use cayu.tools.terminal_payload_limit(...)."
+)
 
 # Defaults. Tools that return file text, command output, diffs or child results
 # use the larger one; tools that return short records use the smaller one.
