@@ -17995,6 +17995,10 @@ headers = sign_aws_request(credential, "POST", url, headers, body, datetime.now(
 response = await client.post(url, headers=headers, content=body)
 ```
 
+A credential with a part that isn't printable ASCII (a key pasted with a non-breaking
+space, say) raises `ValueError` naming the part, never its value, before anything is
+signed. An `aws_sigv4` egress credential gets the same check.
+
 ## Credential Proxy
 
 `Vault` resolves `SecretRef` values. `CredentialProxy` is the runtime boundary

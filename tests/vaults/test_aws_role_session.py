@@ -517,6 +517,30 @@ def test_sign_aws_request_refuses_an_unreadable_credential_without_echo() -> Non
     assert "fake-secret-not-json" not in str(caught.value)
 
 
+@pytest.mark.parametrize("part", ["access_key_id", "secret_access_key", "session_token"])
+@pytest.mark.parametrize("unprintable", ["\u00a0", "\n", " ", "\x7f"])
+def test_sign_aws_request_refuses_an_unprintable_part_by_name(part: str, unprintable: str) -> None:
+    parts = {
+        "access_key_id": "fake-key-id",
+        "secret_access_key": "fake-secret",
+        "session_token": "fake-token",
+    }
+    parts[part] += unprintable
+    credential = ResolvedSecret(name="audit", value=SecretStr(json.dumps(parts)))
+    with pytest.raises(ValueError, match=f"{part} has characters outside printable ASCII") as error:
+        sign_aws_request(
+            credential,
+            "GET",
+            "https://ec2.us-east-1.amazonaws.com/",
+            {},
+            b"",
+            _START,
+            region="us-east-1",
+            service="ec2",
+        )
+    _assert_no_value(error.value, tuple(value.strip() for value in parts.values()))
+
+
 @pytest.mark.parametrize("bad_key_id", ["fake\u2013key-id", "fake-key-id\n", "fake key id"])
 def test_a_malformed_base_key_fails_closed_and_keeps_a_valid_session(bad_key_id: str) -> None:
     clock = _Clock()

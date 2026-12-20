@@ -57,7 +57,6 @@ _SOURCE_IDENTITY = re.compile(r"[\w+=,.@-]{2,256}", re.ASCII)
 _EXTERNAL_ID = re.compile(r"[\w+=,.@:/-]{2,1224}", re.ASCII)
 _REGION = re.compile(r"[a-z0-9-]+")
 _HOST = re.compile(r"[A-Za-z0-9.-]+(:[0-9]+)?")
-_KEY_TEXT = re.compile(r"[!-~]+")
 _ERROR_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.]*")
 
 
@@ -261,11 +260,12 @@ class AwsRoleSessionVault(Vault):
             )
         except Exception as error:
             return f"base key for {session_name} not resolved ({type(error).__name__})"
-        # AWS access keys are printable ASCII. Anything else (a pasted non-breaking
-        # space, a trailing newline) would end up in a header a client can't send,
-        # and its error would carry the header.
-        if not all(_KEY_TEXT.fullmatch(part) for part in credential.secret_values()):
-            return f"base key for {session_name} has characters outside printable ASCII"
+        unprintable = credential.unprintable_part()
+        if unprintable is not None:
+            return (
+                f"base key for {session_name} has characters outside printable ASCII "
+                f"in its {unprintable}"
+            )
         return credential
 
     def _target(self, name: str) -> tuple[str, AwsRoleSession]:
@@ -304,6 +304,10 @@ def sign_aws_request(
     sent (path and query percent-encoded). The returned headers replace
     ``Authorization``, ``Host``, ``X-Amz-Date`` and ``X-Amz-Security-Token`` and
     sign every header given except the hop-by-hop ones; send them unchanged.
+
+    A credential that can't be read, or with a part that isn't printable ASCII
+    (a key pasted with a non-breaking space, say), raises ``ValueError``, which
+    names the part and never its value.
     """
 
     if type(credential) is not ResolvedSecret:

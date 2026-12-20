@@ -72,6 +72,7 @@ _STREAMING_REFUSAL = (
 )
 _SCOPE_PART = re.compile(r"[a-z0-9-]+")
 _CREDENTIAL_FIELDS = frozenset({"access_key_id", "secret_access_key", "session_token"})
+_PRINTABLE_ASCII = re.compile(r"[!-~]+")
 
 
 @dataclass(frozen=True)
@@ -96,6 +97,20 @@ class AwsCredential:
 
         parts = (self.access_key_id, self.secret_access_key)
         return parts if self.session_token is None else (*parts, self.session_token)
+
+    def unprintable_part(self) -> str | None:
+        """The name of the first part that isn't printable ASCII, or ``None``.
+
+        AWS credentials are printable ASCII. Anything else (a pasted non-breaking
+        space, a trailing newline) would end up in a header a client can't send,
+        and its error would carry the header.
+        """
+
+        for name in ("access_key_id", "secret_access_key", "session_token"):
+            value = getattr(self, name)
+            if value is not None and not _PRINTABLE_ASCII.fullmatch(value):
+                return name
+        return None
 
 
 def credential_value(credential: AwsCredential) -> str:
@@ -125,11 +140,15 @@ def parse_credential_value(value: str) -> AwsCredential:
         raise ValueError(
             "AWS credential value may only have access_key_id, secret_access_key and session_token."
         )
-    return AwsCredential(
+    credential = AwsCredential(
         access_key_id=parsed.get("access_key_id"),
         secret_access_key=parsed.get("secret_access_key"),
         session_token=parsed.get("session_token"),
     )
+    unprintable = credential.unprintable_part()
+    if unprintable is not None:
+        raise ValueError(f"AWS credential {unprintable} has characters outside printable ASCII.")
+    return credential
 
 
 def sign_request(
