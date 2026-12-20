@@ -1210,6 +1210,13 @@ def validate_command_shape(
         raise ValueError(f"Sandbox command argv must hold 1 to {MAX_COMMAND_ARGV_ITEMS} strings.")
     if any(type(item) is not str or "\0" in item for item in argv):
         raise ValueError("Sandbox command argv must be strings without NUL bytes.")
+    # The broker refuses an empty argument, and fails a command with a blank one in a way
+    # that reads as a lost sandbox.
+    if not all(item.strip() for item in argv):
+        raise ValueError(
+            "Brokered sandboxes don't take empty or blank argv arguments; "
+            "use a shell script for a command that needs one."
+        )
     sizes = [len(item.encode("utf-8")) for item in argv]
     if any(size > MAX_COMMAND_ARGUMENT_BYTES for size in sizes):
         raise ValueError(

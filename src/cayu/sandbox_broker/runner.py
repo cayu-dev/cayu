@@ -275,7 +275,8 @@ class BrokeredSandboxRunner(Runner):
     refused, and output is captured up to 2 MiB per stream as the broker
     encodes it in JSON (fewer raw bytes when the output is full of control characters or
     non-ASCII text). Each argv argument and each env ``NAME=value`` is limited
-    to 131,071 bytes.
+    to 131,071 bytes. The broker takes no empty or blank argv argument, so one is
+    refused before the command is sent; pass it inside ``ExecCommand.bash``.
 
     ``close`` stops lease renewal and destroys the sandbox. If the destroy call
     fails, the sandbox is no longer renewed and the broker destroys it when its

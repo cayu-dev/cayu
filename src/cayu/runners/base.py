@@ -898,7 +898,8 @@ class ExecCommand(_CommandValidationModel):
     `argv` is the default safe process form. `shell` is reserved for explicit
     shell scripts where parsing, expansion, and quoting are intentional.
     The first `argv` entry names the program. Every later one reaches it
-    unchanged, empty strings included.
+    unchanged, empty strings included, except in a brokered sandbox, which
+    refuses empty and blank ones before it runs anything.
     """
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)

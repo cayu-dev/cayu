@@ -1505,13 +1505,23 @@ def test_a_gzip_archive_upload_says_so_and_must_be_gzip(tmp_path: Path) -> None:
     assert put.headers["content-encoding"] == "gzip"
 
 
-def test_a_command_keeps_its_empty_arguments(tmp_path: Path) -> None:
+@pytest.mark.parametrize("argument", ["", " ", "\n"])
+def test_an_empty_or_blank_argument_is_refused_before_it_is_sent(
+    tmp_path: Path, argument: str
+) -> None:
     async def scenario() -> None:
-        runner = await _ready_runner(FakeBroker(tmp_path / "cloud"))
-        result = await runner.exec(
-            ExecCommand.process("/bin/sh", "-c", 'printf "[%s]" "$@"', "sh", "--tools", "", "")
-        )
-        assert (result.exit_code, result.stdout) == (0, "[--tools][][]")
+        broker = FakeBroker(tmp_path / "cloud")
+        runner = await _ready_runner(broker)
+        command = ExecCommand.process("printf", "[%s]", argument)
+        sent = len(broker.requests)
+        with pytest.raises(ValueError, match="empty or blank argv"):
+            runner.preflight_exec(command)
+        with pytest.raises(ValueError, match="empty or blank argv"):
+            await runner.exec(command)
+        assert len(broker.requests) == sent
+        # The refusal costs nothing: the same runner goes on, and a shell script passes one.
+        result = await runner.exec(ExecCommand.bash(f"printf '[%s]' '{argument}' end"))
+        assert (result.exit_code, result.stdout) == (0, f"[{argument}][end]")
         await runner.close()
 
     asyncio.run(scenario())
