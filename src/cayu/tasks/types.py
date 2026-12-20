@@ -5,14 +5,72 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from jsonschema import Draft202012Validator, SchemaError
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
 if TYPE_CHECKING:
     from jsonschema.protocols import Validator
 
-from cayu._validation import copy_durable_json_object, require_durable_clean_nonblank
+    from cayu.tasks.creation import TaskCreate
+
+from cayu._validation import (
+    copy_durable_json_object,
+    require_durable_clean_nonblank,
+    require_nonblank,
+)
+from cayu.tasks._concurrency_keys import ConcurrencyKey
+from cayu.tasks.records import TASK_MAX_RESTARTS_LIMIT
+
+
+class TaskCreationDefaults(BaseModel):
+    """Creation fields every task of a declared type gets (``TaskTypeSpec.creation``).
+
+    Each is optional and means what the same field of ``TaskCreate`` means.
+    ``concurrency_key`` is the whole key, or with ``concurrency_key_input`` its
+    beginning: the value of that top-level input field is appended, so
+    ``concurrency_key="audit-", concurrency_key_input="site"`` gives the input
+    ``{"site": "docs"}`` the key ``audit-docs``. The field must then hold a string or
+    an integer that makes a valid key; other input is refused when the task is
+    created, so make the field required in the type's input schema.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    title: str | None = None
+    concurrency_key: ConcurrencyKey = None
+    concurrency_key_input: str | None = Field(default=None, max_length=256)
+    restartable: StrictBool = False
+    max_restarts: StrictInt | None = Field(default=None, ge=0, le=TASK_MAX_RESTARTS_LIMIT)
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value: str | None) -> str | None:
+        return None if value is None else require_nonblank(value, "title")
+
+    @field_validator("concurrency_key_input")
+    @classmethod
+    def validate_key_input(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return require_durable_clean_nonblank(value, "concurrency_key_input")
+
+    @model_validator(mode="after")
+    def validate_combination(self) -> TaskCreationDefaults:
+        if self.concurrency_key_input is not None and self.concurrency_key is None:
+            raise ValueError("concurrency_key_input requires concurrency_key, the key's beginning.")
+        if self.max_restarts is not None and not self.restartable:
+            raise ValueError("max_restarts requires restartable=True.")
+        return self
 
 
 class TaskTypeSpec(BaseModel):
@@ -24,6 +82,10 @@ class TaskTypeSpec(BaseModel):
     description: str = Field(default="", max_length=4096)
     agent_name: str | None = Field(default=None, max_length=256)
     input_schema: dict[str, Any]
+    #: Left out of JSON when unset, so a declaration without it keeps its identity.
+    creation: TaskCreationDefaults | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("name", "agent_name")
     @classmethod
@@ -64,6 +126,17 @@ def task_input_validator(spec: TaskTypeSpec) -> Validator:
     return Draft202012Validator(spec.input_schema, registry=Registry())
 
 
+def require_declared_task_input(spec: TaskTypeSpec, task_input: dict[str, Any]) -> None:
+    """Raise ``ValueError`` unless ``task_input`` matches the type's schema."""
+
+    try:
+        valid = task_input_validator(spec).is_valid(task_input)
+    except Exception:
+        raise ValueError("Task input schema cannot validate this input.") from None
+    if not valid:
+        raise ValueError("Task input does not match its declared schema.")
+
+
 def copy_task_type(spec: TaskTypeSpec) -> TaskTypeSpec:
     if type(spec) is not TaskTypeSpec:
         raise TypeError("Task type registration requires a TaskTypeSpec.")
@@ -72,4 +145,89 @@ def copy_task_type(spec: TaskTypeSpec) -> TaskTypeSpec:
         description=spec.description,
         agent_name=spec.agent_name,
         input_schema=spec.input_schema,
+        creation=(
+            None
+            if spec.creation is None
+            else TaskCreationDefaults.model_validate(spec.creation.model_dump())
+        ),
     )
+
+
+def declared_concurrency_key(spec: TaskTypeSpec, task_input: dict[str, Any]) -> str | None:
+    """The concurrency key ``spec`` gives a task with ``task_input``, or ``None``.
+
+    Raises ``ValueError`` when the declared input field can't complete the key. The
+    message names the field and never its value.
+    """
+
+    creation = spec.creation
+    if creation is None or creation.concurrency_key is None:
+        return None
+    if creation.concurrency_key_input is None:
+        return creation.concurrency_key
+    value = task_input.get(creation.concurrency_key_input)
+    if type(value) not in (str, int) or value == "":
+        raise ValueError(
+            f"Task input field {creation.concurrency_key_input!r} must be a nonempty string or "
+            "an integer: the task type's concurrency key needs it."
+        )
+    try:
+        # The finished key passes the same validation as a declared one.
+        key = TaskCreationDefaults(concurrency_key=f"{creation.concurrency_key}{value}")
+    except ValidationError:
+        raise ValueError(
+            f"Task input field {creation.concurrency_key_input!r} doesn't make a valid "
+            "concurrency key."
+        ) from None
+    return key.concurrency_key
+
+
+def apply_creation_defaults(
+    request: TaskCreate, spec: TaskTypeSpec, *, graph_member: bool = False
+) -> TaskCreate:
+    """``request`` with the creation fields ``spec`` declares; a title it has is kept.
+
+    The concurrency key comes from ``request.input``, so call this once the input is
+    final. A graph member stays not restartable, since no task of a graph can be.
+    """
+
+    from cayu.tasks.creation import copy_task_create
+
+    creation = spec.creation
+    if creation is None:
+        return request
+    restartable = creation.restartable and not graph_member
+    return copy_task_create(
+        request.model_copy(
+            update={
+                "title": creation.title if request.title is None else request.title,
+                "concurrency_key": declared_concurrency_key(spec, request.input),
+                "restartable": restartable,
+                "max_restarts": creation.max_restarts if restartable else None,
+            }
+        )
+    )
+
+
+def task_create_for(
+    spec: TaskTypeSpec, task_input: dict[str, Any], *, task_id: str | None = None
+) -> TaskCreate:
+    """The ``TaskCreate`` every path makes for a task of type ``spec`` with ``task_input``.
+
+    Use it in the application's own code and for a ``TaskSeries`` template, so those
+    tasks get the same agent, title, concurrency key and restart settings as ones made
+    with ``cayu task create`` or ``POST /api/tasks``. Raises ``ValueError`` when the
+    input doesn't match the type's schema or can't complete its concurrency key.
+    """
+
+    from cayu.tasks.creation import TaskCreate
+
+    spec = copy_task_type(spec)
+    request = TaskCreate(
+        task_id=task_id,
+        type=spec.name,
+        assigned_agent_name=spec.agent_name,
+        input=task_input,
+    )
+    require_declared_task_input(spec, request.input)
+    return apply_creation_defaults(request, spec)

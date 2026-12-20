@@ -825,6 +825,60 @@ use Draft 2020-12 with local references only. Registration copies declarations;
 mutating the caller's schema does not change the catalog. Known secret-bearing
 declarations are rejected, rather than redacted into a different input contract.
 
+A type can also declare the creation fields each of its tasks gets, so a run queued by
+hand has the same ones as a scheduled run:
+
+```python
+from datetime import UTC, datetime
+
+from cayu.tasks import (
+    TaskCreationDefaults,
+    TaskRecurrence,
+    TaskSeries,
+    TaskTypeSpec,
+    task_create_for,
+)
+
+AUDIT = TaskTypeSpec(
+    name="site-audit",
+    input_schema={
+        "type": "object",
+        "properties": {"site": {"enum": ["docs", "shop"]}},
+        "required": ["site"],
+    },
+    creation=TaskCreationDefaults(
+        title="Site audit",
+        concurrency_key="audit-",
+        concurrency_key_input="site",  # {"site": "docs"} runs under the key audit-docs
+        restartable=True,
+        max_restarts=1,
+    ),
+)
+app.register_task_type(AUDIT)
+
+await app.create_task(task_create_for(AUDIT, {"site": "docs"}))  # the application's own code
+series = TaskSeries(
+    series_id="audit-docs",
+    recurrence=TaskRecurrence(cron="0 9 * * *", start_at=datetime.now(UTC)),
+    task=task_create_for(AUDIT, {"site": "docs"}),
+)
+```
+
+Every field is optional. `POST /api/tasks` (`cayu task create`), a graph's nodes and a
+replay apply them on the server; the application's own code and a series template get
+the same request from `task_create_for(spec, input, task_id=...)`, which also checks
+the input against the schema. `concurrency_key` alone is the whole key. With
+`concurrency_key_input` it is the key's beginning, and the value of that top-level
+input field (a string or an integer) follows it. Input whose field is missing or
+doesn't make a valid key is refused (`task_creation_invalid`, or
+`task_graph_input_invalid` for a graph) instead of running without the key, so make
+the field required. A replay takes the key from its source's stored input. A task of a
+graph can't be restartable, so a node gets the title and key only. The defaults are
+part of the declaration: changing them changes what an earlier `operation_id` is
+compared with, and a stored series keeps its template until it is saved again.
+A request passed to `create_task_operation` still can't set a concurrency key or
+`restartable` itself; only the declaration can.
+
 ### Task pages, relations, and cancellation
 
 The Tasks page groups exact server counts into Active, Waiting, Held, Failed and

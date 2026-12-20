@@ -50264,6 +50264,69 @@
         "title": "TaskCountsCheck",
         "type": "object"
       },
+      "TaskCreationDefaults": {
+        "additionalProperties": false,
+        "description": "Creation fields every task of a declared type gets (``TaskTypeSpec.creation``).\n\nEach is optional and means what the same field of ``TaskCreate`` means.\n``concurrency_key`` is the whole key, or with ``concurrency_key_input`` its\nbeginning: the value of that top-level input field is appended, so\n``concurrency_key=\"audit-\", concurrency_key_input=\"site\"`` gives the input\n``{\"site\": \"docs\"}`` the key ``audit-docs``. The field must then hold a string or\nan integer that makes a valid key; other input is refused when the task is\ncreated, so make the field required in the type's input schema.",
+        "properties": {
+          "concurrency_key": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@#=+-]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Concurrency Key"
+          },
+          "concurrency_key_input": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Concurrency Key Input"
+          },
+          "max_restarts": {
+            "anyOf": [
+              {
+                "maximum": 100.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Restarts"
+          },
+          "restartable": {
+            "default": false,
+            "title": "Restartable",
+            "type": "boolean"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "title": "TaskCreationDefaults",
+        "type": "object"
+      },
       "TaskCreationResponse": {
         "properties": {
           "task_id": {
@@ -50850,6 +50913,16 @@
               }
             ],
             "title": "Agent Name"
+          },
+          "creation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskCreationDefaults"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "description": {
             "default": "",

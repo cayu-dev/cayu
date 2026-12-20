@@ -13,7 +13,12 @@ from cayu._validation import (
     canonical_durable_json_bytes,
     require_durable_clean_nonblank,
 )
-from cayu.tasks.types import TaskTypeSpec, copy_task_type, task_input_validator
+from cayu.tasks.types import (
+    TaskTypeSpec,
+    apply_creation_defaults,
+    copy_task_type,
+    require_declared_task_input,
+)
 
 if TYPE_CHECKING:
     from cayu.tasks.creation import TaskCreate
@@ -154,13 +159,10 @@ def prepare_creation_operation(
         prepared.input = source.input
         prepared.labels = replay_labels(source, prepared.labels)
         prepared = copy_task_create(prepared)
-    try:
-        valid = task_input_validator(operation.declaration).is_valid(prepared.input)
-    except Exception:
-        raise ValueError("Task input schema cannot validate this input.") from None
-    if not valid:
-        raise ValueError("Task input does not match its declared schema.")
-    return prepared
+    require_declared_task_input(operation.declaration, prepared.input)
+    # The caller can't set these fields (``creation_operation_digest``); only the
+    # declaration, which the digest covers, can. A replay's key comes from its source's input.
+    return apply_creation_defaults(prepared, operation.declaration)
 
 
 def replay_labels(source: Task, labels: dict[str, str]) -> dict[str, str]:

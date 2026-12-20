@@ -35,7 +35,12 @@ from cayu.tasks.operations import (
     TaskReplaySource,
     task_replay_source,
 )
-from cayu.tasks.types import TaskTypeSpec, task_input_validator
+from cayu.tasks.types import (
+    TaskTypeSpec,
+    apply_creation_defaults,
+    declared_concurrency_key,
+    task_input_validator,
+)
 
 if TYPE_CHECKING:
     from fastapi import APIRouter
@@ -191,6 +196,7 @@ def register_task_catalog_routes(
             )
         try:
             valid = task_input_validator(spec).is_valid(task.input)
+            declared_concurrency_key(spec, task.input)
         except Exception:
             valid = False
         if not valid:
@@ -374,14 +380,22 @@ def register_task_catalog_routes(
             declaration_sha256 = sha256(
                 canonical_durable_json_bytes(spec.model_dump(mode="json"), "task declaration")
             ).hexdigest()
+            try:
+                create = apply_creation_defaults(
+                    TaskCreate(
+                        task_id=task_ids[node.key],
+                        type=spec.name,
+                        assigned_agent_name=spec.agent_name,
+                        input=node.input,
+                        metadata={"task_type_declaration_sha256": declaration_sha256},
+                    ),
+                    spec,
+                    graph_member=True,
+                )
+            except ValueError:
+                raise HTTPException(422, detail={"code": "task_graph_input_invalid"}) from None
             request = task_create_with_runtime_invocation(
-                TaskCreate(
-                    task_id=task_ids[node.key],
-                    type=spec.name,
-                    assigned_agent_name=spec.agent_name,
-                    input=node.input,
-                    metadata={"task_type_declaration_sha256": declaration_sha256},
-                ),
+                create,
                 source=TaskExecutionSource.HTTP_TASK,
                 verified_origin=origin,
             )

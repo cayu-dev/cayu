@@ -25417,6 +25417,42 @@ export type TaskCountsCheck = {
 };
 
 /**
+ * TaskCreationDefaults
+ *
+ * Creation fields every task of a declared type gets (``TaskTypeSpec.creation``).
+ *
+ * Each is optional and means what the same field of ``TaskCreate`` means.
+ * ``concurrency_key`` is the whole key, or with ``concurrency_key_input`` its
+ * beginning: the value of that top-level input field is appended, so
+ * ``concurrency_key="audit-", concurrency_key_input="site"`` gives the input
+ * ``{"site": "docs"}`` the key ``audit-docs``. The field must then hold a string or
+ * an integer that makes a valid key; other input is refused when the task is
+ * created, so make the field required in the type's input schema.
+ */
+export type TaskCreationDefaults = {
+    /**
+     * Concurrency Key
+     */
+    concurrency_key?: string | null;
+    /**
+     * Concurrency Key Input
+     */
+    concurrency_key_input?: string | null;
+    /**
+     * Max Restarts
+     */
+    max_restarts?: number | null;
+    /**
+     * Restartable
+     */
+    restartable?: boolean;
+    /**
+     * Title
+     */
+    title?: string | null;
+};
+
+/**
  * TaskCreationResponse
  */
 export type TaskCreationResponse = {
@@ -25767,6 +25803,7 @@ export type TaskTypeSpec = {
      * Agent Name
      */
     agent_name?: string | null;
+    creation?: TaskCreationDefaults | null;
     /**
      * Description
      */
