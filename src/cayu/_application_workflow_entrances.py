@@ -143,11 +143,18 @@ class WorkflowEntrances:
         identifiers are the ones ``propose_tool_call`` returned and
         ``resolve_tool_approval`` takes. A session that isn't a tool-call proposal
         raises ``ValueError``.
+
+        For a call that still waits it also compares the session's execution profile
+        with this application's, and ``approval_refusal`` says why approving the call
+        here would be refused, if it would.
         """
-        from cayu.approvals.proposals import ToolCallProposalOutcome
+        from cayu.approvals.proposals import ToolCallProposalOutcome, ToolCallProposalStatus
+        from cayu.runtime._approval_refusal import approval_refusal
+        from cayu.runtime._session_abandonment import abandoned_session_from_checkpoint
         from cayu.runtime._session_queries import query_all_event_records
         from cayu.runtime._tool_call_proposals import TOOL_CALL_PROPOSAL_PROVIDER_NAME
         from cayu.sessions.event_queries import EventQuery
+        from cayu.sessions.records import SessionStatus
 
         if type(session_id) is not str or not session_id.strip():
             raise ValueError("session_id must be a non-blank string.")
@@ -159,9 +166,25 @@ class WorkflowEntrances:
         records = await query_all_event_records(
             self.session_store, EventQuery(session_id=session_id, limit=1000)
         )
-        return ToolCallProposalOutcome.from_events(
+        outcome = ToolCallProposalOutcome.from_events(
             self._project_persisted_event_record_for_exposure(record).event for record in records
         )
+        if outcome.status is ToolCallProposalStatus.PENDING_APPROVAL:
+            return outcome.model_copy(
+                update={"approval_refusal": await approval_refusal(self, session_id)}
+            )
+        if (
+            outcome.status is ToolCallProposalStatus.UNSETTLED
+            and not outcome.abandoned
+            and session.status is SessionStatus.FAILED
+        ):
+            # A session abandoned after it failed keeps that failure as its last event;
+            # only its abandonment record says it won't be continued.
+            record = abandoned_session_from_checkpoint(
+                await self.session_store.load_checkpoint(session_id)
+            )
+            return outcome.model_copy(update={"abandoned": record is not None})
+        return outcome
 
     @_tracked_entrance
     async def preview_tool_call(

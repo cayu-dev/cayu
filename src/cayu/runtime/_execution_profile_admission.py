@@ -907,8 +907,10 @@ def prepare_execution_profile_continuation(
             tool_capability_ceiling=(
                 None
                 if tool_capability_ceiling is None
+                # In the current registration's order, so reordered tools read as a
+                # changed profile too.
                 else tuple(
-                    name for name in tool_capability_ceiling if name in registered_agent.tools
+                    name for name in registered_agent.tools if name in tool_capability_ceiling
                 )
             ),
         )

@@ -74,6 +74,38 @@ call is proposed, so a call of an external-effect tool always asks first, or
 needs `--yes` without a terminal. `app.read_tool_call_proposal(session_id)`
 reads where a proposal stands.
 
+The outcome names who answered (`decided_by`, `decided_at`). To withdraw a proposal,
+call `app.close_session(session_id, reason=..., closed_by=..., waiting_on=approval_id)`,
+which is refused if a person answered first. It then reads `closed` with that `reason`
+and `closed_by`, so a withdrawal is not mistaken for a person's `denied` or for a lost
+worker's `unsettled`. After a deploy that changed the tool, a call can still wait while
+approving it would fail: `approval_refusal` then says why. Close it and propose it again
+under an ID derived from the first one:
+
+```python
+from cayu.approvals import ResolutionActor, ToolCallProposalStatus
+
+PROPOSER = ResolutionActor(subject="invoice-proposals")
+
+
+async def current_proposal(app, session_id, propose):
+    """Propose once, and again under the next ID when this build can't run the last one."""
+    outcome = await app.read_tool_call_proposal(session_id)
+    if outcome is None:
+        return await propose(session_id)  # A session ID is used once, even by two workers.
+    if outcome.approval_refusal is not None:
+        await app.close_session(session_id, reason=outcome.approval_refusal,
+                                closed_by=PROPOSER, waiting_on=outcome.approval_id)
+        outcome = await app.read_tool_call_proposal(session_id)
+    if outcome.status is ToolCallProposalStatus.CLOSED and outcome.closed_by == PROPOSER:
+        return await current_proposal(app, f"{session_id}-again", propose)
+    return outcome
+```
+
+`closed` means the call never started, so proposing it again can't repeat its effect. A
+call that had started stays `unsettled`. The derived ID lets a worker that died between the
+close and the proposal carry on, and stops two workers from each raising one.
+
 ## React to approval outcomes
 
 ```python

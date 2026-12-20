@@ -272,6 +272,8 @@ def _print_outcome(args, outcome, *, preview, existing: bool) -> None:
     print(line)
     if outcome.status.value == "pending_approval":
         print(f"It waits for approval: `cayu inbox list --session {session}`.")
+        if outcome.approval_refusal:
+            print(f"Approving it here would be refused. {terminal_safe(outcome.approval_refusal)}")
     elif outcome.result is not None:
         print(terminal_safe(outcome.result.content))
 

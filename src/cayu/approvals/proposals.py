@@ -19,6 +19,7 @@ the request yourself instead to attach it to a durable task (pass ``task_id``,
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal
 from uuid import uuid4
@@ -26,6 +27,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from cayu._validation import copy_durable_json_object
+from cayu.approvals.actors import ResolutionActor
 from cayu.events import Event, EventType
 from cayu.messages import TextPart
 from cayu.runtime._tool_call_proposals import (
@@ -72,6 +74,8 @@ class ToolCallProposalStatus(StrEnum):
     """A person denied the approval."""
     EXPIRED = "expired"
     """The approval expired before anyone approved it."""
+    CLOSED = "closed"
+    """``close_session`` ended the session before the call ran; it never will."""
     UNSETTLED = "unsettled"
     """The session stopped before the call settled, for example on an interruption."""
 
@@ -84,6 +88,32 @@ _TERMINAL_STATUS: dict[str, ToolCallProposalStatus] = {
     EventType.TOOL_CALL_APPROVAL_EXPIRED: ToolCallProposalStatus.EXPIRED,
 }
 
+# What a session's own ending explains; any other status is the call's own.
+_NOT_SETTLED = frozenset({ToolCallProposalStatus.UNSETTLED, ToolCallProposalStatus.CLOSED})
+_DECISION_EVENTS = frozenset(
+    {
+        EventType.TOOL_CALL_APPROVED,
+        EventType.TOOL_CALL_APPROVAL_DENIED,
+        EventType.TOOL_CALL_APPROVAL_EXPIRED,
+    }
+)
+
+
+def _actor(value: object) -> ResolutionActor | None:
+    if type(value) is not dict:
+        return None
+    try:
+        return ResolutionActor.model_validate(value)
+    except ValueError:
+        # Redaction for the reading application can leave an actor that isn't one.
+        return None
+
+
+def _is_deliberate_close(payload: Mapping[str, Any]) -> bool:
+    """Whether ``close_session`` ended the session, unknown tool outcome or not."""
+
+    return payload.get("abandoned") is True and payload.get("reason") == "session_closed"
+
 
 class ToolCallProposalOutcome(BaseModel):
     """The state of one proposed call, read from its session's public events.
@@ -92,6 +122,23 @@ class ToolCallProposalOutcome(BaseModel):
     ``ToolApprovalRequest`` takes. ``result`` is set when the tool ran.
     ``reason`` carries a block or denial reason when the event recorded one,
     or the error the session failed with before the call settled.
+
+    ``decided_by`` and ``decided_at`` say who answered the approval and when, on an
+    approved call too, whatever became of it. An expiry is decided by a ``SYSTEM``
+    actor. ``decided_by`` is ``None`` when the decision named nobody.
+
+    ``closed_by`` and ``closed_at`` are set when ``close_session`` ended the session
+    before the call settled, with that close's ``reason``. The status is ``closed``
+    when the call never ran, and stays ``unsettled`` when it had started, because it
+    may have had its effect. ``abandoned`` says that the session ended without its work
+    finished and Cayu will never continue it, so an ``unsettled`` call stays unsettled;
+    without it, the session can still be recovered.
+
+    ``approval_refusal`` says why approving a ``pending_approval`` call would be
+    refused by the application that read it, for example after a deploy changed the
+    tool's ``behavior_version``. Denying or closing it still works, and so does
+    approving it from a build that matches. Only ``read_tool_call_proposal`` sets it;
+    ``from_events`` has no application to ask.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
@@ -104,6 +151,12 @@ class ToolCallProposalOutcome(BaseModel):
     approval_id: str | None = None
     result: ToolResult | None = None
     reason: str | None = None
+    decided_by: ResolutionActor | None = None
+    decided_at: datetime | None = None
+    closed_by: ResolutionActor | None = None
+    closed_at: datetime | None = None
+    abandoned: bool = False
+    approval_refusal: str | None = None
 
     @classmethod
     def from_events(cls, events: Iterable[Event]) -> ToolCallProposalOutcome:
@@ -117,6 +170,9 @@ class ToolCallProposalOutcome(BaseModel):
         status = ToolCallProposalStatus.UNSETTLED
         fields: dict[str, Any] = {}
         session_error: str | None = None
+        started = False
+        # What the session's latest failure says, until a later call event supersedes it.
+        ending: dict[str, Any] = {}
         for event in events:
             if type(event) is not Event:
                 raise TypeError("events must contain Event instances.")
@@ -130,9 +186,23 @@ class ToolCallProposalOutcome(BaseModel):
                     # A failed (for example closed) session no longer waits
                     # for anyone, so nobody can answer its approval.
                     status = ToolCallProposalStatus.UNSETTLED
+                ending = {"abandoned": payload.get("abandoned") is True}
+                if status in _NOT_SETTLED and _is_deliberate_close(payload):
+                    metadata = payload.get("metadata")
+                    close = metadata if type(metadata) is dict else {}
+                    ending["closed_by"] = _actor(close.get("resolved_by"))
+                    ending["closed_at"] = event.timestamp
+                    reason = close.get("reason")
+                    if type(reason) is str:
+                        session_error = reason
+                    if not started and not payload.get("tool_effect_outcome_unknown"):
+                        status = ToolCallProposalStatus.CLOSED
                 continue
             if event.type == EventType.TOOL_CALL_APPROVAL_REQUESTED:
                 status = ToolCallProposalStatus.PENDING_APPROVAL
+                # A call asked about again has no answer yet.
+                fields.pop("decided_by", None)
+                fields.pop("decided_at", None)
             elif terminal is not None:
                 # Expiry closes the round with a denial marked expired.
                 expired = event.type == EventType.TOOL_CALL_APPROVAL_DENIED and (
@@ -148,10 +218,15 @@ class ToolCallProposalOutcome(BaseModel):
             elif event.type in {EventType.TOOL_CALL_STARTED, EventType.TOOL_CALL_APPROVED}:
                 # No longer awaiting a person, and not settled yet.
                 status = ToolCallProposalStatus.UNSETTLED
+                started = started or event.type == EventType.TOOL_CALL_STARTED
             else:
                 continue
             # A later call event supersedes an earlier session failure.
             session_error = None
+            ending = {}
+            if event.type in _DECISION_EVENTS:
+                fields["decided_by"] = _actor(payload.get("resolved_by"))
+                fields["decided_at"] = event.timestamp
             if event.tool_name is not None:
                 fields["tool_name"] = event.tool_name
             for name in ("tool_call_id", "tool_round_id", "approval_id"):
@@ -160,11 +235,11 @@ class ToolCallProposalOutcome(BaseModel):
                     fields[name] = value
         if session_id is None:
             raise ValueError("A proposal outcome needs at least one session event.")
-        if status is ToolCallProposalStatus.UNSETTLED and session_error is not None:
-            # The call stays unsettled: a session that failed after the tool
+        if status in _NOT_SETTLED and session_error is not None:
+            # An unsettled call stays unsettled: a session that failed after the tool
             # started may have had its effect. The error says why it stopped.
             fields["reason"] = session_error
-        return cls(session_id=session_id, status=status, **fields)
+        return cls(session_id=session_id, status=status, **fields, **ending)
 
 
 class ToolCallPreview(BaseModel):

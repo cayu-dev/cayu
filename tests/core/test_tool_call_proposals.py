@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from contextlib import aclosing
+from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from tests.core.pending_action_conformance import _pending_call
 
+import cayu
 from cayu import AgentSpec, CayuApp, Message
 from cayu.approvals import (
+    ResolutionActor,
+    ResolutionActorSource,
     ToolApprovalArgumentsRefused,
     ToolApprovalDecision,
     ToolApprovalRequest,
@@ -20,17 +26,27 @@ from cayu.approvals import (
     tool_call_proposal_request,
 )
 from cayu.budgets import default_price_book
-from cayu.events import EventType
+from cayu.context import MessageWindowContextPolicy
+from cayu.events import Event, EventType
+from cayu.execution_profiles import (
+    ExecutionProfileAuthorityDecision,
+    ExecutionProfilePolicyAction,
+    ExecutionProfilePolicyResult,
+)
 from cayu.messages import TextPart, ToolResultPart
 from cayu.observability import EventWatcher, serve_event_watchers
 from cayu.providers import ModelProviderError, ModelRequest, ModelStreamEvent
-from cayu.runtime import ExecutionProfileBehaviorIdentity
+from cayu.runtime import (
+    ExecutionProfileBehaviorIdentity,
+    ExecutionProfileMismatchError,
+    ExecutionProfilePolicy,
+)
 from cayu.runtime._tool_call_proposals import (
     TOOL_CALL_PROPOSAL_PROVIDER_NAME,
     ToolCallProposalProvider,
     proposal_message,
 )
-from cayu.sessions import PendingActionQuery, SessionStatus
+from cayu.sessions import PendingActionQuery, SessionIdentity, SessionStatus
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.storage.sqlite import SQLiteSessionStore, SQLiteTaskStore
@@ -488,7 +504,10 @@ def test_expired_approval_is_reported_as_expired_not_denied() -> None:
 
     events = asyncio.run(scenario())
     assert any(event.type is EventType.TOOL_CALL_APPROVAL_EXPIRED for event in events)
-    assert ToolCallProposalOutcome.from_events(events).status is ToolCallProposalStatus.EXPIRED
+    outcome = ToolCallProposalOutcome.from_events(events)
+    assert outcome.status is ToolCallProposalStatus.EXPIRED
+    assert outcome.decided_by is not None
+    assert outcome.decided_by.source is ResolutionActorSource.SYSTEM
     assert FILED == []
 
 
@@ -632,22 +651,424 @@ def test_failed_proposal_session_reports_its_error_as_the_reason() -> None:
     assert FILED == []
 
 
-def test_closed_pending_proposal_is_no_longer_pending() -> None:
+def test_closed_pending_proposal_reports_the_close_and_not_a_loss() -> None:
     async def scenario():
         app = _build()
         pending = await app.propose_tool_call("researcher", "file_issue", {"title": "Stored title"})
-        await app.close_session(pending.session_id, reason="Nobody will review it.")
+        await app.close_session(
+            pending.session_id,
+            reason="Newer evidence replaced it.",
+            closed_by=ResolutionActor(subject="proposer", claims={"role": "admin"}),
+            waiting_on=pending.approval_id,
+        )
+        outcome = await app.read_tool_call_proposal(pending.session_id)
         events = await app.session_store.load_events(pending.session_id)
         await app.aclose()
-        return pending, events
+        return outcome, events
 
-    pending, events = asyncio.run(scenario())
-    assert pending.status is ToolCallProposalStatus.PENDING_APPROVAL
+    outcome, events = asyncio.run(scenario())
     [failed] = [event for event in events if event.type is EventType.SESSION_FAILED]
-    outcome = ToolCallProposalOutcome.from_events(events)
-    assert outcome.status is ToolCallProposalStatus.UNSETTLED
-    assert outcome.reason == failed.payload["error"]
+    assert outcome is not None and outcome.status is ToolCallProposalStatus.CLOSED
+    assert outcome.reason == "Newer evidence replaced it."
+    assert outcome.closed_by == ResolutionActor(subject="proposer")
+    assert outcome.closed_at == failed.timestamp and outcome.abandoned
+    assert outcome.decided_by is None and outcome.decided_at is None
+    assert ToolCallProposalOutcome.from_events(events).status is ToolCallProposalStatus.CLOSED
+    # Finishing a stopped close may publish its failure again; it reads the same.
+    assert ToolCallProposalOutcome.from_events([*events, failed]).closed_at == outcome.closed_at
     assert FILED == []
+
+
+def test_close_after_the_call_started_stays_unsettled() -> None:
+    async def scenario():
+        app = _build()
+        pending = await app.propose_tool_call("researcher", "file_issue", {"title": "Stored title"})
+        await _drain(
+            app.resolve_tool_approval(
+                _resolution(
+                    pending,
+                    ToolApprovalDecision.APPROVE,
+                    resolved_by=ResolutionActor(subject="ada"),
+                )
+            )
+        )
+        events = await app.session_store.load_events(pending.session_id)
+        other = await app.propose_tool_call("researcher", "file_issue", {"title": "Stored title"})
+        await app.close_session(other.session_id, reason="Given up.")
+        closed = await app.session_store.load_events(other.session_id)
+        await app.aclose()
+        return events, next(e for e in closed if e.type is EventType.SESSION_FAILED)
+
+    events, close = asyncio.run(scenario())
+
+    def outcome_after(event_type, failure):
+        cut = next(index for index, event in enumerate(events) if event.type is event_type)
+        return ToolCallProposalOutcome.from_events([*events[: cut + 1], failure])
+
+    # Approved, and closed before it ran: nothing happened, and both people are named.
+    approved = outcome_after(EventType.TOOL_CALL_APPROVED, close)
+    assert approved.status is ToolCallProposalStatus.CLOSED
+    assert approved.decided_by == ResolutionActor(subject="ada")
+    # It may have had its effect, so the close doesn't make it safe to raise again.
+    started = outcome_after(EventType.TOOL_CALL_STARTED, close)
+    assert started.status is ToolCallProposalStatus.UNSETTLED
+    assert started.reason == "Given up." and started.closed_at == close.timestamp
+    assert started.abandoned
+    # A worker's failure is no close, and the session can still be recovered.
+    lost = close.model_copy(update={"payload": {"error": "Worker stopped."}})
+    crashed = outcome_after(EventType.TOOL_CALL_APPROVED, lost)
+    assert crashed.status is ToolCallProposalStatus.UNSETTLED
+    assert crashed.reason == "Worker stopped."
+    assert crashed.closed_at is None and not crashed.abandoned
+
+
+@pytest.mark.parametrize("decision", list(ToolApprovalDecision))
+def test_outcome_names_who_decided_and_when(decision) -> None:
+    async def scenario():
+        app = _build()
+        pending = await app.propose_tool_call("researcher", "file_issue", {"title": "Stored title"})
+        assert pending.decided_by is None and pending.decided_at is None
+        actor = ResolutionActor(subject="ada", tenant="acme", claims={"role": "admin"})
+        await _drain(app.resolve_tool_approval(_resolution(pending, decision, resolved_by=actor)))
+        outcome = await app.read_tool_call_proposal(pending.session_id)
+        events = await app.session_store.load_events(pending.session_id)
+        await app.aclose()
+        return outcome, events
+
+    outcome, events = asyncio.run(scenario())
+    decided = (EventType.TOOL_CALL_APPROVED, EventType.TOOL_CALL_APPROVAL_DENIED)
+    [event] = [event for event in events if event.type in decided]
+    assert outcome is not None
+    assert outcome.decided_by == ResolutionActor(subject="ada", tenant="acme")
+    assert outcome.decided_at == event.timestamp
+    assert not outcome.abandoned and outcome.closed_at is None
+
+
+class FileIssueV2(FileIssue):
+    spec = FileIssue.spec.model_copy(
+        update={
+            "execution_profile_identity": ExecutionProfileBehaviorIdentity(
+                name="tests:proposals:file-issue", behavior_version="2", implementation_version="1"
+            )
+        }
+    )
+
+
+def _approving(
+    store,
+    *tools: Tool,
+    agent: str = "researcher",
+    prompt=None,
+    policy=None,
+    context_policy=None,
+    **kwargs,
+) -> CayuApp:
+    app = CayuApp(session_store=store, enable_logging=False, **kwargs)
+    app.register_agent(
+        AgentSpec(name=agent, model="unconfigured-model", system_prompt=prompt),
+        tools=list(tools),
+        tool_policy=policy or AlwaysRequireApprovalToolPolicy(tools=["file_issue"]),
+        context_policy=context_policy,
+    )
+    return app
+
+
+def test_waiting_call_a_new_build_cannot_run_says_so(tmp_path: Path) -> None:
+    async def scenario():
+        path = tmp_path / "sessions.sqlite"
+        first = _approving(SQLiteSessionStore(path), FileIssue())
+        pending = await first.propose_tool_call("researcher", "file_issue", {"title": "Issue"})
+        await first.aclose()
+
+        async def read(app):
+            outcome = await app.read_tool_call_proposal(pending.session_id)
+            assert outcome.status is ToolCallProposalStatus.PENDING_APPROVAL
+            return outcome.approval_refusal
+
+        same = _approving(SQLiteSessionStore(path), FileIssue())
+        assert await read(same) is None
+        await same.aclose()
+        renamed = _approving(SQLiteSessionStore(path), FileIssue(), agent="writer")
+        assert "researcher" in (await read(renamed) or "")
+        await renamed.aclose()
+
+        changed = _approving(SQLiteSessionStore(path), FileIssueV2())
+        before = await changed.session_store.load_events(pending.session_id)
+        refusal = await read(changed)
+        assert await changed.session_store.load_events(pending.session_id) == before
+        # The prediction is what an approval meets, and the call still waits after it.
+        with pytest.raises(ExecutionProfileMismatchError, match="tool_implementations"):
+            await _drain(
+                changed.resolve_tool_approval(_resolution(pending, ToolApprovalDecision.APPROVE))
+            )
+        assert await read(changed) == refusal
+        # A denial still settles it, and then there is nothing left to refuse.
+        await _drain(
+            changed.resolve_tool_approval(
+                _resolution(
+                    pending,
+                    ToolApprovalDecision.DENY,
+                    reason="No.",
+                    resolved_by=ResolutionActor(subject="ada"),
+                )
+            )
+        )
+        denied = await changed.read_tool_call_proposal(pending.session_id)
+        await changed.aclose()
+        return refusal, denied
+
+    refusal, denied = asyncio.run(scenario())
+    assert refusal is not None and "tool_implementations" in refusal
+    assert "finalization" not in refusal
+    assert denied.status is ToolCallProposalStatus.DENIED and denied.reason == "No."
+    assert denied.decided_by == ResolutionActor(subject="ada")
+    assert denied.approval_refusal is None and denied.closed_at is None
+    assert FILED == []
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_cayu_upgrade_is_refused_only_under_a_profile_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: bool
+) -> None:
+    """The prediction agrees with what the approval then does."""
+
+    async def scenario():
+        path = tmp_path / "sessions.sqlite"
+        first = _approving(SQLiteSessionStore(path), FileIssue())
+        pending = await first.propose_tool_call("researcher", "file_issue", {"title": "Issue"})
+        await first.aclose()
+        monkeypatch.setattr(
+            "cayu.runtime._execution_profile_continuation._runtime_version", lambda: "999.0.0"
+        )
+        policy = {"execution_profile_policy": AdoptWhenAsked()} if configured else {}
+        second = _approving(SQLiteSessionStore(path), FileIssue(), **policy)
+        outcome = await second.read_tool_call_proposal(pending.session_id)
+        try:
+            await _drain(
+                second.resolve_tool_approval(_resolution(pending, ToolApprovalDecision.APPROVE))
+            )
+            refused = False
+        except ExecutionProfileMismatchError:
+            refused = True
+        await second.aclose()
+        return outcome, refused
+
+    outcome, refused = asyncio.run(scenario())
+    assert refused is configured
+    assert (outcome.approval_refusal is not None) is configured
+    assert len(FILED) == (0 if configured else 1)
+
+
+def test_prompt_change_does_not_refuse_the_approval(tmp_path: Path) -> None:
+    async def scenario():
+        path = tmp_path / "sessions.sqlite"
+        first = _approving(SQLiteSessionStore(path), FileIssue(), prompt="Old words.")
+        pending = await first.propose_tool_call("researcher", "file_issue", {"title": "Issue"})
+        await first.aclose()
+        second = _approving(SQLiteSessionStore(path), FileIssue(), prompt="New words.")
+        outcome = await second.read_tool_call_proposal(pending.session_id)
+        await _drain(
+            second.resolve_tool_approval(_resolution(pending, ToolApprovalDecision.APPROVE))
+        )
+        await second.aclose()
+        return outcome
+
+    assert asyncio.run(scenario()).approval_refusal is None
+    assert FILED == [{"title": "Issue"}]
+
+
+def test_expired_approval_is_refused_by_any_profile_change(tmp_path: Path) -> None:
+    """Approving an expired call denies it, and a denial compares the whole profile."""
+
+    async def scenario():
+        path = tmp_path / "sessions.sqlite"
+        policy = AlwaysRequireApprovalToolPolicy(expires_in_seconds=3600)
+        first = _approving(SQLiteSessionStore(path), FileIssue(), policy=policy)
+        pending = await first.propose_tool_call("researcher", "file_issue", {"title": "Issue"})
+        await first.aclose()
+        second = _approving(
+            SQLiteSessionStore(path),
+            FileIssue(),
+            policy=policy,
+            context_policy=MessageWindowContextPolicy(max_messages=7),
+        )
+        in_time = await second.read_tool_call_proposal(pending.session_id)
+        now = second._clock()
+        second._clock = lambda: now + timedelta(hours=2)
+        late = await second.read_tool_call_proposal(pending.session_id)
+        await second.aclose()
+        return in_time, late
+
+    in_time, late = asyncio.run(scenario())
+    assert in_time.approval_refusal is None
+    assert late.status is ToolCallProposalStatus.PENDING_APPROVAL
+    assert "context_selection" in (late.approval_refusal or "")
+
+
+class Search(FileIssue):
+    spec = FileIssue.spec.model_copy(update={"name": "search", "effect": ToolEffect.NONE})
+
+
+def test_reordered_tools_read_as_a_changed_profile(tmp_path: Path) -> None:
+    async def scenario():
+        path = tmp_path / "sessions.sqlite"
+        first = _approving(SQLiteSessionStore(path), Search(), FileIssue())
+        pending = await first.propose_tool_call("researcher", "file_issue", {"title": "Issue"})
+        await first.aclose()
+        second = _approving(SQLiteSessionStore(path), FileIssue(), Search())
+        outcome = await second.read_tool_call_proposal(pending.session_id)
+        with pytest.raises(ExecutionProfileMismatchError):
+            await _drain(
+                second.resolve_tool_approval(_resolution(pending, ToolApprovalDecision.APPROVE))
+            )
+        await second.aclose()
+        return outcome
+
+    outcome = asyncio.run(scenario())
+    assert outcome.status is ToolCallProposalStatus.PENDING_APPROVAL
+    assert "direct_tools" in (outcome.approval_refusal or "")
+
+
+def test_actor_altered_by_redaction_is_left_out() -> None:
+    async def scenario():
+        store = InMemorySessionStore()
+        app = _build(store)
+        pending = await app.propose_tool_call("researcher", "file_issue", {"title": "Stored title"})
+        await app.close_session(
+            pending.session_id,
+            reason="Gone.",
+            closed_by=ResolutionActor(subject="ada", source=ResolutionActorSource.REQUEST),
+        )
+        redacting = _build(store, secret_redactor=SecretRedactor("request"))
+        outcome = await redacting.read_tool_call_proposal(pending.session_id)
+        await app.aclose()
+        return outcome
+
+    outcome = asyncio.run(scenario())
+    assert outcome.status is ToolCallProposalStatus.CLOSED
+    assert outcome.closed_by is None and outcome.closed_at is not None
+
+
+def test_session_abandoned_after_its_failure_reads_as_abandoned() -> None:
+    """Abandoning it publishes no second failure, so only its record says so."""
+
+    async def scenario():
+        store = InMemorySessionStore()
+        app = _build(store)
+        request = tool_call_proposal_request(
+            "researcher", "file_issue", {"title": "Stored title"}, session_id="failed"
+        )
+        await store.create(
+            request,
+            identity=SessionIdentity(
+                provider_name=TOOL_CALL_PROPOSAL_PROVIDER_NAME, model="tool-proposal"
+            ),
+        )
+        round_ids = {
+            "model_step_id": "mstep_" + "a" * 32,
+            "model_attempt_id": "matt_" + "a" * 32,
+            "tool_round_id": "tround_" + "a" * 32,
+        }
+        await store.append_events(
+            "failed",
+            [
+                Event(
+                    type=EventType.TOOL_CALL_STARTED,
+                    session_id="failed",
+                    tool_name="file_issue",
+                    payload={**round_ids, "tool_call_id": "call"},
+                ),
+                Event(
+                    type=EventType.SESSION_FAILED,
+                    session_id="failed",
+                    payload={"error": "Worker stopped."},
+                ),
+            ],
+        )
+        call = _pending_call("call", "file_issue", arguments={"title": "Stored title"})
+        await store.checkpoint(
+            "failed",
+            {
+                "pending_tool_round": {
+                    **round_ids,
+                    "agent_name": "researcher",
+                    "tool_calls": [call],
+                }
+            },
+        )
+        await store.update_status("failed", SessionStatus.FAILED)
+        before = await app.read_tool_call_proposal("failed")
+        await app.abandon_session("failed")
+        after = await app.read_tool_call_proposal("failed")
+        await app.aclose()
+        return before, after
+
+    before, after = asyncio.run(scenario())
+    assert before.status is after.status is ToolCallProposalStatus.UNSETTLED
+    assert before.reason == after.reason == "Worker stopped."
+    assert (before.abandoned, after.abandoned) == (False, True)
+
+
+def test_stranded_proposal_is_raised_again_once(tmp_path: Path) -> None:
+    """The guide's recipe, with two workers and one that died after its close."""
+
+    guide = Path(cayu.__file__).parent / "guides" / "long-running.md"
+    [recipe] = [
+        block
+        for block in re.findall(r"```python\n(.*?)```", guide.read_text("utf-8"), re.DOTALL)
+        if "async def current_proposal" in block
+    ]
+    namespace: dict = {}
+    exec(compile(recipe, "long-running", "exec"), namespace)
+    current_proposal = namespace["current_proposal"]
+
+    async def scenario():
+        path = tmp_path / "sessions.sqlite"
+        first = _approving(SQLiteSessionStore(path), FileIssue())
+        for session_id in ("shared", "died"):
+            await first.propose_tool_call(
+                "researcher", "file_issue", {"title": "Issue"}, session_id=session_id
+            )
+        await first.aclose()
+        app = _approving(SQLiteSessionStore(path), FileIssueV2())
+
+        async def propose(session_id):
+            return await app.propose_tool_call(
+                "researcher", "file_issue", {"title": "Issue"}, session_id=session_id
+            )
+
+        async def dies(session_id):
+            raise RuntimeError("worker died")
+
+        raced = await asyncio.gather(
+            *(current_proposal(app, "shared", propose) for _ in range(2)), return_exceptions=True
+        )
+        with pytest.raises(RuntimeError, match="worker died"):
+            await current_proposal(app, "died", dies)
+        recovered = await current_proposal(app, "died", propose)
+        again = await current_proposal(app, "shared", propose)
+        waiting = await app.session_store.query_pending_actions(PendingActionQuery())
+        await app.aclose()
+        return raced, recovered, again, waiting
+
+    raced, recovered, again, waiting = asyncio.run(scenario())
+    assert any(isinstance(item, ToolCallProposalOutcome) for item in raced)
+    assert recovered.session_id == "died-again" and again.session_id == "shared-again"
+    for outcome in (recovered, again):
+        assert outcome.status is ToolCallProposalStatus.PENDING_APPROVAL
+        assert outcome.approval_refusal is None
+    assert sorted(action.session.id for action in waiting.actions) == ["died-again", "shared-again"]
+
+
+class AdoptWhenAsked(ExecutionProfilePolicy):
+    identity = "tests:proposals:adopt-when-asked"
+
+    async def decide(self, request):
+        return ExecutionProfilePolicyResult(
+            action=ExecutionProfilePolicyAction.ADOPT,
+            reason="Reviewed.",
+            authority_decision=ExecutionProfileAuthorityDecision.AUTHORIZED,
+        )
 
 
 def test_provider_finds_the_proposal_beside_context_policy_parts() -> None:
