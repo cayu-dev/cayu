@@ -569,6 +569,39 @@ replaced, but replacement cannot extend the enclosing event deadline. Without
 and fail the task on `ExecutionDeadlineExceeded`. The generated timer worker sets
 no limit, so the sessions it continues inline follow their own deadlines.
 
+### A different limit per task type or input
+
+`execution_timeout_s` is one limit for every task the worker runs. When one worker
+runs a 90-second check and an hours-long import, set it to the longest one's limit and
+give each kind of work its own inside the handler:
+
+```python
+from cayu.deadlines import HandlerTimeLimit
+from cayu.tasks import TaskRetryAttemptDisposition, TaskRetryAttemptReport
+
+LIMITS_S = {"site-check": 300, "catalog-import": 4 * 3600}  # By task.type.
+
+
+async def handle_by_type(app, task, worker_id):
+    async with HandlerTimeLimit(LIMITS_S[task.type]):
+        result = await do_work(app, task)
+    if task.retry_series is not None:  # Created with a TaskRetryPolicy.
+        return TaskRetryAttemptReport(
+            idempotency_key=f"done-{task.id}", result=result,
+            disposition=TaskRetryAttemptDisposition.SUCCEEDED,
+        )
+    await complete_managed_task(app.task_store, task, worker_id, result)
+```
+
+Choose the limit from anything the handler can read, such as `task.input["kind"]` when
+one task type runs several kinds of work. The shorter limit works like the worker's:
+new runs are refused in its grace period and the block is cancelled at its end. When
+it ends the handler, the task fails with the same record as for the worker's limit
+(`ExecutionDeadlineExceeded`, `scope` `task_handler`, the limit and the sessions
+started in the block), and a `TaskRetryPolicy` gets a retryable attempt. Catch
+`ExecutionDeadlineExceeded` around the block to settle the task yourself. The
+worker's own limit still bounds the whole call.
+
 ## Spend cap
 
 ```python

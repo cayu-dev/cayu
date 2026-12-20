@@ -753,7 +753,10 @@ async def run_task_worker(
       gets a durable cancellation request (code ``task_handler_timeout``) that
       settles when it returns. The limit is
       :class:`cayu.deadlines.HandlerTimeLimit`, which a hand-written worker can
-      use on its own. The limit ends one handler call, not the work: an
+      use on its own. A handler can also wrap its own work in a shorter one, for
+      example one per task type or input; when that limit ends the handler, the
+      task fails with the same evidence, and a task with a retry policy records a
+      retryable failed attempt. The limit ends one handler call, not the work: an
       application that creates a new task for the same event should pass
       ``TaskCreate(retry_key=...)`` so the key's ``TaskRetryBudget`` stops it.
       A task's event budget also ends its handler when it runs out. Tasks
@@ -2144,6 +2147,23 @@ async def _handle_with_heartbeat_owned(
                     )
                     handler_error = None
                     return
+                own_limit = _handlers_own_time_limit(handler_error, time_limit)
+                if own_limit is not None:
+                    # A HandlerTimeLimit the handler set itself ended it: the same
+                    # evidence, and the same retryable attempt, as the worker's.
+                    handler_error = None
+                    await _fail_task_for_handler_time_limit(
+                        app,
+                        task_store,
+                        task,
+                        worker_id,
+                        own_limit,
+                        None,
+                        lease_authority,
+                        event_state=event_state,
+                        own_limit=True,
+                    )
+                    return
                 if time_limit is not None and time_limit.expired:
                     fail = _fail_task_for_handler_time_limit(
                         app,
@@ -2829,10 +2849,16 @@ async def _fail_task_for_handler_time_limit(
     lease_authority: _TaskLeaseAuthority,
     *,
     event_state: TaskRetryKeyState | None = None,
+    own_limit: bool = False,
 ) -> None:
-    """Fail a task whose handler outlived its time limit; log it if the failure landed."""
+    """Fail a task whose handler outlived its time limit; log it if the failure landed.
 
-    payload = _handler_time_limit_failure_payload(app, time_limit, handler_error)
+    ``own_limit`` says the handler set ``time_limit`` itself, around its own work.
+    """
+
+    payload = _handler_time_limit_failure_payload(
+        app, time_limit, handler_error, own_limit=own_limit
+    )
     note = ""
     if time_limit.source == "task_event":
         payload["code"] = "event_elapsed_exhausted"
@@ -6143,18 +6169,47 @@ def _task_failure_payload(app: CayuApp, exc: Exception) -> dict[str, Any]:
     }
 
 
+def _handlers_own_time_limit(
+    handler_error: Exception, worker_limit: HandlerTimeLimit | None
+) -> HandlerTimeLimit | None:
+    """The limit the handler set itself that ended it, or ``None``.
+
+    A worker limit in its grace period only refuses new runs, so a shorter limit can
+    still be what ended the handler. Once the worker's limit cancelled the handler, or
+    the task's event ran out, that is the reason. A ``TaskGroup`` in the handler wraps
+    the error; a group that holds any other failure is an ordinary one.
+    """
+
+    limits = [
+        part.time_limit if isinstance(part, ExecutionDeadlineExceeded) else None
+        for part in iter_exception_tree(handler_error)
+        if not isinstance(part, BaseExceptionGroup)
+    ]
+    if not limits or any(limit is None or limit is worker_limit for limit in limits):
+        return None
+    raised_by = limits[0]
+    if worker_limit is not None and (
+        worker_limit.cancelled or (worker_limit.source == "task_event" and worker_limit.expired)
+    ):
+        return None
+    return raised_by
+
+
 def _handler_time_limit_failure_payload(
     app: CayuApp,
     time_limit: HandlerTimeLimit,
     handler_error: Exception | None,
+    *,
+    own_limit: bool = False,
 ) -> dict[str, Any]:
     """Describe a handler call that outlived its time limit, before a store await."""
 
+    subject = "Work the task handler limited itself" if own_limit else "The task handler"
     message = (
-        f"The task handler did not finish within its {time_limit.timeout_s:g}s time "
+        f"{subject} did not finish within its {time_limit.timeout_s:g}s time "
         "limit and was cancelled."
         if time_limit.cancelled
-        else f"The task handler passed {time_limit.soft_timeout_s:g}s of its "
+        else f"{subject} passed {time_limit.soft_timeout_s:g}s of its "
         f"{time_limit.timeout_s:g}s time limit, after which new runs are refused, and "
         "stopped without settling the task."
     )

@@ -1115,6 +1115,41 @@ def test_long_running_guide_snippets_run_together(capsys, tmp_path: Path) -> Non
     for snippet in snippets:
         exec(compile(snippet, "long-running", "exec"), namespace)
 
+    # A limit per task type: the short one ends its handler and is on the task's failure.
+    async def limit_by_type() -> dict[str, Any]:
+        from cayu import CayuApp
+        from cayu.tasks import InMemoryTaskStore, TaskCreate, TaskRetryPolicy, run_task_worker
+
+        async def hang(app: object, task: object) -> None:
+            await asyncio.Event().wait()
+
+        namespace["do_work"] = hang
+        namespace["LIMITS_S"]["site-check"] = 0.1
+        store = InMemoryTaskStore()
+        app = CayuApp(task_store=store, enable_logging=False)
+        task = await store.create_task(TaskCreate(type="site-check"))
+        await run_task_worker(app, store, namespace["handle_by_type"], worker_id="w", max_tasks=1)
+        failed = await store.load_task(task.id)
+
+        async def work(app: object, task: object) -> dict[str, Any]:
+            return {"ok": True}
+
+        # Finished work completes a task with a retry policy too.
+        namespace["do_work"] = work
+        namespace["LIMITS_S"]["site-check"] = 60
+        retried = await store.create_task(
+            TaskCreate(type="site-check", retry_policy=TaskRetryPolicy(max_attempts=2))
+        )
+        await run_task_worker(app, store, namespace["handle_by_type"], worker_id="w", max_tasks=1)
+        done = await store.load_task(retried.id)
+        assert done is not None and done.result == {"ok": True}
+        await app.aclose()
+        assert failed is not None and failed.error is not None
+        return failed.error
+
+    error = asyncio.run(limit_by_type())
+    assert (error["scope"], error["timeout_seconds"]) == ("task_handler", 0.1)
+
     # Recurring series: saving the guide's series twice queues one first occurrence.
     async def save_series_twice() -> tuple[str | None, str | None]:
         from cayu.tasks import InMemoryTaskStore

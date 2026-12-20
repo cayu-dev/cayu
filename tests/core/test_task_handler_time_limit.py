@@ -1023,3 +1023,212 @@ def test_nested_handler_limits_preserve_outer_admission_and_session_accounting()
             assert inner.sessions_started == outer.sessions_started == 1
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("worker_limit", [None, 60])
+def test_a_limit_the_handler_set_itself_is_recorded_like_the_workers(worker_limit, caplog):
+    """One worker, two task types, each with its own limit inside the handler."""
+
+    async def scenario():
+        store = InMemoryTaskStore()
+        app = _app(store)
+        short = await store.create_task(TaskCreate(type="short", restartable=True))
+        long = await store.create_task(TaskCreate(type="long"))
+        limits = {"short": 0.3, "long": 30}
+
+        async def handler(app, task, worker_id):
+            async with HandlerTimeLimit(limits[task.type], grace_s=0.1):
+                if task.type == "short":
+                    await run_to_completion(
+                        app,
+                        RunRequest(
+                            agent_name="worker",
+                            session_id=f"{task.id}-run",
+                            messages=[Message.text("user", "go")],
+                            execution_deadline=ExecutionDeadline.after(60),
+                        ),
+                    )
+            await complete_managed_task(app.task_store, task, worker_id, {})
+
+        await asyncio.wait_for(
+            run_task_worker(
+                app,
+                store,
+                handler,
+                worker_id="w",
+                max_tasks=2,
+                poll_interval_s=0.02,
+                execution_timeout_s=worker_limit,
+            ),
+            GIVE_UP_S,
+        )
+        failed = await store.load_task(short.id)
+        assert failed.status is TaskStatus.FAILED
+        assert failed.restart_count == 0
+        error = failed.error
+        assert error["error"] == "ExecutionDeadlineExceeded"
+        assert error["scope"] == "task_handler"
+        assert error["message"].startswith("Work the task handler limited itself did not finish")
+        assert (error["timeout_seconds"], error["grace_seconds"]) == (0.3, 0.1)
+        assert error["handler_cancelled"] is True
+        assert error["execution_deadline"]["source"] == "task_handler"
+        assert error["session_ids"] == [f"{short.id}-run"]
+        assert error["sessions_started"] == 1
+        assert "handler_failure" not in error
+        assert (await store.load_task(long.id)).status is TaskStatus.COMPLETED
+
+    with caplog.at_level(logging.WARNING, logger="cayu.tasks.worker"):
+        asyncio.run(scenario())
+    assert len(_worker_warnings(caplog, _FAILURE_LOG)) == 1
+
+
+def test_a_handlers_own_limit_is_a_retryable_attempt():
+    async def scenario():
+        store = InMemoryTaskStore()
+        app = _app(store)
+        task = await store.create_task(
+            TaskCreate(
+                type="job",
+                retry_policy=TaskRetryPolicy(max_attempts=2, initial_backoff_seconds=60.0),
+            )
+        )
+
+        async def handler(app, task, worker_id):
+            async with HandlerTimeLimit(0.1, grace_s=0):
+                await asyncio.Event().wait()
+
+        await asyncio.wait_for(
+            run_task_worker(app, store, handler, worker_id="w", max_tasks=1), GIVE_UP_S
+        )
+        final = await store.load_task(task.id)
+        assert final.status is TaskStatus.FAILED
+        assert final.error["timeout_seconds"] == 0.1
+        assert final.retry_series.disposition.value == "retry_scheduled"
+
+    asyncio.run(scenario())
+
+
+def test_a_limit_the_handler_catches_or_another_deadline_is_not_recorded_as_its_own():
+    async def scenario():
+        store = InMemoryTaskStore()
+        app = _app(store)
+        caught = await store.create_task(TaskCreate(type="caught"))
+        other = await store.create_task(TaskCreate(type="other"))
+
+        async def handler(app, task, worker_id):
+            if task.type == "other":
+                raise ExecutionDeadlineExceeded(ExecutionDeadline.after(0), "lookup")
+            try:
+                async with HandlerTimeLimit(0.1, grace_s=0) as limit:
+                    await asyncio.Event().wait()
+            except ExecutionDeadlineExceeded as exceeded:
+                assert exceeded.time_limit is limit
+                await complete_managed_task(app.task_store, task, worker_id, {"partial": True})
+
+        await asyncio.wait_for(
+            run_task_worker(app, store, handler, worker_id="w", max_tasks=2), GIVE_UP_S
+        )
+        assert (await store.load_task(caught.id)).result == {"partial": True}
+        failed = await store.load_task(other.id)
+        assert failed.status is TaskStatus.FAILED
+        assert failed.error["error"] == "ExecutionDeadlineExceeded"
+        assert "timeout_seconds" not in failed.error
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("inner_s, source", [(0.5, "task_handler"), (30, "task_worker")])
+def test_the_limit_that_ended_the_handler_is_recorded_in_the_workers_grace(inner_s, source):
+    """The worker's grace starts at once here, so its own limit has always passed."""
+
+    async def scenario():
+        store = InMemoryTaskStore()
+        app = _app(store)
+        task = await store.create_task(TaskCreate(type="job"))
+
+        async def handler(app, task, worker_id):
+            async with HandlerTimeLimit(inner_s, grace_s=0.1):
+                await asyncio.Event().wait()
+
+        worker_s = 20 if source == "task_handler" else 1
+        await asyncio.wait_for(
+            run_task_worker(
+                app,
+                store,
+                handler,
+                worker_id="w",
+                max_tasks=1,
+                execution_timeout_s=worker_s,
+                execution_grace_s=worker_s - 0.01,
+            ),
+            GIVE_UP_S,
+        )
+        error = (await store.load_task(task.id)).error
+        assert error["execution_deadline"]["source"] == source
+        assert error["timeout_seconds"] == (inner_s if source == "task_handler" else worker_s)
+        assert error["handler_cancelled"] is True
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_a_run_refused_in_the_handlers_own_grace_is_a_retryable_attempt(grouped):
+    async def scenario():
+        store = InMemoryTaskStore()
+        app = _app(store)
+        task = await store.create_task(
+            TaskCreate(
+                type="job",
+                retry_policy=TaskRetryPolicy(max_attempts=2, initial_backoff_seconds=60.0),
+            )
+        )
+
+        async def start():
+            request = RunRequest(agent_name="worker", messages=[Message.text("user", "go")])
+            async for _ in app.run(request):
+                pass
+
+        async def handler(app, task, worker_id):
+            async with HandlerTimeLimit(GIVE_UP_S, grace_s=GIVE_UP_S - 0.01):
+                await asyncio.sleep(0.05)  # In the grace period from here on.
+                if not grouped:
+                    return await start()
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(start())
+
+        # The worker's own limit is an hour away.
+        worker = run_task_worker(
+            app, store, handler, worker_id="w", max_tasks=1, execution_timeout_s=3600
+        )
+        await asyncio.wait_for(worker, GIVE_UP_S)
+        final = await store.load_task(task.id)
+        assert final.error["scope"] == "task_handler"
+        assert final.error["timeout_seconds"] == GIVE_UP_S
+        assert final.error["handler_cancelled"] is False
+        assert final.error["execution_deadline"]["source"] == "task_handler"
+        assert final.retry_series.disposition.value == "retry_scheduled"
+
+    asyncio.run(scenario())
+
+
+def test_another_failure_beside_the_handlers_own_limit_is_an_ordinary_failure():
+    async def scenario():
+        store = InMemoryTaskStore()
+        app = _app(store)
+        task = await store.create_task(TaskCreate(type="job"))
+
+        async def handler(app, task, worker_id):
+            try:
+                async with HandlerTimeLimit(0.1, grace_s=0):
+                    await asyncio.Event().wait()
+            except ExecutionDeadlineExceeded as exceeded:
+                raise ExceptionGroup("job", [exceeded, ValueError("bad row")]) from None
+
+        await asyncio.wait_for(
+            run_task_worker(app, store, handler, worker_id="w", max_tasks=1), GIVE_UP_S
+        )
+        error = (await store.load_task(task.id)).error
+        assert error["error"] == "ExceptionGroup"
+        assert "timeout_seconds" not in error
+
+    asyncio.run(scenario())

@@ -184,6 +184,13 @@ cancelled. Without `run_task_worker`, wrap a handler in `async with
 HandlerTimeLimit(600, grace_s=30):` from `cayu.deadlines`; it raises
 `ExecutionDeadlineExceeded` when it cancels the block.
 
+A handler can wrap its own work in a shorter `HandlerTimeLimit`, for example one per
+`task.type` or per input field, under the worker's limit for the whole call. When that
+limit ends the handler, the task fails with the same record as for the worker's
+(`scope` `task_handler`, the limit, whether it had to be cancelled and the sessions
+started in the block), or a task with a `TaskRetryPolicy` records a retryable failed
+attempt.
+
 A session keeps the deadline it started with, and records where it came from
 (`Session.execution_deadline.origin`): `explicit` when the request set
 `execution_deadline`, `run_default` when it took the handler's default, and

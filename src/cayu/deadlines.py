@@ -45,7 +45,13 @@ _DEADLINE_ORIGINS: frozenset[str] = frozenset(get_args(DeadlineOrigin))
 
 
 class ExecutionDeadlineExceeded(TimeoutError):
-    """Execution reached its deadline; this does not attest external settlement."""
+    """Execution reached its deadline; this does not attest external settlement.
+
+    ``time_limit`` is the ``HandlerTimeLimit`` that raised it, or ``None`` for any
+    other deadline. ``run_task_worker`` records that limit on the task's failure.
+    """
+
+    time_limit: HandlerTimeLimit | None = None
 
     def __init__(self, deadline: ExecutionDeadline, stage: str) -> None:
         self.diagnostics = {**deadline.inspection(), "denied_stage": stage}
@@ -394,6 +400,9 @@ class HandlerTimeLimit:
     ``run_task_worker(execution_timeout_s=..., execution_grace_s=...)`` wraps
     each handler call in one and settles the task when it is exceeded; a
     hand-written worker can wrap its own handler and fail its own task.
+    Inside such a worker, a handler can wrap its own work in a shorter limit, for
+    example one per task type. If that ends the handler, the task fails with the
+    same evidence as for the worker's limit.
     """
 
     def __init__(
@@ -486,6 +495,7 @@ class HandlerTimeLimit:
         """Build the error this limit raises, for code that settles it itself."""
         failure = ExecutionDeadlineExceeded(self.deadline, stage)
         failure.diagnostics["grace_seconds"] = self.grace_s
+        failure.time_limit = self
         return failure
 
     def inspection(self) -> dict[str, Any]:
