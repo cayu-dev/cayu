@@ -762,6 +762,31 @@ def test_reads_call_the_compass_routes(cloud, capsys: pytest.CaptureFixture[str]
     assert all("Idempotency-Key" not in request.headers for request in fake.requests)
 
 
+def test_accepting_a_finding_as_written_sends_no_edits(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud(
+        {
+            ("POST", f"{_AGENT}/findings/fnd_1/accept"): [
+                httpx.Response(200, json={"status": "accepted"})
+            ]
+        }
+    )
+    code, _ = _run(["findings", "accept", "acme-agent", "fnd_1"], capsys)
+    assert code == 0
+    assert fake.bodies() == [{}]
+
+
+def test_accept_help_describes_evidence_without_a_path_override(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        main(["cloud", "compass", "findings", "accept", "--help"])
+    assert stopped.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--case" in help_text and "--anatomy" not in help_text
+
+
 def test_findings_accept_and_dismiss_send_the_review(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -786,10 +811,6 @@ def test_findings_accept_and_dismiss_send_the_review(
             "Worth trying",
             "--expected-effect",
             "Fewer retries",
-            "--anatomy",
-            "prompts/finder.md",
-            "--anatomy",
-            "tools/search.py",
             "--case",
             "case-1",
             "--idempotency-key",
@@ -808,7 +829,6 @@ def test_findings_accept_and_dismiss_send_the_review(
     assert dismissed["idempotency_key"].startswith("compass-findings.dismiss-")
     assert fake.bodies() == [
         {
-            "affected_anatomy": ["prompts/finder.md", "tools/search.py"],
             "development_cases": ["case-1"],
             "expected_effect": "Fewer retries",
             "note": "Worth trying",

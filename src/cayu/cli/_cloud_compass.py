@@ -317,13 +317,6 @@ def add_compass_parser(
             for option in _ACCEPT_TEXT:
                 finding.add_argument(f"--{option.replace('_', '-')}")
             finding.add_argument(
-                "--anatomy",
-                action="append",
-                dest="affected_anatomy",
-                metavar="PATH",
-                help="A part of the Agent the finding affects; repeat for each.",
-            )
-            finding.add_argument(
                 "--case",
                 action="append",
                 dest="development_cases",
@@ -558,7 +551,7 @@ def _run(
     if finding_action == "accept":
         review: dict[str, object] = {
             option: getattr(arguments, option)
-            for option in (*_ACCEPT_TEXT, "affected_anatomy", "development_cases")
+            for option in (*_ACCEPT_TEXT, "development_cases")
             if getattr(arguments, option) is not None
         }
     else:
