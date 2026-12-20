@@ -12,7 +12,9 @@ from cayu._task_wait import (
     await_shielded_task_outcome,
     capture_owned_task_outcome,
     consume_pending_task_cancellation,
+    redeliver_task_cancellation,
     restore_task_cancellation_requests,
+    run_thread_to_completion,
 )
 
 
@@ -508,6 +510,44 @@ def test_consumed_restored_cancellation_does_not_cancel_a_returning_task() -> No
         return await task, task.cancelling()
 
     assert asyncio.run(scenario()) == ("outcome", 0)
+
+
+def test_a_timeout_around_a_shielded_wait_does_not_cancel_the_callers_next_await() -> None:
+    async def run() -> None:
+        current = asyncio.current_task()
+        assert current is not None
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.01):
+                await run_thread_to_completion(time.sleep, 0.05)
+        assert current.cancelling() == 0
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+
+def test_redelivered_cancellation_keeps_its_request_count_and_message() -> None:
+    async def owner() -> None:
+        current = asyncio.current_task()
+        assert current is not None
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError as cancellation:
+            consume_pending_task_cancellation(cancellation)
+            assert current.cancelling() == 0
+            await redeliver_task_cancellation(2, cancellation=cancellation)
+            assert current.cancelling() == 2
+            raise
+
+    async def run() -> None:
+        task = asyncio.create_task(owner())
+        await asyncio.sleep(0)
+        task.cancel("caller left")
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await task
+        assert caught.value.args == ("caller left",)
+        assert task.cancelled() and task.cancelling() == 2
+
+    asyncio.run(run())
 
 
 def test_absorbing_leaves_an_outstanding_request_to_its_task() -> None:

@@ -53,6 +53,7 @@ from cayu.tools.browser_session import BrowserSessionTool, _RunnerBrowserSession
         (False, False, "profile", False),
         (False, True, False, True),
         (False, True, False, "cancel"),
+        (False, True, False, "deadline"),
         (False, "sensitive", False, False),
         (False, "sensitive_key", False, False),
         (False, "sensitive_cancel", False, False),
@@ -137,6 +138,17 @@ def test_guest_asgi_binds_and_disconnects_with_real_guest_protocol(
                 "server": ("control.example", 443),
                 "client": ("127.0.0.1", 1234),
             }
+            channel_timeouts = []
+            original_timeout = asyncio.timeout
+
+            def record_channel_timeout(delay):
+                timeout = original_timeout(delay)
+                # The simulated guest bounds its side of the channel with the same value.
+                if delay == 3600 and asyncio.current_task() is not channel:
+                    channel_timeouts.append(timeout)
+                return timeout
+
+            monkeypatch.setattr(asyncio, "timeout", record_channel_timeout)
             server = asyncio.create_task(app(scope, incoming.get, outgoing.put))
             assert (await outgoing.get())["type"] == "websocket.accept"
             status_seen = asyncio.Event()
@@ -540,7 +552,7 @@ def test_guest_asgi_binds_and_disconnects_with_real_guest_protocol(
                                     await release_ack.wait()
                                 return result
 
-                            if handback == "cancel":
+                            if handback in {"cancel", "deadline"}:
                                 monkeypatch.setattr(
                                     store,
                                     "publish_session_operation_guarded_with_store_time",
@@ -552,14 +564,25 @@ def test_guest_asgi_binds_and_disconnects_with_real_guest_protocol(
                                 intent=intent,
                             )
                             assert returning.state == "handback_pending"
-                            if handback == "cancel":
+                            if handback in {"cancel", "deadline"}:
                                 async with asyncio.timeout(10):
                                     await committed.wait()
-                                assert server.cancel("handback channel stopped")
-                                release_ack.set()
-                                with pytest.raises(asyncio.CancelledError):
-                                    await server
-                                assert server.cancelled() and server.cancelling() == 1
+                                if handback == "cancel":
+                                    assert server.cancel("handback channel stopped")
+                                    release_ack.set()
+                                    with pytest.raises(asyncio.CancelledError):
+                                        await server
+                                    assert server.cancelled() and server.cancelling() == 1
+                                else:
+                                    [channel_timeout] = channel_timeouts
+                                    channel_timeout.reschedule(asyncio.get_running_loop().time())
+                                    while not channel_timeout.expired():
+                                        await asyncio.sleep(0)
+                                    release_ack.set()
+                                    with pytest.raises(ExceptionGroup) as failed:
+                                        await server
+                                    [failure] = failed.value.exceptions
+                                    assert type(failure) is TimeoutError
                                 assert len(writes) == 3
                             else:
                                 async with asyncio.timeout(10):
@@ -569,7 +592,7 @@ def test_guest_asgi_binds_and_disconnects_with_real_guest_protocol(
                                 returned.state
                                 == (
                                     "control_uncertain"
-                                    if handback == "cancel"
+                                    if handback in {"cancel", "deadline"}
                                     else "agent_controlled"
                                 )
                                 and returned.fresh_observation_required
@@ -583,7 +606,7 @@ def test_guest_asgi_binds_and_disconnects_with_real_guest_protocol(
                         else {"type": "websocket.disconnect", "code": 1000}
                     )
                 async with asyncio.timeout(10):
-                    if handback != "cancel" and takeover not in {
+                    if handback not in {"cancel", "deadline"} and takeover not in {
                         "sensitive_cancel",
                         "sensitive_input_loss",
                     }:

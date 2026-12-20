@@ -15,7 +15,7 @@ import json
 import logging
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from hashlib import sha256
@@ -33,6 +33,7 @@ from cayu._task_wait import (
     CapturedAwaitableOutcome,
     await_shielded_task_outcome,
     capture_awaitable_outcome,
+    redeliver_task_cancellation,
     restore_task_cancellation_requests,
     unexpected_child_cancellation_error,
 )
@@ -3171,16 +3172,9 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             attach_environment_factory_cleanup_settlement_task(error, task)
         if cancellation is not None:
             attach_environment_factory_cleanup_settlement_task(cancellation, task)
-            restore_task_cancellation_requests(
+            await redeliver_task_cancellation(
                 outcome.cancellation_requests_consumed, cancellation=cancellation
             )
-            # Restoring the request count schedules another delivery. Consume
-            # that delivery here before raising the retained signal, otherwise
-            # downstream diagnostic/stream cleanup can mistake it for a new
-            # caller cancellation. Do not uncancel: the count remains owned by
-            # the caller and the original signal remains authoritative.
-            with suppress(asyncio.CancelledError):
-                await asyncio.sleep(0)
             if error is not None:
                 raise cancellation from error
             raise cancellation

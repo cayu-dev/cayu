@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import weakref
-from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, SupportsIndex
 
 from cayu._task_wait import (
     await_shielded_task_outcome,
     bound_once_cancelled,
-    restore_task_cancellation_requests,
+    redeliver_task_cancellation,
 )
 from cayu.environments.admission import (
     _CAPABILITY_IDENTITY_ADAPTER,
@@ -658,12 +657,10 @@ async def _await_exposure_admission_settlement(exposure: _EnvironmentExposure) -
     if cancellation is not None:
         if exposure.admission.settlement_task is not None:
             attach_environment_factory_cleanup_settlement_task(cancellation, task)
-        restore_task_cancellation_requests(
+        await redeliver_task_cancellation(
             outcome.cancellation_requests_consumed,
             cancellation=cancellation,
         )
-        with suppress(asyncio.CancelledError):
-            await asyncio.sleep(0)
         if cleanup_failure is not None:
             raise cancellation from cleanup_failure
         raise cancellation
@@ -716,11 +713,9 @@ async def await_environment_exposure_settlement(
     if cancellation is not None:
         if outcome.timed_out or error is not None:
             attach_environment_factory_cleanup_settlement_task(cancellation, task)
-        restore_task_cancellation_requests(
+        await redeliver_task_cancellation(
             outcome.cancellation_requests_consumed, cancellation=cancellation
         )
-        with suppress(asyncio.CancelledError):
-            await asyncio.sleep(0)
         if error is not None:
             raise cancellation from error
         raise cancellation

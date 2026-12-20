@@ -36,16 +36,10 @@ _LOG_METHODS = frozenset({"debug", "info", "warning", "error", "exception", "cri
 
 # path -> function qualname -> count of remaining sites, with why each stays.
 ALLOWED: dict[str, dict[str, int]] = {
-    "runtime/_environment_exposure.py": {
+    "_task_wait.py": {
         # ``await asyncio.sleep(0)`` taking the delivery of a cancellation the code
         # itself just restored, immediately before raising that same cancellation.
-        "_await_exposure_admission_settlement": 1,
-        "await_environment_exposure_settlement": 1,
-    },
-    "runtime/_environment_lifecycle.py": {
-        # ``await asyncio.sleep(0)`` taking the delivery of a cancellation the code
-        # itself just restored, immediately before raising that same cancellation.
-        "EnvironmentLifecycle._await_pre_exposure_admission_settlement": 1,
+        "redeliver_task_cancellation": 1,
     },
     "runtime/_tool_invocation/cancellation.py": {
         # ``await asyncio.sleep(0)`` taking the delivery of a cancellation the code

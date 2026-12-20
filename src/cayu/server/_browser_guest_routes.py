@@ -6,7 +6,11 @@ import contextlib
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
 
-from cayu._task_wait import consume_pending_task_cancellation, restore_task_cancellation_requests
+from cayu._task_wait import (
+    absorb_consumed_cancellation_delivery,
+    consume_pending_task_cancellation,
+    restore_task_cancellation_requests,
+)
 from cayu.runtime._browser_control_authorization import BrowserControlPermissionDenied
 from cayu.runtime._browser_control_channel import (
     BrowserGuestCommandOwner,
@@ -128,6 +132,9 @@ def create_browser_guest_router(
                 before = task.cancelling()
                 consume_pending_task_cancellation(primary)
                 consumed = before - task.cancelling()
+            # Before Python 3.13 a restored request could still cancel this cleanup, whether
+            # it was consumed here or by the channel's own timeout above.
+            await absorb_consumed_cancellation_delivery()
             if command_owner is not None or bound is not None:
                 try:
                     if command_owner is not None:

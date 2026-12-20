@@ -43,6 +43,7 @@ from cayu._task_wait import (
     CapturedAwaitableOutcome,
     await_shielded_task_outcome,
     capture_awaitable_outcome,
+    redeliver_task_cancellation,
     restore_task_cancellation_requests,
 )
 from cayu._validation import (
@@ -1787,7 +1788,7 @@ class Runner(ABC):
             attach_cancellation_artifacts(outcome.cancellation, result.artifacts)
             if failure is not None:
                 attach_runner_cancellation_failure(outcome.cancellation, failure)
-            restore_task_cancellation_requests(
+            await redeliver_task_cancellation(
                 outcome.cancellation_requests_consumed,
                 cancellation=outcome.cancellation,
             )
@@ -1842,12 +1843,15 @@ class Runner(ABC):
         elif captured is not None:
             self._record_terminal_lifecycle(task)
         cancellation = outcome.cancellation
-        restore_task_cancellation_requests(
-            outcome.cancellation_requests_consumed, cancellation=cancellation
-        )
         if failure is not None and _contains_runner_fatal_signal(failure):
+            restore_task_cancellation_requests(
+                outcome.cancellation_requests_consumed, cancellation=cancellation
+            )
             raise failure
         if cancellation is not None:
+            await redeliver_task_cancellation(
+                outcome.cancellation_requests_consumed, cancellation=cancellation
+            )
             if failure is not None:
                 attach_runner_cancellation_failure(cancellation, failure)
                 raise cancellation from failure

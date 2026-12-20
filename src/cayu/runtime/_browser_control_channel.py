@@ -15,7 +15,11 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
-from cayu._task_wait import consume_pending_task_cancellation, restore_task_cancellation_requests
+from cayu._task_wait import (
+    absorb_consumed_cancellation_delivery,
+    consume_pending_task_cancellation,
+    restore_task_cancellation_requests,
+)
 from cayu._validation import canonical_durable_json_bytes
 from cayu.runtime._browser_control_authorization import (
     BrowserControlPermissionDenied,
@@ -479,6 +483,8 @@ class BrowserGuestCommandOwner:
             before = task.cancelling()
             consume_pending_task_cancellation(cancellation)
             consumed = before - task.cancelling()
+            # Before Python 3.13 the consumed request could still cancel the fence below.
+            await absorb_consumed_cancellation_delivery()
         try:
             if self.publication_transition is not None:
                 source, successor = self.publication_transition
@@ -768,6 +774,8 @@ async def acquire_browser_guest_control(
             before = task.cancelling()
             consume_pending_task_cancellation(primary)
             consumed = before - task.cancelling()
+            # Before Python 3.13 the consumed request could still cancel the fence below.
+            await absorb_consumed_cancellation_delivery()
         try:
             await coordinator._fence_guest_acquisition(
                 expected=pending, lease_until_ms=lease_until_ms, audit=audit

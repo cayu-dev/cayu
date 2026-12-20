@@ -22,7 +22,7 @@ from cayu._task_wait import (
     await_shielded_task_outcome,
     capture_awaitable_outcome,
     consume_pending_task_cancellation,
-    restore_task_cancellation_requests,
+    redeliver_task_cancellation,
     unexpected_child_cancellation_error,
 )
 from cayu._validation import MAX_DURABLE_JSON_INTEGER
@@ -422,7 +422,7 @@ async def _settle_artifact_write(
             started_monotonic=started_monotonic,
             operation_name=operation_name,
         )
-        restore_task_cancellation_requests(
+        await redeliver_task_cancellation(
             waited.cancellation_requests_consumed,
             cancellation=cancellation,
         )
@@ -505,7 +505,7 @@ async def _settle_artifact_write(
         )
         cancellation.add_note("Artifact write also failed while caller cancellation was pending.")
     if cancellation is not None:
-        restore_task_cancellation_requests(
+        await redeliver_task_cancellation(
             waited.cancellation_requests_consumed,
             cancellation=cancellation,
         )

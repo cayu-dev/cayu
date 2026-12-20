@@ -227,6 +227,25 @@ def restore_task_cancellation_requests(
                 current_task.cancel()
 
 
+async def redeliver_task_cancellation(count: int, *, cancellation: asyncio.CancelledError) -> None:
+    """Restore consumed requests just before raising the ``cancellation`` they belong to.
+
+    Restoring a request schedules another delivery. Left pending, it would cancel the next
+    await of whoever handles the raised cancellation, as if a new one had arrived. Before
+    Python 3.13 that holds even after an owner such as ``asyncio.timeout`` or a task group
+    calls ``Task.uncancel()``. Receive that delivery here: the raised ``cancellation``
+    carries the signal, and ``Task.cancelling()`` keeps its count.
+
+    Use this only when the cancellation is raised next. A caller that returns or raises
+    something else must leave the request pending with ``restore_task_cancellation_requests``.
+    """
+
+    restore_task_cancellation_requests(count, cancellation=cancellation)
+    if count:
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.sleep(0)
+
+
 async def await_shielded_task_outcome(
     task: asyncio.Future[_ResultT],
     *,
@@ -405,7 +424,7 @@ async def run_thread_to_completion(
     thread_task = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
     outcome = await await_shielded_task_outcome(thread_task)
     if outcome.cancellation is not None:
-        restore_task_cancellation_requests(
+        await redeliver_task_cancellation(
             outcome.cancellation_requests_consumed,
             cancellation=outcome.cancellation,
         )
