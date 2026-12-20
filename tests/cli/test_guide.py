@@ -1110,7 +1110,7 @@ def test_long_running_guide_snippets_run_together(capsys, tmp_path: Path) -> Non
     assert main(["guide", "long-running"]) == 0
     guide = capsys.readouterr().out
     snippets = re.findall(r"```python\n(.*?)```", guide, re.DOTALL)
-    assert len(snippets) == 12
+    assert len(snippets) == 13
     namespace: dict[str, Any] = {}
     for snippet in snippets:
         exec(compile(snippet, "long-running", "exec"), namespace)

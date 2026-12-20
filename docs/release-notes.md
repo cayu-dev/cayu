@@ -1,5 +1,299 @@
 # Release notes
 
+## v0.30.0
+
+Upgrade: No storage migration is needed when moving from 0.29.0: storage
+stays at revision 169 with compatibility floor 161, so a deploy can be rolled
+back to 0.29.0 by redeploying it. Server contract stays 94 and app manifest
+schema stays 19; no CLI JSON `schema_version` changed. Before upgrading, let
+sessions asleep in `sleep_until` wake and answer pending `ask_user` questions:
+both continue only on the Cayu version they paused on. Read Breaking changes
+if you script `cayu cloud gateway keys create`, `cayu cloud compass findings
+accept` or `cayu objectives validate --output`, test with `FakeGitHub`, use
+the Claude Code or Codex extras, serve routes under `/.cayu`, or save
+structured session replays as eval cases.
+
+### Breaking changes
+
+- A session paused in `sleep_until`, or waiting for an `ask_user` answer, when
+  Cayu's version changes is refused with `ExecutionProfileMismatchError`
+  (`runtime`) when it continues. This is how earlier upgrades behave too, and
+  it applies again when rolling back. Nothing is lost: a refused wake is
+  retried with backoff for 24 hours, and the version that paused the session
+  can still continue it. Otherwise interrupt the session and resume it with a
+  new message, which drops the paused call's result. Pending tool approvals,
+  finished sessions and ordinary queued tasks, task series included, continue on
+  0.30.0 when nothing but Cayu changed. A parent that waits in the foreground for
+  a subagent doesn't, also when the subagent itself waits for an approval.
+- A session turn queued through `TaskStoreDispatcher` fails for good when a worker
+  of another Cayu version picks it up, as in earlier releases. Let that queue
+  drain before you upgrade or roll back.
+- `cayu.connectors.github.tools()` returns two more read tools,
+  `github_read_file` and `github_list_issues`, so an agent that takes the whole
+  list offers them to its model. To keep the earlier set, pick the tools by name.
+  Sessions that use these tools, pending approvals included, are refused after
+  any restart, as before, unless the application gives each tool's spec an
+  `execution_profile_identity`. With one, they continue on 0.30.0 only if the
+  tool set stayed the same. No new GitHub permission is needed.
+- `cayu cloud gateway keys create --personal` requires `--lifetime-cap USD`,
+  and `--cap` is refused for personal keys. Periodic caps remain for service
+  keys.
+- `cayu cloud compass findings accept` no longer takes `--anatomy`; drop it.
+  Accepting keeps the step the finding observed, and the Agent's declared
+  objectives decide which files a mission may edit.
+- `cayu cloud` commands that Cayu Cloud answers with 401 for a saved login now
+  report `login_required` as the error category. A refused Organization API
+  key keeps its category.
+- `cayu cloud cases write` no longer sends a kept request again by itself after a
+  lost answer, since that could have bought a second job. It looks the request up
+  without buying, or asks you to decide.
+  - It exits 3 when your request wasn't started: an unfinished job holds it, or
+    the run only settled an earlier one. The previous version queued behind the
+    unfinished job and exited 0, or 2 with `--wait`.
+  - `--after-job JOB_ID` alone uses that job's exact window and agent. With a
+    relative or different window, another agent or someone else's job it exits 2
+    before buying, where the previous version started a new job.
+  - The same fixed-window command run with the previous version and again with this
+    one within a week can buy twice. Check `cayu cloud cases writes list` first.
+  - A state file that can't be read stops the command.
+- The tables of `cayu cloud connections bound` and `requests` head their last
+  resource column `RESOURCES` instead of `REPOSITORIES` and prefix values with
+  their kind. `--json` is unchanged.
+- `cayu objectives validate --output FILE` writes no file when a declaration
+  can't be read in full, an input reference is invalid, the destination is
+  hard-linked, or the report would replace an input or shadow an import. It
+  exits 2 as before, and an older file at that path stays. When the destination is
+  the problem it prints only the refusal: choose another path, or run it without
+  `--output` to see the report.
+- `cayu check` and the commands that read project source report
+  `SCAFFOLD_MODULE_SOURCE_INVALID` as an error for a file nested too deeply to
+  analyze, instead of skipping it. Split the expression it names.
+- `cayu.connectors.github.testing.FakeGitHub` follows GitHub more closely:
+  `set_file` raises `ValueError` for a branch, tag or commit that doesn't
+  exist, so add it first; a pull request is compared and merged against its
+  base branch's head, and a different `base_sha` is refused, as is a fork's
+  pull request without `files`. `Repository.contents` holds blob shas instead
+  of bytes.
+- The `cayu[codex]` extra pins `openai-codex==0.179.0` (was 0.163.0) and
+  `cayu[claude-agent-sdk]` needs `claude-agent-sdk>=0.2.199`. A project that
+  pins either package moves its own pin.
+- A project that copies in the new `integrations/http/generated/` files drops
+  `agent_name=` from its `build_generated_router(...)` call and from any direct
+  `inbox_counts(...)` or inbox router call. A page that wants one agent's items
+  passes `agent_name` in the query. A project that keeps its own generated files
+  isn't affected.
+- A custom `TaskStore` that sets `supports_task_series` has to accept
+  `requeue=` in `save_task_series` and `withdraw_queued=` in
+  `delete_task_series`, and implement `reconcile_task_series`, before an
+  application can use them with it. A custom `ExternalAgentAdapter` may see
+  `model=None`.
+- A proposal ended with `close_session` before its call started reads `closed`,
+  not `unsettled`, and its `reason` is the one given at the close. Code that
+  matches every status needs the new one.
+- A task attempt that a handler's own `HandlerTimeLimit` ends is now retried under
+  the task's `TaskRetryPolicy`, as for the worker's limit. It used to end the
+  retry series. Catch `ExecutionDeadlineExceeded` and return a
+  `TaskRetryAttemptReport` to decide otherwise.
+- With `RememberKnowledgePolicy(require_basis=True)`, the `remember_knowledge`
+  tool's schema says that a basis is required. An agent that gave that tool a
+  stable identity has its sessions from before the upgrade refused when they
+  continue.
+- `168.63.129.16`, Azure's platform address, counts as not public everywhere,
+  including `web_fetch` and the egress broker.
+- Paths under `/.cayu` belong to Cayu: a project router or an external-wait
+  `delivery_path` there is refused.
+- An eval judge is reported as `same_model` when the judged session, or any
+  model call in it, used the judge's own provider and model, also when a model
+  slot or failover chose it at run time. A judgment that requires an
+  independent model is then withheld.
+- 0.29.0 can't open two kinds of eval record that 0.30.0 can save: a case made
+  from a structured session replay (`structured_output_revision` on its
+  input), and a suite with a `structured_output_field` assertion. Nor can it
+  load a saved trial result whose structured answer isn't a JSON object. They
+  are written only when you use those features; leave them until you no longer
+  need to roll back. Other records in the same store stay readable.
+
+### Deprecations
+
+- `cayu.managed_settings.model_setting()`, deprecated in 0.19.0, and fencing
+  a claimed task mutation with only `lease_expires_at`, deprecated in 0.18.0,
+  remain deprecated and are due for removal in a future minor release. Use
+  `CayuApp.require_model()` with `register_agent(..., model_slot=...)`, and
+  pass the claim's `claim_generation`.
+
+### Added
+
+- `app.on_connection_event(slot, events=..., task=...)` and
+  `app.on_webhook_endpoint(name, task=...)` turn Cayu Cloud's verified webhook
+  deliveries, such as a Slack mention, into tasks. `cayu serve` and
+  `create_agent_service` serve `POST /.cayu/webhooks/...`, check Cloud's signed
+  token and the body's hash, and make one task per delivery however often it
+  is resent.
+- `open_application_stores()` also opens a task step store on the same
+  database and pool (`task_steps=False` leaves it out), and
+  `app.task_step_store` exposes it, so a handler saves its finished steps with
+  `task_steps(app.task_step_store, task)`.
+- `SessionApprovalCheckpointPending`, `SessionInputCheckpointPending` and
+  `SessionWakeCheckpointPending` in `cayu.sessions` say what blocks a resume.
+  They are `RuntimeError` subclasses with the earlier messages.
+- `cayu.connectors.github.open_pull_request_once` opens a pull request of one
+  commit once, looked up by its head branch. It never moves a branch or
+  resends a write whose answer was lost. `FakeGitHub` answers blob, tree,
+  commit and ref writes, opening pull requests, repository labels and
+  sub-issues, and `file_issue_once` answers the issue's `id`.
+- GitHub tools: `github_read_file` reads a file at a ref with its blob sha, in
+  parts when it is long, and `github_list_issues` lists a repository's issues.
+  For application code, `ensure_label` makes a label exist and
+  `link_sub_issue` puts an issue under its parent; both are safe to run again.
+- `cayu.connectors.slack` posts a message once from application code:
+  `post_once` looks for an earlier post by the caller's key before it sends,
+  `post_thread_once` does so for a message and its thread, and both can bring
+  what is there up to date. A lost answer is looked for and never sent again;
+  `SlackPostUnknown` says when Slack can't settle it. `find_post` is the lookup.
+- `TaskTypeSpec(creation=TaskCreationDefaults(...))` gives the runs of a declared
+  task type their title, concurrency key and restart settings, whether they are
+  started from the CLI, the API or a replay. The tasks of a graph get the title and
+  key but can't be restarted. The key can include the value of an input field.
+  `task_create_for(spec, input)` builds the same request for application code and
+  series templates.
+- `ToolCallProposalOutcome` says who approved or denied a proposed call and when
+  (`decided_by` and `decided_at`), who closed it, whether the session is
+  `abandoned`, and in `approval_refusal` why the running build would refuse an
+  approval that is still waiting, for example after a deploy changed the tool.
+- `cayu check` warns with `KNOWLEDGE_CHECK_NO_TRIGGER` about a knowledge check
+  that nothing in the project starts. `--fail-on warning` fails on it.
+- `cayu.egress.PublicHttpTransport` is an HTTPX transport for an application's own
+  requests that connects only to public addresses. It checks and pins the address
+  as it opens each connection, redirects included.
+- `FakeSlack` answers `auth.test` and `chat.update`.
+- `reconcile_task_series(store, wanted, prefix=...)` keeps stored task series in
+  step with an application's configuration, also when several processes start at
+  once: it creates, changes and retires them, and moves the occurrence already
+  queued to the new time. `save_task_series(..., requeue=True)` does so for one
+  series. Read an occurrence's series and time with `task_occurrence(task)`, not
+  from its id, which can now end in a number.
+- The Claude Code and Codex adapters take `raw_events=True`, which records the
+  CLI's own events on the session, and `model=None`, which runs the model the
+  CLI picks and records which one it was. `ExternalAgentError.codes` says why a
+  run failed. Raw events hold tool arguments and results: leave them off when
+  those are private.
+- Project metrics: an optional metrics file beside a project's objectives,
+  checked by `cayu objectives validate` and listed by `cayu metrics list`.
+  `cayu.evals` can record and replay metric evidence, reduce it exactly, and
+  replay metric qualification and comparisons with exact intervals. Add the
+  `metrics` pointer only once every tool that loads the declaration runs
+  0.30.0; an earlier release refuses the key.
+- Eval assertions read an agent's last validated structured answer from
+  `context.structured_output`, with `has_structured_output` telling a JSON
+  null from no answer, and agent trials keep it.
+- A completed, tool-free structured run can become an eval case when a
+  registered target requests the same output contract, and authored suites
+  accept field assertions on the answer.
+- `cayu session transcript-message SESSION_ID INDEX` reads one full redacted
+  transcript message.
+- `cayu cloud gateway delegations show|grant|revoke` manages a member's
+  allowance for personal Gateway keys, and `cayu cloud whoami` shows the
+  Gateway's public address.
+- `cayu cloud connections bind --resource KIND=VALUE` names what a binding
+  reaches, such as `channel='#support'`; `--repository` still works.
+- `cayu.tools.MAX_TOOL_TERMINAL_PAYLOAD_BYTES` lets a tool declare the largest
+  result Cayu stores by name, also inside a `ToolSpec` that `cayu check` reads.
+- A knowledge maintenance pass can name who pays for the agent rechecks it
+  starts (`KnowledgeRecheckCharge`), and `agent_knowledge_check(cap=...)` is
+  optional.
+- `CloudAgentBrokerEgressAdapter` can make its own broker client, which closes with
+  the last session that uses it. A client you pass stays yours to close.
+- `EgressBindingLimitError`, a `ValueError`, says how many bindings an egress
+  factory needs and how many one authority holds.
+
+### Changed
+
+- `ExecCommand.process` passes empty and blank arguments through; only the program
+  name must not be blank. Brokered sandboxes don't take them yet, so their runner
+  still refuses one before it sends the command: use `ExecCommand.bash` there.
+  Rebuild a sandbox image that has an older command sidecar to use one elsewhere.
+- `RunnerWorkspace` writes a file larger than one command's input in parts and
+  makes it visible in one rename, so a brokered sandbox takes files over about
+  740 KB. A custom runner names its bound with `max_exec_stdin_bytes`.
+- A task ended by a handler's own `HandlerTimeLimit` records the same details as
+  one ended by the worker's limit: the limit, its grace period and the sessions it
+  started. `cayu guide long-running` shows a limit per task type or input.
+- With `require_basis=True`, `remember_knowledge` refuses a note that has neither a
+  basis nor `same_as` before a person is asked to approve it.
+- `web_fetch` also asks for JSON, so a source that honors `Accept` strictly no
+  longer answers 406 or 415 for it.
+- Reading an AWS credential refuses a part that isn't printable ASCII, naming
+  the part and never its value.
+- `knowledge_check_producer(max_entries=...)` takes any positive number.
+- The Overview and `/app/inbox` of a newly generated app show the whole
+  application's inbox, with every agent's approvals, knowledge proposals and
+  notices, as far as the signed-in person may see them. They showed only the
+  main agent's items before.
+- Session inspection redacts sensitive fields inside JSON text as well as in
+  structured values.
+- A new SQLite store is created in one transaction, and opening one from
+  several processes at once no longer fails with a locked database or a
+  half-made schema.
+- The application module no longer imports collaboration types that only its
+  annotations name, so processes start with fewer modules.
+- The guides and the generated `AGENTS.md` name the Cayu part for needs that
+  applications rebuilt by hand, and `cayu cloud` help says that a mission's
+  final cost can pass the limit that stops new work.
+
+### Fixed
+
+- Task retries: a retryable failure after another attempt succeeded releases
+  its claim and records its usage, and recovering a lost retry on SQLite or
+  Postgres registers its successor.
+- A worker that shuts down finishes writing an ordinary task's cancellation
+  instead of leaving the task claimed.
+- Manual approval recovery refuses to replace a result that is already staged,
+  and an approval retry keeps its siblings' staged results.
+- Abandoning an orphaned session clears its pending interruption, so it
+  reaches `session.failed`, and closing a session can be retried after a
+  failed attempt. A custom task store opts in with
+  `supports_session_retention_plan_release`.
+- A stop that lands while a parent pauses for a child keeps its reason and
+  request.
+- Eval applications that declare a model slot read its binding instead of
+  running on the fallback model.
+- The check that a sandbox holds no provider credentials no longer fails a clean
+  sandbox that runs as a non-root user with Python 3.11 to 3.13.
+- A brokered coding factory made with `from_env` closes its broker client with the
+  application. A factory that isn't registered needs its own
+  `close_idle_resources()` call.
+- A knowledge maintenance pass no longer resolves a flag that another pass raised
+  while its own check couldn't tell.
+- On Python 3.11, cancelling a caller while a worker, a Lambda sandbox or a
+  verified completion shuts down is no longer lost or replaced. On Python 3.11
+  and 3.12, a cancellation that Cayu hands back after its cleanup no longer
+  cancels the caller's next `await` as well.
+- A slow close of an isolated tool's input no longer reports a failed write.
+- An external agent's launch files stay until its cleanup has finished.
+- `cayu check` accepts a `ToolSpec` imported from `cayu.tools`.
+
+### Known issues
+
+- A managed spending ceiling (`budget.ceiling.*`) doesn't work yet for an agent
+  that uses the Cayu Gateway: its runs on Gateway models are refused before the
+  first model call, as in 0.29.0. Leave the ceiling unset there, and cap
+  sessions in code with prices from `GatewayPrices`, as `cayu guide providers`
+  shows.
+
+### Upgrade
+
+1. Let these finish on 0.29.0: sessions that are asleep or waiting for an answer,
+   parents that wait in the foreground for a subagent, and turns queued through
+   `TaskStoreDispatcher`.
+2. Deploy 0.30.0. No migration runs.
+3. To roll back, let what 0.30.0 paused or queued in the same ways finish first,
+   then redeploy 0.29.0. If you moved a stored task series with `requeue=True` or
+   `reconcile_task_series`, check its next run afterwards: 0.29.0 skips a time
+   whose occurrence was withdrawn.
+   Sessions started on 0.30.0 with a changed tool set (the whole `github.tools()`
+   list, or `remember_knowledge` with `require_basis=True`) are refused by 0.29.0
+   as well.
+
 ## v0.29.0
 
 Upgrade: No storage migration is needed when moving from 0.28.0: storage

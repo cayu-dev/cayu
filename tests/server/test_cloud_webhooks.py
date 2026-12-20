@@ -8,6 +8,7 @@ import hashlib
 import json
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -230,21 +231,26 @@ def test_a_delivery_sent_again_finds_its_task_without_running_the_task_function(
     asyncio.run(scenario())
 
 
+# Each makes its token inside the test: one made while the tests are collected can have
+# expired by the time its test runs, and an expired token rightly gets another answer.
 @pytest.mark.parametrize(
-    "headers",
+    "make_headers",
     [
-        pytest.param({}, id="missing"),
-        pytest.param({"x-cayu-cloud-delivery": "not-a-token"}, id="malformed"),
-        pytest.param(_headers(GITHUB_BODY, key=OTHER_KEY), id="another-key"),
-        pytest.param(_headers(b"another body"), id="another-body"),
+        pytest.param(lambda: {}, id="missing"),
+        pytest.param(lambda: {"x-cayu-cloud-delivery": "not-a-token"}, id="malformed"),
+        pytest.param(lambda: _headers(GITHUB_BODY, key=OTHER_KEY), id="another-key"),
+        pytest.param(lambda: _headers(b"another body"), id="another-body"),
         pytest.param(
-            _headers(GITHUB_BODY, token_type="cayu-proxy-identity+jwt"), id="not-delivery"
+            lambda: _headers(GITHUB_BODY, token_type="cayu-proxy-identity+jwt"), id="not-delivery"
         ),
     ],
 )
-def test_a_bad_or_missing_token_gets_401_and_no_task(headers: dict[str, str]) -> None:
+def test_a_bad_or_missing_token_gets_401_and_no_task(
+    make_headers: Callable[[], dict[str, str]],
+) -> None:
     async def scenario() -> None:
         app, client = _receiving()
+        headers = make_headers()
         async with client:
             response = await client.post("/.cayu/webhooks/x", content=GITHUB_BODY, headers=headers)
         assert response.status_code == 401
