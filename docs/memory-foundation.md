@@ -2132,7 +2132,9 @@ active revisions stay as they are, and those on entries that are gone or on revi
 are no longer current or active still settle. Two
 passes for two namespaces can share one registry. Passes running at once on the same
 namespace raise and resolve idempotently; when their verdicts differ the last write
-stands until the next pass.
+stands until the next pass. A check that gave no verdict on a revision (it couldn't tell,
+or wasn't due) resolves nothing there, also not a flag another pass raised meanwhile
+(`KnowledgeFlagScan.undecided`).
 
 Cayu sets no upper bound on `max_entries`: an application may derive it, for example from
 what is left of a budget divided by what one check costs. A pass holds that many entries in

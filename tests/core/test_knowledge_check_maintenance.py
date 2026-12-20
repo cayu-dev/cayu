@@ -172,6 +172,28 @@ async def test_a_pass_takes_any_positive_number_of_entries() -> None:
             _pass(knowledge, notices, catalog.checks(), max_entries=refused)
 
 
+@pytest.mark.parametrize("verdict", ["cannot_tell", "still_correct"])
+async def test_only_a_verdict_resolves_a_flag_raised_during_the_pass(stores, verdict) -> None:
+    knowledge, notices = stores
+    await knowledge.create_entry(_entry("returns", "4411"), access_scope=SCOPE)
+    ref = KnowledgeRevisionRef(entry_id="returns", revision=1)
+
+    async def overtaken(_subject):
+        # Another pass finds the revision wrong after this one read the flags.
+        await raise_knowledge_flag(notices, ref, "catalog_row_removed", "No longer listed")
+        return getattr(KnowledgeCheckVerdict, verdict)()
+
+    check = KnowledgeCheck(
+        id="catalog-rows", reasons=frozenset({"catalog_row_removed"}), run=overtaken
+    )
+    result = await _pass(knowledge, notices, KnowledgeChecks([check])).run()
+    flags = await list_knowledge_flags(notices)
+    if verdict == "cannot_tell":
+        assert [flag.ref for flag in flags] == [ref] and result.resolved == ()
+    else:
+        assert flags == [] and [flag.ref for flag in result.resolved] == [ref]
+
+
 async def test_the_pass_flags_what_is_wrong_and_confirms_what_still_holds(stores) -> None:
     knowledge, notices = stores
     await _seed(knowledge)

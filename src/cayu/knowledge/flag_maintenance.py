@@ -170,6 +170,10 @@ class KnowledgeFlagScan(BaseModel):
     producer's that is still on a current revision only when the scan covered that entry;
     without ``covered`` it assumes the scan covered every entry in the pass's namespace,
     labels and access scope, and nothing outside them.
+
+    ``undecided`` names the revisions and reasons the scan covered but didn't judge (a check
+    that couldn't tell, or wasn't due). A flag found there afterwards was raised by someone
+    else meanwhile, such as another pass, so this scan doesn't resolve it.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -177,6 +181,7 @@ class KnowledgeFlagScan(BaseModel):
     findings: tuple[KnowledgeFlagFinding, ...] = ()
     complete: bool = True
     covered: frozenset[str] | None = None
+    undecided: frozenset[tuple[KnowledgeRevisionRef, str]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -304,11 +309,13 @@ class KnowledgeFlagMaintenance:
         found: list[tuple[KnowledgeFlagProducer, KnowledgeFlagFinding]] = []
         complete: list[KnowledgeFlagProducer] = []
         covered: dict[str, frozenset[str] | None] = {}
+        undecided: set[tuple[KnowledgeRevisionRef, str]] = set()
         incomplete: list[str] = []
         for producer in self._producers:
             with recheck_charge_scope(rechecks):
                 scan = await producer.scan()
             covered[producer.id] = scan.covered
+            undecided |= scan.undecided
             for finding in scan.findings:
                 if finding.reason not in producer.reasons:
                     raise ValueError(
@@ -355,6 +362,14 @@ class KnowledgeFlagMaintenance:
             for producer in self._producers
             for reason in producer.reasons
         }
+
+        def settles_in(flag: KnowledgeFlag) -> frozenset[str] | None:
+            # Undecided on this revision, the scan vouches for nothing: its flag settles
+            # only once the revision is replaced or gone.
+            if (flag.ref, flag.reason) in undecided:
+                return frozenset()
+            return coverage[flag.reason]
+
         resolved: list[KnowledgeFlag] = []
         truncated = False
         if coverage:
@@ -365,7 +380,7 @@ class KnowledgeFlagMaintenance:
             ):
                 if flag.reason not in coverage or (flag.ref, flag.reason) in keep:
                     continue
-                covered_ids = coverage[flag.reason]
+                covered_ids = settles_in(flag)
                 if covered_ids is not None and flag.ref.entry_id in covered_ids:
                     # The scan read this entry in the pass's scope and didn't find it again.
                     settle.append(flag)
@@ -404,7 +419,7 @@ class KnowledgeFlagMaintenance:
                 settle += [
                     flag
                     for flag in to_read[entry_id]
-                    if self._settled(flag, entry_state, coverage[flag.reason])
+                    if self._settled(flag, entry_state, settles_in(flag))
                 ]
             for flag in settle:
                 done = await resolve_knowledge_flag(self._writer, flag.ref, flag.reason)
