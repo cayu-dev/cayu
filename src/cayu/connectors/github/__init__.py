@@ -17,9 +17,10 @@ again at half the size (``page_too_slow``), and ``pull_facts_fragment`` with
 the body ends with a hidden ``Marker``, looked up first among the caller's own login's writes
 (``trusted_markers`` reads them back; ``markers_of`` reads every marker of a body).
 ``open_pull_request_once`` opens a pull request of one commit once, looked up by its head
-branch. ``tools(client=None, slot="github")`` answers GitHub to a
-model as ``github_read_pull``, ``github_list_pulls``, ``github_read_issue`` and
-``github_read_job_log``; with ``include_writes=True`` also ``github_comment``,
+branch. ``ensure_label`` makes sure a label exists, and ``link_sub_issue`` puts a filed issue
+under its parent. ``tools(client=None, slot="github")`` answers GitHub to a
+model as ``github_read_pull``, ``github_list_pulls``, ``github_read_issue``,
+``github_read_job_log``, ``github_read_file`` and ``github_list_issues``; with ``include_writes=True`` also ``github_comment``,
 ``github_rerun_failed_jobs``, ``github_update_branch`` and ``github_merge_pull``, which
 ``approval_policy(inner)`` sends for approval and ``review_fields()`` shows by repository,
 number and head commit. See ``docs/connector-toolkits.md``.

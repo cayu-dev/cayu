@@ -41,7 +41,14 @@ WRITES = (
     "github_update_branch",
     "github_merge_pull",
 )
-READS = ("github_read_pull", "github_list_pulls", "github_read_issue", "github_read_job_log")
+READS = (
+    "github_read_pull",
+    "github_list_pulls",
+    "github_read_issue",
+    "github_read_job_log",
+    "github_read_file",
+    "github_list_issues",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -90,13 +97,17 @@ def test_the_toolkit_has_read_tools_and_write_tools_only_when_asked() -> None:
         **dict.fromkeys(WRITES, ToolEffect.EXTERNAL),
         **dict.fromkeys(READS, ToolEffect.NONE),
     }
-    assert all(tool.spec.max_terminal_payload_bytes == MAX_TERMINAL_PAYLOAD_BYTES for tool in tools)
+    assert {
+        tool.name
+        for tool in tools
+        if tool.spec.max_terminal_payload_bytes != MAX_TERMINAL_PAYLOAD_BYTES
+    } == {"github_read_file"}
     assert [tool.name for tool in tools] == [*READS, *WRITES]
     assert [tool.name for tool in tools if not tool.spec.parallel_safe] == list(WRITES)
-    assert all("may need a person's approval" in tool.description for tool in tools[4:])
+    assert all("may need a person's approval" in tool.description for tool in tools[6:])
     # The read tools' client refuses writes before they leave, whatever a read tool sends.
-    assert all(vars(tool)["_gh"].read_only for tool in tools[:4])
-    assert not any(vars(tool)["_gh"].read_only for tool in tools[4:])
+    assert all(vars(tool)["_gh"].read_only for tool in tools[:6])
+    assert not any(vars(tool)["_gh"].read_only for tool in tools[6:])
 
 
 def test_read_pull_answers_the_facts_a_model_acts_on() -> None:

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 import math
 import re
 from collections.abc import Callable, Collection, Mapping
+from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
+from urllib.parse import quote
 
 from cayu.connections import ConnectionCallError, ConnectionClient
 from cayu.connectors import _common
@@ -22,6 +26,7 @@ from cayu.connectors.github._errors import (
 )
 from cayu.connectors.github.client import (
     DEFAULT_SLOT,
+    RAW_MEDIA_TYPE,
     GitHubClient,
     _checked_repository,
     _LogDownloadFailed,
@@ -33,6 +38,14 @@ from cayu.connectors.github.pulls import (
     PullState,
     list_pulls,
     read_pull,
+)
+from cayu.tools._terminal_bounds import (
+    TERMINAL_PAYLOAD_FIT_MARGIN_BYTES as _FIT_MARGIN,
+)
+from cayu.tools._terminal_bounds import (
+    terminal_payload_limit,
+    tool_result_fits,
+    tool_result_payload_bytes,
 )
 from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
 from cayu.tools.policy import ToolPolicy
@@ -48,6 +61,8 @@ READ_PULL = "github_read_pull"
 LIST_PULLS = "github_list_pulls"
 READ_ISSUE = "github_read_issue"
 READ_JOB_LOG = "github_read_job_log"
+READ_FILE = "github_read_file"
+LIST_ISSUES = "github_list_issues"
 COMMENT = "github_comment"
 RERUN_FAILED_JOBS = "github_rerun_failed_jobs"
 UPDATE_BRANCH = "github_update_branch"
@@ -61,6 +76,14 @@ _DEFAULT_COMMENTS = 20
 #: The page size the newest comments are read in: small enough that a page of the longest
 #: comments GitHub takes stays under the slot's answer limit.
 _COMMENTS_PAGE = 25
+#: Issues a page answers unless the call asks for another number, and the most: GitHub's own.
+_DEFAULT_ISSUES = 30
+_MAX_ISSUES = 100
+#: A file's contents as one object whatever the path is: text with its blob, a directory with
+#: its entries, and for a file over 1 MB the blob's sha alone.
+_OBJECT_MEDIA_TYPE = "application/vnd.github.object+json"
+#: The most entries GitHub's contents route lists of a directory.
+_MAX_DIRECTORY_ENTRIES = 1_000
 _TOO_LARGE = "upstream_response_too_large"
 _MAX_COMMENTS = 50
 _DEFAULT_LOG_LINES = 200
@@ -130,7 +153,14 @@ def tools(
     gh = None if resolved is None else GitHubClient(resolved, slot)
     writes_through = slot if write_slot is None else write_slot
     allowed = None if repositories is None else _allowed(repositories)
-    kinds: tuple[type[_GitHubTool], ...] = (_ReadPull, _ListPulls, _ReadIssue, _ReadJobLog)
+    kinds: tuple[type[_GitHubTool], ...] = (
+        _ReadPull,
+        _ListPulls,
+        _ReadIssue,
+        _ReadJobLog,
+        _ReadFile,
+        _ListIssues,
+    )
     reads = None if gh is None else gh.read_only_view()
     made: list[_GitHubTool] = [kind(reads, allowed, reviewer_app) for kind in kinds]
     if include_writes is True:
@@ -242,6 +272,8 @@ class _GitHubTool(Tool):
     EFFECT: ClassVar[ToolEffect] = ToolEffect.NONE
     #: The GitHub App permissions the tool's calls need, beside ``metadata:read``.
     SCOPES: ClassVar[tuple[str, ...]] = ()
+    #: The largest result the tool declares.
+    RESULT_BYTES: ClassVar[int] = _common.MAX_TERMINAL_PAYLOAD_BYTES
     #: How to tell whether a write that failed ambiguous took effect.
     CHECK: ClassVar[str] = "check whether it did"
 
@@ -266,7 +298,7 @@ class _GitHubTool(Tool):
                 },
                 effect=self.EFFECT,
                 parallel_safe=self.EFFECT is ToolEffect.NONE,
-                max_terminal_payload_bytes=_common.MAX_TERMINAL_PAYLOAD_BYTES,
+                max_terminal_payload_bytes=self.RESULT_BYTES,
             )
         )
         self._gh = gh
@@ -804,6 +836,342 @@ class _ReadJobLog(_GitHubTool):
             if _common.answer_fits(result):
                 return result
             tail, truncated = tail[len(tail) - len(tail) // 2 :], True
+
+
+class _ReadFile(_GitHubTool):
+    untrusted_content_source = True
+    NAME = READ_FILE
+    SCOPES = ("contents:read",)
+    # The lines a call asks for can be as large as anything Cayu stores, so that is declared.
+    RESULT_BYTES = terminal_payload_limit(None)
+    DESCRIPTION = (
+        "Read a text file at a branch, tag or commit: its text and the sha of its blob, which "
+        "names exactly what was read. next_line says where to read on when lines were left "
+        "out. line_cut says the one line returned was too long and lost its end: read it again "
+        "with start_line at it and lines 1. A directory's path answers its entries."
+    )
+    PROPERTIES = {
+        "path": {
+            "type": "string",
+            "description": "The path from the repository's root (src/app.py); / is the root.",
+        },
+        "ref": {
+            "type": "string",
+            "description": "A branch, tag or commit (default: the default branch).",
+        },
+        "start_line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The first line to return (default 1).",
+        },
+        "lines": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "How many lines to return (default: as many as fit a normal "
+            f"answer, about {_common.ANSWER_BUDGET_BYTES // 1024} KiB). Give it to read more or "
+            "less at once.",
+        },
+    }
+    REQUIRED = ("path",)
+
+    async def _run(
+        self, gh: GitHubClient, repository: str, args: dict[str, Any], ctx: ToolContext
+    ) -> ToolResult:
+        path = _path(args)
+        start = _number(args, "start_line") if "start_line" in args else 1
+        count = _number(args, "lines") if "lines" in args else None
+        ref = args.get("ref")
+        if ref is not None and (not isinstance(ref, str) or not ref.strip()):
+            raise _InvalidArguments("ref is a branch, tag or commit.")
+        found = (
+            await gh.request(
+                "GET",
+                f"/repos/{repository}/contents/{quote(path)}".rstrip("/"),
+                query=None if ref is None else {"ref": ref},
+                accept=_OBJECT_MEDIA_TYPE,
+            )
+        ).json()
+        place = {"repository": repository, "path": path or "/", "ref": ref}
+        kind = found.get("type")
+        if kind == "dir":
+            return self._within(ctx, {**place, **_directory(found)})
+        if kind != "file":
+            raise _Failed(
+                _common.error_result("not_a_file", f"{path} in {repository} is a {kind}.")
+            )
+        named = {"sha": found["sha"], "size": found.get("size")}
+        text = await _file_text(gh, repository, path, found, named)
+        every = _lines(text)
+        if start > max(len(every), 1):
+            raise _InvalidArguments(f"start_line is past the file's last line, {len(every)}.")
+        before = start - 1
+        wanted = "".join(every[before:] if count is None else every[before : before + count])
+
+        def answer(part: str, *, cut: bool = False) -> dict[str, Any]:
+            given = len(_lines(part))
+            after = start + given
+            return {
+                **place,
+                **named,
+                "text": part,
+                "start_line": start,
+                "lines": given,
+                "total_lines": len(every),
+                "next_line": after if after <= len(every) else None,
+                **({"line_cut": True} if cut else {}),
+            }
+
+        bound = self._bound(ctx)
+        # What the model reads is kept to the toolkits' answer budget, unless it asks for lines.
+        budget = bound if count is not None else _common.ANSWER_BUDGET_BYTES
+
+        def fitting(part: str) -> ToolResult | None:
+            # A character takes a byte or more, so a longer text can't fit.
+            if len(part) > budget:
+                return None
+            result = _common.answer_result(answer(part))
+            fits = tool_result_fits(result, bound) and len(result.content.encode()) <= budget
+            return result if fits else None
+
+        whole = fitting(wanted)
+        if whole is not None:
+            return whole
+        # The room for text beside the answer's other fields at their longest. Measuring a whole
+        # result is slow for a megabyte, so the cut is found by the text's own size.
+        bare = _common.answer_result(
+            answer("", cut=True) | {"lines": len(every), "next_line": len(every)}
+        )
+        shown = _most_held(
+            wanted[:budget],
+            content=budget - len(bare.content.encode()),
+            result=bound - _FIT_MARGIN - tool_result_payload_bytes(bare),
+        )
+        ended = wanted.rfind("\n", 0, shown) + 1
+        if ended:
+            return _common.answer_result(answer(wanted[:ended]))
+        # Not one whole line in that room: the first may still fit beside its own fields.
+        first = fitting(every[before])
+        if first is not None:
+            return first
+        return _common.answer_result(answer(wanted[:shown], cut=True))
+
+    def _bound(self, ctx: ToolContext) -> int:
+        return ctx.max_terminal_payload_bytes or terminal_payload_limit(self.RESULT_BYTES)
+
+    def _within(self, ctx: ToolContext, answer: dict[str, Any]) -> ToolResult:
+        result = _common.answer_result(_storable(answer))
+        if not tool_result_fits(result, self._bound(ctx)):
+            raise _too_large()
+        return result
+
+
+def _most_held(text: str, *, content: int, result: int) -> int:
+    """How many of ``text``'s first characters fit in ``content`` bytes of a result's content
+    and ``result`` bytes of the whole result, which holds them in ``structured`` too."""
+
+    low, high = 0, len(text)
+    while low < high:
+        middle = (low + high + 1) // 2
+        # Escaped as JSON in both, and once more where the content is a string of the result.
+        once = json.dumps(text[:middle], ensure_ascii=False)
+        size = len(once.encode())
+        twice = len(json.dumps(once, ensure_ascii=False).encode())
+        if size <= content and size + twice <= result:
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
+def _path(args: Mapping[str, Any]) -> str:
+    """The file's path, without its outer slashes. One with ``.`` or ``..`` in it is refused:
+    it could name a route of another repository."""
+
+    value = args.get("path")
+    message = "path is a path from the repository's root, without . or .. in it."
+    if not isinstance(value, str) or not value.strip():
+        raise _InvalidArguments(message)
+    path = value.strip("/")
+    if path and any(part in ("", ".", "..") for part in path.split("/")):
+        raise _InvalidArguments(message)
+    try:
+        path.encode()
+    except UnicodeEncodeError:
+        raise _InvalidArguments(message) from None
+    return path
+
+
+def _lines(text: str) -> list[str]:
+    """``text``'s lines with their line feeds: only those end a line, as git counts them."""
+
+    return [line for line in re.split(r"(?<=\n)", text) if line]
+
+
+def _directory(found: Mapping[str, Any]) -> dict[str, Any]:
+    entries = [
+        {name: entry.get(name) for name in ("name", "type", "size", "sha")}
+        for entry in found.get("entries") or ()
+    ]
+    return {"entries": entries, "complete": len(entries) < _MAX_DIRECTORY_ENTRIES}
+
+
+async def _file_text(
+    gh: GitHubClient,
+    repository: str,
+    path: str,
+    found: Mapping[str, Any],
+    named: Mapping[str, Any],
+) -> str:
+    """The file's text: from the answer itself, or for a file GitHub leaves out of it (over
+    1 MB) from its blob, so it is the one ``sha`` names either way."""
+
+    if found.get("encoding") == "base64":
+        content = base64.b64decode(found.get("content") or "")
+    else:
+        blob = f"/repos/{repository}/git/blobs/{found['sha']}"
+        try:
+            content = (await gh.request("GET", blob, accept=RAW_MEDIA_TYPE)).body
+        except GitHubConnectionRefused as error:
+            if error.code != _TOO_LARGE:
+                raise
+            raise _Failed(
+                _common.error_result(
+                    "file_too_large",
+                    f"{path} is larger than this connection reads.",
+                    "Don't retry; this tool can't read it.",
+                    **named,
+                )
+            ) from None
+    try:
+        text = content.decode()
+    except UnicodeDecodeError:
+        text = "\0"
+    if "\0" in text:
+        raise _Failed(
+            _common.error_result(
+                "not_text",
+                f"{path} isn't UTF-8 text.",
+                "Don't retry; it is a binary file.",
+                **named,
+            )
+        )
+    return text
+
+
+class _ListIssues(_GitHubTool):
+    untrusted_content_source = True
+    NAME = LIST_ISSUES
+    SCOPES = ("issues:read",)
+    DESCRIPTION = (
+        "List a repository's issues a page at a time, newest first: number, title, state, "
+        "labels, author, dates and the start of the body. Pull requests are left out, so a "
+        "page can hold fewer than limit; read on with next_page until it is null."
+    )
+    PROPERTIES = {
+        "state": {
+            "type": "string",
+            "enum": ["open", "closed", "all"],
+            "description": "Default open.",
+        },
+        "labels": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Only issues with every one of these labels.",
+        },
+        "since": {
+            "type": "string",
+            "description": "Only issues updated at or after this ISO 8601 time, with its zone "
+            "(2026-01-31T09:00:00Z).",
+        },
+        "sort": {
+            "type": "string",
+            "enum": ["created", "updated"],
+            "description": "Which date newest first goes by (default created).",
+        },
+        "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": _MAX_ISSUES,
+            "description": f"The page's size (default {_DEFAULT_ISSUES}); keep it while paging.",
+        },
+        "page": {"type": "integer", "minimum": 1, "description": "Default 1."},
+    }
+    REQUIRED = ()
+
+    async def _run(
+        self, gh: GitHubClient, repository: str, args: dict[str, Any], ctx: ToolContext
+    ) -> ToolResult:
+        number = _number(args, "page") if "page" in args else 1
+        query = {
+            "state": _choice(args, "state", ("open", "closed", "all")),
+            "sort": _choice(args, "sort", ("created", "updated")),
+            "direction": "desc",
+            "per_page": str(_integer(args, "limit", _DEFAULT_ISSUES, _MAX_ISSUES)),
+            "page": str(number),
+        }
+        labels = args.get("labels") or []
+        # GitHub takes the names as one comma-separated text.
+        if not isinstance(labels, list | tuple) or not all(
+            isinstance(label, str) and label.strip() and "," not in label for label in labels
+        ):
+            raise _InvalidArguments("labels are label names, none with a comma.")
+        if labels:
+            query["labels"] = ",".join(labels)
+        if args.get("since") is not None:
+            query["since"] = _since(args["since"])
+        page = await gh.list(f"/repos/{repository}/issues", query=query, max_pages=1)
+        issues = [item for item in page.items if "pull_request" not in item]
+        return _fitting(
+            lambda limit: {
+                "repository": repository,
+                "issues": [_listed_issue(issue, limit) for issue in issues],
+                "pull_requests_left_out": len(page.items) - len(issues),
+                "next_page": None if page.complete else number + 1,
+            }
+        )
+
+
+def _choice(args: Mapping[str, Any], name: str, choices: tuple[str, ...]) -> str:
+    """The argument, one of ``choices``; the first when absent."""
+
+    value = args.get(name, choices[0])
+    if value not in choices:
+        raise _InvalidArguments(f"{name} is one of {', '.join(choices)}.")
+    return value
+
+
+def _since(value: object) -> str:
+    """``value`` as GitHub takes it, in whole seconds. Its own dates are whole seconds too, so
+    the next one lists exactly what a fraction of a second asks for."""
+
+    try:
+        moment = datetime.fromisoformat(value) if isinstance(value, str) else None
+        if moment is not None and moment.tzinfo is not None:
+            whole = moment.astimezone(UTC).replace(microsecond=0)
+            if moment.microsecond:
+                whole += timedelta(seconds=1)
+            return whole.strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, OverflowError):
+        pass
+    raise _InvalidArguments("since is an ISO 8601 time with its zone, 2026-01-31T09:00:00Z.")
+
+
+def _listed_issue(issue: Mapping[str, Any], limit: int) -> dict[str, Any]:
+    user = issue.get("user")
+    answer: dict[str, Any] = {
+        "number": issue.get("number"),
+        "title": issue.get("title"),
+        "url": issue.get("html_url"),
+        "state": issue.get("state"),
+        "state_reason": issue.get("state_reason"),
+        "author": user.get("login") if isinstance(user, dict) else None,
+        "labels": [label.get("name") for label in issue.get("labels") or ()],
+        "comments_total": issue.get("comments"),
+        "created_at": issue.get("created_at"),
+        "updated_at": issue.get("updated_at"),
+    }
+    _shortened(issue.get("body"), limit, answer, "body")
+    return answer
 
 
 class _Comment(_GitHubTool):

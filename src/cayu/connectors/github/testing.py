@@ -91,6 +91,10 @@ _LABEL_COLOR = "ededed"
 _DIRECTORY = "040000"
 _TREE_MODES = frozenset({"100644", "100755", "120000", _DIRECTORY})
 _SUBMODULE = "160000"
+#: The most entries the contents route lists of a directory, as GitHub documents.
+_MAX_CONTENTS_ENTRIES = 1_000
+#: The largest file the contents route answers in its JSON: GitHub's "1 MB or smaller".
+_MAX_CONTENTS_BYTES = 1024 * 1024
 _COLOR = re.compile(r"[0-9a-fA-F]{6}")
 
 
@@ -2984,14 +2988,21 @@ def _get_blob(r: _Served) -> ConnectionResponse:
 
 def _get_contents(r: _Served) -> ConnectionResponse:
     """A file at ``ref`` (by default the default branch): in the tree of the commit it names
-    (``_tree_of``), a sha the fake doesn't know naming itself. Directories and symlinks aren't
-    modelled."""
+    (``_tree_of``), a sha the fake doesn't know naming itself. Asked for GitHub's ``object`` media
+    type, a directory lists its entries, and a file over 1 MB has no content, as GitHub
+    documents. Symlinks, and a directory asked for otherwise, aren't modelled."""
 
     path = r.groups[0]
+    as_object = "object" in r.call.headers.get("accept", "")
     ref = r.filters("ref").get("ref", r.repository.default_branch)
-    entries = _entries(r.repository, _resolve(r.repository, ref) or ref)
+    commit = _resolve(r.repository, ref)
+    entries = _entries(r.repository, commit or ref)
     mode, blob = entries.get(path, ("", ""))
-    if mode == "120000" or path in _directories(entries):
+    if not path and commit is None and not entries:
+        return _not_found()
+    if as_object and (not path or path in _directories(entries)):
+        return reply(200, _directory_body(r.repository, path, entries))
+    if mode == "120000" or not path or path in _directories(entries):
         raise r.fake.unanswerable(
             r.call, "FakeGitHub doesn't read a symlink's or a directory's contents."
         )
@@ -3004,7 +3015,32 @@ def _get_contents(r: _Served) -> ConnectionResponse:
         "path": path,
         "sha": blob,
     }
+    if as_object and len(content) > _MAX_CONTENTS_BYTES:
+        return reply(200, {**item, "size": len(content), "encoding": "none", "content": ""})
     return _raw(r, content, item)
+
+
+def _directory_body(
+    repository: Repository, path: str, entries: Mapping[str, tuple[str, str]]
+) -> dict[str, Any]:
+    """A directory as the ``object`` media type answers it, with what is directly in it."""
+
+    under = _under(entries, path) if path else entries
+    above = f"{path}/" if path else ""
+    tree = _tree_body(repository, _store_tree(repository, under), recursive=False)
+    listed = [
+        {
+            "type": "dir" if entry["type"] == "tree" else "file",
+            "name": entry["path"],
+            "path": f"{above}{entry['path']}",
+            "sha": entry["sha"],
+            "size": entry.get("size", 0),
+        }
+        for entry in tree["tree"][:_MAX_CONTENTS_ENTRIES]
+    ]
+    name = path.rsplit("/", 1)[-1]
+    found = {"type": "dir", "name": name, "path": path, "sha": tree["sha"], "size": 0}
+    return {**found, "entries": listed}
 
 
 def _create_check_run(r: _Served) -> ConnectionResponse:
@@ -3097,7 +3133,7 @@ _ROUTES: tuple[tuple[str, re.Pattern[str], Callable[[_Served], ConnectionRespons
         ("DELETE", r"git/refs/heads/(.+)", _delete_ref),
         ("GET", r"branches/(.+)", _get_branch),
         ("GET", r"tags", _list_tags),
-        ("GET", r"contents/(.+)", _get_contents),
+        ("GET", r"contents(?:/|$)(.*)", _get_contents),
         ("GET", r"commits", _list_commits),
         ("GET", r"commits/(.+)/check-runs", _list_checks),
         ("GET", r"commits/(.+)/status", _combined_status),

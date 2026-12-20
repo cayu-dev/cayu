@@ -869,6 +869,10 @@
           "connections_from_environment",
           "token_connections"
         ],
+        "cayu.connectors.github.issues": [
+          "ensure_label",
+          "link_sub_issue"
+        ],
         "cayu.connectors.github.markers": [
           "MarkedComment",
           "Marker",

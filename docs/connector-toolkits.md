@@ -762,6 +762,24 @@ opened = await github.open_pull_request_once(
   need `workflows: write` as well, and GitHub refuses them without it. A read-only client looks
   up and answers `refused`, with the first write in `refused`.
 
+#### Labels and sub-issues
+
+Filing an issue often needs a label that exists, as GitHub drops one the writer can't create,
+and a place under a tracking issue:
+
+```python
+await github.ensure_label(gh, repo, "triage", color="d73a4a")
+filed = await github.file_issue_once(gh, repo, title, body, marker, login=login, labels=["triage"])
+await github.link_sub_issue(gh, repo, tracker, child_id=filed.id)
+```
+
+Both look first, so they are safe to run again, and answer a `WriteOutcome`: `created`, `found`
+when nothing had to change, or `refused` from a read-only client. `ensure_label` leaves an
+existing label's colour and description as they are. `link_sub_issue` takes the child's `id`, not
+its number, from any repository of the same owner. An issue has one parent: one that has another
+raises `GitHubConflict` unless `replace_parent=True` moves it. A write whose answer was lost is
+looked for, never resent. An issue's link and label need `issues: write`.
+
 ### Testing with a fake GitHub
 
 `cayu.connectors.github.testing.FakeGitHub` is a connection client that answers from data, so an
@@ -845,7 +863,7 @@ assert not fake.unanswered
   its tree changes from its first parent's (no patches), so a merge commit lists only what it
   changes on the base, not a path the base already had as the head has it.
 
-  Directories' and symlinks' contents, submodules, refs other than branches, a protected branch's ref update,
+  Symlinks' contents, a directory's but by GitHub's `object` media type, submodules, refs other than branches, a protected branch's ref update,
   commit signatures, an author date other than the committer's and sub-issues from another
   repository aren't modelled.
 - **Routes.** The repository itself, pulls (open from a branch, list, read, edit, files, merge,
@@ -942,6 +960,8 @@ review = ToolArgumentReview(github.review_fields())
 | `github_list_pulls` | Pull requests in a `state` (`open` by default, `closed`, `merged`, `all`), most recently updated first, up to `limit` (20, at most 100), each in brief with its CI state, failed check names and `gaps` (such as reviews older than the 40 read); `complete` is false when there are more | none | No |
 | `github_read_issue` | An issue, or a pull request's conversation: title, state, labels, body and its newest `comments` (20, at most 50) | none | No |
 | `github_read_job_log` | The last `lines` (200, at most 2,000) of a GitHub Actions job's log, by `job_id` | none | No |
+| `github_read_file` | A text file by `path` at a `ref` (the default branch when absent): its `text` and its blob's `sha`, from `start_line` and for `lines` when given; a directory's entries | none | No |
+| `github_list_issues` | A repository's issues a page at a time, newest first, by `state` (`open` by default), `labels`, `since` and `sort`; `limit` (30, at most 100) and `page` | none | No |
 | `github_comment` | Comment on a pull request or issue | external | Yes |
 | `github_rerun_failed_jobs` | Rerun a workflow run's failed jobs, by `run_id`; with `head_sha`, only a run of that commit | external | Yes |
 | `github_update_branch` | Merge the base branch into a pull request's head, only while the head is `head_sha` | external | Yes |
@@ -974,6 +994,19 @@ method, the run id and head of a rerun, or the body of a comment.
   at most 40,000 characters and less when its encoded answer wouldn't fit, without colour
   codes, with `truncated: true` when anything was left out. A log's other control characters
   are shown as escapes (`\x07`), and a NUL in any of GitHub's text as `\x00`.
+- **Files.** `sha` names the blob that was read, so a change drafted from `text` can name it as
+  its precondition; `text` is the file's exactly. A long file is cut between lines: `next_line` is
+  where to read on, and null at the end. Without `lines`, an answer is at most about 60 KiB, like
+  the other tools'. A call that gives `lines` gets that many, up to the largest result Cayu
+  stores, which the tool declares (`terminal_payload_limit(None)`). A first line too long for the
+  answer is cut inside, with `line_cut: true`: `lines: 1` from it reads it whole, up to that
+  larger bound. A file that isn't UTF-8 text answers `not_text` with its `sha` and
+  `size`, and one over the slot's answer limit `file_too_large`. GitHub follows a symlink to a
+  file, and lists at most 1,000 entries of a directory (`complete` is false at that many).
+- **Issue lists.** The listing is GitHub's own, not its search, so filters are exact and the
+  search rate limit isn't touched. GitHub lists pull requests among issues: they are left out and
+  counted in `pull_requests_left_out`, so read on by `next_page`, not by how many came back. A
+  body is cut like a comment's; read the whole issue with `github_read_issue`.
 - **Reviews read in full.** `reviews_complete` is false, in a pull request's facts and in each
   listed one, when older reviews weren't read, so a standing review may be missing; read the
   pull request with `github_read_pull` before relying on its reviews.
