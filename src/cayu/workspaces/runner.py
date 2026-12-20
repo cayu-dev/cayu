@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
 import posixpath
+import secrets
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
+from hashlib import sha256
 from typing import Any, BinaryIO, cast
 
+from cayu._task_wait import join_tasks
 from cayu._validation import (
     MAX_DURABLE_JSON_INTEGER,
     require_clean_nonblank,
@@ -1060,6 +1064,186 @@ main()
 )
 
 
+# The operations of a write too large for one command's stdin, sent only with the
+# commands that use them, so every other command's program stays as small as it was.
+# The file arrives in parts. They gather in a private temporary file outside the
+# workspace, so a write that stops halfway leaves nothing in it, and the last part
+# publishes the whole file with one rename. The host names both files with a fresh
+# random token.
+_SPLIT_WRITE_OPERATIONS = frozenset({"write_part", "discard_write"})
+_SPLIT_WRITE_SOURCE = r"""
+def staging_directories():
+    # tempfile's documented order, without its probe: each command is a new process,
+    # and the probe skips a directory that has filled up, where the parts may be. It
+    # also falls back to the working directory, which is the workspace.
+    named = [os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP")]
+    candidates = [*named, "/tmp", "/var/tmp", "/usr/tmp"]
+    return list(dict.fromkeys(path for path in candidates if path and os.path.isabs(path)))
+
+
+def has_room(directory, size):
+    try:
+        capacity = os.statvfs(directory)
+    except OSError:
+        return False
+    return size <= capacity.f_bavail * capacity.f_frsize
+
+
+def staged_write_path(directory, token):
+    return os.path.join(directory, "cayu-workspace-write-" + token)
+
+
+def open_staged_write(token, offset, total_bytes):
+    flags = os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    directories = staging_directories()
+    if offset == 0:
+        flags |= os.O_CREAT | os.O_EXCL
+        # Those with room for the whole file first, otherwise in order.
+        directories.sort(key=lambda directory: not has_room(directory, total_bytes))
+    for directory in directories:
+        path = staged_write_path(directory, token)
+        try:
+            return path, os.open(path, flags, 0o600)
+        except OSError:
+            # Whatever kept this directory from taking the file keeps it from having it.
+            continue
+    if offset:
+        fail("workspace_error", "The earlier parts of a workspace write are gone.")
+    fail("workspace_error", "The guest has no temporary directory that takes a workspace write.")
+
+
+def published_write_name(token):
+    return ".cayu-workspace-write-" + token
+
+
+def write_part_operation(root_fd):
+    payload = json.loads(sys.stdin.read())
+    offset = payload["offset"]
+    total_bytes = payload["total_bytes"]
+    content = base64.b64decode(payload["content_base64"], validate=True)
+    staged_path, staged_fd = open_staged_write(payload["token"], offset, total_bytes)
+    more = False
+    try:
+        if os.fstat(staged_fd).st_size != offset:
+            fail("workspace_error", "A part of a workspace write is missing.")
+        os.lseek(staged_fd, offset, os.SEEK_SET)
+        write_all(staged_fd, content)
+        # CAYU_TEST_AFTER_WRITE_PART
+        more = offset + len(content) < total_bytes
+        if not more:
+            publish_staged_write(
+                root_fd, payload["path"], payload["token"], staged_fd, payload["sha256"]
+            )
+    finally:
+        # A failed part ends the write, so only one with more to come keeps the file.
+        close_fd(staged_fd)
+        if not more:
+            # A leftover part must not turn a published file into a failed write.
+            try:
+                os.unlink(staged_path)
+            except OSError:
+                pass
+    print(json.dumps({"ok": True, "bytes": offset + len(content)}))
+
+
+def keep_owner_and_mode(temp_fd, before, mode):
+    created = os.fstat(temp_fd)
+    if (before.st_uid, before.st_gid) != (created.st_uid, created.st_gid):
+        try:
+            os.fchown(temp_fd, before.st_uid, before.st_gid)
+        except OSError:
+            # A process that can't give a file away may still keep its group. Without
+            # it, the group's permissions would go to another group.
+            try:
+                os.fchown(temp_fd, -1, before.st_gid)
+            except OSError:
+                mode &= ~0o070
+    os.fchmod(temp_fd, mode)
+
+
+def publish_staged_write(root_fd, rel_path, token, staged_fd, expected_sha256):
+    parent_fd = None
+    temp_fd = None
+    temp_name = published_write_name(token)
+    try:
+        with workspace_path_lock(root_fd, rel_path):
+            parent_fd, leaf_name = open_path(root_fd, rel_path, create=True)
+            mode = inspect_guarded_write_target(leaf_name, parent_fd)
+            try:
+                temp_fd = os.open(
+                    temp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
+                    # A file being replaced may be private, and an open copy stays readable.
+                    GUARDED_FILE_CREATE_MODE if mode is None else 0o600,
+                    dir_fd=parent_fd,
+                )
+                digest = hashlib.sha256()
+                os.lseek(staged_fd, 0, os.SEEK_SET)
+                while True:
+                    chunk = os.read(staged_fd, 1 << 16)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    write_all(temp_fd, chunk)
+                if digest.hexdigest() != expected_sha256:
+                    fail("workspace_error", "The parts of a workspace write changed in the guest.")
+                if mode is not None:
+                    keep_owner_and_mode(temp_fd, guarded_lstat(leaf_name, parent_fd), mode)
+                # CAYU_TEST_BEFORE_WRITE_PUBLISH
+                os.rename(temp_name, leaf_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            finally:
+                try:
+                    os.unlink(temp_name, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+    except GuardPathError as exc:
+        fail_guard(exc, rel_path)
+    finally:
+        close_fd(temp_fd)
+        close_fd(parent_fd)
+
+
+def discard_write_operation(root_fd):
+    # Both names carry the write's own token, so this can't touch another's files.
+    rel_path, token = sys.argv[2], sys.argv[3]
+    for directory in staging_directories():
+        try:
+            os.unlink(staged_write_path(directory, token))
+        except OSError:
+            pass
+    parent_fd = None
+    try:
+        with workspace_path_lock(root_fd, rel_path):
+            parent_fd, _ = open_path(root_fd, rel_path)
+            os.unlink(published_write_name(token), dir_fd=parent_fd)
+    except (FileNotFoundError, GuardPathError):
+        pass
+    finally:
+        close_fd(parent_fd)
+    print(json.dumps({"ok": True}))
+
+
+def split_write_main():
+    root_fd = None
+    try:
+        root_fd = open_guard_root(".")
+        with workspace_source_lock(root_fd, False):
+            if sys.argv[1] == "write_part":
+                write_part_operation(root_fd)
+            else:
+                discard_write_operation(root_fd)
+    except GuardPathError as exc:
+        fail_guard(exc)
+    except Exception as exc:
+        fail("workspace_error", str(exc))
+    finally:
+        close_fd(root_fd)
+
+
+split_write_main()
+"""
+
+
 class RunnerWorkspace(
     WorkspaceDirectoryPruner,
     WorkspaceLineLocator,
@@ -1469,19 +1653,103 @@ class RunnerWorkspace(
         )
 
     async def write_bytes(self, path: str, content: bytes) -> None:
+        """Write one file, in as many commands as the runner's stdin bound needs.
+
+        A file that fits one command's stdin is written directly. A larger one is
+        sent in parts that gather outside the workspace, and one rename then makes
+        the whole file visible: until it, readers see what was there before, also
+        when the write fails, is cancelled, or the process sending it dies.
+        """
+
         path = _validate_relative_path(path)
         self._require_path_allowed(path)
         if type(content) is not bytes:
             raise TypeError("Workspace write content must be bytes.")
+        if self._exceeds_stdin_bound(path, content):
+            await self._write_parts(path, content)
+            return
         payload = {
             "path": path,
             "content_base64": base64.b64encode(content).decode("ascii"),
         }
-        await self._run_json_operation(
-            "write",
-            stdin=json.dumps(payload),
-            output_limit_bytes=RUNNER_WORKSPACE_SCRIPT_OUTPUT_OVERHEAD_BYTES,
+        try:
+            await self._run_json_operation(
+                "write",
+                stdin=json.dumps(payload),
+                output_limit_bytes=RUNNER_WORKSPACE_SCRIPT_OUTPUT_OVERHEAD_BYTES,
+            )
+        except ValueError:
+            # A deferred runner knows its bound only once a command has started it. A
+            # command over the bound was refused before it ran, so nothing was written.
+            if not self._exceeds_stdin_bound(path, content):
+                raise
+        else:
+            return
+        await self._write_parts(path, content)
+
+    def _exceeds_stdin_bound(self, path: str, content: bytes) -> bool:
+        bound = self._runner.max_exec_stdin_bytes
+        if bound is None:
+            return False
+        request = _stdin_request_bytes(
+            _RUNNER_WORKSPACE_PROGRAM, {"path": path, "content_base64": ""}
         )
+        return request + 4 * ((len(content) + 2) // 3) > bound
+
+    async def _write_parts(self, path: str, content: bytes) -> None:
+        bound = self._runner.max_exec_stdin_bytes
+        assert bound is not None
+        token = secrets.token_hex(16)
+        digest = sha256(content).hexdigest()
+        # The longest request around a part: the last one, at the highest offset.
+        around = _stdin_request_bytes(
+            _split_write_program(_RUNNER_WORKSPACE_PROGRAM),
+            {
+                "path": path,
+                "token": token,
+                "offset": len(content),
+                "total_bytes": len(content),
+                "content_base64": "",
+                "sha256": digest,
+            },
+        )
+        part_bytes = (bound - around) // 4 * 3
+        if part_bytes <= 0:
+            raise RuntimeError(
+                f"The runner takes {bound} bytes of command stdin, which leaves no room for "
+                "file content beside the workspace program."
+            )
+        try:
+            for offset in range(0, len(content), part_bytes):
+                part = content[offset : offset + part_bytes]
+                payload: dict[str, Any] = {
+                    "path": path,
+                    "token": token,
+                    "offset": offset,
+                    "total_bytes": len(content),
+                    "content_base64": base64.b64encode(part).decode("ascii"),
+                }
+                if offset + len(part) == len(content):
+                    payload["sha256"] = digest
+                await self._run_json_operation(
+                    "write_part",
+                    stdin=json.dumps(payload),
+                    output_limit_bytes=RUNNER_WORKSPACE_SCRIPT_OUTPUT_OVERHEAD_BYTES,
+                )
+        except BaseException as leaving:
+            # Best effort: a runner that can't run this keeps only the staged parts, in
+            # the guest's temporary directory, until its sandbox ends. In a task of its
+            # own, so a second cancellation doesn't stop it.
+            cleanup = asyncio.create_task(
+                self._run_json_operation(
+                    "discard_write",
+                    path,
+                    token,
+                    output_limit_bytes=RUNNER_WORKSPACE_SCRIPT_OUTPUT_OVERHEAD_BYTES,
+                )
+            )
+            await join_tasks((cleanup,), leaving=leaving)
+            raise
 
     async def delete(self, path: str) -> None:
         path = _validate_relative_path(path)
@@ -2054,8 +2322,25 @@ def _runner_workspace_command(python_executable: str, *args: str) -> tuple[ExecC
     """
 
     program = _RUNNER_WORKSPACE_PROGRAM
+    if args[0] in _SPLIT_WRITE_OPERATIONS:
+        program = _split_write_program(program)
     command = ExecCommand.process(python_executable, "-c", guest_program_bootstrap(program), *args)
     return command, program
+
+
+def _split_write_program(program: str) -> str:
+    """The workspace program with the split-write operations in place of ``main()``."""
+
+    functions = program.removesuffix("\nmain()\n")
+    if functions == program:
+        raise RuntimeError("The runner workspace program must end by calling main().")
+    return functions + _SPLIT_WRITE_SOURCE
+
+
+def _stdin_request_bytes(program: str, payload: dict[str, Any]) -> int:
+    """The stdin bytes of a JSON operation: the program, then the request."""
+
+    return len(program.encode("utf-8")) + len(json.dumps(payload))
 
 
 class _ProgramThenStream(io.RawIOBase):

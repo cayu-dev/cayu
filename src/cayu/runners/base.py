@@ -1218,6 +1218,13 @@ class Runner(ABC):
     guarded workspace reads can size requests to fit instead of being cut off.
     Runner wrappers must preserve the declaration.
     """
+    max_exec_stdin_bytes: int | None = None
+    """The most UTF-8 bytes of ``stdin`` one command takes; a longer one is refused.
+
+    ``None`` means the runner declares no bound. A runner whose transport bounds
+    stdin declares it, so callers such as guarded workspace writes can split what
+    they send. Runner wrappers must preserve the declaration.
+    """
     _environment_authority_lock: ClassVar[threading.Lock] = threading.Lock()
 
     def workload_authority(self, name: str) -> RunnerWorkloadAuthority | None:

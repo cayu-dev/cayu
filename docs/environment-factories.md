@@ -798,6 +798,8 @@ Each command starts under a fresh command id and is polled until it finishes:
   all or 131,071 bytes for one `NAME=value` are refused before anything is
   sent. Like the broker, the client counts each variable as the UTF-8 bytes of
   `NAME=value`.
+- `RunnerWorkspace.write_bytes` isn't held to that stdin limit: it sends a larger
+  file in several commands and makes it visible once, when all of it has arrived.
 
 A broker answer without a contract code (from authentication, a proxy or the
 ingress) is retried only for 408, 429 and 5xx. Any other 4xx, such as a 401

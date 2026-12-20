@@ -2514,6 +2514,12 @@ class _EgressManagedRunner(Runner):
         return self._runner.max_exec_output_bytes
 
     @property
+    def max_exec_stdin_bytes(self) -> int | None:  # type: ignore[override]
+        """The wrapped runner's stdin bound, read each time like the output cap."""
+
+        return self._runner.max_exec_stdin_bytes
+
+    @property
     def name(self) -> str:
         """Return the backend sandbox's name, such as the Docker container name."""
 

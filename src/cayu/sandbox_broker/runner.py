@@ -57,6 +57,7 @@ from cayu.sandbox_broker.client import (
     MAX_ARCHIVE_BYTES,
     MAX_ARCHIVE_PATHS,
     MAX_COMMAND_OUTPUT_BYTES,
+    MAX_COMMAND_STDIN_BYTES,
     MAX_STDIO_CHUNK_BYTES,
     MAX_WAIT_SECONDS,
     MIN_COMMAND_OUTPUT_BYTES,
@@ -291,6 +292,7 @@ class BrokeredSandboxRunner(Runner):
     default_cwd = BROKERED_SANDBOX_ROOT
     system_execution_mode: RunnerSystemExecutionMode = "shared"
     max_exec_output_bytes = MAX_COMMAND_OUTPUT_BYTES
+    max_exec_stdin_bytes = MAX_COMMAND_STDIN_BYTES
 
     def __init__(
         self,

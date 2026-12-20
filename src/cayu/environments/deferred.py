@@ -591,6 +591,13 @@ class DeferredRunner(Runner):
         live = self._live()
         return None if live is None else live.max_exec_output_bytes
 
+    @property
+    def max_exec_stdin_bytes(self) -> int | None:  # type: ignore[override]
+        """The materialized runner's stdin bound; unknown until then."""
+
+        live = self._live()
+        return None if live is None else live.max_exec_stdin_bytes
+
     def resolve_cwd(self, cwd: str | None = None) -> str:
         live = self._live()
         return live.resolve_cwd(cwd) if live is not None else super().resolve_cwd(cwd)
