@@ -1259,6 +1259,37 @@ def test_httpx_web_fetch_transport_rejects_compression_before_reading_body() -> 
     assert result.structured == {"error": "unsupported_content"}
 
 
+class _JsonStream(httpx.AsyncByteStream):
+    async def __aiter__(self):
+        yield b'{"license": "MIT"}'
+
+
+@pytest.mark.parametrize("media_type", ["application/json", "application/vnd.example+json"])
+def test_httpx_web_fetch_transport_reads_a_source_that_enforces_accept(media_type: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        weights: dict[str, float] = {}
+        for entry in request.headers["accept"].split(","):
+            name, _, weight = entry.strip().partition(";q=")
+            weights[name] = float(weight or 1)
+        # A source with both still answers with the page.
+        assert weights["text/html"] > weights["application/json"] > weights["*/*"] > 0
+        return httpx.Response(200, headers={"content-type": media_type}, stream=_JsonStream())
+
+    result = asyncio.run(
+        WebFetchTool(
+            resolver=_FakeResolver({"api.example.com": ("93.184.216.34",)}),
+            transport=HttpxWebFetchTransport(transport=httpx.MockTransport(handler)),
+        ).run(
+            ToolContext(session_id="sess_json_source"),
+            {"url": "https://api.example.com/license"},
+        )
+    )
+
+    assert result.is_error is False
+    assert result.structured is not None
+    assert result.structured["content"] == '{"license": "MIT"}'
+
+
 def test_httpx_web_fetch_transport_does_not_read_redirect_body() -> None:
     seen_requests: list[httpx.Request] = []
 

@@ -215,6 +215,11 @@ Error results do not include response bodies or exception text. Other
 connection failures use `fetch_failed`; a completed non-success response uses
 `http_status` with its numeric status code and still omits the body.
 
+The request's `Accept` header prefers a page, then plain text, then JSON, and
+takes any other type last, so a source that serves only JSON and honors `Accept`
+strictly can be read. A successful response of a type the tool does not decode is
+still `unsupported_content`.
+
 These controls prevent the tool's URL input from becoming an unrestricted
 private-network fetch. They do **not** make the tool a process or network
 isolation boundary. `WebFetchTool.run()` executes as trusted Python code in the

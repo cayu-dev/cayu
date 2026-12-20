@@ -81,6 +81,15 @@ _TEXT_CONTENT_TYPES = frozenset(
 )
 
 
+# A page is preferred where a source has one, then plain text, then JSON. The last
+# entry covers the other types decoded as text (text/*, +json, +xml and the set
+# above): a source that honors Accept strictly refuses a type that isn't listed.
+# What comes back is still checked against ``_is_supported_content_type``.
+_WEB_FETCH_ACCEPT = (
+    "text/html, application/xhtml+xml, text/plain;q=0.9, application/json;q=0.8, */*;q=0.1"
+)
+
+
 def _is_text_content_type(content_type: str) -> bool:
     """Media types decoded as plain text: text/*, JSON, XML and similar formats."""
 
@@ -294,7 +303,7 @@ class HttpxWebFetchTransport:
 
     async def fetch(self, request: WebFetchHttpRequest) -> WebFetchHttpResponse:
         headers = {
-            "Accept": "text/html, application/xhtml+xml, text/plain;q=0.9",
+            "Accept": _WEB_FETCH_ACCEPT,
             "Accept-Encoding": "identity",
             "Host": request.host_header,
             "User-Agent": "Cayu-WebFetch/0.1",
